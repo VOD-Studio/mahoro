@@ -12,4 +12,14 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+mahoro-common.workspace = true
+mahoro-core.workspace = true
+mahoro-net.workspace = true
+mahoro-transport.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+
+[dev-dependencies]
+mahoro-dns.workspace = true
+mahoro-rules.workspace = true
 

@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3 核心主干 + **Phase 2 / Wave 2A–2C（网络底座、嗅探、redb 缓存、流量统计、DNS/DoT/DoH/FakeIP、`mahoro-tls`、SOCKS4/5、WS/HTTPUpgrade、SS AEAD/2022、Trojan、VLESS、VMess AEAD）** 完成 **46 / 187 units**（工作区 `59/59` 单元测试零告警通过），`rust/app` Front Door 回退率 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 2 / Wave 2D–2E（`mahoro-outbound` 出站适配器与代理组 + `mahoro-inbound` HTTP/SOCKS/Mixed 入站 + `Tunnel` 端到端数据平面 + `mahoro-api` External Controller REST/WS API）**。
+- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3 核心主干 + **Phase 2 / Wave 2A–2D（端到端纯 Rust 代理数据平面 MVP：网络/嗅探/redb 缓存/统计/DNS+DoT+DoH+FakeIP/TLS/全套主流传输协议/核心出站+代理组/Tunnel/HTTP+SOCKS+Mixed 入站）** 完成 **52 / 187 units**（工作区 `64/64` 单元测试零告警通过），`rust/app` Front Door 回退率 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 2 / Wave 2E（`mahoro-api` External Controller REST/WS API、`hub/executor` 与 `mahoro-cli` 守护进程启动 + HTTP API 实机录制对比）**。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 35.0%）
 
@@ -154,11 +154,11 @@
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
 | 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS/Trojan/VLESS/VMess + parse_proxy done; QUIC/Hysteria2/TUIC/AnyTLS next) |
-| 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | open |
-| 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | open |
+| 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
+| 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | done (SOCKS4/4a + SOCKS5 auto-detect listener in mahoro-inbound::socks) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
-| 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | open |
+| 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (Mixed HTTP/SOCKS4/SOCKS5 same-port peek dispatcher in mahoro-inbound::mixed) |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | cgo-eligible | open |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
