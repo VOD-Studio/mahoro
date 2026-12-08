@@ -8,6 +8,7 @@ pub mod socks;
 pub mod trojan;
 pub mod tunnel;
 pub mod udp;
+mod web_upgrade;
 
 use std::io;
 use std::pin::Pin;

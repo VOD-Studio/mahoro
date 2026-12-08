@@ -3,7 +3,6 @@
 //!
 //! Ported from `reference/mihomo/transport/vmess/websocket.go` and `transport/v2ray-plugin/`.
 
-use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -289,10 +288,71 @@ pub struct WsStream<IO> {
     io: IO,
     is_client: bool,
     read_raw: Vec<u8>,
-    read_payload: VecDeque<u8>,
+    frame: FramePayload,
+    flush_control: bool,
     eof: bool,
     write_buf: Vec<u8>,
     write_pos: usize,
+}
+
+#[derive(Default)]
+struct FramePayload {
+    remaining: usize,
+    mask: Option<[u8; 4]>,
+    offset: usize,
+}
+
+struct FrameHeader {
+    opcode: u8,
+    length: usize,
+    mask: Option<[u8; 4]>,
+    size: usize,
+}
+
+impl FrameHeader {
+    fn parse(bytes: &[u8]) -> io::Result<Option<Self>> {
+        let [first, flags, ..] = bytes else {
+            return Ok(None);
+        };
+        let (length, mut size) = match flags & 0x7f {
+            126 => {
+                let Some(ext) = bytes.get(2..4) else {
+                    return Ok(None);
+                };
+                (u64::from(u16::from_be_bytes(ext.try_into().unwrap())), 4)
+            }
+            127 => {
+                let Some(ext) = bytes.get(2..10) else {
+                    return Ok(None);
+                };
+                (u64::from_be_bytes(ext.try_into().unwrap()), 10)
+            }
+            n => (u64::from(n), 2),
+        };
+        if length > i64::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid WS frame length",
+            ));
+        }
+        let length = usize::try_from(length)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mask = if flags & 0x80 != 0 {
+            let Some(key) = bytes.get(size..size + 4) else {
+                return Ok(None);
+            };
+            size += 4;
+            Some(key.try_into().unwrap())
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            opcode: first & 0x0f,
+            length,
+            mask,
+            size,
+        }))
+    }
 }
 
 impl<IO> WsStream<IO> {
@@ -302,100 +362,71 @@ impl<IO> WsStream<IO> {
             io,
             is_client,
             read_raw: Vec::with_capacity(4096),
-            read_payload: VecDeque::new(),
+            frame: FramePayload::default(),
+            flush_control: false,
             eof: false,
             write_buf: Vec::new(),
             write_pos: 0,
         }
     }
 
-    fn drain_frames(&mut self) -> io::Result<()> {
+    fn read_buffered(&mut self, output: &mut ReadBuf<'_>) -> io::Result<()> {
         loop {
-            if self.read_raw.len() < 2 {
+            if self.frame.remaining != 0 {
+                let length = self
+                    .frame
+                    .remaining
+                    .min(self.read_raw.len())
+                    .min(output.remaining());
+                let payload = &mut self.read_raw[..length];
+                if let Some(mask) = self.frame.mask {
+                    for (index, byte) in payload.iter_mut().enumerate() {
+                        *byte ^= mask[(self.frame.offset + index) & 3];
+                    }
+                    self.frame.offset = (self.frame.offset + length) & 3;
+                }
+                output.put_slice(payload);
+                self.read_raw.drain(..length);
+                self.frame.remaining -= length;
                 return Ok(());
             }
-            let b0 = self.read_raw[0];
-            let b1 = self.read_raw[1];
-            let opcode = b0 & 0x0f;
-            let masked = (b1 & 0x80) != 0;
-            let mut idx = 2usize;
-
-            let payload_len = match b1 & 0x7f {
-                126 => {
-                    if self.read_raw.len() < idx + 2 {
-                        return Ok(());
-                    }
-                    let n = u16::from_be_bytes([self.read_raw[idx], self.read_raw[idx + 1]]);
-                    idx += 2;
-                    usize::from(n)
-                }
-                127 => {
-                    if self.read_raw.len() < idx + 8 {
-                        return Ok(());
-                    }
-                    let n = u64::from_be_bytes(
-                        self.read_raw[idx..idx + 8].try_into().expect("8 bytes"),
-                    );
-                    idx += 8;
-                    usize::try_from(n).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "WS frame too large")
-                    })?
-                }
-                n => usize::from(n),
-            };
-
-            let mask_key = if masked {
-                if self.read_raw.len() < idx + 4 {
-                    return Ok(());
-                }
-                let k = [
-                    self.read_raw[idx],
-                    self.read_raw[idx + 1],
-                    self.read_raw[idx + 2],
-                    self.read_raw[idx + 3],
-                ];
-                idx += 4;
-                Some(k)
-            } else {
-                None
-            };
-
-            if self.read_raw.len() < idx + payload_len {
+            let Some(header) = FrameHeader::parse(&self.read_raw)? else {
                 return Ok(());
+            };
+            if matches!(header.opcode, OP_CONT | OP_TEXT | OP_BINARY) {
+                self.read_raw.drain(..header.size);
+                self.frame = FramePayload {
+                    remaining: header.length,
+                    mask: header.mask,
+                    offset: 0,
+                };
+                continue;
             }
-
-            let mut payload = self.read_raw[idx..idx + payload_len].to_vec();
-            self.read_raw.drain(..idx + payload_len);
-
-            if let Some(mask) = mask_key {
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= mask[i & 3];
+            if !matches!(header.opcode, OP_CLOSE | OP_PING | OP_PONG) || header.length > 125 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid WS control frame",
+                ));
+            }
+            let end = header.size + header.length;
+            let Some(payload) = self.read_raw.get_mut(header.size..end) else {
+                return Ok(());
+            };
+            if let Some(mask) = header.mask {
+                for (index, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[index & 3];
                 }
             }
+            self.eof = header.opcode == OP_CLOSE;
+            if header.opcode != OP_PONG {
+                let reply = if self.eof { OP_CLOSE } else { OP_PONG };
+                encode_ws_frame(reply, self.is_client, payload, &mut self.write_buf);
+                self.flush_control = true;
+            }
+            self.read_raw.drain(..end);
 
-            match opcode {
-                OP_CONT | OP_TEXT | OP_BINARY => {
-                    self.read_payload.extend(payload);
-                }
-                OP_CLOSE => {
-                    self.eof = true;
-                    return Ok(());
-                }
-                OP_PING => {
-                    // Queue a Pong frame in write_buf if idle; otherwise ignore safely.
-                    if self.write_pos == self.write_buf.len() {
-                        self.write_buf.clear();
-                        self.write_pos = 0;
-                        encode_ws_frame(OP_PONG, self.is_client, &payload, &mut self.write_buf);
-                    }
-                }
-                OP_PONG => {}
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unknown WebSocket opcode {other:#x}"),
-                    ));
-                }
+            if self.flush_control {
+                return Ok(());
             }
         }
     }
@@ -428,25 +459,31 @@ fn encode_ws_frame(opcode: u8, mask: bool, payload: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-impl<IO: AsyncRead + Unpin> AsyncRead for WsStream<IO> {
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let start = buf.filled().len();
         loop {
-            if !this.read_payload.is_empty() {
-                let to_copy = buf.remaining().min(this.read_payload.len());
-                for _ in 0..to_copy {
-                    if let Some(b) = this.read_payload.pop_front() {
-                        buf.put_slice(&[b]);
-                    }
-                }
-                return Poll::Ready(Ok(()));
+            if this.flush_control {
+                ready!(Pin::new(&mut *this).poll_flush(cx))?;
+                this.flush_control = false;
             }
             if this.eof {
                 return Poll::Ready(Ok(()));
+            }
+            this.read_buffered(buf)?;
+            if buf.filled().len() > start {
+                return Poll::Ready(Ok(()));
+            }
+            if this.flush_control {
+                continue;
             }
 
             let mut tmp = [0u8; 4096];
@@ -461,9 +498,6 @@ impl<IO: AsyncRead + Unpin> AsyncRead for WsStream<IO> {
                         return Poll::Ready(Ok(()));
                     }
                     this.read_raw.extend_from_slice(filled);
-                    if let Err(e) = this.drain_frames() {
-                        return Poll::Ready(Err(e));
-                    }
                 }
             }
         }
@@ -565,7 +599,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
 }
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept = base64(SHA-1(key || GUID))` (pure-Rust RFC 3174).
-fn compute_ws_accept(key: &str) -> String {
+pub fn compute_ws_accept(key: &str) -> String {
     let mut input = Vec::with_capacity(key.len() + WS_MAGIC_GUID.len());
     input.extend_from_slice(key.as_bytes());
     input.extend_from_slice(WS_MAGIC_GUID.as_bytes());

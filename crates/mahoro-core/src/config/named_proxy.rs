@@ -16,6 +16,8 @@ pub struct NamedProxyConfig {
     pub tls: RawTls,
     /// A named Trojan gRPC service or an explicit path.
     pub grpc_service_name: String,
+    /// The HTTP route for Trojan WebSocket and HTTPUpgrade.
+    pub websocket_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,7 @@ impl NamedProxyConfig {
         };
         let users = collect_error(&mut errors, decode_users(fields.get("users"), user_fields));
         let mut grpc_service_name = String::new();
+        let mut websocket_path = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -64,22 +67,21 @@ impl NamedProxyConfig {
         } else if trojan {
             let allow_insecure =
                 collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
-            let ws = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
+            websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
             grpc_service_name = collect_error(
                 &mut errors,
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
-            let extra_transport = !ws.is_empty()
-                || [
-                    "shadow-tls",
-                    "res-tls",
-                    "jls-config",
-                    "reality-config",
-                    "mux-option",
-                    "ss-option",
-                ]
-                .iter()
-                .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
+            let extra_transport = [
+                "shadow-tls",
+                "res-tls",
+                "jls-config",
+                "reality-config",
+                "mux-option",
+                "ss-option",
+            ]
+            .iter()
+            .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
                 extra_transport,
@@ -108,6 +110,7 @@ impl NamedProxyConfig {
             users,
             tls,
             grpc_service_name,
+            websocket_path,
         })
     }
 }

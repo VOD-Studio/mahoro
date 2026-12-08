@@ -175,7 +175,7 @@ fn service_path(service: &str) -> String {
     }
 }
 
-const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 async fn read_h2_preface(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
     let mut preface = [0; H2_PREFACE.len()];

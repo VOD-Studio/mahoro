@@ -4,20 +4,87 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
-use mahoro_transport::grpc::serve_grpc;
+use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{self, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanUdpReader};
+use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::ProxyRoute;
 use crate::socks::socks_addr_to_metadata;
+use crate::{PrefixedStream, ProxyRoute, web_upgrade};
 
-pub async fn handle_trojan_grpc<IO>(
+pub struct TrojanHttpOptions<'a> {
+    pub websocket_path: &'a str,
+    pub grpc_service: &'a str,
+}
+
+pub async fn handle_trojan_http<IO>(
+    mut stream: IO,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: Arc<TrojanUsers>,
+    tunnel: Arc<Tunnel>,
+    options: TrojanHttpOptions<'_>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (h2, prefix) = if options.websocket_path.is_empty() {
+        (true, Vec::new())
+    } else if options.grpc_service.is_empty() {
+        (false, Vec::new())
+    } else {
+        tokio::time::timeout(Duration::from_secs(30), peek_protocol(&mut stream)).await??
+    };
+    let stream = PrefixedStream::new(prefix, stream);
+    if h2 {
+        return handle_trojan_grpc(
+            stream,
+            peer,
+            local,
+            route,
+            auth,
+            tunnel,
+            options.grpc_service,
+        )
+        .await;
+    }
+    let Some(upgrade) = web_upgrade::serve(stream, options.websocket_path).await? else {
+        return Ok(());
+    };
+    if upgrade.framed {
+        let stream = PrefixedStream::new(upgrade.early_data, WsStream::new(upgrade.stream, false));
+        handle_trojan_route(stream, peer, local, route, &auth, tunnel).await
+    } else {
+        let stream = PrefixedStream::new(upgrade.early_data, upgrade.stream);
+        handle_trojan_route(stream, peer, local, route, &auth, tunnel).await
+    }
+}
+
+async fn peek_protocol(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, Vec<u8>)> {
+    let mut prefix = [0; H2_PREFACE.len()];
+    let mut count = 0;
+    while count < prefix.len() {
+        let read = io.read(&mut prefix[count..]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        count += read;
+        if !H2_PREFACE.starts_with(&prefix[..count]) {
+            return Ok((false, prefix[..count].to_vec()));
+        }
+    }
+    Ok((true, prefix.to_vec()))
+}
+
+async fn handle_trojan_grpc<IO>(
     stream: IO,
     peer: SocketAddr,
     local: SocketAddr,

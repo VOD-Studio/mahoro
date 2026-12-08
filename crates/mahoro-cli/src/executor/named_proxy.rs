@@ -14,7 +14,9 @@ use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
-use mahoro_inbound::trojan::{TrojanUsers, handle_trojan_grpc, handle_trojan_route};
+use mahoro_inbound::trojan::{
+    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
+};
 use mahoro_net::auth::AuthStore;
 use mahoro_tls::ca::ClientAuthMode;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -187,7 +189,14 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
         }
     }
-    tls::ProxyTls::load(home, options, !config.grpc_service_name.is_empty())
+    tls::ProxyTls::load(
+        home,
+        options,
+        tls::HttpProtocols {
+            websocket: !config.websocket_path.is_empty(),
+            grpc: !config.grpc_service_name.is_empty(),
+        },
+    )
 }
 
 async fn serve(
@@ -262,15 +271,18 @@ where
     let tunnel = current.running.tunnel.clone();
     let auth = match auth {
         Authentication::Trojan(users) => {
-            if !config.grpc_service_name.is_empty() {
-                return handle_trojan_grpc(
+            if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
+                return handle_trojan_http(
                     stream,
                     peer,
                     local,
                     route,
                     users.clone(),
                     tunnel,
-                    &config.grpc_service_name,
+                    TrojanHttpOptions {
+                        websocket_path: &config.websocket_path,
+                        grpc_service: &config.grpc_service_name,
+                    },
                 )
                 .await;
             }

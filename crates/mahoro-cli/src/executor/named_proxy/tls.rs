@@ -24,8 +24,39 @@ pub(super) struct ProxyTls {
     _reload: Option<CertificateReload>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct HttpProtocols {
+    pub websocket: bool,
+    pub grpc: bool,
+}
+
+impl HttpProtocols {
+    fn alpn(self) -> Vec<Vec<u8>> {
+        match (self.grpc, self.websocket) {
+            (true, true) => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            (true, false) => vec![b"h2".to_vec()],
+            (false, true) => vec![b"http/1.1".to_vec()],
+            (false, false) => Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "controller-ech")]
+    fn alpn_wire(self) -> Option<&'static [u8]> {
+        match (self.grpc, self.websocket) {
+            (true, true) => Some(b"\x02h2\x08http/1.1"),
+            (true, false) => Some(b"\x02h2"),
+            (false, true) => Some(b"\x08http/1.1"),
+            (false, false) => None,
+        }
+    }
+}
+
 impl ProxyTls {
-    pub(super) fn load(home: &Path, options: &RawTls, h2: bool) -> Result<Option<Self>, String> {
+    pub(super) fn load(
+        home: &Path,
+        options: &RawTls,
+        protocols: HttpProtocols,
+    ) -> Result<Option<Self>, String> {
         let mode = ClientAuthMode::from_config(
             &options.client_auth_type,
             !options.client_auth_cert.is_empty(),
@@ -53,7 +84,7 @@ impl ProxyTls {
             private_key,
             client_ca,
             mode,
-            h2,
+            protocols,
         };
         #[cfg(feature = "controller-ech")]
         if !options.ech_key.is_empty() {
@@ -114,7 +145,7 @@ struct IdentitySource {
     private_key: Pem,
     client_ca: Vec<u8>,
     mode: ClientAuthMode,
-    h2: bool,
+    protocols: HttpProtocols,
 }
 
 impl IdentitySource {
@@ -131,11 +162,7 @@ impl IdentitySource {
         build_server_config_with_auth(
             &self.certificate.read(&self.home)?,
             &self.private_key.read(&self.home)?,
-            if self.h2 {
-                vec![b"h2".to_vec()]
-            } else {
-                Vec::new()
-            },
+            self.protocols.alpn(),
             self.mode,
             &self.client_ca,
         )
