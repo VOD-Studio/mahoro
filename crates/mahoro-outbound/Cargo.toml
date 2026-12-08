@@ -26,11 +26,13 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 fancy-regex = "0.21"
 indexmap = "2"
+lru.workspace = true
 mahoro-common.workspace = true
 mahoro-dns.workspace = true
 mahoro-net.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
+publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 uuid = { version = "1.29", features = ["v4"] }

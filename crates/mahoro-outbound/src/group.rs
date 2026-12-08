@@ -5,13 +5,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
-use mahoro_common::murmur3::sum32 as murmur3_sum32;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use tokio::task::JoinSet;
 
@@ -23,6 +21,10 @@ use crate::adapter::{
 use crate::provider::{
     NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
 };
+
+mod balance;
+use balance::Balance;
+pub use balance::BalanceStrategy;
 
 #[derive(Default)]
 struct GroupSnapshot {
@@ -801,32 +803,11 @@ impl ProxyAdapter for FallbackGroup {
 // LoadBalance (`type: load-balance`)
 // =============================================================================
 
-/// Load-balancing strategy (`load-balance.strategy`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BalanceStrategy {
-    #[default]
-    ConsistentHashing,
-    RoundRobin,
-    StickySessions,
-}
-
-impl BalanceStrategy {
-    #[must_use]
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "round-robin" => Self::RoundRobin,
-            "sticky-sessions" => Self::StickySessions,
-            _ => Self::ConsistentHashing,
-        }
-    }
-}
-
 /// Multi-node load-balancing proxy group (`load-balance`).
 pub struct LoadBalanceGroup {
     name: String,
     proxies: GroupMembers,
-    strategy: BalanceStrategy,
-    rr_counter: AtomicUsize,
+    balance: Balance,
     delays: DelayStore,
     meta: GroupMeta,
 }
@@ -844,7 +825,7 @@ impl LoadBalanceGroup {
         Ok(Self::with_members(
             name,
             GroupMembers::fixed(proxies),
-            strategy,
+            Balance::new(strategy, false),
             meta,
         ))
     }
@@ -852,53 +833,24 @@ impl LoadBalanceGroup {
     fn with_members(
         name: String,
         proxies: GroupMembers,
-        strategy: BalanceStrategy,
+        balance: Balance,
         meta: GroupMeta,
     ) -> Self {
         Self {
             name,
             proxies,
-            strategy,
-            rr_counter: AtomicUsize::new(0),
+            balance,
             delays: DelayStore::new(),
             meta,
         }
     }
 
-    fn pick(&self, metadata: &Metadata) -> Arc<dyn ProxyAdapter> {
+    fn pick(&self, metadata: &Metadata, touch: bool) -> Arc<dyn ProxyAdapter> {
         let members = self.proxies.members();
-        let alive_list: Vec<_> = members
-            .iter()
-            .filter(|proxy| proxy.alive_for_url(&self.proxies.test_url))
-            .collect();
-        let candidates: Vec<&Arc<dyn ProxyAdapter>> = if alive_list.is_empty() {
-            members.iter().collect()
-        } else {
-            alive_list
-        };
-
-        let idx = match self.strategy {
-            BalanceStrategy::RoundRobin => {
-                self.rr_counter.fetch_add(1, Ordering::Relaxed) % candidates.len()
-            }
-            BalanceStrategy::ConsistentHashing => {
-                let key = if !metadata.host.is_empty() {
-                    metadata.host.as_bytes()
-                } else {
-                    b"default"
-                };
-                (murmur3_sum32(key) as usize) % candidates.len()
-            }
-            BalanceStrategy::StickySessions => {
-                let key = format!(
-                    "{}:{}",
-                    metadata.src_ip.map(|i| i.to_string()).unwrap_or_default(),
-                    metadata.remote_address()
-                );
-                (murmur3_sum32(key.as_bytes()) as usize) % candidates.len()
-            }
-        };
-        Arc::clone(candidates[idx])
+        let index = self
+            .balance
+            .pick(&members, metadata, &self.proxies.test_url, touch);
+        members[index].clone()
     }
 }
 
@@ -919,7 +871,7 @@ impl ProxyAdapter for LoadBalanceGroup {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(
             self.proxies
-                .dial_datagram(self, || self.pick(metadata), metadata, ctx),
+                .dial_datagram(self, || self.pick(metadata, true), metadata, ctx),
         )
     }
     fn dial_tcp<'a>(
@@ -929,7 +881,7 @@ impl ProxyAdapter for LoadBalanceGroup {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             self.proxies.touch();
-            let proxy = self.pick(metadata);
+            let proxy = self.pick(metadata, true);
             proxy.dial_tcp(metadata, ctx).await
         })
     }
@@ -940,7 +892,7 @@ impl ProxyAdapter for LoadBalanceGroup {
     ) -> BoxFuture<'a, io::Result<TrackedStream>> {
         Box::pin(async move {
             self.proxies.touch();
-            let proxy = self.pick(metadata);
+            let proxy = self.pick(metadata, true);
             let mut dial = proxy.dial_tracked(metadata, ctx).await?;
             dial.append(self);
             Ok(dial)
@@ -953,7 +905,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         Some(&self.proxies.test_url)
     }
     fn chain(&self, metadata: &Metadata) -> Vec<String> {
-        let mut c = self.pick(metadata).chain(metadata);
+        let mut c = self.pick(metadata, false).chain(metadata);
         c.push(self.name.clone());
         c
     }
@@ -1258,14 +1210,21 @@ pub fn build_proxy_groups_with_providers(
                     group.fixed = RwLock::new(selected.map(str::to_owned));
                     Arc::new(group)
                 }
-                "load-balance" => Arc::new(LoadBalanceGroup::with_members(
-                    name.clone(),
-                    members,
-                    get_str(def, "strategy")
-                        .map(|strategy| BalanceStrategy::parse(&strategy))
-                        .unwrap_or_default(),
-                    meta,
-                )),
+                "load-balance" => {
+                    let decode = |key| {
+                        decoder
+                            .get_string_opt(key)
+                            .map(Option::unwrap_or_default)
+                            .map_err(|error| error.to_string())
+                    };
+                    let balance = Balance::from_config(&decode("strategy")?, &decode("hash-key")?)?;
+                    Arc::new(LoadBalanceGroup::with_members(
+                        name.clone(),
+                        members,
+                        balance,
+                        meta,
+                    ))
+                }
                 other => {
                     return Err(format!(
                         "unsupported proxy-group type `{other}` for `{name}`"
@@ -1372,9 +1331,12 @@ mod tests {
             GroupMeta::default(),
         )
         .unwrap();
-        let c1 = lb.chain(&Metadata::default());
-        let c2 = lb.chain(&Metadata::default());
-        assert_ne!(c1[0], c2[0]);
+        let metadata = Metadata::default();
+        assert_eq!(lb.chain(&metadata), ["DIRECT", "LB"]);
+        assert_eq!(lb.pick(&metadata, true).name(), "DIRECT");
+        assert_eq!(lb.chain(&metadata), ["REJECT", "LB"]);
+        assert_eq!(lb.chain(&metadata), ["REJECT", "LB"]);
+        assert_eq!(lb.pick(&metadata, true).name(), "REJECT");
 
         // Nested group builder + synthetic GLOBAL
         let mut reg: IndexMap<String, Arc<dyn ProxyAdapter>> = IndexMap::new();
