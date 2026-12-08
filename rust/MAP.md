@@ -62,14 +62,14 @@
 | 0 | `component/cidr/` | 136 | 59 | 2 (0) | native-rust + app-replay | done (verified vs mihomo MRSv1 wire) |
 | 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | done (Full/Substr/Domain/Regex + MatcherGroup) |
 | 0 | `component/wildcard/` | 58 | 100 | 1 (1) | cgo-unit + wire | done (gate pass, 272/272 exact) |
-| 0 | `constant/features/` | 86 | 83 | 1 (1) | cgo-unit + wire | open |
+| 0 | `constant/features/` | 86 | 83 | 1 (1) | cgo-unit + wire | done (Cargo feature tags in mahoro-cli/core/tls/outbound) |
 | 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | open |
 | 1 | `common/xsync/` | 981 | 0 | 4 (0) | native-rust + app-replay | open |
 | 1 | `log/` | 192 | 60 | 9 (0) | native-rust + app-replay | open |
 | 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | open |
 | 2 | `component/trie/` | 1103 | 0 | 6 (1) | cgo-unit + wire | done (byte-exact MRSv1 verified) |
 | 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | done (prost protobuf + Succinct/Mph/GeoIP matchers) |
-| 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | open |
+| 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | done (Metadata, Network, InboundType, TunnelMode, DnsMode, RuleType) |
 | 6 | `common/callback/` | 93 | 69 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/mmdb/` | 159 | 59 | 6 (1) | cgo-unit + wire | done (GeoIP2 + sing-geoip + Meta-geoip0 + ASN multi-schema) |
 | 6 | `constant/provider/` | 154 | 75 | 2 (0) | native-rust + app-replay | open |
