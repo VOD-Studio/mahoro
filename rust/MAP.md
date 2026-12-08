@@ -192,7 +192,7 @@
 | 6 | `transport/hysteria/transport/` | 77 | 70 | 0 (0) | native-rust + app-replay | open |
 | 6 | `transport/ssr/protocol/` | 1005 | 0 | 1 (0) | native-rust + app-replay | open |
 | 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | in_progress (Linux named TCP REDIR verified with real IPv4 and IPv6 netfilter redirects; platform and top-level listener coverage pending) |
-| 7 | `listener/tproxy/` | 616 | 7 | 4 (1) | native-rust + app-replay | in_progress (Linux named TCP and UDP verified for both address families, including original destination, UDP DSCP, reply source and reload; top-level listener and firewall management pending) |
+| 7 | `listener/tproxy/` | 616 | 7 | 4 (1) | native-rust + app-replay | in_progress (Linux named and top-level TCP and UDP verified for both address families, including original destination, UDP DSCP, reply source and reload; firewall management and Android runtime verification pending) |
 | 7 | `transport/hysteria/core/` | 752 | 0 | 9 (0) | native-rust + app-replay | open |
 | 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | open |
 | 8 | `listener/reality/` | 102 | 58 | 0 (0) | native-rust + app-replay | open |

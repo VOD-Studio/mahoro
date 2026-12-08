@@ -212,11 +212,63 @@ sub-rules:
     print(f"{binary}: TPROXY TCP, UDP source addresses, DSCP, session reuse and reload passed", flush=True)
 
 
+def exercise_default(binary, ports, env):
+    ctl, mixed, port, occupied, replacement = free_ports(5)
+    base = f"""mixed-port: {mixed}
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: warning
+find-process-mode: off
+ipv6: true
+rules: ["IN-NAME,DEFAULT-TPROXY,DIRECT", "MATCH,REJECT"]
+"""
+
+    def target(protocol, version):
+        return ORIGIN_ADDRS[version == 6], ports[f"{protocol}{version}"]
+
+    config = base + f"tproxy-port: {port}\n"
+    with daemon(str(binary), config, ctl, mixed, env=env) as home, ExitStack() as clients:
+        tunnel["check_config"](str(binary), home, config, env=env)
+        assert request(ctl, "GET", "/configs")[2]["tproxy-port"] == port
+        for version in (4, 6):
+            tcp = clients.enter_context(intercepted("tcp", version, target("tcp", version), port))
+            tcp_echo(tcp, bytes([version]), b"default transparent TCP")
+            check_route(ctl, tcp, target("tcp", version), port, "tcp", "DEFAULT-TPROXY", "DIRECT", "InName")
+            udp = clients.enter_context(intercepted("udp", version, target("udp", version), port))
+            udp_echo(udp, target("udp", version), version, b"default transparent UDP")
+            check_route(ctl, udp, target("udp", version), port, "udp", "DEFAULT-TPROXY", "DIRECT", "InName")
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
+            holder.bind((LOOPBACK, occupied))
+            patch = request(ctl, "PATCH", "/configs", {"tproxy-port": occupied})
+            assert patch[0] == 204, patch
+            closed(port)
+            with intercepted("tcp", 4, target("tcp", 4), occupied) as client:
+                tcp_echo(client, b"\x04", b"optional UDP bind failure leaves TCP working")
+
+        assert request(ctl, "PATCH", "/configs", {"tproxy-port": replacement})[0] == 204
+        closed(occupied)
+        tcp_echo(tcp, b"\x06", b"old TCP survives PATCH")
+        udp_echo(udp, target("udp", 6), 6, b"old UDP survives PATCH")
+        with intercepted("udp", 4, target("udp", 4), replacement) as client:
+            udp_echo(client, target("udp", 4), 4, b"replacement default UDP")
+            check_route(ctl, client, target("udp", 4), replacement, "udp", "DEFAULT-TPROXY", "DIRECT", "InName")
+        reload = request(ctl, "PUT", "/configs", {"payload": base + "tproxy-port: 0\n"})
+        assert reload[0] == 204 and request(ctl, "GET", "/configs")[2]["tproxy-port"] == replacement, reload
+        assert request(ctl, "PATCH", "/configs", {"tproxy-port": 0})[0] == 204
+        closed(replacement)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
+            available.bind((LOOPBACK, replacement))
+    print(f"{binary}: top-level tproxy-port TCP/UDP, optional UDP bind and PATCH passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
     parser.add_argument("--front-door", type=Path)
+    parser.add_argument("--top-level", action="store_true", help="exercise tproxy-port instead of named listeners")
     args = parser.parse_args()
     binaries = [args.original, args.build]
     if args.front_door:
@@ -225,7 +277,8 @@ def main():
         fallback = Path(directory) / "fallback.jsonl"
         for binary in binaries:
             env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
-            exercise(binary.resolve(), ports, env)
+            verify = exercise_default if args.top_level else exercise
+            verify(binary.resolve(), ports, env)
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
             redir["nft"]("flush chain inet mahoro_tproxy output\nflush chain inet mahoro_tproxy input_hook")
 

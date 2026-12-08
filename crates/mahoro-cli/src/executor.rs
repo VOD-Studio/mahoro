@@ -40,6 +40,7 @@ enum Inbound {
     Http,
     Socks,
     Mixed,
+    TProxy,
 }
 
 impl Inbound {
@@ -48,11 +49,19 @@ impl Inbound {
             Self::Http => "DEFAULT-HTTP",
             Self::Socks => "DEFAULT-SOCKS",
             Self::Mixed => "DEFAULT-MIXED",
+            Self::TProxy => "DEFAULT-TPROXY",
         }
     }
 
     fn serves_udp(self) -> bool {
-        matches!(self, Self::Socks | Self::Mixed)
+        matches!(self, Self::Socks | Self::Mixed | Self::TProxy)
+    }
+
+    fn socket_mode(self) -> ListenerSocket {
+        match self {
+            Self::TProxy => ListenerSocket::TProxy,
+            _ => ListenerSocket::Regular,
+        }
     }
 }
 
@@ -113,12 +122,12 @@ impl Live {
             let tcp = ListenerKey {
                 address,
                 transport: ListenerTransport::Tcp,
-                transparent: false,
+                mode: kind.socket_mode(),
             };
             let udp = ListenerKey {
                 address,
                 transport: ListenerTransport::Udp,
-                transparent: false,
+                mode: kind.socket_mode(),
             };
             std::iter::once(tcp).chain(kind.serves_udp().then_some(udp))
         })
@@ -143,6 +152,7 @@ async fn inbound_addresses(raw: &RawConfig) -> Result<BTreeMap<SocketAddr, Inbou
         (raw.port, Inbound::Http),
         (raw.socks_port, Inbound::Socks),
         (raw.mixed_port, Inbound::Mixed),
+        (raw.tproxy_port, Inbound::TProxy),
     ] {
         if port == 0 {
             continue;
@@ -178,10 +188,28 @@ enum ListenerTransport {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ListenerSocket {
+    Regular,
+    Redir,
+    TProxy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ListenerKey {
     address: SocketAddr,
     transport: ListenerTransport,
-    transparent: bool,
+    mode: ListenerSocket,
+}
+
+impl ListenerKey {
+    fn enable_tproxy(self) -> bool {
+        self.mode == ListenerSocket::TProxy
+            || (self.mode == ListenerSocket::Redir && self.transport == ListenerTransport::Udp)
+    }
+
+    fn optional_udp(self) -> bool {
+        self.enable_tproxy() && self.transport == ListenerTransport::Udp
+    }
 }
 
 impl std::fmt::Display for ListenerKey {
@@ -203,8 +231,13 @@ impl BoundListener {
         let address = key.address;
         let dual_stack = address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
         if key.transport == ListenerTransport::Tcp {
+            let options = if key.mode == ListenerSocket::Regular {
+                options
+            } else {
+                TcpListenOptions::default()
+            };
             let listener = bind_tcp_listener(address, dual_stack, mark, options)?;
-            if key.transparent {
+            if key.enable_tproxy() {
                 transparent::configure_listener(&SockRef::from(&listener), address.is_ipv6())?;
             }
             return Ok(Self::Tcp(listener));
@@ -224,7 +257,7 @@ impl BoundListener {
         #[cfg(not(target_os = "linux"))]
         let _ = mark;
         socket.bind(&address.into())?;
-        if key.transparent {
+        if key.enable_tproxy() {
             transparent::configure_listener(&socket, address.is_ipv6())?;
         }
         socket.set_nonblocking(true)?;
@@ -237,6 +270,16 @@ impl BoundListener {
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) -> JoinHandle<()> {
+        let target = match key.mode {
+            ListenerSocket::TProxy => Some(ForwardTarget::transparent(TunnelRoute {
+                name: Some(Inbound::TProxy.name().to_owned()),
+                ..TunnelRoute::default()
+            })),
+            _ => None,
+        };
+        if let Some(target) = target {
+            return self.spawn_forwarding(target, live, udp_sessions, key.to_string());
+        }
         match self {
             Self::Tcp(listener) => listener_task(listener, key.address, live),
             Self::Udp(socket) => {
@@ -261,6 +304,39 @@ impl BoundListener {
                 })
             }
         }
+    }
+
+    fn spawn_forwarding(
+        self,
+        target: ForwardTarget,
+        live: watch::Receiver<Arc<Live>>,
+        udp_sessions: &SocksUdpSessions,
+        label: String,
+    ) -> JoinHandle<()> {
+        let udp_sessions = udp_sessions.clone();
+        tokio::spawn(async move {
+            let result = match self {
+                BoundListener::Tcp(listener) => {
+                    tunnel_inbound::serve_tcp(listener, target, || {
+                        let live = live.borrow();
+                        (live.running.tunnel.clone(), live.running.raw.clone())
+                    })
+                    .await
+                }
+                BoundListener::Udp(socket) => {
+                    tunnel_inbound::serve_udp(
+                        socket,
+                        target,
+                        || live.borrow().running.tunnel.clone(),
+                        udp_sessions,
+                    )
+                    .await
+                }
+            };
+            if let Err(error) = result {
+                eprintln!("forwarding listener {label}: {error}");
+            }
+        })
     }
 }
 
@@ -304,6 +380,7 @@ fn listener_task(
                     Inbound::Mixed => {
                         handle_mixed_conn(stream, peer, local, kind.name(), auth, tunnel).await
                     }
+                    Inbound::TProxy => Ok(()),
                 };
                 if let Err(error) = result
                     && live.running.raw.log_level == mahoro_common::constant::LogLevel::Debug
@@ -340,15 +417,13 @@ enum TunnelDestination {
 
 impl TunnelBinding {
     async fn bind(&self, options: TcpListenOptions) -> io::Result<BoundListener> {
-        let (mark, options) = if matches!(self.destination, TunnelDestination::Fixed(_)) {
-            (self.routing_mark, options)
-        } else {
-            // REDIR and TPROXY use the reference listener's system socket defaults.
-            (0, TcpListenOptions::default())
-        };
         let mut key = resolve_listener_endpoint(&self.address, self.transport).await?;
-        key.transparent = matches!(self.destination, TunnelDestination::TProxy);
-        BoundListener::bind(key, mark, options)
+        key.mode = match self.destination {
+            TunnelDestination::Fixed(_) => ListenerSocket::Regular,
+            TunnelDestination::Redir => ListenerSocket::Redir,
+            TunnelDestination::TProxy => ListenerSocket::TProxy,
+        };
+        BoundListener::bind(key, self.routing_mark, options)
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
@@ -430,7 +505,7 @@ async fn resolve_listener_endpoint(
     Ok(ListenerKey {
         address,
         transport,
-        transparent: false,
+        mode: ListenerSocket::Regular,
     })
 }
 
@@ -591,32 +666,12 @@ impl TunnelListeners {
                     continue;
                 }
             };
-            let live = live.clone();
-            let udp_sessions = udp_sessions.clone();
-            let address = binding.address.clone();
-            let task = tokio::spawn(async move {
-                let result = match listener {
-                    BoundListener::Tcp(listener) => {
-                        tunnel_inbound::serve_tcp(listener, target, || {
-                            let live = live.borrow();
-                            (live.running.tunnel.clone(), live.running.raw.clone())
-                        })
-                        .await
-                    }
-                    BoundListener::Udp(socket) => {
-                        tunnel_inbound::serve_udp(
-                            socket,
-                            target,
-                            || live.borrow().running.tunnel.clone(),
-                            udp_sessions,
-                        )
-                        .await
-                    }
-                };
-                if let Err(error) = result {
-                    eprintln!("tunnel listener {address}: {error}");
-                }
-            });
+            let task = listener.spawn_forwarding(
+                target,
+                live.clone(),
+                udp_sessions,
+                binding.address.clone(),
+            );
             self.tasks.insert(binding, task);
         }
     }
@@ -665,7 +720,7 @@ impl DnsListeners {
             let key = ListenerKey {
                 address,
                 transport,
-                transparent: false,
+                mode: ListenerSocket::Regular,
             };
             let listener = match BoundListener::bind(
                 key,
@@ -758,9 +813,11 @@ impl Executor {
         let (sender, rx) = watch::channel(Arc::new(live));
         let mut pending = Vec::new();
         for key in sender.borrow().listener_keys() {
-            let listener = BoundListener::bind(key, 0, options)
-                .map_err(|err| format!("listen {key}: {err}"))?;
-            pending.push((key, listener));
+            match BoundListener::bind(key, 0, options) {
+                Ok(listener) => pending.push((key, listener)),
+                Err(error) if key.optional_udp() => eprintln!("listen {key}: {error}"),
+                Err(error) => return Err(format!("listen {key}: {error}")),
+            }
         }
         cache.set_fakeip_ranges(
             sender
@@ -823,7 +880,8 @@ impl Executor {
                     return Err("Body invalid".to_owned());
                 }
                 if patch.redir_port.is_some_and(|port| port != 0)
-                    || patch.tproxy_port.is_some_and(|port| port != 0)
+                    || (!cfg!(any(target_os = "linux", target_os = "android"))
+                        && patch.tproxy_port.is_some_and(|port| port != 0))
                     || patch.ss_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.vmess_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.tun.as_ref().is_some_and(|v| v["enable"] == true)
@@ -1039,7 +1097,9 @@ impl Executor {
                     !keys.contains(old)
                         && old.transport == key.transport
                         && old.address.port() == key.address.port()
-                        && (old.address.ip().is_unspecified() || key.address.ip().is_unspecified())
+                        && (old.address == key.address
+                            || old.address.ip().is_unspecified()
+                            || key.address.ip().is_unspecified())
                 })
                 .copied()
                 .collect();
@@ -1052,6 +1112,7 @@ impl Executor {
             }
             match BoundListener::bind(key, 0, options) {
                 Ok(listener) => pending.push((key, listener)),
+                Err(error) if key.optional_udp() => eprintln!("listen {key}: {error}"),
                 Err(error) => {
                     drop(pending);
                     for (old, options) in stopped {
@@ -1217,12 +1278,11 @@ pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, Stri
 pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
     let raw = &config.raw;
     if !cfg!(any(target_os = "linux", target_os = "android"))
-        && !config.named_transparent.is_empty()
+        && (raw.tproxy_port != 0 || !config.named_transparent.is_empty())
     {
-        return Err("named transparent listeners are unavailable on this platform".to_owned());
+        return Err("transparent listeners are unavailable on this platform".to_owned());
     }
     if raw.redir_port != 0
-        || raw.tproxy_port != 0
         || raw.tun.enable
         || raw.tuic_server.enable
         || !raw.ss_config.is_empty()
