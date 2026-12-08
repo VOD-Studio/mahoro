@@ -321,13 +321,7 @@ pub async fn server_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     let client_only_userpass = nmethods == 1 && methods[0] == 0x02;
 
     if require_auth || client_only_userpass {
-        if !methods.contains(&0x02) {
-            let _ = io.write_all(&[VERSION, 0xff]).await;
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "SOCKS5 client does not support username/password auth",
-            ));
-        }
+        // Match mihomo by selecting password authentication when the listener requires it.
         io.write_all(&[VERSION, 0x02]).await?;
 
         let mut hdr = [0u8; 2];

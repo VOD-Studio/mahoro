@@ -30,8 +30,8 @@ def greeting(stream, *methods):
     return read(stream, 2)
 
 
-def authenticate(stream, user, password):
-    assert greeting(stream, 0, 2) == b"\x05\x02"
+def authenticate(stream, user, password, methods=(0, 2)):
+    assert greeting(stream, *methods) == b"\x05\x02"
     stream.sendall(bytes((1, len(user))) + user + bytes((len(password),)) + password)
     return read(stream, 2)
 
@@ -103,9 +103,11 @@ sub-rules:
         expect_route(ctl, existing, "tcp", "Local", first, "Socks5", "local", "ByRule", "InUser", "selected")
 
         with connect(second, "127.0.0.3") as stream:
-            assert greeting(stream, 0, 2) == b"\x05\x02"
+            assert authenticate(stream, b"local", b"before", methods=(0,)) == b"\x01\x00"
+            command(stream, target_tcp)
+            tcp_echo(stream, b"T", b"server selected configured authentication")
         with connect(second) as stream:
-            assert authenticate(stream, b"global", b"secret") == b"\x01\x01"
+            assert authenticate(stream, b"global", b"secret", methods=(0,)) == b"\x01\x01"
         with connect(inherited, "127.0.0.2") as stream:
             try:
                 stream.sendall(b"\x05\x01\x00")
