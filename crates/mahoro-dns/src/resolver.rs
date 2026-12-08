@@ -32,11 +32,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
-use crate::doq::{DoqPool, DoqSecurity, DoqTarget, direct_endpoint};
+use crate::doq::{DoqPool, DoqSecurity, DoqTarget};
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
+use crate::quic_socket::{direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
 use crate::upstream::{DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use crate::wire_cache::WireCache;
@@ -1483,15 +1484,11 @@ async fn exchange_doq<F>(
 where
     F: Future<Output = Result<SocketAddr, DnsError>> + Send,
 {
-    if server.tag.is_some() {
-        return Err(DnsError::ResolveFailed(
-            "DoQ routing requires a QUIC datagram socket".into(),
-        ));
-    }
     let target = DoqTarget {
         host: server.host.clone(),
         port: server.port,
         security: server.doq_security.clone(),
+        route: server.tag.clone(),
     };
     options
         .bootstrap
@@ -1501,6 +1498,14 @@ where
             if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed)
             {
                 return Err(DnsError::ResolveFailed("DoQ upstream requires IPv6".into()));
+            }
+            if let Some(route) = &server.tag {
+                let router = options.router.as_ref().ok_or_else(|| {
+                    DnsError::ResolveFailed(format!("DoQ route {route} has no router"))
+                })?;
+                let socket = router.connect_datagram(route, &server.host, addr).await?;
+                let peer = socket.peer();
+                return Ok((routed_endpoint(socket)?, peer));
             }
             Ok((direct_endpoint(&options.dialer, addr)?, addr))
         })

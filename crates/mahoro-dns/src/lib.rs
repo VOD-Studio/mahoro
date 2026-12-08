@@ -5,6 +5,7 @@ pub mod fakeip;
 pub mod fallback;
 pub mod hosts;
 pub mod policy;
+mod quic_socket;
 pub mod resolver;
 pub mod server;
 mod system;

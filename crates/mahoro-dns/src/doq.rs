@@ -3,16 +3,15 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
-use mahoro_net::dialer::Dialer;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, EndpointConfig, TokioRuntime};
+use quinn::{ClientConfig, Connection, ConnectionError, Endpoint};
 use tokio::io::AsyncReadExt;
 
 use crate::resolver::DnsError;
@@ -22,6 +21,7 @@ pub(crate) struct DoqTarget {
     pub host: String,
     pub port: u16,
     pub security: DoqSecurity,
+    pub route: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
@@ -196,20 +196,6 @@ fn retry_connection(error: ConnectionError) -> bool {
         ConnectionError::TransportError(error) => error.code == quinn::TransportErrorCode::NO_ERROR,
         _ => false,
     }
-}
-
-pub(crate) fn direct_endpoint(dialer: &Dialer, addr: SocketAddr) -> Result<Endpoint, DnsError> {
-    let bind = match addr {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
-    let socket = dialer.bind_udp(bind, None)?.into_std()?;
-    Ok(Endpoint::new(
-        EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )?)
 }
 
 fn dns_failure(error: impl Display) -> DnsError {

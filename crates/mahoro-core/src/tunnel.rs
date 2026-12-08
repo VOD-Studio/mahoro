@@ -18,10 +18,12 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
 use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, ResolverConfig};
-use mahoro_dns::upstream::{DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
+use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
-use mahoro_outbound::adapter::{BoxFuture, DialContext, ProxyAdapter, ProxyInfo, ProxyType};
+use mahoro_outbound::adapter::{
+    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
+};
 use mahoro_outbound::group::build_proxy_groups_with_providers;
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
 use mahoro_outbound::provider::ProxySource;
@@ -1012,27 +1014,47 @@ impl UpstreamRouter for DnsRoute {
         })
     }
 
-    fn exchange_datagram<'a>(
+    fn connect_datagram<'a>(
         &'a self,
         route: &'a str,
         host: &'a str,
         addr: SocketAddr,
-        query: &'a [u8],
-    ) -> DnsIo<'a, Vec<u8>> {
+    ) -> DnsIo<'a, Box<dyn DnsDatagram>> {
         Box::pin(async move {
             let tunnel = self.tunnel()?;
             let mut metadata = Self::metadata(host, addr.port(), Some(addr.ip()), Network::Udp);
             let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
             let datagram = proxy.dial_datagram(&metadata, &context).await?;
-            let destination = datagram.destination;
+            let peer = datagram.destination;
             let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
-            socket.send_to(query, destination).await?;
-            let mut buffer = vec![0; 4096];
+            Ok(Box::new(DnsRouteDatagram { socket, peer }) as Box<dyn DnsDatagram>)
+        })
+    }
+}
+
+struct DnsRouteDatagram {
+    socket: Box<dyn DatagramSocket>,
+    peer: SocketAddr,
+}
+
+impl DnsDatagram for DnsRouteDatagram {
+    fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    fn send<'a>(&'a self, packet: &'a [u8]) -> DnsIo<'a, ()> {
+        Box::pin(async move {
+            self.socket.send_to(packet, self.peer).await?;
+            Ok(())
+        })
+    }
+
+    fn recv<'a>(&'a self, packet: &'a mut [u8]) -> DnsIo<'a, usize> {
+        Box::pin(async move {
             loop {
-                let (length, peer) = socket.recv_from(&mut buffer).await?;
-                if peer == destination {
-                    buffer.truncate(length);
-                    return Ok(buffer);
+                let (size, peer) = self.socket.recv_from(packet).await?;
+                if peer == self.peer {
+                    return Ok(size);
                 }
             }
         })
