@@ -20,7 +20,7 @@ use mahoro_dns::hosts::HostsTable;
 use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
-use mahoro_outbound::adapter::{DialContext, ProxyAdapter, ProxyInfo, ProxyType};
+use mahoro_outbound::adapter::{BoxFuture, DialContext, ProxyAdapter, ProxyInfo, ProxyType};
 use mahoro_outbound::group::build_proxy_groups_with_providers;
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
 use mahoro_outbound::provider::ProxySource;
@@ -80,8 +80,8 @@ pub struct Tunnel {
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
-    rule_provider_tasks: Mutex<tokio::task::JoinSet<()>>,
-    rule_provider_http: HttpSettings,
+    provider_tasks: Mutex<tokio::task::JoinSet<()>>,
+    provider_http: HttpSettings,
     proxy_providers: ProxyProviders,
     proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     resolver: Arc<DnsResolver>,
@@ -124,8 +124,8 @@ impl Tunnel {
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
-            rule_provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
-            rule_provider_http: HttpSettings::default(),
+            provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            provider_http: HttpSettings::default(),
             proxy_providers: ProxyProviders::new(),
             proxies: RwLock::new(proxies),
             resolver,
@@ -278,7 +278,7 @@ impl Tunnel {
         }
         let resolver = Arc::new(DnsResolver::new(dns));
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
-        tunnel.rule_provider_http = HttpSettings::from(raw);
+        tunnel.provider_http = HttpSettings::from(raw);
         for (name, definition) in &raw.rule_providers {
             let provider = RuleProvider::from_config(name, definition, home)
                 .map_err(|error| format!("rule provider {name}: {error}"))?;
@@ -377,7 +377,7 @@ impl Tunnel {
     }
 
     pub async fn refresh_proxy_provider(&self, provider: &ProxyProvider) -> Result<(), String> {
-        provider.refresh().await
+        provider.refresh(self, &self.provider_http).await
     }
 
     pub async fn initialize_providers(self: &Arc<Self>) {
@@ -394,7 +394,7 @@ impl Tunnel {
         for provider in self.proxy_providers.values() {
             let provider = provider.clone();
             loading.spawn(async move {
-                if let Err(error) = provider.initialize().await {
+                if let Err(error) = provider.initialize_local().await {
                     eprintln!("initialize proxy provider {}: {error}", provider.name());
                 }
             });
@@ -402,6 +402,33 @@ impl Tunnel {
         while let Some(result) = loading.join_next().await {
             if let Err(error) = result {
                 eprintln!("initialize proxy provider task: {error}");
+            }
+        }
+        for provider in self.proxy_providers.values() {
+            let provider = provider.clone();
+            let tunnel = self.clone();
+            loading.spawn(async move {
+                if let Err(error) = provider
+                    .initialize_http(&tunnel, &tunnel.provider_http)
+                    .await
+                {
+                    eprintln!("initialize proxy provider {}: {error}", provider.name());
+                }
+            });
+        }
+        while let Some(result) = loading.join_next().await {
+            if let Err(error) = result {
+                eprintln!("initialize HTTP proxy provider task: {error}");
+            }
+        }
+        for (name, provider) in &self.proxy_providers {
+            if let Some(schedule) = provider.refresh_schedule() {
+                self.schedule_provider_refresh(
+                    provider,
+                    schedule,
+                    format!("proxy provider {name}"),
+                    |tunnel, provider| Box::pin(tunnel.refresh_proxy_provider(provider)),
+                );
             }
         }
         self.initialize_rule_providers().await;
@@ -413,7 +440,7 @@ impl Tunnel {
     }
 
     pub async fn refresh_rule_provider(&self, provider: &RuleProvider) -> Result<(), String> {
-        provider.update(self, &self.rule_provider_http).await
+        provider.update(self, &self.provider_http).await
     }
 
     async fn initialize_rule_providers(self: &Arc<Self>) {
@@ -432,10 +459,7 @@ impl Tunnel {
             let name = name.clone();
             let tunnel = self.clone();
             loading.spawn(async move {
-                if let Err(error) = provider
-                    .initialize(&tunnel, &tunnel.rule_provider_http)
-                    .await
-                {
+                if let Err(error) = provider.initialize(&tunnel, &tunnel.provider_http).await {
                     eprintln!("initialize rule provider {name}: {error}");
                 }
             });
@@ -446,19 +470,31 @@ impl Tunnel {
             }
         }
 
-        let mut tasks = self
-            .rule_provider_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, provider) in &self.rule_providers {
-            let Some(interval) = provider.refresh_interval() else {
-                continue;
-            };
-            let mut delay = provider.initial_refresh_delay(interval);
-            let provider = Arc::downgrade(provider);
-            let tunnel = Arc::downgrade(self);
-            let name = name.clone();
-            tasks.spawn(async move {
+            if let Some(schedule) = provider.refresh_schedule() {
+                self.schedule_provider_refresh(
+                    provider,
+                    schedule,
+                    format!("rule provider {name}"),
+                    |tunnel, provider| Box::pin(tunnel.refresh_rule_provider(provider)),
+                );
+            }
+        }
+    }
+
+    fn schedule_provider_refresh<P: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        provider: &Arc<P>,
+        (interval, mut delay): (Duration, Duration),
+        label: String,
+        update: impl for<'a> Fn(&'a Tunnel, &'a P) -> BoxFuture<'a, Result<(), String>> + Send + 'static,
+    ) {
+        let tunnel = Arc::downgrade(self);
+        let provider = Arc::downgrade(provider);
+        self.provider_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawn(async move {
                 let min_backoff = interval.min(Duration::from_secs(10));
                 let mut backoff = min_backoff;
                 loop {
@@ -467,20 +503,19 @@ impl Tunnel {
                     else {
                         break;
                     };
-                    match tunnel.refresh_rule_provider(&provider).await {
+                    match update(&tunnel, &provider).await {
                         Ok(()) => {
                             delay = interval;
                             backoff = min_backoff;
                         }
                         Err(error) => {
-                            eprintln!("update rule provider {name}: {error}");
+                            eprintln!("update {label}: {error}");
                             delay = backoff;
                             backoff = backoff.saturating_mul(2).min(interval);
                         }
                     }
                 }
             });
-        }
     }
 
     pub fn stop_provider_updates(&self) {
@@ -492,7 +527,7 @@ impl Tunnel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.rule_provider_tasks
+        self.provider_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .abort_all();

@@ -19,10 +19,12 @@ use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
 use mahoro_outbound::outbound::parse_proxy;
 use mahoro_outbound::provider::{NameFilters, ProxySnapshot, ProxySource, parse_expected_status};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
+use crate::tunnel::Tunnel;
 
 type Definition = IndexMap<String, DynValue>;
 
@@ -43,13 +45,50 @@ enum Source {
         file: ResourceFile,
         parser: Arc<ProxyParser>,
     },
+    Http {
+        resource: Box<HttpResource>,
+        parser: Arc<ProxyParser>,
+    },
 }
 
 #[derive(Clone)]
 pub struct ProxyProviderSnapshot {
     pub proxies: ProxySnapshot,
     pub updated_at: DateTime<FixedOffset>,
+    pub subscription_info: Option<SubscriptionInfo>,
     hash: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SubscriptionInfo {
+    pub upload: i64,
+    pub download: i64,
+    pub total: i64,
+    pub expire: i64,
+}
+
+impl SubscriptionInfo {
+    fn parse(header: &str) -> Self {
+        let mut info = Self::default();
+        let header = header.to_ascii_lowercase().replace(' ', "");
+        for (field, value) in header.split(';').filter_map(|field| field.split_once('=')) {
+            let parsed = value
+                .parse::<i64>()
+                .ok()
+                .or_else(|| value.parse::<f64>().ok().map(|value| value as i64));
+            if let Some(value) = parsed {
+                match field {
+                    "upload" => info.upload = value,
+                    "download" => info.download = value,
+                    "total" => info.total = value,
+                    "expire" => info.expire = value,
+                    _ => {}
+                }
+            }
+        }
+        info
+    }
 }
 
 struct HealthSettings {
@@ -100,20 +139,25 @@ impl ProxyProvider {
                 parser.nodes(name, &payload)?,
                 Local::now().fixed_offset(),
             ),
-            "file" => {
+            "file" | "http" => {
                 let proxies = if payload.is_empty() {
                     ProxySnapshot::default()
                 } else {
                     parser.nodes(name, &payload)?
                 };
-                (
+                let parser = Arc::new(parser);
+                let source = if vehicle == "file" {
                     Source::File {
                         file: ResourceFile::new(home, Path::new(&string(&decoder, "path")?))?,
-                        parser: Arc::new(parser),
-                    },
-                    proxies,
-                    zero_time(),
-                )
+                        parser,
+                    }
+                } else {
+                    Source::Http {
+                        resource: Box::new(HttpResource::from_config(&decoder, home, "proxies")?),
+                        parser,
+                    }
+                };
+                (source, proxies, zero_time())
             }
             _ => return Err(format!("unsupport vehicle type: {vehicle}")),
         };
@@ -124,6 +168,7 @@ impl ProxyProvider {
                 proxies,
                 updated_at,
                 hash: None,
+                subscription_info: None,
             }),
             resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings::parse(decoder.get("health-check"))?,
@@ -139,6 +184,7 @@ impl ProxyProvider {
                 proxies: group.proxies,
                 updated_at: zero_time(),
                 hash: None,
+                subscription_info: None,
             }),
             resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings {
@@ -158,6 +204,7 @@ impl ProxyProvider {
             Source::Inline => "Inline",
             Source::Compatible => "Compatible",
             Source::File { .. } => "File",
+            Source::Http { .. } => "HTTP",
         }
     }
 
@@ -190,20 +237,112 @@ impl ProxyProvider {
         &self.health.url
     }
 
-    pub(crate) async fn refresh(&self) -> Result<(), String> {
+    pub(crate) async fn refresh(
+        &self,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+    ) -> Result<(), String> {
+        if let Source::Http { resource, parser } = &self.source {
+            let _update = self.resource_lock.lock().await;
+            return self.fetch(resource, parser, tunnel, settings).await;
+        }
+        self.refresh_local().await
+    }
+
+    async fn refresh_local(&self) -> Result<(), String> {
         match &self.source {
             Source::Inline => self.set_updated_at(Local::now().fixed_offset()),
-            Source::Compatible => {}
             Source::File { file, parser } => self.load_file(file, parser, false).await?,
+            Source::Compatible | Source::Http { .. } => {}
         }
         Ok(())
     }
 
-    pub(crate) async fn initialize(&self) -> Result<(), String> {
-        if let Source::File { file, parser } = &self.source {
-            self.load_file(file, parser, true).await?;
+    pub(crate) async fn initialize_local(&self) -> Result<(), String> {
+        match &self.source {
+            Source::File { file, parser } => self.load_file(file, parser, true).await,
+            Source::Http { resource, parser } => {
+                let _ = self.load_file(&resource.file, parser, true).await;
+                Ok(())
+            }
+            Source::Inline | Source::Compatible => Ok(()),
+        }
+    }
+
+    pub(crate) async fn initialize_http(
+        &self,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+    ) -> Result<(), String> {
+        let Source::Http { resource, parser } = &self.source else {
+            return Ok(());
+        };
+        let _update = self.resource_lock.lock().await;
+        if self.snapshot().hash.is_none() {
+            self.fetch(resource, parser, tunnel, settings).await?;
+        }
+        if let Some(header) = tunnel
+            .cache()
+            .and_then(|cache| cache.get_subscription_info(&self.name).ok().flatten())
+        {
+            self.set_subscription_info(&header);
         }
         Ok(())
+    }
+
+    pub(crate) fn refresh_schedule(&self) -> Option<(Duration, Duration)> {
+        let Source::Http { resource, .. } = &self.source else {
+            return None;
+        };
+        let state = self.snapshot();
+        resource.refresh_schedule(state.hash.map(|_| state.updated_at))
+    }
+
+    async fn fetch(
+        &self,
+        resource: &HttpResource,
+        parser: &Arc<ProxyParser>,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+    ) -> Result<(), String> {
+        let name = self.name.clone();
+        let parser = parser.clone();
+        let content = resource
+            .refresh(
+                tunnel,
+                settings,
+                self.snapshot().hash,
+                move |bytes| parser.decode(&name, bytes),
+                |headers| {
+                    let header = headers
+                        .get("subscription-userinfo")
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| !value.is_empty());
+                    if let Some(header) = header {
+                        if let Some(cache) = tunnel.cache()
+                            && let Err(error) = cache.set_subscription_info(&self.name, header)
+                        {
+                            eprintln!("cache subscription info for {}: {error}", self.name);
+                        }
+                        self.set_subscription_info(header);
+                    }
+                },
+            )
+            .await?;
+        let updated_at = Local::now().fixed_offset();
+        if let Some((proxies, hash)) = content {
+            self.replace(proxies, hash, updated_at);
+        } else {
+            self.set_updated_at(updated_at);
+        }
+        Ok(())
+    }
+
+    fn set_subscription_info(&self, header: &str) {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subscription_info = Some(SubscriptionInfo::parse(header));
     }
 
     fn set_updated_at(&self, stamp: DateTime<FixedOffset>) {
@@ -229,7 +368,7 @@ impl ProxyProvider {
             let hash: [u8; 32] = Sha256::digest(&bytes).into();
             let proxies = (Some(hash) != previous)
                 .then(|| parser.decode(&name, &bytes))
-                .transpose()?;
+                .transpose();
             Ok::<_, String>((proxies, hash, modified))
         })
         .await
@@ -242,7 +381,10 @@ impl ProxyProvider {
             Local::now()
         }
         .fixed_offset();
-        if let Some(proxies) = proxies {
+        if initial && proxies.is_err() {
+            self.set_updated_at(updated_at);
+        }
+        if let Some(proxies) = proxies? {
             self.replace(proxies, hash, updated_at);
         } else {
             self.set_updated_at(updated_at);
@@ -251,14 +393,13 @@ impl ProxyProvider {
     }
 
     fn replace(&self, proxies: ProxySnapshot, hash: [u8; 32], updated_at: DateTime<FixedOffset>) {
-        *self
+        let mut state = self
             .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ProxyProviderSnapshot {
-            proxies,
-            updated_at,
-            hash: Some(hash),
-        };
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.proxies = proxies;
+        state.hash = Some(hash);
+        state.updated_at = updated_at;
     }
 
     pub async fn health_check(&self, context: &DialContext) {
@@ -302,7 +443,7 @@ impl WatchedProvider for ProxyProvider {
     }
 
     fn update_file(&self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(self.refresh())
+        Box::pin(self.refresh_local())
     }
 }
 

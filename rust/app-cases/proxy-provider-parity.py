@@ -2,10 +2,17 @@
 """Compare proxy provider controller responses and actual routed connections."""
 
 import argparse
+from contextlib import contextmanager
 import datetime
+import gzip
+import hashlib
+import http.server
 from pathlib import Path
 import runpy
 import socketserver
+import ssl
+import subprocess
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -239,13 +246,178 @@ rules: ["MATCH,picked"]
         return cases
 
 
+class SubscriptionFeed(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        conditional = self.headers.get("If-None-Match")
+        self.server.requests.append((self.path, conditional, self.headers.get("User-Agent"), self.headers.get_all("X-Feed")))
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/nodes")
+            self.end_headers()
+            return
+        status, etag, body, info = self.server.responses[self.path]
+        if etag is not None and conditional == etag:
+            status, body = 304, b""
+        self.send_response(status)
+        if etag is not None:
+            self.send_header("ETag", etag)
+        if info is not None:
+            self.send_header("Subscription-Userinfo", info)
+        if status == 200 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body)
+            self.send_header("Content-Encoding", "gzip")
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+@contextmanager
+def https_feed():
+    with tempfile.TemporaryDirectory(prefix="mahoro-subscription-tls-") as temp:
+        key = Path(temp, "key.pem")
+        cert = Path(temp, "cert.pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=Mahoro Subscription Fixture", "-addext", f"subjectAltName=IP:{LOOPBACK}",
+             "-addext", "basicConstraints=critical,CA:FALSE",
+             "-keyout", str(key), "-out", str(cert)],
+            check=True, capture_output=True,
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        yield server, cert.read_text()
+
+
+def http_providers(binary):
+    ctl, mixed = free_ports(2)
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
+    server.requests = []
+    cases = {}
+    with (
+        serving(server) as upstream,
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks,
+        https_feed() as (secure, certificate),
+        serving(secure) as tls_port,
+    ):
+        first = nodes_yaml(socks, "remote-a")
+        second = nodes_yaml(socks, "remote-b", "remote-c")
+        info = "UpLoad = 17; download=20.9; TOTAL=5e3; expire=1893456000"
+        initial_info = {"Upload": 17, "Download": 20, "Total": 5000, "Expire": 1893456000}
+        server.responses = {
+            "/nodes": (200, '"one"', first, info),
+            "/periodic": (200, None, nodes_yaml(socks, "old"), None),
+            "/warm": (503, None, b"", None),
+        }
+        secure.requests = []
+        secure.responses = {"/secure": (200, None, nodes_yaml(socks, "encrypted-transport"), None)}
+        url = f"http://{LOOPBACK}:{upstream}"
+        ca = "\n".join("      " + line for line in certificate.splitlines())
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+etag-support: true
+global-ua: proxy-provider-parity/1
+tls:
+  custom-certifactes:
+    - |
+{ca}
+proxy-providers:
+  remote:
+    type: http
+    url: "{url}/redirect"
+    proxy: DIRECT
+    header:
+      X-Feed: [first, second]
+  periodic:
+    type: http
+    url: "{url}/periodic"
+    proxy: DIRECT
+    interval: 1
+  warm:
+    type: http
+    url: "{url}/warm"
+    path: nodes/warm.yaml
+  secure:
+    type: http
+    url: "https://{LOOPBACK}:{tls_port}/secure"
+    proxy: DIRECT
+proxy-groups:
+  - {{name: remote-group, type: select, use: [remote]}}
+rules: ["MATCH,remote-group"]
+"""
+        provider = "/providers/proxies/remote"
+        with daemon(binary, config, ctl, mixed, {"nodes/warm.yaml": nodes_yaml(socks, "cached")}) as home:
+            def snapshot(label, name, names):
+                path = f"/providers/proxies/{name}"
+                status, headers, value = wait_until(
+                    lambda: request(ctl, "GET", path),
+                    lambda result: result[0] == 200 and [proxy["name"] for proxy in result[2]["proxies"]] == names,
+                    f"{name} did not load {names}",
+                )
+                normalize_provider(value)
+                cases[label] = status, headers, value
+                return value
+
+            remote = snapshot("cold HTTP", "remote", ["remote-a"])
+            assert remote["subscriptionInfo"] == initial_info
+            snapshot("cold HTTPS", "secure", ["encrypted-transport"])
+            snapshot("warm load", "warm", ["cached"])
+            snapshot("periodic initial load", "periodic", ["old"])
+            assert not any(path == "/warm" for path, *_ in server.requests)
+            assert secure.requests[0][0] == "/secure"
+            agent = "proxy-provider-parity/1"
+            headers = ["first", "second"]
+            assert ("/nodes", None, agent, headers) in server.requests
+            key = hashlib.md5(f"{url}/redirect".encode(), usedforsecurity=False).hexdigest()
+            cache = home / "proxies" / key
+            assert cache.read_bytes() == first
+
+            cases["conditional update"] = request(ctl, "PUT", provider)
+            assert cases["conditional update"][0] == 204
+            assert ("/nodes", '"one"', agent, headers) in server.requests
+            assert cache.read_bytes() == first
+            server.responses["/nodes"] = (200, '"two"', second, "download=99")
+            cases["changed update"] = request(ctl, "PUT", provider)
+            assert cases["changed update"][0] == 204 and cache.read_bytes() == second
+            current = snapshot("changed HTTP snapshot", "remote", ["remote-b", "remote-c"])
+            assert current["subscriptionInfo"] == {"Upload": 0, "Download": 99, "Total": 0, "Expire": 0}
+            cases["group after HTTP update"] = request(ctl, "GET", "/proxies/remote-group")
+            group = cases["group after HTTP update"][2]
+            normalize_proxy(group)
+            assert group["all"] == ["remote-b", "remote-c"]
+
+            server.responses["/nodes"] = (503, None, b"", None)
+            cases["status failure"] = request(ctl, "PUT", provider)
+            assert cases["status failure"][0] == 503
+            server.responses["/nodes"] = (200, '"invalid"', b"non-proxy: true", None)
+            cases["payload failure"] = request(ctl, "PUT", provider)
+            assert cases["payload failure"][0] == 503 and cache.read_bytes() == second
+            snapshot("retained after failure", "remote", ["remote-b", "remote-c"])
+            server.responses["/periodic"] = (200, None, nodes_yaml(socks, "new"), None)
+            snapshot("interval update", "periodic", ["new"])
+
+            prior_hits = sum(path == "/nodes" for path, *_ in server.requests)
+            cases["reload with disk cache"] = request(ctl, "PUT", "/configs", body={"payload": config})
+            assert cases["reload with disk cache"][0] == 204
+            reloaded = snapshot("userinfo from disk cache", "remote", ["remote-b", "remote-c"])
+            assert reloaded["subscriptionInfo"] == current["subscriptionInfo"]
+            assert sum(path == "/nodes" for path, *_ in server.requests) == prior_hits
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file"))
+    parser.add_argument("--case", choices=("inline", "file", "http"))
     args = parser.parse_args()
-    cases = {"inline": inline, "file": file_providers}
+    cases = {"inline": inline, "file": file_providers, "http": http_providers}
     selected = (args.case,) if args.case else cases
     return bool(sum(compare(name, cases[name](args.original), cases[name](args.build), "Proxy providers") for name in selected))
 

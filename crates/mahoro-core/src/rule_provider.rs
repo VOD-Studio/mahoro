@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use chrono::{DateTime, FixedOffset, Local};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -14,8 +14,7 @@ use mahoro_rules::rule::RuleMatchHelper;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::cache::EtagWithHash;
-use crate::resource::http::{Fetch, HttpResource, HttpSettings};
+use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
 use mahoro_outbound::adapter::BoxFuture;
@@ -189,26 +188,15 @@ impl RuleProvider {
         }
     }
 
-    pub(crate) fn refresh_interval(&self) -> Option<Duration> {
-        match &self.source {
-            Source::Http(http) if !http.interval.is_zero() => Some(http.interval),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn initial_refresh_delay(&self, interval: Duration) -> Duration {
+    pub(crate) fn refresh_schedule(&self) -> Option<(Duration, Duration)> {
+        let Source::Http(http) = &self.source else {
+            return None;
+        };
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.hash.is_none() {
-            return interval.min(Duration::from_secs(10));
-        }
-        let elapsed = Local::now()
-            .signed_duration_since(state.updated_at)
-            .to_std()
-            .unwrap_or_default();
-        interval.saturating_sub(elapsed)
+        http.refresh_schedule(state.hash.map(|_| state.updated_at))
     }
 
     fn mark_updated(&self) {
@@ -229,42 +217,21 @@ impl RuleProvider {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .hash;
-        let stored = tunnel
-            .cache()
-            .filter(|_| settings.use_etag)
-            .and_then(|cache| cache.get_etag_with_hash(http.url()).ok().flatten());
-        let etag = stored
-            .as_ref()
-            .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
-            .map(|stored| stored.etag.as_str());
-
-        let output = http.fetch(tunnel, settings, etag).await?;
-        let Fetch::Content { bytes, etag } = output else {
-            let file = http.file.clone();
-            tokio::task::spawn_blocking(move || file.touch())
-                .await
-                .map_err(|error| error.to_string())?;
-            self.mark_updated();
-            return Ok(());
-        };
-        let file = http.file.clone();
         let behavior = self.behavior;
         let format = self.format;
-        let (rules, new_hash) = tokio::task::spawn_blocking(move || {
-            let new_hash = Sha256::digest(&bytes).into();
-            if Some(new_hash) == hash {
-                file.touch();
-                return Ok((None, new_hash));
-            }
-            let rules = ProviderRules::parse(&bytes, behavior, format)
-                .map_err(|error| error.to_string())?;
-            file.write(&bytes)?;
-            Ok::<_, String>((Some(rules), new_hash))
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        let content = http
+            .refresh(
+                tunnel,
+                settings,
+                hash,
+                move |bytes| {
+                    ProviderRules::parse(bytes, behavior, format).map_err(|error| error.to_string())
+                },
+                |_| {},
+            )
+            .await?;
 
-        if let Some(rules) = rules {
+        if let Some((rules, new_hash)) = content {
             *self
                 .state
                 .write()
@@ -275,16 +242,6 @@ impl RuleProvider {
             };
         } else {
             self.mark_updated();
-        }
-        if let Some(cache) = tunnel.cache().filter(|_| settings.use_etag) {
-            let value = EtagWithHash {
-                hash: new_hash,
-                etag,
-                updated_unix_secs: Utc::now().timestamp().max(0) as u64,
-            };
-            if let Err(error) = cache.set_etag_with_hash(http.url(), &value) {
-                eprintln!("cache validator for rule provider {}: {error}", self.name);
-            }
         }
         Ok(())
     }

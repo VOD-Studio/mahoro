@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -17,9 +18,11 @@ use mahoro_outbound::adapter::BoxedStream;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
+use sha2::Sha256;
 use url::Url;
 
 use super::ResourceFile;
+use crate::cache::EtagWithHash;
 use crate::config::RawConfig;
 use crate::tunnel::Tunnel;
 
@@ -51,11 +54,11 @@ pub(crate) struct HttpResource {
     proxy: String,
     headers: HeaderMap,
     pub(crate) file: ResourceFile,
-    pub(crate) interval: Duration,
+    interval: Duration,
     limit: Option<u64>,
 }
 
-pub(crate) enum Fetch {
+enum Fetch {
     Unchanged,
     Content { bytes: Vec<u8>, etag: String },
 }
@@ -126,22 +129,77 @@ impl HttpResource {
         })
     }
 
-    pub(crate) fn url(&self) -> &str {
-        &self.source_url
+    pub(crate) fn refresh_schedule(
+        &self,
+        updated_at: Option<DateTime<FixedOffset>>,
+    ) -> Option<(Duration, Duration)> {
+        if self.interval.is_zero() {
+            return None;
+        }
+        let delay = updated_at.map_or(self.interval.min(Duration::from_secs(10)), |updated_at| {
+            let elapsed = Local::now()
+                .signed_duration_since(updated_at)
+                .to_std()
+                .unwrap_or_default();
+            self.interval.saturating_sub(elapsed)
+        });
+        Some((self.interval, delay))
     }
 
-    pub(crate) async fn fetch(
+    pub(crate) async fn refresh<T: Send + 'static>(
         &self,
         tunnel: &Tunnel,
         settings: &HttpSettings,
-        etag: Option<&str>,
-    ) -> Result<Fetch, String> {
-        tokio::time::timeout(
+        hash: Option<[u8; 32]>,
+        parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
+        on_response: impl Fn(&HeaderMap) + Send + Sync,
+    ) -> Result<Option<(T, [u8; 32])>, String> {
+        let cache = tunnel.cache().filter(|_| settings.use_etag);
+        let stored =
+            cache.and_then(|cache| cache.get_etag_with_hash(&self.source_url).ok().flatten());
+        let etag = stored
+            .as_ref()
+            .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
+            .map(|stored| stored.etag.as_str());
+        let output = tokio::time::timeout(
             HTTP_TIMEOUT,
-            self.request(tunnel, &settings.agent, &settings.tls, etag),
+            self.request(tunnel, &settings.agent, &settings.tls, etag, &on_response),
         )
         .await
-        .map_err(|_| "context deadline exceeded".to_owned())?
+        .map_err(|_| "context deadline exceeded".to_owned())??;
+        let file = self.file.clone();
+        let Fetch::Content { bytes, etag } = output else {
+            tokio::task::spawn_blocking(move || file.touch())
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(None);
+        };
+        let (content, new_hash) = tokio::task::spawn_blocking(move || {
+            let new_hash = Sha256::digest(&bytes).into();
+            if Some(new_hash) == hash {
+                file.touch();
+                return Ok((None, new_hash));
+            }
+            let content = parse(&bytes)?;
+            file.write(&bytes)?;
+            Ok::<_, String>((Some(content), new_hash))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if let Some(cache) = cache {
+            let value = EtagWithHash {
+                hash: new_hash,
+                etag,
+                updated_unix_secs: Utc::now().timestamp().max(0) as u64,
+            };
+            if let Err(error) = cache.set_etag_with_hash(&self.source_url, &value) {
+                eprintln!(
+                    "cache provider validator for {}: {error}",
+                    self.file.path().display()
+                );
+            }
+        }
+        Ok(content.map(|content| (content, new_hash)))
     }
 
     async fn request(
@@ -150,6 +208,7 @@ impl HttpResource {
         agent: &str,
         tls: &TlsClientOptions,
         etag: Option<&str>,
+        on_response: &(impl Fn(&HeaderMap) + Sync),
     ) -> Result<Fetch, String> {
         let mut url = self.url.clone();
         let mut headers = self.headers.clone();
@@ -218,6 +277,7 @@ impl HttpResource {
                 url = next;
                 continue;
             }
+            on_response(response.headers());
             if status == StatusCode::NOT_MODIFIED && conditional.is_some() {
                 return Ok(Fetch::Unchanged);
             }

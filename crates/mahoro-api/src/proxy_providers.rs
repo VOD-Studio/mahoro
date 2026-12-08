@@ -103,7 +103,7 @@ fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Value {
         .iter()
         .map(|proxy| proxies::proxy_json(&config.raw, &**proxy))
         .collect();
-    json!({
+    let mut response = json!({
         "name": provider.name(),
         "type": "Proxy",
         "vehicleType": provider.vehicle_type(),
@@ -111,5 +111,9 @@ fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Value {
         "testUrl": provider.test_url(),
         "expectedStatus": provider.expected_status(),
         "updatedAt": snapshot.updated_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-    })
+    });
+    if let Some(info) = snapshot.subscription_info {
+        response["subscriptionInfo"] = json!(info);
+    }
+    response
 }
