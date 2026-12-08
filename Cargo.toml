@@ -1,5 +1,9 @@
 [workspace]
 resolver = "2"
+exclude = [
+    "rust/app",
+    "rust/units",
+]
 members = [
     "crates/mahoro-common",
     "crates/mahoro-crypto",

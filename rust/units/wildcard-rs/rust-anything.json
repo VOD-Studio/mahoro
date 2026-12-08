@@ -1,0 +1,41 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/run/media/xfy/Plextor512/Developer/mahoro/reference/mihomo",
+  "unit": "component/wildcard/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "wildcard-rs",
+  "exports": [
+    {
+      "name": "Match",
+      "file": "component/wildcard/wildcard.go",
+      "line": 16,
+      "params": [
+        {
+          "name": "pattern",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "s",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(bool)",
+      "prototype": "func Match(pattern, s string) bool"
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "end_state": "scaffold"
+}

@@ -1,0 +1,15 @@
+{
+  "unit": "component/wildcard/",
+  "files": 2,
+  "fingerprint": "89635fb3d11197f4",
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false
+  },
+  "cases": 272,
+  "cases_hash": "a188e994dcd187cb",
+  "generated": 272,
+  "dropped": 0,
+  "inapplicable": 0
+}

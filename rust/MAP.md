@@ -61,7 +61,7 @@
 | 0 | `component/age/` | 224 | 62 | 9 (2) | cgo-unit + wire | open |
 | 0 | `component/cidr/` | 136 | 59 | 2 (0) | native-rust + app-replay | open |
 | 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | open |
-| 0 | `component/wildcard/` | 58 | 100 | 1 (1) | cgo-unit + wire | open |
+| 0 | `component/wildcard/` | 58 | 100 | 1 (1) | cgo-unit + wire | done (gate pass, 272/272 exact) |
 | 0 | `constant/features/` | 86 | 83 | 1 (1) | cgo-unit + wire | open |
 | 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | open |
 | 1 | `common/xsync/` | 981 | 0 | 4 (0) | native-rust + app-replay | open |
