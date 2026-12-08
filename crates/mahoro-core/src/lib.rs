@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod rule_provider;
 pub mod stats;
 pub mod tunnel;
 

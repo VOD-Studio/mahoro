@@ -4,6 +4,7 @@ pub mod cidr;
 pub mod geodata;
 pub mod mmdb;
 pub mod mrs;
+pub mod provider;
 pub mod rule;
 pub mod strmatcher;
 pub mod trie;

@@ -1080,13 +1080,25 @@ impl Rule for RuleSetRefRule {
         RuleType::RuleSet
     }
 
-    fn matches(
-        &self,
-        _metadata: &mut Metadata,
-        _helper: &mut RuleMatchHelper<'_>,
-    ) -> (bool, String) {
-        // Bound to loaded RuleProvider instances during runtime execution (Phase 2).
-        (false, String::new())
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        let Some(match_rule_set) = helper.match_rule_set else {
+            return (false, String::new());
+        };
+        if self.is_source_ip {
+            metadata.swap_src_dst();
+        }
+        let matched = if self.is_source_ip || self.no_resolve {
+            let resolve = helper.resolve_ip.take();
+            let matched = match_rule_set(&self.provider_name, metadata, helper);
+            helper.resolve_ip = resolve;
+            matched
+        } else {
+            match_rule_set(&self.provider_name, metadata, helper)
+        };
+        if self.is_source_ip {
+            metadata.swap_src_dst();
+        }
+        (matched, self.adapter.clone())
     }
 
     fn adapter(&self) -> &str {

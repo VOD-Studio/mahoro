@@ -622,13 +622,25 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         }
     }
 
+    let check_rule_providers = |rule: &RuleRef, location: &str, index: usize, line: &str| {
+        for name in rule.provider_names() {
+            if !raw.rule_providers.contains_key(&name) {
+                return Err(ConfigError::Validation(format!(
+                    "{location}[{index}] [{line}] error: rule set [{name}] not found"
+                )));
+            }
+        }
+        Ok(())
+    };
+
     // Compile sub-rules first so top-level SUB-RULE entries can reference them.
     let mut sub_map: HashMap<String, Vec<RuleRef>> = HashMap::new();
     for (name, lines) in &raw.sub_rules {
         let mut parsed_chain = Vec::with_capacity(lines.len());
-        for line in lines {
+        for (index, line) in lines.iter().enumerate() {
             let rule = parse_rule_line(line, None)
                 .map_err(|e| ConfigError::Validation(format!("sub-rule [{name}] {line}: {e}")))?;
+            check_rule_providers(&rule, name, index, line)?;
             parsed_chain.push(rule);
         }
         sub_map.insert(name.clone(), parsed_chain);
@@ -637,7 +649,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
 
     // Compile & validate top-level rules.
     let mut rules = Vec::with_capacity(raw.rules.len());
-    for line in &raw.rules {
+    for (index, line) in raw.rules.iter().enumerate() {
         let rule = parse_rule_line(line, Some(Arc::clone(&sub_rules)))
             .map_err(|e| ConfigError::Validation(format!("rule [{line}]: {e}")))?;
         if rule.rule_type() == mahoro_common::constant::RuleType::SubRules {
@@ -653,6 +665,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                 rule.adapter()
             )));
         }
+        check_rule_providers(&rule, "rules", index, line)?;
         rules.push(rule);
     }
 

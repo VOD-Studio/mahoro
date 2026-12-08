@@ -37,6 +37,8 @@ impl fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
+pub type RuleSetMatcher<'a> = dyn Fn(&str, &mut Metadata, &mut RuleMatchHelper<'_>) -> bool + 'a;
+
 /// Optional callbacks invoked lazily by rules that need IP resolution, process lookup,
 /// or `PASS-RULE` inspection (mirroring `constant.RuleMatchHelper`).
 #[derive(Default)]
@@ -47,6 +49,7 @@ pub struct RuleMatchHelper<'a> {
     pub find_process: Option<&'a mut dyn FnMut(&mut Metadata)>,
     /// Returns `true` if `adapter_name` is a `PASS` proxy adapter.
     pub check_pass_rule: Option<&'a dyn Fn(&str) -> bool>,
+    pub match_rule_set: Option<&'a RuleSetMatcher<'a>>,
 }
 
 /// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).
@@ -129,6 +132,21 @@ impl RuleWrapper {
         self.miss_at.load(Ordering::Relaxed)
     }
 
+    /// Records one evaluation after all inputs needed by the rule are available.
+    pub fn record_match(&self, matched: bool) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if matched {
+            self.hit_at.fetch_max(now, Ordering::Relaxed);
+            self.hit_count.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.miss_at.fetch_max(now, Ordering::Relaxed);
+            self.miss_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Returns the wrapped [`RuleRef`].
     #[must_use]
     pub fn unwrap_inner(&self) -> &RuleRef {
@@ -146,17 +164,7 @@ impl Rule for RuleWrapper {
             return (false, String::new());
         }
         let (matched, adapter) = self.inner.matches(metadata, helper);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if matched {
-            self.hit_at.fetch_max(now, Ordering::Relaxed);
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.miss_at.fetch_max(now, Ordering::Relaxed);
-            self.miss_count.fetch_add(1, Ordering::Relaxed);
-        }
+        self.record_match(matched);
         (matched, adapter)
     }
 

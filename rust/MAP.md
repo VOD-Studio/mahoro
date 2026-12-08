@@ -83,7 +83,7 @@
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | open |
 | 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (all 21 rule types incl. fancy-regex) |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
-| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (MRSv1 codec + DumpMrs done & wired; dynamic HTTP fetcher in Phase 2) |
+| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | claimed for Phase 2 rule-provider runtime (2026-12-08) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
 | 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | done (65-key RawConfig + DefaultRawConfig + age + rules validator) |
 

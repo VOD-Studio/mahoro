@@ -287,10 +287,20 @@ impl DnsResolver {
 
     /// Resolves `host` to one or more IP addresses (`A`, and `AAAA` when `ipv6` is enabled).
     pub async fn resolve_ip(&self, host: &str) -> Result<ResolveResult, DnsError> {
-        self.resolve_ip_inner(host, 0).await
+        self.resolve_ip_inner(host, 0, true).await
     }
 
-    async fn resolve_ip_inner(&self, host: &str, depth: usize) -> Result<ResolveResult, DnsError> {
+    /// Resolves the destination for IP rules, bypassing synthetic FakeIP allocation.
+    pub async fn resolve_real_ip(&self, host: &str) -> Result<ResolveResult, DnsError> {
+        self.resolve_ip_inner(host, 0, false).await
+    }
+
+    async fn resolve_ip_inner(
+        &self,
+        host: &str,
+        depth: usize,
+        allow_fakeip: bool,
+    ) -> Result<ResolveResult, DnsError> {
         if depth > MAX_ALIAS_DEPTH {
             return Err(DnsError::ResolveFailed(format!(
                 "hosts alias loop detected for {host}"
@@ -336,12 +346,15 @@ impl DnsResolver {
                 });
             }
             if let Some(next_host) = alias {
-                return Box::pin(self.resolve_ip_inner(&next_host, depth + 1)).await;
+                return Box::pin(self.resolve_ip_inner(&next_host, depth + 1, allow_fakeip)).await;
             }
         }
 
         // 2. FakeIP mode short-circuit.
-        if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(&lowered) {
+        if allow_fakeip
+            && self.config.mode == DnsMode::FakeIp
+            && !self.config.fakeip_filter.should_skip(&lowered)
+        {
             let mut ips = Vec::new();
             if let Some(pool4) = &self.config.fakeip_v4 {
                 ips.push(pool4.lookup(&lowered));

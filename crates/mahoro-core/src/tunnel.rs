@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -29,6 +30,7 @@ use tokio::sync::Notify;
 
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
+use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
@@ -70,6 +72,7 @@ pub struct Tunnel {
     mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
+    rule_providers: RuleProviders,
     proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
@@ -108,6 +111,7 @@ impl Tunnel {
             mode: AtomicU8::new(mode_to_u8(mode)),
             sniffer_enabled: AtomicBool::new(false),
             rules: RwLock::new(Vec::new()),
+            rule_providers: RuleProviders::new(),
             proxies: RwLock::new(proxies),
             resolver,
             dialer: RwLock::new(dialer),
@@ -248,7 +252,14 @@ impl Tunnel {
                 .map_err(|error| error.to_string())?;
         }
         let resolver = Arc::new(DnsResolver::new(dns));
-        let tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
+        let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
+        for (name, definition) in &raw.rule_providers {
+            let provider = RuleProvider::from_config(name, definition)
+                .map_err(|error| format!("rule provider {name}: {error}"))?;
+            tunnel
+                .rule_providers
+                .insert(name.clone(), Arc::new(provider));
+        }
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
 
         // Parse proxies and proxy-groups
@@ -303,6 +314,11 @@ impl Tunnel {
             .dialer
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Self::dialer_for(raw);
+    }
+
+    #[must_use]
+    pub fn rule_providers(&self) -> &RuleProviders {
+        &self.rule_providers
     }
 
     /// Returns the active [`TunnelMode`].
@@ -467,43 +483,25 @@ impl Tunnel {
                 let rules_snapshot: Vec<Arc<RuleWrapper>> =
                     self.rules.read().map(|g| g.clone()).unwrap_or_default();
 
-                // Check if any IP-based rule might need DNS resolution; resolve once lazily if needed.
-                let needs_ip_resolution = metadata.dst_ip.is_none()
-                    && !metadata.host.is_empty()
-                    && rules_snapshot.iter().any(|r| {
-                        !r.is_disabled()
-                            && matches!(
-                                r.rule_type(),
-                                mahoro_common::constant::RuleType::IpCidr
-                                    | mahoro_common::constant::RuleType::IpSuffix
-                                    | mahoro_common::constant::RuleType::GeoIp
-                                    | mahoro_common::constant::RuleType::IpAsn
-                            )
-                    });
-
-                let mut resolved_ip: Option<std::net::IpAddr> = None;
-                if needs_ip_resolution
-                    && let Ok(res) = self.resolver.resolve_ip(&metadata.host).await
-                    && !res.from_fakeip
-                {
-                    resolved_ip = res.ips.first().copied();
-                }
-
-                let mut helper = RuleMatchHelper {
-                    resolve_ip: Some(&mut |m: &mut Metadata| {
-                        if m.dst_ip.is_none() {
-                            m.dst_ip = resolved_ip;
-                        }
-                    }),
-                    find_process: None,
-                    check_pass_rule: Some(&|name: &str| {
-                        self.get_proxy(name)
-                            .is_some_and(|p| p.proxy_type() == ProxyType::Pass)
-                    }),
-                };
-
+                let mut resolution = None;
                 for rw in &rules_snapshot {
-                    let (matched, adapter_name) = rw.matches(metadata, &mut helper);
+                    if rw.is_disabled() {
+                        continue;
+                    }
+                    let rule = rw.unwrap_inner();
+                    let (mut matched, mut adapter_name, resolve) =
+                        self.evaluate_rule(rule, metadata, resolution);
+                    if resolve {
+                        let ip = self
+                            .resolver
+                            .resolve_real_ip(&metadata.host)
+                            .await
+                            .ok()
+                            .and_then(|result| result.ips.first().copied());
+                        resolution = Some(ip);
+                        (matched, adapter_name, _) = self.evaluate_rule(rule, metadata, resolution);
+                    }
+                    rw.record_match(matched);
                     if !matched {
                         continue;
                     }
@@ -526,6 +524,40 @@ impl Tunnel {
                 }
             }
         }
+    }
+
+    fn evaluate_rule(
+        &self,
+        rule: &RuleRef,
+        metadata: &mut Metadata,
+        resolution: Option<Option<IpAddr>>,
+    ) -> (bool, String, bool) {
+        let mut requested_resolution = false;
+        let mut resolve_ip = |metadata: &mut Metadata| {
+            if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
+                match resolution {
+                    Some(ip) => metadata.dst_ip = ip,
+                    None => requested_resolution = true,
+                }
+            }
+        };
+        let match_rule_set =
+            |name: &str, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>| {
+                self.rule_providers
+                    .get(name)
+                    .is_some_and(|provider| provider.matches(metadata, helper))
+            };
+        let mut helper = RuleMatchHelper {
+            resolve_ip: Some(&mut resolve_ip),
+            check_pass_rule: Some(&|name| {
+                self.get_proxy(name)
+                    .is_some_and(|proxy| proxy.proxy_type() == ProxyType::Pass)
+            }),
+            match_rule_set: Some(&match_rule_set),
+            ..Default::default()
+        };
+        let (matched, adapter) = rule.matches(metadata, &mut helper);
+        (matched, adapter, requested_resolution)
     }
 
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,

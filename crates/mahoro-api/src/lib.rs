@@ -3,6 +3,7 @@
 mod configs;
 mod dns;
 mod proxies;
+mod rule_providers;
 mod streams;
 
 use std::collections::HashMap;
@@ -105,6 +106,10 @@ impl Controller {
             .route("/group/{name}", get(proxies::group))
             .route("/group/{name}/", get(proxies::group))
             .route("/group/{name}/delay", get(proxies::group_delay))
+            .route("/providers/rules", get(rule_providers::list))
+            .route("/providers/rules/", get(rule_providers::list))
+            .route("/providers/rules/{name}", rule_providers::detail())
+            .route("/providers/rules/{name}/", rule_providers::detail())
             .route("/rules", get(rules))
             .route("/rules/", get(rules))
             .route("/rules/disable", patch(disable_rules))

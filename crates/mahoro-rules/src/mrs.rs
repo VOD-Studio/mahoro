@@ -205,6 +205,13 @@ impl MrsRuleset {
         }
 
         let lines = parse_rule_lines(buf, format)?;
+        Self::from_lines(lines.iter().map(String::as_str), behavior)
+    }
+
+    pub(crate) fn from_lines<'a>(
+        lines: impl IntoIterator<Item = &'a str>,
+        behavior: RuleBehavior,
+    ) -> Result<Self, MrsError> {
         match behavior {
             RuleBehavior::Domain => {
                 let mut builder = DomainSetBuilder::new();
@@ -213,7 +220,7 @@ impl MrsRuleset {
                     if rule.contains('/') {
                         continue;
                     }
-                    if builder.insert(&rule).is_ok() {
+                    if builder.insert(rule).is_ok() {
                         count += 1;
                     }
                 }
@@ -227,7 +234,7 @@ impl MrsRuleset {
                 let mut set = IpCidrSet::new();
                 let mut count = 0usize;
                 for rule in lines {
-                    if set.add_ip_cidr_str(&rule).is_ok() {
+                    if set.add_ip_cidr_str(rule).is_ok() {
                         count += 1;
                     }
                 }
@@ -412,7 +419,7 @@ struct RulePayload {
     rules: Vec<String>,
 }
 
-fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<String>, MrsError> {
+pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<String>, MrsError> {
     let text = String::from_utf8_lossy(buf);
     match format {
         RuleFormat::Text => {
