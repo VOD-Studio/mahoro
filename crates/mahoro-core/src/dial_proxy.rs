@@ -1,0 +1,183 @@
+//! Named outbound dialing and statistics for the proxy's transport connection.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll, ready};
+
+use indexmap::IndexMap;
+use mahoro_common::metadata::Metadata;
+use mahoro_outbound::adapter::{
+    BoxFuture, BoxedStream, DialContext, ProxyAdapter, ProxyDialer, TrackedStream, with_remote_ip,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Notify, futures::OwnedNotified};
+
+use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
+
+pub(crate) struct RuntimeProxyDialer {
+    pub(crate) proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
+    pub(crate) stats: Arc<ConnectionManager>,
+}
+
+pub(crate) fn validate_upstreams(
+    proxies: &IndexMap<String, Arc<dyn ProxyAdapter>>,
+) -> Result<(), String> {
+    let mut upstreams = IndexMap::new();
+    for (name, proxy) in proxies {
+        if let Some(upstream) = proxy.dialer_proxy() {
+            if !proxies.contains_key(upstream) {
+                return Err(format!(
+                    "proxy [{name}] dialer-proxy [{upstream}] not found"
+                ));
+            }
+            upstreams.insert(name.as_str(), upstream);
+        }
+    }
+    let mut done = HashSet::new();
+    for &name in upstreams.keys() {
+        let mut current = name;
+        let mut path = HashSet::new();
+        while let Some(&next) = upstreams.get(current) {
+            if done.contains(current) {
+                break;
+            }
+            if !path.insert(current) {
+                return Err(format!(
+                    "proxy [{name}] has circular dialer-proxy dependency"
+                ));
+            }
+            current = next;
+        }
+        done.extend(path);
+    }
+    Ok(())
+}
+
+impl ProxyDialer for RuntimeProxyDialer {
+    fn dial<'a>(
+        &'a self,
+        name: &'a str,
+        metadata: Metadata,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let adapter = self
+                .proxies
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(name)
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("proxyName[{name}] not found"),
+                    )
+                })?;
+            let dial = adapter.dial_tracked(&metadata, context).await?;
+            Ok(self.track(dial, metadata))
+        })
+    }
+}
+
+impl RuntimeProxyDialer {
+    fn track(&self, dial: TrackedStream, mut metadata: Metadata) -> BoxedStream {
+        let peer = dial.stream.as_ref().remote_ip();
+        if let Some(ip) = peer {
+            metadata.remote_dst = ip.to_string();
+        }
+        let tracker = self.stats.track(NewTrackerParams {
+            metadata,
+            chains: dial.chain,
+            provider_chains: dial.provider_chain,
+            rule: String::new(),
+            rule_payload: String::new(),
+            initial_upload: 0,
+            initial_download: 0,
+            push_to_manager: false,
+        });
+        let close = Arc::new(Notify::new());
+        let read_close = Box::pin(close.clone().notified_owned());
+        let write_close = Box::pin(close.clone().notified_owned());
+        tracker.set_on_close(move || close.notify_waiters());
+        let stream = TrackedProxyStream {
+            stream: dial.stream,
+            tracker,
+            read_close,
+            write_close,
+        };
+        with_remote_ip(Box::new(stream), peer)
+    }
+}
+
+struct TrackedProxyStream {
+    stream: BoxedStream,
+    tracker: Arc<ConnectionTracker>,
+    read_close: Pin<Box<OwnedNotified>>,
+    write_close: Pin<Box<OwnedNotified>>,
+}
+
+impl TrackedProxyStream {
+    fn check_closed(
+        tracker: &ConnectionTracker,
+        close: Pin<&mut OwnedNotified>,
+        cx: &mut Context<'_>,
+    ) -> io::Result<()> {
+        if tracker.is_closed() || close.poll(cx).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "proxy connection closed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TrackedProxyStream {
+    fn drop(&mut self) {
+        self.tracker.close();
+    }
+}
+
+impl AsyncRead for TrackedProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        Self::check_closed(&stream.tracker, stream.read_close.as_mut(), cx)?;
+        let before = buffer.filled().len();
+        ready!(Pin::new(&mut stream.stream).poll_read(cx, buffer))?;
+        stream
+            .tracker
+            .record_download((buffer.filled().len() - before) as i64);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TrackedProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let stream = self.get_mut();
+        Self::check_closed(&stream.tracker, stream.write_close.as_mut(), cx)?;
+        let written = ready!(Pin::new(&mut stream.stream).poll_write(cx, bytes))?;
+        stream.tracker.record_upload(written as i64);
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        Self::check_closed(&stream.tracker, stream.write_close.as_mut(), cx)?;
+        Pin::new(&mut stream.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}

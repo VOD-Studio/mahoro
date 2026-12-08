@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
-use mahoro_common::metadata::{Metadata, Network};
+use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::Dialer;
@@ -47,7 +47,7 @@ struct StreamWithPeer {
     peer: Option<IpAddr>,
 }
 
-pub(crate) fn with_remote_ip(stream: BoxedStream, peer: Option<IpAddr>) -> BoxedStream {
+pub fn with_remote_ip(stream: BoxedStream, peer: Option<IpAddr>) -> BoxedStream {
     Box::new(StreamWithPeer { stream, peer })
 }
 
@@ -287,13 +287,81 @@ pub struct ProxyInfo {
 pub struct DialContext {
     pub dialer: Arc<Dialer>,
     pub resolver: Arc<DnsResolver>,
+    proxy_dialer: Option<Arc<dyn ProxyDialer>>,
+    upstream_proxy: Option<Arc<str>>,
+    visited_proxies: Vec<Arc<str>>,
+}
+
+/// Dials through a named proxy in the active configuration.
+pub trait ProxyDialer: Send + Sync {
+    fn dial<'a>(
+        &'a self,
+        name: &'a str,
+        metadata: Metadata,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>>;
 }
 
 impl DialContext {
     /// Creates a new [`DialContext`].
     #[must_use]
     pub fn new(dialer: Arc<Dialer>, resolver: Arc<DnsResolver>) -> Self {
-        Self { dialer, resolver }
+        Self {
+            dialer,
+            resolver,
+            proxy_dialer: None,
+            upstream_proxy: None,
+            visited_proxies: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_proxy_dialer(mut self, dialer: Arc<dyn ProxyDialer>) -> Self {
+        self.proxy_dialer = Some(dialer);
+        self
+    }
+
+    pub(crate) fn via_proxy(&self, name: &Arc<str>) -> Self {
+        let mut context = self.clone();
+        context.upstream_proxy = Some(name.clone());
+        context
+    }
+
+    pub(crate) async fn dial_via_proxy(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> io::Result<Option<BoxedStream>> {
+        let Some(name) = &self.upstream_proxy else {
+            return Ok(None);
+        };
+        if self.visited_proxies.contains(name) {
+            return Err(io::Error::other(format!(
+                "dialer-proxy cycle through {name}"
+            )));
+        }
+        let dialer = self.proxy_dialer.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("proxyName[{name}] not found"),
+            )
+        })?;
+        let mut next = self.clone();
+        next.upstream_proxy = None;
+        next.visited_proxies.push(name.clone());
+        let dst_ip = host.parse().ok();
+        let metadata = Metadata {
+            inbound_type: InboundType::Inner,
+            dst_ip,
+            host: if dst_ip.is_none() {
+                host.to_owned()
+            } else {
+                String::new()
+            },
+            dst_port: port,
+            ..Default::default()
+        };
+        dialer.dial(name, metadata, &next).await.map(Some)
     }
 }
 
@@ -346,6 +414,10 @@ pub trait ProxyAdapter: Send + Sync {
 
     fn provider_name(&self) -> &str {
         ""
+    }
+
+    fn dialer_proxy(&self) -> Option<&str> {
+        None
     }
 
     fn definition(&self) -> Option<&IndexMap<String, DynValue>> {

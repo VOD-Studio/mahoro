@@ -749,9 +749,6 @@ impl ProviderOverrides {
         {
             options.insert("routing-mark".to_owned(), DynValue::Int(mark));
         }
-        if !string(&StructureDecoder::new_weak(&options), "dialer-proxy")?.is_empty() {
-            return Err("provider dialer-proxy is not supported yet".to_owned());
-        }
         if matches!(overrides.get("override-expr"), Some(value) if !matches!(value, DynValue::Null) && !matches!(value, DynValue::Seq(expressions) if expressions.is_empty()))
         {
             return Err("override-expr is not supported yet".to_owned());

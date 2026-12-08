@@ -32,6 +32,7 @@ use tokio::sync::Notify;
 
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
+use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
@@ -83,10 +84,9 @@ pub struct Tunnel {
     provider_tasks: Mutex<tokio::task::JoinSet<()>>,
     provider_http: HttpSettings,
     proxy_providers: ProxyProviders,
-    proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
+    proxy_dialer: Arc<RuntimeProxyDialer>,
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
-    stats: Arc<ConnectionManager>,
     cache: Option<Arc<CacheStore>>,
 }
 
@@ -127,10 +127,12 @@ impl Tunnel {
             provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
             provider_http: HttpSettings::default(),
             proxy_providers: ProxyProviders::new(),
-            proxies: RwLock::new(proxies),
+            proxy_dialer: Arc::new(RuntimeProxyDialer {
+                proxies: RwLock::new(proxies),
+                stats,
+            }),
             resolver,
             dialer: RwLock::new(dialer),
-            stats,
             cache,
         }
     }
@@ -290,6 +292,7 @@ impl Tunnel {
 
         // Parse proxies and proxy-groups
         let mut registry = tunnel
+            .proxy_dialer
             .proxies
             .write()
             .map_err(|_| "proxies lock poisoned")?
@@ -332,6 +335,7 @@ impl Tunnel {
                 Arc::new(ProxyProvider::compatible(name, group)?),
             );
         }
+        validate_upstreams(&registry)?;
         tunnel.update_proxies(registry);
 
         tunnel.update_rules(
@@ -600,14 +604,14 @@ impl Tunnel {
 
     /// Replaces the active proxy registry atomically.
     pub fn update_proxies(&self, proxies: IndexMap<String, Arc<dyn ProxyAdapter>>) {
-        if let Ok(mut guard) = self.proxies.write() {
+        if let Ok(mut guard) = self.proxy_dialer.proxies.write() {
             *guard = proxies;
         }
     }
 
     /// Registers a single proxy or group by name.
     pub fn insert_proxy(&self, adapter: Arc<dyn ProxyAdapter>) {
-        if let Ok(mut guard) = self.proxies.write() {
+        if let Ok(mut guard) = self.proxy_dialer.proxies.write() {
             guard.insert(adapter.name().to_string(), adapter);
         }
     }
@@ -615,13 +619,13 @@ impl Tunnel {
     /// Looks up a proxy or group by name.
     #[must_use]
     pub fn get_proxy(&self, name: &str) -> Option<Arc<dyn ProxyAdapter>> {
-        self.proxies.read().ok()?.get(name).cloned()
+        self.proxy_dialer.proxies.read().ok()?.get(name).cloned()
     }
 
     /// Returns snapshots of all registered proxies (`GET /proxies`).
     #[must_use]
     pub fn proxies_info(&self) -> IndexMap<String, ProxyInfo> {
-        let Ok(guard) = self.proxies.read() else {
+        let Ok(guard) = self.proxy_dialer.proxies.read() else {
             return IndexMap::new();
         };
         guard.iter().map(|(k, v)| (k.clone(), v.info())).collect()
@@ -683,7 +687,7 @@ impl Tunnel {
     /// Returns the shared [`ConnectionManager`].
     #[must_use]
     pub fn stats(&self) -> &Arc<ConnectionManager> {
-        &self.stats
+        &self.proxy_dialer.stats
     }
 
     /// Returns the optional persistent [`CacheStore`].
@@ -701,6 +705,7 @@ impl Tunnel {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         DialContext::new(dialer, Arc::clone(&self.resolver))
+            .with_proxy_dialer(self.proxy_dialer.clone())
     }
 
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
@@ -845,7 +850,7 @@ impl Tunnel {
             metadata.remote_dst = ip.to_string();
         }
 
-        let tracker = self.stats.track(NewTrackerParams {
+        let tracker = self.stats().track(NewTrackerParams {
             metadata,
             chains: dial.chain,
             provider_chains: dial.provider_chain,
@@ -859,7 +864,7 @@ impl Tunnel {
         let cancel = Arc::new(Notify::new());
         let cancel_hook = Arc::clone(&cancel);
         tracker.set_on_close(move || {
-            cancel_hook.notify_waiters();
+            cancel_hook.notify_one();
         });
 
         // Replay any sniffed prefix bytes to outbound before starting the relay loop.
@@ -916,10 +921,7 @@ where
 
     tokio::select! {
         _ = cancel.notified() => Ok(()),
-        res = async {
-            let (u, d) = tokio::join!(up_fut, down_fut);
-            u.and(d)
-        } => res,
+        res = async { tokio::try_join!(up_fut, down_fut) } => res.map(|_| ()),
     }
 }
 

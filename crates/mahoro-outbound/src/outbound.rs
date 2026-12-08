@@ -94,9 +94,13 @@ async fn dial_server_stream(
     network: &StreamNetwork,
     ctx: &DialContext,
 ) -> io::Result<BoxedStream> {
-    let addrs = resolve_target_addrs(server, None, port, ctx).await?;
-    let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
-    let peer = tcp.peer_addr().ok().map(|addr| addr.ip().to_canonical());
+    let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
+        stream
+    } else {
+        let addrs = resolve_target_addrs(server, None, port, ctx).await?;
+        Box::new(ctx.dialer.dial_tcp_concurrent(&addrs, None).await?)
+    };
+    let peer = tcp.as_ref().remote_ip();
 
     let mut stream: BoxedStream = if let Some(t_opts) = tls_opts {
         let client = TlsClient::new(t_opts).map_err(|e| io::Error::other(e.to_string()))?;
@@ -106,7 +110,7 @@ async fn dial_server_stream(
             .map_err(|e| io::Error::other(e.to_string()))?;
         Box::new(tls_stream)
     } else {
-        Box::new(tcp)
+        tcp
     };
 
     stream = match network {
@@ -924,6 +928,53 @@ fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> Strea
     }
 }
 
+struct ChainedProxy {
+    adapter: Arc<dyn ProxyAdapter>,
+    upstream: Arc<str>,
+}
+
+impl ProxyAdapter for ChainedProxy {
+    fn name(&self) -> &str {
+        self.adapter.name()
+    }
+
+    fn proxy_type(&self) -> ProxyType {
+        self.adapter.proxy_type()
+    }
+
+    fn support_udp(&self) -> bool {
+        self.adapter.support_udp()
+    }
+
+    fn dialer_proxy(&self) -> Option<&str> {
+        Some(&self.upstream)
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            self.adapter
+                .dial_tcp(metadata, &ctx.via_proxy(&self.upstream))
+                .await
+        })
+    }
+
+    fn record_delay(&self, delay: u16) {
+        self.adapter.record_delay(delay);
+    }
+
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.adapter.delay_history()
+    }
+
+    fn delay_store(&self) -> Option<&DelayStore> {
+        self.adapter.delay_store()
+    }
+}
+
 /// Parses a mihomo YAML `proxies:` mapping entry into a live [`ProxyAdapter`].
 pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdapter>, String> {
     let name = get_str(map, "name").ok_or("proxy entry missing `name`")?;
@@ -936,10 +987,10 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         get_u16(map, "port").ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
 
-    match proxy_type.as_str() {
+    let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "http" => {
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
-            Ok(Arc::new(HttpAdapter::new(
+            Arc::new(HttpAdapter::new(
                 name,
                 server,
                 port,
@@ -947,7 +998,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 get_str(map, "password"),
                 tls,
                 Vec::new(),
-            )))
+            ))
         }
         "socks5" => {
             let user = get_str(map, "username")
@@ -957,34 +1008,32 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                     password: get_str(map, "password").unwrap_or_default(),
                 });
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
-            Ok(Arc::new(Socks5Adapter::new(
-                name, server, port, user, tls, udp,
-            )))
+            Arc::new(Socks5Adapter::new(name, server, port, user, tls, udp))
         }
         "ss" => {
             let cipher = get_str(map, "cipher")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `cipher`"))?;
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
-            Ok(Arc::new(ShadowsocksAdapter::new(
+            Arc::new(ShadowsocksAdapter::new(
                 name, server, port, &cipher, &password, udp,
-            )?))
+            )?)
         }
         "trojan" => {
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("trojan proxy `{name}` missing `password`"))?;
             let tls = parse_tls_opts(map, &server);
             let network = parse_stream_network(map, &server);
-            Ok(Arc::new(TrojanAdapter::new(
+            Arc::new(TrojanAdapter::new(
                 name, server, port, &password, tls, network, udp,
-            )))
+            ))
         }
         "vless" => {
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             let network = parse_stream_network(map, &server);
-            Ok(Arc::new(VlessAdapter::new(
+            Arc::new(VlessAdapter::new(
                 name,
                 server,
                 port,
@@ -993,7 +1042,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 tls,
                 network,
                 udp,
-            )?))
+            )?)
         }
         "vmess" => {
             let uuid = get_str(map, "uuid")
@@ -1001,12 +1050,19 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let cipher = get_str(map, "cipher").unwrap_or_else(|| "auto".to_string());
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             let network = parse_stream_network(map, &server);
-            Ok(Arc::new(VmessAdapter::new(
+            Arc::new(VmessAdapter::new(
                 name, server, port, &uuid, &cipher, tls, network, udp,
-            )?))
+            )?)
         }
-        other => Err(format!("unsupported proxy type `{other}` for `{name}`")),
+        other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
+    };
+    if let Some(upstream) = get_str(map, "dialer-proxy").filter(|name| !name.is_empty()) {
+        return Ok(Arc::new(ChainedProxy {
+            adapter,
+            upstream: upstream.into(),
+        }));
     }
+    Ok(adapter)
 }
 
 #[cfg(test)]

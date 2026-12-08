@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod config;
+mod dial_proxy;
 pub mod proxy_provider;
 mod resource;
 pub mod rule_provider;
