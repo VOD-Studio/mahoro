@@ -1,8 +1,10 @@
 //! ShadowTLS record relay for the TLS 1.2 handshake in protocol version 1.
 
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const HEADER_LEN: usize = 5;
 const CHANGE_CIPHER_SPEC: u8 = 20;
@@ -47,5 +49,124 @@ async fn relay_finished(
                 ));
             }
         }
+    }
+}
+
+/// Bounds a TLS client's reads to the peer's Finished flight before handing
+/// the raw carrier back to the caller.
+pub struct V1ClientStream<IO> {
+    io: IO,
+    header: [u8; HEADER_LEN],
+    header_read: usize,
+    remaining: usize,
+    saw_change_cipher_spec: bool,
+    finished: bool,
+}
+
+impl<IO> V1ClientStream<IO> {
+    pub fn new(io: IO) -> Self {
+        Self {
+            io,
+            header: [0; HEADER_LEN],
+            header_read: 0,
+            remaining: 0,
+            saw_change_cipher_spec: false,
+            finished: false,
+        }
+    }
+
+    pub fn into_inner(self) -> IO {
+        self.io
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for V1ClientStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.finished || output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.header_read < HEADER_LEN {
+            let start = this.header_read;
+            let end = (HEADER_LEN - start).min(output.remaining()) + start;
+            let mut header = ReadBuf::new(&mut this.header[start..end]);
+            ready!(Pin::new(&mut this.io).poll_read(cx, &mut header))?;
+            this.header_read += header.filled().len();
+            output.put_slice(header.filled());
+            if this.header_read == HEADER_LEN {
+                this.remaining = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
+            }
+        } else {
+            let limit = this.remaining.min(output.remaining());
+            let mut body = ReadBuf::new(output.initialize_unfilled_to(limit));
+            ready!(Pin::new(&mut this.io).poll_read(cx, &mut body))?;
+            let count = body.filled().len();
+            this.remaining -= count;
+            output.advance(count);
+        }
+        if this.header_read == HEADER_LEN && this.remaining == 0 {
+            this.finished = this.saw_change_cipher_spec;
+            this.saw_change_cipher_spec |= this.header[0] == CHANGE_CIPHER_SPEC;
+            this.header_read = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for V1ClientStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, input)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn v1_client_leaves_pipelined_bytes_on_raw_carrier() {
+        let handshake = [
+            HANDSHAKE,
+            3,
+            3,
+            0,
+            1,
+            0x02,
+            CHANGE_CIPHER_SPEC,
+            3,
+            3,
+            0,
+            1,
+            0x01,
+            HANDSHAKE,
+            3,
+            3,
+            0,
+            2,
+            0xaa,
+            0xbb,
+        ];
+        let input = [&handshake[..], b"inner bytes"].concat();
+        let mut client = V1ClientStream::new(input.as_slice());
+        let mut captured = Vec::new();
+        client.read_to_end(&mut captured).await.unwrap();
+        assert_eq!(captured, handshake);
+        assert_eq!(client.into_inner(), b"inner bytes");
     }
 }

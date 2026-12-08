@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP），Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **87/87**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP），Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **89/89**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
 
@@ -129,7 +129,7 @@
 | 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | done (VLESS v0 1-RTT stream, protobuf Addons, UDP framing in mahoro-transport::vless) |
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | in_progress (named tunnel metadata and proxy and rule overrides verified) |
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
-| 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots, custom PEM/DER CA, SHA-256 fingerprint pin and default RSA controller certificate) |
+| 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots, custom PEM/DER CA, SHA-256 leaf and issuer fingerprint pins and default RSA controller certificate) |
 | 6 | `component/ech/` | 194 | 35 | 3 (1) | native-rust + app-replay | in_progress (Outbound ECH with inline configuration and proxy DNS HTTPS records verified on rustls. Linux `controller-ech` verifies key bundles and rotation. Default-backend server integration pending.) |
 | 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
@@ -155,7 +155,7 @@
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | native-rust + app-replay | in_progress (VMess, VLESS and Trojan gRPC outbounds verified with TCP/UDP, connection and stream limits and idle PING. Server verifies multiplexed Trojan TCP/UDP over h2c, TLS and Linux ECH; VMess/VLESS inbound integration pending.) |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (Shadowsocks WebSocket, HTTPUpgrade, early data, single-session Mux, inline and file-backed mTLS with credential rotation, and outbound ECH verified) |
-| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, TCP and UDP reject actions, named reject/direct, SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, REMATCH and Linux outbound Fast Open verified) |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (ShadowTLS v1 for Trojan, TCP DIRECT/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, TCP and UDP reject actions, named reject/direct, SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, REMATCH and Linux outbound Fast Open verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (CONNECT, Basic auth, framed HTTP forwarding, connection reuse, TLS origins and Upgrade verified) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS TCP, UDP association and shared sessions verified, including named listeners with local authentication, TLS, route overrides and reload. Password method selection matches mihomo with configured users.) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
@@ -196,7 +196,7 @@
 | 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | in_progress (Linux named and top-level TCP REDIR verified with real IPv4 and IPv6 netfilter redirects; top-level UDP uses the native TPROXY listener; BSD platforms pending) |
 | 7 | `listener/tproxy/` | 616 | 7 | 4 (1) | native-rust + app-replay | in_progress (Linux named and top-level TCP/UDP verified for both address families; IPv4 automatic iptables, policy routing, DNS redirects, reload and cleanup verified; Android runtime verification pending) |
 | 7 | `transport/hysteria/core/` | 752 | 0 | 9 (0) | native-rust + app-replay | open |
-| 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | in_progress (v1 server handshake relay verified with the reference client; v1 client and v2/v3 pending.) |
+| 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | in_progress (v1 Trojan client and server verified in both directions with the reference; v2/v3 pending.) |
 | 8 | `listener/reality/` | 102 | 58 | 0 (0) | native-rust + app-replay | open |
 | 8 | `listener/sing/` | 395 | 0 | 8 (0) | native-rust + app-replay | in_progress (Trojan sing-mux SMUX, H2Mux and YAMux, TCP and both UDP framing modes, padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, V2Fly packetaddr and VMess Mux verified.) |
 | 9 | `transport/anytls/` | 89 | 61 | 1 (0) | native-rust + app-replay | open |

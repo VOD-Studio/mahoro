@@ -74,6 +74,7 @@
 - [实机对照](app-cases/trojan-udp-parity.py) **5/5**，覆盖三种传输、SOCKS5 `dialer-proxy`、错误密码拒绝、IPv6、空数据报、8192 字节分片、连接计数和关闭。Trojan 与 Shadowsocks UDP-over-TCP 共用可保留半帧的流读取器。
 - 命名 Trojan 入站支持按监听器鉴权、TCP/UDP 转发、显式明文、TLS 和双向 TLS。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了用户路由、监听端口、连接计数、控制面关闭 UDP 会话后的重建，以及凭据热重载。配置中停用 ShadowTLS、ResTLS、JLS 和 REALITY 时，明文和双向 TLS 用例均由 Rust 执行。Front Door 回退日志为空。[Trojan 入站实机对照](app-cases/trojan-inbound-parity.py)
 - 命名 Trojan 入站支持 ShadowTLS v1，通过隧道路由中继 TLS 1.2 握手。参考 mihomo 客户端对照覆盖 TCP、WebSocket、HTTPUpgrade 和 gRPC 上的 TCP/UDP 转发，握手末帧后的流水线首包，以及拒绝缺少握手目标或同时配置证书的监听器。Front Door 回退日志为空。[ShadowTLS v1 实机对照](app-cases/trojan-shadowtls-v1-parity.py) · [ShadowTLS 研究](research/shadowtls.md)
+- Trojan 出站支持 `shadow-tls-opts.version: 1`。独立 Mahoro 和 Front Door 都与参考 mihomo 通过 TCP、WebSocket、HTTPUpgrade 和 gRPC 的双向对照，覆盖 TCP/UDP 转发、证书指纹及文件和内联 PEM 客户端证书。客户端限制握手使用 TLS 1.2，并为 Trojan 保留后续流数据。[ShadowTLS v1 双向实机对照](app-cases/trojan-shadowtls-v1-parity.py)
 - 命名 Trojan 支持 `grpc-service-name`，覆盖明文 HTTP/2、TLS ALPN 和 Linux `controller-ech`。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了同一 HTTP/2 连接中的 TCP 与独立 UDP 会话、自定义服务路径、鉴权拒绝及错误请求的 404 响应。Front Door 回退日志为空。[Trojan gRPC 入站实机对照](app-cases/trojan-grpc-inbound-parity.py)
 - 命名 Trojan 的 `ws-path` 支持 WebSocket 和原始 HTTPUpgrade，可与 gRPC 共用监听端口。实机对照覆盖请求路径、Xray 早期数据、流水线首包、Ping、分片、大帧增量转发和 TCP/UDP。默认构建及 Linux `controller-ech` 构建的 Front Door 回退日志均为空。[Trojan WebSocket 入站实机对照](app-cases/trojan-websocket-inbound-parity.py)
 - 命名 Trojan 支持 smux v1 的独立 TCP 和 UDP 子流。在原始连接、WebSocket 和 gRPC 上，对照验证了交错转发、连接元数据、分帧、拒绝嵌套复用和 TCP 子流关闭。Front Door 回退日志为空。[Trojan smux 入站实机对照](app-cases/trojan-smux-inbound-parity.py)
@@ -202,7 +203,8 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**87/87**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**89/89**。Windows GNU 目标的 CLI 通过交叉检查。
+- 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。

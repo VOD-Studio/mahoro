@@ -107,6 +107,12 @@ impl TlsClient {
         Ok(Self::from_rustls_config(config, opts.server_name.clone()))
     }
 
+    /// Builds a connector restricted to TLS 1.2.
+    pub fn new_tls12(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
+        let config = Self::rustls_config_for_version(opts, opts.certificate_name.as_deref(), true)?;
+        Ok(Self::from_rustls_config(config, opts.server_name.clone()))
+    }
+
     /// Wraps an already configured rustls client with its optional SNI override.
     pub fn from_rustls_config(config: ClientConfig, default_server_name: Option<String>) -> Self {
         Self {
@@ -120,9 +126,20 @@ impl TlsClient {
         opts: &TlsClientOptions,
         certificate_name: Option<&str>,
     ) -> Result<ClientConfig, TlsClientError> {
+        Self::rustls_config_for_version(opts, certificate_name, false)
+    }
+
+    fn rustls_config_for_version(
+        opts: &TlsClientOptions,
+        certificate_name: Option<&str>,
+        tls12_only: bool,
+    ) -> Result<ClientConfig, TlsClientError> {
         let provider = default_crypto_provider();
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
         let builder = match &opts.ech {
+            Some(_) if tls12_only => {
+                return Err(CaError::Tls("ECH requires TLS 1.3".to_owned()).into());
+            }
             Some(EchSource::Config(bytes)) => {
                 let configuration = EchConfig::new(
                     EchConfigListBytes::from(bytes.as_slice()),
@@ -134,6 +151,7 @@ impl TlsClient {
             Some(EchSource::Dns(_)) => {
                 return Err(CaError::Tls("ECH configuration was not resolved".to_owned()).into());
             }
+            None if tls12_only => builder.with_protocol_versions(&[&rustls::version::TLS12]),
             None => builder.with_safe_default_protocol_versions(),
         }
         .map_err(|error| CaError::Tls(error.to_string()))?;
