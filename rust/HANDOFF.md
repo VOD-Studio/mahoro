@@ -87,7 +87,8 @@
 - `proxy-providers` 接入 inline、文件和 HTTP/HTTPS YAML 订阅，支持名称与类型筛选、基础 override、age 解密、文件热加载、HTTP 验证器、订阅用量缓存和定时刷新。刷新失败时保留最后一次成功加载的节点。文件与 HTTP 更新后的代理组选路会读取新一代节点。
 - 控制面接通 `/providers/proxies` 的列表、详情、更新和健康检查，以及 provider 内节点查询和单节点探测。代理组的 `use:` 和 `include-all-providers` 接入实际拨号，连接快照记录所用 provider。
 - 自动健康检查支持 `enable`、`interval`、`lazy`、`timeout` 和 `expected-status`。代理组可为 `use:` 注册探测 URL。URLTest、Fallback 和 LoadBalance 根据对应 URL 的健康结果选择节点。
-- LoadBalance 支持一致性哈希、轮询和粘性会话。两种哈希策略支持 `hash-key: in-user`，匿名请求仍按地址选路。一致性哈希使用与参考实现相同的公共后缀数据。粘性会话最多保存 1,000 项并在写入 10 分钟后过期。没有健康节点时回退到首节点。[实机对照](app-cases/load-balance-parity.py) 覆盖域名与用户亲和性、健康状态变化和配置错误，Front Door 回退日志为空。代理组因拨号失败主动触发健康检查的逻辑仍待迁移。
+- LoadBalance 支持一致性哈希、轮询和粘性会话。两种哈希策略支持 `hash-key: in-user`，匿名请求仍按地址选路。一致性哈希使用与参考实现相同的公共后缀数据。粘性会话最多保存 1,000 项并在写入 10 分钟后过期。没有健康节点时回退到首节点。[实机对照](app-cases/load-balance-parity.py) 覆盖域名与用户亲和性、健康状态变化和配置错误，Front Door 回退日志为空。
+- URLTest、Fallback 和 LoadBalance 在代理拨号遭拒时立即触发 provider 探测，其他错误按组的 `timeout` 和 `max-failed-times` 累计。URLTest 对 UDP 建链错误使用相同规则。延迟握手的首写错误参与累计，首写成功重置计数。探测结果继续用于新连接选路。[拨号失败实机对照](app-cases/group-dial-health-parity.py) 覆盖静态节点、动态 provider、计数窗口、Selector、UDP 和 VLESS 延迟握手。
 - [代理 provider 实机用例](app-cases/proxy-provider-parity.py) 共 **70/70**。其中 inline 17/17、文件 12/12、HTTP/HTTPS 14/14、健康检查 8/8、健康选路 5/5、代理组探测注册 4/4、静态代理组探测 10/10。静态代理组通过 Compatible provider 执行探测，支持默认周期、手动检查、lazy 和超时。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - `override-expr` 在常规字段覆盖和节点改名之后按顺序执行。验证覆盖路径更新、过滤与多结果管道、集合变换、正则匹配和插值。[Go 录制对照](app-cases/override-expr.jsonl) **112/112**，[实机用例](app-cases/override-expr-parity.py) **9/9**，包括语法和求值错误、文件更新、失败后保留节点与实际拨号。极端正则和 YAML 样式的逐字节等价仍待扩大验证。
 - [订阅链接实机用例](app-cases/proxy-subscription-parity.py) 共 **26/26**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。
@@ -182,6 +183,7 @@ done
 python3 rust/app-cases/direct-loopback-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-direct-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/load-balance-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/group-dial-health-parity.py --front-door rust/app/target/debug/mihomo
 cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo

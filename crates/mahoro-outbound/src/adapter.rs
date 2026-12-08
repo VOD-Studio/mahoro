@@ -28,6 +28,9 @@ pub const MAX_DELAY_HISTORY: usize = 10;
 /// Type-erased async bidirectional byte stream returned by outbound adapters.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn remote_ip(&self) -> Option<IpAddr>;
+    fn needs_handshake(&self) -> bool {
+        false
+    }
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
@@ -43,15 +46,58 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
             .downcast_ref::<StreamWithPeer>()
             .and_then(|stream| stream.peer)
     }
+
+    fn needs_handshake(&self) -> bool {
+        let stream = self as &dyn Any;
+        if let Some(tcp) = stream.downcast_ref::<TcpConnection>() {
+            return tcp.needs_handshake();
+        }
+        stream
+            .downcast_ref::<StreamWithPeer>()
+            .is_some_and(|stream| {
+                stream.pending_handshake || stream.stream.as_ref().needs_handshake()
+            })
+    }
 }
+
+type FirstWriteCallback = Box<dyn FnOnce(Option<&io::Error>) + Send>;
 
 struct StreamWithPeer {
     stream: BoxedStream,
     peer: Option<IpAddr>,
+    pending_handshake: bool,
+    first_write: Option<FirstWriteCallback>,
 }
 
 pub fn with_remote_ip(stream: BoxedStream, peer: Option<IpAddr>) -> BoxedStream {
-    Box::new(StreamWithPeer { stream, peer })
+    Box::new(StreamWithPeer {
+        stream,
+        peer,
+        pending_handshake: false,
+        first_write: None,
+    })
+}
+
+pub fn with_pending_handshake(stream: BoxedStream, peer: Option<IpAddr>) -> BoxedStream {
+    Box::new(StreamWithPeer {
+        stream,
+        peer,
+        pending_handshake: true,
+        first_write: None,
+    })
+}
+
+pub(crate) fn on_first_write(
+    stream: BoxedStream,
+    callback: impl FnOnce(Option<&io::Error>) + Send + 'static,
+) -> BoxedStream {
+    let peer = stream.as_ref().remote_ip();
+    Box::new(StreamWithPeer {
+        stream,
+        peer,
+        pending_handshake: false,
+        first_write: Some(Box::new(callback)),
+    })
 }
 
 impl AsyncRead for StreamWithPeer {
@@ -70,7 +116,12 @@ impl AsyncWrite for StreamWithPeer {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, data)
+        let result = std::task::ready!(Pin::new(&mut self.stream).poll_write(cx, data));
+        self.pending_handshake = false;
+        if let Some(callback) = self.first_write.take() {
+            callback(result.as_ref().err());
+        }
+        Poll::Ready(result)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -311,6 +362,14 @@ pub trait ProxyDialer: Send + Sync {
         target: SocketAddr,
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<Box<dyn DatagramSocket>>>;
+
+    fn check_provider_health<'a>(
+        &'a self,
+        _providers: &'a [String],
+        _context: &'a DialContext,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 impl DialContext {
@@ -344,6 +403,14 @@ impl DialContext {
         let mut context = self.clone();
         context.upstream_proxy = Some(name.clone());
         context
+    }
+
+    pub(crate) async fn check_provider_health(&self, providers: &[String]) {
+        if let Some(runtime) = &self.proxy_dialer {
+            let context = Self::new(self.dialer.clone(), self.resolver.clone())
+                .with_proxy_dialer(runtime.clone());
+            runtime.check_provider_health(providers, &context).await;
+        }
     }
 
     pub(crate) async fn dial_via_proxy(

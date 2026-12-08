@@ -5,22 +5,25 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll, ready};
 
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_outbound::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer,
-    TrackedDatagram, TrackedStream, with_remote_ip,
+    TrackedDatagram, TrackedStream, with_pending_handshake, with_remote_ip,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, futures::OwnedNotified};
+use tokio::task::JoinSet;
 
+use crate::proxy_provider::ProxyProviders;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 
 pub(crate) struct RuntimeProxyDialer {
     pub(crate) proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
+    pub(crate) providers: OnceLock<Arc<ProxyProviders>>,
     pub(crate) stats: Arc<ConnectionManager>,
 }
 
@@ -91,6 +94,25 @@ impl ProxyDialer for RuntimeProxyDialer {
             Ok(self.track_datagram(dial, metadata))
         })
     }
+
+    fn check_provider_health<'a>(
+        &'a self,
+        providers: &'a [String],
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(registry) = self.providers.get() else {
+                return;
+            };
+            let mut checks = JoinSet::new();
+            for provider in providers.iter().filter_map(|name| registry.get(name)) {
+                let provider = provider.clone();
+                let context = context.clone();
+                checks.spawn(async move { provider.health_check(&context).await });
+            }
+            while checks.join_next().await.is_some() {}
+        })
+    }
 }
 
 impl RuntimeProxyDialer {
@@ -110,6 +132,7 @@ impl RuntimeProxyDialer {
 
     pub(crate) fn track(&self, dial: TrackedStream, mut metadata: Metadata) -> BoxedStream {
         let peer = dial.stream.as_ref().remote_ip();
+        let pending_handshake = dial.stream.as_ref().needs_handshake();
         if let Some(ip) = peer {
             metadata.remote_dst = ip.to_string();
         }
@@ -133,7 +156,11 @@ impl RuntimeProxyDialer {
             read_close,
             write_close,
         };
-        with_remote_ip(Box::new(stream), peer)
+        if pending_handshake {
+            with_pending_handshake(Box::new(stream), peer)
+        } else {
+            with_remote_ip(Box::new(stream), peer)
+        }
     }
 
     pub(crate) fn track_datagram(

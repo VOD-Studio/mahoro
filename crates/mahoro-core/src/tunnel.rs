@@ -54,6 +54,7 @@ fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
 
 const RELAY_BUF_SIZE: usize = 32 * 1024;
 const SNIFF_PEEK_TIMEOUT: Duration = Duration::from_millis(120);
+const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Serializable rule info entry returned by `GET /rules`.
 #[derive(Debug, Clone, Serialize)]
@@ -92,7 +93,7 @@ pub struct Tunnel {
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     provider_tasks: Mutex<tokio::task::JoinSet<()>>,
     provider_http: HttpSettings,
-    proxy_providers: ProxyProviders,
+    proxy_providers: Arc<ProxyProviders>,
     proxy_dialer: Arc<RuntimeProxyDialer>,
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
@@ -137,9 +138,10 @@ impl Tunnel {
             proxy_file_watcher: Mutex::new(None),
             provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
             provider_http: HttpSettings::default(),
-            proxy_providers: ProxyProviders::new(),
+            proxy_providers: Arc::default(),
             proxy_dialer: Arc::new(RuntimeProxyDialer {
                 proxies: RwLock::new(proxies),
+                providers: Default::default(),
                 stats,
             }),
             resolver,
@@ -378,18 +380,16 @@ impl Tunnel {
             .as_deref()
             .and_then(|c| c.selected_map().ok())
             .unwrap_or_default();
+        let mut proxy_providers = ProxyProviders::new();
         for (name, definition) in &raw.proxy_providers {
             if name == "default" {
                 return Err("can not defined a provider called `default`".to_owned());
             }
             let provider = ProxyProvider::from_config(name, definition, home)
                 .map_err(|error| format!("parse proxy provider {name} error: {error}"))?;
-            tunnel
-                .proxy_providers
-                .insert(name.clone(), Arc::new(provider));
+            proxy_providers.insert(name.clone(), Arc::new(provider));
         }
-        let sources = tunnel
-            .proxy_providers
+        let sources = proxy_providers
             .iter()
             .map(|(name, provider)| (name.clone(), provider.clone() as Arc<dyn ProxySource>))
             .collect();
@@ -400,11 +400,17 @@ impl Tunnel {
             &sources,
         )?;
         for (name, group) in compatible {
-            tunnel.proxy_providers.insert(
+            proxy_providers.insert(
                 name.clone(),
                 Arc::new(ProxyProvider::compatible(name, group)),
             );
         }
+        tunnel.proxy_providers = Arc::new(proxy_providers);
+        tunnel
+            .proxy_dialer
+            .providers
+            .set(tunnel.proxy_providers.clone())
+            .map_err(|_| "proxy provider registry was already initialized")?;
         validate_upstreams(&registry)?;
         tunnel.update_proxies(registry);
 
@@ -537,7 +543,7 @@ impl Tunnel {
                 eprintln!("initialize HTTP proxy provider task: {error}");
             }
         }
-        for (name, provider) in &self.proxy_providers {
+        for (name, provider) in self.proxy_providers.iter() {
             if let Some(interval) = provider.health_interval() {
                 self.schedule_proxy_health_check(provider, interval);
             }
@@ -1041,6 +1047,7 @@ impl Tunnel {
             }
         }
 
+        let first_payload_deadline = tokio::time::Instant::now() + FIRST_PAYLOAD_TIMEOUT;
         let matched = self.match_inbound(&mut metadata).await?;
         let ctx = self.dial_context();
         let hosts_target = if metadata.dns_mode == DnsMode::Mapping
@@ -1058,6 +1065,28 @@ impl Tunnel {
             .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
             .await?;
         let mut outbound = dial.stream;
+        let mut initial_upload = 0;
+        if outbound.as_ref().needs_handshake() {
+            if sniffed_prefix.is_empty() {
+                let mut first_payload = [0; 4096];
+                if let Ok(read) = tokio::time::timeout_at(
+                    first_payload_deadline,
+                    inbound.read(&mut first_payload),
+                )
+                .await
+                {
+                    sniffed_prefix.extend_from_slice(&first_payload[..read?]);
+                }
+            }
+            if sniffed_prefix.is_empty() {
+                let _ = outbound.write(&[]).await?;
+            } else {
+                outbound.write_all(&sniffed_prefix).await?;
+            }
+            outbound.flush().await?;
+            initial_upload = sniffed_prefix.len() as i64;
+            sniffed_prefix.clear();
+        }
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();
         }
@@ -1068,7 +1097,7 @@ impl Tunnel {
             provider_chains: dial.provider_chain,
             rule: matched.rule_name,
             rule_payload: matched.rule_payload,
-            initial_upload: 0,
+            initial_upload,
             initial_download: 0,
             push_to_manager: true,
         });

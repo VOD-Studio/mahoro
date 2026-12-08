@@ -46,7 +46,7 @@ use uuid::Uuid;
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
-    resolve_udp_target, with_remote_ip,
+    resolve_udp_target, with_pending_handshake, with_remote_ip,
 };
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -436,11 +436,15 @@ impl ProxyAdapter for DirectAdapter {
             };
             if let (Some(detector), Ok(addr)) = (&self.loopback, tcp.local_addr()) {
                 let peer = tcp.peer_addr().ip().to_canonical();
+                let pending_handshake = tcp.needs_handshake();
                 let tracked = DirectStream {
                     stream: tcp,
                     _registration: detector.register_tcp(addr),
                 };
                 drop(pending);
+                if pending_handshake {
+                    return Ok(with_pending_handshake(Box::new(tracked), Some(peer)));
+                }
                 return Ok(with_remote_ip(Box::new(tracked), Some(peer)));
             }
             Ok(Box::new(tcp) as BoxedStream)
@@ -1403,7 +1407,7 @@ impl ProxyAdapter for VlessAdapter {
                 Some(&target),
                 self.addons.as_ref(),
             )?;
-            Ok(with_remote_ip(Box::new(vless), peer))
+            Ok(with_pending_handshake(Box::new(vless), peer))
         })
     }
     fn dial_datagram<'a>(
@@ -1563,8 +1567,13 @@ impl ProxyAdapter for VmessAdapter {
             let stream = self.connect_stream(ctx).await?;
             let target = metadata_to_socks_addr(metadata)?;
             let peer = stream.as_ref().remote_ip();
-            let vmess =
+            let pending_handshake = stream.as_ref().needs_handshake();
+            let mut vmess =
                 VmessStream::client(stream, self.uuid, self.security, VMESS_CMD_TCP, &target)?;
+            if pending_handshake {
+                return Ok(with_pending_handshake(Box::new(vmess), peer));
+            }
+            vmess.flush().await?;
             Ok(with_remote_ip(Box::new(vmess), peer))
         })
     }

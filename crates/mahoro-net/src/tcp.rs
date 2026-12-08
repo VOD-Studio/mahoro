@@ -45,6 +45,14 @@ impl TcpConnection {
         self.stream.local_addr()
     }
 
+    #[must_use]
+    pub const fn needs_handshake(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return self.deferred;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        false
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn send_first(&mut self, data: &[u8]) -> io::Result<usize> {
         self.deferred = false;
@@ -108,11 +116,12 @@ impl AsyncWrite for TcpConnection {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.deferred {
             if data.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            match self.send_first(data) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return Poll::Ready(result),
+                self.start_without_data()?;
+            } else {
+                match self.send_first(data) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    result => return Poll::Ready(result),
+                }
             }
         }
         Pin::new(&mut self.stream).poll_write(cx, data)
