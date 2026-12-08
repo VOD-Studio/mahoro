@@ -609,7 +609,9 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
     if decrypted.iter().all(u8::is_ascii_whitespace) {
         return Ok(RawConfig::default());
     }
-    yaml::from_slice(&decrypted).map_err(ConfigError::Yaml)
+    yaml::from_slice::<Option<RawConfig>>(&decrypted)
+        .map(Option::unwrap_or_default)
+        .map_err(ConfigError::Yaml)
 }
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).

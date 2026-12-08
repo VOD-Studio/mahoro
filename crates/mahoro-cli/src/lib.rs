@@ -3,7 +3,7 @@
 mod executor;
 mod flags;
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -184,6 +184,35 @@ pub fn configuration_home(cwd: &Path, home_flag: &str) -> PathBuf {
     }
 }
 
+/// Reads a configured YAML file, reporting its path when it contains no bytes.
+pub fn read_config_file(path: &Path) -> io::Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("configuration file {} is empty", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Creates the data directory and the reference starter config if the file is absent.
+pub fn initialize_config_file(home: &Path, path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            info("Can't find config, create a initial config file");
+            file.write_all(b"mixed-port: 7890")
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 struct Settings {
     flags: Flags,
     home: PathBuf,
@@ -235,18 +264,7 @@ impl Settings {
 
     fn load(&self) -> Result<ValidatedConfig, String> {
         if let ConfigSource::File(path) = &self.source {
-            std::fs::create_dir_all(&self.home).map_err(|error| error.to_string())?;
-            if path == &self.home.join("config.yaml") && !path.exists() {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
+            initialize_config_file(&self.home, path).map_err(|error| error.to_string())?;
         }
         let bytes = self.source.read().map_err(|error| error.to_string())?;
         let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;

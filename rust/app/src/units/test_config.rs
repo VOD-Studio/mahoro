@@ -1,7 +1,7 @@
 //! Front door glue for root CLI `-t` configuration test (`mahoro_core::config`).
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -123,18 +123,22 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         (buf, "config.yaml".to_owned())
     } else {
         let cwd = std::env::current_dir().ok()?;
-        let home_dir = if flags.home_dir.is_empty() {
-            cwd.clone()
-        } else {
-            resolve_path(&cwd, Path::new(&flags.home_dir))
-        };
+        let home_dir = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
         let cfg_path = if flags.config_file.is_empty() {
             home_dir.join("config.yaml")
         } else {
             resolve_path(&cwd, Path::new(&flags.config_file))
         };
-        let Ok(bytes) = std::fs::read(&cfg_path) else {
-            return None;
+        mahoro_cli::initialize_config_file(&home_dir, &cfg_path).ok()?;
+        let bytes = match mahoro_cli::read_config_file(&cfg_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                return Some(report_failure(
+                    &error.to_string(),
+                    &cfg_path.display().to_string(),
+                ));
+            }
+            Err(_) => return None,
         };
         (bytes, cfg_path.display().to_string())
     };
@@ -162,10 +166,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
             config.raw.dns.validate_nameservers()
         };
         if let Err(error) = dns_result {
-            let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-            println!("time=\"{now}\" level=error msg={error:?}");
-            println!("configuration file {display_path} test failed");
-            return Some(ExitCode::FAILURE);
+            return Some(report_failure(&error, &display_path));
         }
     }
     let validated = validated.filter(|config| {
@@ -217,6 +218,12 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
+fn report_failure(error: &str, display_path: &str) -> ExitCode {
+    let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    println!("time=\"{now}\" level=error msg={error:?}");
+    println!("configuration file {display_path} test failed");
+    ExitCode::FAILURE
+}
 fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()

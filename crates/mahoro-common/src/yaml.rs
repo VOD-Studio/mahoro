@@ -7,6 +7,9 @@
 //! - Legacy YAML 1.1 octal numbers (`0755` alongside `0o755`) enabled.
 //! - Unknown struct fields silently ignored so top-level anchor holders (`p: &p`) work.
 
+use std::borrow::Cow;
+
+use granit_parser::{Event, Parser};
 use serde::de::DeserializeOwned;
 use serde_saphyr::{DuplicateKeyPolicy, Error, MergeKeyPolicy, Options};
 
@@ -30,25 +33,49 @@ pub fn mihomo_yaml_options() -> Options {
 pub fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, Error> {
     let opts = mihomo_yaml_options();
     match serde_saphyr::from_str_with_options(input, opts.clone()) {
-        Ok(val) => Ok(val),
-        Err(first_err) => {
-            // Fall back to multi-doc extraction only if input actually contains `---` separators,
-            // matching Go `yaml.Unmarshal` taking doc 0.
-            if input.contains("\n---") || input.starts_with("---") {
-                let mut docs: Vec<T> = serde_saphyr::from_multiple_with_options(input, opts)?;
-                if let Some(first) = docs.drain(..).next() {
-                    return Ok(first);
-                }
+        Ok(value) => Ok(value),
+        Err(error) if input.contains("---") || input.contains("...") => match first_document(input)
+        {
+            Some(first) if first.len() < input.len() => {
+                serde_saphyr::from_str_with_options(first, opts)
             }
-            Err(first_err)
-        }
+            _ => Err(error),
+        },
+        Err(error) => Err(error),
     }
 }
 
-/// Deserializes UTF-8 YAML bytes using [`from_str`].
+fn first_document(input: &str) -> Option<&str> {
+    let mut parser = Parser::new_from_str(input);
+    while let Some(Ok((event, span))) = parser.next_event() {
+        if matches!(event, Event::DocumentEnd { .. }) {
+            return input.get(..span.end.byte_offset()?);
+        }
+    }
+    None
+}
+
+/// Deserializes YAML bytes encoded as UTF-8 or UTF-16 with a byte order mark.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let s = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in YAML: {e}"))?;
-    from_str(s).map_err(|e| e.to_string())
+    let input = match bytes {
+        [0xff, 0xfe, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_le_bytes)?),
+        [0xfe, 0xff, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_be_bytes)?),
+        _ => Cow::Borrowed(
+            std::str::from_utf8(bytes)
+                .map_err(|error| format!("invalid UTF-8 in YAML: {error}"))?,
+        ),
+    };
+    from_str(&input).map_err(|error| error.to_string())
+}
+
+fn decode_utf16(bytes: &[u8], decode_unit: fn([u8; 2]) -> u16) -> Result<String, String> {
+    let (units, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err("invalid UTF-16 in YAML: incomplete code unit".into());
+    }
+    char::decode_utf16(units.iter().copied().map(decode_unit))
+        .collect::<Result<String, _>>()
+        .map_err(|error| format!("invalid UTF-16 in YAML: {error}"))
 }
 
 #[cfg(test)]

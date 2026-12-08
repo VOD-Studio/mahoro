@@ -50,7 +50,7 @@ pub enum ConfigSource {
 impl ConfigSource {
     pub fn read(&self) -> io::Result<Vec<u8>> {
         match self {
-            Self::File(path) => std::fs::read(path),
+            Self::File(path) => crate::read_config_file(path),
             Self::Bytes(bytes) => Ok(bytes.clone()),
         }
     }
@@ -663,7 +663,7 @@ fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    std::fs::read(resolved).map_err(|e| e.to_string())
+    crate::read_config_file(&resolved).map_err(|error| error.to_string())
 }
 
 pub fn ensure_supported_inbounds(raw: &RawConfig) -> Result<(), String> {
