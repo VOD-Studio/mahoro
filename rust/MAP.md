@@ -208,7 +208,7 @@
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal, credential reload, WebSocket and HTTPUpgrade early data, and gRPC coexistence on cleartext and ECH-enabled TLS verified; smux and alternative security layers pending) |
+| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal, credential reload, WebSocket, HTTPUpgrade, gRPC and smux v1 verified; Trojan-SS, sing multiplex options and alternative security layers pending) |
 | 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | open |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）

@@ -10,8 +10,11 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
+use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
-use mahoro_transport::trojan::{self, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanUdpReader};
+use mahoro_transport::trojan::{
+    self, CMD_MUX, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanUdpReader,
+};
 use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -146,15 +149,7 @@ where
     })?;
     // The reference listener consumes both delimiters without comparing their values.
     let _delimiter = stream.read_u16().await?;
-    let command = stream.read_u8().await?;
-    if !matches!(command, CMD_TCP | CMD_UDP) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported Trojan command {command}"),
-        ));
-    }
-    let address = SocksAddr::read_async(&mut stream).await?;
-    let _delimiter = stream.read_u16().await?;
+    let (command, address) = read_request(&mut stream, false).await?;
     let mut metadata = socks_addr_to_metadata(
         &address,
         InboundType::Trojan,
@@ -165,12 +160,63 @@ where
     );
     metadata.special_rules = route.rule.to_owned();
     metadata.special_proxy = route.proxy.to_owned();
+    if command == CMD_MUX {
+        return smux::serve(stream, move |mut child| {
+            let mut metadata = metadata.clone();
+            let tunnel = tunnel.clone();
+            async move {
+                let Ok((command, target)) = read_request(&mut child, true).await else {
+                    return;
+                };
+                metadata.dst_ip = target
+                    .to_socket_addr()
+                    .map(|address| address.ip().to_canonical());
+                metadata.dst_port = target.port();
+                metadata.host = match target {
+                    SocksAddr::Domain(host, _) => host,
+                    _ => String::new(),
+                };
+                let _ = relay_request(child, metadata, command, &tunnel).await;
+            }
+        })
+        .await;
+    }
+    relay_request(stream, metadata, command, &tunnel).await
+}
+
+async fn read_request(
+    stream: &mut (impl AsyncRead + Unpin),
+    multiplexed: bool,
+) -> io::Result<(u8, SocksAddr)> {
+    let command = stream.read_u8().await?;
+    if !(matches!(command, CMD_TCP | CMD_UDP) || command == CMD_MUX && !multiplexed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported Trojan command {command}"),
+        ));
+    }
+    let address = SocksAddr::read_async(stream).await?;
+    if !multiplexed {
+        let _delimiter = stream.read_u16().await?;
+    }
+    Ok((command, address))
+}
+
+async fn relay_request<IO>(
+    stream: IO,
+    mut metadata: Metadata,
+    command: u8,
+    tunnel: &Tunnel,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
     if command == CMD_TCP {
         tunnel.handle_tcp(stream, metadata).await
     } else {
         metadata.network = Network::Udp;
         metadata.host.clear();
-        relay_datagrams(stream, metadata, &tunnel).await
+        relay_datagrams(stream, metadata, tunnel).await
     }
 }
 
