@@ -54,6 +54,8 @@ pub enum DnsError {
     Io(std::io::Error),
     /// DNS wire protocol encode/decode error.
     Proto(String),
+    /// Unknown synthetic DNS response code in an upstream URL.
+    UnsupportedRcode(String),
     /// Error shared by callers of the same upstream query.
     Shared(Arc<Self>),
 }
@@ -67,6 +69,7 @@ impl fmt::Display for DnsError {
             Self::ResolveFailed(s) => write!(f, "dns resolve failed: {s}"),
             Self::Io(err) => write!(f, "dns I/O error: {err}"),
             Self::Proto(s) => write!(f, "dns protocol error: {s}"),
+            Self::UnsupportedRcode(s) => write!(f, "unsupported RCode type: {s}"),
             Self::Shared(error) => error.fmt(f),
         }
     }
@@ -91,6 +94,7 @@ pub enum NameServerProtocol {
     Http3,
     System,
     Dhcp,
+    Rcode(ResponseCode),
 }
 
 /// Parsed mihomo upstream nameserver entry (e.g. `8.8.8.8`, `tcp://1.1.1.1:53#PROXY`, `https://dns.google/dns-query`).
@@ -124,6 +128,25 @@ impl NameServer {
             return Ok(Self {
                 protocol: NameServerProtocol::System,
                 host: "system".to_string(),
+                port: 0,
+                path: None,
+                tag,
+            });
+        }
+        if let Some(value) = base.strip_prefix("rcode://") {
+            let name = value.split(['/', '?']).next().unwrap_or_default();
+            let code = match name {
+                "success" => ResponseCode::NoError,
+                "format_error" => ResponseCode::FormErr,
+                "server_failure" => ResponseCode::ServFail,
+                "name_error" => ResponseCode::NXDomain,
+                "not_implemented" => ResponseCode::NotImp,
+                "refused" => ResponseCode::Refused,
+                _ => return Err(DnsError::UnsupportedRcode(name.to_owned())),
+            };
+            return Ok(Self {
+                protocol: NameServerProtocol::Rcode(code),
+                host: name.to_owned(),
                 port: 0,
                 path: None,
                 tag,
@@ -612,10 +635,20 @@ impl DnsResolver {
             .queries
             .first()
             .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
+        let name = question.name().to_utf8();
+        let servers = self.select_nameservers(name.trim_end_matches('.'));
+        if let Some(code) = servers.iter().find_map(|server| match server.protocol {
+            NameServerProtocol::Rcode(code) => Some(code),
+            _ => None,
+        }) {
+            let mut response = req.clone();
+            response.metadata.message_type = MessageType::Response;
+            response.metadata.response_code = code;
+            return Ok((response, false));
+        }
         let upstream = || {
-            let name = question.name().to_utf8();
             self.race_upstreams(
-                self.select_nameservers(name.trim_end_matches('.')),
+                servers.to_vec(),
                 req.to_bytes().map_err(|e| DnsError::Proto(e.to_string())),
             )
         };
@@ -740,13 +773,13 @@ impl DnsResolver {
         })
     }
 
-    fn select_nameservers(&self, domain: &str) -> Vec<NameServer> {
+    fn select_nameservers(&self, domain: &str) -> &[NameServer] {
         if let Some(policy_servers) = self.config.policy.search(domain)
             && !policy_servers.is_empty()
         {
-            return policy_servers.clone();
+            return policy_servers;
         }
-        self.config.nameservers.clone()
+        &self.config.nameservers
     }
 
     fn race_upstreams(

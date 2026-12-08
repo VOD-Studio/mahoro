@@ -17,7 +17,9 @@ use mahoro_common::constant::{DnsMode, TunnelMode};
 use mahoro_common::metadata::{Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
-use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, NameServer, ResolverConfig};
+use mahoro_dns::resolver::{
+    CacheAlgorithm, DnsResolver, NameServer, NameServerProtocol, ResolverConfig,
+};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
 use mahoro_outbound::adapter::{BoxFuture, DialContext, ProxyAdapter, ProxyInfo, ProxyType};
@@ -205,14 +207,22 @@ impl Tunnel {
             .dns
             .nameserver
             .iter()
-            .filter_map(|s| NameServer::parse(s).ok())
-            .collect();
+            .map(|s| NameServer::parse(s))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
         let default_nameservers: Vec<NameServer> = raw
             .dns
             .default_nameserver
             .iter()
-            .filter_map(|s| NameServer::parse(s).ok())
-            .collect();
+            .map(|s| NameServer::parse(s))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
+        if default_nameservers
+            .iter()
+            .any(|server| matches!(server.protocol, NameServerProtocol::Rcode(_)))
+        {
+            return Err("default nameserver should be pure IP".into());
+        }
 
         let dns_mode = if raw.dns.enable {
             raw.dns.enhanced_mode

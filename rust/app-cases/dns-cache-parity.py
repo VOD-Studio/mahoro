@@ -146,6 +146,45 @@ def verify_arc(binary, server, upstream):
     print(f"{binary}: DNS ARC adaptive eviction and stale refresh parity passed")
 
 
+def verify_rcode(binary, server, upstream):
+    ctl, mixed, listen = dns["free_ports"](3)
+    config = config_for(mixed, listen, upstream, "lru", 4)
+    codes = ("success", "format_error", "server_failure", "name_error", "not_implemented", "refused")
+    config += "  nameserver-policy:\n" + "".join(
+        f"    {name.replace('_', '-')}.test: [rcode://{name}, {LOOPBACK}:{upstream}]\n"
+        for name in codes
+    )
+    request = dns["request"]
+    server.queries.clear()
+    with dns["daemon"](binary, config, ctl, mixed):
+        for code, name in enumerate(codes):
+            domain = name.replace("_", "-") + ".test"
+            query = question(domain, 16)
+            flags, answers, _ = decode(dns["wait_for_dns"](listen, query), query)
+            assert (flags, answers) == (0x8500 | code, []), (domain, flags, answers)
+            status, _, body = request(ctl, "GET", f"/dns/query?name={domain}&type=TXT")
+            assert status == 200 and body["Status"] == code and not body.get("Answer"), body
+        assert sum(server.queries.values()) == 0, server.queries
+        assert txt(listen, "ordinary")[0] == "1"
+
+        incomplete = config.replace("rcode://refused", "rcode://unknown-code")
+        status, _, body = request(ctl, "PUT", "/configs", {"payload": incomplete})
+        assert status == 400 and "unsupported RCode type: unknown-code" in body["message"], body
+        invalid_default = config.replace(
+            f"  default-nameserver: [{LOOPBACK}:{upstream}]", "  default-nameserver: [rcode://refused]",
+        )
+        status, _, body = request(ctl, "PUT", "/configs", {"payload": invalid_default})
+        assert status == 400 and "default nameserver should be pure IP" in body["message"], body
+
+        main = config.replace(
+            f"  nameserver: [{LOOPBACK}:{upstream}]", "  nameserver: [rcode://name_error]",
+        )
+        assert request(ctl, "PUT", "/configs", {"payload": main})[0] == 204
+        query = question("other.test", 16)
+        assert decode(udp_query(listen, query), query)[:2] == (0x8503, [])
+    print(f"{binary}: synthetic DNS nameserver status, policy and reload parity passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -159,6 +198,7 @@ def main():
                 path = str(Path(binary).resolve())
                 verify(path, server, upstream)
                 verify_arc(path, server, upstream)
+                verify_rcode(path, server, upstream)
 
 
 if __name__ == "__main__":
