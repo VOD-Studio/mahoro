@@ -2,6 +2,7 @@
 
 mod brutal;
 mod padding;
+mod yamux_keepalive;
 
 use std::future::{Future, poll_fn};
 use std::io;
@@ -154,6 +155,7 @@ where
     let mut config = yamux::Config::default();
     // One spare slot lets us reset a single overflow stream without closing the session.
     config.set_max_num_streams(MAX_STREAMS + 1);
+    let io = yamux_keepalive::KeepaliveIo::new(io);
     let mut connection = yamux::Connection::new(io.compat(), config, yamux::Mode::Server);
     let mut streams = JoinSet::new();
     // Polling the session also drives reads and writes for its active children.
