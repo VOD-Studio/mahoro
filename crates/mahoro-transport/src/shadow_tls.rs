@@ -1,4 +1,6 @@
-//! ShadowTLS record relay for the TLS 1.2 handshake in protocol version 1.
+//! ShadowTLS handshakes and application record framing.
+
+mod v2;
 
 use std::io;
 use std::pin::Pin;
@@ -9,6 +11,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 const HEADER_LEN: usize = 5;
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const HANDSHAKE: u8 = 22;
+
+pub use v2::{V2Stream, read_client_hello, relay_v2};
+
+async fn read_record(src: &mut (impl AsyncRead + Unpin), record: &mut Vec<u8>) -> io::Result<()> {
+    record.resize(HEADER_LEN, 0);
+    src.read_exact(record).await?;
+    let body_len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+    record.resize(HEADER_LEN + body_len, 0);
+    src.read_exact(&mut record[HEADER_LEN..]).await?;
+    Ok(())
+}
 
 /// Relay one TLS 1.2 handshake, leaving both streams at the first byte after
 /// their Finished flight. The caller drops the upstream and keeps the client stream.
@@ -30,12 +43,9 @@ async fn relay_finished(
     mut dst: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let mut saw_change_cipher_spec = false;
-    let mut record = vec![0; HEADER_LEN];
+    let mut record = Vec::new();
     loop {
-        src.read_exact(&mut record[..HEADER_LEN]).await?;
-        let body_len = usize::from(u16::from_be_bytes([record[3], record[4]]));
-        record.resize(HEADER_LEN + body_len, 0);
-        src.read_exact(&mut record[HEADER_LEN..]).await?;
+        read_record(&mut src, &mut record).await?;
         dst.write_all(&record).await?;
         dst.flush().await?;
         match record[0] {

@@ -22,13 +22,48 @@ pub struct NamedProxyConfig {
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
     pub mux: MuxOptions,
-    pub shadow_tls_v1: Option<ShadowTlsHandshake>,
+    pub shadow_tls: Option<ShadowTls>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShadowTlsHandshake {
     pub destination: String,
     pub proxy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowTlsV2 {
+    pub password: String,
+    pub handshake: ShadowTlsHandshake,
+    pub by_server_name: IndexMap<String, ShadowTlsHandshake>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShadowTls {
+    V1(ShadowTlsHandshake),
+    V2(ShadowTlsV2),
+}
+
+impl ShadowTls {
+    pub fn validate(&self) -> Result<(), String> {
+        let handshake = match self {
+            Self::V1(handshake) => handshake,
+            Self::V2(options) => &options.handshake,
+        };
+        if handshake.destination.is_empty() {
+            return Err("shadow-tls: missing default handshake information".to_owned());
+        }
+        if let Self::V2(options) = self {
+            for (host, handshake) in &options.by_server_name {
+                if host.is_empty() || handshake.destination.is_empty() {
+                    return Err(format!(
+                        "shadow-tls: invalid handshake for server name {host:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +105,7 @@ impl NamedProxyConfig {
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
         let mut mux = MuxOptions::default();
-        let mut shadow_tls_v1 = None;
+        let mut shadow_tls = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -91,10 +126,10 @@ impl NamedProxyConfig {
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            shadow_tls_v1 = parse_shadow_tls_v1(fields.get("shadow-tls"));
+            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
-                extra_transport: trojan_needs_extra_transport(&fields, shadow_tls_v1.is_some()),
+                extra_transport: trojan_needs_extra_transport(&fields, shadow_tls.is_some()),
             }
         } else {
             NamedProxyProtocol::Http
@@ -123,7 +158,7 @@ impl NamedProxyConfig {
             websocket_path,
             trojan_ss,
             mux,
-            shadow_tls_v1,
+            shadow_tls,
         })
     }
 }
@@ -153,18 +188,36 @@ fn disabled(fields: &StructureDecoder<'_>) -> bool {
         && matches!(fields.get_bool_opt("enable"), Ok(None | Some(false)))
 }
 
-fn parse_shadow_tls_v1(value: Option<&DynValue>) -> Option<ShadowTlsHandshake> {
+fn parse_shadow_tls(value: Option<&DynValue>) -> Option<ShadowTls> {
     let Some(DynValue::Map(layer)) = value else {
         return None;
     };
     let fields = StructureDecoder::new_proxy_or_inbound(layer);
-    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true)))
-        || !matches!(fields.get_i64_opt("version"), Ok(Some(1)))
-        || !valid_shadow_tls(&fields)
-    {
+    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true))) || !valid_shadow_tls(&fields) {
         return None;
     }
-    let Some(DynValue::Map(handshake)) = fields.get("handshake") else {
+    let handshake = shadow_tls_handshake(fields.get("handshake"))?;
+    match fields.get_i64_opt("version").ok()? {
+        Some(1) => Some(ShadowTls::V1(handshake)),
+        Some(2) => {
+            let mut by_server_name = IndexMap::new();
+            if let Some(DynValue::Map(entries)) = fields.get("handshake-for-server-name") {
+                for (name, entry) in entries {
+                    by_server_name.insert(name.clone(), shadow_tls_handshake(Some(entry))?);
+                }
+            }
+            Some(ShadowTls::V2(ShadowTlsV2 {
+                password: decode_text(&fields, "password", "password").ok()?,
+                handshake,
+                by_server_name,
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn shadow_tls_handshake(value: Option<&DynValue>) -> Option<ShadowTlsHandshake> {
+    let Some(DynValue::Map(handshake)) = value else {
         return Some(ShadowTlsHandshake::default());
     };
     let handshake = StructureDecoder::new_proxy_or_inbound(handshake);
@@ -357,7 +410,7 @@ mod tests {
         ] {
             let entry = serde_json::from_str(options).unwrap();
             let fields = StructureDecoder::new_proxy_or_inbound(&entry);
-            let shadow = parse_shadow_tls_v1(fields.get("shadow-tls"));
+            let shadow = parse_shadow_tls(fields.get("shadow-tls"));
             assert!(
                 trojan_needs_extra_transport(&fields, shadow.is_some()),
                 "{options}"

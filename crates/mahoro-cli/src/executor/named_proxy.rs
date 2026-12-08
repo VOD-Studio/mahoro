@@ -8,14 +8,14 @@ use std::time::Duration;
 
 #[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
-use mahoro_core::config::{NamedProxyConfig, NamedProxyProtocol};
+use mahoro_core::config::{NamedProxyConfig, NamedProxyProtocol, ShadowTls};
 use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
-    relay_shadow_tls_v1,
+    relay_shadow_tls_v1, relay_shadow_tls_v2,
 };
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -203,7 +203,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         {
             return Err("client-auth requires certificate".to_owned());
         }
-        if !allow_insecure && config.trojan_ss.is_none() && config.shadow_tls_v1.is_none() {
+        if !allow_insecure && config.trojan_ss.is_none() && config.shadow_tls.is_none() {
             return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
         }
     }
@@ -215,15 +215,13 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             grpc: !config.grpc_service_name.is_empty(),
         },
     )?;
-    if let Some(shadow) = &config.shadow_tls_v1 {
+    if let Some(shadow) = &config.shadow_tls {
         if tls.is_some() {
             return Err(
                 "security modes are mutually exclusive: certificate, shadow-tls".to_owned(),
             );
         }
-        if shadow.destination.is_empty() {
-            return Err("shadow-tls: missing default handshake information".to_owned());
-        }
+        shadow.validate()?;
     }
     Ok(tls)
 }
@@ -273,16 +271,33 @@ async fn serve(
                         let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
                     }
                 }
-                None => {
-                    if let Some(shadow) = &config.shadow_tls_v1
-                        && relay_shadow_tls_v1(&mut stream, shadow, current.running.tunnel.clone())
-                            .await
-                            .is_err()
-                    {
-                        return;
+                None => match &config.shadow_tls {
+                    Some(ShadowTls::V1(handshake)) => {
+                        if relay_shadow_tls_v1(
+                            &mut stream,
+                            handshake,
+                            current.running.tunnel.clone(),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            let _ =
+                                handle_proxy(stream, connection, &config, &auth, &current).await;
+                        }
                     }
-                    let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
-                }
+                    Some(ShadowTls::V2(options)) => {
+                        if let Ok(Some(stream)) =
+                            relay_shadow_tls_v2(stream, options, current.running.tunnel.clone())
+                                .await
+                        {
+                            let _ =
+                                handle_proxy(stream, connection, &config, &auth, &current).await;
+                        }
+                    }
+                    None => {
+                        let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
+                    }
+                },
             }
         });
     }
