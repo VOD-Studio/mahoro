@@ -84,7 +84,7 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
         ConfigSource::Bytes(_) => "config.yaml".to_owned(),
     };
     match settings.load().and_then(|config| {
-        Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)?;
+        validate_config_at(&config, &settings.home)?;
         Ok(config)
     }) {
         Ok(config) => {
@@ -114,6 +114,15 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
             Err((1, String::new()))
         }
     }
+}
+
+/// Validates a parsed configuration and installs any required DNS geodata.
+pub fn validate_config_at(config: &ValidatedConfig, home: &Path) -> Result<(), String> {
+    if Tunnel::needs_dns_geodata(&config.raw) {
+        runtime()?.block_on(Tunnel::prepare_dns_geodata(&config.raw, home))?;
+    }
+    Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), home)?;
+    Ok(())
 }
 
 fn info(message: &str) {
@@ -285,9 +294,14 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     let config = settings.load().ok()?;
     ensure_supported_inbounds(&config.raw).ok()?;
     check_controller(&config.raw).ok()?;
+    let runtime = runtime().ok()?;
+    if let Err(error) = runtime.block_on(Tunnel::prepare_dns_geodata(&config.raw, &settings.home)) {
+        eprintln!("{error}");
+        return Some(ExitCode::FAILURE);
+    }
     Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)
         .ok()?;
-    Some(match start(settings, config) {
+    Some(match runtime.block_on(serve(settings, config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -318,11 +332,17 @@ fn check_controller(raw: &RawConfig) -> Result<(), String> {
 fn start(settings: Settings, config: ValidatedConfig) -> Result<(), String> {
     ensure_supported_inbounds(&config.raw)?;
     check_controller(&config.raw)?;
+    runtime()?.block_on(async {
+        Tunnel::prepare_dns_geodata(&config.raw, &settings.home).await?;
+        serve(settings, config).await
+    })
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|error| error.to_string())?
-        .block_on(serve(settings, config))
+        .map_err(|error| error.to_string())
 }
 
 async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), String> {

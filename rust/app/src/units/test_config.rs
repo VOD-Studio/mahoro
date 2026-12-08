@@ -140,14 +140,31 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     };
 
     let start = Instant::now();
-    let validated = parse_and_validate(&config_bytes).ok().filter(|config| {
-        if config.raw.rule_providers.is_empty()
-            && config.raw.proxy_providers.is_empty()
-            && !config
-                .raw
-                .proxies
-                .iter()
-                .any(|proxy| proxy.contains_key("dialer-proxy"))
+    let mut validated = parse_and_validate(&config_bytes).ok();
+    if let Some(config) = &mut validated {
+        config.raw.geodata_mode |= flags.geodata_mode;
+    }
+    if let Some(config) = &validated
+        && Tunnel::needs_dns_geodata(&config.raw)
+    {
+        let cwd = std::env::current_dir().ok()?;
+        let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
+        if let Err(error) = mahoro_cli::validate_config_at(config, &home) {
+            let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+            println!("time=\"{now}\" level=error msg={error:?}");
+            println!("configuration file {display_path} test failed");
+            return Some(ExitCode::FAILURE);
+        }
+    }
+    let validated = validated.filter(|config| {
+        if Tunnel::needs_dns_geodata(&config.raw)
+            || (config.raw.rule_providers.is_empty()
+                && config.raw.proxy_providers.is_empty()
+                && !config
+                    .raw
+                    .proxies
+                    .iter()
+                    .any(|proxy| proxy.contains_key("dialer-proxy")))
         {
             return true;
         }
@@ -178,8 +195,6 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     } else {
         validated.raw.geosite_matcher.as_str()
     };
-    let _ = flags.geodata_mode;
-
     println!("time=\"{now}\" level=info msg=\"Start initial configuration in progress\"");
     println!("time=\"{now}\" level=info msg=\"Geodata Loader mode: {loader}\"");
     println!("time=\"{now}\" level=info msg=\"Geosite Matcher implementation: {matcher}\"");

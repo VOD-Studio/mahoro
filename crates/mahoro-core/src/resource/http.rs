@@ -1,4 +1,4 @@
-//! HTTP vehicle for provider resources, using the kernel's active outbound adapters.
+//! HTTP retrieval for providers and geodata files.
 
 use std::io::Read;
 use std::net::IpAddr;
@@ -27,6 +27,7 @@ use crate::config::RawConfig;
 use crate::tunnel::Tunnel;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const GEODATA_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 pub(crate) struct HttpSettings {
@@ -64,6 +65,22 @@ enum Fetch {
 }
 
 impl HttpResource {
+    pub(crate) fn for_geodata(source_url: &str, file: ResourceFile) -> Result<Self, String> {
+        let url = Url::parse(source_url).map_err(|error| error.to_string())?;
+        if !supported(&url) {
+            return Err("geodata URL must use http or https".to_owned());
+        }
+        Ok(Self {
+            url,
+            source_url: source_url.to_owned(),
+            proxy: String::new(),
+            headers: HeaderMap::new(),
+            file,
+            interval: Duration::ZERO,
+            limit: None,
+        })
+    }
+
     pub(crate) fn from_config(
         decoder: &StructureDecoder<'_>,
         home: &Path,
@@ -148,21 +165,26 @@ impl HttpResource {
 
     pub(crate) async fn refresh<T: Send + 'static>(
         &self,
-        tunnel: &Tunnel,
+        tunnel: Option<&Tunnel>,
         settings: &HttpSettings,
         hash: Option<[u8; 32]>,
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
     ) -> Result<Option<(T, [u8; 32])>, String> {
-        let cache = tunnel.cache().filter(|_| settings.use_etag);
+        let cache = tunnel.and_then(Tunnel::cache).filter(|_| settings.use_etag);
         let stored =
             cache.and_then(|cache| cache.get_etag_with_hash(&self.source_url).ok().flatten());
         let etag = stored
             .as_ref()
             .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
             .map(|stored| stored.etag.as_str());
+        let timeout = if tunnel.is_some() {
+            HTTP_TIMEOUT
+        } else {
+            GEODATA_TIMEOUT
+        };
         let output = tokio::time::timeout(
-            HTTP_TIMEOUT,
+            timeout,
             self.request(tunnel, &settings.agent, &settings.tls, etag, &on_response),
         )
         .await
@@ -204,7 +226,7 @@ impl HttpResource {
 
     async fn request(
         &self,
-        tunnel: &Tunnel,
+        tunnel: Option<&Tunnel>,
         agent: &str,
         tls: &TlsClientOptions,
         etag: Option<&str>,
@@ -323,7 +345,7 @@ impl HttpResource {
     async fn connect(
         &self,
         url: &Url,
-        tunnel: &Tunnel,
+        tunnel: Option<&Tunnel>,
         tls: &TlsClientOptions,
     ) -> Result<BoxedStream, String> {
         let host = url
@@ -333,29 +355,37 @@ impl HttpResource {
         let port = url
             .port_or_known_default()
             .ok_or("provider URL has no port")?;
-        let dst_ip = host.parse::<IpAddr>().ok();
-        let mut metadata = Metadata {
-            inbound_type: InboundType::Inner,
-            dst_ip,
-            dst_port: port,
-            host: if dst_ip.is_none() {
-                host.to_owned()
+        let outbound: BoxedStream = if let Some(tunnel) = tunnel {
+            let dst_ip = host.parse::<IpAddr>().ok();
+            let mut metadata = Metadata {
+                inbound_type: InboundType::Inner,
+                dst_ip,
+                dst_port: port,
+                host: if dst_ip.is_none() {
+                    host.to_owned()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            };
+            let adapter = if self.proxy.is_empty() {
+                tunnel.match_proxy(&mut metadata).await.adapter
             } else {
-                String::new()
-            },
-            ..Default::default()
-        };
-        let adapter = if self.proxy.is_empty() {
-            tunnel.match_proxy(&mut metadata).await.adapter
+                tunnel
+                    .get_proxy(&self.proxy)
+                    .ok_or_else(|| format!("proxy [{}] not found", self.proxy))?
+            };
+            adapter
+                .dial_tcp(&metadata, &tunnel.dial_context())
+                .await
+                .map_err(|error| error.to_string())?
         } else {
-            tunnel
-                .get_proxy(&self.proxy)
-                .ok_or_else(|| format!("proxy [{}] not found", self.proxy))?
+            Box::new(
+                tokio::net::TcpStream::connect((host, port))
+                    .await
+                    .map_err(|error| error.to_string())?,
+            )
         };
-        let outbound = adapter
-            .dial_tcp(&metadata, &tunnel.dial_context())
-            .await
-            .map_err(|error| error.to_string())?;
         if url.scheme() == "https" {
             let client = TlsClient::new(tls).map_err(|error| error.to_string())?;
             let stream = client

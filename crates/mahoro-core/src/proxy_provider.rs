@@ -366,7 +366,7 @@ impl ProxyProvider {
         let parser = parser.clone();
         let content = resource
             .refresh(
-                tunnel,
+                Some(tunnel),
                 settings,
                 self.snapshot().hash,
                 move |bytes| parser.decode(&name, bytes),

@@ -4,11 +4,14 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 from pathlib import Path
 import runpy
 import socketserver
 import struct
+import subprocess
+import tempfile
 import time
 
 
@@ -218,6 +221,85 @@ def exercise_geo(binary, main, backup):
     print(f"{binary}: DNS fallback LAN, GeoIP.dat, MMDB and GeoSite attribute parity passed")
 
 
+class GeodataSource(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.downloads[self.path] += 1
+        if self.path == "/geoip":
+            self.send_response(302)
+            self.send_header("Location", "/geoip.dat")
+            self.end_headers()
+            return
+        data = self.server.files.get(self.path)
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+def exercise_download(binary, main, backup, assets, preserve_failed_file):
+    ctl, mixed, listen = dns["free_ports"](3)
+    base = config_for(mixed, listen, main.server_address[1], backup.server_address[1])
+    port = assets.server_address[1]
+    geodata = f"""
+geodata-mode: true
+geox-url:
+  geoip: http://{LOOPBACK}:{port}/geoip
+  mmdb: http://{LOOPBACK}:{port}/country.MMDB
+  geosite: http://{LOOPBACK}:{port}/geosite.dat
+"""
+    configured = base.replace("    geoip: false", "    geoip: true\n    geosite: ['cn@fallback']")
+    daemon = dns["daemon"]
+    assets.downloads.clear()
+    with tempfile.TemporaryDirectory(prefix="mahoro-dns-geodata-") as home:
+        home = Path(home)
+        with daemon(binary, geodata + base, ctl, mixed, home=home):
+            assert not assets.downloads
+            corrupt = home / "GeoIP.dat"
+            corrupt.write_bytes(b"broken database")
+            status, _, response = dns["request"](ctl, "PUT", "/configs", {"payload": geodata + configured})
+            assert status == 204, response
+            assert answer(listen, "site") == "198.51.100.8"
+            assert answer(listen, "matched-geo") == "192.0.2.2"
+            assert corrupt.read_bytes() == assets.files["/geoip.dat"]
+            assert (home / "GeoSite.dat").read_bytes() == assets.files["/geosite.dat"]
+            assert set(assets.downloads) == {"/geoip", "/geoip.dat", "/geosite.dat"}
+        cached_counts = assets.downloads.copy()
+        with daemon(binary, geodata + configured, ctl, mixed, home=home):
+            assert answer(listen, "outside-geo") == "198.51.100.8"
+            assert assets.downloads == cached_counts
+
+    with tempfile.TemporaryDirectory(prefix="mahoro-dns-geodata-failure-") as home:
+        corrupt = Path(home, "GeoIP.dat")
+        corrupt.write_bytes(b"broken database")
+        with daemon(binary, geodata + base, ctl, mixed, home=home):
+            failed = geodata.replace(f":{port}/geoip", f":{port}/missing") + configured
+            status, _, response = dns["request"](ctl, "PUT", "/configs", {"payload": failed})
+            assert status == 400, response
+            assert answer(listen, "healthy") == "192.0.2.2"
+            assert assets.downloads["/missing"] == 1
+            if preserve_failed_file:
+                assert corrupt.read_bytes() == b"broken database"
+
+    geo_mmdb = geodata.replace("geodata-mode: true", "geodata-mode: false")
+    with tempfile.TemporaryDirectory(prefix="mahoro-dns-geodata-test-") as directory:
+        path = Path(directory, "config.yaml")
+        path.write_text(geo_mmdb + configured)
+        outcome = subprocess.run(
+            [binary, "-d", directory, "-f", str(path), "-t"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert outcome.returncode == 0, (outcome.stdout, outcome.stderr)
+        assert Path(directory, "geoip.metadb").read_bytes() == assets.files["/country.MMDB"]
+        assert assets.downloads["/country.MMDB"] == 1
+    print(f"{binary}: Geo data download, corruption recovery, reuse and config-test parity passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -227,11 +309,16 @@ def main():
         main, backup = server(primary=True), server(primary=False)
         stack.enter_context(dns["serving"](main))
         stack.enter_context(dns["serving"](backup))
-        for binary in (args.original, args.build):
+        assets = ThreadingHTTPServer((LOOPBACK, 0), GeodataSource)
+        assets.files = {"/" + filename: data for filename, data in geo_fixtures().items()}
+        assets.downloads = Counter()
+        stack.enter_context(dns["serving"](assets))
+        for binary, preserve_failed_file in ((args.original, False), (args.build, True)):
             if binary:
                 path = str(Path(binary).resolve())
                 exercise(path, main, backup)
                 exercise_geo(path, main, backup)
+                exercise_download(path, main, backup, assets, preserve_failed_file)
 
 
 if __name__ == "__main__":

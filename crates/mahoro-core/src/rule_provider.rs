@@ -221,7 +221,7 @@ impl RuleProvider {
         let format = self.format;
         let content = http
             .refresh(
-                tunnel,
+                Some(tunnel),
                 settings,
                 hash,
                 move |bytes| {

@@ -170,6 +170,17 @@ impl Tunnel {
         Self::build(&config.raw, config.rules.clone(), cache, stats, home)
     }
 
+    /// Checks whether DNS needs to load external geodata filters.
+    #[must_use]
+    pub fn needs_dns_geodata(raw: &RawConfig) -> bool {
+        crate::dns_config::needs_geodata(raw)
+    }
+
+    /// Prepares geodata before activating fallback DNS filters.
+    pub async fn prepare_dns_geodata(raw: &RawConfig, home: &Path) -> Result<(), String> {
+        crate::dns_config::prepare_geodata(raw, home).await
+    }
+
     fn build(
         raw: &RawConfig,
         rules: Vec<RuleRef>,
