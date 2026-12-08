@@ -131,6 +131,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - `listeners:` 下的 `type: tunnel` 支持端口列表和区间、入站名称、指定代理、指定规则链及嵌套 `SUB-RULE`。监听器可指定 Linux `routing-mark`。控制面热重载会应用监听器配置，已建立的 TCP 连接继续转发。[命名隧道实机对照](app-cases/named-tunnel-parity.py) 验证 TCP、UDP、`IN-NAME`、连接元数据、配置诊断、端口冲突和重载，Front Door 回退日志为空。
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
+- `DIRECT` 和 `COMPATIBLE` 按适配器登记 TCP 源地址及本地 UDP 源端口，连接关闭后清理登记。TCP 接收早于套接字登记时会等待对应目的地址的拨号完成，再核对实际源地址。保留 `DISABLE_LOOPBACK_DETECTOR` 和 CMFA 的禁用行为。[直连回环实机对照](app-cases/direct-loopback-parity.py) 验证普通转发、TCP/UDP 回环判定和环境开关。Front Door 回退日志为空。
 - SIGHUP 重新读取启动配置并应用 CLI 覆盖，重绑 TCP、TLS 和 Unix 控制面监听器。新监听器使用新的 Bearer、CORS 和 DoH 设置。旧的 HTTP 持久连接关闭，已升级的 WebSocket 继续收发。无效配置保留正在运行的监听器，单个监听器绑定失败时其他监听器继续服务。`PUT /configs` 只重新加载代理内核。[SIGHUP 实机对照](app-cases/controller-sighup-parity.py)
 - Windows 上可通过 `external-controller-pipe` 或 `-ext-ctl-pipe` 监听 `\\.\pipe\mahoro` 这类地址。管道的 REST 和 WebSocket 访问由 Windows ACL 控制，默认 ACL 与参考实现一致，可通过 `LISTEN_NAMEDPIPE_SDDL` 配置。管道名称冲突或 SDDL 无效时，其他控制面监听器仍可服务。[Windows 管道对照脚本](app-cases/controller-pipe-parity.py)
 - 独立命令提供 `-d`、`-f`、`-ext-ctl`、`-secret`、`-t`、`-v`、`age`、`generate` 和 `convert-ruleset`。常规守护进程入口已接入 Front Door，`RUST_ANYTHING_UNIT_DAEMON=original` 可切回参考实现。
@@ -140,7 +141,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**74/74**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**75/75**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
@@ -172,6 +173,7 @@ python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/deb
 unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.ipv4.tcp_fastopen=519 net.mptcp.enabled=0 && python3 rust/app-cases/inbound-socket-parity.py --mptcp-fallback --fast-open-data --front-door rust/app/target/debug/mihomo'
 python3 rust/app-cases/outbound-mptcp-parity.py --front-door rust/app/target/debug/mihomo
 unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.mptcp.enabled=0 && python3 rust/app-cases/outbound-mptcp-parity.py --mptcp-fallback --front-door rust/app/target/debug/mihomo'
+python3 rust/app-cases/direct-loopback-parity.py --front-door rust/app/target/debug/mihomo
 cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo

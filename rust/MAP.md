@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **48 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **74/74**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **20.0% (4/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **49 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **75/75**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **20.0% (4/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 20.0%）
 
@@ -135,7 +135,7 @@
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
 | 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | in_progress (TCP plus SOCKS5, Shadowsocks, Trojan, VLESS and VMess UDP tracking, nested counters and API close verified) |
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (IPv4/IPv6 pools, domain/GeoSite/rule-set lists and ordered FakeIP rules, in-memory reload and opt-in restart persistence) |
-| 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
+| 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | done (DIRECT and COMPATIBLE TCP/UDP loopback detection, socket release and environment override verified) |
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and SOCKS5 UDP associations verified with inner tracking, connected UDP dialing used by WireGuard pending) |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |

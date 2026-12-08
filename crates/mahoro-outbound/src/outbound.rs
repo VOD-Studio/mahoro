@@ -5,7 +5,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -13,6 +15,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::DnsResolver;
+use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
@@ -34,8 +37,8 @@ use mahoro_transport::vmess::{
 };
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
 use mahoro_transport::xudp::Xudp;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -149,6 +152,7 @@ async fn dial_server_stream(
 pub struct DirectAdapter {
     name: String,
     delays: DelayStore,
+    loopback: Option<LoopbackDetector>,
 }
 
 impl DirectAdapter {
@@ -157,6 +161,7 @@ impl DirectAdapter {
         Self {
             name: "DIRECT".to_string(),
             delays: DelayStore::new(),
+            loopback: LoopbackDetector::from_environment(),
         }
     }
 }
@@ -166,6 +171,7 @@ impl DirectAdapter {
         Self {
             name: "COMPATIBLE".to_owned(),
             delays: DelayStore::new(),
+            loopback: LoopbackDetector::from_environment(),
         }
     }
 }
@@ -179,6 +185,7 @@ impl Default for DirectAdapter {
 struct DirectDatagram {
     socket: UdpSocket,
     dual_stack: bool,
+    _registration: Option<LoopbackRegistration<u16>>,
 }
 
 impl DatagramSocket for DirectDatagram {
@@ -227,6 +234,7 @@ impl DatagramRelay {
                 Box::new(DirectDatagram {
                     socket: ctx.dialer.bind_udp(local, None)?,
                     dual_stack: false,
+                    _registration: None,
                 })
             }
         };
@@ -246,6 +254,49 @@ impl DatagramRelay {
             }
         }
     }
+}
+
+struct DirectStream {
+    stream: TcpStream,
+    _registration: LoopbackRegistration<SocketAddr>,
+}
+
+impl AsyncRead for DirectStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for DirectStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+fn reject_loopback(metadata: &Metadata) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        format!(
+            "reject loopback connection to: {}",
+            metadata.remote_address()
+        ),
+    )
 }
 
 impl ProxyAdapter for DirectAdapter {
@@ -268,6 +319,18 @@ impl ProxyAdapter for DirectAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            if let (Some(detector), Some(ip)) = (&self.loopback, metadata.src_ip)
+                && detector
+                    .is_tcp_loopback(
+                        SocketAddr::new(ip, metadata.src_port),
+                        metadata
+                            .in_ip
+                            .map(|ip| SocketAddr::new(ip, metadata.in_port)),
+                    )
+                    .await?
+            {
+                return Err(reject_loopback(metadata));
+            }
             let direct = ctx.resolver.direct();
             let ip = metadata.dst_ip.filter(|_| {
                 direct.is_none()
@@ -290,7 +353,20 @@ impl ProxyAdapter for DirectAdapter {
                 )
                 .await?
             };
+            let pending = self
+                .loopback
+                .as_ref()
+                .map(|detector| detector.begin_tcp(&addrs));
             let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
+            if let (Some(detector), Ok(addr)) = (&self.loopback, tcp.local_addr()) {
+                let peer = tcp.peer_addr().ok().map(|addr| addr.ip().to_canonical());
+                let tracked = DirectStream {
+                    stream: tcp,
+                    _registration: detector.register_tcp(addr),
+                };
+                drop(pending);
+                return Ok(with_remote_ip(Box::new(tracked), peer));
+            }
             Ok(Box::new(tcp) as BoxedStream)
         })
     }
@@ -300,6 +376,11 @@ impl ProxyAdapter for DirectAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            if let (Some(detector), Some(ip)) = (&self.loopback, metadata.src_ip)
+                && detector.is_udp_loopback(SocketAddr::new(ip, metadata.src_port))?
+            {
+                return Err(reject_loopback(metadata));
+            }
             let target =
                 resolve_udp_target(ctx.resolver.direct().unwrap_or(&ctx.resolver), metadata)
                     .await?;
@@ -313,8 +394,18 @@ impl ProxyAdapter for DirectAdapter {
                     ),
                     Err(err) => return Err(err),
                 };
+            let registration = self.loopback.as_ref().and_then(|detector| {
+                socket
+                    .local_addr()
+                    .ok()
+                    .map(|addr| detector.register_udp(addr.port()))
+            });
             Ok(TrackedDatagram {
-                socket: Box::new(DirectDatagram { socket, dual_stack }),
+                socket: Box::new(DirectDatagram {
+                    socket,
+                    dual_stack,
+                    _registration: registration,
+                }),
                 destination: target,
                 uses_direct_dns: true,
                 chain: vec![self.name.to_owned()],

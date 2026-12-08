@@ -15,7 +15,7 @@ workspace = true
 default = ["tun-userspace"]
 tun-userspace = ["mahoro-tun/tun-userspace"]
 low-memory = ["mahoro-rules/low-memory"]
-android-cmfa = ["mahoro-tun/android-cmfa"]
+android-cmfa = ["mahoro-tun/android-cmfa", "mahoro-net/android-cmfa"]
 
 [dependencies]
 base64 = "0.22"
