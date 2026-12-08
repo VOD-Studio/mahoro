@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fancy_regex::Regex;
 
@@ -16,6 +17,15 @@ pub trait ProxySource: Send + Sync {
 
     fn health_url(&self) -> &str {
         ""
+    }
+
+    fn register_health_check(
+        &self,
+        _url: &str,
+        _expected: &[RangeInclusive<u16>],
+        _filter: &Arc<NameFilters>,
+        _interval: Option<Duration>,
+    ) {
     }
 
     fn touch(&self) {}

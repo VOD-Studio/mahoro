@@ -38,6 +38,7 @@ pub struct ProxyProvider {
     state: RwLock<ProxyProviderSnapshot>,
     resource_lock: tokio::sync::Mutex<()>,
     health: HealthSettings,
+    extra_health: RwLock<ExtraHealth>,
     last_touch: Mutex<Option<Instant>>,
     last_health_check: tokio::sync::Mutex<Option<Instant>>,
     health_updates: watch::Sender<()>,
@@ -102,6 +103,24 @@ struct HealthSettings {
     expected: Vec<RangeInclusive<u16>>,
     interval: Option<Duration>,
     lazy: bool,
+}
+
+#[derive(Default)]
+struct ExtraHealth {
+    interval: Option<Duration>,
+    probes: IndexMap<String, HealthProbe>,
+}
+
+#[derive(Clone)]
+struct HealthProbe {
+    expected: Vec<RangeInclusive<u16>>,
+    filters: Vec<Arc<NameFilters>>,
+}
+
+impl HealthProbe {
+    fn includes(&self, name: &str) -> bool {
+        self.filters.is_empty() || self.filters.iter().any(|filter| filter.matches(name))
+    }
 }
 
 impl HealthSettings {
@@ -194,6 +213,7 @@ impl ProxyProvider {
             }),
             resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings::parse(decoder.get("health-check"))?,
+            extra_health: RwLock::default(),
             last_touch: Mutex::new(None),
             last_health_check: tokio::sync::Mutex::new(None),
             health_updates: watch::Sender::new(()),
@@ -219,6 +239,7 @@ impl ProxyProvider {
                 interval: None,
                 lazy: true,
             },
+            extra_health: RwLock::default(),
             last_touch: Mutex::new(None),
             last_health_check: tokio::sync::Mutex::new(None),
             health_updates: watch::Sender::new(()),
@@ -434,7 +455,12 @@ impl ProxyProvider {
     }
 
     pub(crate) fn health_interval(&self) -> Option<Duration> {
-        self.health.interval
+        self.health.interval.or_else(|| {
+            self.extra_health
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .interval
+        })
     }
 
     pub(crate) fn health_updates(&self) -> watch::Receiver<()> {
@@ -451,9 +477,6 @@ impl ProxyProvider {
     }
 
     pub async fn health_check(&self, context: &DialContext) {
-        if self.health.url.is_empty() {
-            return;
-        }
         let mut last_check = self.last_health_check.lock().await;
         if last_check.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
             return;
@@ -462,18 +485,40 @@ impl ProxyProvider {
         if members.is_empty() {
             return;
         }
+        let mut probes = self
+            .extra_health
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .probes
+            .clone();
+        if !self.health.url.is_empty() {
+            probes.insert(
+                self.health.url.clone(),
+                HealthProbe {
+                    expected: self.health.expected.clone(),
+                    filters: Vec::new(),
+                },
+            );
+        }
+        if probes.is_empty() {
+            return;
+        }
         let mut pending = tokio::task::JoinSet::new();
-        for proxy in members.iter().cloned() {
-            if pending.len() >= 10 {
-                let _ = pending.join_next().await;
+        for (url, probe) in probes {
+            for proxy in members.iter().filter(|proxy| probe.includes(proxy.name())) {
+                if pending.len() >= 10 {
+                    let _ = pending.join_next().await;
+                }
+                let context = context.clone();
+                let proxy = proxy.clone();
+                let url = url.clone();
+                let expected = probe.expected.clone();
+                let timeout = self.health.timeout;
+                pending.spawn(async move {
+                    let _ =
+                        url_test_delay_expected(&*proxy, &context, &url, timeout, &expected).await;
+                });
             }
-            let context = context.clone();
-            let url = self.health.url.clone();
-            let expected = self.health.expected.clone();
-            let timeout = self.health.timeout;
-            pending.spawn(async move {
-                let _ = url_test_delay_expected(&*proxy, &context, &url, timeout, &expected).await;
-            });
         }
         while pending.join_next().await.is_some() {}
         *last_check = Some(Instant::now());
@@ -512,8 +557,36 @@ impl ProxySource for ProxyProvider {
         &self.health.url
     }
 
+    fn register_health_check(
+        &self,
+        url: &str,
+        expected: &[RangeInclusive<u16>],
+        filter: &Arc<NameFilters>,
+        interval: Option<Duration>,
+    ) {
+        let url = url.trim();
+        if url.is_empty() || url == self.health.url {
+            return;
+        }
+        let mut extra = self
+            .extra_health
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        extra.interval = extra.interval.or(interval);
+        let probe = extra
+            .probes
+            .entry(url.to_owned())
+            .or_insert_with(|| HealthProbe {
+                expected: expected.to_vec(),
+                filters: Vec::new(),
+            });
+        if !filter.is_empty() {
+            probe.filters.push(filter.clone());
+        }
+    }
+
     fn touch(&self) {
-        if self.health.lazy && self.health.interval.is_some() {
+        if self.health.lazy && self.health_interval().is_some() {
             *self
                 .last_touch
                 .lock()

@@ -7,7 +7,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use mahoro_common::structure::DynValue;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_core::config::RawConfig;
 use mahoro_outbound::adapter::{ProxyAdapter, ProxyType, url_test_delay_expected};
 use mahoro_outbound::provider::parse_expected_status;
@@ -100,8 +100,17 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
             fallback
         });
         if info.proxy_type != ProxyType::Selector {
-            let status = string("expected-status");
-            result["expectedStatus"] = json!(if status.is_empty() { "*" } else { status });
+            let status = definition.and_then(|def| {
+                StructureDecoder::new_weak(def)
+                    .get_string_opt("expected-status")
+                    .ok()
+                    .flatten()
+            });
+            let status = status
+                .as_deref()
+                .map(str::trim)
+                .filter(|status| !status.is_empty());
+            result["expectedStatus"] = json!(status.unwrap_or("*"));
         }
         if let Some(fixed) = proxy.fixed() {
             result["fixed"] = json!(fixed);

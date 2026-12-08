@@ -11,7 +11,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::murmur3::sum32 as murmur3_sum32;
-use mahoro_common::structure::DynValue;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use tokio::task::JoinSet;
 
 use crate::adapter::{
@@ -19,7 +19,7 @@ use crate::adapter::{
     ProxyType, TrackedStream, url_test_delay,
 };
 
-use crate::provider::{NameFilters, ProxySnapshot, ProxySource};
+use crate::provider::{NameFilters, ProxySnapshot, ProxySource, parse_expected_status};
 
 #[derive(Default)]
 struct GroupSnapshot {
@@ -30,7 +30,7 @@ struct GroupSnapshot {
 struct GroupMembers {
     configured: ProxySnapshot,
     sources: Vec<Arc<dyn ProxySource>>,
-    include: NameFilters,
+    include: Arc<NameFilters>,
     exclude: NameFilters,
     exclude_types: Vec<String>,
     fallback: ProxySnapshot,
@@ -43,7 +43,7 @@ impl GroupMembers {
         Self {
             configured: proxies.into(),
             sources: Vec::new(),
-            include: NameFilters::default(),
+            include: Arc::default(),
             exclude: NameFilters::default(),
             exclude_types: Vec::new(),
             fallback: ProxySnapshot::default(),
@@ -1027,7 +1027,9 @@ pub fn build_proxy_groups_with_providers(
             let include_all = get_bool(def, "include-all", false);
             let mut static_names = get_str_list(def, "proxies");
             let mut source_names = get_str_list(def, "use");
-            let include = NameFilters::parse(&get_str(def, "filter").unwrap_or_default())?;
+            let include = Arc::new(NameFilters::parse(
+                &get_str(def, "filter").unwrap_or_default(),
+            )?);
             if include_all || get_bool(def, "include-all-providers", false) {
                 source_names.clone_from(&all_providers);
             }
@@ -1078,16 +1080,34 @@ pub fn build_proxy_groups_with_providers(
                 .iter()
                 .filter_map(|member| registry.get(member).cloned())
                 .collect();
-            let url = get_str(def, "url")
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| {
-                    sources
-                        .iter()
-                        .map(|source| source.health_url())
-                        .find(|url| !url.is_empty())
-                        .unwrap_or(DEFAULT_TEST_URL)
-                        .to_owned()
-                });
+            let decoder = StructureDecoder::new_weak(def);
+            let expected_status = decoder
+                .get_string_opt("expected-status")
+                .map_err(|error| error.to_string())?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "*".to_owned());
+            let expected = parse_expected_status(&expected_status)
+                .map_err(|error| format!("{name}: {error}"))?;
+            let url = match get_str(def, "url").filter(|url| !url.is_empty()) {
+                Some(url) => {
+                    let interval = decoder
+                        .get_u64_opt("interval")
+                        .map_err(|error| error.to_string())?
+                        .filter(|&seconds| seconds != 0)
+                        .map(Duration::from_secs);
+                    for source in &sources {
+                        source.register_health_check(&url, &expected, &include, interval);
+                    }
+                    url
+                }
+                None => sources
+                    .iter()
+                    .map(|source| source.health_url())
+                    .find(|url| !url.is_empty())
+                    .unwrap_or(DEFAULT_TEST_URL)
+                    .to_owned(),
+            };
             if !configured.is_empty() {
                 if providers.contains_key(&name) {
                     return Err(format!("{name}: duplicate provider"));
@@ -1097,9 +1117,7 @@ pub fn build_proxy_groups_with_providers(
                     CompatibleGroup {
                         proxies: configured.clone(),
                         test_url: url.clone(),
-                        expected_status: get_str(def, "expected-status")
-                            .filter(|value| !value.trim().is_empty())
-                            .unwrap_or_else(|| "*".to_owned()),
+                        expected_status,
                     },
                 );
             }

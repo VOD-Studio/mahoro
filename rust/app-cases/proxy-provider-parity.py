@@ -556,11 +556,62 @@ rules:
     return cases
 
 
+def group_probes(binary):
+    ctl, mixed = free_ports(2)
+    cases = {}
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks:
+        base = f"http://{LOOPBACK}:80"
+        shared = base + "/shared"
+        separate = base + "/separate"
+        provider = base + "/provider"
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  nodes:
+    type: inline
+    payload:
+      - {{name: one, type: socks5, server: "{LOOPBACK}", port: {socks}}}
+      - {{name: two, type: socks5, server: "{LOOPBACK}", port: {socks}}}
+      - {{name: ignored, type: socks5, server: "{LOOPBACK}", port: {socks}}}
+    health-check: {{enable: false, url: "{provider}", expected-status: 204}}
+proxy-groups:
+  - {{name: first, type: fallback, url: "{shared}", expected-status: 204, interval: 1, filter: "^one$", use: [nodes]}}
+  - {{name: second, type: fallback, url: "{shared}", expected-status: 204, filter: "^two$", use: [nodes]}}
+  - {{name: third, type: url-test, url: "{separate}", expected-status: 200, filter: "^one$", use: [nodes]}}
+rules: ["MATCH,DIRECT"]
+"""
+        with daemon(binary, config, ctl, mixed):
+            def probe_states():
+                status, _, value = request(ctl, "GET", "/providers/proxies/nodes")
+                assert status == 200 and value["testUrl"] == provider
+                return {proxy["name"]: {url: result["alive"] for url, result in proxy["extra"].items()}
+                        for proxy in value["proxies"]}
+
+            states = wait_until(
+                probe_states,
+                lambda states: {provider, shared, separate} <= states["one"].keys() and
+                {provider, shared} <= states["two"].keys() and provider in states["ignored"],
+                "groups did not run their configured provider probes",
+            )
+            cases["shared URL merges group filters"] = {name: state[shared] for name, state in states.items() if shared in state}
+            cases["separate URL keeps its expected status"] = {name: state[separate] for name, state in states.items() if separate in state}
+            cases["provider URL checks every node"] = {name: state[provider] for name, state in states.items() if provider in state}
+            assert cases["shared URL merges group filters"] == {"one": True, "two": True}, cases
+            assert cases["separate URL keeps its expected status"] == {"one": False}, cases
+            assert cases["provider URL checks every node"] == {"one": True, "two": True, "ignored": True}
+            cases["group reports numeric expected status"] = request(ctl, "GET", "/proxies/third")
+            group = cases["group reports numeric expected status"][2]
+            normalize_proxy(group)
+            assert group["expectedStatus"] == "200"
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file", "http", "health", "routing"))
+    parser.add_argument("--case", choices=("inline", "file", "http", "health", "routing", "group-probes"))
     args = parser.parse_args()
     cases = {
         "inline": inline,
@@ -568,6 +619,7 @@ def main():
         "http": http_providers,
         "health": health_checks,
         "routing": health_routing,
+        "group-probes": group_probes,
     }
     selected = (args.case,) if args.case else cases
     return bool(sum(compare(name, cases[name](args.original), cases[name](args.build), "Proxy providers") for name in selected))
