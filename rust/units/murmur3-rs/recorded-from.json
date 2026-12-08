@@ -1,0 +1,15 @@
+{
+  "unit": "common/murmur3/",
+  "files": 2,
+  "fingerprint": "3aa261208e086f31",
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false
+  },
+  "cases": 109,
+  "cases_hash": "5a919b79d8907c8e",
+  "generated": 409,
+  "dropped": 0,
+  "inapplicable": 300
+}

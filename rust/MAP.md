@@ -46,7 +46,7 @@
 | 0 | `common/deque/` | 421 | 37 | 0 (0) | native-rust + app-replay | open |
 | 0 | `common/lru/` | 208 | 39 | 6 (0) | native-rust + app-replay | open |
 | 0 | `common/maphash/` | 114 | 76 | 7 (0) | native-rust + app-replay | open |
-| 0 | `common/murmur3/` | 146 | 55 | 4 (2) | cgo-unit + wire | open |
+| 0 | `common/murmur3/` | 146 | 55 | 4 (2) | cgo-unit + wire | done (gate pass, 109/109 exact) |
 | 0 | `common/observable/` | 88 | 64 | 1 (0) | native-rust + app-replay | open |
 | 0 | `common/once/` | 117 | 61 | 7 (0) | native-rust + app-replay | open |
 | 0 | `common/orderedmap/` | 364 | 25 | 3 (0) | native-rust + app-replay | open |

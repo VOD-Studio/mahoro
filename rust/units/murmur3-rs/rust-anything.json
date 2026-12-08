@@ -1,0 +1,75 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/run/media/xfy/Plextor512/Developer/mahoro/reference/mihomo",
+  "unit": "common/murmur3/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "murmur3-rs",
+  "exports": [
+    {
+      "name": "Sum32",
+      "file": "common/murmur3/murmur32.go",
+      "line": 99,
+      "params": [
+        {
+          "name": "data",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(uint32)",
+      "prototype": "func Sum32(data []byte) uint32"
+    },
+    {
+      "name": "Sum32WithSeed",
+      "file": "common/murmur3/murmur32.go",
+      "line": 101,
+      "params": [
+        {
+          "name": "data",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint32"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(uint32)",
+      "prototype": "func Sum32WithSeed(data []byte, seed uint32) uint32"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "New32",
+      "file": "common/murmur3/murmur32.go",
+      "line": 29,
+      "reason": "uses `hash.Hash32` from another package"
+    },
+    {
+      "name": "New32WithSeed",
+      "file": "common/murmur3/murmur32.go",
+      "line": 32,
+      "reason": "uses `hash.Hash32` from another package"
+    }
+  ],
+  "end_state": "scaffold"
+}
