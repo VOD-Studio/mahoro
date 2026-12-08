@@ -7,7 +7,7 @@ use std::time::Duration;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_common::metadata::Metadata;
-use mahoro_net::sniffer::{SniffError, SniffProtocol, sniff_http, sniff_tls};
+use mahoro_net::sniffer::{HttpSniffer, SniffError, SniffProtocol, TCP_SNIFF_LIMIT, sniff_tls};
 use mahoro_rules::cidr::{IpCidrSet, is_lan};
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::mrs::RuleBehavior;
@@ -21,7 +21,6 @@ use crate::geo_runtime::GeoRuntime;
 use crate::rule_provider::{RuleProvider, RuleProviders};
 
 const READ_WINDOW: Duration = Duration::from_secs(1);
-const MAX_PREFIX: usize = 64 * 1024;
 const READ_CHUNK: usize = 4096;
 const FAILURE_LIMIT: u8 = 6;
 const FAILURE_TTL: Duration = Duration::from_secs(600);
@@ -133,7 +132,11 @@ impl Sniffer {
             .filter(|protocol| {
                 protocol.kind != SniffProtocol::Quic && protocol.supports(metadata.dst_port)
             })
-            .map(|protocol| (protocol, 1))
+            .map(|protocol| TcpCandidate {
+                protocol,
+                minimum: 1,
+                http: HttpSniffer::default(),
+            })
             .collect();
         let target = (metadata.dst_ip, metadata.dst_port);
         if candidates.is_empty() || (!force && self.too_many_failures(target)) {
@@ -252,11 +255,11 @@ async fn read_prefix(
     want: usize,
     deadline: Instant,
 ) -> bool {
-    if want > MAX_PREFIX {
+    if want > TCP_SNIFF_LIMIT {
         return false;
     }
     while prefix.len() < want {
-        let remaining = MAX_PREFIX - prefix.len();
+        let remaining = TCP_SNIFF_LIMIT - prefix.len();
         prefix.reserve(remaining.min(READ_CHUNK.max(want - prefix.len())));
         let mut reader = (&mut *inbound).take(remaining as u64);
         if !matches!(
@@ -269,34 +272,40 @@ async fn read_prefix(
     true
 }
 
+struct TcpCandidate<'a> {
+    protocol: &'a Protocol,
+    minimum: usize,
+    http: HttpSniffer,
+}
+
 async fn sniff_more<'a>(
     inbound: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
-    candidates: &mut Vec<(&'a Protocol, usize)>,
+    candidates: &mut Vec<TcpCandidate<'a>>,
 ) -> Option<(String, &'a Protocol)> {
     let deadline = Instant::now() + READ_WINDOW;
     let mut want = prefix.len();
     while read_prefix(inbound, prefix, want, deadline).await {
         let mut result = None;
-        candidates.retain_mut(|(protocol, minimum)| {
+        candidates.retain_mut(|candidate| {
             if result.is_some() {
                 return false;
             }
-            if *minimum > prefix.len() {
+            if candidate.minimum > prefix.len() {
                 return true;
             }
-            let sniffed = match protocol.kind {
+            let sniffed = match candidate.protocol.kind {
                 SniffProtocol::Tls => sniff_tls(prefix),
-                SniffProtocol::Http => sniff_http(prefix),
+                SniffProtocol::Http => candidate.http.sniff(prefix),
                 SniffProtocol::Quic => return false,
             };
             match sniffed {
                 Ok(domain) => {
-                    result = Some((domain, *protocol));
+                    result = Some((domain, candidate.protocol));
                     false
                 }
                 Err(SniffError::NeedMoreData(size)) if size > prefix.len() => {
-                    *minimum = size;
+                    candidate.minimum = size;
                     true
                 }
                 Err(_) => false,
@@ -305,7 +314,7 @@ async fn sniff_more<'a>(
         if result.is_some() {
             return result;
         }
-        want = candidates.iter().map(|(_, minimum)| *minimum).min()?;
+        want = candidates.iter().map(|candidate| candidate.minimum).min()?;
     }
     None
 }

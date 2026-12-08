@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **51 / 187**。嗅探单元已复核为进行中，尚需接入 HTTP/2 和 QUIC UDP。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **51 / 187**。TCP 嗅探已支持 HTTP/1.1、明文 HTTP/2 和 TLS，嗅探单元尚需接入 QUIC UDP。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -46,6 +46,7 @@
 ## TCP 协议嗅探
 
 - [TCP 嗅探实机对照](app-cases/sniffer-tcp-parity.py) **22/22**，覆盖 HTTP/1.1 和 TLS 拆包、规则与实际拨号地址、端口与协议限制、源和目的地址过滤、GeoSite、GeoIP、规则 provider、redir-host、服务端先发、失败缓存和控制面开关。分段读取最多缓冲 64 KiB，已读字节交给原转发路径。独立二进制和 Front Door 均通过，Front Door 回退日志为空。
+- [HTTP/2 嗅探实机对照](app-cases/sniffer-http2-parity.py) **17/17**，覆盖连接前言拆分、HEADERS 和 CONTINUATION、HPACK 索引与 Huffman 编码、填充和优先级字段、`:authority` 和 `host` 的选择，以及错误帧序列。完整的目标域名到达即可选路，已读字节原样转发。
 
 ## Geo 数据选路
 
@@ -237,6 +238,7 @@ python3 rust/app-cases/named-tproxy-parity.py --top-level redir --front-door rus
 python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/hosts-routing-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sniffer-tcp-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/sniffer-http2-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围

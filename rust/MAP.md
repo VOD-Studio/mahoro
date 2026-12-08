@@ -137,7 +137,7 @@
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (IPv4/IPv6 pools, domain/GeoSite/rule-set lists and ordered FakeIP rules, in-memory reload and opt-in restart persistence) |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | done (DIRECT and COMPATIBLE TCP/UDP loopback detection, socket release and environment override verified) |
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and SOCKS5 UDP associations verified with inner tracking, connected UDP dialing used by WireGuard pending) |
-| 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | native-rust + app-replay | in_progress (configured HTTP/1.1 and TLS TCP dispatch, fragmented reads, routing and destination overrides verified; HTTP/2 and QUIC UDP dispatch with multi-datagram reassembly pending) |
+| 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | native-rust + app-replay | in_progress (configured HTTP/1.1, cleartext HTTP/2 and TLS TCP dispatch, fragmented reads, routing and destination overrides verified; QUIC UDP dispatch with multi-datagram reassembly pending) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
 | 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | done (top-level and named TCP/UDP forwards, service names, port ranges, routing overrides, source NAT, reload, config diagnostics, routing marks and Linux inbound TFO and MPTCP) |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |

@@ -1,7 +1,9 @@
-//! Protocol sniffer for TLS ClientHello SNI, HTTP/1.1 Host, and QUIC Initial (v1/v2) SNI.
+//! Protocol sniffer for TLS ClientHello SNI, HTTP/1.1 and HTTP/2 hosts, and QUIC Initial SNI.
 //!
 //! Ported from `reference/mihomo/component/sniffer/` (`tls_sniffer.go`, `http_sniffer.go`,
 //! `quic_sniffer.go`, `dispatcher.go`).
+
+mod http2;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -21,6 +23,9 @@ const TLS_RECORD_TYPE_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_EXT_SERVER_NAME: u16 = 0x0000;
 const TLS_SNI_HOST_NAME: u8 = 0x00;
+
+/// Maximum number of wire bytes inspected per TCP stream.
+pub const TCP_SNIFF_LIMIT: usize = 64 * 1024;
 
 const QUIC_VERSION_1: u32 = 0x0000_0001;
 const QUIC_VERSION_2: u32 = 0x6b33_43cf;
@@ -78,7 +83,7 @@ impl fmt::Display for SniffError {
 
 impl std::error::Error for SniffError {}
 
-/// Attempts TCP sniffing (TLS first, then HTTP/1.1) on buffered initial bytes.
+/// Attempts TCP sniffing (TLS first, then HTTP) on buffered initial bytes.
 pub fn sniff_tcp(data: &[u8]) -> Result<SniffResult, SniffError> {
     match sniff_tls(data) {
         Ok(domain) => Ok(SniffResult {
@@ -257,8 +262,31 @@ fn parse_sni_extension(
     Ok(None)
 }
 
-/// Extracts hostname from an HTTP/1.x request (`Host:` header or absolute-form request-target).
+/// Extracts the request host from an HTTP/1.x or cleartext HTTP/2 prefix.
 pub fn sniff_http(data: &[u8]) -> Result<String, SniffError> {
+    HttpSniffer::default().sniff(data)
+}
+
+/// Tracks HTTP/2 frames and the HPACK table while the prefix of one TCP stream grows.
+#[derive(Default)]
+pub struct HttpSniffer {
+    http2: Option<Box<http2::Probe>>,
+}
+
+impl HttpSniffer {
+    /// Examines the entire prefix read so far. Call again only when more bytes are requested.
+    pub fn sniff(&mut self, data: &[u8]) -> Result<String, SniffError> {
+        if data.starts_with(http2::PREFACE) {
+            self.http2.get_or_insert_with(Box::default).sniff(data)
+        } else if http2::PREFACE.starts_with(data) {
+            Err(SniffError::NeedMoreData(data.len() + 1))
+        } else {
+            sniff_http1(data)
+        }
+    }
+}
+
+fn sniff_http1(data: &[u8]) -> Result<String, SniffError> {
     let Some(space_pos) = data.iter().position(|&b| b == b' ') else {
         if HTTP_METHODS
             .iter()
@@ -539,11 +567,11 @@ fn read_quic_varint(buf: &[u8]) -> Result<(u64, usize), SniffError> {
 }
 
 fn validate_domain_host(host: &str) -> Result<String, SniffError> {
-    let trimmed = host.trim().trim_end_matches('.');
-    let unbracketed = trimmed
+    let unbracketed = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
+        .unwrap_or(host)
+        .trim_end_matches('.');
     require_domain_name(unbracketed)?;
     Ok(unbracketed.to_ascii_lowercase())
 }
@@ -573,9 +601,16 @@ fn require_domain_name(host: &str) -> Result<(), SniffError> {
 }
 
 fn strip_port(host_port: &str) -> &str {
-    if let Some(bracket_end) = host_port.find(']') {
+    if host_port.starts_with('[')
+        && let Some(bracket_end) = host_port.find(']')
+        && let Some(port) = host_port[bracket_end + 1..].strip_prefix(':')
+        && !port.contains(['[', ']', ':'])
+    {
         &host_port[..=bracket_end]
-    } else if let Some((host, _)) = host_port.rsplit_once(':') {
+    } else if let Some((host, port)) = host_port.split_once(':')
+        && !host.contains(['[', ']'])
+        && !port.contains(['[', ']', ':'])
+    {
         host
     } else {
         host_port
