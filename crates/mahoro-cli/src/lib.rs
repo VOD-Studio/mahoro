@@ -1,6 +1,8 @@
 //! Mahoro command-line interface and daemon startup.
 
 mod controller_listeners;
+#[cfg(windows)]
+mod controller_pipe;
 mod controller_tls;
 mod executor;
 mod flags;
@@ -353,9 +355,7 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
 }
 
 fn check_controller(raw: &RawConfig) -> Result<(), String> {
-    if !raw.external_controller_pipe.is_empty() {
-        Err("External Controller named pipes are unavailable".to_owned())
-    } else if !cfg!(unix) && !raw.external_controller_unix.is_empty() {
+    if !cfg!(unix) && !raw.external_controller_unix.is_empty() {
         Err("Unix sockets are unavailable on this platform".to_owned())
     } else if !raw.external_controller_tls.is_empty() && !raw.tls.ech_key.is_empty() {
         Err("External Controller TLS ECH is unavailable".to_owned())

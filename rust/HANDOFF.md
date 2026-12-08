@@ -128,6 +128,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - `POST /upgrade/ui` 接入面板更新。启动和配置重载会填充空面板目录，按 `external-ui-name` 安装到对应子目录。[面板实机对照](app-cases/controller-ui-parity.py) 覆盖重定向、ZIP 与 tar.gz、单层目录展开、公开静态文件、更新鉴权、并发更新、拒绝越界路径和失败时保留已有面板。安装使用同文件系统内的目录重命名，目标目录作为文件系统挂载点时仍待适配。
 - `mahoro-cli` 从 YAML 文件、标准输入或 Base64 加载 RawConfig，启动 HTTP、SOCKS 和 Mixed TCP 监听器。支持端口热切换、SIGHUP 重新加载、SIGINT/SIGTERM 关闭和每秒流量统计。控制面支持 TCP、服务端 TLS 和 Unix socket，同时提供本地 External UI。
 - SIGHUP 重新读取启动配置并应用 CLI 覆盖，重绑 TCP、TLS 和 Unix 控制面监听器。新监听器使用新的 Bearer、CORS 和 DoH 设置。旧的 HTTP 持久连接关闭，已升级的 WebSocket 继续收发。无效配置保留正在运行的监听器，单个监听器绑定失败时其他监听器继续服务。`PUT /configs` 只重新加载代理内核。[SIGHUP 实机对照](app-cases/controller-sighup-parity.py)
+- Windows 上可通过 `external-controller-pipe` 或 `-ext-ctl-pipe` 监听 `\\.\pipe\mahoro` 这类地址。管道的 REST 和 WebSocket 访问由 Windows ACL 控制，默认 ACL 与参考实现一致，可通过 `LISTEN_NAMEDPIPE_SDDL` 配置。管道名称冲突或 SDDL 无效时，其他控制面监听器仍可服务。[Windows 管道对照脚本](app-cases/controller-pipe-parity.py)
 - 独立命令提供 `-d`、`-f`、`-ext-ctl`、`-secret`、`-t`、`-v`、`age`、`generate` 和 `convert-ruleset`。常规守护进程入口已接入 Front Door，`RUST_ANYTHING_UNIT_DAEMON=original` 可切回参考实现。
 
 ## 验证
@@ -166,5 +167,6 @@ python3 rust/app-cases/controller-core-upgrade-parity.py --front-door
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - 透明代理和其他入站类型仍待迁移。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
-- Windows named pipe 和控制面服务端 ECH 仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
+- 控制面服务端 ECH 仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
+- Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

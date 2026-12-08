@@ -164,9 +164,9 @@
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, generated default server certificates, certificate rotation, SIGHUP listener rebinding, rule-provider, proxy-provider, external DoH, restart, core upgrade, UI and geodata update routes verified. Windows named pipe and server ECH pending.) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, generated default server certificates, certificate rotation, SIGHUP listener rebinding, rule-provider, proxy-provider, external DoH, restart, core upgrade, UI and geodata update routes verified. Windows named pipe implemented. Native Windows verification and server ECH pending.) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup, CLI overrides and SIGHUP controller recreation verified. Full service lifecycle pending.) |
-| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon and subcommands wired; legacy CLI replay and named-pipe differences remain) |
+| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon, named-pipe flags and subcommands wired. Legacy CLI replay differences remain.) |
 
 ### Phase 3：透明代理、跨平台 TUN、协议服务端入站与 BSD/嵌入式（38 units, 16785 LOC）
 

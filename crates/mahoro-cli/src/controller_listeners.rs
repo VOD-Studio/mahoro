@@ -97,6 +97,26 @@ impl ControllerListeners {
                 ),
             }
         }
+        #[cfg(windows)]
+        if !raw.external_controller_pipe.is_empty() {
+            use crate::controller_pipe::{PipeAddress, PipeListener};
+            let name = &raw.external_controller_pipe;
+            match PipeListener::bind(name) {
+                Ok(listener) => {
+                    if raw.log_level != LogLevel::Silent {
+                        crate::info(&format!("RESTful API pipe listening at: {name}"));
+                    }
+                    let server = Server::<PipeAddress>::from_listener(listener)
+                        .handle(Handle::with_control(self.control.clone()));
+                    let router = controller.clone().local_router_with_config(&raw);
+                    self.tasks.spawn(server.serve(router.into_make_service()));
+                }
+                Err(error) => log_error(
+                    controller,
+                    format!("External controller pipe listen error: {error}"),
+                ),
+            }
+        }
     }
 
     pub(crate) async fn wait_for_exit(&mut self, controller: &Controller) {

@@ -132,7 +132,12 @@ impl Controller {
     }
 
     #[cfg(unix)]
-    pub fn unix_router_with_config(mut self, raw: &RawConfig) -> Router {
+    pub fn unix_router_with_config(self, raw: &RawConfig) -> Router {
+        self.local_router_with_config(raw)
+    }
+
+    /// Local IPC authenticates clients through the listener's filesystem or named pipe permissions.
+    pub fn local_router_with_config(mut self, raw: &RawConfig) -> Router {
         self.local_socket = true;
         self.router_with_config(raw)
     }

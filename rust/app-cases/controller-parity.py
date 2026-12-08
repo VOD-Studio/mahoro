@@ -239,6 +239,7 @@ mixed-port: {mixed}
 port: {http_in}
 socks-port: {socks_in}
 external-controller: "{LOOPBACK}:1"
+external-controller-pipe: ignored-outside-windows
 secret: overwritten-by-flag
 global-ua: parity-fixture/1
 log-level: info
