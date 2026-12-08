@@ -248,6 +248,13 @@ pub struct RawDns {
     pub direct_nameserver_follow_policy: bool,
 }
 
+impl RawDns {
+    pub fn fake_ip_uses_rules(&self) -> bool {
+        self.enhanced_mode == DnsMode::FakeIp
+            && self.fake_ip_filter_mode.eq_ignore_ascii_case("rule")
+    }
+}
+
 impl Default for RawDns {
     fn default() -> Self {
         Self {

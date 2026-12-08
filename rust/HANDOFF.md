@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。DNS 上游选择已通过逗号分隔域名、GeoSite 与动态规则 provider 的 mihomo 实机对照。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **46 / 187**。DNS 上游策略和 FakeIP 规则过滤已通过 mihomo 实机对照。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -14,6 +14,7 @@
 - [DNS 回退实机对照](app-cases/dns-fallback-parity.py) 验证策略优先级、按域名直接使用回退上游、CIDR/LAN/GeoIP/GeoSite 过滤、主上游出错与空应答，以及按需和并行查询。GeoIP 和 GeoSite 可读取数据目录中已有的 `.dat` 和 MMDB 文件。
 - 启动、配置重载和 `-t` 会通过 `geox-url` 补齐 DNS 回退需要的 GeoIP、GeoSite 和 MMDB。实机验证了 HTTP 重定向、损坏文件恢复、缓存复用和失败重载。Rust 校验下载内容后原子替换本地文件，下载失败时保留已有文件与运行配置。
 - [FakeIP 重载实机对照](app-cases/fakeip-udp-parity.py) 验证同网段重载保留 IPv4/IPv6 租约和分配位置。切换网段后，已经查询过的域名保留原租约，新域名从新网段分配。新建和已建立的 UDP 会话均可继续使用已有租约，存量会话也可使用重载后首次分配的目标。
+- [`fake-ip-filter-mode: rule` 实机对照](app-cases/fakeip-filter-parity.py) 验证首条匹配决定使用真实或合成地址，未匹配时使用 FakeIP。覆盖 IPv4/IPv6、域名规则、GeoSite 下载和属性过滤、规则 provider 更新、配置重载与 `-t` 校验。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - `profile.store-fake-ip: true` 将 IPv4/IPv6 租约的双向记录和分配位置在同一事务中写入 `mahoro-cache.redb`。实机验证重启后的反查转发、关闭存储时使用内存池、并发分配、网段更换、地址回绕及清空后重启。切换配置时，缓存拒绝旧网段的迟到写入。
 
 ## VMess UDP
@@ -106,7 +107,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步接通 `fake-ip-filter-mode: rule`。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
+- 下一步接通 FakeIP 黑名单和白名单中的 `geosite:` 与 `rule-set:`。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use mahoro_common::metadata::Metadata;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
 /// Default mihomo IPv4 FakeIP CIDR (`198.18.0.1/16`).
@@ -51,6 +52,35 @@ pub enum FakeIpFilterMode {
 pub struct FakeIpFilter {
     mode: FakeIpFilterMode,
     trie: DomainTrie<()>,
+    rules: Vec<FakeIpRule>,
+}
+
+type FakeIpRuleMatcher = dyn Fn(&mut Metadata) -> bool + Send + Sync;
+
+pub struct FakeIpRule {
+    use_real_ip: bool,
+    matches: Box<FakeIpRuleMatcher>,
+}
+
+impl FakeIpRule {
+    pub fn new(
+        use_real_ip: bool,
+        matches: impl Fn(&mut Metadata) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            use_real_ip,
+            matches: Box::new(matches),
+        }
+    }
+}
+
+impl fmt::Debug for FakeIpRule {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FakeIpRule")
+            .field("use_real_ip", &self.use_real_ip)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FakeIpFilter {
@@ -59,7 +89,14 @@ impl FakeIpFilter {
     pub fn new(mode: FakeIpFilterMode) -> Self {
         Self {
             mode,
-            trie: DomainTrie::new(),
+            ..Self::default()
+        }
+    }
+
+    pub fn from_rules(rules: Vec<FakeIpRule>) -> Self {
+        Self {
+            rules,
+            ..Self::default()
         }
     }
 
@@ -71,7 +108,19 @@ impl FakeIpFilter {
     /// Returns `true` when `host` should skip FakeIP and use real DNS resolution.
     #[must_use]
     pub fn should_skip(&self, host: &str) -> bool {
-        let matched = self.trie.search(host.trim_end_matches('.')).is_some();
+        let host = host.trim_end_matches('.');
+        if !self.rules.is_empty() {
+            let mut metadata = Metadata {
+                host: host.into(),
+                ..Metadata::default()
+            };
+            return self
+                .rules
+                .iter()
+                .find(|rule| (rule.matches)(&mut metadata))
+                .is_some_and(|rule| rule.use_real_ip);
+        }
+        let matched = self.trie.search(host).is_some();
         match self.mode {
             FakeIpFilterMode::Blacklist => matched,
             FakeIpFilterMode::Whitelist => !matched,

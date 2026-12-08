@@ -145,7 +145,9 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         config.raw.geodata_mode |= flags.geodata_mode;
     }
     let validate_dns = validated.as_ref().is_some_and(|config| {
-        Tunnel::needs_dns_geodata(&config.raw) || !config.raw.dns.nameserver_policy.is_empty()
+        Tunnel::needs_dns_geodata(&config.raw)
+            || !config.raw.dns.nameserver_policy.is_empty()
+            || config.raw.dns.fake_ip_uses_rules()
     });
     if let Some(config) = &validated
         && validate_dns

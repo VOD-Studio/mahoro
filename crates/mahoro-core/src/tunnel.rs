@@ -15,7 +15,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, TunnelMode};
 use mahoro_common::metadata::{Metadata, Network};
-use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
+use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
 use mahoro_dns::resolver::{
     CacheAlgorithm, DnsResolver, NameServer, NameServerProtocol, ResolverConfig,
@@ -260,20 +260,6 @@ impl Tunnel {
             None
         };
 
-        let filter_mode = if raw
-            .dns
-            .fake_ip_filter_mode
-            .eq_ignore_ascii_case("whitelist")
-        {
-            FakeIpFilterMode::Whitelist
-        } else {
-            FakeIpFilterMode::Blacklist
-        };
-        let mut fakeip_filter = FakeIpFilter::new(filter_mode);
-        for pat in &raw.dns.fake_ip_filter {
-            let _ = fakeip_filter.insert(pat);
-        }
-
         let fakeip_v6 = (dns_mode == DnsMode::FakeIp && !raw.dns.fake_ip_range6.is_empty())
             .then(|| fakeip_pool(&raw.dns.fake_ip_range6, true))
             .transpose()
@@ -301,7 +287,7 @@ impl Tunnel {
             use_hosts: raw.dns.use_hosts,
             fakeip_v4,
             fakeip_v6,
-            fakeip_filter,
+            fakeip_filter: crate::dns_config::fakeip_filter(raw, home, &rule_providers)?,
             fakeip_ttl: raw.dns.fake_ip_ttl,
             cache_max_size: raw.dns.cache_max_size,
             cache_algorithm: match raw.dns.cache_algorithm.as_str() {

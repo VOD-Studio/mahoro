@@ -134,7 +134,7 @@
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo; FakeIP restart and transactional allocation verified) |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
 | 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | in_progress (TCP plus SOCKS5, Shadowsocks, Trojan, VLESS and VMess UDP tracking, nested counters and API close verified) |
-| 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (IPv4/IPv6 pools, FakeIpFilter blacklist/whitelist, in-memory reload and opt-in restart persistence) |
+| 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (IPv4/IPv6 pools, blacklist/whitelist and ordered FakeIP rules, in-memory reload and opt-in restart persistence) |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and SOCKS5 UDP associations verified with inner tracking, connected UDP dialing used by WireGuard pending) |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |

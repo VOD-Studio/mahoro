@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mahoro_common::constant::RuleType;
+use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
+use mahoro_dns::fakeip::{FakeIpFilter, FakeIpFilterMode, FakeIpRule};
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
 use mahoro_dns::resolver::NameServer;
@@ -11,8 +14,11 @@ use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
     load_ip_from_path, load_site_from_path,
 };
+use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::mmdb::{self, IpReader};
 use mahoro_rules::mrs::RuleBehavior;
+use mahoro_rules::rule::RuleMatchHelper;
+use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 
 use crate::config::{RawConfig, StringOrVec};
 use crate::resource::ResourceFile;
@@ -98,6 +104,14 @@ fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
         .nameserver_policy
         .keys()
         .any(|key| matches!(policy_selector(key).0, PolicySelector::GeoSite));
+    let has_geosite_fakeip_rules = raw.dns.fake_ip_uses_rules()
+        && raw.dns.fake_ip_filter.iter().any(|line| {
+            let (kind, payload, action, _) = parse_rule_payload(line, true);
+            kind == "GEOSITE"
+                && !payload.is_empty()
+                && (action.eq_ignore_ascii_case("real-ip")
+                    || action.eq_ignore_ascii_case("fake-ip"))
+        });
     [
         (has_fallback && filters.geoip && !filters.geoip_code.eq_ignore_ascii_case("lan"))
             .then_some(if raw.geodata_mode {
@@ -105,8 +119,10 @@ fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
             } else {
                 Geodata::Mmdb
             }),
-        (has_geosite_policy || (has_fallback && !filters.geosite.is_empty()))
-            .then_some(Geodata::GeoSite),
+        (has_geosite_policy
+            || has_geosite_fakeip_rules
+            || (has_fallback && !filters.geosite.is_empty()))
+        .then_some(Geodata::GeoSite),
     ]
     .into_iter()
     .flatten()
@@ -153,8 +169,6 @@ pub(crate) fn nameserver_policy(
 ) -> Result<DnsPolicy, String> {
     let mut policy = DnsPolicy::default();
     let mut geosite = None;
-    let loader = LoaderKind::parse(&raw.geodata_loader);
-    let matcher = SiteMatcherKind::parse(&raw.geosite_matcher);
     let mut index = 0;
     for (key, servers) in &raw.dns.nameserver_policy {
         let servers = match servers {
@@ -188,13 +202,7 @@ pub(crate) fn nameserver_policy(
                     .add_domain(entry, servers.clone())
                     .map_err(|error| format!("dns.nameserver-policy[{index}]: {error}"))?,
                 PolicySelector::GeoSite => {
-                    let bytes = match geosite {
-                        Some(ref bytes) => bytes,
-                        None => geosite.insert(read_data(&Geodata::GeoSite.path(home))?),
-                    };
-                    let domain_matcher =
-                        build_geosite_matcher_from_bytes(bytes, entry, loader, matcher)
-                            .map_err(|error| format!("load GeoSite data error, {error}"))?;
+                    let domain_matcher = geosite_matcher(raw, home, &mut geosite, entry)?;
                     policy.add_matcher(Arc::from(domain_matcher), servers.clone());
                 }
                 PolicySelector::RuleSet => {
@@ -205,6 +213,25 @@ pub(crate) fn nameserver_policy(
         }
     }
     Ok(policy)
+}
+
+fn geosite_matcher(
+    raw: &RawConfig,
+    home: &Path,
+    data: &mut Option<Vec<u8>>,
+    site: &str,
+) -> Result<Box<dyn DomainMatcher>, String> {
+    let bytes = match data {
+        Some(bytes) => bytes,
+        None => data.insert(read_data(&Geodata::GeoSite.path(home))?),
+    };
+    build_geosite_matcher_from_bytes(
+        bytes,
+        site,
+        LoaderKind::parse(&raw.geodata_loader),
+        SiteMatcherKind::parse(&raw.geosite_matcher),
+    )
+    .map_err(|error| format!("load GeoSite data error, {error}"))
 }
 
 fn domain_rule_provider(
@@ -218,6 +245,108 @@ fn domain_rule_provider(
         return Err("rule provider type error, expect domain,actual IPCIDR".into());
     }
     Ok(provider.clone())
+}
+
+pub(crate) fn fakeip_filter(
+    raw: &RawConfig,
+    home: &Path,
+    providers: &RuleProviders,
+) -> Result<FakeIpFilter, String> {
+    if !raw.dns.fake_ip_uses_rules() {
+        let mode = if raw
+            .dns
+            .fake_ip_filter_mode
+            .eq_ignore_ascii_case("whitelist")
+        {
+            FakeIpFilterMode::Whitelist
+        } else {
+            FakeIpFilterMode::Blacklist
+        };
+        let mut filter = FakeIpFilter::new(mode);
+        for pattern in &raw.dns.fake_ip_filter {
+            let _ = filter.insert(pattern);
+        }
+        return Ok(filter);
+    }
+
+    let mut geosite = None;
+    let rules = raw
+        .dns
+        .fake_ip_filter
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            fakeip_rule(raw, home, providers, &mut geosite, line)
+                .map_err(|error| format!("dns.fake-ip-filter[{index}] [{line}] error: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(FakeIpFilter::from_rules(rules))
+}
+
+fn fakeip_rule(
+    raw: &RawConfig,
+    home: &Path,
+    providers: &RuleProviders,
+    geosite: &mut Option<Vec<u8>>,
+    line: &str,
+) -> Result<FakeIpRule, String> {
+    let (kind, payload, action, params) = parse_rule_payload(line, true);
+    let action = action.to_ascii_lowercase();
+    let use_real_ip = match action.as_str() {
+        "real-ip" => true,
+        "fake-ip" => false,
+        _ => {
+            return Err(format!(
+                "invalid action '{action}', must be 'fake-ip' or 'real-ip'"
+            ));
+        }
+    };
+
+    let provider = if kind == "RULE-SET" {
+        let provider = providers
+            .get(&payload)
+            .ok_or_else(|| format!("rule-set '{payload}' not found"))?;
+        if provider.behavior() == RuleBehavior::IpCidr {
+            return Err("rule-set behavior is IPCIDR, must be domain or classical".into());
+        }
+        Some(provider.clone())
+    } else {
+        None
+    };
+    let rule = parse_rule_with_subrules(&kind, &payload, &action, &params, None)
+        .map_err(|error| error.to_string())?;
+    if let Some(provider) = provider {
+        return Ok(FakeIpRule::new(use_real_ip, move |metadata| {
+            let lookup = |_: &str, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>| {
+                provider.matches(metadata, helper)
+            };
+            let mut helper = RuleMatchHelper {
+                match_rule_set: Some(&lookup),
+                ..RuleMatchHelper::default()
+            };
+            rule.matches(metadata, &mut helper).0
+        }));
+    }
+
+    match rule.rule_type() {
+        RuleType::GeoSite => {
+            let matcher = geosite_matcher(raw, home, geosite, &payload)?;
+            Ok(FakeIpRule::new(use_real_ip, move |metadata| {
+                matcher.apply_domain(&metadata.host)
+            }))
+        }
+        RuleType::Domain
+        | RuleType::DomainSuffix
+        | RuleType::DomainKeyword
+        | RuleType::DomainRegex
+        | RuleType::DomainWildcard
+        | RuleType::Match => Ok(FakeIpRule::new(use_real_ip, move |metadata| {
+            rule.matches(metadata, &mut RuleMatchHelper::default()).0
+        })),
+        _ => Err(format!(
+            "rule type '{kind}' not supported, only domain-based rules allowed"
+        )),
+    }
 }
 
 pub(crate) fn fallback(raw: &RawConfig, home: &Path) -> Result<DnsFallback, String> {
