@@ -160,7 +160,7 @@ fn decode_udp_packet(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
         )
     })?;
     let source = SocketAddr::new(source.ip().to_canonical(), source.port());
-    Ok(Some(PacketFrame {
+    Ok(Some(PacketFrame::Datagram {
         source,
         payload,
         frame_len,

@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **46 / 187**。Trojan UDP 实机 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **71/71**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **46 / 187**。Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **72/72**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -153,7 +153,7 @@
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
-| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan including SS UDP-over-TCP and dialer-proxy verified) |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS including SS UDP-over-TCP, VLESS XUDP/packetaddr, and dialer-proxy verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS4/4a and SOCKS5 TCP, UDP association and direct forwarding verified; custom listeners pending) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |

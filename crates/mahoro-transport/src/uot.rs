@@ -110,7 +110,7 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
     address[0] = atyp;
     let (source, _) = SocksAddr::decode_slice(&address[..address_len])?;
     let source = source.to_socket_addr().expect("UDP-over-TCP IP source");
-    Ok(Some(PacketFrame {
+    Ok(Some(PacketFrame::Datagram {
         source,
         payload,
         frame_len,

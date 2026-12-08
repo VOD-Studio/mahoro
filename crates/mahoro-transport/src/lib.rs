@@ -1,6 +1,7 @@
 //! Stream/packet transports, multiplexers, QUIC/congestion control, and obfuscation layers.
 
 mod packet_stream;
+pub mod packetaddr;
 pub mod shadowsocks;
 pub mod socks4;
 pub mod socks5;
@@ -9,6 +10,7 @@ pub mod uot;
 pub mod vless;
 pub mod vmess;
 pub mod ws;
+pub mod xudp;
 
 /// Returns enabled transport compile-time feature tags (aligned with mihomo build tags).
 #[must_use]

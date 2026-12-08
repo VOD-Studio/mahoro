@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
@@ -22,10 +23,14 @@ use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
 };
 use mahoro_transport::uot::{UotClient, UotVersion};
-use mahoro_transport::vless::{CMD_TCP as VLESS_CMD_TCP, VlessAddons, VlessStream};
+use mahoro_transport::vless::{
+    CMD_MUX as VLESS_CMD_MUX, CMD_TCP as VLESS_CMD_TCP, CMD_UDP as VLESS_CMD_UDP, VlessAddons,
+    VlessStream,
+};
 use mahoro_transport::vmess::{CMD_TCP as VMESS_CMD_TCP, VmessSecurity, VmessStream};
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use mahoro_transport::xudp::Xudp;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -1070,7 +1075,14 @@ pub struct VlessAdapter {
     tls: Option<TlsClientOptions>,
     network: StreamNetwork,
     udp: bool,
+    udp_mode: VlessUdpMode,
     delays: DelayStore,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VlessUdpMode {
+    Xudp,
+    PacketAddr,
 }
 
 impl VlessAdapter {
@@ -1100,8 +1112,54 @@ impl VlessAdapter {
             tls,
             network,
             udp,
+            udp_mode: VlessUdpMode::Xudp,
             delays: DelayStore::new(),
         })
+    }
+
+    async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        dial_server_stream(
+            &self.server,
+            self.port,
+            self.tls.as_ref(),
+            &self.network,
+            ctx,
+        )
+        .await
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Send + Unpin> DatagramSocket for PacketAddr<IO> {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(PacketAddr::send_to(self, payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(PacketAddr::recv_from(self, buffer))
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Send + Unpin> DatagramSocket for Xudp<IO> {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(Xudp::send_to(self, payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(Xudp::recv_from(self, buffer))
     }
 }
 
@@ -1121,14 +1179,7 @@ impl ProxyAdapter for VlessAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let stream = dial_server_stream(
-                &self.server,
-                self.port,
-                self.tls.as_ref(),
-                &self.network,
-                ctx,
-            )
-            .await?;
+            let stream = self.connect_stream(ctx).await?;
             let target = metadata_to_socks_addr(metadata)?;
             let peer = stream.as_ref().remote_ip();
             let vless = VlessStream::new(
@@ -1139,6 +1190,49 @@ impl ProxyAdapter for VlessAdapter {
                 self.addons.as_ref(),
             )?;
             Ok(with_remote_ip(Box::new(vless), peer))
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            let stream = self.connect_stream(ctx).await?;
+            let socket: Box<dyn DatagramSocket> = match self.udp_mode {
+                VlessUdpMode::Xudp => {
+                    let client = metadata
+                        .src_ip
+                        .filter(|_| metadata.source_valid())
+                        .map(|ip| SocketAddr::new(ip, metadata.src_port));
+                    let stream = VlessStream::new(
+                        stream,
+                        self.uuid,
+                        VLESS_CMD_MUX,
+                        None,
+                        self.addons.as_ref(),
+                    )?;
+                    Box::new(Xudp::new(stream, target, client))
+                }
+                VlessUdpMode::PacketAddr => {
+                    let magic = SocksAddr::Domain(packetaddr::MAGIC_ADDRESS.to_owned(), 443);
+                    let stream = VlessStream::new(
+                        stream,
+                        self.uuid,
+                        VLESS_CMD_UDP,
+                        Some(&magic),
+                        self.addons.as_ref(),
+                    )?;
+                    Box::new(PacketAddr::new(stream))
+                }
+            };
+            Ok(TrackedDatagram {
+                socket,
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: self.server.clone(),
+            })
         })
     }
     fn record_delay(&self, delay_ms: u16) {
@@ -1487,7 +1581,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             let network = parse_stream_network(map, &server);
-            Arc::new(VlessAdapter::new(
+            let mut adapter = VlessAdapter::new(
                 name,
                 server,
                 port,
@@ -1496,7 +1590,15 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 tls,
                 network,
                 udp,
-            )?)
+            )?;
+            if matches!(
+                get_str(map, "packet-encoding").as_deref(),
+                Some("packetaddr" | "packet")
+            ) || (get_bool(map, "packet-addr", false) && !get_bool(map, "xudp", false))
+            {
+                adapter.udp_mode = VlessUdpMode::PacketAddr;
+            }
+            Arc::new(adapter)
         }
         "vmess" => {
             let uuid = get_str(map, "uuid")
