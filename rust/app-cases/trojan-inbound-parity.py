@@ -12,6 +12,7 @@ import socketserver
 import ssl
 import struct
 import tempfile
+import time
 
 
 CASES = Path(__file__).resolve().parent
@@ -76,7 +77,7 @@ def expect_closed(stream):
         pass
 
 
-def exercise(binary, tcp, udp_ports, identity, authorized):
+def exercise(binary, tcp, udp_ports, identity, authorized, verify_expiry):
     ctl, mixed, raw, second, secure, disabled = free_ports(6)
     cert, key, ca = identity
     cert_client, key_client = authorized
@@ -152,6 +153,23 @@ sub-rules:
                     renewed = expect_route(ctl, association, "udp", "Local", "local", "ByUser", "InUser", "allowed")
                     assert renewed["id"] != tracked["id"], renewed
 
+                with connect(second) as retiring:
+                    handshake(retiring, "before", udp_ports[0], command=3)
+                    udp(retiring, udp_ports[0], b"retained route", b"A")
+                    started = time.monotonic()
+                    retained = expect_route(ctl, retiring, "udp", "Local", "local", "ByUser", "InUser", "allowed")
+
+                def still_tracked():
+                    status, _, info = request(ctl, "GET", "/connections")
+                    assert status == 200, info
+                    return any(row["id"] == retained["id"] for row in info["connections"] or [])
+
+                time.sleep(0.15)
+                assert still_tracked(), retained
+                if not verify_expiry:
+                    assert request(ctl, "DELETE", "/connections/" + retained["id"])[0] == 204
+                    assert not still_tracked()
+
                 for password in ("anonymous", "wrong", "secret"):
                     with connect(raw) as denied:
                         handshake(denied, password, plain_target)
@@ -179,6 +197,13 @@ sub-rules:
                     handshake(fresh, "after", plain_target)
                     tcp_echo(fresh, b"T", b"updated credentials")
 
+            if verify_expiry:
+                while still_tracked() and time.monotonic() - started < 65:
+                    time.sleep(0.5)
+                elapsed = time.monotonic() - started
+                assert 59 <= elapsed < 65 and not still_tracked(), (elapsed, retained)
+                print(f"{binary}: UDP idle expiry after {elapsed:.1f}s", flush=True)
+
         assert not fallback.exists() or not fallback.read_bytes(), binary
     print(f"{binary}: Trojan inbound TCP, UDP, routing, authentication, mTLS and reload passed", flush=True)
 
@@ -188,6 +213,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--verify-expiry", action="store_true", help="wait for the UDP association's idle timeout")
     args = parser.parse_args()
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trojan-tls-")))
@@ -205,7 +231,7 @@ def main():
             if binary:
                 exercise(str(Path(binary).resolve()), tcp,
                          [target(LOOPBACK, endpoint) for endpoint in udp_targets],
-                         (cert, key, ca), authorized)
+                         (cert, key, ca), authorized, args.verify_expiry)
 
 
 if __name__ == "__main__":

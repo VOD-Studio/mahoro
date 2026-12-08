@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
+use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_net::transparent;
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
@@ -173,9 +173,13 @@ impl UdpSessions {
         tokio::spawn(async move {
             let _ = ingress
                 .tunnel
-                .handle_udp(metadata, packet, packets, |reply, origin, payload| {
-                    write_back.send(reply, origin, payload)
-                })
+                .handle_udp(
+                    metadata,
+                    packet,
+                    packets,
+                    UdpSessionLifetime::Ingress,
+                    |reply, origin, payload| write_back.send(reply, origin, payload),
+                )
                 .await;
             if let Some(sessions) = sessions.upgrade() {
                 let mut senders = sessions.lock().expect("UDP sessions");

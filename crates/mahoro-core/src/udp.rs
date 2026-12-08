@@ -1,7 +1,7 @@
 //! Datagram routing and lifetime management for accepted UDP sessions.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,13 @@ pub struct UdpPacket<R> {
     pub payload: Vec<u8>,
     pub reply: R,
     pub resolver: Arc<DnsResolver>,
+}
+
+/// Determines whether closing the ingress queue ends an active UDP route.
+#[derive(Clone, Copy)]
+pub enum UdpSessionLifetime {
+    Ingress,
+    IdleTimeout,
 }
 
 // Dropping the relay must also unregister its tracker.
@@ -91,6 +98,7 @@ impl Tunnel {
         mut metadata: Metadata,
         first: UdpPacket<R>,
         mut packets: mpsc::Receiver<UdpPacket<R>>,
+        lifetime: UdpSessionLifetime,
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
         if !self.accepts_udp_target(&first.target) {
@@ -169,6 +177,9 @@ impl Tunnel {
                         activity.notify_one();
                     }
                 }
+            }
+            if matches!(lifetime, UdpSessionLifetime::IdleTimeout) {
+                pending::<()>().await;
             }
             Ok(())
         };

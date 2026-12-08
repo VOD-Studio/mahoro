@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
+use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
 use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
@@ -176,12 +176,12 @@ where
                     SocksAddr::Domain(host, _) => host,
                     _ => String::new(),
                 };
-                let _ = relay_request(child, metadata, command, &tunnel).await;
+                let _ = relay_request(child, metadata, command, tunnel).await;
             }
         })
         .await;
     }
-    relay_request(stream, metadata, command, &tunnel).await
+    relay_request(stream, metadata, command, tunnel).await
 }
 
 async fn read_request(
@@ -206,7 +206,7 @@ async fn relay_request<IO>(
     stream: IO,
     mut metadata: Metadata,
     command: u8,
-    tunnel: &Tunnel,
+    tunnel: Arc<Tunnel>,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
@@ -220,7 +220,7 @@ where
     }
 }
 
-async fn relay_datagrams<IO>(stream: IO, metadata: Metadata, tunnel: &Tunnel) -> io::Result<()>
+async fn relay_datagrams<IO>(stream: IO, metadata: Metadata, tunnel: Arc<Tunnel>) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -243,7 +243,7 @@ where
 async fn route_datagrams(
     mut reader: TrojanUdpReader<impl AsyncRead + Unpin + Send>,
     metadata: Metadata,
-    tunnel: &Tunnel,
+    tunnel: Arc<Tunnel>,
     replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; MAX_PACKET_LEN];
@@ -279,19 +279,34 @@ async fn route_datagrams(
                 }
             }
         };
-        let relay = tunnel.handle_udp(session_metadata, first, packets, |(), source, payload| {
-            let replies = &replies;
+        let mut relay = tokio::spawn({
+            let tunnel = tunnel.clone();
+            let replies = replies.clone();
             async move {
-                replies
-                    .send((source, payload))
+                tunnel
+                    .handle_udp(
+                        session_metadata,
+                        first,
+                        packets,
+                        UdpSessionLifetime::IdleTimeout,
+                        |(), source, payload| {
+                            let replies = &replies;
+                            async move {
+                                replies
+                                    .send((source, payload))
+                                    .await
+                                    .map_err(io::Error::other)
+                            }
+                        },
+                    )
                     .await
-                    .map_err(io::Error::other)
             }
         });
-        // Closing the UDP route leaves the authenticated stream ready for its next datagram.
+        // Closing the ingress drops its sender; the route then expires independently.
+        // Closing the route first leaves the stream ready for its next datagram.
         tokio::select! {
             biased;
-            _ = relay => {}
+            _ = &mut relay => {}
             packet = upload => pending = Some(packet?),
         }
     }
