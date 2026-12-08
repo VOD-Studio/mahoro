@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: 整单元进度 **52 / 187**。代理 provider 已接通 inline、文件和 HTTP/HTTPS YAML 订阅、代理组 `use:`、健康检查及控制面，实机 **60/60**。规则 provider 回归 **33/33**，工作区 **66/66**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- **Status Summary**: 整单元进度 **52 / 187**。代理 provider 实机 **60/60**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **66/66**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -66,7 +66,7 @@
 | 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | open |
 | 1 | `common/xsync/` | 981 | 0 | 4 (0) | native-rust + app-replay | open |
 | 1 | `log/` | 192 | 60 | 9 (0) | native-rust + app-replay | open |
-| 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | open |
+| 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | in_progress (native provider replay covers Base64 and HTTP, SOCKS, SS, Trojan, VLESS and VMess share links; remaining schemes and conversion utilities pending) |
 | 2 | `component/trie/` | 1103 | 0 | 6 (1) | cgo-unit + wire | done (byte-exact MRSv1 verified) |
 | 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | done (prost protobuf + Succinct/Mph/GeoIP matchers) |
 | 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | done (Metadata, Network, InboundType, TunnelMode, DnsMode, RuleType) |
@@ -159,7 +159,7 @@
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (Mixed HTTP/SOCKS4/SOCKS5 same-port peek dispatcher in mahoro-inbound::mixed) |
-| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (inline, file and HTTP YAML subscriptions, health checks, group selection and provider API verified; URI subscriptions, extended overrides and remaining outbound integration pending) |
+| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (inline, file and HTTP sources, common share links, health checks, group selection, provider API and TCP dialer-proxy verified; remaining schemes, overrides and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |

@@ -8,12 +8,17 @@
 - 控制面接通 `/providers/proxies` 的列表、详情、更新和健康检查，以及 provider 内节点查询和单节点探测。代理组的 `use:` 和 `include-all-providers` 接入实际拨号，连接快照记录所用 provider。
 - 自动健康检查支持 `enable`、`interval`、`lazy`、`timeout` 和 `expected-status`。代理组可为 `use:` 注册探测 URL。URLTest、Fallback 和 LoadBalance 根据对应 URL 的健康结果选择节点。
 - [代理 provider 实机用例](app-cases/proxy-provider-parity.py) 共 **60/60**。其中 inline 17/17、文件 12/12、HTTP/HTTPS 14/14、健康检查 8/8、健康选路 5/5、代理组探测注册 4/4。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
+- [订阅链接实机用例](app-cases/proxy-subscription-parity.py) 共 **26/26**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。
+- [链式拨号实机用例](app-cases/dialer-proxy-parity.py) 共 **11/11**。静态节点和 provider 节点的 TCP `dialer-proxy` 可命名代理或代理组。内外连接分别计数，控制面关闭上游连接会终止转发。配置重载和 `-t` 校验会拒绝找不到目标或存在循环的静态配置。
+- 订阅链接和链式拨号用例在独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 
 复现实机对照
 
 ```sh
 cargo build -p mahoro-cli
 python3 rust/app-cases/proxy-provider-parity.py
+python3 rust/app-cases/proxy-subscription-parity.py
+python3 rust/app-cases/dialer-proxy-parity.py
 ```
 
 ## 规则 provider
@@ -52,7 +57,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 代理 provider 接下来补齐 URI 与 Base64 订阅格式、`override-expr`、`dialer-proxy`、静态代理组的自动探测和更多出站协议。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 代理 provider 接下来补齐 `override-expr`、静态代理组的自动探测和 UDP 链式拨号。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
