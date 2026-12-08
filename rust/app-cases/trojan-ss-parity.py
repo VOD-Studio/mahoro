@@ -34,9 +34,21 @@ METHODS = (
     ("xchacha8", "xchacha8-ietf-poly1305", "tls"),
     ("dummy", "DUMMY", "tls"),
     ("disabled", "blocked", "tls"),
+    ("rc4", "RC4-MD5", "tls"),
+    ("ctr128", "AES-128-CTR", "ws"),
+    ("ctr192", "aes-192-ctr", "grpc"),
+    ("ctr256", "AES-256-CTR", "httpupgrade"),
+    ("cfb128", "AES-128-CFB", "tls"),
+    ("cfb192", "AES-192-CFB", "ws"),
+    ("cfb256", "aes-256-cfb", "grpc"),
+    ("chacha", "CHACHA20", "tls"),
+    ("ietf", "CHACHA20-IETF", "grpc"),
+    ("xchacha", "XCHACHA20", "ws"),
 )
+RAW_METHODS = ("AES-128-GCM", "AES-128-CFB")
 FRAME = "fixture-frame"
 PASSWORD = "fixture-trojan"
+FIRST_PAYLOAD = b"GET /echo HTTP/1.1\r\nHost: trojan-ss.test\r\n\r\n"
 
 
 @contextmanager
@@ -58,7 +70,7 @@ def ss(method, *, enabled=True, password=FRAME):
 
 def shapes(relay_ports):
     listeners, proxies = [], []
-    for (name, method, transport), port in zip(METHODS, relay_ports):
+    for (name, method, transport), port in zip(METHODS, relay_ports, strict=True):
         options = ss(method, enabled=name != "disabled")
         listener = {"name": name, "type": "trojan", "listen": LOOPBACK, "port": port,
                     "users": [{"username": "client", "password": PASSWORD}],
@@ -81,11 +93,26 @@ def shapes(relay_ports):
 
 
 def verify(client, server, executable, tcp, udp, identity):
-    relay_ctl, relay_mixed, ctl, mixed, plain, *ports = free_ports(5 + len(METHODS))
-    listeners, proxies = shapes(ports)
-    listeners.append({"name": "Plain", "type": "trojan", "listen": LOOPBACK, "port": plain,
-                      "users": [{"username": "raw", "password": PASSWORD}], "ss-option": ss("")})
-    backend = f"mixed-port: {relay_mixed}\nmode: direct\nlog-level: warning\nlisteners: {json.dumps(listeners)}\n"
+    relay_ctl, relay_mixed, ctl, mixed, *ports = free_ports(4 + len(METHODS) + len(RAW_METHODS))
+    listeners, proxies = shapes(ports[:len(METHODS)])
+    raw_listeners = list(zip(RAW_METHODS, ports[len(METHODS):], strict=True))
+    for method, port in raw_listeners:
+        listeners.append({"name": f"Plain-{method}", "type": "trojan", "listen": LOOPBACK, "port": port,
+                          "users": [{"username": "raw", "password": PASSWORD}], "ss-option": ss(method)})
+    # Finish the reference tunnel's first read before it dials the local echo
+    # socket. An interrupted encrypted read in its asynchronous peek loses bytes.
+    backend = f"""mixed-port: {relay_mixed}
+mode: direct
+log-level: warning
+listeners: {json.dumps(listeners)}
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  override-destination: false
+  sniff:
+    HTTP:
+      ports: [{tcp}]
+"""
     front = f"""mixed-port: {mixed}
 mode: rule
 log-level: warning
@@ -107,7 +134,7 @@ rules: ["MATCH,Route"]
         for name, _, _ in METHODS:
             assert request(ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
             try:
-                with grpc["tunnel"](mixed, tcp, b"independent TCP endpoint") as stream:
+                with grpc["tunnel"](mixed, tcp, FIRST_PAYLOAD) as stream:
                     for size in (15, 33, 16_401, 97):
                         payload = (bytes(range(251)) * (size // 251 + 1))[:size]
                         stream.sendall(payload)
@@ -119,10 +146,11 @@ rules: ["MATCH,Route"]
             assert request(ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
             h2["expect_rejected"](mixed, tcp)
 
-        with raw_bridge(executable, plain, "AES-128-GCM", FRAME) as raw, trojan["connect"](raw) as stream:
-            trojan["handshake"](stream, PASSWORD, target(LOOPBACK, tcp))
-            stream.sendall(b"certificate-free relay")
-            assert read(stream, 22) == b"certificate-free relay"
+        for method, port in raw_listeners:
+            with raw_bridge(executable, port, method, FRAME) as raw, trojan["connect"](raw) as stream:
+                trojan["handshake"](stream, PASSWORD, target(LOOPBACK, tcp))
+                stream.sendall(FIRST_PAYLOAD)
+                assert read(stream, len(FIRST_PAYLOAD)) == FIRST_PAYLOAD
         for options, error in ((ss("", password=""), "empty password"),
                                (ss("2022-blake3-aes-128-gcm"), "cipher not supported")):
             before = json.dumps(proxies)

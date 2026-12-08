@@ -76,7 +76,7 @@
 - 命名 Trojan 支持 `grpc-service-name`，覆盖明文 HTTP/2、TLS ALPN 和 Linux `controller-ech`。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了同一 HTTP/2 连接中的 TCP 与独立 UDP 会话、自定义服务路径、鉴权拒绝及错误请求的 404 响应。Front Door 回退日志为空。[Trojan gRPC 入站实机对照](app-cases/trojan-grpc-inbound-parity.py)
 - 命名 Trojan 的 `ws-path` 支持 WebSocket 和原始 HTTPUpgrade，可与 gRPC 共用监听端口。实机对照覆盖请求路径、Xray 早期数据、流水线首包、Ping、分片、大帧增量转发和 TCP/UDP。默认构建及 Linux `controller-ech` 构建的 Front Door 回退日志均为空。[Trojan WebSocket 入站实机对照](app-cases/trojan-websocket-inbound-parity.py)
 - 命名 Trojan 支持 smux v1 的独立 TCP 和 UDP 子流。在原始连接、WebSocket 和 gRPC 上，对照验证了交错转发、连接元数据、分帧、拒绝嵌套复用和 TCP 子流关闭。Front Door 回退日志为空。[Trojan smux 入站实机对照](app-cases/trojan-smux-inbound-parity.py)
-- Trojan-SS 的入站 `ss-option` 和出站 `ss-opts` 已支持全部 10 种 AEAD 与 `DUMMY`。独立 Mahoro、Front Door 分别与参考 mihomo 双向比对，各通过 13 项 TCP/UDP 用例，并验证无证书入站、错误凭据及不支持的算法。Front Door 回退日志为空。旧版流加密算法仍待迁移。[Trojan-SS 实机对照](app-cases/trojan-ss-parity.py)
+- Trojan-SS 的入站 `ss-option` 和出站 `ss-opts` 支持参考 mihomo 的 10 种 AEAD、10 种旧版流加密及 `DUMMY`。独立 Mahoro、Front Door 与参考 mihomo 的各方向均通过 23 项 TCP/UDP 用例，另外验证了无证书入站、错误凭据及不支持的算法。Front Door 回退日志为空。[Trojan-SS 实机对照](app-cases/trojan-ss-parity.py)
 - Trojan 传输断开后，空闲 UDP 会话保留到 60 秒超时，控制面可以提前关闭该会话。实机脚本的 `--verify-expiry` 会等待会话自然过期。[Trojan UDP 生命周期实机对照](app-cases/trojan-inbound-parity.py)
 
 ## VLESS UDP

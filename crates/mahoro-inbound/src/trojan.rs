@@ -154,7 +154,7 @@ where
 {
     let mut stream = match &auth.cipher {
         Some(cipher) => cipher.wrap(stream),
-        None => TrojanStream::Plain(stream),
+        None => TrojanStream::plain(stream),
     };
     let mut key = [0; KEY_LEN];
     stream.read_exact(&mut key).await?;
