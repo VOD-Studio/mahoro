@@ -44,6 +44,7 @@ const MIN_CACHE_TTL_SECS: u32 = 1;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 /// Maximum CNAME/host alias chase depth.
 const MAX_ALIAS_DEPTH: usize = 8;
+const BOOTSTRAP_IPV6_WAIT: Duration = Duration::from_millis(100);
 const REVERSE_MAPPING_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 static IMPLICIT_SYSTEM_DNS: OnceLock<Arc<SystemDns>> = OnceLock::new();
@@ -278,6 +279,8 @@ pub enum CacheAlgorithm {
 pub struct ResolverConfig {
     pub mode: DnsMode,
     pub ipv6: bool,
+    /// Global IPv6 setting for locating upstream servers.
+    pub bootstrap_ipv6: bool,
     pub nameservers: Vec<NameServer>,
     pub fallback: Arc<DnsFallback>,
     pub default_nameservers: Vec<NameServer>,
@@ -300,6 +303,7 @@ impl Default for ResolverConfig {
         Self {
             mode: DnsMode::Normal,
             ipv6: false,
+            bootstrap_ipv6: false,
             nameservers: Vec::new(),
             fallback: Arc::default(),
             default_nameservers: Vec::new(),
@@ -336,6 +340,7 @@ pub struct DnsResolver {
     config: ResolverConfig,
     ipv6: AtomicBool,
     cache: Arc<WireCache>,
+    bootstrap: Arc<BootstrapResolver>,
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
     upstream_router: OnceLock<Arc<dyn UpstreamRouter>>,
@@ -346,13 +351,26 @@ pub struct DnsResolver {
 impl DnsResolver {
     /// Creates a new [`DnsResolver`] from `config`.
     #[must_use]
-    pub fn new(config: ResolverConfig) -> Self {
+    pub fn new(mut config: ResolverConfig) -> Self {
+        let bootstrap = Arc::new(BootstrapResolver {
+            servers: std::mem::take(&mut config.default_nameservers),
+            ipv6: AtomicBool::new(config.bootstrap_ipv6),
+            cache: Arc::new(WireCache::new(
+                config.cache_max_size,
+                config.cache_algorithm,
+            )),
+        });
+        Self::with_bootstrap(config, bootstrap)
+    }
+
+    fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
         Self {
             ipv6: AtomicBool::new(config.ipv6),
             cache: Arc::new(WireCache::new(
                 config.cache_max_size,
                 config.cache_algorithm,
             )),
+            bootstrap,
             direct: None,
             proxy_server: None,
             upstream_router: OnceLock::new(),
@@ -407,19 +425,21 @@ impl DnsResolver {
             return None;
         }
         let config = &self.config;
-        let mut resolver = Self::new(ResolverConfig {
-            ipv6: config.ipv6,
-            nameservers,
-            default_nameservers: config.default_nameservers.clone(),
-            policy,
-            hosts: config.hosts.clone(),
-            cache_max_size: config.cache_max_size,
-            cache_algorithm: config.cache_algorithm,
-            timeout: config.timeout,
-            dial_options: config.dial_options.clone(),
-            tls_options: config.tls_options.clone(),
-            ..Default::default()
-        });
+        let mut resolver = Self::with_bootstrap(
+            ResolverConfig {
+                ipv6: config.ipv6,
+                nameservers,
+                policy,
+                hosts: config.hosts.clone(),
+                cache_max_size: config.cache_max_size,
+                cache_algorithm: config.cache_algorithm,
+                timeout: config.timeout,
+                dial_options: config.dial_options.clone(),
+                tls_options: config.tls_options.clone(),
+                ..Default::default()
+            },
+            self.bootstrap.clone(),
+        );
         resolver.system_dns = self.system_dns.clone();
         Some(Box::new(resolver))
     }
@@ -434,15 +454,7 @@ impl DnsResolver {
 
     /// Resolves a DNS server address using the configured bootstrap nameservers.
     pub async fn bootstrap_addr(&self, host: &str, port: u16) -> Result<SocketAddr, DnsError> {
-        resolve_bootstrap_addr(
-            host,
-            port,
-            &self.config.default_nameservers,
-            self.config.timeout,
-            &self.config.dial_options,
-            &self.system_dns,
-        )
-        .await
+        resolve_bootstrap_addr(host, port, &self.upstream_options()).await
     }
 
     fn outbound_resolvers(&self) -> impl Iterator<Item = &Self> {
@@ -463,6 +475,10 @@ impl DnsResolver {
         for resolver in self.outbound_resolvers() {
             resolver.set_ipv6(enabled);
         }
+    }
+
+    pub fn set_bootstrap_ipv6(&self, enabled: bool) {
+        self.bootstrap.ipv6.store(enabled, Ordering::Relaxed);
     }
 
     /// Resolves `host` to one or more IP addresses (`A`, and `AAAA` when `ipv6` is enabled).
@@ -610,7 +626,7 @@ impl DnsResolver {
         if self.config.use_hosts
             && is_in
             && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
-            && let Some(hosts) = self.dns_hosts(&domain, qtype)?
+            && let Some(hosts) = dns_hosts(&self.config.hosts, &domain, qtype)?
         {
             let ips: Vec<_> = hosts
                 .iter()
@@ -658,25 +674,6 @@ impl DnsResolver {
         }
 
         self.exchange_without_hosts(req, question).await
-    }
-
-    fn dns_hosts(&self, host: &str, qtype: RecordType) -> Result<Option<Vec<HostValue>>, DnsError> {
-        let Some(mut hosts) = self.config.hosts.lookup(host) else {
-            return Ok(None);
-        };
-        if qtype != RecordType::CNAME {
-            for _ in 0..MAX_ALIAS_DEPTH {
-                let [HostValue::Domain(target)] = hosts.as_slice() else {
-                    return Ok(Some(hosts));
-                };
-                let Some(next) = self.config.hosts.lookup_configured(target) else {
-                    return Ok(Some(hosts));
-                };
-                hosts = next;
-            }
-            return Err(DnsError::ResolveFailed("DNS hosts alias loop".to_owned()));
-        }
-        Ok(Some(hosts))
     }
 
     async fn exchange_without_hosts(
@@ -909,7 +906,8 @@ impl DnsResolver {
     /// Finds a configured Hosts address or alias for routing a learned domain.
     #[must_use]
     pub fn host_override(&self, host: &str) -> Option<HostValue> {
-        self.dns_hosts(
+        dns_hosts(
+            &self.config.hosts,
             &host.trim_end_matches('.').to_ascii_lowercase(),
             RecordType::A,
         )
@@ -940,14 +938,7 @@ impl DnsResolver {
         let synthetic = synthetic_response(servers, query);
         let servers = servers.to_vec();
         let query_bytes = query.to_bytes().map_err(|e| DnsError::Proto(e.to_string()));
-        let options = UpstreamOptions {
-            timeout: self.config.timeout,
-            dial: self.config.dial_options.clone(),
-            tls: self.config.tls_options.clone(),
-            bootstrap: self.config.default_nameservers.clone().into(),
-            router: self.upstream_router.get().cloned(),
-            system_dns: self.system_dns.clone(),
-        };
+        let options = self.upstream_options();
 
         async move {
             if let Some(response) = synthetic {
@@ -961,6 +952,18 @@ impl DnsResolver {
                 set.spawn(async move { exchange_upstream(&server, &bytes, &options).await });
             }
             first_upstream_answer(set).await
+        }
+    }
+
+    fn upstream_options(&self) -> UpstreamOptions {
+        UpstreamOptions {
+            timeout: self.config.timeout,
+            dial: self.config.dial_options.clone(),
+            tls: self.config.tls_options.clone(),
+            bootstrap: self.bootstrap.clone(),
+            hosts: self.config.hosts.clone(),
+            router: self.upstream_router.get().cloned(),
+            system_dns: self.system_dns.clone(),
         }
     }
 }
@@ -1035,58 +1038,121 @@ fn upstream_mappable(ip: IpAddr) -> bool {
         }
 }
 
+fn dns_hosts(
+    table: &HostsTable,
+    host: &str,
+    qtype: RecordType,
+) -> Result<Option<Vec<HostValue>>, DnsError> {
+    let Some(mut hosts) = table.lookup(host) else {
+        return Ok(None);
+    };
+    if qtype != RecordType::CNAME {
+        for _ in 0..MAX_ALIAS_DEPTH {
+            let [HostValue::Domain(target)] = hosts.as_slice() else {
+                return Ok(Some(hosts));
+            };
+            let Some(next) = table.lookup_configured(target) else {
+                return Ok(Some(hosts));
+            };
+            hosts = next;
+        }
+        return Err(DnsError::ResolveFailed("DNS hosts alias loop".to_owned()));
+    }
+    Ok(Some(hosts))
+}
+
 async fn resolve_bootstrap_addr(
     host: &str,
     port: u16,
-    bootstrap: &[NameServer],
-    timeout: Duration,
-    dial_opts: &DialOptions,
-    system_dns: &SystemDns,
+    options: &UpstreamOptions,
 ) -> Result<SocketAddr, DnsError> {
     if let Ok(ip) = host.parse() {
         return Ok(SocketAddr::new(ip, port));
     }
 
-    // Try configured `default-nameserver` bootstrap upstreams first.
-    if !bootstrap.is_empty() {
-        let q = build_query_message(host, RecordType::A)?
-            .to_bytes()
-            .map_err(|e| DnsError::Proto(e.to_string()))?;
-        for ns in bootstrap {
-            let result = if ns.protocol == NameServerProtocol::System {
-                exchange_system(system_dns, &q, timeout, dial_opts).await
-            } else if let Some(ns_addr) = ns.socket_addr() {
-                let upstream = UpstreamDial {
-                    addr: Some(ns_addr),
-                    host: &ns.host,
-                    port: ns.port,
-                    options: dial_opts,
-                    route: None,
-                };
-                match ns.protocol {
-                    NameServerProtocol::Udp => exchange_udp(&upstream, &q, timeout).await,
-                    NameServerProtocol::Tcp => exchange_tcp(&upstream, &q, timeout).await,
-                    _ => continue,
-                }
-            } else {
-                continue;
-            };
-            if let Ok(msg) = result {
-                let (ips, _) = extract_ips_and_ttl(&msg, RecordType::A);
-                if let Some(&ip) = ips.first() {
-                    return Ok(SocketAddr::new(ip, port));
-                }
-            }
-        }
+    let ipv6 = options.bootstrap.ipv6.load(Ordering::Relaxed);
+    let static_address = dns_hosts(&options.hosts, host, RecordType::A)?
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            HostValue::Ip(ip) if ipv6 || ip.is_ipv4() => Some(ip),
+            _ => None,
+        })
+        .min_by_key(IpAddr::is_ipv6);
+    if let Some(ip) = static_address {
+        return Ok(SocketAddr::new(ip, port));
     }
 
-    // Fallback to OS resolver for bootstrap hostnames (e.g. `localhost`, `dns.google`).
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    addrs.next().ok_or_else(|| {
-        DnsError::ResolveFailed(format!(
-            "bootstrap resolution returned no addresses for {host}"
-        ))
+    if options.bootstrap.servers.is_empty() {
+        // A resolver constructed without bootstrap servers can still use OS resolution.
+        return tokio::net::lookup_host((host, port))
+            .await?
+            .next()
+            .ok_or_else(|| DnsError::ResolveFailed(format!("no bootstrap addresses for {host}")));
+    }
+
+    // Prefer IPv4 while populating the IPv6 cache concurrently when IPv6 is enabled.
+    let ipv6_lookup = ipv6.then(|| {
+        let host = host.to_owned();
+        let options = options.clone();
+        tokio::spawn(async move { bootstrap_lookup(&host, RecordType::AAAA, &options).await })
+    });
+    let ipv4_error = match bootstrap_lookup(host, RecordType::A, options).await {
+        Ok(ip) => return Ok(SocketAddr::new(ip, port)),
+        Err(error) => error,
+    };
+    if let Some(lookup) = ipv6_lookup
+        && let Ok(Ok(Ok(ip))) = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await
+    {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    Err(ipv4_error)
+}
+
+async fn bootstrap_lookup(
+    host: &str,
+    record_type: RecordType,
+    options: &UpstreamOptions,
+) -> Result<IpAddr, DnsError> {
+    let request = build_query_message(host, record_type)?;
+    let query = &request.queries[0];
+    let wire = request
+        .to_bytes()
+        .map_err(|e| DnsError::Proto(e.to_string()))?;
+    let (response, _) = options
+        .bootstrap
+        .cache
+        .exchange(query, || {
+            let options = options.clone();
+            async move {
+                let mut set = JoinSet::new();
+                for server in &options.bootstrap.servers {
+                    let addr = server.socket_addr();
+                    if addr.is_none() && server.protocol != NameServerProtocol::System {
+                        continue;
+                    }
+                    let server = server.clone();
+                    let wire = wire.clone();
+                    let options = options.clone();
+                    set.spawn(
+                        async move { exchange_upstream_at(&server, &wire, &options, addr).await },
+                    );
+                }
+                first_upstream_answer(set).await
+            }
+        })
+        .await?;
+    let (ips, _) = extract_ips_and_ttl(&response, record_type);
+    ips.first().copied().ok_or_else(|| {
+        DnsError::ResolveFailed(format!("no bootstrap {record_type} address for {host}"))
     })
+}
+
+#[derive(Debug)]
+struct BootstrapResolver {
+    servers: Vec<NameServer>,
+    ipv6: AtomicBool,
+    cache: Arc<WireCache>,
 }
 
 #[derive(Clone)]
@@ -1094,7 +1160,8 @@ struct UpstreamOptions {
     timeout: Duration,
     dial: DialOptions,
     tls: TlsClientOptions,
-    bootstrap: Arc<[NameServer]>,
+    bootstrap: Arc<BootstrapResolver>,
+    hosts: Arc<HostsTable>,
     router: Option<Arc<dyn UpstreamRouter>>,
     system_dns: Arc<SystemDns>,
 }
@@ -1141,9 +1208,8 @@ async fn exchange_upstream(
     query: &[u8],
     options: &UpstreamOptions,
 ) -> Result<Message, DnsError> {
-    let timeout = options.timeout;
     if server.protocol == NameServerProtocol::System {
-        return exchange_system(&options.system_dns, query, timeout, &options.dial).await;
+        return exchange_upstream_at(server, query, options, None).await;
     }
 
     let route = options.router.as_deref().zip(server.tag.as_deref());
@@ -1155,24 +1221,28 @@ async fn exchange_upstream(
     let addr = if defer_hostname {
         server.socket_addr()
     } else {
-        Some(
-            resolve_bootstrap_addr(
-                &server.host,
-                server.port,
-                &options.bootstrap,
-                timeout,
-                &options.dial,
-                &options.system_dns,
-            )
-            .await?,
-        )
+        Some(resolve_bootstrap_addr(&server.host, server.port, options).await?)
     };
+    exchange_upstream_at(server, query, options, addr).await
+}
+
+async fn exchange_upstream_at(
+    server: &NameServer,
+    query: &[u8],
+    options: &UpstreamOptions,
+    addr: Option<SocketAddr>,
+) -> Result<Message, DnsError> {
+    let timeout = options.timeout;
+    if server.protocol == NameServerProtocol::System {
+        return exchange_system(&options.system_dns, query, timeout, &options.dial).await;
+    }
+
     let upstream = UpstreamDial {
         addr,
         host: &server.host,
         port: server.port,
         options: &options.dial,
-        route,
+        route: options.router.as_deref().zip(server.tag.as_deref()),
     };
 
     match server.protocol {

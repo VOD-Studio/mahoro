@@ -192,6 +192,7 @@ impl Tunnel {
 
         // Build DNS resolver from RawConfig
         let mut hosts = HostsTable::new(raw.dns.use_system_hosts);
+        let _ = hosts.insert_str("localhost", "127.0.0.1");
         for (domain, val) in &raw.hosts {
             match val {
                 StringOrVec::Single(s) => {
@@ -277,6 +278,7 @@ impl Tunnel {
         let dns = ResolverConfig {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
+            bootstrap_ipv6: raw.ipv6,
             nameservers,
             fallback,
             default_nameservers,
@@ -400,6 +402,7 @@ impl Tunnel {
         self.set_sniffer_enabled(raw.sniffer.enable);
         self.resolver
             .set_ipv6(raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6));
+        self.resolver.set_bootstrap_ipv6(raw.ipv6);
         *self
             .dialer
             .write()
