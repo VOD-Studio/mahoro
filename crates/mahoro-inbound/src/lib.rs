@@ -14,6 +14,23 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Inbound name and optional routing overrides for a proxy listener.
+#[derive(Clone, Copy, Default)]
+pub struct ProxyRoute<'a> {
+    pub name: &'a str,
+    pub rule: &'a str,
+    pub proxy: &'a str,
+}
+
+impl<'a> From<&'a str> for ProxyRoute<'a> {
+    fn from(name: &'a str) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
+    }
+}
+
 /// Prefixed async stream that replays already-peeked header bytes before reading from `inner`.
 pub struct PrefixedStream<IO> {
     prefix: Vec<u8>,

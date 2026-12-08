@@ -19,12 +19,12 @@ pub(super) enum Acceptor {
     Ech(crate::tls_ech::EchAcceptor),
 }
 
-pub(super) struct HttpTls {
+pub(super) struct ProxyTls {
     pub(super) acceptor: Acceptor,
     _reload: Option<CertificateReload>,
 }
 
-impl HttpTls {
+impl ProxyTls {
     pub(super) fn load(home: &Path, options: &RawTls) -> Result<Option<Self>, String> {
         let mode = ClientAuthMode::from_config(
             &options.client_auth_type,
@@ -145,7 +145,7 @@ fn watch(
     match CertificateReload::watch(paths, reload) {
         Ok(reload) => reload,
         Err(error) => {
-            eprintln!("watch named HTTP TLS files: {error}");
+            eprintln!("watch named proxy TLS files: {error}");
             None
         }
     }

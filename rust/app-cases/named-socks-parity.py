@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Compare named SOCKS listeners, their TCP/UDP routes, TLS, and live reload."""
+
+import argparse
+import json
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import ssl
+import struct
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+tunnel = runpy.run_path(str(Path(__file__).with_name("tunnel-inbound-parity.py")))
+ech = runpy.run_path(str(Path(__file__).with_name("controller-ech-parity.py")))
+LOOPBACK = tunnel["LOOPBACK"]
+daemon, free_ports, read, request, serving, tcp_echo, connection, closed = (
+    tunnel[name] for name in ("daemon", "free_ports", "read", "request", "serving", "tcp_echo", "connection", "closed")
+)
+
+
+def address(port):
+    return b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
+
+
+def greeting(stream, *methods):
+    stream.sendall(bytes((5, len(methods), *methods)))
+    return read(stream, 2)
+
+
+def authenticate(stream, user, password):
+    assert greeting(stream, 0, 2) == b"\x05\x02"
+    stream.sendall(bytes((1, len(user))) + user + bytes((len(password),)) + password)
+    return read(stream, 2)
+
+
+def command(stream, target, cmd=1):
+    stream.sendall(bytes((5, cmd, 0)) + address(target))
+    assert read(stream, 4) == b"\x05\x00\x00\x01"
+    assert read(stream, 6) == address(stream.getpeername()[1])[1:]
+
+
+def expect_route(ctl, stream, network, name, listener_port, protocol, user, chain, rule, special_rule="", proxy=""):
+    state = connection(ctl, stream, network, protocol)
+    metadata = state["metadata"]
+    assert (metadata["inboundName"], metadata["inboundPort"], metadata["type"]) == (
+        name, str(listener_port), protocol,
+    ), state
+    assert metadata["inboundUser"] == user, state
+    assert metadata["specialRules"] == special_rule and metadata["specialProxy"] == proxy, state
+    assert state["chains"] == [chain] and state["rule"] == rule, state
+
+
+def exercise(binary, tcp, udp, identity, clients, env):
+    ctl, mixed, first, second, inherited, open_port, tls = free_ports(7)
+    target_tcp, target_udp = tcp.server_address[1], udp.server_address[1]
+    cert, key = identity
+    ca, (client, client_key), _ = clients
+    base = f"""mixed-port: {mixed}
+mode: rule
+log-level: warning
+find-process-mode: off
+authentication: ["global:secret"]
+lan-disallowed-ips: ["127.0.0.2/32"]
+skip-auth-prefixes: ["127.0.0.3/32"]
+proxies:
+  - {{name: ByRule, type: direct}}
+  - {{name: Forced, type: direct}}
+rules:
+  - IN-NAME,Inherited,DIRECT
+  - MATCH,REJECT
+sub-rules:
+  selected:
+    - IN-USER,local,ByRule
+    - NETWORK,UDP,ByRule
+    - MATCH,REJECT
+  deny: ["MATCH,REJECT"]
+"""
+    template = {"type": "socks", "listen": LOOPBACK}
+    listeners = [
+        template | {"name": "Local", "port": f"{second}/{first}", "rule": "selected",
+                    "users": [{"username": "local", "password": "before"}]},
+        template | {"name": "Inherited", "port": inherited},
+        template | {"name": "Open", "port": open_port, "udp": False, "users": [], "proxy": "Forced", "rule": "deny"},
+        template | {"name": "TLS", "port": tls, "users": [], "proxy": "Forced",
+                    "certificate": "server.pem", "private-key": "server.key",
+                    "client-auth-type": "require-and-verify", "client-auth-cert": "client-ca.pem"},
+    ]
+
+    def config(entries):
+        return base + "listeners: " + json.dumps(entries) + "\n"
+
+    def connect(port, source=LOOPBACK):
+        return socket.create_connection((LOOPBACK, port), timeout=3, source_address=(source, 0))
+
+    fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes(), "client-ca.pem": ca.read_bytes()}
+    with daemon(str(binary), config(listeners), ctl, mixed, fixtures, env=env) as home, connect(first, "127.0.0.2") as existing:
+        assert authenticate(existing, b"local", b"before") == b"\x01\x00"
+        command(existing, target_tcp)
+        tcp_echo(existing, b"T", b"named and authenticated")
+        expect_route(ctl, existing, "tcp", "Local", first, "Socks5", "local", "ByRule", "InUser", "selected")
+
+        with connect(second, "127.0.0.3") as stream:
+            assert greeting(stream, 0, 2) == b"\x05\x02"
+        with connect(second) as stream:
+            assert authenticate(stream, b"global", b"secret") == b"\x01\x01"
+        with connect(inherited, "127.0.0.2") as stream:
+            try:
+                stream.sendall(b"\x05\x01\x00")
+                assert stream.recv(2) == b""
+            except ConnectionResetError:
+                pass
+        for source in (LOOPBACK, "127.0.0.3"):
+            with connect(inherited, source) as stream:
+                user = "global" if source == LOOPBACK else ""
+                if user:
+                    assert authenticate(stream, b"global", b"secret") == b"\x01\x00"
+                else:
+                    assert greeting(stream, 0) == b"\x05\x00"
+                command(stream, target_tcp)
+                tcp_echo(stream, b"T", b"inherited policy")
+                expect_route(ctl, stream, "tcp", "Inherited", inherited, "Socks5", user, "DIRECT", "InName")
+
+        with connect(open_port, "127.0.0.2") as stream:
+            stream.sendall(b"\x04\x01" + address(target_tcp)[-2:] + socket.inet_aton(LOOPBACK) + b"ident\x00")
+            assert read(stream, 8)[:2] == b"\x00\x5a"
+            tcp_echo(stream, b"T", b"SOCKS4 with explicit empty users")
+            expect_route(ctl, stream, "tcp", "Open", open_port, "Socks4", "ident", "Forced", "", "deny", "Forced")
+
+        context = ssl.create_default_context(cafile=str(cert))
+        context.load_cert_chain(client, client_key)
+        with connect(tls) as raw, context.wrap_socket(raw, server_hostname=ech["INNER"]) as stream:
+            assert greeting(stream, 0) == b"\x05\x00"
+            command(stream, target_tcp)
+            tcp_echo(stream, b"T", b"SOCKS over mutually authenticated TLS")
+
+        with connect(second) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+            assert authenticate(control, b"local", b"before") == b"\x01\x00"
+            command(control, 0, cmd=3)
+            datagram.settimeout(3)
+            datagram.bind(("127.0.0.2", 0))
+            framing = b"\x00\x00\x00" + address(target_udp)
+            payload = b"named UDP relay"
+            datagram.sendto(framing + payload, (LOOPBACK, second))
+            reply, sender = datagram.recvfrom(1024)
+            assert sender == (LOOPBACK, second)
+            assert reply[:len(framing) + 1] == framing + b"U" and reply[len(framing) + 3:] == payload
+            expect_route(ctl, datagram, "udp", "Local", second, "Socks5", "", "ByRule", "Network", "selected")
+
+            datagram.sendto(framing + payload, (LOOPBACK, first))
+            same_session, sender = datagram.recvfrom(1024)
+            assert sender == (LOOPBACK, first) and same_session == reply
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as no_udp:
+            no_udp.bind((LOOPBACK, open_port))
+
+        check = tunnel["check_config"]
+        check(str(binary), home, config(listeners), env=env)
+        malformed = config([listeners[0] | {"udp": "yes"}])
+        error = "listener 0: 'udp' expected type 'bool', got unconvertible type 'string'"
+        check(str(binary), home, malformed, error, env=env)
+        bad = request(ctl, "PUT", "/configs", {"payload": malformed})
+        assert bad[0] == 400 and bad[2] == {"message": error}, bad
+
+        updated = [listeners[0] | {"port": second, "udp": False,
+                                  "users": [{"username": "local", "password": "after"}]}, listeners[1]]
+        result = request(ctl, "PUT", "/configs", {"payload": config(updated)})
+        assert result[0] == 204, result
+        closed(first)
+        closed(open_port)
+        tcp_echo(existing, b"T", b"connection survived listener replacement")
+        with connect(second) as stream:
+            assert authenticate(stream, b"local", b"before") == b"\x01\x01"
+        with connect(second) as stream:
+            assert authenticate(stream, b"local", b"after") == b"\x01\x00"
+            command(stream, target_tcp)
+            tcp_echo(stream, b"T", b"updated listener")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as no_udp:
+            no_udp.bind((LOOPBACK, second))
+    print(f"{binary}: named SOCKS4/5, TLS, UDP, routes, and live reload passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
+    parser.add_argument("--front-door", type=Path)
+    args = parser.parse_args()
+    tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), tunnel["TcpEcho"])
+    udp = socketserver.ThreadingUDPServer((LOOPBACK, 0), tunnel["UdpEcho"])
+    tcp.daemon_threads = True
+    tcp.tag, udp.tag = b"T", b"U"
+    with tempfile.TemporaryDirectory(prefix="mahoro-named-socks-") as directory, serving(tcp), serving(udp):
+        root = Path(directory)
+        identity = ech["certificate"](root, "proxy")
+        clients = ech["mtls"]["credentials"](root)
+        binaries = [args.original, args.build]
+        if args.front_door:
+            binaries.append(args.front_door)
+        for binary in binaries:
+            fallback = root / "fallback.jsonl"
+            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+            exercise(binary.resolve(), tcp, udp, identity, clients, env)
+            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+
+
+if __name__ == "__main__":
+    main()

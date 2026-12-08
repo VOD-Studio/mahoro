@@ -31,7 +31,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-mod named_http;
+mod named_proxy;
 mod service_ports;
 
 #[derive(Clone, Copy)]
@@ -636,7 +636,7 @@ pub struct Executor {
     udp_sessions: SocksUdpSessions,
     dns: Arc<Mutex<DnsListeners>>,
     tunnels: Arc<Mutex<TunnelListeners>>,
-    named_http: Arc<Mutex<named_http::HttpListeners>>,
+    named_proxy: Arc<Mutex<named_proxy::ProxyListeners>>,
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
@@ -682,9 +682,9 @@ impl Executor {
             .collect();
         let mut dns = DnsListeners::default();
         dns.update(rx.clone()).await;
-        let mut named_http = named_http::HttpListeners::default();
-        named_http
-            .update(config.named_http, rx.clone(), &home)
+        let mut named_proxy = named_proxy::ProxyListeners::default();
+        named_proxy
+            .update(config.named_proxy, rx.clone(), &home, &udp_sessions)
             .await;
         let mut tunnels = TunnelListeners::default();
         tunnels
@@ -697,7 +697,7 @@ impl Executor {
             udp_sessions,
             dns: Arc::new(Mutex::new(dns)),
             tunnels: Arc::new(Mutex::new(tunnels)),
-            named_http: Arc::new(Mutex::new(named_http)),
+            named_proxy: Arc::new(Mutex::new(named_proxy)),
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
@@ -812,10 +812,15 @@ impl Executor {
         let raw = live.running.raw.clone();
         self.replace_listeners(listeners, live, true).await?;
         self.dns.lock().await.update(self.live.subscribe()).await;
-        self.named_http
+        self.named_proxy
             .lock()
             .await
-            .update(config.named_http, self.live.subscribe(), &self.home)
+            .update(
+                config.named_proxy,
+                self.live.subscribe(),
+                &self.home,
+                &self.udp_sessions,
+            )
             .await;
         self.tunnels
             .lock()
@@ -1113,18 +1118,18 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "tunnel"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "tunnel"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
     }
     if !cfg!(feature = "controller-ech")
-        && config.named_http.iter().any(|http| {
-            let tls = &http.tls;
+        && config.named_proxy.iter().any(|proxy| {
+            let tls = &proxy.tls;
             !tls.certificate.is_empty() && !tls.private_key.is_empty() && !tls.ech_key.is_empty()
         })
     {
-        return Err("ECH is unavailable for named HTTP listeners".to_owned());
+        return Err("ECH is unavailable for named proxy listeners".to_owned());
     }
     Ok(())
 }

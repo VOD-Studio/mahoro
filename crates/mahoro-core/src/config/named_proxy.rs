@@ -4,28 +4,53 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use super::named_tunnel::{NamedListenerConfig, collect_error, decode_text, go_kind};
 use super::{ConfigError, RawTls};
 
-/// HTTP proxy listener declared under `listeners:`.
+/// HTTP or SOCKS proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NamedHttpConfig {
+pub struct NamedProxyConfig {
     pub listener: NamedListenerConfig,
+    pub protocol: NamedProxyProtocol,
     /// Absent users inherit the global authentication and IP policies.
     pub users: Option<Vec<(String, String)>>,
     pub tls: RawTls,
 }
 
-impl NamedHttpConfig {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedProxyProtocol {
+    Http,
+    Socks { udp: bool },
+}
+
+impl NamedProxyConfig {
     pub(super) fn parse(
         index: usize,
         mapping: &IndexMap<String, DynValue>,
+        kind: &str,
     ) -> Result<Self, ConfigError> {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
         if !matches!(fields.get("reality-config"), None | Some(DynValue::Null)) {
             return Err(ConfigError::Validation(format!(
-                "listener {index}: REALITY is unavailable for named HTTP listeners"
+                "listener {index}: REALITY is unavailable for named {kind} listeners"
             )));
         }
         let mut errors = Vec::new();
         let users = collect_error(&mut errors, decode_users(fields.get("users")));
+        let protocol = if kind == "socks" {
+            let udp = collect_error(
+                &mut errors,
+                fields
+                    .get_bool_opt("udp")
+                    .map(|udp| udp.unwrap_or(true))
+                    .map_err(|_| {
+                        format!(
+                            "'udp' expected type 'bool', got unconvertible type '{}'",
+                            go_kind(fields.get("udp"))
+                        )
+                    }),
+            );
+            NamedProxyProtocol::Socks { udp }
+        } else {
+            NamedProxyProtocol::Http
+        };
         let mut text = |key| collect_error(&mut errors, decode_text(&fields, key, key));
         let tls = RawTls {
             certificate: text("certificate"),
@@ -38,6 +63,7 @@ impl NamedHttpConfig {
         let listener = NamedListenerConfig::decode(index, &fields, errors, &["name"])?;
         Ok(Self {
             listener,
+            protocol,
             users,
             tls,
         })

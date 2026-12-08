@@ -25,13 +25,7 @@ use tokio::net::TcpListener;
 
 use forward::{Body, ForwardClient, set_destination};
 
-/// Inbound name and optional routing overrides for an HTTP listener.
-#[derive(Clone, Copy, Default)]
-pub struct HttpRoute<'a> {
-    pub name: &'a str,
-    pub rule: &'a str,
-    pub proxy: &'a str,
-}
+pub use crate::ProxyRoute as HttpRoute;
 
 /// Handles an accepted HTTP connection from a default, standalone or mixed listener.
 pub async fn handle_http_conn<IO>(
@@ -45,11 +39,15 @@ pub async fn handle_http_conn<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let route = HttpRoute {
-        name: inbound_name,
-        ..Default::default()
-    };
-    handle_http_route(stream, peer_addr, local_addr, route, auth, tunnel).await
+    handle_http_route(
+        stream,
+        peer_addr,
+        local_addr,
+        inbound_name.into(),
+        auth,
+        tunnel,
+    )
+    .await
 }
 
 /// Handles an HTTP proxy connection with the named listener's routing overrides.

@@ -11,18 +11,19 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
 use mahoro_transport::socks4;
 use mahoro_transport::socks5::{self, SocksAddr};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+use crate::ProxyRoute;
 pub use crate::udp::UdpSessions as SocksUdpSessions;
 use crate::udp::{UdpIngress, UdpReplyFormat};
 
 /// Handles a single accepted SOCKS5 connection.
-pub async fn handle_socks5_conn<IO>(
+pub async fn handle_socks5_conn<'a, IO>(
     mut stream: IO,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
-    inbound_name: &str,
+    route: impl Into<ProxyRoute<'a>>,
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()>
@@ -34,23 +35,26 @@ where
         tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
         return Ok(());
     }
-    let meta = socks_addr_to_metadata(
+    let route = route.into();
+    let mut meta = socks_addr_to_metadata(
         &target,
         InboundType::Socks5,
         peer_addr,
         local_addr,
-        inbound_name,
+        route.name,
         user.unwrap_or_default(),
     );
+    meta.special_proxy = route.proxy.to_owned();
+    meta.special_rules = route.rule.to_owned();
     tunnel.handle_tcp(stream, meta).await
 }
 
 /// Handles a single accepted SOCKS4 / SOCKS4a connection.
-pub async fn handle_socks4_conn<IO>(
+pub async fn handle_socks4_conn<'a, IO>(
     mut stream: IO,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
-    inbound_name: &str,
+    route: impl Into<ProxyRoute<'a>>,
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()>
@@ -58,14 +62,17 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (target, user) = socks4::server_handshake(&mut stream, auth).await?;
-    let meta = socks_addr_to_metadata(
+    let route = route.into();
+    let mut meta = socks_addr_to_metadata(
         &target,
         InboundType::Socks4,
         peer_addr,
         local_addr,
-        inbound_name,
+        route.name,
         user,
     );
+    meta.special_proxy = route.proxy.to_owned();
+    meta.special_rules = route.rule.to_owned();
     tunnel.handle_tcp(stream, meta).await
 }
 
@@ -108,6 +115,31 @@ impl SocksUdpSessions {
         socket: UdpSocket,
         inbound: impl Fn(SocketAddr) -> Option<(String, Arc<Tunnel>)>,
     ) -> io::Result<()> {
+        self.serve_routed(socket, inbound, "", "").await
+    }
+
+    pub async fn serve_named(
+        self,
+        socket: UdpSocket,
+        route: ProxyRoute<'_>,
+        tunnel: impl Fn() -> Arc<Tunnel>,
+    ) -> io::Result<()> {
+        self.serve_routed(
+            socket,
+            |_| Some((route.name.to_owned(), tunnel())),
+            route.rule,
+            route.proxy,
+        )
+        .await
+    }
+
+    async fn serve_routed(
+        self,
+        socket: UdpSocket,
+        inbound: impl Fn(SocketAddr) -> Option<(String, Arc<Tunnel>)>,
+        rule: &str,
+        proxy: &str,
+    ) -> io::Result<()> {
         self.serve_datagrams(socket, |peer, data| {
             let (name, tunnel) = inbound(peer)?;
             let (target, payload) = socks5::decode_udp_packet(data).ok()?;
@@ -116,8 +148,8 @@ impl SocksUdpSessions {
                 payload,
                 inbound_type: InboundType::Socks5,
                 name,
-                proxy: String::new(),
-                rule: String::new(),
+                proxy: proxy.to_owned(),
+                rule: rule.to_owned(),
                 tunnel,
                 reply_format: UdpReplyFormat::Socks5,
             })
@@ -202,13 +234,25 @@ pub async fn handle_socks_conn(
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
-    let mut first = [0];
-    if stream.peek(&mut first).await? == 0 {
-        return Ok(());
-    }
-    match first[0] {
-        socks4::VERSION => handle_socks4_conn(stream, peer, local, name, auth, tunnel).await,
-        socks5::VERSION => handle_socks5_conn(stream, peer, local, name, auth, tunnel).await,
+    handle_socks_route(stream, peer, local, name.into(), auth, tunnel).await
+}
+
+/// Handles SOCKS on a stream with the named listener's routing overrides.
+pub async fn handle_socks_route<IO>(
+    stream: IO,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: Option<&AuthStore>,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stream = BufReader::new(stream);
+    match stream.fill_buf().await?.first().copied() {
+        Some(socks4::VERSION) => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
+        Some(socks5::VERSION) => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
         _ => Ok(()),
     }
 }

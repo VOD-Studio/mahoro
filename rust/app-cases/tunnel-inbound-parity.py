@@ -48,14 +48,14 @@ def udp_echo(client, port, tag, payload):
     return struct.unpack("!H", data[len(tag):len(tag) + 2])[0]
 
 
-def connection(port, client, network):
+def connection(port, client, network, inbound_type="Tunnel"):
     source = str(client.getsockname()[1])
     for _ in range(100):
         status, _, body = request(port, "GET", "/connections")
         assert status == 200, body
         for entry in body["connections"] or []:
             meta = entry["metadata"]
-            if meta["type"] == "Tunnel" and meta["network"] == network and meta["sourcePort"] == source:
+            if meta["type"] == inbound_type and meta["network"] == network and meta["sourcePort"] == source:
                 return entry
         time.sleep(0.01)
     raise AssertionError((network, source, body))

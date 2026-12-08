@@ -21,11 +21,11 @@ use serde::Deserialize;
 
 mod diagnostic;
 mod listen_address;
-mod named_http;
+mod named_proxy;
 mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
-pub use named_http::NamedHttpConfig;
+pub use named_proxy::{NamedProxyConfig, NamedProxyProtocol};
 pub use named_tunnel::{NamedListenerConfig, NamedTunnelConfig};
 
 /// Built-in proxy adapter names always available in mihomo configs.
@@ -716,7 +716,7 @@ pub struct ValidatedConfig {
     /// Named fixed-target listeners.
     pub named_tunnels: Vec<NamedTunnelConfig>,
     /// Named HTTP proxy listeners.
-    pub named_http: Vec<NamedHttpConfig>,
+    pub named_proxy: Vec<NamedProxyConfig>,
 }
 
 impl ValidatedConfig {
@@ -746,7 +746,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         .map(RawTunnel::parse)
         .collect::<Result<Vec<_>, _>>()?;
     let mut named_tunnels = Vec::new();
-    let mut named_http = Vec::new();
+    let mut named_proxy = Vec::new();
     let mut listener_names = HashSet::new();
     for (index, map) in raw.listeners.iter().enumerate() {
         let name = match map.get("type") {
@@ -754,11 +754,11 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                 named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
                 &named_tunnels.last().expect("appended named tunnel").name
             }
-            Some(DynValue::String(kind)) if kind == "http" => {
-                named_http.push(NamedHttpConfig::parse(index, map)?);
-                &named_http
+            Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks") => {
+                named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
+                &named_proxy
                     .last()
-                    .expect("appended named HTTP listener")
+                    .expect("appended named proxy listener")
                     .listener
                     .name
             }
@@ -890,7 +890,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         sub_rules,
         tunnels,
         named_tunnels,
-        named_http,
+        named_proxy,
     })
 }
 

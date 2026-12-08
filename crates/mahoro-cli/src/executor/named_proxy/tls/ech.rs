@@ -2,10 +2,10 @@ use std::sync::Mutex;
 
 use mahoro_tls::openssl_ech::{ServerEchKeys, ServerIdentity, proxy_server_context};
 
-use super::{Acceptor, HttpTls, IdentitySource, Pem, watch};
+use super::{Acceptor, IdentitySource, Pem, ProxyTls, watch};
 use crate::tls_ech::EchAcceptor;
 
-pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<HttpTls, String> {
+pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<ProxyTls, String> {
     let key_file = Pem::from_config(&source.home, ech_key)?;
     let read_keys = |key_file: &Pem, source: &IdentitySource| {
         ServerEchKeys::from_pem(&key_file.read(&source.home)?).map_err(|error| error.to_string())
@@ -45,7 +45,7 @@ pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<HttpTls, Str
             active.1 = keys;
         }
     });
-    Ok(HttpTls {
+    Ok(ProxyTls {
         acceptor: Acceptor::Ech(acceptor),
         _reload: reload,
     })
