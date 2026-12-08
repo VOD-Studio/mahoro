@@ -99,9 +99,17 @@ sub-rules:
     base = {"type": "trojan", "listen": LOOPBACK}
     auth = [{"username": "local", "password": "before"}, {"password": "anonymous"}]
     listeners = [
-        base | {"name": "Local", "port": f"{raw}/{second}", "allow-insecure": True, "users": auth, "rule": "allowed"},
+        base | {"name": "Local", "port": f"{raw}/{second}", "allow-insecure": True, "users": auth, "rule": "allowed",
+                "shadow-tls": {"enable": False, "handshake": {"dest": "localhost:443"},
+                               "handshake-for-server-name": {"localhost": {"dest": "localhost:443"}},
+                               "users": [{"name": "unused", "password": "unused"}]},
+                "res-tls": {"enable": 0, "dest": "localhost:443", "password": "unused"}},
         base | {"name": "TLS", "port": secure, "users": auth, "proxy": "Forced", "certificate": "server.pem",
-                "private-key": "server.key", "client-auth-cert": "client-ca.pem"},
+                "private-key": "server.key", "client-auth-cert": "client-ca.pem",
+                "jls-config": {"enable": None, "dest": "localhost:443", "alpn": ["h2"],
+                               "users": [{"username": "unused", "password": "unused"}]},
+                "reality-config": {"dest": "localhost:443", "private-key": "", "short-id": [],
+                                   "server-names": ["localhost"], "limit-fallback-upload": {"after-bytes": 0}}},
         base | {"name": "Disabled", "port": disabled, "users": auth},
     ]
 

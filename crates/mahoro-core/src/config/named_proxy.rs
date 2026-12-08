@@ -83,12 +83,9 @@ impl NamedProxyConfig {
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            let extra_transport = ["shadow-tls", "res-tls", "jls-config", "reality-config"]
-                .iter()
-                .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
-                extra_transport,
+                extra_transport: trojan_needs_extra_transport(&fields),
             }
         } else {
             NamedProxyProtocol::Http
@@ -119,6 +116,116 @@ impl NamedProxyConfig {
             mux,
         })
     }
+}
+
+fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
+    [
+        (
+            "shadow-tls",
+            inactive_shadow_tls as fn(&StructureDecoder<'_>) -> bool,
+        ),
+        ("res-tls", inactive_res_tls),
+        ("jls-config", inactive_jls),
+        ("reality-config", inactive_reality),
+    ]
+    .into_iter()
+    .any(|(layer, inactive)| !valid_optional_map(fields.get(layer), inactive))
+}
+
+// The reference validates the option's shape before deciding whether to start its
+// transport. Hand off enabled or malformed layers so they cannot become plain Trojan.
+fn disabled(fields: &StructureDecoder<'_>) -> bool {
+    fields.get("enable").is_some()
+        && matches!(fields.get_bool_opt("enable"), Ok(None | Some(false)))
+}
+
+fn inactive_shadow_tls(fields: &StructureDecoder<'_>) -> bool {
+    disabled(fields)
+        && fields.get_i64_opt("version").is_ok()
+        && fields.get_bool_opt("strict-mode").is_ok()
+        && valid_text(fields, &["password", "wildcard-sni"])
+        && valid_optional_map(fields.get("handshake"), valid_shadow_tls_handshake)
+        && match fields.get("handshake-for-server-name") {
+            None | Some(DynValue::Null) => true,
+            Some(DynValue::Map(entries)) => entries
+                .values()
+                .all(|entry| valid_optional_map(Some(entry), valid_shadow_tls_handshake)),
+            _ => false,
+        }
+        && match fields.get("users") {
+            None | Some(DynValue::Null) => true,
+            Some(DynValue::Seq(users)) => users.iter().all(|user| {
+                valid_optional_map(Some(user), |user| valid_text(user, &["name", "password"]))
+            }),
+            _ => false,
+        }
+}
+
+fn valid_shadow_tls_handshake(fields: &StructureDecoder<'_>) -> bool {
+    fields.get("dest").is_some() && valid_text(fields, &["dest", "proxy"])
+}
+
+fn inactive_res_tls(fields: &StructureDecoder<'_>) -> bool {
+    disabled(fields)
+        && fields.get("dest").is_some()
+        && fields.get("password").is_some()
+        && valid_text(fields, &["dest", "password", "restls-script", "proxy"])
+        && fields.get_i64_opt("min-record-len").is_ok()
+        && fields.get_u64_opt("rate-limit").is_ok()
+}
+
+fn inactive_jls(fields: &StructureDecoder<'_>) -> bool {
+    disabled(fields)
+        && fields.get("dest").is_some()
+        && fields.get("users").is_some()
+        && decode_users(fields.get("users"), &["username", "password"]).is_ok()
+        && valid_text(fields, &["dest", "sni", "proxy"])
+        && valid_text_list(fields, "alpn")
+        && fields.get_u64_opt("rate-limit").is_ok()
+}
+
+fn inactive_reality(fields: &StructureDecoder<'_>) -> bool {
+    ["private-key", "dest", "short-id", "server-names"]
+        .iter()
+        .all(|key| fields.get(key).is_some())
+        && fields
+            .get_string_opt("private-key")
+            .is_ok_and(|key| key.is_none_or(|key| key.is_empty()))
+        && valid_text(fields, &["dest", "proxy"])
+        && valid_text_list(fields, "short-id")
+        && valid_text_list(fields, "server-names")
+        && fields.get_i64_opt("max-time-difference").is_ok()
+        && ["limit-fallback-upload", "limit-fallback-download"]
+            .iter()
+            .all(|key| {
+                valid_optional_map(fields.get(key), |limit| {
+                    ["after-bytes", "bytes-per-sec", "burst-bytes-per-sec"]
+                        .iter()
+                        .all(|field| limit.get_u64_opt(field).is_ok())
+                })
+            })
+}
+
+fn valid_optional_map(
+    value: Option<&DynValue>,
+    validate: impl FnOnce(&StructureDecoder<'_>) -> bool,
+) -> bool {
+    match value {
+        None | Some(DynValue::Null) => true,
+        Some(DynValue::Map(mapping)) => validate(&StructureDecoder::new_proxy_or_inbound(mapping)),
+        _ => false,
+    }
+}
+
+fn valid_text(fields: &StructureDecoder<'_>, keys: &[&str]) -> bool {
+    keys.iter().all(|key| fields.get_string_opt(key).is_ok())
+}
+
+fn valid_text_list(fields: &StructureDecoder<'_>, key: &str) -> bool {
+    matches!(
+        fields.get(key),
+        None | Some(DynValue::Null | DynValue::Seq(_))
+    ) && fields.get_string_slice_opt(key).is_ok()
 }
 
 fn decode_mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
@@ -196,4 +303,27 @@ fn decode_users(
         users.push((username, password));
     }
     Ok(Some(users))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trojan_hands_off_enabled_or_malformed_security_layers() {
+        for options in [
+            r#"{"shadow-tls":{"enable":true}}"#,
+            r#"{"shadow-tls":{"enable":false,"handshake":{}}}"#,
+            r#"{"res-tls":{"enable":1,"dest":"localhost:443","password":"local"}}"#,
+            r#"{"res-tls":{"enable":false}}"#,
+            r#"{"jls-config":{"enable":true,"dest":"localhost:443","users":[]}}"#,
+            r#"{"jls-config":{"enable":false,"dest":"localhost:443","users":[{}]}}"#,
+            r#"{"reality-config":{"private-key":"key","dest":"localhost:443","server-names":[],"short-id":[]}}"#,
+            r#"{"reality-config":{"private-key":"","dest":"localhost:443","server-names":[],"short-id":"abc"}}"#,
+        ] {
+            let entry = serde_json::from_str(options).unwrap();
+            let fields = StructureDecoder::new_proxy_or_inbound(&entry);
+            assert!(trojan_needs_extra_transport(&fields), "{options}");
+        }
+    }
 }
