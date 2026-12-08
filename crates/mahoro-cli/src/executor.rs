@@ -10,8 +10,8 @@ use mahoro_common::constant::LogLevel;
 use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    NamedListenerConfig, NamedTunnelConfig, RawConfig, TunnelConfig, ValidatedConfig,
-    parse_and_validate, split_tunnel_address,
+    NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig, RawConfig, TunnelConfig,
+    ValidatedConfig, parse_and_validate, split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
@@ -23,9 +23,10 @@ use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_conn};
 use mahoro_inbound::tunnel::{self as tunnel_inbound, ForwardTarget, TunnelRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::listener::{TcpListenOptions, bind_tcp_listener};
+use mahoro_net::transparent;
 use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -112,10 +113,12 @@ impl Live {
             let tcp = ListenerKey {
                 address,
                 transport: ListenerTransport::Tcp,
+                transparent: false,
             };
             let udp = ListenerKey {
                 address,
                 transport: ListenerTransport::Udp,
+                transparent: false,
             };
             std::iter::once(tcp).chain(kind.serves_udp().then_some(udp))
         })
@@ -178,6 +181,7 @@ enum ListenerTransport {
 struct ListenerKey {
     address: SocketAddr,
     transport: ListenerTransport,
+    transparent: bool,
 }
 
 impl std::fmt::Display for ListenerKey {
@@ -199,7 +203,11 @@ impl BoundListener {
         let address = key.address;
         let dual_stack = address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
         if key.transport == ListenerTransport::Tcp {
-            return bind_tcp_listener(address, dual_stack, mark, options).map(Self::Tcp);
+            let listener = bind_tcp_listener(address, dual_stack, mark, options)?;
+            if key.transparent {
+                transparent::configure_listener(&SockRef::from(&listener), address.is_ipv6())?;
+            }
+            return Ok(Self::Tcp(listener));
         }
         let socket = Socket::new(
             Domain::for_address(address),
@@ -216,6 +224,9 @@ impl BoundListener {
         #[cfg(not(target_os = "linux"))]
         let _ = mark;
         socket.bind(&address.into())?;
+        if key.transparent {
+            transparent::configure_listener(&socket, address.is_ipv6())?;
+        }
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket.into()).map(Self::Udp)
     }
@@ -315,28 +326,47 @@ type ListenerTasks = BTreeMap<ListenerKey, ListenerTask>;
 struct TunnelBinding {
     transport: ListenerTransport,
     address: String,
-    fixed_target: Option<String>,
+    destination: TunnelDestination,
     route: TunnelRoute,
     routing_mark: i32,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TunnelDestination {
+    Fixed(String),
+    Redir,
+    TProxy,
+}
+
 impl TunnelBinding {
     async fn bind(&self, options: TcpListenOptions) -> io::Result<BoundListener> {
-        let (mark, options) = if self.fixed_target.is_some() {
+        let (mark, options) = if matches!(self.destination, TunnelDestination::Fixed(_)) {
             (self.routing_mark, options)
         } else {
-            // The reference REDIR listener uses net.Listen with standard options.
+            // REDIR and TPROXY use the reference listener's system socket defaults.
             (0, TcpListenOptions::default())
         };
-        bind_endpoint(&self.address, self.transport, mark, options).await
+        let mut key = resolve_listener_endpoint(&self.address, self.transport).await?;
+        key.transparent = matches!(self.destination, TunnelDestination::TProxy);
+        BoundListener::bind(key, mark, options)
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
-        let Some(target) = &self.fixed_target else {
-            return Some(ForwardTarget::redirected(self.route.clone()));
-        };
-        let (host, port) = split_tunnel_address(target)?;
-        ForwardTarget::new(host, port.parse().ok()?, self.route.clone())
+        match &self.destination {
+            TunnelDestination::Fixed(target) => {
+                let (host, port) = split_tunnel_address(target)?;
+                ForwardTarget::new(host, port.parse().ok()?, self.route.clone())
+            }
+            TunnelDestination::Redir => Some(ForwardTarget::redirected(self.route.clone())),
+            TunnelDestination::TProxy => Some(ForwardTarget::transparent(self.route.clone())),
+        }
+    }
+
+    fn target_label(&self) -> &str {
+        match &self.destination {
+            TunnelDestination::Fixed(target) => target,
+            _ => &self.address,
+        }
     }
 }
 
@@ -346,6 +376,17 @@ async fn bind_endpoint(
     routing_mark: i32,
     options: TcpListenOptions,
 ) -> io::Result<BoundListener> {
+    BoundListener::bind(
+        resolve_listener_endpoint(endpoint, transport).await?,
+        routing_mark,
+        options,
+    )
+}
+
+async fn resolve_listener_endpoint(
+    endpoint: &str,
+    transport: ListenerTransport,
+) -> io::Result<ListenerKey> {
     let (host, port) = split_tunnel_address(endpoint).ok_or(io::ErrorKind::InvalidInput)?;
     let port = if port.is_empty() {
         0
@@ -386,8 +427,11 @@ async fn bind_endpoint(
             }
         },
     };
-    let key = ListenerKey { address, transport };
-    BoundListener::bind(key, routing_mark, options)
+    Ok(ListenerKey {
+        address,
+        transport,
+        transparent: false,
+    })
 }
 
 fn named_endpoint(host: &str, port: u16) -> String {
@@ -423,7 +467,7 @@ fn named_tunnel_bindings(listener: NamedTunnelConfig) -> impl Iterator<Item = Tu
             .map(|&transport| TunnelBinding {
                 transport,
                 address: address.clone(),
-                fixed_target: Some(listener.target.clone()),
+                destination: TunnelDestination::Fixed(listener.target.clone()),
                 route: route.clone(),
                 routing_mark: listener.routing_mark,
             })
@@ -431,23 +475,33 @@ fn named_tunnel_bindings(listener: NamedTunnelConfig) -> impl Iterator<Item = Tu
     })
 }
 
-fn named_redir_bindings(listener: NamedListenerConfig) -> impl Iterator<Item = TunnelBinding> {
+fn named_transparent_bindings(
+    config: NamedTransparentConfig,
+) -> impl Iterator<Item = TunnelBinding> {
+    let listener = config.listener;
     let route = TunnelRoute {
         name: Some(listener.name),
         proxy: listener.proxy,
         rule: listener.rule,
     };
-    listener
-        .ports
-        .into_iter()
-        .flatten()
-        .map(move |port| TunnelBinding {
-            transport: ListenerTransport::Tcp,
-            address: named_endpoint(&listener.listen, port),
-            fixed_target: None,
-            route: route.clone(),
-            routing_mark: 0,
-        })
+    let (destination, udp) = match config.kind {
+        NamedTransparentKind::Redir => (TunnelDestination::Redir, false),
+        NamedTransparentKind::TProxy { udp } => (TunnelDestination::TProxy, udp),
+    };
+    listener.ports.into_iter().flatten().flat_map(move |port| {
+        let route = route.clone();
+        let host = named_endpoint(&listener.listen, port);
+        let destination = destination.clone();
+        std::iter::once(ListenerTransport::Tcp)
+            .chain(udp.then_some(ListenerTransport::Udp))
+            .map(move |transport| TunnelBinding {
+                transport,
+                address: host.clone(),
+                destination: destination.clone(),
+                route: route.clone(),
+                routing_mark: 0,
+            })
+    })
 }
 
 #[derive(Default)]
@@ -460,7 +514,7 @@ impl TunnelListeners {
         &mut self,
         tunnels: Vec<TunnelConfig>,
         named: Vec<NamedTunnelConfig>,
-        redirects: Vec<NamedListenerConfig>,
+        redirects: Vec<NamedTransparentConfig>,
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) {
@@ -468,7 +522,7 @@ impl TunnelListeners {
         let mut desired = HashSet::new();
         let mut ordered = Vec::new();
         let named_bindings = named.into_iter().flat_map(named_tunnel_bindings);
-        let redir_bindings = redirects.into_iter().flat_map(named_redir_bindings);
+        let redir_bindings = redirects.into_iter().flat_map(named_transparent_bindings);
         for binding in named_bindings.chain(redir_bindings) {
             if desired.insert(binding.clone()) {
                 ordered.push(binding);
@@ -483,7 +537,7 @@ impl TunnelListeners {
                         ListenerTransport::Udp
                     },
                     address: tunnel.address.clone(),
-                    fixed_target: Some(tunnel.target.clone()),
+                    destination: TunnelDestination::Fixed(tunnel.target.clone()),
                     route: TunnelRoute {
                         proxy: tunnel.proxy.clone(),
                         ..TunnelRoute::default()
@@ -519,10 +573,7 @@ impl TunnelListeners {
                 let target = binding.forward_target().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!(
-                            "invalid target address {}",
-                            binding.fixed_target.as_deref().unwrap_or_default()
-                        ),
+                        format!("invalid target address {}", binding.target_label()),
                     )
                 })?;
                 Ok::<_, io::Error>((binding.bind(options).await?, target))
@@ -535,10 +586,7 @@ impl TunnelListeners {
                         eprintln!("Listener {name} listen err: {error}");
                         failed_names.insert(name.clone());
                     } else {
-                        eprintln!(
-                            "Start tunnel {} error: {error}",
-                            binding.fixed_target.as_deref().unwrap_or_default()
-                        );
+                        eprintln!("Start tunnel {} error: {error}", binding.target_label());
                     }
                     continue;
                 }
@@ -614,7 +662,11 @@ impl DnsListeners {
             return;
         };
         for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
-            let key = ListenerKey { address, transport };
+            let key = ListenerKey {
+                address,
+                transport,
+                transparent: false,
+            };
             let listener = match BoundListener::bind(
                 key,
                 config.dns.listen_routing_mark,
@@ -737,7 +789,7 @@ impl Executor {
             .update(
                 config.tunnels,
                 config.named_tunnels,
-                config.named_redir,
+                config.named_transparent,
                 rx,
                 &udp_sessions,
             )
@@ -880,7 +932,7 @@ impl Executor {
             .update(
                 config.tunnels,
                 config.named_tunnels,
-                config.named_redir,
+                config.named_transparent,
                 self.live.subscribe(),
                 &self.udp_sessions,
             )
@@ -1164,8 +1216,10 @@ pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, Stri
 
 pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
     let raw = &config.raw;
-    if !cfg!(any(target_os = "linux", target_os = "android")) && !config.named_redir.is_empty() {
-        return Err("named REDIR is unavailable on this platform".to_owned());
+    if !cfg!(any(target_os = "linux", target_os = "android"))
+        && !config.named_transparent.is_empty()
+    {
+        return Err("named transparent listeners are unavailable on this platform".to_owned());
     }
     if raw.redir_port != 0
         || raw.tproxy_port != 0
@@ -1174,7 +1228,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());

@@ -1,4 +1,4 @@
-//! Fixed-target TCP and UDP forwarding (`listener/tunnel`).
+//! Fixed-target, REDIR and TPROXY forwarding.
 
 use std::io;
 use std::net::SocketAddr;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_core::config::RawConfig;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_net::listener::{configure_redirected_tcp, original_tcp_destination};
+use mahoro_net::listener::{configure_transparent_tcp, original_tcp_destination};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -16,9 +16,15 @@ use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
 
 #[derive(Debug)]
 pub struct ForwardTarget {
-    // A redirected TCP stream supplies its target through netfilter.
-    address: Option<SocksAddr>,
+    destination: Destination,
     route: TunnelRoute,
+}
+
+#[derive(Debug)]
+enum Destination {
+    Fixed(SocksAddr),
+    Redir,
+    TProxy,
 }
 
 /// Optional routing and metadata supplied by a fixed-target listener.
@@ -39,14 +45,21 @@ impl ForwardTarget {
             host.truncate(host.trim_end_matches('.').len());
         }
         Some(Self {
-            address: Some(address),
+            destination: Destination::Fixed(address),
             route,
         })
     }
 
     pub fn redirected(route: TunnelRoute) -> Self {
         Self {
-            address: None,
+            destination: Destination::Redir,
+            route,
+        }
+    }
+
+    pub fn transparent(route: TunnelRoute) -> Self {
+        Self {
+            destination: Destination::TProxy,
             route,
         }
     }
@@ -56,19 +69,25 @@ impl ForwardTarget {
         stream: &TcpStream,
         peer: SocketAddr,
         local: SocketAddr,
+        listen_address: SocketAddr,
     ) -> io::Result<Metadata> {
         let redirected;
-        let (address, inbound_type) = if let Some(address) = &self.address {
-            (address, InboundType::Tunnel)
-        } else {
-            redirected = SocksAddr::from_socket_addr(original_tcp_destination(stream, local)?);
-            (&redirected, InboundType::Redir)
+        let (address, inbound_type, inbound_address) = match &self.destination {
+            Destination::Fixed(address) => (address, InboundType::Tunnel, local),
+            Destination::Redir => {
+                redirected = SocksAddr::from_socket_addr(original_tcp_destination(stream, local)?);
+                (&redirected, InboundType::Redir, local)
+            }
+            Destination::TProxy => {
+                redirected = SocksAddr::from_socket_addr(local);
+                (&redirected, InboundType::TProxy, listen_address)
+            }
         };
         let mut metadata = socks_addr_to_metadata(
             address,
             inbound_type,
             peer,
-            local,
+            inbound_address,
             self.route.name.as_deref().unwrap_or_default(),
             String::new(),
         );
@@ -83,17 +102,18 @@ pub async fn serve_tcp(
     target: ForwardTarget,
     current: impl Fn() -> (Arc<Tunnel>, Arc<RawConfig>),
 ) -> io::Result<()> {
+    let listen_address = listener.local_addr()?;
     loop {
         let (stream, peer) = listener.accept().await?;
         let Ok(local) = stream.local_addr() else {
             continue;
         };
-        let Ok(metadata) = target.metadata(&stream, peer, local) else {
+        let Ok(metadata) = target.metadata(&stream, peer, local, listen_address) else {
             continue;
         };
         let (tunnel, raw) = current();
-        if target.address.is_none() {
-            configure_redirected_tcp(
+        if !matches!(target.destination, Destination::Fixed(_)) {
+            configure_transparent_tcp(
                 &stream,
                 raw.disable_keep_alive,
                 raw.keep_alive_idle,
@@ -112,9 +132,17 @@ pub async fn serve_udp(
     current_tunnel: impl Fn() -> Arc<Tunnel>,
     sessions: UdpSessions,
 ) -> io::Result<()> {
-    let address = target.address.ok_or(io::ErrorKind::InvalidInput)?;
+    let address = match target.destination {
+        Destination::Fixed(address) => address,
+        Destination::TProxy => {
+            return sessions
+                .serve_transparent(socket, target.route, current_tunnel)
+                .await;
+        }
+        Destination::Redir => return Err(io::ErrorKind::InvalidInput.into()),
+    };
     sessions
-        .serve_datagrams(socket, |_, payload| {
+        .serve_datagrams(socket, UdpReplyFormat::Raw, |_, payload| {
             Some(UdpIngress {
                 target: address.clone(),
                 payload,
@@ -123,7 +151,6 @@ pub async fn serve_udp(
                 proxy: target.route.proxy.clone(),
                 rule: target.route.rule.clone(),
                 tunnel: current_tunnel(),
-                reply_format: UdpReplyFormat::Raw,
             })
         })
         .await

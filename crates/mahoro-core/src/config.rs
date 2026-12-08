@@ -26,7 +26,9 @@ mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use named_proxy::{NamedProxyConfig, NamedProxyProtocol};
-pub use named_tunnel::{NamedListenerConfig, NamedTunnelConfig};
+pub use named_tunnel::{
+    NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
+};
 
 /// Built-in proxy adapter names always available in mihomo configs.
 const BUILTIN_ADAPTERS: &[&str] = &[
@@ -715,8 +717,8 @@ pub struct ValidatedConfig {
     pub tunnels: Vec<TunnelConfig>,
     /// Named fixed-target listeners.
     pub named_tunnels: Vec<NamedTunnelConfig>,
-    /// Named TCP redirection listeners.
-    pub named_redir: Vec<NamedListenerConfig>,
+    /// Named REDIR and TPROXY listeners.
+    pub named_transparent: Vec<NamedTransparentConfig>,
     /// Named HTTP, SOCKS and Mixed proxy listeners.
     pub named_proxy: Vec<NamedProxyConfig>,
 }
@@ -748,7 +750,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         .map(RawTunnel::parse)
         .collect::<Result<Vec<_>, _>>()?;
     let mut named_tunnels = Vec::new();
-    let mut named_redir = Vec::new();
+    let mut named_transparent = Vec::new();
     let mut named_proxy = Vec::new();
     let mut listener_names = HashSet::new();
     for (index, map) in raw.listeners.iter().enumerate() {
@@ -757,15 +759,13 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                 named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
                 &named_tunnels.last().expect("appended named tunnel").name
             }
-            Some(DynValue::String(kind)) if kind == "redir" => {
-                let fields = StructureDecoder::new_proxy_or_inbound(map);
-                named_redir.push(NamedListenerConfig::decode(
-                    index,
-                    &fields,
-                    Vec::new(),
-                    &["name"],
-                )?);
-                &named_redir.last().expect("appended named redir").name
+            Some(DynValue::String(kind)) if matches!(kind.as_str(), "redir" | "tproxy") => {
+                named_transparent.push(NamedTransparentConfig::parse(index, map, kind)?);
+                &named_transparent
+                    .last()
+                    .expect("appended named transparent listener")
+                    .listener
+                    .name
             }
             Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed") => {
                 named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
@@ -903,7 +903,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         sub_rules,
         tunnels,
         named_tunnels,
-        named_redir,
+        named_transparent,
         named_proxy,
     })
 }

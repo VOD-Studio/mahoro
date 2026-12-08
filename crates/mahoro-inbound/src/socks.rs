@@ -140,7 +140,7 @@ impl SocksUdpSessions {
         rule: &str,
         proxy: &str,
     ) -> io::Result<()> {
-        self.serve_datagrams(socket, |peer, data| {
+        self.serve_datagrams(socket, UdpReplyFormat::Socks5, |peer, data| {
             let (name, tunnel) = inbound(peer)?;
             let (target, payload) = socks5::decode_udp_packet(data).ok()?;
             Some(UdpIngress {
@@ -151,7 +151,6 @@ impl SocksUdpSessions {
                 proxy: proxy.to_owned(),
                 rule: rule.to_owned(),
                 tunnel,
-                reply_format: UdpReplyFormat::Socks5,
             })
         })
         .await

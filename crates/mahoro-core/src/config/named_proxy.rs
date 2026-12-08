@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 
-use super::named_tunnel::{NamedListenerConfig, collect_error, decode_text, go_kind};
+use super::named_tunnel::{NamedListenerConfig, collect_error, decode_text, decode_udp, go_kind};
 use super::{ConfigError, RawTls};
 
 /// HTTP, SOCKS, or Mixed proxy listener declared under `listeners:`.
@@ -36,18 +36,7 @@ impl NamedProxyConfig {
         let mut errors = Vec::new();
         let users = collect_error(&mut errors, decode_users(fields.get("users")));
         let protocol = if matches!(kind, "socks" | "mixed") {
-            let udp = collect_error(
-                &mut errors,
-                fields
-                    .get_bool_opt("udp")
-                    .map(|udp| udp.unwrap_or(true))
-                    .map_err(|_| {
-                        format!(
-                            "'udp' expected type 'bool', got unconvertible type '{}'",
-                            go_kind(fields.get("udp"))
-                        )
-                    }),
-            );
+            let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
                 NamedProxyProtocol::Socks { udp }
             } else {

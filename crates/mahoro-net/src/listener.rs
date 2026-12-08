@@ -41,8 +41,8 @@ pub fn original_tcp_destination(_: &TcpStream, _: SocketAddr) -> io::Result<Sock
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Applies keepalive to an accepted REDIR socket, including the Go listener defaults.
-pub fn configure_redirected_tcp(
+/// Applies keepalive to an accepted REDIR or TPROXY socket, including the Go listener defaults.
+pub fn configure_transparent_tcp(
     stream: &TcpStream,
     disable_keepalive: bool,
     idle: i32,

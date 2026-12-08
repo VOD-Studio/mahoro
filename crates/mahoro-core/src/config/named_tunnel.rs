@@ -16,6 +16,39 @@ pub struct NamedListenerConfig {
     pub routing_mark: i32,
 }
 
+/// Transparent proxy listener declared under `listeners:`.
+#[derive(Debug)]
+pub struct NamedTransparentConfig {
+    pub listener: NamedListenerConfig,
+    pub kind: NamedTransparentKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum NamedTransparentKind {
+    Redir,
+    TProxy { udp: bool },
+}
+
+impl NamedTransparentConfig {
+    pub(super) fn parse(
+        index: usize,
+        mapping: &IndexMap<String, DynValue>,
+        kind: &str,
+    ) -> Result<Self, ConfigError> {
+        let fields = StructureDecoder::new_proxy_or_inbound(mapping);
+        let mut errors = Vec::new();
+        let kind = if kind == "tproxy" {
+            NamedTransparentKind::TProxy {
+                udp: collect_error(&mut errors, decode_udp(&fields)),
+            }
+        } else {
+            NamedTransparentKind::Redir
+        };
+        let listener = NamedListenerConfig::decode(index, &fields, errors, &["name"])?;
+        Ok(Self { listener, kind })
+    }
+}
+
 /// A fixed-target listener declared under `listeners:`.
 #[derive(Debug)]
 pub struct NamedTunnelConfig {
@@ -129,6 +162,13 @@ fn type_mismatch(key: &str, expected: &str, actual: Option<&DynValue>) -> String
         "'{key}' expected type '{expected}', got unconvertible type '{}'",
         go_kind(actual),
     )
+}
+
+pub(super) fn decode_udp(fields: &StructureDecoder<'_>) -> Result<bool, String> {
+    fields
+        .get_bool_opt("udp")
+        .map(|udp| udp.unwrap_or(true))
+        .map_err(|_| type_mismatch("udp", "bool", fields.get("udp")))
 }
 
 pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {

@@ -150,6 +150,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 命名 SOCKS 入站支持 SOCKS4/4a、SOCKS5、默认开启的 UDP 中继，以及端口列表、用户鉴权和规则覆盖。实机核对双向 TLS、跨端口复用 UDP 会话、无效配置诊断、关闭 UDP 与更换账号后的旧连接续传。配置了 SOCKS5 账号的监听器会发起密码校验，即使客户端只声明了无认证方法。Front Door 在这些用例中零回退。[命名 SOCKS 实机对照](app-cases/named-socks-parity.py)
 - 命名 Mixed 入站在同一端口处理 HTTP、SOCKS4/4a、SOCKS5 和默认开启的 UDP 中继，沿用监听器级鉴权、路由覆盖和热重载。实机核对普通 TCP、mTLS、HTTP CONNECT、UDP 及 Linux ECH 下的 HTTP 转发和证书轮换。两组对照的 Front Door 回退日志均为空。[TCP/UDP 实机对照](app-cases/named-socks-parity.py) · [ECH 实机对照](app-cases/named-http-ech-parity.py)
 - Linux 命名 REDIR 入站从 netfilter 读取 TCP 原始目的地址。隔离网络中的 IPv4 和 IPv6 转发对照覆盖 `IN-TYPE,REDIR`、指定出站、配置诊断和监听重载后旧连接继续转发。Front Door 回退日志为空。Android 命名 REDIR 实机、BSD 的原始目的地址查询及顶层 `redir-port` 与其 UDP 路径仍待验证或迁移。[命名 REDIR 实机对照](app-cases/named-redir-parity.py)
+- Linux 命名 TPROXY 入站支持 IPv4、IPv6、TCP 和默认开启的 UDP。UDP 提取原始目的地址与 DSCP，以原始目的地址和端口回包，回复套接字随 UDP 会话回收。两网络命名空间实机对照覆盖空数据报、会话复用、TCP 和 UDP 的入站规则、重载后既有会话继续转发。Front Door 回退日志为空。Android 仍待实机验证。[TPROXY 实机对照](app-cases/named-tproxy-parity.py)
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
 - 出站 `tfo` 已接入 Linux TCP 拨号与控制面。内核允许时随 SYN 发送首包，服务端先发数据时等待客户端首包最多 200 毫秒，随后发起普通握手。内核关闭客户端 Fast Open 时，显式启用 `tfo` 的拨号会失败。[出站 Fast Open 实机对照](app-cases/outbound-tfo-parity.py) 核对 SYN 数据、普通 TCP 对端、`dialer-proxy`、provider 覆盖热更新和 Linux 内核禁用行为。Front Door 回退日志为空。
@@ -220,6 +221,7 @@ python3 rust/app-cases/named-socks-parity.py --front-door rust/app/target/debug/
 python3 rust/app-cases/named-socks-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-ech-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-redir-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/named-tproxy-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围
