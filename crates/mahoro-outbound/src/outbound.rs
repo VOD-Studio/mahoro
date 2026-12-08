@@ -19,6 +19,7 @@ use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
+use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
@@ -102,13 +103,14 @@ fn metadata_to_socks_addr(metadata: &Metadata) -> io::Result<SocksAddr> {
     }
 }
 
-/// Optional stream transport wrapper (`tcp` / `ws` / `httpupgrade` / `h2`).
+/// Optional stream transport wrapper (`tcp` / `ws` / `httpupgrade` / `http` / `h2`).
 #[derive(Debug, Clone, Default)]
 pub enum StreamNetwork {
     #[default]
     Tcp,
     Ws(WsOptions),
     HttpUpgrade(WsOptions),
+    Http1(Http1Options),
     Http2(Http2Options),
 }
 
@@ -152,6 +154,7 @@ async fn dial_server_stream(
         StreamNetwork::HttpUpgrade(ws_opts) => {
             Box::new(connect_httpupgrade(stream, ws_opts).await?)
         }
+        StreamNetwork::Http1(options) => Box::new(Http1Stream::new(stream, server, options)?),
         StreamNetwork::Http2(options) => Box::new(
             tokio::time::timeout(DEFAULT_TCP_TIMEOUT, connect_http2(stream, options)).await??,
         ),
@@ -1755,8 +1758,14 @@ fn parse_v2ray_stream_network(
     map: &IndexMap<String, DynValue>,
     server: &str,
 ) -> Result<StreamNetwork, String> {
-    if !get_str(map, "network").is_some_and(|network| network.eq_ignore_ascii_case("h2")) {
-        return Ok(parse_stream_network(map, server));
+    match get_str(map, "network")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "http" => return parse_http1_options(map.get("http-opts")).map(StreamNetwork::Http1),
+        "h2" => {}
+        _ => return Ok(parse_stream_network(map, server)),
     }
     let options = match map.get("h2-opts") {
         Some(DynValue::Map(fields)) => {
@@ -1782,6 +1791,56 @@ fn parse_v2ray_stream_network(
         Some(_) => return Err("h2-opts must be a mapping".to_owned()),
     };
     Ok(StreamNetwork::Http2(options))
+}
+
+fn parse_http1_options(options: Option<&DynValue>) -> Result<Http1Options, String> {
+    let fields = match options {
+        Some(DynValue::Map(fields)) => fields,
+        None | Some(DynValue::Null) => return Ok(Http1Options::default()),
+        Some(_) => return Err("http-opts must be a mapping".to_owned()),
+    };
+    let decoder = StructureDecoder::new_weak(fields);
+    let method = decoder
+        .get_string_opt("method")
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    if !matches!(
+        fields.get("path"),
+        None | Some(DynValue::Null | DynValue::Seq(_))
+    ) {
+        return Err("'http-opts.path' is not a slice".to_owned());
+    }
+    let paths = decoder
+        .get_string_slice_opt("path")
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    let mut headers = Vec::new();
+    match fields.get("headers") {
+        Some(DynValue::Map(values)) => {
+            let decoder = StructureDecoder::new_weak(values);
+            for (key, value) in values {
+                match value {
+                    DynValue::Null => {
+                        return Err(format!("filed http-opts.headers[{key}] invalid"));
+                    }
+                    DynValue::Seq(_) => {}
+                    _ => return Err(format!("'http-opts.headers[{key}]' is not a slice")),
+                }
+                let choices = decoder
+                    .get_string_slice_opt(key)
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default();
+                headers.push((key.clone(), choices));
+            }
+        }
+        None | Some(DynValue::Null) => {}
+        Some(_) => return Err("http-opts.headers must be a mapping".to_owned()),
+    }
+    Ok(Http1Options {
+        method,
+        paths,
+        headers,
+    })
 }
 
 struct ConfiguredProxy {
@@ -2001,7 +2060,9 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let network = parse_stream_network(map, &server);
             if !map.contains_key("alpn") {
                 let alpn = match network {
-                    StreamNetwork::Tcp | StreamNetwork::Http2(_) => trojan::DEFAULT_ALPN,
+                    StreamNetwork::Tcp | StreamNetwork::Http1(_) | StreamNetwork::Http2(_) => {
+                        trojan::DEFAULT_ALPN
+                    }
                     StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_) => trojan::DEFAULT_WS_ALPN,
                 };
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();

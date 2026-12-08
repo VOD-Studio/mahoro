@@ -1,6 +1,5 @@
 //! HTTP/2 duplex streams for VMess and VLESS use a PUT request.
 
-use std::borrow::Cow;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -9,26 +8,12 @@ use bytes::{Buf, Bytes};
 use h2::{RecvStream, SendStream};
 use http::header::{ACCEPT_ENCODING, USER_AGENT};
 use http::{Method, Request, Uri, Version};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::seq::IndexedRandom;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
 
-// Go's url.URL{Path: ...} escapes percent signs and question marks as path data.
-const PATH_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~')
-    .remove(b'$')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b',')
-    .remove(b'/')
-    .remove(b':')
-    .remove(b';')
-    .remove(b'=')
-    .remove(b'@');
+use crate::http_path::request_path;
+
 const WRITE_CHUNK: usize = 16 * 1024;
 
 /// Configuration from the outbound's `h2-opts` section.
@@ -44,17 +29,13 @@ impl Http2Options {
             .hosts
             .choose(&mut rand::rng())
             .map_or("www.example.com", String::as_str);
-        let path: Cow<'_, str> = match self.path.as_str() {
-            "" => "/".into(),
-            "*" => "*".into(),
-            path if path.starts_with('/') => utf8_percent_encode(path, PATH_ESCAPE).into(),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid HTTP/2 path",
-                ));
-            }
-        };
+        if !self.path.is_empty() && self.path != "*" && !self.path.starts_with('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP/2 path",
+            ));
+        }
+        let path = request_path(&self.path);
         let uri = Uri::builder()
             .scheme("https")
             .authority(host)
