@@ -31,6 +31,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 use url::{Host, Url};
 
+use crate::dhcp::DhcpPool;
 use crate::doh::{DohRequest, DohTcpPool, basic_authorization, exchange_http1};
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
@@ -492,6 +493,7 @@ impl DnsResolver {
             servers: std::mem::take(&mut config.default_nameservers),
             ipv6: AtomicBool::new(config.bootstrap_ipv6),
             prefer_h3: config.prefer_h3,
+            dhcp: DhcpPool::default(),
             doq: DoqPool::default(),
             doh3: Doh3Pool::default(),
             doh_tcp: DohTcpPool::default(),
@@ -1384,6 +1386,7 @@ struct BootstrapResolver {
     ipv6: AtomicBool,
     prefer_h3: bool,
     cache: Arc<WireCache>,
+    dhcp: DhcpPool,
     doq: DoqPool,
     doh3: Doh3Pool,
     doh_tcp: DohTcpPool,
@@ -1405,6 +1408,7 @@ struct UpstreamDial<'a> {
     host: &'a str,
     port: u16,
     dialer: &'a Dialer,
+    udp_options: Option<&'a DialOptions>,
     route: Option<(&'a dyn UpstreamRouter, &'a str)>,
 }
 
@@ -1448,7 +1452,10 @@ async fn exchange_upstream(
     query: &[u8],
     options: &UpstreamOptions,
 ) -> Result<Message, DnsError> {
-    if server.protocol == NameServerProtocol::System {
+    if matches!(
+        server.protocol,
+        NameServerProtocol::System | NameServerProtocol::Dhcp
+    ) {
         return exchange_upstream_at(server, query, options, &[]).await;
     }
     if matches!(
@@ -1491,8 +1498,25 @@ async fn exchange_upstream_at(
     addrs: &[SocketAddr],
 ) -> Result<Message, DnsError> {
     let timeout = options.timeout;
-    if server.protocol == NameServerProtocol::System {
-        return exchange_system(&options.system_dns, query, timeout, &options.dialer).await;
+    match server.protocol {
+        NameServerProtocol::System => {
+            let servers = options.system_dns.servers().await?;
+            return exchange_udp_addresses(&servers, query, timeout, options, None).await;
+        }
+        NameServerProtocol::Dhcp => {
+            let discover_and_query = async {
+                let servers = options
+                    .bootstrap
+                    .dhcp
+                    .servers(&server.host, options.dialer.default_options())
+                    .await?;
+                exchange_udp_addresses(&servers, query, timeout, options, Some(&server.host)).await
+            };
+            return tokio::time::timeout(timeout, discover_and_query)
+                .await
+                .map_err(|_| DnsError::ResolveFailed("DHCP DNS query timed out".into()))?;
+        }
+        _ => {}
     }
 
     let upstream = UpstreamDial {
@@ -1500,6 +1524,7 @@ async fn exchange_upstream_at(
         host: &server.host,
         port: server.port,
         dialer: &options.dialer,
+        udp_options: None,
         route: options.router.as_deref().zip(server.tag.as_deref()),
     };
 
@@ -1673,25 +1698,39 @@ async fn probe_doh_tls(
     Ok(())
 }
 
-async fn exchange_system(
-    system: &SystemDns,
+async fn exchange_udp_addresses(
+    servers: &[SocketAddr],
     query: &[u8],
     timeout: Duration,
-    dialer: &Dialer,
+    options: &UpstreamOptions,
+    interface: Option<&str>,
 ) -> Result<Message, DnsError> {
-    let servers = system.servers().await?;
+    let route = options.router.clone().zip(interface.map(str::to_owned));
+    let dialer = match interface {
+        Some(interface) if route.is_none() => {
+            let mut dial_options = options.dialer.default_options().clone();
+            dial_options.interface_name = Some(interface.to_owned());
+            Dialer::new(dial_options)
+        }
+        _ => options.dialer.clone(),
+    };
+    let bind_interface = interface.is_some() && route.is_none();
     let query: Arc<[u8]> = query.into();
     let mut pending = JoinSet::new();
-    for &addr in servers.iter() {
+    for &addr in servers {
         let query = query.clone();
         let dialer = dialer.clone();
+        let route = route.clone();
         pending.spawn(async move {
             let upstream = UpstreamDial {
                 addrs: std::slice::from_ref(&addr),
                 host: "",
                 port: addr.port(),
                 dialer: &dialer,
-                route: None,
+                udp_options: bind_interface.then(|| dialer.default_options()),
+                route: route
+                    .as_ref()
+                    .map(|(router, name)| (router.as_ref(), name.as_str())),
             };
             exchange_udp(&upstream, &query, timeout).await
         });
@@ -1776,7 +1815,10 @@ async fn exchange_udp(
                 },
                 0,
             );
-            let sock = UdpSocket::bind(bind_addr).await?;
+            let sock = match upstream.udp_options {
+                Some(options) => upstream.dialer.bind_udp(bind_addr, Some(options))?,
+                None => UdpSocket::bind(bind_addr).await?,
+            };
             sock.connect(addr).await?;
             sock.send(query).await?;
             let mut buf = vec![0u8; 4096];

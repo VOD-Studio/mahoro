@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 base64 = "0.22"
+getrandom = "0.4"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 hickory-proto = "0.26"
@@ -25,11 +26,15 @@ mahoro-common.workspace = true
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
 mahoro-tls.workspace = true
+network-interface = "2.0.5"
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = "0.7"
 url = "2"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 ipconfig = { version = "0.3.4", default-features = false }

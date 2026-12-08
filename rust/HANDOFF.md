@@ -28,6 +28,7 @@
 - [`prefer-h3` 实机对照](app-cases/dns-http3-preference-parity.py) 验证并行探测 QUIC 与 TCP TLS、按上游缓存选择，以及配置重载后的重新选择。按参考进程的行为，TCP 探测不带 SNI，未配置 `skip-cert-verify` 或 `name-cert-verify` 时无法通过常规证书验证。实际查询仍按上游配置验证证书。用例覆盖引导解析、HTTP/3 专用服务器和回退到 HTTP/1.1。
 - [DoH HTTP/2 实机对照](app-cases/dns-http2-parity.py) 验证 ALPN 协商、并发复用同一 TLS 连接、证书名称覆盖、引导查询和 `prefer-h3` 回退。HTTP/1.1、HTTP/2 与 HTTP/3 共用 DNS GET 编码和交易 ID 校验。
 - [明文 HTTP DNS 实机对照](app-cases/dns-http-parity.py) 验证 `http://` 上游和引导解析、无路径 URL 使用 `/`、百分号编码路径、Basic 鉴权和客户端交易 ID 恢复。明文上游使用 HTTP/1.1，`prefer-h3` 与 `#h3=true` 不改变该传输。
+- [DHCP DNS 实机对照](app-cases/dns-dhcp-parity.py) 在两个隔离的 Linux 网络命名空间验证 `dhcp://<接口名>`。解析器从匹配的 Offer 提取 DNS 地址，并发查询多个服务器。用例覆盖忽略无关 Offer、复用发现结果、接口地址变化、UDP 截断后的 TCP 重试、无 DNS 选项、接口不存在和配置重载。其他平台的 DHCP 收发仍待实机验证。
 - [系统 DNS 实机对照](app-cases/dns-system-parity.py) 在独立网络及挂载命名空间验证 `system`、`system://`、`dhcp://system`、引导解析、A/TXT/NXDOMAIN、TCP 重试和系统上游列表重载。POSIX 读取 `/etc/resolv.conf`，Windows 通过 `ipconfig` 读取启用且有网关的网卡。清空应答缓存保留当前系统上游列表，配置重载重新发现上游。
 - 设置 `dns.enable: false` 后，出站通过进程共享的系统解析器查询。隔离实机用例覆盖配置重载期间的系统服务器地址复用，以及无可用系统地址时采用 mihomo 的备用服务器。Windows 系统上游发现模块通过了 Windows GNU 目标的编译检查，完整 Windows 构建仍需 MinGW C 工具链，运行时实机验证待完成。
 - [DNS 回退实机对照](app-cases/dns-fallback-parity.py) 验证策略优先级、按域名直接使用回退上游、CIDR/LAN/GeoIP/GeoSite 过滤、主上游出错与空应答，以及按需和并行查询。GeoIP 和 GeoSite 可读取数据目录中已有的 `.dat` 和 MMDB 文件。
@@ -127,7 +128,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- DNS 仍需支持 DHCP、DoH 重定向及部分上游专用配置。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
+- DNS 仍需支持 DoH 重定向及部分上游专用配置。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
