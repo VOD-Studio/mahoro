@@ -158,6 +158,23 @@ fn print_version(compatible: bool) {
     }
 }
 
+/// Resolves the configuration home used by both the daemon and `-t`.
+pub fn configuration_home(cwd: &Path, home_flag: &str) -> PathBuf {
+    if !home_flag.is_empty() {
+        return cwd.join(home_flag);
+    }
+    let default_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_owned())
+        .join(".config")
+        .join("mihomo");
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(xdg) if !default_home.exists() => PathBuf::from(xdg).join("mihomo"),
+        _ => default_home,
+    }
+}
+
 struct Settings {
     flags: Flags,
     home: PathBuf,
@@ -167,20 +184,7 @@ struct Settings {
 impl Settings {
     fn new(flags: Flags, may_read_stdin: bool) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let home = if flags.value("d").is_empty() {
-            let default_home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cwd.clone())
-                .join(".config")
-                .join("mihomo");
-            match std::env::var_os("XDG_CONFIG_HOME") {
-                Some(xdg) if !default_home.exists() => PathBuf::from(xdg).join("mihomo"),
-                _ => default_home,
-            }
-        } else {
-            cwd.join(flags.value("d"))
-        };
+        let home = configuration_home(&cwd, flags.value("d"));
         let source = if !flags.value("config").is_empty() {
             let bytes = decode_config_string(flags.value("config")).map_err(|offset| {
                 log_line(

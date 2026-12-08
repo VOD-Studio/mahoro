@@ -11,6 +11,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::Local;
 use clap::ArgMatches;
 use mahoro_core::config::parse_and_validate;
+use mahoro_core::stats::ConnectionManager;
+use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::age;
 
 const KILL_SWITCH: &str = "RUST_ANYTHING_UNIT_CONFIG";
@@ -138,8 +140,22 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     };
 
     let start = Instant::now();
-    let Ok(validated) = parse_and_validate(&config_bytes) else {
-        // Defer exact Go YAML/parser error wording to original until error-text bar is settled.
+    let validated = parse_and_validate(&config_bytes).ok().filter(|config| {
+        if config.raw.rule_providers.is_empty() {
+            return true;
+        }
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
+        Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home).is_ok()
+    });
+    let Some(validated) = validated else {
+        // Keep mihomo's diagnostic wording for config errors, including configs supplied on stdin.
+        if flags.config_file == "-" && flags.config_string.is_empty() {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            return Some(crate::original::run_with_stdin(&args, &config_bytes));
+        }
         return None;
     };
 
