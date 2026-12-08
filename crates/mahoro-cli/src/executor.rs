@@ -9,6 +9,7 @@ use mahoro_api::{ConfigChange, ConfigRuntime, Controller, RunningConfig};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
+use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_dns::server;
@@ -765,6 +766,54 @@ impl ConfigRuntime for Executor {
                 .map_err(|error| error.to_string())?
         })
     }
+
+    fn upgrade_core(
+        &self,
+        executable: PathBuf,
+        channel: String,
+        force: bool,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let current = self.current();
+            let asset_base = core_asset_base();
+            let update = CoreUpdate {
+                release_root: option_env!("MAHORO_UPDATE_RELEASE_ROOT")
+                    .unwrap_or("https://github.com/VOD-Studio/mahoro/releases/"),
+                current_version: env!("CARGO_PKG_VERSION"),
+                asset_base: &asset_base,
+                channel: &channel,
+                force,
+            };
+            update
+                .install(executable, &current.tunnel, &current.raw.global_ua)
+                .await
+        })
+    }
+}
+
+fn core_asset_base() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let target = env!("MAHORO_TARGET");
+    let arch = match std::env::consts::ARCH {
+        "x86" => "386",
+        "x86_64" if os == "android" => "amd64",
+        "x86_64" => "amd64-v1",
+        "aarch64" if os == "android" => "arm64-v8",
+        "aarch64" => "arm64",
+        "arm" if target.starts_with("armv7") => "armv7",
+        "arm" if target.starts_with("armv5") => "armv5",
+        "arm" => "armv6",
+        "mips" if cfg!(target_endian = "little") => "mipsle-softfloat",
+        "mips" => "mips-softfloat",
+        "mips64" if cfg!(target_endian = "little") => "mips64le",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
+        arch => arch,
+    };
+    format!("mahoro-{os}-{arch}")
 }
 
 fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, String> {

@@ -69,6 +69,7 @@ enum RequestKind {
     Resource,
     Archive,
     GeoUpdate,
+    CoreUpdate,
 }
 
 enum Fetch {
@@ -349,6 +350,41 @@ pub(crate) async fn download_for_updater(
     }
 }
 
+pub(crate) async fn download_core_release_file(
+    url: Url,
+    tunnel: &Tunnel,
+    agent: &str,
+    timeout: Duration,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    if !supported(&url) {
+        return Err("core update URL must use http or https".to_owned());
+    }
+    let request = HttpRequest {
+        url,
+        proxy: String::new(),
+        headers: HeaderMap::new(),
+        limit: Some(limit),
+        kind: RequestKind::CoreUpdate,
+    };
+    let result = tokio::time::timeout(
+        timeout,
+        request.fetch(
+            Some(tunnel),
+            agent,
+            &TlsClientOptions::default(),
+            None,
+            &|_| {},
+        ),
+    )
+    .await
+    .map_err(|_| "context deadline exceeded".to_owned())??;
+    match result {
+        Fetch::Content { bytes, .. } => Ok(bytes),
+        Fetch::Unchanged => Err("empty core update response".to_owned()),
+    }
+}
+
 impl HttpRequest {
     async fn fetch(
         &self,
@@ -417,6 +453,12 @@ impl HttpRequest {
                 if !supported(&next) {
                     return Err("provider redirect must use http or https".to_owned());
                 }
+                if self.kind == RequestKind::CoreUpdate
+                    && self.url.scheme() == "https"
+                    && next.scheme() != "https"
+                {
+                    return Err("core update redirect must use HTTPS".to_owned());
+                }
                 if next.origin() != url.origin() {
                     headers.remove(header::AUTHORIZATION);
                     headers.remove(header::COOKIE);
@@ -447,9 +489,17 @@ impl HttpRequest {
                     .headers()
                     .get(header::CONTENT_ENCODING)
                     .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
-            let mut bytes =
-                read_body(response.into_body(), if gzip { None } else { self.limit }).await?;
+            let core_update = self.kind == RequestKind::CoreUpdate;
+            let wire_limit = if gzip && !core_update {
+                None
+            } else {
+                self.limit
+            };
+            let mut bytes = read_body(response.into_body(), wire_limit).await?;
             drop(task);
+            if core_update {
+                ensure_download_limit(&bytes, self.limit)?;
+            }
             if gzip {
                 let bound = self.limit.unwrap_or(u64::MAX);
                 bytes = tokio::task::spawn_blocking(move || {
@@ -462,6 +512,9 @@ impl HttpRequest {
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
+            }
+            if gzip && core_update {
+                ensure_download_limit(&bytes, self.limit)?;
             }
             return Ok(Fetch::Content { bytes, etag });
         }
@@ -526,6 +579,15 @@ impl HttpRequest {
             Ok(outbound)
         }
     }
+}
+
+fn ensure_download_limit(bytes: &[u8], limit: Option<u64>) -> Result<(), String> {
+    if let Some(limit) = limit
+        && bytes.len() as u64 >= limit
+    {
+        return Err(format!("attempted to read more than {limit} bytes"));
+    }
+    Ok(())
 }
 
 fn supported(url: &Url) -> bool {

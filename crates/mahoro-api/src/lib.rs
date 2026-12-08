@@ -29,7 +29,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tower_http::services::ServeDir;
 
 pub use configs::{ConfigChange, ConfigPatch};
@@ -51,6 +51,14 @@ pub trait ConfigRuntime: Send + Sync {
     fn update_geodata(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("Geo database updating is unavailable".to_owned()) })
     }
+    fn upgrade_core(
+        &self,
+        _executable: PathBuf,
+        _channel: String,
+        _force: bool,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("Core updating is unavailable".to_owned()) })
+    }
 }
 
 #[derive(Clone)]
@@ -58,7 +66,22 @@ pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
     logs: broadcast::Sender<LogEvent>,
     local_socket: bool,
-    restart: Option<mpsc::Sender<PathBuf>>,
+    restart: Option<Arc<Restart>>,
+}
+
+struct Restart {
+    sender: mpsc::Sender<PathBuf>,
+    pending: Mutex<bool>,
+}
+
+impl Restart {
+    fn schedule(&self, executable: PathBuf, pending: &mut bool) -> Result<(), ApiError> {
+        self.sender.try_send(executable).map_err(|_| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "restart is unavailable")
+        })?;
+        *pending = true;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -79,7 +102,10 @@ impl Controller {
 
     /// Enables the standalone daemon's restart route.
     pub fn with_restart(mut self, restart: mpsc::Sender<PathBuf>) -> Self {
-        self.restart = Some(restart);
+        self.restart = Some(Arc::new(Restart {
+            sender: restart,
+            pending: Mutex::new(false),
+        }));
         self
     }
 
@@ -189,6 +215,8 @@ impl Controller {
             );
         if self.restart.is_some() {
             router = router
+                .route("/upgrade", post(upgrade_core))
+                .route("/upgrade/", post(upgrade_core))
                 .route("/upgrade/geo", post(update_geodata))
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
@@ -226,23 +254,62 @@ async fn version() -> Json<Value> {
     Json(json!({"meta": true, "version": concat!("mahoro-", env!("CARGO_PKG_VERSION"))}))
 }
 
-async fn restart(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
-    let sender = state.restart.ok_or_else(ApiError::not_found)?;
-    let path = std::env::current_exe().map_err(|error| {
+fn executable_path() -> Result<PathBuf, ApiError> {
+    std::env::current_exe().map_err(|error| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("getting path: {error}"),
         )
-    })?;
-    if let Err(mpsc::error::TrySendError::Closed(_)) = sender.try_send(path) {
-        return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "restart is unavailable",
-        ));
+    })
+}
+
+async fn restart(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
+    let restart = state.restart.ok_or_else(ApiError::not_found)?;
+    let mut pending = restart.pending.lock().await;
+    if !*pending {
+        restart.schedule(executable_path()?, &mut pending)?;
     }
     Ok(Json(json!({"status": "ok"})))
 }
 
+async fn upgrade_core(
+    State(state): State<Controller>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Json<Value>, ApiError> {
+    let value = |name| {
+        query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let channel = value("channel").unwrap_or_default().to_owned();
+    let force = value("force") == Some("true");
+    // Finish installation and schedule the restart even if the initiating client disconnects.
+    tokio::spawn(async move {
+        let restart = state.restart.as_ref().ok_or_else(ApiError::not_found)?;
+        let mut pending = restart.pending.lock().await;
+        if *pending {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "restart is already scheduled",
+            ));
+        }
+        let path = executable_path()?;
+        state.log(LogLevel::Info, "start update");
+        state
+            .runtime
+            .upgrade_core(path.clone(), channel, force)
+            .await
+            .map_err(|error| {
+                state.log(LogLevel::Warning, &error);
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
+            })?;
+        restart.schedule(path, &mut pending)?;
+        Ok(Json(json!({"status": "ok"})))
+    })
+    .await
+    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+}
 async fn update_ui(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
     state.runtime.update_ui().await.map_err(|error| {
         state.log(LogLevel::Warning, &error);

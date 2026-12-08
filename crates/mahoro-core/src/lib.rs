@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod core_update;
 mod dial_proxy;
 mod dns_config;
 mod geo_rules;

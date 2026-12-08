@@ -3,6 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    if let Ok(target) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=MAHORO_TARGET={target}");
+    }
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     if let Ok(output) = Command::new(rustc).arg("--version").output()
         && output.status.success()
