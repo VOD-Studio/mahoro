@@ -14,6 +14,7 @@ const DNS_PORT: u16 = 53;
 #[derive(Debug, Default)]
 pub(crate) struct SystemDns {
     state: Mutex<Servers>,
+    defaults: Arc<[SocketAddr]>,
 }
 
 #[derive(Debug, Default)]
@@ -23,6 +24,16 @@ struct Servers {
 }
 
 impl SystemDns {
+    pub(crate) fn with_defaults() -> Self {
+        Self {
+            defaults: Arc::from([
+                SocketAddr::from(([114, 114, 114, 114], DNS_PORT)),
+                SocketAddr::from(([8, 8, 8, 8], DNS_PORT)),
+            ]),
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn servers(&self) -> io::Result<Arc<[SocketAddr]>> {
         let mut state = self.state.lock().await;
         if state
@@ -42,10 +53,16 @@ impl SystemDns {
                 state.refreshed_at = (!addresses.is_empty()).then(Instant::now);
                 state.addresses = addresses.into();
             }
-            Err(error) if state.addresses.is_empty() => return Err(error),
+            Err(error) if state.addresses.is_empty() && self.defaults.is_empty() => {
+                return Err(error);
+            }
             Err(_) => {}
         }
-        Ok(state.addresses.clone())
+        if state.addresses.is_empty() {
+            Ok(self.defaults.clone())
+        } else {
+            Ok(state.addresses.clone())
+        }
     }
 }
 

@@ -115,7 +115,7 @@
 | 2 | `common/net/deadline/` | 741 | 0 | 9 (1) | cgo-eligible | open |
 | 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | done (rustls TlsClient + ALPN/SNI/mTLS in mahoro-tls::client) |
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
-| 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (async DnsResolver, TTL cache, ordered domain / GeoSite / rule-set nameserver policy) |
+| 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (async DnsResolver, TTL cache, ordered nameserver policy and implicit system resolver) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
 | 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | in_progress (AES-128/256-GCM and ChaCha20-IETF-Poly1305 interoperable, others pending) |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |

@@ -301,12 +301,13 @@ impl Tunnel {
             },
             ..Default::default()
         };
-        let mut resolver = DnsResolver::new(dns);
-        if raw.dns.enable {
-            resolver = resolver
+        let resolver = if raw.dns.enable {
+            DnsResolver::new(dns)
                 .with_proxy_server(proxy_nameservers, proxy_policy)
-                .with_direct(direct_nameservers, raw.dns.direct_nameserver_follow_policy);
-        }
+                .with_direct(direct_nameservers, raw.dns.direct_nameserver_follow_policy)
+        } else {
+            DnsResolver::new_system_default(dns)
+        };
         let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.provider_http = HttpSettings::from(raw);

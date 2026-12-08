@@ -21,6 +21,7 @@ daemon, free_ports, request, serving, read, LOOPBACK = (
 )
 FIRST, SECOND = "127.0.0.2", "127.0.0.3"
 A_FIRST, A_SECOND, A_TARGET = "192.0.2.50", "192.0.2.51", "192.0.2.52"
+SYSTEM_DEFAULTS = ("114.114.114.114", "8.8.8.8")
 
 
 def answer(server, wire, transport):
@@ -117,6 +118,40 @@ dns:
     print(f"{binary}: system DNS aliases, A/TXT/NXDOMAIN, TCP retry, bootstrap and reload passed")
 
 
+def disabled_dns(binary, fixture, local, system_defaults, destination):
+    for server in (local, *system_defaults):
+        server.queries.clear()
+    for use_discovered in (True, False):
+        system_config(fixture, [local.server_address[0]] if use_discovered else [])
+        ctl, mixed = free_ports(2)
+        config = f"""
+mixed-port: {mixed}
+mode: direct
+ipv6: false
+log-level: warning
+dns:
+  enable: false
+  nameserver: [rcode://name_error]
+  nameserver-policy:
+    '+.outbound.test': rcode://refused
+"""
+        with daemon(binary, config, ctl, mixed):
+            direct = routing["direct"]
+            direct["expect_tcp"](mixed, "through.outbound.test", destination, LOOPBACK)
+            response = request(ctl, "GET", "/dns/query?name=through.outbound.test&type=A")
+            assert response[0] == 500 and response[2]["message"] == "DNS section is disabled", response
+            if use_discovered:
+                system_config(fixture, [])
+                assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
+                direct["expect_tcp"](mixed, "after.disabled-reload.test", destination, LOOPBACK)
+        if use_discovered:
+            assert local.queries == {("through", "udp"): 1, ("after", "udp"): 1}, local.queries
+            assert not any(server.queries for server in system_defaults)
+        else:
+            assert any(server.queries["through", "udp"] for server in system_defaults)
+    print(f"{binary}: system outbound resolution and default servers with DNS disabled passed")
+
+
 def namespaces():
     return [str(Path(f"/proc/self/ns/{kind}").readlink()) for kind in ("mnt", "net")]
 
@@ -140,9 +175,22 @@ def isolated(args):
         second.ip_answer, peer.ip_answer = A_SECOND, A_TARGET
         for server in (first, second, peer, tcp):
             stack.enter_context(serving(server))
+        local = socketserver.UDPServer(("127.0.0.4", 53), UdpDns)
+        system_defaults = []
+        for address in SYSTEM_DEFAULTS:
+            subprocess.run(["ip", "addr", "add", f"{address}/32", "dev", "lo"], check=True)
+            system_defaults.append(socketserver.UDPServer((address, 53), UdpDns))
+        for server in (local, *system_defaults):
+            server.ip_answer, server.queries = LOOPBACK, Counter()
+            stack.enter_context(serving(server))
+        destination = stack.enter_context(serving(socketserver.ThreadingTCPServer(
+            (LOOPBACK, 0), routing["direct"]["TcpPeer"],
+        )))
         for binary in (args.original, args.build):
             if binary:
-                exercise(str(Path(binary).resolve()), fixture, first, second, peer)
+                binary = str(Path(binary).resolve())
+                exercise(binary, fixture, first, second, peer)
+                disabled_dns(binary, fixture, local, system_defaults, destination)
 
 
 def main():

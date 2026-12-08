@@ -43,6 +43,9 @@ const MAX_CACHE_TTL_SECS: u32 = 3600;
 const MAX_ALIAS_DEPTH: usize = 8;
 const REVERSE_MAPPING_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
+static IMPLICIT_SYSTEM_DNS: OnceLock<Arc<SystemDns>> = OnceLock::new();
+static SYSTEM_RESPONSE_CACHE: OnceLock<Arc<WireCache>> = OnceLock::new();
+
 /// Error returned by DNS parsing or resolution operations.
 #[derive(Debug)]
 pub enum DnsError {
@@ -138,11 +141,8 @@ impl NameServer {
             || base == "dhcp://system"
         {
             return Ok(Self {
-                protocol: NameServerProtocol::System,
-                host: "system".to_string(),
-                port: 0,
-                path: None,
                 tag,
+                ..Self::system()
             });
         }
         if let Some(value) = base.strip_prefix("rcode://") {
@@ -204,6 +204,16 @@ impl NameServer {
             path,
             tag,
         })
+    }
+
+    fn system() -> Self {
+        Self {
+            protocol: NameServerProtocol::System,
+            host: "system".to_owned(),
+            port: 0,
+            path: None,
+            tag: None,
+        }
     }
 
     /// Returns the socket address if `host` is a literal IP address.
@@ -348,6 +358,22 @@ impl DnsResolver {
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
         }
+    }
+
+    /// Uses the process-wide system resolver when the configured DNS service is disabled.
+    #[must_use]
+    pub fn new_system_default(mut config: ResolverConfig) -> Self {
+        config.nameservers = vec![NameServer::system()];
+        config.fallback = Arc::default();
+        config.policy = Arc::default();
+        let mut resolver = Self::new(config);
+        resolver.system_dns = IMPLICIT_SYSTEM_DNS
+            .get_or_init(|| Arc::new(SystemDns::with_defaults()))
+            .clone();
+        resolver.cache = SYSTEM_RESPONSE_CACHE
+            .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
+            .clone();
+        resolver
     }
 
     /// Adds a dedicated upstream and response cache for direct outbound lookups.
@@ -813,7 +839,12 @@ impl DnsResolver {
     pub fn flush_cache(&self) {
         self.cache.clear();
         for resolver in self.outbound_resolvers() {
-            resolver.flush_cache();
+            resolver.cache.clear();
+        }
+        if let Some(cache) = SYSTEM_RESPONSE_CACHE.get()
+            && !Arc::ptr_eq(cache, &self.cache)
+        {
+            cache.clear();
         }
     }
 
