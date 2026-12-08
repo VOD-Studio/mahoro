@@ -18,6 +18,7 @@
 - [TCP 上游远端解析实机对照](app-cases/dns-remote-bootstrap-parity.py) 验证显式选择远端代理时保留原始 DNS 上游域名，由代理解析。选择组切换到 `DIRECT` 后使用 `default-nameserver` 引导。DoT 和 DoH 回环用例也验证了连接时保留域名及 TLS 校验。
 - [DNS 上游配置实机对照](app-cases/dns-nameserver-config-parity.py) 核对 `-t` 与重载对空 `nameserver`、空 `default-nameserver`、非 IP 引导地址、IPv4/IPv6 和系统 DNS 别名的处理。
 - [DNS TLS 实机对照](app-cases/dns-tls-parity.py) 验证 DoT、DoH 通过 `tls.custom-certifactes` 信任本地证书，无效条目和有效条目并存时仍能完成握手，重载移除证书后重新拒绝连接。DoH 按 HTTP 正文边界返回，覆盖定长正文、保持连接的分块正文，以及正文不完整的错误。
+- [DoT 证书选项实机对照](app-cases/dns-dot-parity.py) 覆盖单个上游的 `skip-cert-verify` 和 `name-cert-verify`。证书名称覆盖保留原 SNI，仍校验证书信任链。两项同时启用时按指定名称校验。
 - [加密引导实机对照](app-cases/dns-bootstrap-parity.py) 验证 `default-nameserver` 可使用 DoT 和 DoH，多个上游并行查询。主解析和直连专用解析复用引导缓存，并发查询同一引导域名时合并请求。清理主应答缓存保留引导缓存，配置重载重新建立缓存。用例同时核对 IPv6 回退、内置 `localhost` 映射和查无引导地址时的错误。
 - [引导地址实机对照](app-cases/dns-bootstrap-addresses-parity.py) 核对多个 A 记录中第一个地址拒绝连接、同时返回 A 和 AAAA、UDP 截断后改走 TCP 和 TLS 校验原始域名。双栈拨号并行尝试 IPv4 和 IPv6。`tcp-concurrent` 关闭时在各地址族内顺序拨号，打开时并行尝试全部地址。实机通过占满首地址的监听队列验证了 `tcp-concurrent` 热更新。
 - [上游记录类型过滤实机对照](app-cases/dns-upstream-types-parity.py) 覆盖 `disable-ipv4`、`disable-ipv6` 和 `disable-qtype-N`。禁用的查询直接返回空答复。其他查询的应答、权威和附加区段都会移除禁用类型。用例核对原始 DNS 报文、引导查询、策略路由和配置重载。

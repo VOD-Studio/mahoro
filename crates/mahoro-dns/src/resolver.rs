@@ -1538,7 +1538,16 @@ async fn exchange_upstream_at(
     match server.protocol {
         NameServerProtocol::Udp => exchange_udp(&upstream, query, timeout).await,
         NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
-        NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, &options.tls).await,
+        NameServerProtocol::Tls => {
+            exchange_dot(
+                &upstream,
+                query,
+                timeout,
+                &options.tls,
+                &server.quic_security,
+            )
+            .await
+        }
         NameServerProtocol::Http => exchange_doh(server, &upstream, options, query).await,
         NameServerProtocol::Https => {
             if options.bootstrap.prefer_h3 {
@@ -1743,6 +1752,7 @@ async fn exchange_dot(
     query: &[u8],
     timeout: Duration,
     base_tls_opts: &TlsClientOptions,
+    security: &QuicSecurity,
 ) -> Result<Message, DnsError> {
     let len = u16::try_from(query.len())
         .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".to_string()))?;
@@ -1751,8 +1761,10 @@ async fn exchange_dot(
     if tls_opts.alpn.is_empty() {
         tls_opts.alpn = vec!["dot".to_string()];
     }
-    let tls_client =
-        TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+    tls_opts.skip_cert_verify |= security.skip_cert_verify;
+    let tls_config = TlsClient::rustls_config(&tls_opts, security.certificate_name.as_deref())
+        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
+    let tls_client = TlsClient::from_rustls_config(tls_config, tls_opts.server_name);
     let fut = async {
         let tcp = upstream.connect().await?;
         let mut tls = tls_client
