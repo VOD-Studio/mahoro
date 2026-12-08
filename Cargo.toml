@@ -37,6 +37,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 mahoro-common = { path = "crates/mahoro-common" }
 mahoro-crypto = { path = "crates/mahoro-crypto" }
+mahoro-dns = { path = "crates/mahoro-dns" }
 mahoro-net = { path = "crates/mahoro-net" }
 mahoro-tls = { path = "crates/mahoro-tls" }
 mahoro-rules = { path = "crates/mahoro-rules" }

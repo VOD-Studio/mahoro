@@ -1,0 +1,1073 @@
+//! Concrete outbound proxy adapters (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`, `HTTP`,
+//! `SOCKS5`, `Shadowsocks`, `Trojan`, `VLESS`, `VMess`) and YAML `proxies:` factory parser.
+//!
+//! Ported from `reference/mihomo/adapter/outbound/`.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use indexmap::IndexMap;
+use mahoro_common::metadata::Metadata;
+use mahoro_common::structure::DynValue;
+use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_transport::shadowsocks::{SsCipherKind, SsStream};
+use mahoro_transport::socks5::{CMD_CONNECT, Socks5User, SocksAddr, client_handshake};
+use mahoro_transport::trojan::{self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN};
+use mahoro_transport::vless::{CMD_TCP as VLESS_CMD_TCP, VlessAddons, VlessStream};
+use mahoro_transport::vmess::{CMD_TCP as VMESS_CMD_TCP, VmessSecurity, VmessStream};
+use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+use crate::adapter::{
+    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
+};
+
+/// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
+async fn resolve_target_addrs(
+    host: &str,
+    ip: Option<std::net::IpAddr>,
+    port: u16,
+    ctx: &DialContext,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Some(addr_ip) = ip {
+        return Ok(vec![SocketAddr::new(addr_ip, port)]);
+    }
+    if let Ok(parsed) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(parsed, port)]);
+    }
+    if host.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination has neither IP nor host",
+        ));
+    }
+    let resolved = ctx
+        .resolver
+        .resolve_ip(host)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(resolved
+        .ips
+        .into_iter()
+        .map(|addr| SocketAddr::new(addr, port))
+        .collect())
+}
+
+fn metadata_to_socks_addr(metadata: &Metadata) -> io::Result<SocksAddr> {
+    if !metadata.host.is_empty() {
+        Ok(SocksAddr::parse_host_port(
+            &metadata.host,
+            metadata.dst_port,
+        ))
+    } else if let Some(ip) = metadata.dst_ip {
+        Ok(SocksAddr::from_socket_addr(SocketAddr::new(
+            ip,
+            metadata.dst_port,
+        )))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "metadata has neither host nor dst_ip",
+        ))
+    }
+}
+
+/// Optional stream transport wrapper (`tcp` / `ws` / `httpupgrade`).
+#[derive(Debug, Clone, Default)]
+pub enum StreamNetwork {
+    #[default]
+    Tcp,
+    Ws(WsOptions),
+    HttpUpgrade(WsOptions),
+}
+
+/// Dials `(server, port)` over TCP, optionally wraps TLS, and optionally upgrades to WS/HTTPUpgrade.
+async fn dial_server_stream(
+    server: &str,
+    port: u16,
+    tls_opts: Option<&TlsClientOptions>,
+    network: &StreamNetwork,
+    ctx: &DialContext,
+) -> io::Result<BoxedStream> {
+    let addrs = resolve_target_addrs(server, None, port, ctx).await?;
+    let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
+
+    let mut stream: BoxedStream = if let Some(t_opts) = tls_opts {
+        let client = TlsClient::new(t_opts).map_err(|e| io::Error::other(e.to_string()))?;
+        let tls_stream = client
+            .connect(tcp, server)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Box::new(tls_stream)
+    } else {
+        Box::new(tcp)
+    };
+
+    stream = match network {
+        StreamNetwork::Tcp => stream,
+        StreamNetwork::Ws(ws_opts) => Box::new(connect_ws(stream, ws_opts).await?),
+        StreamNetwork::HttpUpgrade(ws_opts) => {
+            Box::new(connect_httpupgrade(stream, ws_opts).await?)
+        }
+    };
+
+    Ok(stream)
+}
+
+// =============================================================================
+// Built-in Adapters: DIRECT / REJECT / REJECT-DROP / PASS / COMPATIBLE
+// =============================================================================
+
+/// Direct outbound (`DIRECT`).
+#[derive(Debug)]
+pub struct DirectAdapter {
+    name: String,
+    delays: DelayStore,
+}
+
+impl DirectAdapter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            name: "DIRECT".to_string(),
+            delays: DelayStore::new(),
+        }
+    }
+}
+
+impl Default for DirectAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProxyAdapter for DirectAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Direct
+    }
+    fn support_udp(&self) -> bool {
+        true
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let addrs =
+                resolve_target_addrs(&metadata.host, metadata.dst_ip, metadata.dst_port, ctx)
+                    .await?;
+            let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
+            Ok(Box::new(tcp) as BoxedStream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+}
+
+/// Reject outbound (`REJECT`, `REJECT-DROP`, `PASS`).
+#[derive(Debug)]
+pub struct RejectAdapter {
+    name: String,
+    kind: ProxyType,
+    delays: DelayStore,
+}
+
+impl RejectAdapter {
+    #[must_use]
+    pub fn reject() -> Self {
+        Self {
+            name: "REJECT".to_string(),
+            kind: ProxyType::Reject,
+            delays: DelayStore::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn reject_drop() -> Self {
+        Self {
+            name: "REJECT-DROP".to_string(),
+            kind: ProxyType::RejectDrop,
+            delays: DelayStore::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn pass() -> Self {
+        Self {
+            name: "PASS".to_string(),
+            kind: ProxyType::Pass,
+            delays: DelayStore::new(),
+        }
+    }
+}
+
+impl ProxyAdapter for RejectAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        self.kind
+    }
+    fn support_udp(&self) -> bool {
+        true
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        _metadata: &'a Metadata,
+        _ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        let kind = self.kind;
+        Box::pin(async move {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("connection blocked by {}", kind.as_str()),
+            ))
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+}
+
+// =============================================================================
+// HTTP CONNECT Outbound
+// =============================================================================
+
+#[derive(Debug)]
+pub struct HttpAdapter {
+    name: String,
+    server: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    tls: Option<TlsClientOptions>,
+    headers: Vec<(String, String)>,
+    delays: DelayStore,
+}
+
+impl HttpAdapter {
+    #[must_use]
+    pub fn new(
+        name: String,
+        server: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+        tls: Option<TlsClientOptions>,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            name,
+            server,
+            port,
+            username,
+            password,
+            tls,
+            headers,
+            delays: DelayStore::new(),
+        }
+    }
+}
+
+impl ProxyAdapter for HttpAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Http
+    }
+    fn support_udp(&self) -> bool {
+        false
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let mut stream = dial_server_stream(
+                &self.server,
+                self.port,
+                self.tls.as_ref(),
+                &StreamNetwork::Tcp,
+                ctx,
+            )
+            .await?;
+
+            let authority = metadata.remote_address();
+            let mut req = format!(
+                "CONNECT {authority} HTTP/1.1\r\n\
+                 Host: {authority}\r\n\
+                 Proxy-Connection: Keep-Alive\r\n"
+            );
+            if let (Some(u), Some(p)) = (&self.username, &self.password) {
+                let cred = BASE64_STD.encode(format!("{u}:{p}"));
+                req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
+            }
+            for (k, v) in &self.headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            req.push_str("\r\n");
+
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await?;
+
+            // Read until \r\n\r\n
+            let mut resp = Vec::with_capacity(256);
+            let mut b = [0u8; 1];
+            while resp.len() < 8192 {
+                stream.read_exact(&mut b).await?;
+                resp.push(b[0]);
+                if resp.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&resp);
+            let status_line = head.lines().next().unwrap_or("");
+            if !status_line.contains(" 200") {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("HTTP proxy CONNECT failed: {status_line}"),
+                ));
+            }
+            Ok(stream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn alive(&self) -> bool {
+        self.delays.alive()
+    }
+}
+
+// =============================================================================
+// SOCKS5 Outbound
+// =============================================================================
+
+#[derive(Debug)]
+pub struct Socks5Adapter {
+    name: String,
+    server: String,
+    port: u16,
+    user: Option<Socks5User>,
+    tls: Option<TlsClientOptions>,
+    udp: bool,
+    delays: DelayStore,
+}
+
+impl Socks5Adapter {
+    #[must_use]
+    pub fn new(
+        name: String,
+        server: String,
+        port: u16,
+        user: Option<Socks5User>,
+        tls: Option<TlsClientOptions>,
+        udp: bool,
+    ) -> Self {
+        Self {
+            name,
+            server,
+            port,
+            user,
+            tls,
+            udp,
+            delays: DelayStore::new(),
+        }
+    }
+}
+
+impl ProxyAdapter for Socks5Adapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Socks5
+    }
+    fn support_udp(&self) -> bool {
+        self.udp
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let mut stream = dial_server_stream(
+                &self.server,
+                self.port,
+                self.tls.as_ref(),
+                &StreamNetwork::Tcp,
+                ctx,
+            )
+            .await?;
+            let target = metadata_to_socks_addr(metadata)?;
+            let _bnd =
+                client_handshake(&mut stream, &target, CMD_CONNECT, self.user.as_ref()).await?;
+            Ok(stream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn alive(&self) -> bool {
+        self.delays.alive()
+    }
+}
+
+// =============================================================================
+// Shadowsocks (AEAD & SS-2022) Outbound
+// =============================================================================
+
+#[derive(Debug)]
+pub struct ShadowsocksAdapter {
+    name: String,
+    server: String,
+    port: u16,
+    cipher: SsCipherKind,
+    master_key: Vec<u8>,
+    udp: bool,
+    delays: DelayStore,
+}
+
+impl ShadowsocksAdapter {
+    pub fn new(
+        name: String,
+        server: String,
+        port: u16,
+        cipher_name: &str,
+        password: &str,
+        udp: bool,
+    ) -> Result<Self, String> {
+        let cipher = SsCipherKind::parse(cipher_name).map_err(|e| e.to_string())?;
+        let master_key = cipher
+            .derive_master_key(password)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            name,
+            server,
+            port,
+            cipher,
+            master_key,
+            udp,
+            delays: DelayStore::new(),
+        })
+    }
+}
+
+impl ProxyAdapter for ShadowsocksAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Shadowsocks
+    }
+    fn support_udp(&self) -> bool {
+        self.udp
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let tcp =
+                dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
+            let mut ss = SsStream::new(tcp, self.cipher, self.master_key.clone());
+            let target = metadata_to_socks_addr(metadata)?;
+            let addr_bytes = target.to_bytes()?;
+            ss.write_all(&addr_bytes).await?;
+            Ok(Box::new(ss) as BoxedStream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn alive(&self) -> bool {
+        self.delays.alive()
+    }
+}
+
+// =============================================================================
+// Trojan Outbound
+// =============================================================================
+
+#[derive(Debug)]
+pub struct TrojanAdapter {
+    name: String,
+    server: String,
+    port: u16,
+    hex_key: [u8; TROJAN_KEY_LEN],
+    tls: TlsClientOptions,
+    network: StreamNetwork,
+    udp: bool,
+    delays: DelayStore,
+}
+
+impl TrojanAdapter {
+    #[must_use]
+    pub fn new(
+        name: String,
+        server: String,
+        port: u16,
+        password: &str,
+        tls: TlsClientOptions,
+        network: StreamNetwork,
+        udp: bool,
+    ) -> Self {
+        Self {
+            name,
+            server,
+            port,
+            hex_key: trojan::key_from_password(password),
+            tls,
+            network,
+            udp,
+            delays: DelayStore::new(),
+        }
+    }
+}
+
+impl ProxyAdapter for TrojanAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Trojan
+    }
+    fn support_udp(&self) -> bool {
+        self.udp
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let mut stream =
+                dial_server_stream(&self.server, self.port, Some(&self.tls), &self.network, ctx)
+                    .await?;
+            let target = metadata_to_socks_addr(metadata)?;
+            trojan::write_header(&mut stream, &self.hex_key, TROJAN_CMD_TCP, &target).await?;
+            Ok(stream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn alive(&self) -> bool {
+        self.delays.alive()
+    }
+}
+
+// =============================================================================
+// VLESS Outbound
+// =============================================================================
+
+#[derive(Debug)]
+pub struct VlessAdapter {
+    name: String,
+    server: String,
+    port: u16,
+    uuid: Uuid,
+    addons: Option<VlessAddons>,
+    tls: Option<TlsClientOptions>,
+    network: StreamNetwork,
+    udp: bool,
+    delays: DelayStore,
+}
+
+impl VlessAdapter {
+    #[expect(clippy::too_many_arguments, reason = "VLESS config fields")]
+    pub fn new(
+        name: String,
+        server: String,
+        port: u16,
+        uuid_str: &str,
+        flow: Option<String>,
+        tls: Option<TlsClientOptions>,
+        network: StreamNetwork,
+        udp: bool,
+    ) -> Result<Self, String> {
+        let uuid = Uuid::parse_str(uuid_str.trim())
+            .map_err(|e| format!("invalid VLESS uuid `{uuid_str}`: {e}"))?;
+        let addons = flow.filter(|f| !f.is_empty()).map(|f| VlessAddons {
+            flow: f,
+            seed: Vec::new(),
+        });
+        Ok(Self {
+            name,
+            server,
+            port,
+            uuid,
+            addons,
+            tls,
+            network,
+            udp,
+            delays: DelayStore::new(),
+        })
+    }
+}
+
+impl ProxyAdapter for VlessAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Vless
+    }
+    fn support_udp(&self) -> bool {
+        self.udp
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let stream = dial_server_stream(
+                &self.server,
+                self.port,
+                self.tls.as_ref(),
+                &self.network,
+                ctx,
+            )
+            .await?;
+            let target = metadata_to_socks_addr(metadata)?;
+            let vless = VlessStream::new(
+                stream,
+                self.uuid,
+                VLESS_CMD_TCP,
+                Some(&target),
+                self.addons.as_ref(),
+            )?;
+            Ok(Box::new(vless) as BoxedStream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn alive(&self) -> bool {
+        self.delays.alive()
+    }
+}
+
+// =============================================================================
+// VMess AEAD Outbound
+// =============================================================================
+
+#[derive(Debug)]
+pub struct VmessAdapter {
+    name: String,
+    server: String,
+    port: u16,
+    uuid: Uuid,
+    security: VmessSecurity,
+    tls: Option<TlsClientOptions>,
+    network: StreamNetwork,
+    udp: bool,
+    delays: DelayStore,
+}
+
+impl VmessAdapter {
+    #[expect(clippy::too_many_arguments, reason = "VMess config fields")]
+    pub fn new(
+        name: String,
+        server: String,
+        port: u16,
+        uuid_str: &str,
+        cipher: &str,
+        tls: Option<TlsClientOptions>,
+        network: StreamNetwork,
+        udp: bool,
+    ) -> Result<Self, String> {
+        let uuid = Uuid::parse_str(uuid_str.trim())
+            .map_err(|e| format!("invalid VMess uuid `{uuid_str}`: {e}"))?;
+        let security = VmessSecurity::parse(cipher).map_err(|e| e.to_string())?;
+        Ok(Self {
+            name,
+            server,
+            port,
+            uuid,
+            security,
+            tls,
+            network,
+            udp,
+            delays: DelayStore::new(),
+        })
+    }
+}
+
+impl ProxyAdapter for VmessAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Vmess
+    }
+    fn support_udp(&self) -> bool {
+        self.udp
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let stream = dial_server_stream(
+                &self.server,
+                self.port,
+                self.tls.as_ref(),
+                &self.network,
+                ctx,
+            )
+            .await?;
+            let target = metadata_to_socks_addr(metadata)?;
+            let vmess =
+                VmessStream::client(stream, self.uuid, self.security, VMESS_CMD_TCP, &target)?;
+            Ok(Box::new(vmess) as BoxedStream)
+        })
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.delays.push(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn alive(&self) -> bool {
+        self.delays.alive()
+    }
+}
+
+// =============================================================================
+// YAML `proxies:` Factory Parser (`adapter.ParseProxy`)
+// =============================================================================
+
+fn get_str(map: &IndexMap<String, DynValue>, key: &str) -> Option<String> {
+    match map.get(key)? {
+        DynValue::String(s) => Some(s.clone()),
+        DynValue::Int(i) => Some(i.to_string()),
+        DynValue::Uint(u) => Some(u.to_string()),
+        _ => None,
+    }
+}
+
+fn get_u16(map: &IndexMap<String, DynValue>, key: &str) -> Option<u16> {
+    match map.get(key)? {
+        DynValue::Uint(u) => u16::try_from(*u).ok(),
+        DynValue::Int(i) => u16::try_from(*i).ok(),
+        DynValue::String(s) => s.trim().parse::<u16>().ok(),
+        _ => None,
+    }
+}
+
+fn get_bool(map: &IndexMap<String, DynValue>, key: &str, default: bool) -> bool {
+    match map.get(key) {
+        Some(DynValue::Bool(b)) => *b,
+        Some(DynValue::String(s)) => {
+            matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        _ => default,
+    }
+}
+
+fn get_str_list(map: &IndexMap<String, DynValue>, key: &str) -> Vec<String> {
+    match map.get(key) {
+        Some(DynValue::Seq(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                DynValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOptions {
+    let sni = get_str(map, "servername")
+        .or_else(|| get_str(map, "sni"))
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(server.to_string()));
+    TlsClientOptions {
+        server_name: sni,
+        alpn: get_str_list(map, "alpn"),
+        skip_cert_verify: get_bool(map, "skip-cert-verify", false),
+        fingerprint: get_str(map, "fingerprint"),
+        client_fingerprint: get_str(map, "client-fingerprint"),
+        ..Default::default()
+    }
+}
+
+fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> StreamNetwork {
+    let net = get_str(map, "network")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let parse_ws_opts = || {
+        let mut opts = WsOptions {
+            path: "/".to_string(),
+            host: server.to_string(),
+            ..Default::default()
+        };
+        if let Some(DynValue::Map(ws_map)) = map.get("ws-opts") {
+            if let Some(p) = get_str(ws_map, "path") {
+                opts.path = p;
+            }
+            if let Some(DynValue::Map(hdrs)) = ws_map.get("headers") {
+                for (k, v) in hdrs {
+                    if let DynValue::String(val) = v {
+                        if k.eq_ignore_ascii_case("host") {
+                            opts.host = val.clone();
+                        } else {
+                            opts.headers.push((k.clone(), val.clone()));
+                        }
+                    }
+                }
+            }
+            opts.early_data_header = get_str(ws_map, "early-data-header-name");
+        }
+        opts
+    };
+
+    match net.as_str() {
+        "ws" => StreamNetwork::Ws(parse_ws_opts()),
+        "httpupgrade" => StreamNetwork::HttpUpgrade(parse_ws_opts()),
+        _ => StreamNetwork::Tcp,
+    }
+}
+
+/// Parses a mihomo YAML `proxies:` mapping entry into a live [`ProxyAdapter`].
+pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdapter>, String> {
+    let name = get_str(map, "name").ok_or("proxy entry missing `name`")?;
+    let proxy_type = get_str(map, "type")
+        .ok_or_else(|| format!("proxy `{name}` missing `type`"))?
+        .to_ascii_lowercase();
+    let server =
+        get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
+    let port =
+        get_u16(map, "port").ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
+    let udp = get_bool(map, "udp", false);
+
+    match proxy_type.as_str() {
+        "http" => {
+            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
+            Ok(Arc::new(HttpAdapter::new(
+                name,
+                server,
+                port,
+                get_str(map, "username"),
+                get_str(map, "password"),
+                tls,
+                Vec::new(),
+            )))
+        }
+        "socks5" => {
+            let user = match (get_str(map, "username"), get_str(map, "password")) {
+                (Some(username), Some(password)) => Some(Socks5User { username, password }),
+                _ => None,
+            };
+            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
+            Ok(Arc::new(Socks5Adapter::new(
+                name, server, port, user, tls, udp,
+            )))
+        }
+        "ss" => {
+            let cipher = get_str(map, "cipher")
+                .ok_or_else(|| format!("ss proxy `{name}` missing `cipher`"))?;
+            let password = get_str(map, "password")
+                .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
+            Ok(Arc::new(ShadowsocksAdapter::new(
+                name, server, port, &cipher, &password, udp,
+            )?))
+        }
+        "trojan" => {
+            let password = get_str(map, "password")
+                .ok_or_else(|| format!("trojan proxy `{name}` missing `password`"))?;
+            let tls = parse_tls_opts(map, &server);
+            let network = parse_stream_network(map, &server);
+            Ok(Arc::new(TrojanAdapter::new(
+                name, server, port, &password, tls, network, udp,
+            )))
+        }
+        "vless" => {
+            let uuid = get_str(map, "uuid")
+                .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
+            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
+            let network = parse_stream_network(map, &server);
+            Ok(Arc::new(VlessAdapter::new(
+                name,
+                server,
+                port,
+                &uuid,
+                get_str(map, "flow"),
+                tls,
+                network,
+                udp,
+            )?))
+        }
+        "vmess" => {
+            let uuid = get_str(map, "uuid")
+                .ok_or_else(|| format!("vmess proxy `{name}` missing `uuid`"))?;
+            let cipher = get_str(map, "cipher").unwrap_or_else(|| "auto".to_string());
+            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
+            let network = parse_stream_network(map, &server);
+            Ok(Arc::new(VmessAdapter::new(
+                name, server, port, &uuid, &cipher, tls, network, udp,
+            )?))
+        }
+        other => Err(format!("unsupported proxy type `{other}` for `{name}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use indexmap::IndexMap;
+    use mahoro_common::metadata::{Metadata, Network};
+    use mahoro_common::structure::DynValue;
+    use mahoro_dns::resolver::{DnsResolver, ResolverConfig};
+    use mahoro_net::dialer::{DialOptions, Dialer};
+    use mahoro_transport::socks5::{SocksAddr, server_handshake};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::adapter::{DialContext, ProxyAdapter, ProxyType, url_test_delay};
+    use crate::outbound::{DirectAdapter, RejectAdapter, Socks5Adapter, parse_proxy};
+
+    fn test_ctx() -> DialContext {
+        DialContext::new(
+            Arc::new(Dialer::new(DialOptions::default())),
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_reject_socks5_and_url_test_work_end_to_end() {
+        let ctx = test_ctx();
+
+        // Start a loopback HTTP/echo server
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        if buf[..n].starts_with(b"HEAD ") {
+                            let _ = s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                        } else {
+                            let _ = s.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Direct dial + url_test_delay
+        let direct = DirectAdapter::new();
+        let meta = Metadata {
+            network: Network::Tcp,
+            dst_ip: Some(echo_addr.ip()),
+            dst_port: echo_addr.port(),
+            ..Default::default()
+        };
+        let mut st = direct.dial_tcp(&meta, &ctx).await.unwrap();
+        st.write_all(b"hello").await.unwrap();
+        let mut resp = [0u8; 5];
+        st.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"hello");
+
+        let delay = url_test_delay(
+            &direct,
+            &ctx,
+            &format!("http://127.0.0.1:{}/generate_204", echo_addr.port()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(delay >= 1);
+        assert_eq!(direct.delay_history().len(), 1);
+
+        // Reject refuses
+        let reject = RejectAdapter::reject();
+        assert!(reject.dial_tcp(&meta, &ctx).await.is_err());
+
+        // SOCKS5 proxy adapter through a loopback SOCKS5 server
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = socks_listener.accept().await.unwrap();
+            let (target, _cmd, _) = server_handshake(&mut s, socks_addr, None).await.unwrap();
+            if let SocksAddr::Ipv4(ip, port) = target {
+                let mut upstream = tokio::net::TcpStream::connect((ip, port)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut upstream).await;
+            }
+        });
+
+        let socks = Socks5Adapter::new(
+            "local-socks".to_string(),
+            "127.0.0.1".to_string(),
+            socks_addr.port(),
+            None,
+            None,
+            true,
+        );
+        let mut s2 = socks.dial_tcp(&meta, &ctx).await.unwrap();
+        s2.write_all(b"via5!").await.unwrap();
+        let mut out2 = [0u8; 5];
+        s2.read_exact(&mut out2).await.unwrap();
+        assert_eq!(&out2, b"via5!");
+    }
+
+    #[test]
+    fn parses_yaml_proxy_mappings() {
+        let mut map = IndexMap::new();
+        map.insert("name".into(), DynValue::String("hk-ss".into()));
+        map.insert("type".into(), DynValue::String("ss".into()));
+        map.insert("server".into(), DynValue::String("1.2.3.4".into()));
+        map.insert("port".into(), DynValue::Uint(8388));
+        map.insert("cipher".into(), DynValue::String("aes-256-gcm".into()));
+        map.insert("password".into(), DynValue::String("pw".into()));
+        map.insert("udp".into(), DynValue::Bool(true));
+
+        let proxy = parse_proxy(&map).unwrap();
+        assert_eq!(proxy.name(), "hk-ss");
+        assert_eq!(proxy.proxy_type(), ProxyType::Shadowsocks);
+        assert!(proxy.support_udp());
+    }
+}
