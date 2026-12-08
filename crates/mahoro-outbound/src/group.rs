@@ -316,6 +316,9 @@ impl ProxyAdapter for SelectorGroup {
     fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
         self.current().is_l3_protocol(metadata)
     }
+    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        Some(self.current())
+    }
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -606,6 +609,9 @@ impl ProxyAdapter for UrlTestGroup {
     fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
         self.current().is_l3_protocol(metadata)
     }
+    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        Some(self.current())
+    }
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -816,6 +822,9 @@ impl ProxyAdapter for FallbackGroup {
     fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
         self.current().is_l3_protocol(metadata)
     }
+    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        Some(self.current())
+    }
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -1004,6 +1013,9 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
     fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
         self.pick(metadata, false).is_l3_protocol(metadata)
+    }
+    fn unwrap_member(&self, metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        Some(self.pick(metadata, false))
     }
     fn dial_datagram<'a>(
         &'a self,

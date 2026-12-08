@@ -81,6 +81,22 @@ pub struct MatchOutcome {
     pub rule_payload: String,
 }
 
+fn proxy_chain_contains(
+    mut adapter: Arc<dyn ProxyAdapter>,
+    metadata: &Metadata,
+    kind: ProxyType,
+) -> bool {
+    loop {
+        if adapter.proxy_type() == kind {
+            return true;
+        }
+        let Some(member) = adapter.unwrap_member(metadata) else {
+            return false;
+        };
+        adapter = member;
+    }
+}
+
 /// Central proxy tunnel coordinating DNS, rules, proxies, cache, and connection statistics.
 pub struct Tunnel {
     mode: AtomicU8,
@@ -970,7 +986,7 @@ impl Tunnel {
                 wrapper.record_match(matched);
             }
             if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
-                if adapter.proxy_type() == ProxyType::Pass
+                if proxy_chain_contains(Arc::clone(&adapter), metadata, ProxyType::Pass)
                     || (metadata.network == Network::Udp && !adapter.support_udp())
                 {
                     continue;
@@ -1028,9 +1044,9 @@ impl Tunnel {
             };
         let mut helper = RuleMatchHelper {
             resolve_ip: Some(&mut resolve_ip),
-            check_pass_rule: Some(&|name| {
+            check_pass_rule: Some(&|name, metadata| {
                 self.get_proxy(name)
-                    .is_some_and(|proxy| proxy.proxy_type() == ProxyType::Pass)
+                    .is_some_and(|proxy| proxy_chain_contains(proxy, metadata, ProxyType::PassRule))
             }),
             match_rule_set: Some(&match_rule_set),
             match_geosite: Some(&|site, domain| {

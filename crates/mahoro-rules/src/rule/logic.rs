@@ -167,7 +167,10 @@ fn match_sub_rules(
     for rule in chain {
         let (matched, adapter) = rule.matches(metadata, helper);
         if matched {
-            if adapter == "PASS-RULE" || helper.check_pass_rule.is_some_and(|check| check(&adapter))
+            if adapter == "PASS-RULE"
+                || helper
+                    .check_pass_rule
+                    .is_some_and(|check| check(&adapter, metadata))
             {
                 continue;
             }

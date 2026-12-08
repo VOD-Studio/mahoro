@@ -164,6 +164,8 @@ rules: ["MATCH,Pick"]
         proxy_roundtrip("later", global_mode=True)
         proxy_roundtrip("first", global_mode=True)
         assert request("PATCH", "/configs", {"mode": "rule"})[0] == 204
+        expect_reprobe()
+        proxy_roundtrip("first")
 
         preferred.health_status = HEALTHY
         expect_reprobe()

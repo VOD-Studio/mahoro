@@ -179,6 +179,65 @@ listeners:
     print(f"{binary}: named tunnel listener validation, TCP/UDP, routing and reload passed")
 
 
+def exercise_rule_actions(binary, tcp, udp, env=None):
+    ctl, mixed, skip_rule, keep_subrule, skip_subrule, udp_port = free_ports(6)
+    tcp_target = tcp.server_address[1]
+    udp_target = udp.server_address[1]
+    config = f"""
+mixed-port: {mixed}
+log-level: warning
+mode: rule
+find-process-mode: off
+proxies:
+  - {{name: AfterRule, type: direct}}
+  - {{name: InsideRule, type: direct}}
+proxy-groups:
+  - {{name: PassChoice, type: select, proxies: [PASS, InsideRule]}}
+  - {{name: OuterPass, type: select, proxies: [PassChoice]}}
+  - {{name: PassRuleChoice, type: select, proxies: [PASS-RULE]}}
+  - {{name: OuterPassRule, type: select, proxies: [PassRuleChoice]}}
+rules:
+  - IN-NAME,SkipRule,OuterPass
+  - NETWORK,UDP,OuterPass
+  - SUB-RULE,(IN-NAME,KeepSubRule),keep
+  - SUB-RULE,(IN-NAME,SkipSubRule),skip
+  - MATCH,AfterRule
+sub-rules:
+  keep:
+    - MATCH,OuterPassRule
+    - MATCH,InsideRule
+  skip:
+    - MATCH,PASS
+    - MATCH,InsideRule
+listeners:
+  - {{name: SkipRule, type: tunnel, listen: {LOOPBACK}, port: {skip_rule},
+      network: [tcp], target: "{LOOPBACK}:{tcp_target}"}}
+  - {{name: KeepSubRule, type: tunnel, listen: {LOOPBACK}, port: {keep_subrule},
+      network: [tcp], target: "{LOOPBACK}:{tcp_target}"}}
+  - {{name: SkipSubRule, type: tunnel, listen: {LOOPBACK}, port: {skip_subrule},
+      network: [tcp], target: "{LOOPBACK}:{tcp_target}"}}
+  - {{name: SkipUdp, type: tunnel, listen: {LOOPBACK}, port: {udp_port},
+      network: [udp], target: "{LOOPBACK}:{udp_target}"}}
+"""
+    with daemon(binary, config, ctl, mixed, env=env):
+        def expect_tcp(port, name, chains, rule):
+            with socket.create_connection((LOOPBACK, port), timeout=3) as stream:
+                tcp_echo(stream, b"A", b"rule action")
+                expect_route(ctl, stream, "tcp", name, port, chains, rule)
+
+        expect_tcp(skip_rule, "SkipRule", ["AfterRule"], ("Match", ""))
+        expect_tcp(keep_subrule, "KeepSubRule", ["InsideRule"], ("SubRules", "(IN-NAME,KeepSubRule)"))
+        expect_tcp(skip_subrule, "SkipSubRule", ["AfterRule"], ("Match", ""))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(3)
+            udp_echo(client, udp_port, b"A", b"nested PASS")
+            expect_route(ctl, client, "udp", "SkipUdp", udp_port, ["AfterRule"], ("Match", ""))
+
+        assert request(ctl, "PUT", "/proxies/PassChoice", {"name": "InsideRule"})[0] == 204
+        expect_tcp(skip_rule, "SkipRule", ["InsideRule", "PassChoice", "OuterPass"], ("InName", "SkipRule"))
+    print(f"{binary}: nested PASS and PASS-RULE actions, TCP/UDP and connection chains passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -197,11 +256,16 @@ def main():
             server.tag = tag
             stack.enter_context(serving(server))
         exercise(args.original, tcp, udp)
+        exercise_rule_actions(args.original, tcp[0], udp)
         exercise(args.build, tcp, udp)
+        exercise_rule_actions(args.build, tcp[0], udp)
         if args.front_door:
             directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-named-tunnel-"))
             fallback = Path(directory, "fallback.jsonl")
             exercise(args.front_door, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+            exercise_rule_actions(
+                args.front_door, tcp[0], udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            )
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 

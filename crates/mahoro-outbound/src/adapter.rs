@@ -606,6 +606,11 @@ pub trait ProxyAdapter: Send + Sync {
         false
     }
 
+    /// Returns the selected group member for routing inspection without touching the provider.
+    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        None
+    }
+
     /// Dials an outbound TCP stream to `metadata`'s destination.
     fn dial_tcp<'a>(
         &'a self,

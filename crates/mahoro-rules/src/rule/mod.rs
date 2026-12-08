@@ -43,6 +43,7 @@ pub type RuleSetMatcher<'a> = dyn Fn(&str, &mut Metadata, &mut RuleMatchHelper<'
 pub type GeoSiteMatcher<'a> = dyn Fn(&str, &str) -> bool + 'a;
 pub type GeoIpMatcher<'a> = dyn Fn(&str, &mut Metadata, bool) -> bool + 'a;
 pub type AsnMatcher<'a> = dyn Fn(&str, &mut Metadata, bool) -> bool + 'a;
+pub type PassRuleMatcher<'a> = dyn Fn(&str, &Metadata) -> bool + 'a;
 
 /// Optional callbacks invoked lazily by rules that need IP resolution, process lookup,
 /// or `PASS-RULE` inspection (mirroring `constant.RuleMatchHelper`).
@@ -52,8 +53,8 @@ pub struct RuleMatchHelper<'a> {
     pub resolve_ip: Option<&'a mut dyn FnMut(&mut Metadata)>,
     /// Resolves `metadata.process` / `process_path` / `uid` lazily.
     pub find_process: Option<&'a mut dyn FnMut(&mut Metadata)>,
-    /// Returns `true` if `adapter_name` is a `PASS` proxy adapter.
-    pub check_pass_rule: Option<&'a dyn Fn(&str) -> bool>,
+    /// Returns `true` when the adapter resolves to `PASS-RULE`.
+    pub check_pass_rule: Option<&'a PassRuleMatcher<'a>>,
     pub match_rule_set: Option<&'a RuleSetMatcher<'a>>,
     /// Matches a domain against a named GeoSite list.
     pub match_geosite: Option<&'a GeoSiteMatcher<'a>>,
