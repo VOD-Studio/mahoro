@@ -11,12 +11,12 @@ use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_inbound::http::handle_http_conn;
 use mahoro_inbound::mixed::handle_mixed_conn;
-use mahoro_inbound::socks::handle_socks_conn;
+use mahoro_inbound::socks::{handle_socks_conn, serve_socks_udp};
 use mahoro_net::auth::AuthStore;
 use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
@@ -34,6 +34,10 @@ impl Inbound {
             Self::Socks => "DEFAULT-SOCKS",
             Self::Mixed => "DEFAULT-MIXED",
         }
+    }
+
+    fn serves_udp(self) -> bool {
+        matches!(self, Self::Socks | Self::Mixed)
     }
 }
 
@@ -80,6 +84,26 @@ impl Live {
             denied,
             skip_auth,
             sniffing_configured,
+        })
+    }
+
+    fn accepts(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.allowed.iter().any(|range| range.contains(ip))
+            && !self.denied.iter().any(|range| range.contains(ip))
+    }
+
+    fn listener_keys(&self) -> impl Iterator<Item = ListenerKey> + '_ {
+        self.addresses.iter().flat_map(|(&address, &kind)| {
+            let tcp = ListenerKey {
+                address,
+                transport: ListenerTransport::Tcp,
+            };
+            let udp = ListenerKey {
+                address,
+                transport: ListenerTransport::Udp,
+            };
+            std::iter::once(tcp).chain(kind.serves_udp().then_some(udp))
         })
     }
 }
@@ -130,21 +154,80 @@ async fn inbound_addresses(raw: &RawConfig) -> Result<BTreeMap<SocketAddr, Inbou
     Ok(addresses)
 }
 
-fn bind(address: SocketAddr) -> io::Result<TcpListener> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    #[cfg(not(windows))]
-    socket.set_reuse_address(true)?;
-    if address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) {
-        socket.set_only_v6(false)?;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ListenerTransport {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ListenerKey {
+    address: SocketAddr,
+    transport: ListenerTransport,
+}
+
+impl std::fmt::Display for ListenerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.transport {
+            ListenerTransport::Tcp => self.address.fmt(f),
+            ListenerTransport::Udp => write!(f, "UDP {}", self.address),
+        }
     }
-    socket.bind(&address.into())?;
-    socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
-    TcpListener::from_std(socket.into())
+}
+
+enum BoundListener {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+
+impl BoundListener {
+    fn bind(key: ListenerKey) -> io::Result<Self> {
+        let address = key.address;
+        let (kind, protocol) = match key.transport {
+            ListenerTransport::Tcp => (Type::STREAM, Protocol::TCP),
+            ListenerTransport::Udp => (Type::DGRAM, Protocol::UDP),
+        };
+        let socket = Socket::new(Domain::for_address(address), kind, Some(protocol))?;
+        #[cfg(not(windows))]
+        if key.transport == ListenerTransport::Tcp {
+            socket.set_reuse_address(true)?;
+        }
+        if address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) {
+            socket.set_only_v6(false)?;
+        }
+        socket.bind(&address.into())?;
+        socket.set_nonblocking(true)?;
+        match key.transport {
+            ListenerTransport::Tcp => {
+                socket.listen(1024)?;
+                TcpListener::from_std(socket.into()).map(Self::Tcp)
+            }
+            ListenerTransport::Udp => UdpSocket::from_std(socket.into()).map(Self::Udp),
+        }
+    }
+
+    fn spawn(self, key: ListenerKey, live: watch::Receiver<Arc<Live>>) -> JoinHandle<()> {
+        match self {
+            Self::Tcp(listener) => listener_task(listener, key.address, live),
+            Self::Udp(socket) => tokio::spawn(async move {
+                let result = serve_socks_udp(socket, |peer| {
+                    let live = live.borrow();
+                    let kind = *live.addresses.get(&key.address)?;
+                    // The standard mixed port shares the SOCKS UDP inbound name.
+                    (kind.serves_udp() && live.accepts(peer.ip())).then(|| {
+                        (
+                            Inbound::Socks.name().to_string(),
+                            live.running.tunnel.clone(),
+                        )
+                    })
+                })
+                .await;
+                if let Err(error) = result {
+                    eprintln!("listener {key}: {error}");
+                }
+            }),
+        }
+    }
 }
 
 fn listener_task(
@@ -167,9 +250,7 @@ fn listener_task(
                 continue;
             };
             let ip = peer.ip().to_canonical();
-            if !live.allowed.iter().any(|range| range.contains(ip))
-                || live.denied.iter().any(|range| range.contains(ip))
-            {
+            if !live.accepts(ip) {
                 continue;
             }
             tokio::spawn(async move {
@@ -200,7 +281,7 @@ fn listener_task(
     })
 }
 
-type ListenerTasks = BTreeMap<SocketAddr, JoinHandle<()>>;
+type ListenerTasks = BTreeMap<ListenerKey, JoinHandle<()>>;
 
 #[derive(Clone)]
 pub struct Executor {
@@ -225,13 +306,14 @@ impl Executor {
         let live = Live::new(config.raw, tunnel).await?;
         let (sender, rx) = watch::channel(Arc::new(live));
         let mut pending = Vec::new();
-        for &address in sender.borrow().addresses.keys() {
-            let listener = bind(address).map_err(|err| format!("listen {address}: {err}"))?;
-            pending.push((address, listener));
+        for key in sender.borrow().listener_keys() {
+            let listener =
+                BoundListener::bind(key).map_err(|err| format!("listen {key}: {err}"))?;
+            pending.push((key, listener));
         }
         let listeners = pending
             .into_iter()
-            .map(|(address, listener)| (address, listener_task(listener, address, rx.clone())))
+            .map(|(key, listener)| (key, listener.spawn(key, rx.clone())))
             .collect();
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         Ok(Self {
@@ -337,19 +419,20 @@ impl Executor {
     ) -> Result<(), String> {
         let mut pending = Vec::new();
         let mut stopped = Vec::new();
-        let new_addresses: Vec<_> = live
-            .addresses
-            .keys()
-            .filter(|address| !tasks.contains_key(address))
+        let keys: std::collections::BTreeSet<_> = live.listener_keys().collect();
+        for key in keys
+            .iter()
             .copied()
-            .collect();
-        for address in new_addresses {
+            .filter(|key| !tasks.contains_key(key))
+            .collect::<Vec<_>>()
+        {
             let overlapping: Vec<_> = tasks
                 .keys()
                 .filter(|old| {
-                    !live.addresses.contains_key(old)
-                        && old.port() == address.port()
-                        && (old.ip().is_unspecified() || address.ip().is_unspecified())
+                    !keys.contains(old)
+                        && old.transport == key.transport
+                        && old.address.port() == key.address.port()
+                        && (old.address.ip().is_unspecified() || key.address.ip().is_unspecified())
                 })
                 .copied()
                 .collect();
@@ -360,17 +443,17 @@ impl Executor {
                     stopped.push(old);
                 }
             }
-            match bind(address) {
-                Ok(listener) => pending.push((address, listener)),
+            match BoundListener::bind(key) {
+                Ok(listener) => pending.push((key, listener)),
                 Err(error) => {
                     drop(pending);
                     for old in stopped {
-                        let listener = bind(old).map_err(|rollback| {
-                            format!("listen {address}: {error}; restore {old}: {rollback}")
+                        let listener = BoundListener::bind(old).map_err(|rollback| {
+                            format!("listen {key}: {error}; restore {old}: {rollback}")
                         })?;
-                        tasks.insert(old, listener_task(listener, old, self.live.subscribe()));
+                        tasks.insert(old, listener.spawn(old, self.live.subscribe()));
                     }
-                    return Err(format!("listen {address}: {error}"));
+                    return Err(format!("listen {key}: {error}"));
                 }
             }
         }
@@ -385,7 +468,7 @@ impl Executor {
         self.live.send_replace(live.clone());
         let retired: Vec<_> = tasks
             .keys()
-            .filter(|addr| !live.addresses.contains_key(addr))
+            .filter(|key| !keys.contains(key))
             .copied()
             .collect();
         for address in retired {
@@ -394,11 +477,8 @@ impl Executor {
                 let _ = task.await;
             }
         }
-        for (address, listener) in pending {
-            tasks.insert(
-                address,
-                listener_task(listener, address, self.live.subscribe()),
-            );
+        for (key, listener) in pending {
+            tasks.insert(key, listener.spawn(key, self.live.subscribe()));
         }
         Ok(())
     }

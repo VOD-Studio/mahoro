@@ -5,7 +5,7 @@
 //! `SO_MARK` / `SO_BINDTODEVICE`, and concurrent happy-eyeballs dialing (`tcp-concurrent`).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
@@ -160,6 +160,9 @@ impl Dialer {
             SocketAddr::V6(_) => Domain::IPV6,
         };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        if local_addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+            sock.set_only_v6(false)?;
+        }
         sock.set_nonblocking(true)?;
         if opts.reuse_addr {
             sock.set_reuse_address(true)?;

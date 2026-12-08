@@ -10,14 +10,15 @@ use std::sync::Arc;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
 use mahoro_transport::{socks4, socks5};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::http::handle_http_conn;
-use crate::socks::{handle_socks4_conn, handle_socks5_conn};
+use crate::socks::{handle_socks4_conn, handle_socks5_conn, serve_socks_udp};
 
-/// Mixed HTTP + SOCKS4 + SOCKS5 TCP listener (`mixed-port`).
+/// Mixed HTTP + SOCKS4 + SOCKS5 listener (`mixed-port`).
 pub struct MixedListener {
     listener: TcpListener,
+    udp: UdpSocket,
     local_addr: SocketAddr,
     name: String,
     auth: Option<Arc<AuthStore>>,
@@ -34,8 +35,10 @@ impl MixedListener {
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
+        let udp = UdpSocket::bind(local_addr).await?;
         Ok(Self {
             listener,
+            udp,
             local_addr,
             name,
             auth,
@@ -50,17 +53,25 @@ impl MixedListener {
 
     /// Runs the accept loop, peeking byte 0 to route `0x04` -> SOCKS4, `0x05` -> SOCKS5, else HTTP.
     pub async fn serve(self) -> io::Result<()> {
-        loop {
-            let (stream, peer) = self.listener.accept().await?;
-            let tunnel = Arc::clone(&self.tunnel);
-            let auth = self.auth.clone();
-            let local_addr = self.local_addr;
-            let name = self.name.clone();
-            tokio::spawn(async move {
-                let _ = handle_mixed_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
-                    .await;
-            });
-        }
+        let tcp = async {
+            loop {
+                let (stream, peer) = match self.listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => return Err::<(), _>(error),
+                };
+                let tunnel = Arc::clone(&self.tunnel);
+                let auth = self.auth.clone();
+                let local_addr = self.local_addr;
+                let name = self.name.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        handle_mixed_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
+                            .await;
+                });
+            }
+        };
+        let udp = serve_socks_udp(self.udp, |_| Some((self.name.clone(), self.tunnel.clone())));
+        tokio::try_join!(tcp, udp).map(|_| ())
     }
 }
 

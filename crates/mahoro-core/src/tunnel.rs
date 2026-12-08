@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, TunnelMode};
-use mahoro_common::metadata::Metadata;
+use mahoro_common::metadata::{Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
 use mahoro_dns::hosts::HostsTable;
 use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
@@ -765,7 +765,9 @@ impl Tunnel {
                         continue;
                     }
                     if let Some(adapter) = self.get_proxy(&adapter_name) {
-                        if adapter.proxy_type() == ProxyType::Pass {
+                        if adapter.proxy_type() == ProxyType::Pass
+                            || (metadata.network == Network::Udp && !adapter.support_udp())
+                        {
                             continue;
                         }
                         return MatchOutcome {

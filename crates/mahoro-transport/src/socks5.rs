@@ -420,6 +420,12 @@ pub fn decode_udp_packet(pkt: &[u8]) -> io::Result<(SocksAddr, &[u8])> {
             "SOCKS5 UDP packet too short",
         ));
     }
+    if pkt[..2] != [0, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SOCKS5 UDP reserved bytes must be zero",
+        ));
+    }
     if pkt[2] != 0x00 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

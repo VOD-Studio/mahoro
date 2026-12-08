@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Compare SOCKS5 UDP wire behavior, routing and live statistics with mihomo."""
+
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import struct
+import time
+
+
+controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
+daemon = controller["daemon"]
+free_ports = controller["free_ports"]
+request = controller["request"]
+serving = controller["serving"]
+LOOPBACK = controller["LOOPBACK"]
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, server = self.request
+        server.sendto(struct.pack("!H", self.client_address[1]) + data, self.client_address)
+
+
+class EchoV6(socketserver.UDPServer):
+    address_family = socket.AF_INET6
+
+
+def read(stream, size):
+    result = bytearray()
+    while len(result) < size:
+        part = stream.recv(size - len(result))
+        assert part, f"unexpected EOF after {result!r}"
+        result.extend(part)
+    return bytes(result)
+
+
+def target(address, port):
+    try:
+        ip = socket.inet_pton(socket.AF_INET, address)
+        return b"\x01" + ip + struct.pack("!H", port)
+    except OSError:
+        pass
+    try:
+        ip = socket.inet_pton(socket.AF_INET6, address)
+        return b"\x04" + ip + struct.pack("!H", port)
+    except OSError:
+        host = address.encode()
+        return bytes((3, len(host))) + host + struct.pack("!H", port)
+
+
+def exchange(client, listener, dst, payload, origin=None):
+    client.sendto(b"\0\0\0" + dst + payload, (LOOPBACK, listener))
+    reply, peer = client.recvfrom(65535)
+    assert peer == (LOOPBACK, listener), peer
+    header = b"\0\0\0" + (origin or dst)
+    assert reply.startswith(header), reply.hex()
+    data = reply[len(header):]
+    assert data[2:] == payload, data
+    return struct.unpack("!H", data[:2])[0]
+
+
+def connection(ctl, client, wanted=True):
+    source_port = str(client.getsockname()[1])
+    for _ in range(100):
+        status, _, body = request(ctl, "GET", "/connections")
+        assert status == 200
+        connections = [
+            entry for entry in (body["connections"] or [])
+            if entry["metadata"]["sourcePort"] == source_port
+            and entry["metadata"]["network"] == "udp"
+        ]
+        assert len(connections) <= 1, connections
+        if bool(connections) == wanted:
+            return connections[0] if wanted else None
+        time.sleep(0.02)
+    raise AssertionError(f"UDP tracker for {source_port} should {'exist' if wanted else 'be absent'}")
+
+
+def no_reply(client, listener, data):
+    client.sendto(data, (LOOPBACK, listener))
+    try:
+        value, _ = client.recvfrom(65535)
+    except TimeoutError:
+        return
+    raise AssertionError(f"unexpected datagram {value.hex()}")
+
+
+def check_associate(stack, listener):
+    control = stack.enter_context(socket.create_connection((LOOPBACK, listener), timeout=2))
+    control.sendall(b"\x05\x01\x02")
+    assert read(control, 2) == b"\x05\x02"
+    control.sendall(b"\x01\x04user\x04pass")
+    assert read(control, 2) == b"\x01\x00"
+    control.sendall(b"\x05\x03\x00" + target("0.0.0.0", 0))
+    assert read(control, 10) == b"\x05\x00\x00" + target(LOOPBACK, listener)
+    control.settimeout(0.12)
+    try:
+        unexpected = control.recv(1)
+    except TimeoutError:
+        return
+    raise AssertionError(f"association control stream should be open, got {unexpected!r}")
+
+
+def start_client(stack, seconds=2):
+    client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    client.bind((LOOPBACK, 0))
+    client.settimeout(seconds)
+    return client
+
+
+def exercise_listener(ctl, listener, primary, alternate, ipv6):
+    with ExitStack() as stack:
+        check_associate(stack, listener)
+        client = start_client(stack)
+        first, second = target(LOOPBACK, primary), target(LOOPBACK, alternate)
+        source = exchange(client, listener, first, b"one")
+        assert exchange(client, listener, second, b"two") == source
+        assert exchange(client, listener, first, b"") == source
+        entry = connection(ctl, client)
+        meta = entry["metadata"]
+        assert [meta[key] for key in (
+            "network", "type", "sourceIP", "destinationIP", "destinationPort",
+            "inboundIP", "inboundPort", "inboundName", "inboundUser",
+            "remoteDestination",
+        )] == ["udp", "Socks5", LOOPBACK, LOOPBACK, str(primary),
+               LOOPBACK, str(listener), "DEFAULT-SOCKS", "", ""], meta
+        assert (entry["upload"], entry["download"]) == (6, 12), entry
+        assert (entry["chains"], entry["providerChains"], entry["rule"], entry["rulePayload"]) == (
+            ["DIRECT"], [""], "Network", "udp",
+        ), entry
+        assert request(ctl, "DELETE", "/connections/" + entry["id"])[0] == 204
+        connection(ctl, client, wanted=False)
+        time.sleep(0.05)
+        exchange(client, listener, first, b"reopen")
+        assert connection(ctl, client)["id"] != entry["id"]
+
+        domain = start_client(stack)
+        exchange(domain, listener, target("udp.test", primary), b"hosts", origin=first)
+        assert connection(ctl, domain)["metadata"]["host"] == "udp.test"
+
+        if ipv6 is not None:
+            dual = start_client(stack)
+            # Both address families use one unconnected outbound socket.
+            v6_port = exchange(dual, listener, target("::1", ipv6), b"ipv6")
+            assert exchange(dual, listener, first, b"ipv4") == v6_port
+
+        malformed = start_client(stack, 0.15)
+        no_reply(malformed, listener, b"\x01\0\0" + first + b"reserved")
+        no_reply(malformed, listener, b"\0\0\x01" + first + b"fragment")
+        no_reply(malformed, listener, b"\0\0\0\x04\0")
+        connection(ctl, malformed, wanted=False)
+
+        blocked = start_client(stack, 0.15)
+        no_reply(blocked, listener, b"\0\0\0" + target("blocked.test", primary) + b"reject")
+
+
+def verify(binary, primary, alternate, ipv6):
+    ctl, socks, mixed, replacement = free_ports(4)
+    config = f"""
+socks-port: {socks}
+mixed-port: {mixed}
+mode: rule
+ipv6: true
+log-level: warning
+authentication: [user:pass]
+hosts:
+  udp.test: {LOOPBACK}
+  blocked.test: {LOOPBACK}
+proxies:
+  - name: tcp-only
+    type: http
+    server: {LOOPBACK}
+    port: {primary}
+rules:
+  - DOMAIN,blocked.test,REJECT
+  - NETWORK,udp,tcp-only
+  - NETWORK,udp,DIRECT
+  - MATCH,REJECT
+"""
+    with daemon(binary, config, ctl, mixed):
+        exercise_listener(ctl, socks, primary, alternate, ipv6)
+        exercise_listener(ctl, mixed, primary, alternate, ipv6)
+        assert request(ctl, "PATCH", "/configs", {"socks-port": replacement})[0] == 204
+        with ExitStack() as stack:
+            check_associate(stack, replacement)
+            client = start_client(stack, 0.15)
+            dst = target(LOOPBACK, primary)
+            no_reply(client, socks, b"\0\0\0" + dst + b"retired")
+            client.settimeout(2)
+            exchange(client, replacement, dst, b"replacement")
+            assert connection(ctl, client)["metadata"]["inboundPort"] == str(replacement)
+    print(f"{binary}: SOCKS5 UDP parity assertions passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    args = parser.parse_args()
+    with ExitStack() as stack:
+        primary = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), Echo)))
+        alternate = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), Echo)))
+        try:
+            ipv6 = stack.enter_context(serving(EchoV6(("::1", 0), Echo)))
+        except OSError:
+            ipv6 = None
+        for binary in (args.original, args.build):
+            if binary:
+                verify(str(Path(binary).resolve()), primary, alternate, ipv6)
+
+
+if __name__ == "__main__":
+    main()

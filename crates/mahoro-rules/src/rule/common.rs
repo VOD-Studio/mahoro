@@ -917,7 +917,6 @@ impl Rule for ProcessRule {
 /// `NETWORK,<TCP|UDP>,<adapter>`
 #[derive(Debug)]
 pub struct NetworkTypeRule {
-    raw: String,
     network: Network,
     adapter: String,
 }
@@ -934,7 +933,6 @@ impl NetworkTypeRule {
             }
         };
         Ok(Self {
-            raw: payload.to_ascii_uppercase(),
             network,
             adapter: adapter.to_owned(),
         })
@@ -959,7 +957,7 @@ impl Rule for NetworkTypeRule {
     }
 
     fn payload(&self) -> &str {
-        &self.raw
+        self.network.as_str()
     }
 }
 

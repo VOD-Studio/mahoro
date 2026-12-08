@@ -4,7 +4,7 @@
 //! Ported from `reference/mihomo/adapter/outbound/`.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -20,11 +20,12 @@ use mahoro_transport::vless::{CMD_TCP as VLESS_CMD_TCP, VlessAddons, VlessStream
 use mahoro_transport::vmess::{CMD_TCP as VMESS_CMD_TCP, VmessSecurity, VmessStream};
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
 use uuid::Uuid;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
+    ProxyType, TrackedDatagram, with_remote_ip,
 };
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -160,6 +161,40 @@ impl Default for DirectAdapter {
     }
 }
 
+struct DirectDatagram {
+    socket: UdpSocket,
+    dual_stack: bool,
+}
+
+impl DatagramSocket for DirectDatagram {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        let target = match target {
+            SocketAddr::V4(addr) if self.dual_stack => {
+                SocketAddrV6::new(addr.ip().to_ipv6_mapped(), addr.port(), 0, 0).into()
+            }
+            _ => target,
+        };
+        Box::pin(async move { self.socket.send_to(payload, target).await })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            let (len, source) = self.socket.recv_from(buffer).await?;
+            Ok((
+                len,
+                SocketAddr::new(source.ip().to_canonical(), source.port()),
+            ))
+        })
+    }
+}
+
 impl ProxyAdapter for DirectAdapter {
     fn name(&self) -> &str {
         &self.name
@@ -185,6 +220,31 @@ impl ProxyAdapter for DirectAdapter {
                     .await?;
             let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
             Ok(Box::new(tcp) as BoxedStream)
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        _metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            let (socket, dual_stack) =
+                match ctx.dialer.bind_udp((Ipv6Addr::UNSPECIFIED, 0).into(), None) {
+                    Ok(socket) => (socket, true),
+                    Err(_) if target.is_ipv4() => (
+                        ctx.dialer
+                            .bind_udp((Ipv4Addr::UNSPECIFIED, 0).into(), None)?,
+                        false,
+                    ),
+                    Err(err) => return Err(err),
+                };
+            Ok(TrackedDatagram {
+                socket: Box::new(DirectDatagram { socket, dual_stack }),
+                chain: vec![self.name.to_owned()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: String::new(),
+            })
         })
     }
     fn record_delay(&self, delay_ms: u16) {

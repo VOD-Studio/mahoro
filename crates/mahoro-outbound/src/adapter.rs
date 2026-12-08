@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -379,6 +379,27 @@ impl TrackedStream {
     }
 }
 
+/// An outbound packet connection serving multiple destinations.
+pub trait DatagramSocket: Send + Sync {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>>;
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>>;
+}
+
+pub struct TrackedDatagram {
+    pub socket: Box<dyn DatagramSocket>,
+    pub chain: Vec<String>,
+    pub provider_chain: Vec<String>,
+    pub remote_destination: String,
+}
+
 /// Unified async outbound proxy interface mirroring mihomo's `constant.ProxyAdapter`.
 pub trait ProxyAdapter: Send + Sync {
     /// Unique proxy or group name.
@@ -396,6 +417,20 @@ pub trait ProxyAdapter: Send + Sync {
         metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>>;
+
+    fn dial_datagram<'a>(
+        &'a self,
+        _metadata: &'a Metadata,
+        _target: SocketAddr,
+        _ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "UDP relay is unavailable for this adapter",
+            ))
+        })
+    }
 
     fn dial_tracked<'a>(
         &'a self,

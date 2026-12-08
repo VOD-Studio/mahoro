@@ -35,6 +35,7 @@ mahoro-net.workspace = true
 mahoro-outbound.workspace = true
 mahoro-rules.workspace = true
 mahoro-tls.workspace = true
+mahoro-transport.workspace = true
 mahoro-tun.workspace = true
 notify = "8.2"
 percent-encoding = "2"
