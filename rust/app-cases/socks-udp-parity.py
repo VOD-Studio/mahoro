@@ -370,6 +370,59 @@ rules:
     print(f"{binary}: UDP proxy group parity assertions passed")
 
 
+def verify_provider(binary, primary):
+    ctl, mixed = free_ports(2)
+    with socks_relay() as (old_relay, old_upstream), socks_relay() as (new_relay, new_upstream):
+        config = f"""
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+proxy-providers:
+  udp-provider:
+    type: file
+    path: nodes.yaml
+proxy-groups:
+  - name: Provided
+    type: select
+    use: [udp-provider]
+rules: ["MATCH,Provided"]
+"""
+        fixtures = {"nodes.yaml": ("proxies:\n" + socks_node(
+            "before", old_upstream.server_address[1],
+        )).encode()}
+        with daemon(binary, config, ctl, mixed, fixtures) as home, ExitStack() as stack:
+            dst = target(LOOPBACK, primary)
+            existing = start_client(stack)
+            source = exchange(existing, mixed, dst, b"from-file")
+            before = connection(ctl, existing)
+            assert before["chains"] == ["before", "Provided"], before
+            assert before["providerChains"] == ["udp-provider", ""], before
+
+            staged = home / "nodes.new"
+            staged.write_text("proxies:\n" + socks_node(
+                "after", new_upstream.server_address[1],
+            ))
+            staged.replace(home / "nodes.yaml")
+            for _ in range(100):
+                _, _, group = request(ctl, "GET", "/proxies/Provided")
+                if group["all"] == ["after"]:
+                    break
+                time.sleep(0.025)
+            else:
+                raise AssertionError(f"provider group did not refresh: {group}")
+
+            assert exchange(existing, mixed, dst, b"old-association") == source
+            assert connection(ctl, existing)["id"] == before["id"]
+            fresh = start_client(stack)
+            exchange(fresh, mixed, dst, b"after-refresh")
+            after = connection(ctl, fresh)
+            assert after["chains"] == ["after", "Provided"], after
+            assert after["providerChains"] == ["udp-provider", ""], after
+            assert [data[10:] for _, data in old_relay.received] == [b"from-file", b"old-association"]
+            assert [data[10:] for _, data in new_relay.received] == [b"after-refresh"]
+    print(f"{binary}: UDP provider hot reload parity assertions passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -388,6 +441,7 @@ def main():
                 verify(path, primary, alternate, ipv6)
                 verify_outbound(path, primary, alternate)
                 verify_groups(path, primary, alternate)
+                verify_provider(path, primary)
 
 
 if __name__ == "__main__":

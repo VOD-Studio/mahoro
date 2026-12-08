@@ -159,7 +159,7 @@
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (mixed HTTP/SOCKS4/SOCKS5 TCP dispatch and same-port SOCKS5 UDP) |
-| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API and TCP dialer-proxy; remaining schemes and outbound transports pending) |
+| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API, TCP dialer-proxy and SOCKS5 UDP provider snapshots; remaining schemes and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | in_progress (TCP and UDP delegation, nested groups, GLOBAL and disable-udp verified; exact LoadBalance strategies pending) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |

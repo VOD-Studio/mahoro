@@ -3,6 +3,7 @@
 mod override_expr;
 mod subscription;
 
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -16,7 +17,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_crypto::age;
 use mahoro_outbound::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    url_test_delay_expected,
+    TrackedDatagram, url_test_delay_expected,
 };
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
 use mahoro_outbound::outbound::parse_proxy;
@@ -829,6 +830,23 @@ impl ProxyAdapter for ProviderProxy {
         context: &'a DialContext,
     ) -> BoxFuture<'a, std::io::Result<BoxedStream>> {
         self.adapter.dial_tcp(metadata, context)
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, std::io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            let mut dial = self
+                .adapter
+                .dial_datagram(metadata, target, context)
+                .await?;
+            if let Some(provider) = dial.provider_chain.first_mut() {
+                provider.clone_from(&self.provider_name);
+            }
+            Ok(dial)
+        })
     }
     fn record_delay(&self, delay_ms: u16) {
         self.adapter.record_delay(delay_ms);
