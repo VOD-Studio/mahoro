@@ -132,7 +132,10 @@ impl NameServer {
             None => (trimmed, None),
         };
 
-        if base.eq_ignore_ascii_case("system") {
+        if base.eq_ignore_ascii_case("system")
+            || base.eq_ignore_ascii_case("system://")
+            || base == "dhcp://system"
+        {
             return Ok(Self {
                 protocol: NameServerProtocol::System,
                 host: "system".to_string(),

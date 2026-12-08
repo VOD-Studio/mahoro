@@ -153,12 +153,15 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
             || config.raw.dns.respect_rules
             || config.raw.dns.uses_fake_ip()
     });
-    if let Some(config) = &validated
-        && validate_dns
-    {
-        let cwd = std::env::current_dir().ok()?;
-        let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
-        if let Err(error) = mahoro_cli::validate_config_at(config, &home) {
+    if let Some(config) = &validated {
+        let dns_result = if validate_dns {
+            let cwd = std::env::current_dir().ok()?;
+            let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
+            mahoro_cli::validate_config_at(config, &home)
+        } else {
+            config.raw.dns.validate_nameservers()
+        };
+        if let Err(error) = dns_result {
             let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
             println!("time=\"{now}\" level=error msg={error:?}");
             println!("configuration file {display_path} test failed");

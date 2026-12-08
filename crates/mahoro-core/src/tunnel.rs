@@ -17,9 +17,7 @@ use mahoro_common::constant::{DnsMode, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
-use mahoro_dns::resolver::{
-    CacheAlgorithm, DnsResolver, NameServer, NameServerProtocol, ResolverConfig,
-};
+use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, ResolverConfig};
 use mahoro_dns::upstream::{DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
@@ -190,11 +188,7 @@ impl Tunnel {
         home: &Path,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
-        if raw.dns.respect_rules && raw.dns.proxy_server_nameserver.is_empty() {
-            return Err(
-                "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty".into(),
-            );
-        }
+        let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
 
         // Build DNS resolver from RawConfig
         let mut hosts = HostsTable::new(raw.dns.use_system_hosts);
@@ -220,28 +214,10 @@ impl Tunnel {
             }
         }
 
-        let nameservers = crate::dns_config::parse_nameservers(
-            raw.dns.nameserver.iter().map(String::as_str),
-            raw.dns.respect_rules,
-        )?;
         let direct_nameservers = crate::dns_config::parse_nameservers(
             raw.dns.direct_nameserver.iter().map(String::as_str),
             false,
         )?;
-        let default_nameservers: Vec<NameServer> = raw
-            .dns
-            .default_nameserver
-            .iter()
-            .map(|s| NameServer::parse(s))
-            .collect::<Result<_, _>>()
-            .map_err(|error| error.to_string())?;
-        if default_nameservers
-            .iter()
-            .any(|server| matches!(server.protocol, NameServerProtocol::Rcode(_)))
-        {
-            return Err("default nameserver should be pure IP".into());
-        }
-
         let dns_mode = if raw.dns.enable {
             raw.dns.enhanced_mode
         } else {

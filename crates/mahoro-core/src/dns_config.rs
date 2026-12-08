@@ -10,7 +10,7 @@ use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::{FakeIpFilter, FakeIpFilterMode, FakeIpRule};
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
-use mahoro_dns::resolver::NameServer;
+use mahoro_dns::resolver::{NameServer, NameServerProtocol};
 use mahoro_dns::upstream::RESPECT_RULES_TAG;
 use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
@@ -22,7 +22,7 @@ use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 
-use crate::config::{RawConfig, StringOrVec};
+use crate::config::{RawConfig, RawDns, StringOrVec};
 use crate::resource::ResourceFile;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::rule_provider::{RuleProvider, RuleProviders};
@@ -230,6 +230,33 @@ pub(crate) fn parse_nameservers<'a>(
             Ok(server)
         })
         .collect()
+}
+
+pub(crate) fn primary_nameservers(
+    dns: &RawDns,
+) -> Result<(Vec<NameServer>, Vec<NameServer>), String> {
+    if dns.enable && dns.nameserver.is_empty() {
+        return Err("if DNS configuration is turned on, NameServer cannot be empty".into());
+    }
+    if dns.respect_rules && dns.proxy_server_nameserver.is_empty() {
+        return Err(
+            "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty".into(),
+        );
+    }
+    let primary = parse_nameservers(dns.nameserver.iter().map(String::as_str), dns.respect_rules)?;
+
+    if dns.default_nameserver.is_empty() {
+        return Err("default nameserver should have at least one nameserver".into());
+    }
+    let bootstrap = parse_nameservers(dns.default_nameserver.iter().map(String::as_str), false)?;
+    if bootstrap.iter().any(|server| match server.protocol {
+        NameServerProtocol::System => false,
+        NameServerProtocol::Rcode(_) | NameServerProtocol::Dhcp => true,
+        _ => server.socket_addr().is_none(),
+    }) {
+        return Err("default nameserver should be pure IP".into());
+    }
+    Ok((primary, bootstrap))
 }
 
 fn geosite_matcher(

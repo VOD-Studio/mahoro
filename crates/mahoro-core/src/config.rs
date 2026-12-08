@@ -249,6 +249,11 @@ pub struct RawDns {
 }
 
 impl RawDns {
+    /// Validates the main and bootstrap nameservers without starting the daemon.
+    pub fn validate_nameservers(&self) -> Result<(), String> {
+        crate::dns_config::primary_nameservers(self).map(|_| ())
+    }
+
     pub fn uses_fake_ip(&self) -> bool {
         self.enhanced_mode == DnsMode::FakeIp
     }
