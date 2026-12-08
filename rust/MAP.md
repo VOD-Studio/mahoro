@@ -67,7 +67,7 @@
 | 1 | `common/xsync/` | 981 | 0 | 4 (0) | native-rust + app-replay | open |
 | 1 | `log/` | 192 | 60 | 9 (0) | native-rust + app-replay | open |
 | 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | open |
-| 2 | `component/trie/` | 1103 | 0 | 6 (1) | cgo-unit + wire | open |
+| 2 | `component/trie/` | 1103 | 0 | 6 (1) | cgo-unit + wire | done (byte-exact MRSv1 verified) |
 | 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | open |
 | 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | open |
 | 6 | `common/callback/` | 93 | 69 | 3 (0) | native-rust + app-replay | open |
