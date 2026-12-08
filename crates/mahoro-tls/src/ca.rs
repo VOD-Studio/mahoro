@@ -6,9 +6,11 @@ use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256};
+use rsa::pkcs8::EncodePrivateKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError, RootCertStore,
@@ -289,6 +291,49 @@ pub fn build_server_config_with_auth(
     client_ca_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, CaError> {
     let (certs, key) = parse_pem_keypair(cert_pem, key_pem)?;
+    server_config(certs, key, alpn, mode, client_ca_pem)
+}
+
+/// Generates the controller's ephemeral, self-signed RSA identity.
+pub fn build_ephemeral_server_config(
+    alpn: Vec<Vec<u8>>,
+    mode: ClientAuthMode,
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, CaError> {
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
+        .map_err(|error| CaError::Tls(format!("generate RSA key: {error}")))?;
+    let pkcs8 = key
+        .to_pkcs8_der()
+        .map_err(|error| CaError::Tls(format!("encode RSA key: {error}")))?;
+    let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
+    let signer = KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_RSA_SHA256)
+        .map_err(|error| CaError::Tls(format!("load generated RSA key: {error}")))?;
+    let now = time::OffsetDateTime::now_utc();
+    let year = time::Duration::days(365);
+    let mut params = CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.serial_number = Some(1u64.into());
+    params.not_before = now - year;
+    params.not_after = now + year;
+    let cert = params
+        .self_signed(&signer)
+        .map_err(|error| CaError::Tls(format!("generate self-signed certificate: {error}")))?;
+    server_config(
+        vec![cert.der().clone()],
+        pkcs8.clone_key().into(),
+        alpn,
+        mode,
+        client_ca_pem,
+    )
+}
+
+fn server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: Vec<Vec<u8>>,
+    mode: ClientAuthMode,
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, CaError> {
     let provider = default_crypto_provider();
     let verifier = mode.verifier(client_ca_pem, provider.clone())?;
     let mut cfg = ServerConfig::builder_with_provider(provider)

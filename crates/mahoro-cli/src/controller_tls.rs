@@ -7,7 +7,9 @@ use std::time::Duration;
 use axum_server::Server;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use mahoro_core::config::RawConfig;
-use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
+use mahoro_tls::ca::{
+    ClientAuthMode, build_ephemeral_server_config, build_server_config_with_auth,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -20,7 +22,12 @@ pub(crate) async fn bind(
     raw: &RawConfig,
 ) -> Result<(TlsServer, Option<CertificateReload>), String> {
     let identity = Arc::new(ServerIdentity::from_config(home, raw)?);
-    let config = identity.load()?;
+    let config = {
+        let identity = identity.clone();
+        tokio::task::spawn_blocking(move || identity.load())
+            .await
+            .map_err(|error| error.to_string())??
+    };
     let address = &raw.external_controller_tls;
     let listener =
         crate::controller_listeners::bind_tcp(address, raw.external_controller_routing_mark)
@@ -80,16 +87,21 @@ impl Pem {
 }
 
 struct ServerIdentity {
-    certificate: Pem,
-    key: Pem,
+    key_pair: Option<(Pem, Pem)>,
     mode: ClientAuthMode,
     client_ca: Vec<u8>,
 }
 
 impl ServerIdentity {
     fn from_config(home: &Path, raw: &RawConfig) -> Result<Self, String> {
-        let certificate = Pem::from_config(home, &raw.tls.certificate, "certificate")?;
-        let key = Pem::from_config(home, &raw.tls.private_key, "private key")?;
+        let key_pair = if raw.tls.certificate.is_empty() && raw.tls.private_key.is_empty() {
+            None
+        } else {
+            Some((
+                Pem::from_config(home, &raw.tls.certificate, "certificate")?,
+                Pem::from_config(home, &raw.tls.private_key, "private key")?,
+            ))
+        };
         let mode = ClientAuthMode::from_config(
             &raw.tls.client_auth_type,
             !raw.tls.client_auth_cert.is_empty(),
@@ -102,25 +114,27 @@ impl ServerIdentity {
             Vec::new()
         };
         Ok(Self {
-            certificate,
-            key,
+            key_pair,
             mode,
             client_ca,
         })
     }
 
     fn load(&self) -> Result<RustlsConfig, String> {
-        let cert = self.certificate.read()?;
-        let key = self.key.read()?;
-        build_server_config_with_auth(
-            &cert,
-            &key,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            self.mode,
-            &self.client_ca,
-        )
-        .map(RustlsConfig::from_config)
-        .map_err(|error| format!("external-controller-tls: {error}"))
+        let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let config = match &self.key_pair {
+            Some((certificate, key)) => build_server_config_with_auth(
+                &certificate.read()?,
+                &key.read()?,
+                alpn,
+                self.mode,
+                &self.client_ca,
+            ),
+            None => build_ephemeral_server_config(alpn, self.mode, &self.client_ca),
+        };
+        config
+            .map(RustlsConfig::from_config)
+            .map_err(|error| format!("external-controller-tls: {error}"))
     }
 }
 
@@ -134,13 +148,13 @@ impl CertificateReload {
         identity: Arc<ServerIdentity>,
         config: RustlsConfig,
     ) -> Result<Option<Self>, notify::Error> {
-        let paths: BTreeSet<_> = [
-            identity.certificate.watched_path(),
-            identity.key.watched_path(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let Some((cert, key)) = &identity.key_pair else {
+            return Ok(None);
+        };
+        let paths: BTreeSet<_> = [cert.watched_path(), key.watched_path()]
+            .into_iter()
+            .flatten()
+            .collect();
         if paths.is_empty() {
             return Ok(None);
         }

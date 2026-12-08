@@ -139,6 +139,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
 - [服务端证书热换实机对照](app-cases/controller-cert-rotation-parity.py) 验证文件写入和原子替换。证书与私钥完整匹配后才供新连接使用，读取失败时保留最后一组有效凭据。用例确认客户端证书策略、Bearer 鉴权和运行中配置持续生效。
+- 控制面 HTTPS 在证书与私钥均省略时生成内存中的 RSA-2048 自签名证书。每次启动监听器生成一组凭据，同时应用配置中的客户端证书策略和 Bearer 鉴权。只提供一项凭据时，HTTPS 不启动，其他监听器可以继续服务。[缺省证书实机对照](app-cases/controller-default-cert-parity.py)
 - [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **20.0% (4/20)**。独立二进制为 **16/20**。四个差异均为 MRS 压缩帧字节。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
 - `rust-anything obligations . --check` 报告 **22 blockers**，包括 16 个 CLI flag 与 6 个未 attested 的检测族。waived、attested、bound 各为 **0**。
 
@@ -155,11 +156,12 @@ python3 rust/app-cases/geo-auto-update-parity.py
 python3 rust/app-cases/controller-mtls-parity.py
 python3 rust/app-cases/controller-cert-rotation-parity.py
 python3 rust/app-cases/controller-sighup-parity.py
+python3 rust/app-cases/controller-default-cert-parity.py
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级路由、透明代理和其他入站类型仍待迁移。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
-- Windows named pipe、控制面服务端 ECH 和缺省时生成服务端证书仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
+- Windows named pipe 和控制面服务端 ECH 仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
