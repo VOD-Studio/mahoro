@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: 整单元进度 **52 / 187**。Wave 2E 的 External Controller 和独立守护进程之后，本轮接通 inline、文件和 HTTP/HTTPS 规则 provider、`RULE-SET` 路由及控制接口。规则 provider 实机 **33/33**，工作区 **66/66**，控制面回归 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- **Status Summary**: 整单元进度 **52 / 187**。代理 provider 已接通 inline、文件和 HTTP/HTTPS YAML 订阅、代理组 `use:`、健康检查及控制面，实机 **60/60**。规则 provider 回归 **33/33**，工作区 **66/66**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -148,7 +148,7 @@
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | done (VMess AEAD KDF, AuthID, sealed headers, AES-128-GCM/ChaCha20/None stream in mahoro-transport::vmess) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | done (Tunnel mode/rule/FakeIP/SNI router + cancellable bidirectional relay + RawConfig builder in mahoro-core::tunnel) |
-| 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (rule-provider file watching, HTTP fetch, cache and refresh verified; shared bundle and proxy-provider support pending) |
+| 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache and refresh verified; bundle support pending) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
@@ -159,12 +159,12 @@
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (Mixed HTTP/SOCKS4/SOCKS5 same-port peek dispatcher in mahoro-inbound::mixed) |
-| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | cgo-eligible | open |
+| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (inline, file and HTTP YAML subscriptions, health checks, group selection and provider API verified; URI subscriptions, extended overrides and remaining outbound integration pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS and rule-provider routes verified; proxy-provider, upgrade, restart and DoH routes pending) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, rule-provider and proxy-provider routes verified; upgrade, restart and DoH routes pending) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup and CLI overrides verified; full service lifecycle pending) |
 | 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon and subcommands wired; legacy CLI replay and named-pipe differences remain) |
 
