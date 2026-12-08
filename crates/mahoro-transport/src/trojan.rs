@@ -114,7 +114,7 @@ pub async fn read_udp_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(Soc
     let addr = SocksAddr::read_async(r).await?;
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr).await?;
-    let len = udp_payload_length(&hdr)?;
+    let len = udp_payload_length(&hdr, true)?;
     let mut payload = vec![0u8; len];
     if len > 0 {
         r.read_exact(&mut payload).await?;
@@ -122,7 +122,7 @@ pub async fn read_udp_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(Soc
     Ok((addr, payload))
 }
 
-fn udp_payload_length(header: &[u8; 4]) -> io::Result<usize> {
+fn udp_payload_length(header: &[u8; 4], validate_delimiter: bool) -> io::Result<usize> {
     let len = usize::from(u16::from_be_bytes([header[0], header[1]]));
     if len > MAX_PACKET_LEN {
         return Err(io::Error::new(
@@ -130,7 +130,7 @@ fn udp_payload_length(header: &[u8; 4]) -> io::Result<usize> {
             format!("Trojan UDP packet length {len} exceeds {MAX_PACKET_LEN}"),
         ));
     }
-    if &header[2..4] != CRLF {
+    if validate_delimiter && &header[2..4] != CRLF {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing CRLF in Trojan UDP packet",
@@ -139,7 +139,10 @@ fn udp_payload_length(header: &[u8; 4]) -> io::Result<usize> {
     Ok(len)
 }
 
-fn decode_udp_packet(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
+fn decode_udp_packet(
+    buffer: &[u8],
+    validate_delimiter: bool,
+) -> io::Result<Option<PacketFrame<'_>>> {
     let (source, addr_len) = match SocksAddr::decode_slice(buffer) {
         Ok(addr) => addr,
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -149,7 +152,7 @@ fn decode_udp_packet(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
         return Ok(None);
     };
     let header_len = addr_len + header.len();
-    let frame_len = header_len + udp_payload_length(header)?;
+    let frame_len = header_len + udp_payload_length(header, validate_delimiter)?;
     let Some(payload) = buffer.get(header_len..frame_len) else {
         return Ok(None);
     };
@@ -165,6 +168,22 @@ fn decode_udp_packet(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
         payload,
         frame_len,
     }))
+}
+
+/// Decodes datagrams received by a Trojan server, retaining partial frames across polls.
+pub struct TrojanUdpReader<IO>(PacketReader<IO>);
+
+impl<IO: AsyncRead + Unpin> TrojanUdpReader<IO> {
+    pub fn new(stream: IO) -> Self {
+        Self(PacketReader::new(stream))
+    }
+
+    pub async fn recv_from(&mut self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        // The reference listener consumes the two delimiter bytes without inspecting them.
+        self.0
+            .receive(output, |frame| decode_udp_packet(frame, false))
+            .await
+    }
 }
 
 /// A Trojan UDP association carried over an authenticated stream.
@@ -200,7 +219,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> TrojanUdp<IO> {
         self.reader
             .lock()
             .await
-            .receive(output, decode_udp_packet)
+            .receive(output, |frame| decode_udp_packet(frame, true))
             .await
     }
 }

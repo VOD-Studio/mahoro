@@ -1,10 +1,12 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 
-use super::named_tunnel::{NamedListenerConfig, collect_error, decode_text, decode_udp, go_kind};
+use super::named_tunnel::{
+    NamedListenerConfig, collect_error, decode_flag, decode_text, decode_udp, go_kind,
+};
 use super::{ConfigError, RawTls};
 
-/// HTTP, SOCKS, or Mixed proxy listener declared under `listeners:`.
+/// Proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedProxyConfig {
     pub listener: NamedListenerConfig,
@@ -17,8 +19,16 @@ pub struct NamedProxyConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamedProxyProtocol {
     Http,
-    Socks { udp: bool },
-    Mixed { udp: bool },
+    Socks {
+        udp: bool,
+    },
+    Mixed {
+        udp: bool,
+    },
+    Trojan {
+        allow_insecure: bool,
+        extra_transport: bool,
+    },
 }
 
 impl NamedProxyConfig {
@@ -28,19 +38,49 @@ impl NamedProxyConfig {
         kind: &str,
     ) -> Result<Self, ConfigError> {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
-        if !matches!(fields.get("reality-config"), None | Some(DynValue::Null)) {
+        let trojan = kind == "trojan";
+        if !trojan && !matches!(fields.get("reality-config"), None | Some(DynValue::Null)) {
             return Err(ConfigError::Validation(format!(
                 "listener {index}: REALITY is unavailable for named {kind} listeners"
             )));
         }
         let mut errors = Vec::new();
-        let users = collect_error(&mut errors, decode_users(fields.get("users")));
+        let user_fields: &[&str] = if trojan {
+            &["password"]
+        } else {
+            &["password", "username"]
+        };
+        let users = collect_error(&mut errors, decode_users(fields.get("users"), user_fields));
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
                 NamedProxyProtocol::Socks { udp }
             } else {
                 NamedProxyProtocol::Mixed { udp }
+            }
+        } else if trojan {
+            let allow_insecure =
+                collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
+            let ws = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
+            let grpc = collect_error(
+                &mut errors,
+                decode_text(&fields, "grpc-service-name", "grpc-service-name"),
+            );
+            let extra_transport = !ws.is_empty()
+                || !grpc.is_empty()
+                || [
+                    "shadow-tls",
+                    "res-tls",
+                    "jls-config",
+                    "reality-config",
+                    "mux-option",
+                    "ss-option",
+                ]
+                .iter()
+                .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
+            NamedProxyProtocol::Trojan {
+                allow_insecure,
+                extra_transport,
             }
         } else {
             NamedProxyProtocol::Http
@@ -54,7 +94,12 @@ impl NamedProxyConfig {
             ech_key: text("ech-key"),
             ..RawTls::default()
         };
-        let listener = NamedListenerConfig::decode(index, &fields, errors, &["name"])?;
+        let required: &[&str] = if trojan {
+            &["name", "users"]
+        } else {
+            &["name"]
+        };
+        let listener = NamedListenerConfig::decode(index, &fields, errors, required)?;
         Ok(Self {
             listener,
             protocol,
@@ -64,7 +109,10 @@ impl NamedProxyConfig {
     }
 }
 
-fn decode_users(value: Option<&DynValue>) -> Result<Option<Vec<(String, String)>>, String> {
+fn decode_users(
+    value: Option<&DynValue>,
+    required: &[&str],
+) -> Result<Option<Vec<(String, String)>>, String> {
     let entries = match value {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Seq(entries)) => entries,
@@ -97,8 +145,9 @@ fn decode_users(value: Option<&DynValue>) -> Result<Option<Vec<(String, String)>
             &mut errors,
             decode_text(&fields, "password", &format!("users[{index}].password")),
         );
-        let unset: Vec<_> = ["password", "username"]
-            .into_iter()
+        let unset: Vec<_> = required
+            .iter()
+            .copied()
             .filter(|key| fields.get(key).is_none())
             .collect();
         if !unset.is_empty() {

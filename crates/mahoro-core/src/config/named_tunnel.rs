@@ -165,10 +165,18 @@ fn type_mismatch(key: &str, expected: &str, actual: Option<&DynValue>) -> String
 }
 
 pub(super) fn decode_udp(fields: &StructureDecoder<'_>) -> Result<bool, String> {
+    decode_flag(fields, "udp", true)
+}
+
+pub(super) fn decode_flag(
+    fields: &StructureDecoder<'_>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
     fields
-        .get_bool_opt("udp")
-        .map(|udp| udp.unwrap_or(true))
-        .map_err(|_| type_mismatch("udp", "bool", fields.get("udp")))
+        .get_bool_opt(key)
+        .map(|enabled| enabled.unwrap_or(default))
+        .map_err(|_| type_mismatch(key, "bool", fields.get(key)))
 }
 
 pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {

@@ -72,6 +72,7 @@
 ## Trojan UDP
 
 - [实机对照](app-cases/trojan-udp-parity.py) **5/5**，覆盖三种传输、SOCKS5 `dialer-proxy`、错误密码拒绝、IPv6、空数据报、8192 字节分片、连接计数和关闭。Trojan 与 Shadowsocks UDP-over-TCP 共用可保留半帧的流读取器。
+- 命名 Trojan 入站支持按监听器鉴权、TCP/UDP 转发、显式明文、TLS 和双向 TLS。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了用户路由、监听端口、连接计数、控制面关闭 UDP 会话后的重建，以及凭据热重载。Front Door 回退日志为空。WebSocket、gRPC、smux 和其他安全层仍待迁移。[Trojan 入站实机对照](app-cases/trojan-inbound-parity.py)
 
 ## VLESS UDP
 
@@ -217,6 +218,7 @@ python3 rust/app-cases/named-tunnel-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/http-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/http-forwarding-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-tls-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/rematch-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/reject-outbound-parity.py --front-door rust/app/target/debug/mihomo --wait-for-expiry
 python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/debug/mihomo

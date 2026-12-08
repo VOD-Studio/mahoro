@@ -1,0 +1,154 @@
+//! Authenticated TCP and UDP sessions accepted by a named Trojan listener.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_core::tunnel::Tunnel;
+use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
+use mahoro_transport::socks5::SocksAddr;
+use mahoro_transport::trojan::{self, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanUdpReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::ProxyRoute;
+use crate::socks::socks_addr_to_metadata;
+
+/// Each listener authenticates by password and records the associated username.
+pub struct TrojanUsers(HashMap<[u8; KEY_LEN], String>);
+
+impl TrojanUsers {
+    pub fn new(users: &[(String, String)]) -> Self {
+        Self(
+            users
+                .iter()
+                .map(|(name, password)| (trojan::key_from_password(password), name.clone()))
+                .collect(),
+        )
+    }
+}
+
+pub async fn handle_trojan_route<IO>(
+    mut stream: IO,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: &TrojanUsers,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut key = [0; KEY_LEN];
+    stream.read_exact(&mut key).await?;
+    let name = auth.0.get(&key).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::PermissionDenied, "invalid Trojan password")
+    })?;
+    // The reference listener consumes both delimiters without comparing their values.
+    let _delimiter = stream.read_u16().await?;
+    let command = stream.read_u8().await?;
+    if !matches!(command, CMD_TCP | CMD_UDP) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported Trojan command {command}"),
+        ));
+    }
+    let address = SocksAddr::read_async(&mut stream).await?;
+    let _delimiter = stream.read_u16().await?;
+    let mut metadata = socks_addr_to_metadata(
+        &address,
+        InboundType::Trojan,
+        peer,
+        local,
+        route.name,
+        name.clone(),
+    );
+    metadata.special_rules = route.rule.to_owned();
+    metadata.special_proxy = route.proxy.to_owned();
+    if command == CMD_TCP {
+        tunnel.handle_tcp(stream, metadata).await
+    } else {
+        metadata.network = Network::Udp;
+        metadata.host.clear();
+        relay_datagrams(stream, metadata, &tunnel).await
+    }
+}
+
+async fn relay_datagrams<IO>(stream: IO, metadata: Metadata, tunnel: &Tunnel) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
+    let send = async {
+        while let Some((source, payload)) = received.recv().await {
+            let target = SocksAddr::from_socket_addr(source);
+            trojan::write_udp_packet(&mut writer, &target, &payload).await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = send => result,
+        result = route_datagrams(TrojanUdpReader::new(reader), metadata, tunnel, replies) => result,
+    }
+}
+
+async fn route_datagrams(
+    mut reader: TrojanUdpReader<impl AsyncRead + Unpin + Send>,
+    metadata: Metadata,
+    tunnel: &Tunnel,
+    replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+) -> io::Result<()> {
+    let mut buffer = vec![0; MAX_PACKET_LEN];
+    let mut receive = async || {
+        loop {
+            let (length, address) = reader.recv_from(&mut buffer).await?;
+            let target = SocksAddr::from_socket_addr(address);
+            if tunnel.accepts_udp_target(&target) {
+                return Ok::<_, io::Error>(UdpPacket {
+                    target,
+                    payload: buffer[..length].to_vec(),
+                    resolver: tunnel.resolver().clone(),
+                    reply: (),
+                });
+            }
+        }
+    };
+    let mut pending = None;
+    loop {
+        let first = match pending.take() {
+            Some(first) => first,
+            None => receive().await?,
+        };
+        let mut session_metadata = metadata.clone();
+        session_metadata.dst_ip = first.target.to_socket_addr().map(|address| address.ip());
+        session_metadata.dst_port = first.target.port();
+        let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
+        let upload = async {
+            loop {
+                let packet = receive().await?;
+                if let Err(mpsc::error::TrySendError::Closed(packet)) = sender.try_send(packet) {
+                    return Ok::<_, io::Error>(packet);
+                }
+            }
+        };
+        let relay = tunnel.handle_udp(session_metadata, first, packets, |(), source, payload| {
+            let replies = &replies;
+            async move {
+                replies
+                    .send((source, payload))
+                    .await
+                    .map_err(io::Error::other)
+            }
+        });
+        // Closing the UDP route leaves the authenticated stream ready for its next datagram.
+        tokio::select! {
+            biased;
+            _ = relay => {}
+            packet = upload => pending = Some(packet?),
+        }
+    }
+}

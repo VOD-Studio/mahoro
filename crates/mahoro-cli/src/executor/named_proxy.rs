@@ -10,12 +10,13 @@ use std::time::Duration;
 #[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
 use mahoro_core::config::{NamedProxyConfig, NamedProxyProtocol};
-use mahoro_core::tunnel::Tunnel;
 use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
+use mahoro_inbound::trojan::{TrojanUsers, handle_trojan_route};
 use mahoro_net::auth::AuthStore;
+use mahoro_tls::ca::ClientAuthMode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -32,6 +33,27 @@ struct ActiveProxyListener {
     config: Arc<NamedProxyConfig>,
     tasks: HashMap<(u16, ListenerTransport), JoinHandle<()>>,
     tls: Option<tls::ProxyTls>,
+}
+
+#[derive(Clone)]
+enum Authentication {
+    Global,
+    Local(Arc<AuthStore>),
+    Trojan(Arc<TrojanUsers>),
+}
+
+impl Authentication {
+    fn from_config(config: &NamedProxyConfig) -> Self {
+        if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
+            Self::Trojan(Arc::new(TrojanUsers::new(
+                config.users.as_deref().unwrap_or_default(),
+            )))
+        } else if let Some(users) = &config.users {
+            Self::Local(Arc::new(AuthStore::from_credentials(users.iter().cloned())))
+        } else {
+            Self::Global
+        }
+    }
 }
 
 impl ProxyListeners {
@@ -67,7 +89,7 @@ impl ProxyListeners {
             let active = match self.entries.entry(config.listener.name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let tls = match tls::ProxyTls::load(home, &config.tls) {
+                    let tls = match load_tls(home, &config) {
                         Ok(tls) => tls,
                         Err(error) => {
                             eprintln!("Listener {} listen err: {error}", config.listener.name);
@@ -83,11 +105,7 @@ impl ProxyListeners {
             };
             active.tasks.retain(|_, task| !task.is_finished());
             let base = &active.config.listener;
-            let auth = active
-                .config
-                .users
-                .as_ref()
-                .map(|users| Arc::new(AuthStore::from_credentials(users.iter().cloned())));
+            let auth = Authentication::from_config(&active.config);
             let transports: &'static [ListenerTransport] = match active.config.protocol {
                 NamedProxyProtocol::Socks { udp: true }
                 | NamedProxyProtocol::Mixed { udp: true } => {
@@ -153,10 +171,29 @@ impl Drop for ProxyListeners {
     }
 }
 
+fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
+    let options = &config.tls;
+    if let NamedProxyProtocol::Trojan { allow_insecure, .. } = config.protocol
+        && (options.certificate.is_empty() || options.private_key.is_empty())
+    {
+        if ClientAuthMode::from_config(
+            &options.client_auth_type,
+            !options.client_auth_cert.is_empty(),
+        ) != ClientAuthMode::None
+        {
+            return Err("client-auth requires certificate".to_owned());
+        }
+        if !allow_insecure {
+            return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
+        }
+    }
+    tls::ProxyTls::load(home, options)
+}
+
 async fn serve(
     listener: TcpListener,
     config: Arc<NamedProxyConfig>,
-    users: Option<Arc<AuthStore>>,
+    auth: Authentication,
     live: watch::Receiver<Arc<Live>>,
     tls: Option<tls::Acceptor>,
 ) {
@@ -173,40 +210,28 @@ async fn serve(
             continue;
         };
         let current = live.borrow().clone();
-        let ip = peer.ip().to_canonical();
-        if users.is_none() && !current.accepts(ip) {
+        if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
             continue;
         }
         let config = config.clone();
-        let users = users.clone();
+        let auth = auth.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
-            let auth = users.as_deref().or_else(|| {
-                current
-                    .auth
-                    .as_ref()
-                    .filter(|_| !current.skip_auth.iter().any(|range| range.contains(ip)))
-            });
-            let route = route(&config);
-            let protocol = config.protocol;
-            let tunnel = current.running.tunnel.clone();
             match tls {
-                Some(tls::Acceptor::Rustls(config)) => {
-                    let acceptor = tokio_rustls::TlsAcceptor::from(config.get_inner());
+                Some(tls::Acceptor::Rustls(tls_config)) => {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ =
-                            handle_proxy(stream, protocol, peer, local, route, auth, tunnel).await;
+                        let _ = handle_proxy(stream, peer, local, &config, &auth, &current).await;
                     }
                 }
                 #[cfg(feature = "controller-ech")]
                 Some(tls::Acceptor::Ech(acceptor)) => {
                     if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                        let _ =
-                            handle_proxy(stream, protocol, peer, local, route, auth, tunnel).await;
+                        let _ = handle_proxy(stream, peer, local, &config, &auth, &current).await;
                     }
                 }
                 None => {
-                    let _ = handle_proxy(stream, protocol, peer, local, route, auth, tunnel).await;
+                    let _ = handle_proxy(stream, peer, local, &config, &auth, &current).await;
                 }
             }
         });
@@ -224,17 +249,31 @@ fn route(config: &NamedProxyConfig) -> ProxyRoute<'_> {
 
 async fn handle_proxy<IO>(
     stream: IO,
-    protocol: NamedProxyProtocol,
     peer: SocketAddr,
     local: SocketAddr,
-    route: ProxyRoute<'_>,
-    auth: Option<&AuthStore>,
-    tunnel: Arc<Tunnel>,
+    config: &NamedProxyConfig,
+    auth: &Authentication,
+    current: &Live,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match protocol {
+    let route = route(config);
+    let tunnel = current.running.tunnel.clone();
+    let auth = match auth {
+        Authentication::Trojan(users) => {
+            return handle_trojan_route(stream, peer, local, route, users, tunnel).await;
+        }
+        Authentication::Local(users) => Some(users.as_ref()),
+        Authentication::Global => {
+            let ip = peer.ip().to_canonical();
+            current
+                .auth
+                .as_ref()
+                .filter(|_| !current.skip_auth.iter().any(|range| range.contains(ip)))
+        }
+    };
+    match config.protocol {
         NamedProxyProtocol::Http => {
             handle_http_route(stream, peer, local, route, auth, tunnel).await
         }
@@ -244,5 +283,6 @@ where
         NamedProxyProtocol::Mixed { .. } => {
             handle_mixed_route(stream, peer, local, route, auth, tunnel).await
         }
+        NamedProxyProtocol::Trojan { .. } => unreachable!(),
     }
 }

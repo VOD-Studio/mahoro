@@ -10,8 +10,8 @@ use mahoro_common::constant::LogLevel;
 use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig, RawConfig, TunnelConfig,
-    ValidatedConfig, parse_and_validate, split_tunnel_address,
+    NamedProxyProtocol, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig, RawConfig,
+    TunnelConfig, ValidatedConfig, parse_and_validate, split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
@@ -1379,10 +1379,21 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
+    }
+    if config.named_proxy.iter().any(|proxy| {
+        matches!(
+            proxy.protocol,
+            NamedProxyProtocol::Trojan {
+                extra_transport: true,
+                ..
+            }
+        )
+    }) {
+        return Err("requested Trojan inbound transport is unavailable".to_owned());
     }
     if !cfg!(feature = "controller-ech")
         && config.named_proxy.iter().any(|proxy| {

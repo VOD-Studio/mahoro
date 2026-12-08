@@ -780,7 +780,9 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     .listener
                     .name
             }
-            Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed") => {
+            Some(DynValue::String(kind))
+                if matches!(kind.as_str(), "http" | "socks" | "mixed" | "trojan") =>
+            {
                 named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
                 &named_proxy
                     .last()
