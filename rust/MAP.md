@@ -60,7 +60,7 @@
 | 0 | `common/yaml/` | 10 | 95 | 2 (0) | native-rust + app-replay | open |
 | 0 | `component/age/` | 224 | 62 | 9 (2) | cgo-unit + wire | done (wired into front door, 20/20 replay) |
 | 0 | `component/cidr/` | 136 | 59 | 2 (0) | native-rust + app-replay | done (verified vs mihomo MRSv1 wire) |
-| 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | open |
+| 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | done (Full/Substr/Domain/Regex + MatcherGroup) |
 | 0 | `component/wildcard/` | 58 | 100 | 1 (1) | cgo-unit + wire | done (gate pass, 272/272 exact) |
 | 0 | `constant/features/` | 86 | 83 | 1 (1) | cgo-unit + wire | open |
 | 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | open |
@@ -83,7 +83,7 @@
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | open |
 | 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | open |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | open |
-| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | open |
+| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (MRSv1 codec + DumpMrs done & wired; dynamic HTTP fetcher in Phase 2) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | open |
 | 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | open |
 

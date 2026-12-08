@@ -2,6 +2,7 @@
 
 pub mod cidr;
 pub mod mrs;
+pub mod strmatcher;
 pub mod trie;
 pub mod wildcard;
 
