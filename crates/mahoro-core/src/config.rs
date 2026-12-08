@@ -5,11 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, TunnelMode};
-use mahoro_common::structure::DynValue;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::yaml;
 use mahoro_crypto::age;
 use mahoro_rules::cidr::IpPrefix;
@@ -29,6 +31,8 @@ pub enum ConfigError {
     Yaml(yaml::ReadError),
     /// Semantic rule/adapter/CIDR validation error.
     Validation(String),
+    /// Validation error that can be returned directly by the compatibility CLI.
+    ReferenceDiagnostic(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -36,7 +40,7 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Decrypt(e) => write!(f, "decrypt config error: {e}"),
             Self::Yaml(e) => e.fmt(f),
-            Self::Validation(e) => f.write_str(e),
+            Self::Validation(e) | Self::ReferenceDiagnostic(e) => f.write_str(e),
         }
     }
 }
@@ -44,10 +48,12 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl ConfigError {
-    /// Returns a syntax diagnostic ready for a reference-compatible entry point.
-    pub fn yaml_syntax_diagnostic(&self) -> Option<&str> {
+    /// Returns a diagnostic ready for a reference-compatible entry point.
+    pub fn compatibility_diagnostic(&self) -> Option<&str> {
         match self {
-            Self::Yaml(yaml::ReadError::Syntax(message)) => Some(message),
+            Self::Yaml(yaml::ReadError::Syntax(message)) | Self::ReferenceDiagnostic(message) => {
+                Some(message)
+            }
             _ => None,
         }
     }
@@ -224,6 +230,120 @@ pub struct TunnelConfig {
     pub address: String,
     pub target: String,
     pub proxy: String,
+}
+
+/// A fixed-target listener declared under `listeners:`.
+#[derive(Debug)]
+pub struct NamedTunnelConfig {
+    pub name: String,
+    pub listen: String,
+    pub ports: Vec<RangeInclusive<u16>>,
+    pub network: Vec<String>,
+    pub target: String,
+    pub proxy: String,
+    pub rule: String,
+    pub routing_mark: i32,
+}
+
+impl NamedTunnelConfig {
+    fn parse(index: usize, mapping: &IndexMap<String, DynValue>) -> Result<Self, ConfigError> {
+        let fields = StructureDecoder::new_proxy_or_inbound(mapping);
+        let invalid =
+            |error| ConfigError::ReferenceDiagnostic(format!("listener {index}: {error}"));
+        let structure_error = |error: mahoro_common::structure::StructureError| {
+            ConfigError::Validation(format!("listener {index}: {error}"))
+        };
+        let unset: Vec<_> = ["name", "network", "target"]
+            .into_iter()
+            .filter(|key| fields.get(key).is_none())
+            .collect();
+        if !unset.is_empty() {
+            return Err(invalid(format!(
+                "'' has unset fields: {}",
+                unset.join(", ")
+            )));
+        }
+        if !matches!(
+            fields.get("network"),
+            Some(DynValue::Seq(_) | DynValue::Null)
+        ) {
+            return Err(invalid("'network' is not a slice".to_owned()));
+        }
+        let string = |key| {
+            fields
+                .get_string_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(structure_error)
+        };
+        let mut listen = string("listen")?;
+        if listen.is_empty() {
+            listen = "0.0.0.0".to_owned();
+        }
+        let valid_ip = listen.parse::<IpAddr>().is_ok()
+            || listen
+                .split_once('%')
+                .is_some_and(|(ip, zone)| !zone.is_empty() && ip.parse::<Ipv6Addr>().is_ok());
+        if !valid_ip {
+            let message = format!("ParseAddr({listen:?}): unable to parse IP");
+            if listen.contains([':', '.']) {
+                return Err(ConfigError::Validation(format!(
+                    "listener {index}: {message}"
+                )));
+            }
+            return Err(invalid(message));
+        }
+        Ok(Self {
+            name: string("name")?,
+            listen,
+            ports: named_listener_ports(&string("port")?).map_err(invalid)?,
+            network: fields
+                .get_string_slice_opt("network")
+                .map_err(structure_error)?
+                .unwrap_or_default(),
+            target: string("target")?,
+            proxy: string("proxy")?,
+            rule: string("rule")?,
+            routing_mark: fields
+                .get_i64_opt("routing-mark")
+                .map_err(structure_error)?
+                .unwrap_or_default() as i32,
+        })
+    }
+}
+
+fn named_listener_ports(raw: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
+    let raw = raw.trim();
+    let list: Vec<_> = raw.split([',', '/']).collect();
+    if list.len() > 28 {
+        return Err(
+            "intRanges error, too many ranges to use, maximum support 28 ranges".to_owned(),
+        );
+    }
+    let mut ports = Vec::new();
+    if raw != "*" {
+        for range in list.into_iter().filter(|range| !range.is_empty()) {
+            let segment = range.trim();
+            let parse = |port: &str| {
+                port.trim_matches(['[', ' ', ']'])
+                    .parse::<u64>()
+                    .map(|port| port as u16)
+                    .map_err(|_| format!("invalid range: {segment}"))
+            };
+            let (start, end) = if segment.is_empty() {
+                (0, 0)
+            } else if let Some((start, end)) = segment.split_once('-') {
+                (parse(start)?, parse(end)?)
+            } else {
+                let port = parse(segment)?;
+                (port, port)
+            };
+            ports.push(start.min(end)..=start.max(end));
+        }
+    }
+    if ports.is_empty() {
+        ports.push(0..=0);
+    }
+    Ok(ports)
 }
 
 impl RawTunnel {
@@ -682,6 +802,8 @@ pub struct ValidatedConfig {
     pub sub_rules: Arc<HashMap<String, Vec<RuleRef>>>,
     /// Parsed fixed-target port forwards.
     pub tunnels: Vec<TunnelConfig>,
+    /// Named fixed-target listeners.
+    pub named_tunnels: Vec<NamedTunnelConfig>,
 }
 
 impl ValidatedConfig {
@@ -710,6 +832,28 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         .iter()
         .map(RawTunnel::parse)
         .collect::<Result<Vec<_>, _>>()?;
+    let mut named_tunnels = Vec::new();
+    let mut listener_names = HashSet::new();
+    for (index, map) in raw.listeners.iter().enumerate() {
+        match map.get("type") {
+            Some(DynValue::String(kind)) if kind == "tunnel" => {
+                let listener = NamedTunnelConfig::parse(index, map)?;
+                if !listener_names.insert(listener.name.clone()) {
+                    return Err(ConfigError::ReferenceDiagnostic(format!(
+                        "listener {} is the duplicate name",
+                        listener.name
+                    )));
+                }
+                named_tunnels.push(listener);
+            }
+            Some(DynValue::String(_)) => {}
+            _ => {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "listener {index}: missing type"
+                )));
+            }
+        }
+    }
 
     // Validate DNS fake-ip-range CIDR if DNS is enabled.
     if raw.dns.enable && !raw.dns.fake_ip_range.is_empty() {
@@ -746,15 +890,29 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
     // Compile sub-rules first so top-level SUB-RULE entries can reference them.
     let mut sub_map: HashMap<String, Vec<RuleRef>> = HashMap::new();
     for (name, lines) in &raw.sub_rules {
+        if name.is_empty() {
+            return Err(ConfigError::ReferenceDiagnostic(
+                "sub-rule name is empty".to_owned(),
+            ));
+        }
         let mut parsed_chain = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
             let rule = parse_rule_line(line, None)
                 .map_err(|e| ConfigError::Validation(format!("sub-rule [{name}] {line}: {e}")))?;
+            let target = rule.adapter();
+            if rule.rule_type() == mahoro_common::constant::RuleType::SubRules
+                && !raw.sub_rules.contains_key(target)
+            {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "sub-rules[{name}][{index}] [{line}] error: sub-rule [{target}] not found"
+                )));
+            }
             check_rule_providers(&rule, name, index, line)?;
             parsed_chain.push(rule);
         }
         sub_map.insert(name.clone(), parsed_chain);
     }
+    validate_sub_rule_references(&sub_map)?;
     let sub_rules = Arc::new(sub_map);
 
     // Compile & validate top-level rules.
@@ -794,7 +952,50 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         rules,
         sub_rules,
         tunnels,
+        named_tunnels,
     })
+}
+
+fn validate_sub_rule_references(chains: &HashMap<String, Vec<RuleRef>>) -> Result<(), ConfigError> {
+    fn visit<'a>(
+        name: &'a str,
+        chains: &'a HashMap<String, Vec<RuleRef>>,
+        visiting: &mut Vec<&'a str>,
+        complete: &mut HashSet<&'a str>,
+    ) -> Result<(), ConfigError> {
+        if complete.contains(name) {
+            return Ok(());
+        }
+        visiting.push(name);
+        for (index, rule) in chains[name].iter().enumerate() {
+            if rule.rule_type() != mahoro_common::constant::RuleType::SubRules {
+                continue;
+            }
+            let target = rule.adapter();
+            if !chains.contains_key(target) {
+                return Err(ConfigError::Validation(format!(
+                    "sub-rule[{index}:{name}] error: [{target}] not found"
+                )));
+            }
+            if visiting.contains(&target) {
+                visiting.push(target);
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "sub-rule error: circular references [{}]",
+                    visiting.join("->")
+                )));
+            }
+            visit(target, chains, visiting, complete)?;
+        }
+        visiting.pop();
+        complete.insert(name);
+        Ok(())
+    }
+    let mut visiting = Vec::new();
+    let mut complete = HashSet::new();
+    for name in chains.keys() {
+        visit(name, chains, &mut visiting, &mut complete)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

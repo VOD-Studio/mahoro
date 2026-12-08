@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Check named tunnel listeners, inbound routing metadata and reload against mihomo."""
+
+import argparse
+from contextlib import ExitStack
+from functools import partial
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import tempfile
+
+
+tunnel = runpy.run_path(str(Path(__file__).with_name("tunnel-inbound-parity.py")))
+LOOPBACK = tunnel["LOOPBACK"]
+daemon, free_ports, request, serving, check_config = (
+    tunnel[name] for name in ("daemon", "free_ports", "request", "serving", "check_config")
+)
+connection, tcp_echo, udp_echo, closed = (
+    tunnel[name] for name in ("connection", "tcp_echo", "udp_echo", "closed")
+)
+
+
+def adjacent_ports():
+    while True:
+        with socket.create_server((LOOPBACK, 0)) as first:
+            port = first.getsockname()[1]
+            if port == 65535:
+                continue
+            try:
+                with socket.create_server((LOOPBACK, port + 1)):
+                    return port, port + 1
+            except OSError:
+                continue
+
+
+def expect_route(ctl, stream, network, name, port, chains, rule=None, *, forced_rule="", proxy=""):
+    state = connection(ctl, stream, network)
+    assert state["metadata"]["inboundName"] == name, state
+    assert state["metadata"]["inboundPort"] == str(port), state
+    assert state["metadata"]["specialRules"] == forced_rule, state
+    assert state["metadata"]["specialProxy"] == proxy, state
+    assert state["chains"] == chains, state
+    if rule is not None:
+        assert (state["rule"], state["rulePayload"]) == rule, state
+
+
+def exercise(binary, tcp, udp, env=None):
+    check = partial(check_config, binary, env=env)
+    ctl, mixed, sub_tcp, sub_udp, pinned, retry = free_ports(6)
+    first, second = adjacent_ports()
+    occupied = socket.create_server((LOOPBACK, 0))
+    blocked = occupied.getsockname()[1]
+    tcp1, tcp2 = (peer.server_address[1] for peer in tcp)
+    udp_port = udp.server_address[1]
+    base = f"""
+mixed-port: {mixed}
+log-level: warning
+mode: rule
+find-process-mode: off
+authentication: ["user:password"]
+lan-disallowed-ips: [127.0.0.1/32]
+proxy-groups:
+  - {{name: Pick, type: select, proxies: [DIRECT]}}
+rules:
+  - IN-NAME,Named,Pick
+  - MATCH,REJECT
+sub-rules:
+  selected:
+    - SUB-RULE,(NETWORK,TCP),tcp-inner
+    - MATCH,Pick
+  tcp-inner:
+    - IN-NAME,Sub,DIRECT
+"""
+    def config(target):
+        return base + f"""
+listeners:
+  - name: Named
+    type: tunnel
+    listen: {LOOPBACK}
+    port: "{second}-{first}"
+    network: [tcp]
+    target: "{LOOPBACK}:{target}"
+    rule: unrecognized-chain
+  - name: Sub
+    type: tunnel
+    listen: {LOOPBACK}
+    port: {sub_tcp}
+    network: [tcp]
+    target: "{LOOPBACK}:{tcp1}"
+    rule: selected
+  - name: SubUDP
+    type: tunnel
+    listen: {LOOPBACK}
+    port: {sub_udp}
+    network: [udp]
+    target: "{LOOPBACK}:{udp_port}"
+    rule: selected
+  - name: Pinned
+    type: tunnel
+    listen: {LOOPBACK}
+    port: {pinned}
+    network: [unused, tcp]
+    target: "{LOOPBACK}:{tcp1}"
+    proxy: Pick
+    rule: selected
+    routing-mark: 0
+  - name: Retry
+    type: tunnel
+    listen: {LOOPBACK}
+    port: "{blocked}/{retry}"
+    network: [tcp]
+    target: "{LOOPBACK}:{tcp1}"
+    proxy: DIRECT
+"""
+
+    with occupied, daemon(binary, config(tcp1), ctl, mixed, env=env) as home, ExitStack() as clients:
+        closed(retry)
+        for port in (first, second):
+            stream = clients.enter_context(socket.create_connection((LOOPBACK, port), timeout=3))
+            tcp_echo(stream, b"A", b"inbound name")
+            expect_route(ctl, stream, "tcp", "Named", port, ["DIRECT", "Pick"],
+                         ("InName", "Named"), forced_rule="unrecognized-chain")
+
+        named_stream = stream
+        with socket.create_connection((LOOPBACK, sub_tcp), timeout=3) as stream:
+            tcp_echo(stream, b"A", b"nested sub-rule")
+            expect_route(ctl, stream, "tcp", "Sub", sub_tcp, ["DIRECT"],
+                         ("SubRules", "(NETWORK,TCP)"), forced_rule="selected")
+        with socket.create_connection((LOOPBACK, pinned), timeout=3) as stream:
+            tcp_echo(stream, b"A", b"outbound override")
+            expect_route(ctl, stream, "tcp", "Pinned", pinned, ["DIRECT", "Pick"],
+                         ("", ""), forced_rule="selected", proxy="Pick")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(3)
+            udp_echo(client, sub_udp, b"A", b"UDP sub-rule")
+            expect_route(ctl, client, "udp", "SubUDP", sub_udp, ["DIRECT", "Pick"],
+                         ("Match", ""), forced_rule="selected")
+
+        check(home, config(tcp1))
+        miss = "{type: tunnel, network: [], target: '127.0.0.1:1'}"
+        loose = "{type: tunnel, name: Loose, network: [], target: malformed, proxy: no-proxy}"
+        check(home, base + f"\nlisteners: [{loose}]\n")
+        for listeners, expected in (
+            ("[{}]", "listener 0: missing type"),
+            (f"[{miss}]", "has unset fields: name"),
+            (f"[{loose}, {loose}]", "listener Loose is the duplicate name"),
+            (f"[{loose.replace('[]', 'tcp')}]", "'network' is not a slice"),
+            (f"[{loose.replace('Loose', 'Loose, port: 1-bad')}]", "invalid range: 1-bad"),
+            (f"[{loose.replace('Loose', 'Loose, listen: localhost')}]", "unable to parse IP"),
+        ):
+            check(home, base + f"\nlisteners: {listeners}\n", expected)
+
+        cycle = base.replace("IN-NAME,Sub,DIRECT", "SUB-RULE,(NETWORK,TCP),selected")
+        check(home, cycle, "sub-rule error: circular references")
+        missing = base.replace("),tcp-inner", "),no-chain")
+        check(home, missing, "sub-rule [no-chain] not found")
+
+        failed = request(ctl, "PUT", "/configs", {"payload": config(tcp1) + "  - {}\n"})
+        assert failed[0] == 400 and "listener 5: missing type" in failed[2]["message"], failed
+        tcp_echo(named_stream, b"A", b"after failed reload")
+
+        occupied.close()
+        reloaded = request(ctl, "PUT", "/configs", {"payload": config(tcp2)})
+        assert reloaded[0] == 204, reloaded
+        tcp_echo(named_stream, b"A", b"established relay")
+        with socket.create_connection((LOOPBACK, second), timeout=3) as stream:
+            tcp_echo(stream, b"B", b"reloaded target")
+        for port in (blocked, retry):
+            with socket.create_connection((LOOPBACK, port), timeout=3) as stream:
+                tcp_echo(stream, b"A", b"retried binding")
+
+        removed = request(ctl, "PUT", "/configs", {"payload": base})
+        assert removed[0] == 204, removed
+        for port in (first, second, sub_tcp, pinned, blocked, retry):
+            closed(port)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind((LOOPBACK, sub_udp))
+    print(f"{binary}: named tunnel listener validation, TCP/UDP, routing and reload passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door")
+    args = parser.parse_args()
+    with ExitStack() as stack:
+        tcp = [
+            socketserver.ThreadingTCPServer((LOOPBACK, 0), tunnel["TcpEcho"])
+            for _ in range(2)
+        ]
+        udp = socketserver.ThreadingUDPServer((LOOPBACK, 0), tunnel["UdpEcho"])
+        udp.tag = b"A"
+        stack.enter_context(serving(udp))
+        for server, tag in zip(tcp, (b"A", b"B")):
+            server.tag = tag
+            stack.enter_context(serving(server))
+        exercise(args.original, tcp, udp)
+        exercise(args.build, tcp, udp)
+        if args.front_door:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-named-tunnel-"))
+            fallback = Path(directory, "fallback.jsonl")
+            exercise(args.front_door, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+
+
+if __name__ == "__main__":
+    main()

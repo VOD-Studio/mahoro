@@ -85,6 +85,7 @@ pub struct Tunnel {
     mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
+    sub_rules: SubRulesMap,
     geo: Option<Arc<GeoRuntime>>,
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
@@ -131,6 +132,7 @@ impl Tunnel {
             rules: RwLock::new(Vec::new()),
             geo: None,
             rule_providers: RuleProviders::new(),
+            sub_rules: SubRulesMap::default(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
             provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
@@ -355,6 +357,7 @@ impl Tunnel {
         tunnel.geo = Some(geo.clone());
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.rule_providers = rule_providers;
+        tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
 
         // Parse proxies and proxy-groups
@@ -879,52 +882,69 @@ impl Tunnel {
                 }
             }
             TunnelMode::Rule => {
-                let rules_snapshot: Vec<Arc<RuleWrapper>> =
-                    self.rules.read().map(|g| g.clone()).unwrap_or_default();
-
-                let mut resolution = None;
-                for rw in &rules_snapshot {
-                    if rw.is_disabled() {
-                        continue;
-                    }
-                    let rule = rw.unwrap_inner();
-                    let (mut matched, mut adapter_name, resolve) =
-                        self.evaluate_rule(rule, metadata, resolution);
-                    if resolve {
-                        let ip = self
-                            .resolver
-                            .resolve_real_ip(&metadata.host)
-                            .await
-                            .ok()
-                            .and_then(|result| result.ips.first().copied());
-                        resolution = Some(ip);
-                        (matched, adapter_name, _) = self.evaluate_rule(rule, metadata, resolution);
-                    }
-                    rw.record_match(matched);
-                    if !matched {
-                        continue;
-                    }
-                    if let Some(adapter) = self.get_proxy(&adapter_name) {
-                        if adapter.proxy_type() == ProxyType::Pass
-                            || (metadata.network == Network::Udp && !adapter.support_udp())
-                        {
-                            continue;
-                        }
-                        return MatchOutcome {
-                            adapter,
-                            rule_name: rw.rule_type().as_str().to_string(),
-                            rule_payload: rw.payload().to_string(),
-                        };
-                    }
-                }
-
-                MatchOutcome {
+                let matched = if let Some(rules) = self.sub_rules.get(&metadata.special_rules) {
+                    self.match_rule_list(metadata, rules.iter().map(|rule| (rule, None)))
+                        .await
+                } else {
+                    let rules = self
+                        .rules
+                        .read()
+                        .map(|rules| rules.clone())
+                        .unwrap_or_default();
+                    self.match_rule_list(
+                        metadata,
+                        rules
+                            .iter()
+                            .filter(|rule| !rule.is_disabled())
+                            .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
+                    )
+                    .await
+                };
+                matched.unwrap_or_else(|| MatchOutcome {
                     adapter: direct,
                     rule_name: String::new(),
                     rule_payload: String::new(),
-                }
+                })
             }
         }
+    }
+
+    async fn match_rule_list<'a>(
+        &self,
+        metadata: &mut Metadata,
+        rules: impl Iterator<Item = (&'a RuleRef, Option<&'a RuleWrapper>)>,
+    ) -> Option<MatchOutcome> {
+        let mut resolution = None;
+        for (rule, wrapper) in rules {
+            let (mut matched, mut adapter_name, resolve) =
+                self.evaluate_rule(rule, metadata, resolution);
+            if resolve {
+                let ip = self
+                    .resolver
+                    .resolve_real_ip(&metadata.host)
+                    .await
+                    .ok()
+                    .and_then(|result| result.ips.first().copied());
+                resolution = Some(ip);
+                (matched, adapter_name, _) = self.evaluate_rule(rule, metadata, resolution);
+            }
+            if let Some(wrapper) = wrapper {
+                wrapper.record_match(matched);
+            }
+            if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
+                if adapter.proxy_type() == ProxyType::Pass
+                    || (metadata.network == Network::Udp && !adapter.support_udp())
+                {
+                    continue;
+                }
+                return Some(MatchOutcome {
+                    adapter,
+                    rule_name: rule.rule_type().as_str().to_string(),
+                    rule_payload: rule.payload().to_string(),
+                });
+            }
+        }
+        None
     }
 
     pub(crate) fn apply_dns_mapping(resolver: &DnsResolver, metadata: &mut Metadata) {
@@ -991,6 +1011,7 @@ impl Tunnel {
                     .is_some_and(|geo| geo.asns.matches(asn, metadata, source))
             }),
             find_process: None,
+            sub_rules: Some(&self.sub_rules),
         };
         let (matched, adapter) = rule.matches(metadata, &mut helper);
         (matched, adapter, requested_resolution)

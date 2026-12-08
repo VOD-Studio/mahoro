@@ -9,6 +9,8 @@ pub mod parser;
 
 use std::fmt;
 use std::sync::Arc;
+
+use self::logic::SubRulesMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mahoro_common::constant::RuleType;
@@ -59,6 +61,8 @@ pub struct RuleMatchHelper<'a> {
     pub match_geoip: Option<&'a GeoIpMatcher<'a>>,
     /// Looks up a source or destination ASN and fills its metadata.
     pub match_asn: Option<&'a AsnMatcher<'a>>,
+    /// The configured chains available for nested SUB-RULE dispatch.
+    pub sub_rules: Option<&'a SubRulesMap>,
 }
 
 /// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).

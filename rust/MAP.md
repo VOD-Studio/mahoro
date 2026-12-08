@@ -125,7 +125,7 @@
 | 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | in_progress (cipher selection and key derivation for supported methods, further AEAD and stream methods pending) |
 | 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | open |
 | 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | done (VLESS v0 1-RTT stream, protobuf Addons, UDP framing in mahoro-transport::vless) |
-| 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
+| 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | in_progress (named tunnel metadata and proxy and rule overrides verified) |
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots, custom PEM/DER CA, SHA-256 fingerprint pin and default RSA controller certificate) |
 | 6 | `component/ech/` | 194 | 35 | 3 (1) | native-rust + app-replay | in_progress (ECH key generation, PEM key bundles and independent file rotation verified with Linux `controller-ech`. Default backend integration pending.) |
@@ -139,7 +139,7 @@
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and SOCKS5 UDP associations verified with inner tracking, connected UDP dialing used by WireGuard pending) |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
-| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | in_progress (top-level `tunnels:` TCP and UDP, proxy overrides, source NAT and reload verified; named listener wrapper and socket options pending) |
+| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | in_progress (top-level and named TCP/UDP forwards, port ranges, proxy and rule overrides, source NAT and reload verified; service names and global socket options pending) |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
 | 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | open |
 | 7 | `transport/xhttp/` | 2457 | 0 | 17 (2) | cgo-eligible | open |
@@ -162,7 +162,7 @@
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API, TCP dialer-proxy and SOCKS5 UDP provider snapshots; remaining schemes and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | in_progress (TCP and UDP delegation, nested groups, GLOBAL and disable-udp verified, exact LoadBalance strategies pending) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
-| 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
+| 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | in_progress (named tunnel lifecycle verified) |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
 | 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, default server certificates, certificate rotation, SIGHUP rebinding, rule and proxy providers, external DoH, restart, core upgrade, UI and geodata routes verified. Server ECH verified on Linux with `controller-ech`. Native Windows pipe verification and default-backend ECH pending.) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup, CLI overrides and SIGHUP controller recreation verified. Full service lifecycle pending.) |

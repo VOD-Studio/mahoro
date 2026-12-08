@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from http.server import ThreadingHTTPServer
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -33,12 +34,12 @@ def expect_dns(port, name, code, *, ready=False):
     assert dns["decode"](query(port, wire), wire) == (0x8500 | code, [], []), name
 
 
-def check_config(binary, home, config, error=None):
+def check_config(binary, home, config, error=None, *, env=None):
     path = home / "validate.yaml"
     path.write_text(config)
     result = subprocess.run(
         [binary, "-d", str(home), "-f", str(path), "-t"],
-        capture_output=True, text=True, timeout=10,
+        capture_output=True, text=True, timeout=10, env={**os.environ, **(env or {})},
     )
     assert result.returncode == (1 if error else 0), result
     diagnostic = result.stdout + result.stderr

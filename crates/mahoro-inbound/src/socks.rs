@@ -117,6 +117,7 @@ impl SocksUdpSessions {
                 inbound_type: InboundType::Socks5,
                 name,
                 proxy: String::new(),
+                rule: String::new(),
                 tunnel,
                 reply_format: UdpReplyFormat::Socks5,
             })

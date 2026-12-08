@@ -26,6 +26,7 @@ pub(crate) struct UdpIngress<'a> {
     pub inbound_type: InboundType,
     pub name: String,
     pub proxy: String,
+    pub rule: String,
     pub tunnel: Arc<Tunnel>,
     pub reply_format: UdpReplyFormat,
 }
@@ -102,6 +103,7 @@ impl UdpSessions {
             );
             metadata.network = Network::Udp;
             metadata.special_proxy = ingress.proxy;
+            metadata.special_rules = ingress.rule;
             let (sender, packets) = mpsc::channel(128);
             senders.insert(source, sender);
             drop(senders);

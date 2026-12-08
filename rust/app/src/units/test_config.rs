@@ -150,7 +150,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     let mut validated = match parse_and_validate(&config_bytes) {
         Ok(config) => Some(config),
         Err(error) => {
-            if let Some(message) = error.yaml_syntax_diagnostic() {
+            if let Some(message) = error.compatibility_diagnostic() {
                 return Some(report_failure(message, failure_path));
             }
             None

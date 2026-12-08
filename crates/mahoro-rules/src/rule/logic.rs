@@ -101,7 +101,7 @@ impl Rule for LogicRule {
         match self.rule_type {
             RuleType::SubRules => {
                 if self.rules[0].matches(metadata, helper).0
-                    && let Some(ref map) = self.sub_rules
+                    && let Some(map) = self.sub_rules.as_ref().or(helper.sub_rules)
                 {
                     return match_sub_rules(metadata, &self.adapter, map, helper);
                 }

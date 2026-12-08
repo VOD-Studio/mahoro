@@ -15,11 +15,19 @@ use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
 #[derive(Debug)]
 pub struct ForwardTarget {
     address: SocksAddr,
-    proxy: String,
+    route: TunnelRoute,
+}
+
+/// Optional routing and metadata supplied by a fixed-target listener.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct TunnelRoute {
+    pub name: Option<String>,
+    pub proxy: String,
+    pub rule: String,
 }
 
 impl ForwardTarget {
-    pub fn new(host: &str, port: u16, proxy: String) -> Option<Self> {
+    pub fn new(host: &str, port: u16, route: TunnelRoute) -> Option<Self> {
         if host.len() > u8::MAX as usize {
             return None;
         }
@@ -27,7 +35,7 @@ impl ForwardTarget {
         if let SocksAddr::Domain(host, _) = &mut address {
             host.truncate(host.trim_end_matches('.').len());
         }
-        Some(Self { address, proxy })
+        Some(Self { address, route })
     }
 
     fn metadata(&self, peer: SocketAddr, local: SocketAddr) -> Metadata {
@@ -36,10 +44,11 @@ impl ForwardTarget {
             InboundType::Tunnel,
             peer,
             local,
-            "",
+            self.route.name.as_deref().unwrap_or_default(),
             String::new(),
         );
-        metadata.special_proxy.clone_from(&self.proxy);
+        metadata.special_proxy.clone_from(&self.route.proxy);
+        metadata.special_rules.clone_from(&self.route.rule);
         metadata
     }
 }
@@ -74,8 +83,9 @@ pub async fn serve_udp(
                 target: target.address.clone(),
                 payload,
                 inbound_type: InboundType::Tunnel,
-                name: String::new(),
-                proxy: target.proxy.clone(),
+                name: target.route.name.clone().unwrap_or_default(),
+                proxy: target.route.proxy.clone(),
+                rule: target.route.rule.clone(),
                 tunnel: current_tunnel(),
                 reply_format: UdpReplyFormat::Raw,
             })

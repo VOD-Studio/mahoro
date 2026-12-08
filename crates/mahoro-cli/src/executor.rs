@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use mahoro_api::{ConfigChange, ConfigRuntime, Controller, RunningConfig};
 use mahoro_common::constant::LogLevel;
+use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    RawConfig, TunnelConfig, ValidatedConfig, parse_and_validate, split_tunnel_address,
+    NamedTunnelConfig, RawConfig, TunnelConfig, ValidatedConfig, parse_and_validate,
+    split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
@@ -18,7 +20,7 @@ use mahoro_dns::server;
 use mahoro_inbound::http::handle_http_conn;
 use mahoro_inbound::mixed::handle_mixed_conn;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_conn};
-use mahoro_inbound::tunnel::{self as tunnel_inbound, ForwardTarget};
+use mahoro_inbound::tunnel::{self as tunnel_inbound, ForwardTarget, TunnelRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
@@ -315,7 +317,8 @@ struct TunnelBinding {
     transport: ListenerTransport,
     address: String,
     target: String,
-    proxy: String,
+    route: TunnelRoute,
+    routing_mark: i32,
 }
 
 impl TunnelBinding {
@@ -350,16 +353,55 @@ impl TunnelBinding {
                 }
             },
         };
-        BoundListener::bind(ListenerKey {
+        let key = ListenerKey {
             address,
             transport: self.transport,
-        })
+        };
+        BoundListener::bind_with_mark(key, self.routing_mark)
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
         let (host, port) = split_tunnel_address(&self.target)?;
-        ForwardTarget::new(host, port.parse().ok()?, self.proxy.clone())
+        ForwardTarget::new(host, port.parse().ok()?, self.route.clone())
     }
+}
+
+fn named_tunnel_bindings(listener: NamedTunnelConfig) -> impl Iterator<Item = TunnelBinding> {
+    let types: Vec<_> = listener
+        .network
+        .iter()
+        .filter_map(|network| match network.as_str() {
+            "tcp" => Some(ListenerTransport::Tcp),
+            "udp" => Some(ListenerTransport::Udp),
+            network => {
+                eprintln!("unknown network type: {network}, passed");
+                None
+            }
+        })
+        .collect();
+    let route = TunnelRoute {
+        name: Some(listener.name),
+        proxy: listener.proxy,
+        rule: listener.rule,
+    };
+    let host = if listener.listen.contains(':') {
+        format!("[{}]", listener.listen)
+    } else {
+        listener.listen
+    };
+    listener.ports.into_iter().flatten().flat_map(move |port| {
+        let address = format!("{host}:{port}");
+        types
+            .iter()
+            .map(|&transport| TunnelBinding {
+                transport,
+                address: address.clone(),
+                target: listener.target.clone(),
+                route: route.clone(),
+                routing_mark: listener.routing_mark,
+            })
+            .collect::<Vec<_>>()
+    })
 }
 
 #[derive(Default)]
@@ -371,11 +413,17 @@ impl TunnelListeners {
     async fn update(
         &mut self,
         tunnels: Vec<TunnelConfig>,
+        named: Vec<NamedTunnelConfig>,
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) {
         let mut desired = HashSet::new();
         let mut ordered = Vec::new();
+        for binding in named.into_iter().flat_map(named_tunnel_bindings) {
+            if desired.insert(binding.clone()) {
+                ordered.push(binding);
+            }
+        }
         for tunnel in tunnels {
             for network in tunnel.network {
                 let binding = TunnelBinding {
@@ -386,7 +434,11 @@ impl TunnelListeners {
                     },
                     address: tunnel.address.clone(),
                     target: tunnel.target.clone(),
-                    proxy: tunnel.proxy.clone(),
+                    route: TunnelRoute {
+                        proxy: tunnel.proxy.clone(),
+                        ..TunnelRoute::default()
+                    },
+                    routing_mark: 0,
                 };
                 if desired.insert(binding.clone()) {
                     ordered.push(binding);
@@ -404,21 +456,34 @@ impl TunnelListeners {
         for task in retired {
             let _ = task.await;
         }
+        let mut failed_names = HashSet::new();
         for binding in ordered {
             if self.tasks.contains_key(&binding) {
                 continue;
             }
-            let Some(target) = binding.forward_target() else {
-                eprintln!(
-                    "Start tunnel {} error: invalid target address {}",
-                    binding.target, binding.target
-                );
+            let name = binding.route.name.as_ref();
+            if name.is_some_and(|name| failed_names.contains(name)) {
                 continue;
-            };
-            let listener = match binding.bind().await {
-                Ok(listener) => listener,
+            }
+            let opened = async {
+                let target = binding.forward_target().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid target address {}", binding.target),
+                    )
+                })?;
+                Ok::<_, io::Error>((binding.bind().await?, target))
+            }
+            .await;
+            let (listener, target) = match opened {
+                Ok(opened) => opened,
                 Err(error) => {
-                    eprintln!("Start tunnel {} error: {error}", binding.target);
+                    if let Some(name) = name {
+                        eprintln!("Listener {name} listen err: {error}");
+                        failed_names.insert(name.clone());
+                    } else {
+                        eprintln!("Start tunnel {} error: {error}", binding.target);
+                    }
                     continue;
                 }
             };
@@ -591,7 +656,9 @@ impl Executor {
         let mut dns = DnsListeners::default();
         dns.update(rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
-        tunnels.update(config.tunnels, rx, &udp_sessions).await;
+        tunnels
+            .update(config.tunnels, config.named_tunnels, rx, &udp_sessions)
+            .await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,
@@ -716,7 +783,12 @@ impl Executor {
         self.tunnels
             .lock()
             .await
-            .update(config.tunnels, self.live.subscribe(), &self.udp_sessions)
+            .update(
+                config.tunnels,
+                config.named_tunnels,
+                self.live.subscribe(),
+                &self.udp_sessions,
+            )
             .await;
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
@@ -1004,7 +1076,9 @@ pub fn ensure_supported_inbounds(raw: &RawConfig) -> Result<(), String> {
         || raw.tuic_server.enable
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()
-        || !raw.listeners.is_empty()
+        || raw.listeners.iter().any(|listener| {
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if kind == "tunnel")
+        })
     {
         return Err("requested inbound type is unavailable".to_owned());
     }
