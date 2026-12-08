@@ -844,7 +844,7 @@ impl ProxyAdapter for ProviderProxy {
         Box::pin(async move {
             let mut dial = self.adapter.dial_datagram(metadata, context).await?;
             if let Some(provider) = dial.provider_chain.first_mut() {
-                provider.clone_from(&self.provider_name);
+                self.provider_name().clone_into(provider);
             }
             Ok(dial)
         })
@@ -859,7 +859,12 @@ impl ProxyAdapter for ProviderProxy {
         self.adapter.delay_store()
     }
     fn provider_name(&self) -> &str {
-        &self.provider_name
+        // The reference Reject constructor never attaches the provider name.
+        if self.proxy_type() == ProxyType::Reject {
+            self.adapter.provider_name()
+        } else {
+            &self.provider_name
+        }
     }
     fn definition(&self) -> Option<&Definition> {
         Some(&self.definition)

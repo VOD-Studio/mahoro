@@ -1170,6 +1170,26 @@ impl Tunnel {
             push_to_manager: true,
         });
 
+        if outbound.as_ref().is_terminal() {
+            // Closing the terminal outbound removes its tracker. Its independent
+            // read side still delivers EOF to the client, after the REJECT-DROP delay.
+            let (mut reader, mut writer) = tokio::io::split(inbound);
+            tokio::join!(
+                async {
+                    if sniffed_prefix.is_empty() {
+                        let mut buffer = vec![0; RELAY_BUF_SIZE];
+                        let _ = reader.read(&mut buffer).await;
+                    }
+                    tracker.close();
+                },
+                async {
+                    let _ = outbound.read(&mut [0]).await;
+                    let _ = writer.shutdown().await;
+                },
+            );
+            return Ok(());
+        }
+
         let cancel = Arc::new(Notify::new());
         let cancel_hook = Arc::clone(&cancel);
         tracker.set_on_close(move || {

@@ -10,9 +10,7 @@ use std::time::Duration;
 use mahoro_common::metadata::Metadata;
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
-use mahoro_outbound::adapter::{
-    DirectIpPreference, ProxyType, resolve_direct_udp_target, resolve_udp_target,
-};
+use mahoro_outbound::adapter::{DirectIpPreference, resolve_direct_udp_target, resolve_udp_target};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -97,12 +95,6 @@ impl Tunnel {
         }
         Self::apply_dns_mapping(self.resolver(), &mut metadata);
         let matched = self.match_inbound(&mut metadata).await?;
-        if matches!(
-            matched.adapter.proxy_type(),
-            ProxyType::Reject | ProxyType::RejectDrop
-        ) {
-            return Ok(());
-        }
         let mut ctx = self.dial_context();
         ctx.resolver = first.resolver.clone();
         let dial_metadata = metadata.pure();

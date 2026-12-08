@@ -95,6 +95,7 @@
 - Fallback 手动固定失效节点时会按组的探测 URL 和状态码要求复测，控制面等待复测结束。若固定节点仍失效，首次检查解除固定并从它之后继续寻找健康节点，下一次从组首开始。规则模式先检查再拨号，因此首条连接已从组首开始选路。节点从 provider 移除时保留固定名，直到手动解除固定。[Fallback 实机对照](app-cases/fallback-selection-parity.py)
 - 规则匹配会逐层检查代理组当前选中的节点。命中 `PASS` 后继续外层规则列表，子规则中命中 `PASS-RULE` 后继续当前子规则列表。正常拨号保留完整代理组链，检查阶段的轮询不会消耗下一节点。TCP 和 UDP 均经实机对照，Front Door 回退日志为空。[命名隧道实机对照](app-cases/named-tunnel-parity.py) [负载均衡实机对照](app-cases/load-balance-parity.py)
 - 静态代理和 provider 中的 `type: rematch` 可以更新 `rematchName` 和子规则链，再从规则列表开头匹配。同一节点在一次匹配中重复出现时终止循环，循环告警仍待接入日志。TCP、UDP、嵌套组、空值清除子规则和 `-t` 错误诊断均经实机对照，Front Door 回退日志为空。[REMATCH 实机对照](app-cases/rematch-parity.py)
+- 内建 `REJECT`、命名 `type: reject` 和作为最终出站时的 `PASS-RULE` 向 TCP 客户端返回 EOF。代理组内的 `REJECT-DROP` 将 EOF 延后 60 秒，发包、半关闭和控制面删除连接均会先移除连接记录。UDP 直接丢弃。实机核对了静态和 provider 节点、连接链、字节统计、自然到期以及 `-t`，Front Door 无回退。[拒绝出站实机对照](app-cases/reject-outbound-parity.py)
 - [代理 provider 实机用例](app-cases/proxy-provider-parity.py) 共 **70/70**。其中 inline 17/17、文件 12/12、HTTP/HTTPS 14/14、健康检查 8/8、健康选路 5/5、代理组探测注册 4/4、静态代理组探测 10/10。静态代理组通过 Compatible provider 执行探测，支持默认周期、手动检查、lazy 和超时。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - `override-expr` 在常规字段覆盖和节点改名之后按顺序执行。验证覆盖路径更新、过滤与多结果管道、集合变换、正则匹配和插值。[Go 录制对照](app-cases/override-expr.jsonl) **112/112**，[实机用例](app-cases/override-expr-parity.py) **9/9**，包括语法和求值错误、文件更新、失败后保留节点与实际拨号。极端正则和 YAML 样式的逐字节等价仍待扩大验证。
 - [订阅链接实机用例](app-cases/proxy-subscription-parity.py) 共 **26/26**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。
@@ -180,6 +181,7 @@ cargo build --manifest-path rust/app/Cargo.toml
 python3 rust/app-cases/tunnel-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tunnel-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/rematch-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/reject-outbound-parity.py --front-door rust/app/target/debug/mihomo --wait-for-expiry
 python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/debug/mihomo
 unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.ipv4.tcp_fastopen=519 net.mptcp.enabled=0 && python3 rust/app-cases/inbound-socket-parity.py --mptcp-fallback --fast-open-data --front-door rust/app/target/debug/mihomo'
 python3 rust/app-cases/outbound-mptcp-parity.py --front-door rust/app/target/debug/mihomo

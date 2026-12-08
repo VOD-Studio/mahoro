@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
-use mahoro_net::dialer::{DialOptions, TcpConnection};
+use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::packetaddr::{self, PacketAddr};
@@ -45,8 +45,9 @@ use uuid::Uuid;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram,
-    resolve_direct_udp_target, resolve_udp_target, with_pending_handshake, with_remote_ip,
+    DirectIpPreference, ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram, discard_datagram,
+    resolve_direct_udp_target, resolve_udp_target, terminal_stream, with_pending_handshake,
+    with_remote_ip,
 };
 
 mod rematch;
@@ -506,8 +507,12 @@ pub struct RejectAdapter {
 impl RejectAdapter {
     #[must_use]
     pub fn reject() -> Self {
+        Self::named("REJECT".to_owned())
+    }
+
+    fn named(name: String) -> Self {
         Self {
-            name: "REJECT".to_string(),
+            name,
             kind: ProxyType::Reject,
             delays: DelayStore::new(),
         }
@@ -554,11 +559,21 @@ impl ProxyAdapter for RejectAdapter {
         _metadata: &'a Metadata,
         _ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        let kind = self.kind;
-        Box::pin(async move {
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("connection blocked by {}", kind.as_str()),
+        Box::pin(async {
+            let delay = (self.kind == ProxyType::RejectDrop).then(|| 12 * DEFAULT_TCP_TIMEOUT);
+            Ok(terminal_stream(delay))
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        _ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async {
+            let ip = metadata.dst_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            Ok(discard_datagram(
+                self,
+                SocketAddr::new(ip, metadata.dst_port),
             ))
         })
     }
@@ -1844,6 +1859,9 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         .get_bool_opt("tfo")
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
+    if proxy_type == "reject" {
+        return Ok(Arc::new(RejectAdapter::named(name)));
+    }
     if proxy_type == "rematch" {
         let target = RematchTarget::from_config(&name, &decoder)?;
         return Ok(Arc::new(rematch::RematchAdapter::new(name, target)));
@@ -2068,9 +2086,10 @@ mod tests {
         assert!(delay >= 1);
         assert_eq!(direct.delay_history().len(), 1);
 
-        // Reject refuses
         let reject = RejectAdapter::reject();
-        assert!(reject.dial_tcp(&meta, &ctx).await.is_err());
+        let mut rejected = reject.dial_tcp(&meta, &ctx).await.unwrap();
+        assert_eq!(rejected.read(&mut resp).await.unwrap(), 0);
+        assert!(rejected.write_all(b"blocked").await.is_err());
 
         // SOCKS5 proxy adapter through a loopback SOCKS5 server
         let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

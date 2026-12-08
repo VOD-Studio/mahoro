@@ -22,7 +22,14 @@ use mahoro_rules::rule::{RuleError, RuleRef};
 use serde::Deserialize;
 
 /// Built-in proxy adapter names always available in mihomo configs.
-const BUILTIN_ADAPTERS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+const BUILTIN_ADAPTERS: &[&str] = &[
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "PASS-RULE",
+    "COMPATIBLE",
+];
 
 /// Errors returned during config decryption, YAML unmarshaling, or semantic validation.
 #[derive(Debug)]

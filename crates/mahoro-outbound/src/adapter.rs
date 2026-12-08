@@ -31,6 +31,9 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn needs_handshake(&self) -> bool {
         false
     }
+    fn is_terminal(&self) -> bool {
+        false
+    }
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
@@ -57,6 +60,56 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
             .is_some_and(|stream| {
                 stream.pending_handshake || stream.stream.as_ref().needs_handshake()
             })
+    }
+
+    fn is_terminal(&self) -> bool {
+        let stream = self as &dyn Any;
+        stream.is::<TerminalStream>()
+            || stream
+                .downcast_ref::<StreamWithPeer>()
+                .is_some_and(|stream| stream.stream.as_ref().is_terminal())
+    }
+}
+
+/// Outbound with no network transport. RejectDrop delays its read-side EOF.
+struct TerminalStream {
+    eof_delay: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+pub(crate) fn terminal_stream(delay: Option<Duration>) -> BoxedStream {
+    Box::new(TerminalStream {
+        eof_delay: delay.map(|duration| Box::pin(tokio::time::sleep(duration))),
+    })
+}
+
+impl AsyncRead for TerminalStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(delay) = &mut self.eof_delay {
+            std::task::ready!(delay.as_mut().poll(cx));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TerminalStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -590,6 +643,39 @@ pub struct TrackedDatagram {
     pub chain: Vec<String>,
     pub provider_chain: Vec<String>,
     pub remote_destination: String,
+}
+
+pub(crate) fn discard_datagram(
+    adapter: &impl ProxyAdapter,
+    destination: SocketAddr,
+) -> TrackedDatagram {
+    TrackedDatagram {
+        socket: Box::new(DiscardDatagram),
+        destination,
+        direct_ip_preference: None,
+        chain: vec![adapter.name().to_owned()],
+        provider_chain: vec![adapter.provider_name().to_owned()],
+        remote_destination: String::new(),
+    }
+}
+
+struct DiscardDatagram;
+
+impl DatagramSocket for DiscardDatagram {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        _target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async { Ok(payload.len()) })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        _buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async { Err(io::ErrorKind::UnexpectedEof.into()) })
+    }
 }
 
 /// Metadata fields a REMATCH outbound can replace before rules run again.
