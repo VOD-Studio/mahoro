@@ -3,12 +3,15 @@
 
 import argparse
 import base64
+import http.server
+import json
 from pathlib import Path
 import runpy
 import socketserver
 
 providers = runpy.run_path(str(Path(__file__).with_name("proxy-provider-parity.py")))
 SocksRelay = providers["SocksRelay"]
+SubscriptionFeed = providers["SubscriptionFeed"]
 compare = providers["compare"]
 daemon = providers["daemon"]
 free_ports = providers["free_ports"]
@@ -306,17 +309,81 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def v2rayn(original, binary):
+    upstream_ctl, upstream_mixed, raw_tcp, websocket, ctl, mixed = free_ports(6)
+    uuid = "e2712f4e-92be-41b7-b100-f2275abd9112"
+    upstream = f"""
+mixed-port: {upstream_mixed}
+log-level: silent
+listeners:
+  - name: tcp-fixture
+    type: vmess
+    listen: "{LOOPBACK}"
+    port: {raw_tcp}
+    users: [{{username: fixture, uuid: "{uuid}", alterId: 0}}]
+  - name: ws-fixture
+    type: vmess
+    listen: "{LOOPBACK}"
+    port: {websocket}
+    ws-path: /bridge
+    users: [{{username: fixture, uuid: "{uuid}", alterId: 0}}]
+rules: ["MATCH,DIRECT"]
+"""
+
+    def link(name, port, **options):
+        values = {"v": "2", "ps": name, "add": LOOPBACK, "port": port, "id": uuid, "aid": 0}
+        values.update(options)
+        return b"vmess://" + base64.b64encode(json.dumps(values, ensure_ascii=False).encode())
+
+    feed = b"\n".join([
+        link("直连 VMess", raw_tcp, scy="aes-128-gcm", net="tcp"),
+        link("WebSocket VMess", str(websocket), net="ws", host="proxy.test", path="/bridge?ed=2048&mode=test"),
+        link("Upgrade VMess", str(websocket), net="httpupgrade", path="/bridge?ed=64"),
+        b"vmess://bm90LWpzb24=",
+    ])
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
+    server.requests = []
+    server.responses = {"/nodes": (200, '"v2rayn"', base64.b64encode(feed), None)}
+    cases = {}
+    with (
+        serving(server) as feed_port,
+        daemon(original, upstream, upstream_ctl, upstream_mixed),
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
+    ):
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  nodes:
+    type: http
+    url: "http://{LOOPBACK}:{feed_port}/nodes"
+    proxy: DIRECT
+    path: vmess-cache.txt
+proxy-groups:
+  - {{name: choose, type: select, use: [nodes]}}
+rules: ["MATCH,choose"]
+"""
+        with daemon(binary, config, ctl, mixed) as home:
+            names = ["直连 VMess", "WebSocket VMess", "Upgrade VMess"]
+            cases["HTTP provider loads Base64 JSON share links"] = provider_state(ctl, "nodes", names)
+            assert (home / "vmess-cache.txt").read_bytes() == base64.b64encode(feed)
+            for name in names:
+                cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss", "trojan", "xray"))
+    parser.add_argument("--case", choices=("basic", "ss", "trojan", "xray", "v2rayn"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
         "ss": lambda binary: shadowsocks(args.original, binary),
         "trojan": lambda binary: trojan(args.original, binary),
         "xray": lambda binary: xray(args.original, binary),
+        "v2rayn": lambda binary: v2rayn(args.original, binary),
     }
     selected = [args.case] if args.case else suites
     return bool(sum(compare(name, suites[name](args.original), suites[name](args.build), "Subscription")

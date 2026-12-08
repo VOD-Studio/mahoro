@@ -50,7 +50,8 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 }
                 "ss" => shadowsocks(body, &mut names),
                 "trojan" => trojan(body, &mut names),
-                "vless" | "vmess" => v2ray::xray(&scheme, body, &mut names),
+                "vless" => v2ray::xray(&scheme, body, &mut names),
+                "vmess" => v2ray::vmess(body, &mut names),
                 _ => None,
             }
         })

@@ -9,6 +9,128 @@ use super::{
 };
 use base64::Engine;
 use mahoro_common::structure::DynValue;
+use serde::Deserialize;
+use url::form_urlencoded;
+
+pub(super) fn vmess(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    match BASE64.decode(body) {
+        Ok(data) => v2rayn(&data, names),
+        Err(_) => xray("vmess", body, names),
+    }
+}
+
+fn v2rayn(data: &[u8], names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let values = Definition::deserialize(&mut serde_json::Deserializer::from_slice(data)).ok()?;
+    let DynValue::String(remark) = values.get("ps")? else {
+        return None;
+    };
+    let name = unique_name(names, remark.clone());
+    let mut definition = Definition::from([
+        ("name".to_owned(), DynValue::String(name)),
+        ("type".to_owned(), text("vmess")),
+        ("udp".to_owned(), DynValue::Bool(true)),
+        ("xudp".to_owned(), DynValue::Bool(true)),
+        ("tls".to_owned(), DynValue::Bool(false)),
+        ("skip-cert-verify".to_owned(), DynValue::Bool(false)),
+    ]);
+    for (key, field) in [("server", "add"), ("port", "port"), ("uuid", "id")] {
+        if let Some(value) = values.get(field) {
+            definition.insert(key.to_owned(), value.clone());
+        }
+    }
+    definition.insert(
+        "alterId".to_owned(),
+        values.get("aid").cloned().unwrap_or(DynValue::Uint(0)),
+    );
+    let get = |key| match values.get(key) {
+        Some(DynValue::String(value)) => value.as_str(),
+        _ => "",
+    };
+    definition.insert("cipher".to_owned(), text(nonempty(get("scy"), "auto")));
+    insert_text(&mut definition, "servername", get("sni"));
+    if let Some(DynValue::String(security)) = values.get("tls") {
+        definition.insert(
+            "tls".to_owned(),
+            DynValue::Bool(security.to_ascii_lowercase().ends_with("tls")),
+        );
+        if let Some(DynValue::String(alpn)) = values.get("alpn") {
+            definition.insert(
+                "alpn".to_owned(),
+                DynValue::Seq(alpn.split(',').map(text).collect()),
+            );
+        }
+    }
+    let Some(DynValue::String(network)) = values.get("net") else {
+        return Some(definition);
+    };
+    let network = network.to_ascii_lowercase();
+    let network = if get("type") == "http" {
+        "http"
+    } else if network == "http" {
+        "h2"
+    } else {
+        &network
+    };
+    definition.insert("network".to_owned(), text(network));
+    let path = get("path");
+    let host = get("host");
+    match network {
+        "http" => {
+            definition.insert("http-opts".to_owned(), http_options(path, host, ""));
+        }
+        "h2" => {
+            definition.insert("h2-opts".to_owned(), h2_options(path, host));
+        }
+        "ws" | "httpupgrade" => {
+            let path = nonempty(path, "/");
+            let mut options = websocket_options(&mut definition, network, path, host);
+            apply_vmess_early_data(&mut options, network, path);
+            definition.insert("ws-opts".to_owned(), DynValue::Map(options));
+        }
+        "grpc" => {
+            definition.insert("grpc-opts".to_owned(), grpc_options(path));
+        }
+        _ => {}
+    }
+    Some(definition)
+}
+
+fn apply_vmess_early_data(options: &mut Definition, network: &str, path: &str) {
+    let (without_fragment, fragment) = path.split_once('#').unwrap_or((path, ""));
+    let Some((path, raw_query)) = without_fragment.split_once('?') else {
+        return;
+    };
+    let mut query: Vec<_> = form_urlencoded::parse(raw_query.as_bytes()).collect();
+    let first = |key| {
+        query
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_ref())
+    };
+    let early_data = first("ed").and_then(|value| value.parse().ok());
+    let header = first("eh").map(str::to_owned);
+    if let Some(size) = early_data {
+        set_early_data(options, network, size);
+        query.retain(|(name, _)| name != "ed");
+        query.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut normalized = path.to_owned();
+        if !query.is_empty() {
+            normalized.push('?');
+            let encoded = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(query)
+                .finish();
+            normalized.push_str(&encoded);
+        }
+        if !fragment.is_empty() {
+            normalized.push('#');
+            normalized.push_str(fragment);
+        }
+        options.insert("path".to_owned(), DynValue::String(normalized));
+    }
+    if let Some(header) = header {
+        insert_text(options, "early-data-header-name", &header);
+    }
+}
 
 pub(super) fn xray(
     scheme: &str,
