@@ -254,13 +254,28 @@ pub(crate) fn required_geodata(
                 && (action.eq_ignore_ascii_case("real-ip")
                     || action.eq_ignore_ascii_case("fake-ip"))
         });
+    let sniffer = &raw.sniffer;
+    let has_sniffer_geosite = sniffer
+        .force_domain
+        .iter()
+        .chain(&sniffer.skip_domain)
+        .any(|pattern| crate::sniffer::selector(pattern, "geosite").is_some());
+    let has_sniffer_geoip = sniffer
+        .skip_src_address
+        .iter()
+        .chain(&sniffer.skip_dst_address)
+        .filter_map(|pattern| crate::sniffer::selector(pattern, "geoip"))
+        .flatten()
+        .any(|country| !country.eq_ignore_ascii_case("lan"));
     [
         (!routing.countries.is_empty()
+            || has_sniffer_geoip
             || (has_fallback && filters.geoip && !filters.geoip_code.eq_ignore_ascii_case("lan")))
         .then_some(Geodata::for_ip(raw)),
         (!routing.sites.is_empty()
             || has_geosite_policy
             || has_fakeip_geosite
+            || has_sniffer_geosite
             || (has_fallback && !filters.geosite.is_empty()))
         .then_some(Geodata::GeoSite),
         routing.asn.then_some(Geodata::Asn),

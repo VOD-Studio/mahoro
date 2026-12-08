@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **52 / 187**。代理组和固定目标隧道单元已完成，规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **51 / 187**。嗅探单元已复核为进行中，尚需接入 HTTP/2 和 QUIC UDP。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -42,6 +42,10 @@
 - [`fake-ip-filter-mode: rule` 实机对照](app-cases/fakeip-filter-parity.py) 验证首条匹配决定使用真实或合成地址，未匹配时使用 FakeIP。覆盖 IPv4/IPv6、域名规则、GeoSite 下载和属性过滤、规则 provider 更新、配置重载与 `-t` 校验。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - FakeIP 黑白名单也支持 `geosite:` 和 `rule-set:`，包括一个条目中的多个列表、GeoSite 属性及动态 provider。实机覆盖切换黑白名单、空白名单、无效域名或 provider 的错误响应、GeoSite 下载与热更新。
 - `profile.store-fake-ip: true` 将 IPv4/IPv6 租约的双向记录和分配位置在同一事务中写入 `mahoro-cache.redb`。实机验证重启后的反查转发、关闭存储时使用内存池、并发分配、网段更换、地址回绕及清空后重启。切换配置时，缓存拒绝旧网段的迟到写入。
+
+## TCP 协议嗅探
+
+- [TCP 嗅探实机对照](app-cases/sniffer-tcp-parity.py) **22/22**，覆盖 HTTP/1.1 和 TLS 拆包、规则与实际拨号地址、端口与协议限制、源和目的地址过滤、GeoSite、GeoIP、规则 provider、redir-host、服务端先发、失败缓存和控制面开关。分段读取最多缓冲 64 KiB，已读字节交给原转发路径。独立二进制和 Front Door 均通过，Front Door 回退日志为空。
 
 ## Geo 数据选路
 
@@ -232,6 +236,7 @@ python3 rust/app-cases/named-tproxy-parity.py --top-level --front-door rust/app/
 python3 rust/app-cases/named-tproxy-parity.py --top-level redir --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/hosts-routing-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/sniffer-tcp-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围

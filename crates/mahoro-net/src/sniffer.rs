@@ -3,6 +3,7 @@
 //! Ported from `reference/mihomo/component/sniffer/` (`tls_sniffer.go`, `http_sniffer.go`,
 //! `quic_sniffer.go`, `dispatcher.go`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -14,6 +15,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 
 const TLS_RECORD_HEADER_LEN: usize = 5;
+const TLS_MAX_PLAINTEXT: usize = 1 << 14;
 const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
 const TLS_RECORD_TYPE_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
@@ -93,40 +95,39 @@ pub fn sniff_tcp(data: &[u8]) -> Result<SniffResult, SniffError> {
 
 /// Extracts SNI from a TLS record stream (supports multi-record fragmented ClientHello).
 pub fn sniff_tls(data: &[u8]) -> Result<String, SniffError> {
-    if data.is_empty() {
-        return Err(SniffError::NeedMoreData(TLS_RECORD_HEADER_LEN));
-    }
-    if data[0] != TLS_RECORD_TYPE_HANDSHAKE {
-        return Err(SniffError::NotMatched("not TLS header"));
-    }
-    if data.len() < TLS_RECORD_HEADER_LEN {
-        return Err(SniffError::NeedMoreData(TLS_RECORD_HEADER_LEN));
-    }
-    if data[1] != 3 {
-        return Err(SniffError::NotMatched("invalid TLS major version"));
-    }
-
-    // Reassemble one or more consecutive TLS Handshake records.
-    let mut handshake = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        if data.len() - pos < TLS_RECORD_HEADER_LEN {
-            break;
+    let mut handshake: Cow<'_, [u8]> = Cow::Borrowed(&[]);
+    let mut wire_offset = 0;
+    loop {
+        let payload_offset = wire_offset + TLS_RECORD_HEADER_LEN;
+        let header = data
+            .get(wire_offset..payload_offset)
+            .ok_or(SniffError::NeedMoreData(payload_offset))?;
+        if header[0] != TLS_RECORD_TYPE_HANDSHAKE || header[1] != 3 {
+            return Err(SniffError::NotMatched("not TLS header"));
         }
-        if data[pos] != TLS_RECORD_TYPE_HANDSHAKE || data[pos + 1] != 3 {
-            break;
+        let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if record_len == 0 || record_len > TLS_MAX_PLAINTEXT {
+            return Err(SniffError::NotMatched("invalid TLS plaintext length"));
         }
-        let rec_len = usize::from(u16::from_be_bytes([data[pos + 3], data[pos + 4]]));
-        pos += TLS_RECORD_HEADER_LEN;
-        let available = (data.len() - pos).min(rec_len);
-        handshake.extend_from_slice(&data[pos..pos + available]);
-        pos += available;
-        if available < rec_len {
-            break;
+        let record_end = payload_offset + record_len;
+        let payload_end = data.len().min(record_end);
+        let payload = &data[payload_offset..payload_end];
+        if wire_offset == 0 {
+            handshake = Cow::Borrowed(payload);
+        } else {
+            handshake.to_mut().extend_from_slice(payload);
+        }
+        match sniff_client_hello(&handshake) {
+            Err(SniffError::NeedMoreData(want)) if payload_end < record_end => {
+                let missing = want - handshake.len();
+                return Err(SniffError::NeedMoreData(
+                    payload_end + missing.min(record_end - payload_end),
+                ));
+            }
+            Err(SniffError::NeedMoreData(_)) => wire_offset = record_end,
+            result => return result,
         }
     }
-
-    sniff_client_hello(&handshake)
 }
 
 /// Extracts SNI directly from a TLS Handshake ClientHello message (starting at `0x01`).
@@ -204,8 +205,11 @@ pub fn sniff_client_hello(data: &[u8]) -> Result<String, SniffError> {
             return Err(SniffError::NotMatched("extension overflows client hello"));
         }
         if ext_type == TLS_EXT_SERVER_NAME {
+            if let Some(domain) = parse_sni_extension(slice, offset, offset + len, &need)? {
+                return Ok(domain);
+            }
+        } else if offset + len != ext_end {
             need(offset + len)?;
-            return parse_sni_extension(&slice[offset..offset + len]);
         }
         offset += len;
     }
@@ -213,31 +217,44 @@ pub fn sniff_client_hello(data: &[u8]) -> Result<String, SniffError> {
     Err(SniffError::NotMatched("no SNI extension"))
 }
 
-fn parse_sni_extension(ext: &[u8]) -> Result<String, SniffError> {
-    if ext.len() < 2 {
+fn parse_sni_extension(
+    data: &[u8],
+    offset: usize,
+    end: usize,
+    need: &impl Fn(usize) -> Result<(), SniffError>,
+) -> Result<Option<String>, SniffError> {
+    if end - offset < 2 {
         return Err(SniffError::NotMatched("short SNI extension"));
     }
-    let list_len = usize::from(u16::from_be_bytes([ext[0], ext[1]]));
-    if list_len + 2 > ext.len() {
-        return Err(SniffError::NotMatched("truncated SNI list"));
+    need(offset + 2)?;
+    let list_len = usize::from(u16::from_be_bytes([data[offset], data[offset + 1]]));
+    let mut pos = offset + 2;
+    if pos + list_len != end {
+        return Err(SniffError::NotMatched("SNI list length mismatch"));
     }
-    let mut pos = 2;
-    let end = 2 + list_len;
-    while pos + 3 <= end {
-        let name_type = ext[pos];
-        let name_len = usize::from(u16::from_be_bytes([ext[pos + 1], ext[pos + 2]]));
+    while pos < end {
+        if end - pos < 3 {
+            return Err(SniffError::NotMatched("truncated SNI entry"));
+        }
+        need(pos + 3)?;
+        let name_type = data[pos];
+        let name_len = usize::from(u16::from_be_bytes([data[pos + 1], data[pos + 2]]));
         pos += 3;
         if pos + name_len > end {
             return Err(SniffError::NotMatched("truncated SNI entry"));
         }
+        need(pos + name_len)?;
         if name_type == TLS_SNI_HOST_NAME {
-            let host = std::str::from_utf8(&ext[pos..pos + name_len])
+            let host = std::str::from_utf8(&data[pos..pos + name_len])
                 .map_err(|_| SniffError::NotMatched("non-utf8 SNI"))?;
-            return validate_domain_host(host);
+            if host.ends_with('.') {
+                return Err(SniffError::NotMatched("SNI has trailing dot"));
+            }
+            return require_domain_name(host).map(|()| Some(host.to_owned()));
         }
         pos += name_len;
     }
-    Err(SniffError::NotMatched("no host_name in SNI"))
+    Ok(None)
 }
 
 /// Extracts hostname from an HTTP/1.x request (`Host:` header or absolute-form request-target).
@@ -523,17 +540,36 @@ fn read_quic_varint(buf: &[u8]) -> Result<(u64, usize), SniffError> {
 
 fn validate_domain_host(host: &str) -> Result<String, SniffError> {
     let trimmed = host.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        return Err(SniffError::NotMatched("empty host"));
-    }
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    if unbracketed.parse::<IpAddr>().is_ok() {
+    require_domain_name(unbracketed)?;
+    Ok(unbracketed.to_ascii_lowercase())
+}
+
+fn require_domain_name(host: &str) -> Result<(), SniffError> {
+    if host.parse::<IpAddr>().is_ok() {
         return Err(SniffError::HostIsIp);
     }
-    Ok(trimmed.to_ascii_lowercase())
+    let valid = host.len() <= 253
+        && host
+            .bytes()
+            .any(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'-'))
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(SniffError::NotMatched("invalid domain name"))
+    }
 }
 
 fn strip_port(host_port: &str) -> &str {
@@ -679,10 +715,10 @@ mod tests {
     fn sniffs_tls_http_and_quic_v1_v2_sni() {
         let ch = build_client_hello("WWW.Example.COM");
         let rec = wrap_tls_record(&ch);
-        assert_eq!(sniff_tls(&rec).unwrap(), "www.example.com");
+        assert_eq!(sniff_tls(&rec).unwrap(), "WWW.Example.COM");
         let tcp_res = sniff_tcp(&rec).unwrap();
         assert_eq!(tcp_res.protocol, SniffProtocol::Tls);
-        assert_eq!(tcp_res.domain, "www.example.com");
+        assert_eq!(tcp_res.domain, "WWW.Example.COM");
 
         // Partial TLS prefix requests more bytes
         assert!(matches!(

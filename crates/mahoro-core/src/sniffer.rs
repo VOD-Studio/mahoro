@@ -1,0 +1,471 @@
+use std::net::IpAddr;
+use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lru::LruCache;
+use mahoro_common::constant::DnsMode;
+use mahoro_common::metadata::Metadata;
+use mahoro_net::sniffer::{SniffError, SniffProtocol, sniff_http, sniff_tls};
+use mahoro_rules::cidr::{IpCidrSet, is_lan};
+use mahoro_rules::geodata::router::DomainMatcher;
+use mahoro_rules::mrs::RuleBehavior;
+use mahoro_rules::rule::RuleMatchHelper;
+use mahoro_rules::trie::{DomainSet, DomainSetBuilder};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::time::{Instant, timeout_at};
+
+use crate::config::RawSniffer;
+use crate::geo_runtime::GeoRuntime;
+use crate::rule_provider::{RuleProvider, RuleProviders};
+
+const READ_WINDOW: Duration = Duration::from_secs(1);
+const MAX_PREFIX: usize = 64 * 1024;
+const READ_CHUNK: usize = 4096;
+const FAILURE_LIMIT: u8 = 6;
+const FAILURE_TTL: Duration = Duration::from_secs(600);
+const FAILURE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap(); // INFALLIBLE: 128 is nonzero.
+
+type FailureCache = LruCache<(Option<IpAddr>, u16), (Instant, u8)>;
+
+pub(crate) struct Sniffer {
+    protocols: Vec<Protocol>,
+    force_domain: DomainFilter,
+    skip_domain: DomainFilter,
+    skip_src: AddressFilter,
+    skip_dst: AddressFilter,
+    force_dns_mapping: bool,
+    parse_pure_ip: bool,
+    failures: Mutex<FailureCache>,
+}
+
+impl Default for Sniffer {
+    fn default() -> Self {
+        Self {
+            protocols: Vec::new(),
+            force_domain: DomainFilter::default(),
+            skip_domain: DomainFilter::default(),
+            skip_src: AddressFilter::default(),
+            skip_dst: AddressFilter::default(),
+            force_dns_mapping: true,
+            parse_pure_ip: true,
+            failures: Mutex::new(LruCache::new(FAILURE_CAPACITY)),
+        }
+    }
+}
+
+impl Sniffer {
+    pub(crate) fn new(
+        raw: &RawSniffer,
+        geo: &GeoRuntime,
+        providers: &RuleProviders,
+    ) -> Result<Self, String> {
+        let mut protocols = if raw.sniff.is_empty() {
+            let ports = parse_ports(&raw.port_whitelist)?;
+            raw.sniffing
+                .iter()
+                .map(|name| Protocol::new(name, ports.clone(), raw.override_destination))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            raw.sniff
+                .iter()
+                .map(|(name, config)| {
+                    Protocol::new(
+                        name,
+                        parse_ports(&config.ports)?,
+                        config
+                            .override_destination
+                            .unwrap_or(raw.override_destination),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        protocols.sort_by_key(|config| match config.kind {
+            SniffProtocol::Tls => 0,
+            SniffProtocol::Http => 1,
+            SniffProtocol::Quic => 2,
+        });
+        Ok(Self {
+            protocols,
+            force_domain: DomainFilter::new(
+                &raw.force_domain,
+                "sniffer.force-domain",
+                geo,
+                providers,
+            )?,
+            skip_domain: DomainFilter::new(
+                &raw.skip_domain,
+                "sniffer.skip-domain",
+                geo,
+                providers,
+            )?,
+            skip_src: AddressFilter::new(&raw.skip_src_address, geo, providers)
+                .map_err(|error| format!("error in skip-src-address, error:{error}"))?,
+            skip_dst: AddressFilter::new(&raw.skip_dst_address, geo, providers)
+                .map_err(|error| format!("error in skip-dst-address, error:{error}"))?,
+            force_dns_mapping: raw.force_dns_mapping,
+            parse_pure_ip: raw.parse_pure_ip,
+            ..Self::default()
+        })
+    }
+
+    /// Returns any bytes consumed while deciding, so the caller can relay them intact.
+    pub(crate) async fn sniff_tcp(
+        &self,
+        inbound: &mut (impl AsyncRead + Unpin),
+        metadata: &mut Metadata,
+        geo: Option<&GeoRuntime>,
+    ) -> (Vec<u8>, bool) {
+        let force = self.force_domain.matches(&metadata.host);
+        let eligible = force
+            || (self.parse_pure_ip && metadata.host.is_empty())
+            || (self.force_dns_mapping && metadata.dns_mode == DnsMode::Mapping);
+        if !eligible
+            || self.skip_dst.matches(metadata.dst_ip, geo)
+            || self.skip_src.matches(metadata.src_ip, geo)
+        {
+            return (Vec::new(), false);
+        }
+        let mut candidates: Vec<_> = self
+            .protocols
+            .iter()
+            .filter(|protocol| {
+                protocol.kind != SniffProtocol::Quic && protocol.supports(metadata.dst_port)
+            })
+            .map(|protocol| (protocol, 1))
+            .collect();
+        let target = (metadata.dst_ip, metadata.dst_port);
+        if candidates.is_empty() || (!force && self.too_many_failures(target)) {
+            return (Vec::new(), false);
+        }
+
+        let mut prefix = Vec::new();
+        let result = if read_prefix(inbound, &mut prefix, 1, Instant::now() + READ_WINDOW).await {
+            sniff_more(inbound, &mut prefix, &mut candidates).await
+        } else {
+            None
+        };
+        let applied = match result {
+            Some((domain, protocol)) if !self.skip_domain.matches(&domain) => {
+                self.failures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop(&target);
+                if protocol.override_destination {
+                    metadata.host.clone_from(&domain);
+                    metadata.dst_ip = None;
+                }
+                metadata.sniff_host = domain;
+                metadata.dns_mode = DnsMode::Normal;
+                true
+            }
+            None if !force => {
+                self.record_failure(target);
+                false
+            }
+            _ => false,
+        };
+        (prefix, applied)
+    }
+
+    fn too_many_failures(&self, target: (Option<IpAddr>, u16)) -> bool {
+        self.failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&target)
+            .is_some_and(|(expires, count)| *expires > Instant::now() && *count >= FAILURE_LIMIT)
+    }
+
+    fn record_failure(&self, target: (Option<IpAddr>, u16)) {
+        let mut cache = self
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let count = cache
+            .get(&target)
+            .filter(|(expires, _)| *expires > now)
+            .map_or(1, |(_, count)| (*count + 1).min(FAILURE_LIMIT));
+        cache.put(target, (now + FAILURE_TTL, count));
+    }
+}
+
+struct Protocol {
+    kind: SniffProtocol,
+    ports: Vec<RangeInclusive<u16>>,
+    override_destination: bool,
+}
+
+impl Protocol {
+    fn new(
+        name: &str,
+        mut ports: Vec<RangeInclusive<u16>>,
+        override_destination: bool,
+    ) -> Result<Self, String> {
+        let (kind, default_port) = match name.to_ascii_lowercase().as_str() {
+            "http" => (SniffProtocol::Http, 80),
+            "tls" => (SniffProtocol::Tls, 443),
+            "quic" => (SniffProtocol::Quic, 443),
+            _ => return Err(format!("not find the sniffer[{name}]")),
+        };
+        if ports.is_empty() {
+            ports.push(default_port..=default_port);
+        }
+        Ok(Self {
+            kind,
+            ports,
+            override_destination,
+        })
+    }
+
+    fn supports(&self, port: u16) -> bool {
+        self.ports.iter().any(|range| range.contains(&port))
+    }
+}
+
+fn parse_ports(list: &[String]) -> Result<Vec<RangeInclusive<u16>>, String> {
+    list.iter()
+        .filter(|port| !port.is_empty())
+        .map(|port| {
+            let port = port.trim();
+            if port.is_empty() {
+                return Ok(0..=0);
+            }
+            let (start, end) = port.split_once('-').unwrap_or((port, port));
+            let parse = |value: &str| {
+                value
+                    .trim_matches(['[', ']', ' '])
+                    .parse::<u64>()
+                    .map(|number| number as u16)
+                    .map_err(|_| format!("invalid range: {port}"))
+            };
+            let (start, end) = (parse(start)?, parse(end)?);
+            Ok(start.min(end)..=start.max(end))
+        })
+        .collect()
+}
+
+async fn read_prefix(
+    inbound: &mut (impl AsyncRead + Unpin),
+    prefix: &mut Vec<u8>,
+    want: usize,
+    deadline: Instant,
+) -> bool {
+    if want > MAX_PREFIX {
+        return false;
+    }
+    while prefix.len() < want {
+        let remaining = MAX_PREFIX - prefix.len();
+        prefix.reserve(remaining.min(READ_CHUNK.max(want - prefix.len())));
+        let mut reader = (&mut *inbound).take(remaining as u64);
+        if !matches!(
+            timeout_at(deadline, reader.read_buf(prefix)).await,
+            Ok(Ok(1..))
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn sniff_more<'a>(
+    inbound: &mut (impl AsyncRead + Unpin),
+    prefix: &mut Vec<u8>,
+    candidates: &mut Vec<(&'a Protocol, usize)>,
+) -> Option<(String, &'a Protocol)> {
+    let deadline = Instant::now() + READ_WINDOW;
+    let mut want = prefix.len();
+    while read_prefix(inbound, prefix, want, deadline).await {
+        let mut result = None;
+        candidates.retain_mut(|(protocol, minimum)| {
+            if result.is_some() {
+                return false;
+            }
+            if *minimum > prefix.len() {
+                return true;
+            }
+            let sniffed = match protocol.kind {
+                SniffProtocol::Tls => sniff_tls(prefix),
+                SniffProtocol::Http => sniff_http(prefix),
+                SniffProtocol::Quic => return false,
+            };
+            match sniffed {
+                Ok(domain) => {
+                    result = Some((domain, *protocol));
+                    false
+                }
+                Err(SniffError::NeedMoreData(size)) if size > prefix.len() => {
+                    *minimum = size;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if result.is_some() {
+            return result;
+        }
+        want = candidates.iter().map(|(_, minimum)| *minimum).min()?;
+    }
+    None
+}
+
+#[derive(Default)]
+struct DomainFilter {
+    domains: Option<DomainSet>,
+    extra: Vec<Arc<dyn DomainMatcher>>,
+}
+
+impl DomainFilter {
+    fn new(
+        patterns: &[String],
+        field: &str,
+        geo: &GeoRuntime,
+        providers: &RuleProviders,
+    ) -> Result<Self, String> {
+        let mut builder = DomainSetBuilder::new();
+        let mut extra: Vec<Arc<dyn DomainMatcher>> = Vec::new();
+        for (index, pattern) in patterns.iter().enumerate() {
+            let context = |error| format!("{field}[{index}] {pattern:?}: {error}");
+            if let Some(values) = selector(pattern, "geosite") {
+                for value in values {
+                    extra.push(Arc::new(geo.sites.list(value).map_err(context)?));
+                }
+            } else if let Some(values) = selector(pattern, "rule-set") {
+                for value in values {
+                    extra.push(
+                        find_provider(providers, value, RuleBehavior::IpCidr, "domain")
+                            .map_err(context)?,
+                    );
+                }
+            } else {
+                builder
+                    .insert(pattern)
+                    .map_err(|error| format!("{field}[{index}]: {error}"))?;
+            }
+        }
+        Ok(Self {
+            domains: builder.build(),
+            extra,
+        })
+    }
+
+    fn matches(&self, domain: &str) -> bool {
+        self.domains.as_ref().is_some_and(|set| set.has(domain))
+            || self
+                .extra
+                .iter()
+                .any(|matcher| matcher.apply_domain(domain))
+    }
+}
+
+#[derive(Default)]
+struct AddressFilter {
+    addresses: IpCidrSet,
+    countries: Vec<String>,
+    providers: Vec<Arc<RuleProvider>>,
+}
+
+impl AddressFilter {
+    fn new(
+        patterns: &[String],
+        geo: &GeoRuntime,
+        providers: &RuleProviders,
+    ) -> Result<Self, String> {
+        let mut filter = Self::default();
+        for pattern in patterns {
+            if let Some(values) = selector(pattern, "geoip") {
+                for country in values.map(str::to_ascii_lowercase) {
+                    if country != "lan" {
+                        geo.ips.prepare(&country)?;
+                    }
+                    filter.countries.push(country);
+                }
+            } else if let Some(values) = selector(pattern, "rule-set") {
+                for value in values {
+                    filter.providers.push(find_provider(
+                        providers,
+                        value,
+                        RuleBehavior::Domain,
+                        "ipcidr",
+                    )?);
+                }
+            } else {
+                filter
+                    .addresses
+                    .add_ip_cidr_str(pattern)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        filter.addresses.merge();
+        Ok(filter)
+    }
+
+    fn matches(&self, ip: Option<IpAddr>, geo: Option<&GeoRuntime>) -> bool {
+        let Some(ip) = ip.map(|ip| ip.to_canonical()) else {
+            return false;
+        };
+        self.addresses.match_ip(ip)
+            || self.countries.iter().any(|country| {
+                if country == "lan" {
+                    is_lan(ip)
+                } else {
+                    geo.and_then(|geo| geo.ips.match_address(country, ip))
+                        .unwrap_or(false)
+                }
+            })
+            || self.providers.iter().any(|provider| {
+                let mut metadata = Metadata {
+                    dst_ip: Some(ip),
+                    ..Default::default()
+                };
+                provider.matches(
+                    &mut metadata,
+                    &mut RuleMatchHelper {
+                        match_geoip: Some(&|country, metadata, source| {
+                            geo.is_some_and(|geo| geo.ips.matches(country, metadata, source))
+                        }),
+                        match_asn: Some(&|asn, metadata, source| {
+                            geo.is_some_and(|geo| geo.asns.matches(asn, metadata, source))
+                        }),
+                        ..Default::default()
+                    },
+                )
+            })
+    }
+}
+
+pub(crate) fn selector<'a>(
+    pattern: &'a str,
+    expected: &str,
+) -> Option<impl Iterator<Item = &'a str>> {
+    let (prefix, values) = pattern.split_once(':')?;
+    prefix.eq_ignore_ascii_case(expected).then(|| {
+        values
+            .split_once(':')
+            .map_or(values, |(list, _)| list)
+            .split(',')
+    })
+}
+
+fn find_provider(
+    providers: &RuleProviders,
+    name: &str,
+    excluded: RuleBehavior,
+    expected: &str,
+) -> Result<Arc<RuleProvider>, String> {
+    let provider = providers
+        .get(name)
+        .ok_or_else(|| format!("not found rule-set: {name}"))?;
+    if provider.behavior() == excluded {
+        let actual = if excluded == RuleBehavior::IpCidr {
+            "IPCIDR"
+        } else {
+            "Domain"
+        };
+        return Err(format!(
+            "rule provider type error, expect {expected},actual {actual}",
+        ));
+    }
+    Ok(provider.clone())
+}

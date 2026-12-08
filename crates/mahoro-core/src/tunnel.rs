@@ -20,7 +20,6 @@ use mahoro_dns::hosts::{HostValue, HostsTable};
 use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
-use mahoro_net::sniffer::sniff_tcp;
 use mahoro_outbound::adapter::{
     BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
 };
@@ -44,6 +43,7 @@ use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
 use crate::rule_provider::{RuleProvider, RuleProviders};
+use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
@@ -53,7 +53,6 @@ fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
 }
 
 const RELAY_BUF_SIZE: usize = 32 * 1024;
-const SNIFF_PEEK_TIMEOUT: Duration = Duration::from_millis(120);
 const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Serializable rule info entry returned by `GET /rules`.
@@ -98,6 +97,7 @@ fn find_proxy_in_chain(
 pub struct Tunnel {
     mode: AtomicU8,
     sniffer_enabled: AtomicBool,
+    sniffer: Sniffer,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     sub_rules: SubRulesMap,
     geo: Option<Arc<GeoRuntime>>,
@@ -143,6 +143,7 @@ impl Tunnel {
         Self {
             mode: AtomicU8::new(mode_to_u8(mode)),
             sniffer_enabled: AtomicBool::new(false),
+            sniffer: Sniffer::default(),
             rules: RwLock::new(Vec::new()),
             geo: None,
             rule_providers: RuleProviders::new(),
@@ -371,6 +372,7 @@ impl Tunnel {
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.geo = Some(geo.clone());
         tunnel.provider_http = HttpSettings::from(raw);
+        tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
         tunnel.rule_providers = rule_providers;
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
@@ -1110,21 +1112,19 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         Self::apply_dns_mapping(&self.resolver, &mut metadata);
-        // Optional SNI sniffing when host is missing and sniffer is enabled.
-        let mut sniffed_prefix = Vec::new();
-        if self.sniffer_enabled.load(Ordering::Acquire) && metadata.host.is_empty() {
-            let mut peek_buf = vec![0u8; 4096];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(SNIFF_PEEK_TIMEOUT, inbound.read(&mut peek_buf)).await
-                && n > 0
-            {
-                peek_buf.truncate(n);
-                if let Ok(res) = sniff_tcp(&peek_buf) {
-                    metadata.sniff_host = res.domain.clone();
-                    metadata.host = res.domain;
-                }
-                sniffed_prefix = peek_buf;
-            }
+        let missing_fakeip = metadata.host.is_empty()
+            && metadata
+                .dst_ip
+                .is_some_and(|ip| self.resolver.is_fakeip(ip));
+        let (mut sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
+            self.sniffer
+                .sniff_tcp(&mut inbound, &mut metadata, self.geo.as_deref())
+                .await
+        } else {
+            (Vec::new(), false)
+        };
+        if missing_fakeip && !sniffed {
+            return Err(io::Error::other("fake DNS record missing"));
         }
 
         let first_payload_deadline = tokio::time::Instant::now() + FIRST_PAYLOAD_TIMEOUT;

@@ -10,6 +10,7 @@ mod geo_runtime;
 pub mod proxy_provider;
 mod resource;
 pub mod rule_provider;
+mod sniffer;
 pub mod stats;
 pub mod tunnel;
 pub mod udp;
