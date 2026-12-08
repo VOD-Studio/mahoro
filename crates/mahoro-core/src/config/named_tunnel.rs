@@ -5,6 +5,17 @@ use mahoro_common::structure::{DynValue, GoIntError, StructureDecoder, parse_go_
 
 use super::{ConfigError, diagnostic, listen_address};
 
+/// Binding and routing options embedded by named inbounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedListenerConfig {
+    pub name: String,
+    pub listen: String,
+    pub ports: Vec<RangeInclusive<u16>>,
+    pub proxy: String,
+    pub rule: String,
+    pub routing_mark: i32,
+}
+
 /// A fixed-target listener declared under `listeners:`.
 #[derive(Debug)]
 pub struct NamedTunnelConfig {
@@ -24,28 +35,51 @@ impl NamedTunnelConfig {
         mapping: &IndexMap<String, DynValue>,
     ) -> Result<Self, ConfigError> {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
-        let invalid =
-            |error| ConfigError::ReferenceDiagnostic(format!("listener {index}: {error}"));
         let mut errors = Vec::new();
 
         // The reference decoder visits TunnelOption before its embedded BaseOption.
         let network = collect_error(&mut errors, decode_network(&fields));
-        let mut text = |key| {
-            let value = fields
-                .get_string_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(|_| type_mismatch(key, "string", fields.get(key)));
-            collect_error(&mut errors, value)
-        };
-        let target = text("target");
+        let target = collect_error(&mut errors, decode_text(&fields, "target", "target"));
+        let NamedListenerConfig {
+            name,
+            listen,
+            ports,
+            proxy,
+            rule,
+            routing_mark,
+        } = NamedListenerConfig::decode(index, &fields, errors, &["name", "network", "target"])?;
+        Ok(Self {
+            name,
+            listen,
+            ports,
+            network,
+            target,
+            proxy,
+            rule,
+            routing_mark,
+        })
+    }
+}
+
+impl NamedListenerConfig {
+    pub(super) fn decode(
+        index: usize,
+        fields: &StructureDecoder<'_>,
+        mut errors: Vec<String>,
+        required: &[&str],
+    ) -> Result<Self, ConfigError> {
+        let invalid =
+            |error| ConfigError::ReferenceDiagnostic(format!("listener {index}: {error}"));
+        let mut text = |key| collect_error(&mut errors, decode_text(fields, key, key));
         let name = text("name");
         let mut listen = text("listen");
         let port = text("port");
         let rule = text("rule");
         let proxy = text("proxy");
-        let routing_mark = collect_error(&mut errors, decode_routing_mark(&fields));
-        let unset: Vec<_> = ["name", "network", "target"]
-            .into_iter()
+        let routing_mark = collect_error(&mut errors, decode_routing_mark(fields));
+        let unset: Vec<_> = required
+            .iter()
+            .copied()
             .filter(|key| fields.get(key).is_none())
             .collect();
         if !unset.is_empty() {
@@ -65,8 +99,6 @@ impl NamedTunnelConfig {
             name,
             listen,
             ports: listener_ports(&port).map_err(invalid)?,
-            network,
-            target,
             proxy,
             rule,
             routing_mark,
@@ -74,7 +106,18 @@ impl NamedTunnelConfig {
     }
 }
 
-fn collect_error<T: Default>(errors: &mut Vec<String>, result: Result<T, String>) -> T {
+pub(super) fn decode_text(
+    fields: &StructureDecoder<'_>,
+    key: &str,
+    path: &str,
+) -> Result<String, String> {
+    fields
+        .get_string_opt(key)
+        .map(Option::unwrap_or_default)
+        .map_err(|_| type_mismatch(path, "string", fields.get(key)))
+}
+
+pub(super) fn collect_error<T: Default>(errors: &mut Vec<String>, result: Result<T, String>) -> T {
     result.unwrap_or_else(|error| {
         errors.push(error);
         T::default()
@@ -82,7 +125,14 @@ fn collect_error<T: Default>(errors: &mut Vec<String>, result: Result<T, String>
 }
 
 fn type_mismatch(key: &str, expected: &str, actual: Option<&DynValue>) -> String {
-    let actual = match actual {
+    format!(
+        "'{key}' expected type '{expected}', got unconvertible type '{}'",
+        go_kind(actual),
+    )
+}
+
+pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {
+    match actual {
         None | Some(DynValue::Null) => "nil",
         Some(DynValue::Bool(_)) => "bool",
         Some(DynValue::Int(_)) => "int",
@@ -91,8 +141,7 @@ fn type_mismatch(key: &str, expected: &str, actual: Option<&DynValue>) -> String
         Some(DynValue::String(_)) => "string",
         Some(DynValue::Seq(_)) => "[]interface {}",
         Some(DynValue::Map(_)) => "map[string]interface {}",
-    };
-    format!("'{key}' expected type '{expected}', got unconvertible type '{actual}'")
+    }
 }
 
 fn decode_network(fields: &StructureDecoder<'_>) -> Result<Vec<String>, String> {

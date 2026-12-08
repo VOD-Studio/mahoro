@@ -31,6 +31,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+mod named_http;
 mod service_ports;
 
 #[derive(Clone, Copy)]
@@ -321,57 +322,70 @@ struct TunnelBinding {
 
 impl TunnelBinding {
     async fn bind(&self, options: TcpListenOptions) -> io::Result<BoundListener> {
-        let (host, port) =
-            split_tunnel_address(&self.address).ok_or(io::ErrorKind::InvalidInput)?;
-        let port = if port.is_empty() {
-            0
-        } else if let Ok(number) = port.parse::<i64>() {
-            u16::try_from(number).map_err(|_| io::ErrorKind::InvalidInput)?
-        } else {
-            service_ports::lookup(self.transport, port).ok_or_else(|| {
-                let network = match self.transport {
-                    ListenerTransport::Tcp => "tcp",
-                    ListenerTransport::Udp => "udp",
-                };
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("listen {network}: lookup {network}/{port}: unknown port"),
-                )
-            })?
-        };
-        let address = match host {
-            "" | "0.0.0.0" => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
-            "localhost" => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
-            host => match host.parse::<IpAddr>() {
-                Ok(ip) => SocketAddr::new(ip, port),
-                Err(_)
-                    if host
-                        .split_once('%')
-                        .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok()) =>
-                {
-                    tokio::net::lookup_host((host, port))
-                        .await?
-                        .next()
-                        .ok_or(io::ErrorKind::AddrNotAvailable)?
-                }
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid network address: {}", self.address),
-                    ));
-                }
-            },
-        };
-        let key = ListenerKey {
-            address,
-            transport: self.transport,
-        };
-        BoundListener::bind(key, self.routing_mark, options)
+        bind_endpoint(&self.address, self.transport, self.routing_mark, options).await
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
         let (host, port) = split_tunnel_address(&self.target)?;
         ForwardTarget::new(host, port.parse().ok()?, self.route.clone())
+    }
+}
+
+async fn bind_endpoint(
+    endpoint: &str,
+    transport: ListenerTransport,
+    routing_mark: i32,
+    options: TcpListenOptions,
+) -> io::Result<BoundListener> {
+    let (host, port) = split_tunnel_address(endpoint).ok_or(io::ErrorKind::InvalidInput)?;
+    let port = if port.is_empty() {
+        0
+    } else if let Ok(number) = port.parse::<i64>() {
+        u16::try_from(number).map_err(|_| io::ErrorKind::InvalidInput)?
+    } else {
+        service_ports::lookup(transport, port).ok_or_else(|| {
+            let network = match transport {
+                ListenerTransport::Tcp => "tcp",
+                ListenerTransport::Udp => "udp",
+            };
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("listen {network}: lookup {network}/{port}: unknown port"),
+            )
+        })?
+    };
+    let address = match host {
+        "" | "0.0.0.0" => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+        "localhost" => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        host => match host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port),
+            Err(_)
+                if host
+                    .split_once('%')
+                    .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok()) =>
+            {
+                tokio::net::lookup_host((host, port))
+                    .await?
+                    .next()
+                    .ok_or(io::ErrorKind::AddrNotAvailable)?
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid network address: {endpoint}"),
+                ));
+            }
+        },
+    };
+    let key = ListenerKey { address, transport };
+    BoundListener::bind(key, routing_mark, options)
+}
+
+fn named_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -393,13 +407,8 @@ fn named_tunnel_bindings(listener: NamedTunnelConfig) -> impl Iterator<Item = Tu
         proxy: listener.proxy,
         rule: listener.rule,
     };
-    let host = if listener.listen.contains(':') {
-        format!("[{}]", listener.listen)
-    } else {
-        listener.listen
-    };
     listener.ports.into_iter().flatten().flat_map(move |port| {
-        let address = format!("{host}:{port}");
+        let address = named_endpoint(&listener.listen, port);
         types
             .iter()
             .map(|&transport| TunnelBinding {
@@ -627,6 +636,7 @@ pub struct Executor {
     udp_sessions: SocksUdpSessions,
     dns: Arc<Mutex<DnsListeners>>,
     tunnels: Arc<Mutex<TunnelListeners>>,
+    named_http: Arc<Mutex<named_http::HttpListeners>>,
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
@@ -672,6 +682,8 @@ impl Executor {
             .collect();
         let mut dns = DnsListeners::default();
         dns.update(rx.clone()).await;
+        let mut named_http = named_http::HttpListeners::default();
+        named_http.update(config.named_http, rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(config.tunnels, config.named_tunnels, rx, &udp_sessions)
@@ -683,6 +695,7 @@ impl Executor {
             udp_sessions,
             dns: Arc::new(Mutex::new(dns)),
             tunnels: Arc::new(Mutex::new(tunnels)),
+            named_http: Arc::new(Mutex::new(named_http)),
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
@@ -783,7 +796,7 @@ impl Executor {
         config: ValidatedConfig,
         old: &RunningConfig,
     ) -> Result<Arc<RawConfig>, String> {
-        ensure_supported_inbounds(&config.raw)?;
+        ensure_supported_inbounds(&config)?;
         Tunnel::prepare_geodata(&config, &self.home).await?;
         let tunnel = Tunnel::from_validated_config_at(
             &config,
@@ -797,6 +810,11 @@ impl Executor {
         let raw = live.running.raw.clone();
         self.replace_listeners(listeners, live, true).await?;
         self.dns.lock().await.update(self.live.subscribe()).await;
+        self.named_http
+            .lock()
+            .await
+            .update(config.named_http, self.live.subscribe())
+            .await;
         self.tunnels
             .lock()
             .await
@@ -1084,7 +1102,8 @@ pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, Stri
     crate::read_config_file(&resolved).map_err(|error| error.to_string())
 }
 
-pub fn ensure_supported_inbounds(raw: &RawConfig) -> Result<(), String> {
+pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
+    let raw = &config.raw;
     if raw.redir_port != 0
         || raw.tproxy_port != 0
         || raw.tun.enable
@@ -1092,10 +1111,21 @@ pub fn ensure_supported_inbounds(raw: &RawConfig) -> Result<(), String> {
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if kind == "tunnel")
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "tunnel"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
+    }
+    if config.named_http.iter().any(|http| {
+        let tls = &http.tls;
+        (!tls.certificate.is_empty() && !tls.private_key.is_empty())
+            || mahoro_tls::ca::ClientAuthMode::from_config(
+                &tls.client_auth_type,
+                !tls.client_auth_cert.is_empty(),
+            )
+            .verifies_chain()
+    }) {
+        return Err("TLS is unavailable for named HTTP listeners".to_owned());
     }
     Ok(())
 }

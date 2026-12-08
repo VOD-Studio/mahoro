@@ -17,12 +17,39 @@ use tokio::net::TcpListener;
 
 use crate::PrefixedStream;
 
+/// Inbound name and optional routing overrides for an HTTP listener.
+#[derive(Clone, Copy, Default)]
+pub struct HttpRoute<'a> {
+    pub name: &'a str,
+    pub rule: &'a str,
+    pub proxy: &'a str,
+}
+
 /// Handles a single accepted HTTP proxy connection (used by both `HttpListener` and `MixedListener`).
 pub async fn handle_http_conn<IO>(
-    mut stream: IO,
+    stream: IO,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     inbound_name: &str,
+    auth: Option<&AuthStore>,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let route = HttpRoute {
+        name: inbound_name,
+        ..Default::default()
+    };
+    handle_http_route(stream, peer_addr, local_addr, route, auth, tunnel).await
+}
+
+/// Handles an HTTP proxy connection with the named listener's routing overrides.
+pub async fn handle_http_route<IO>(
+    mut stream: IO,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    route: HttpRoute<'_>,
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()>
@@ -67,7 +94,7 @@ where
         stream.write_all(response.as_bytes()).await?;
         stream.flush().await?;
 
-        let mut meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, user);
+        let mut meta = build_metadata(host, port, peer_addr, local_addr, route, user);
         meta.inbound_type = InboundType::Https;
         tunnel.handle_tcp(stream, meta).await
     } else {
@@ -83,7 +110,7 @@ where
         }
         rewritten.push_str("\r\n");
 
-        let meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, user);
+        let meta = build_metadata(host, port, peer_addr, local_addr, route, user);
         let prefixed = PrefixedStream::new(rewritten.into_bytes(), stream);
         tunnel.handle_tcp(prefixed, meta).await
     }
@@ -174,7 +201,7 @@ fn build_metadata(
     port: u16,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
-    inbound_name: &str,
+    route: HttpRoute<'_>,
     user: String,
 ) -> Metadata {
     let (dst_ip, dst_host) = match host.parse::<IpAddr>() {
@@ -184,15 +211,17 @@ fn build_metadata(
     Metadata {
         network: Network::Tcp,
         inbound_type: InboundType::Http,
-        src_ip: Some(peer_addr.ip()),
+        src_ip: Some(peer_addr.ip().to_canonical()),
         src_port: peer_addr.port(),
         dst_ip,
         dst_port: port,
         host: dst_host,
-        in_name: inbound_name.to_string(),
-        in_ip: Some(local_addr.ip()),
+        in_name: route.name.to_owned(),
+        in_ip: Some(local_addr.ip().to_canonical()),
         in_port: local_addr.port(),
         in_user: user,
+        special_proxy: route.proxy.to_owned(),
+        special_rules: route.rule.to_owned(),
         ..Default::default()
     }
 }

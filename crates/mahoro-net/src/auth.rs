@@ -19,14 +19,18 @@ impl AuthStore {
     /// Parses Clash `authentication:` entries (`"user:pass"`) into an [`AuthStore`].
     #[must_use]
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut map = HashMap::new();
-        for entry in entries {
-            if let Some((user, pass)) = entry.split_once(':') {
-                map.insert(user.to_owned(), pass.to_owned());
-            }
-        }
+        Self::from_credentials(entries.into_iter().filter_map(|entry| {
+            entry
+                .split_once(':')
+                .map(|(user, pass)| (user.to_owned(), pass.to_owned()))
+        }))
+    }
+
+    /// Builds a credential store from username/password pairs.
+    #[must_use]
+    pub fn from_credentials(entries: impl IntoIterator<Item = (String, String)>) -> Self {
         Self {
-            users: RwLock::new(map),
+            users: RwLock::new(entries.into_iter().collect()),
         }
     }
 

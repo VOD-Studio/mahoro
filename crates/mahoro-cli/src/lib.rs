@@ -342,7 +342,7 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     }
     let settings = Settings::new(flags, false).ok()?;
     let config = settings.load().ok()?;
-    ensure_supported_inbounds(&config.raw).ok()?;
+    ensure_supported_inbounds(&config).ok()?;
     check_controller(&config.raw).ok()?;
     let runtime = runtime().ok()?;
     if let Err(error) = runtime.block_on(Tunnel::prepare_geodata(&config, &settings.home)) {
@@ -374,7 +374,7 @@ fn check_controller(raw: &RawConfig) -> Result<(), String> {
 }
 
 fn start(settings: Settings, config: ValidatedConfig) -> Result<(), String> {
-    ensure_supported_inbounds(&config.raw)?;
+    ensure_supported_inbounds(&config)?;
     check_controller(&config.raw)?;
     let runtime = runtime()?;
     runtime.block_on(Tunnel::prepare_geodata(&config, &settings.home))?;

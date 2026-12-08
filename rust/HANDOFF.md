@@ -143,6 +143,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 命名隧道的 `listen` 校验对齐 IPv4、IPv6、内嵌 IPv4、作用域后缀和出错位置的文案。控制面返回原始错误文本，`-t` 按参考实现的日志格式处理百分号和 Unicode 字符。[命名隧道实机对照](app-cases/named-tunnel-parity.py)
 - 命名隧道按参考结构解码器的顺序汇总字段类型错误和缺少的字段。实机核对网络数组下标、`routing-mark` 的语法和溢出、科学计数法、非法端口和重名，同时校验 `-t` 日志和控制面 400 响应。Front Door 回退日志为空。[命名隧道实机对照](app-cases/named-tunnel-parity.py)
 - HTTP 和 Mixed 入站对齐 Basic 鉴权的响应头及状态码。缺少凭据返回 407，错误凭据返回 403。客户端可用 `Proxy-Connection: keep-alive` 在同一连接上重试，CONNECT 应答沿用请求的 HTTP 版本。实机核对了 HTTP/1.0、大小写混合的 Basic 前缀、实际流量和 `IN-USER` 规则命中。[HTTP 入站实机对照](app-cases/http-inbound-parity.py)
+- `listeners:` 下的明文 `type: http` 支持端口列表、独立用户、入站名称和 `rule`、`proxy` 路由覆盖。省略用户表时继承全局鉴权、来源限制和跳过鉴权前缀。显式空用户表允许该监听器关闭鉴权。实机核对 CONNECT、普通 HTTP 转发、重复名称、认证表热更新和旧连接保留。命名 HTTP 的 TLS 及 REALITY 仍待迁移。[HTTP 入站实机对照](app-cases/http-inbound-parity.py)
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
 - 出站 `tfo` 已接入 Linux TCP 拨号与控制面。内核允许时随 SYN 发送首包，服务端先发数据时等待客户端首包最多 200 毫秒，随后发起普通握手。内核关闭客户端 Fast Open 时，显式启用 `tfo` 的拨号会失败。[出站 Fast Open 实机对照](app-cases/outbound-tfo-parity.py) 核对 SYN 数据、普通 TCP 对端、`dialer-proxy`、provider 覆盖热更新和 Linux 内核禁用行为。Front Door 回退日志为空。
@@ -212,7 +213,7 @@ python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/deb
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
-- 透明代理及 HTTP、SOCKS 等其他自定义入站仍待迁移。其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- 透明代理、命名 SOCKS 和 Mixed 等其他自定义入站仍待迁移。其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

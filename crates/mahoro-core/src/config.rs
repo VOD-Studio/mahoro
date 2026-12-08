@@ -21,10 +21,12 @@ use serde::Deserialize;
 
 mod diagnostic;
 mod listen_address;
+mod named_http;
 mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
-pub use named_tunnel::NamedTunnelConfig;
+pub use named_http::NamedHttpConfig;
+pub use named_tunnel::{NamedListenerConfig, NamedTunnelConfig};
 
 /// Built-in proxy adapter names always available in mihomo configs.
 const BUILTIN_ADAPTERS: &[&str] = &[
@@ -681,7 +683,7 @@ pub struct RawSniffingConfig {
 }
 
 /// `tls:` section — preserves historical mihomo spelling `custom-certifactes` (ADR-002).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawTls {
     pub certificate: String,
@@ -713,6 +715,8 @@ pub struct ValidatedConfig {
     pub tunnels: Vec<TunnelConfig>,
     /// Named fixed-target listeners.
     pub named_tunnels: Vec<NamedTunnelConfig>,
+    /// Named HTTP proxy listeners.
+    pub named_http: Vec<NamedHttpConfig>,
 }
 
 impl ValidatedConfig {
@@ -742,25 +746,33 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         .map(RawTunnel::parse)
         .collect::<Result<Vec<_>, _>>()?;
     let mut named_tunnels = Vec::new();
+    let mut named_http = Vec::new();
     let mut listener_names = HashSet::new();
     for (index, map) in raw.listeners.iter().enumerate() {
-        match map.get("type") {
+        let name = match map.get("type") {
             Some(DynValue::String(kind)) if kind == "tunnel" => {
-                let listener = NamedTunnelConfig::parse(index, map)?;
-                if !listener_names.insert(listener.name.clone()) {
-                    return Err(ConfigError::ReferenceDiagnostic(format!(
-                        "listener {} is the duplicate name",
-                        listener.name
-                    )));
-                }
-                named_tunnels.push(listener);
+                named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
+                &named_tunnels.last().expect("appended named tunnel").name
             }
-            Some(DynValue::String(_)) => {}
+            Some(DynValue::String(kind)) if kind == "http" => {
+                named_http.push(NamedHttpConfig::parse(index, map)?);
+                &named_http
+                    .last()
+                    .expect("appended named HTTP listener")
+                    .listener
+                    .name
+            }
+            Some(DynValue::String(_)) => continue,
             _ => {
                 return Err(ConfigError::ReferenceDiagnostic(format!(
                     "listener {index}: missing type"
                 )));
             }
+        };
+        if !listener_names.insert(name.clone()) {
+            return Err(ConfigError::ReferenceDiagnostic(format!(
+                "listener {name} is the duplicate name"
+            )));
         }
     }
 
@@ -878,6 +890,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         sub_rules,
         tunnels,
         named_tunnels,
+        named_http,
     })
 }
 
