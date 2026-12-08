@@ -94,7 +94,7 @@
 | 0 | `common/contextutils/` | 73 | 73 | 4 (0) | native-rust + app-replay | open |
 | 0 | `common/sockopt/` | 68 | 63 | 3 (0) | native-rust + app-replay | done (socket2 safe reuse/mark/bind_device) |
 | 0 | `component/auth/` | 40 | 73 | 1 (0) | native-rust + app-replay | done (AuthStore constant-time verify) |
-| 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | open |
+| 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | done (ParseECHConfig/ParseECHConfigList in mahoro-tls::ech) |
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
 | 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | open |
 | 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | open |
@@ -113,7 +113,7 @@
 | 1 | `transport/socks5/` | 396 | 24 | 11 (0) | native-rust + app-replay | open |
 | 1 | `transport/vless/encryption/` | 1045 | 0 | 15 (7) | cgo-eligible | open |
 | 2 | `common/net/deadline/` | 741 | 0 | 9 (1) | cgo-eligible | open |
-| 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | open |
+| 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | done (rustls TlsClient + ALPN/SNI/mTLS in mahoro-tls::client) |
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (DnsResolver async API + TTL cache + nameserver-policy) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
@@ -127,7 +127,7 @@
 | 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | open |
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
-| 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | open |
+| 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots + custom PEM/DER CA + SHA-256 fingerprint pin) |
 | 6 | `component/ech/` | 194 | 35 | 3 (1) | cgo-eligible | open |
 | 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |

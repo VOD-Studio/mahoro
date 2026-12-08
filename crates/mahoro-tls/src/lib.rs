@@ -1,10 +1,19 @@
-//! TLS abstraction (rustls default + optional utls-boring), Reality, ECH, and TLS obfuscators.
+//! TLS abstraction (`rustls` default + optional `utls-boring`), custom CA & certificate
+//! fingerprint pinning, and ECHConfigList parser.
 
-/// Returns enabled TLS compile-time feature tags.
+pub mod ca;
+pub mod client;
+pub mod ech;
+
+/// Compile-time feature tags exposed for `-v` and `/version`.
+#[must_use]
 pub fn feature_tags() -> Vec<&'static str> {
-    let mut tags = Vec::new();
-    if cfg!(feature = "utls-boring") {
-        tags.push("utls_boring");
+    #[cfg(feature = "utls-boring")]
+    {
+        vec!["with_utls_boring"]
     }
-    tags
+    #[cfg(not(feature = "utls-boring"))]
+    {
+        Vec::new()
+    }
 }

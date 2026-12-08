@@ -1,0 +1,309 @@
+//! CA root store, SHA-256 certificate fingerprint pinning, and PEM/DER certificate loaders.
+//!
+//! Ported from `reference/mihomo/component/ca/{config.go,fingerprint.go,keypair.go}`.
+
+use std::fmt;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{
+    DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig, SignatureScheme,
+};
+use sha2::{Digest, Sha256};
+
+const BROWSER_FINGERPRINT_NAMES: &[&str] = &[
+    "chrome",
+    "firefox",
+    "safari",
+    "ios",
+    "android",
+    "edge",
+    "360",
+    "qq",
+    "random",
+    "randomized",
+];
+
+/// Error returned by CA store, certificate loader, or fingerprint validation.
+#[derive(Debug)]
+pub enum CaError {
+    /// Empty or malformed certificate/key input.
+    InvalidCertificate(String),
+    /// Invalid SHA-256 fingerprint format or browser fingerprint misuse.
+    InvalidFingerprint(String),
+    /// Underlying `rustls` configuration error.
+    Tls(String),
+}
+
+impl fmt::Display for CaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCertificate(msg) => write!(f, "invalid certificate: {msg}"),
+            Self::InvalidFingerprint(msg) => write!(f, "invalid fingerprint: {msg}"),
+            Self::Tls(msg) => write!(f, "TLS configuration error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CaError {}
+
+/// Computes the lowercase hex SHA-256 fingerprint of a DER-encoded X.509 certificate.
+#[must_use]
+pub fn calculate_fingerprint(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    hex::encode(digest)
+}
+
+/// Parses a hex/colon-separated SHA-256 certificate fingerprint string into 32 bytes.
+pub fn parse_fingerprint(fingerprint: &str) -> Result<[u8; 32], CaError> {
+    let trimmed = fingerprint.trim();
+    if BROWSER_FINGERPRINT_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(trimmed))
+    {
+        return Err(CaError::InvalidFingerprint(
+            "`fingerprint` is used for TLS certificate pinning. If you need to specify the browser fingerprint, use `client-fingerprint`".to_string(),
+        ));
+    }
+
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|&c| c != ':' && !c.is_whitespace())
+        .collect();
+    let bytes = hex::decode(&cleaned)
+        .map_err(|e| CaError::InvalidFingerprint(format!("fingerprint hex decode error: {e}")))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        CaError::InvalidFingerprint(
+            "fingerprint string length error, need 32-byte sha256 fingerprint".to_string(),
+        )
+    })?;
+    Ok(arr)
+}
+
+/// Builds a `rustls::RootCertStore` initialized with Mozilla WebPKI roots plus any custom
+/// PEM/DER certificates (`tls.custom-certifactes` / `tls.certificate`).
+pub fn build_root_store(
+    include_embed_ca: bool,
+    custom_certs: &[String],
+) -> Result<RootCertStore, CaError> {
+    let mut store = RootCertStore::empty();
+    if include_embed_ca {
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    for raw in custom_certs {
+        add_certificates_to_store(&mut store, raw.as_bytes())?;
+    }
+    Ok(store)
+}
+
+/// Appends one or more PEM certificates (or a single raw DER certificate) into `store`.
+pub fn add_certificates_to_store(store: &mut RootCertStore, data: &[u8]) -> Result<(), CaError> {
+    if data.is_empty() {
+        return Err(CaError::InvalidCertificate(
+            "certificate is empty".to_string(),
+        ));
+    }
+
+    let mut cursor = Cursor::new(data);
+    let mut parsed_any = false;
+    for cert in rustls_pemfile::certs(&mut cursor).flatten() {
+        store
+            .add(cert)
+            .map_err(|e| CaError::InvalidCertificate(e.to_string()))?;
+        parsed_any = true;
+    }
+    if parsed_any {
+        return Ok(());
+    }
+
+    // Fallback: treat input as a single raw DER certificate (matches mihomo `ca.AddCertificate`).
+    store
+        .add(CertificateDer::from(data.to_vec()))
+        .map_err(|e| CaError::InvalidCertificate(format!("add certificate failed: {e}")))
+}
+
+/// Parses PEM-encoded certificate chain and private key into `rustls` types.
+pub fn parse_pem_keypair(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), CaError> {
+    let mut cert_cursor = Cursor::new(cert_pem);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cursor)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CaError::InvalidCertificate(format!("parse cert chain: {e}")))?;
+    if certs.is_empty() {
+        return Err(CaError::InvalidCertificate(
+            "no certificates found in PEM".to_string(),
+        ));
+    }
+
+    let mut key_cursor = Cursor::new(key_pem);
+    let key = rustls_pemfile::private_key(&mut key_cursor)
+        .map_err(|e| CaError::InvalidCertificate(format!("parse private key: {e}")))?
+        .ok_or_else(|| CaError::InvalidCertificate("no private key found in PEM".to_string()))?;
+
+    Ok((certs, key))
+}
+
+/// Returns the shared `rustls` crypto provider (portable `ring` backend).
+pub(crate) fn default_crypto_provider() -> Arc<CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "ring backend keeps cross-compilation portable without CMake; PQ/uTLS handled by optional features"
+    )]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Builds a `rustls::ServerConfig` from PEM certificate chain, private key, and ALPN list.
+pub fn build_server_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn: Vec<Vec<u8>>,
+) -> Result<Arc<ServerConfig>, CaError> {
+    let (certs, key) = parse_pem_keypair(cert_pem, key_pem)?;
+    let provider = default_crypto_provider();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CaError::Tls(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| CaError::Tls(e.to_string()))?;
+    cfg.alpn_protocols = alpn;
+    Ok(Arc::new(cfg))
+}
+
+/// Custom `rustls` certificate verifier supporting SHA-256 certificate pinning
+/// (`component/ca/fingerprint.go`).
+#[derive(Debug)]
+pub(crate) struct FingerprintVerifier {
+    expected_sha256: [u8; 32],
+    provider: Arc<CryptoProvider>,
+}
+
+impl FingerprintVerifier {
+    pub(crate) fn new(fingerprint: &str, provider: Arc<CryptoProvider>) -> Result<Self, CaError> {
+        Ok(Self {
+            expected_sha256: parse_fingerprint(fingerprint)?,
+            provider,
+        })
+    }
+}
+
+impl ServerCertVerifier for FingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let matched = std::iter::once(end_entity)
+            .chain(intermediates.iter())
+            .any(|cert| Sha256::digest(cert.as_ref()).as_slice() == self.expected_sha256);
+
+        if matched {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
+                "certificate fingerprints do not match".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Custom `rustls` verifier for `skip-cert-verify: true`.
+#[derive(Debug)]
+pub(crate) struct InsecureSkipVerify {
+    provider: Arc<CryptoProvider>,
+}
+
+impl InsecureSkipVerify {
+    pub(crate) fn new(provider: Arc<CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ServerCertVerifier for InsecureSkipVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
