@@ -38,11 +38,13 @@ const KDF_SALT_RESP_LEN_KEY: &[u8] = b"AEAD Resp Header Len Key";
 const KDF_SALT_RESP_LEN_IV: &[u8] = b"AEAD Resp Header Len IV";
 const KDF_SALT_RESP_KEY: &[u8] = b"AEAD Resp Header Key";
 const KDF_SALT_RESP_IV: &[u8] = b"AEAD Resp Header IV";
+const KDF_SALT_AUTH_LENGTH: &[u8] = b"auth_len";
 
 pub const VERSION: u8 = 1;
 pub const OPT_CHUNK_STREAM: u8 = 0x01;
 const OPT_CHUNK_MASKING: u8 = 0x04;
 const OPT_GLOBAL_PADDING: u8 = 0x08;
+const OPT_AUTHENTICATED_LENGTH: u8 = 0x10;
 
 pub const CMD_TCP: u8 = 1;
 pub const CMD_UDP: u8 = 2;
@@ -469,6 +471,7 @@ enum VmessReadState {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VmessOptions {
     pub global_padding: bool,
+    pub authenticated_length: bool,
 }
 
 impl VmessOptions {
@@ -484,6 +487,9 @@ impl VmessOptions {
         if self.global_padding {
             options |= OPT_GLOBAL_PADDING;
         }
+        if self.authenticated_length {
+            options |= OPT_AUTHENTICATED_LENGTH;
+        }
         options
     }
 }
@@ -491,16 +497,48 @@ impl VmessOptions {
 struct ChunkFraming {
     options: u8,
     shake: Option<Box<Shake128Reader>>,
+    length_auth: Option<LengthAuthentication>,
+}
+
+struct LengthAuthentication {
+    cipher: ChunkCipher,
+    iv: [u8; 16],
 }
 
 impl ChunkFraming {
-    fn new(options: u8, iv: &[u8; 16]) -> Self {
-        let shake = (options & (OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING) != 0).then(|| {
+    fn new(
+        options: u8,
+        security: VmessSecurity,
+        body_iv: &[u8; 16],
+        request_key: &[u8; 16],
+        request_iv: &[u8; 16],
+    ) -> Self {
+        let length_auth = (options & OPT_AUTHENTICATED_LENGTH != 0).then(|| {
+            // Both length streams use the request credentials, while body encryption
+            // and SHAKE padding keep their direction-specific IVs.
+            let derived = vmess_kdf(request_key, &[KDF_SALT_AUTH_LENGTH]);
+            let security = match security {
+                VmessSecurity::Chacha20Poly1305 => VmessSecurity::Chacha20Poly1305,
+                VmessSecurity::Aes128Gcm | VmessSecurity::None => VmessSecurity::Aes128Gcm,
+            };
+            LengthAuthentication {
+                // INFALLIBLE: the KDF output is 32 bytes.
+                cipher: ChunkCipher::new(security, derived.first_chunk::<16>().expect("16 bytes")),
+                iv: *request_iv,
+            }
+        });
+        let needs_shake = options & OPT_GLOBAL_PADDING != 0
+            || length_auth.is_none() && options & OPT_CHUNK_MASKING != 0;
+        let shake = needs_shake.then(|| {
             let mut hash = Shake128::default();
-            Update::update(&mut hash, iv);
+            Update::update(&mut hash, body_iv);
             Box::new(hash.finalize_xof())
         });
-        Self { options, shake }
+        Self {
+            options,
+            shake,
+            length_auth,
+        }
     }
 
     fn chunked(&self) -> bool {
@@ -531,7 +569,40 @@ impl ChunkFraming {
         }
     }
 
-    fn encode_length(&mut self, data_len: usize) -> io::Result<(u16, usize)> {
+    fn length_size(&self) -> usize {
+        2 + if self.length_auth.is_some() {
+            TAG_SIZE
+        } else {
+            0
+        }
+    }
+
+    fn read_length(&mut self, wire: &[u8], count: u16) -> io::Result<(usize, usize)> {
+        let (total, padding) = if let Some(auth) = &self.length_auth {
+            let plain = auth.cipher.open(count, &auth.iv, wire).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "VMess chunk length authentication failed",
+                )
+            })?;
+            let total = u16::from_be_bytes([plain[0], plain[1]]).wrapping_add(TAG_SIZE as u16);
+            (total, self.padding())
+        } else {
+            let padding = self.padding();
+            (self.mask(u16::from_be_bytes([wire[0], wire[1]])), padding)
+        };
+        let length = total.checked_sub(padding).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid VMess chunk padding")
+        })?;
+        Ok((usize::from(length), usize::from(padding)))
+    }
+
+    fn write_length(
+        &mut self,
+        data_len: usize,
+        count: u16,
+        output: &mut Vec<u8>,
+    ) -> io::Result<usize> {
         let data_len = u16::try_from(data_len).map_err(|_| invalid_datagram_length())?;
         // Save the SHAKE position only when the next padding may push this chunk over the limit.
         let saved = (self.options & OPT_GLOBAL_PADDING != 0
@@ -544,7 +615,13 @@ impl ChunkFraming {
             }
             return Err(invalid_datagram_length());
         };
-        Ok((self.mask(total), usize::from(padding)))
+        if let Some(auth) = &self.length_auth {
+            let length = total.wrapping_sub(TAG_SIZE as u16).to_be_bytes();
+            output.extend_from_slice(&auth.cipher.seal(count, &auth.iv, &length));
+        } else {
+            output.extend_from_slice(&self.mask(total).to_be_bytes());
+        }
+        Ok(usize::from(padding))
     }
 }
 
@@ -668,7 +745,7 @@ impl<IO> VmessStream<IO> {
                 state: VmessReadState::RespHeaderLen,
                 resp_v,
                 cipher: ChunkCipher::new(security, &resp_key),
-                framing: ChunkFraming::new(flags, &resp_iv),
+                framing: ChunkFraming::new(flags, security, &resp_iv, &data_key, &data_iv),
                 iv: resp_iv,
                 key: resp_key,
                 count: 0,
@@ -677,7 +754,7 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &data_key),
-                framing: ChunkFraming::new(flags, &data_iv),
+                framing: ChunkFraming::new(flags, security, &data_iv, &data_key, &data_iv),
                 iv: data_iv,
                 count: 0,
                 buffer: sealed_header,
@@ -711,7 +788,7 @@ impl<IO> VmessStream<IO> {
                 state: VmessReadState::ChunkLen,
                 resp_v,
                 cipher: ChunkCipher::new(security, &data_key),
-                framing: ChunkFraming::new(options, &data_iv),
+                framing: ChunkFraming::new(options, security, &data_iv, &data_key, &data_iv),
                 iv: data_iv,
                 key: data_key,
                 count: 0,
@@ -720,7 +797,7 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &resp_key),
-                framing: ChunkFraming::new(options, &resp_iv),
+                framing: ChunkFraming::new(options, security, &resp_iv, &data_key, &data_iv),
                 iv: resp_iv,
                 count: 0,
                 buffer: sealed_resp,
@@ -789,24 +866,18 @@ impl VmessReader {
                     if !self.framing.chunked() {
                         return Ok((!self.raw.is_empty()).then(|| std::mem::take(&mut self.raw)));
                     }
-                    if self.raw.len() < 2 {
+                    let size = self.framing.length_size();
+                    if self.raw.len() < size {
                         return Ok(None);
                     }
-                    let padding = self.framing.padding();
-                    let masked = u16::from_be_bytes([self.raw[0], self.raw[1]]);
-                    let length = self.framing.mask(masked);
-                    let chunk_len = usize::from(length.checked_sub(padding).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid VMess chunk padding")
-                    })?);
-                    self.raw.drain(..2);
+                    let (chunk_len, padding) =
+                        self.framing.read_length(&self.raw[..size], self.count)?;
+                    self.raw.drain(..size);
                     if chunk_len == 0 {
                         self.eof = true;
                         return Ok(None);
                     }
-                    self.state = VmessReadState::ChunkBody {
-                        chunk_len,
-                        padding: usize::from(padding),
-                    };
+                    self.state = VmessReadState::ChunkBody { chunk_len, padding };
                 }
                 VmessReadState::ChunkBody { chunk_len, padding } => {
                     if self.raw.len() < chunk_len + padding {
@@ -866,12 +937,13 @@ impl VmessWriter {
             self.buffer.extend_from_slice(payload);
             return Ok(());
         }
-        let (length, padding) = self
-            .framing
-            .encode_length(payload.len() + self.cipher.overhead())?;
+        let padding = self.framing.write_length(
+            payload.len() + self.cipher.overhead(),
+            self.count,
+            &mut self.buffer,
+        )?;
         let sealed = self.cipher.seal(self.count, &self.iv, payload);
         self.count = self.count.wrapping_add(1);
-        self.buffer.extend_from_slice(&length.to_be_bytes());
         self.buffer.extend_from_slice(&sealed);
         if padding != 0 {
             let start = self.buffer.len();
@@ -1075,7 +1147,7 @@ mod tests {
 
     use crate::socks5::SocksAddr;
     use crate::vmess::{
-        CMD_TCP, VmessSecurity, VmessStream, command_key, open_aead_request_header,
+        CMD_TCP, VmessOptions, VmessSecurity, VmessStream, command_key, open_aead_request_header,
         parse_request_header_body,
     };
 
@@ -1085,10 +1157,16 @@ mod tests {
         let cmd_key = command_key(uid);
         let target = SocksAddr::Domain("example.com".to_string(), 443);
 
-        for sec in [
-            VmessSecurity::Aes128Gcm,
-            VmessSecurity::Chacha20Poly1305,
-            VmessSecurity::None,
+        let combined = VmessOptions {
+            global_padding: true,
+            authenticated_length: true,
+        };
+        for (sec, options) in [
+            (VmessSecurity::Aes128Gcm, VmessOptions::default()),
+            (VmessSecurity::Chacha20Poly1305, VmessOptions::default()),
+            (VmessSecurity::None, VmessOptions::default()),
+            (VmessSecurity::Aes128Gcm, combined),
+            (VmessSecurity::Chacha20Poly1305, combined),
         ] {
             let (c, mut s) = tokio::io::duplex(64 * 1024);
             let expected_target = target.clone();
@@ -1117,7 +1195,8 @@ mod tests {
                 vs.flush().await.unwrap();
             });
 
-            let mut client = VmessStream::client(c, uid, sec, CMD_TCP, &target).unwrap();
+            let mut client =
+                VmessStream::client_with_options(c, uid, sec, CMD_TCP, &target, options).unwrap();
             let msg = vec![0x3Cu8; 18_000];
             client.write_all(&msg).await.unwrap();
             client.flush().await.unwrap();

@@ -72,12 +72,18 @@ def udp_roundtrip(ctl, mixed, port):
 
 
 def verify(binary, probe, probe_port, tcp_port, udp_port):
+    pad = "    global-padding: true\n"
+    auth = "    authenticated-length: true\n"
     cases = [
         ("aes-masked", "aes-128-gcm", "", 5, 3),
-        ("aes-padded", "aes-128-gcm", "    global-padding: true\n", 13, 3),
+        ("aes-padded", "aes-128-gcm", pad, 13, 3),
+        ("aes-authenticated", "aes-128-gcm", auth, 21, 3),
+        ("aes-padded-authenticated", "aes-128-gcm", pad + auth, 29, 3),
         ("chacha-masked", "chacha20-poly1305", "", 5, 4),
-        ("chacha-padded", "chacha20-poly1305", "    global-padding: true\n", 13, 4),
-        ("plaintext", "none", "    global-padding: true\n", 0, 5),
+        ("chacha-padded", "chacha20-poly1305", pad, 13, 4),
+        ("chacha-authenticated", "chacha20-poly1305", auth, 21, 4),
+        ("chacha-padded-authenticated", "chacha20-poly1305", pad + auth, 29, 4),
+        ("plaintext", "none", pad + auth, 0, 5),
     ]
     ctl, mixed = udp["free_ports"](2)
     nodes = "".join(udp["node"](name, probe_port, cipher, options)

@@ -1998,6 +1998,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             adapter.options.global_padding = get_bool(map, "global-padding", false);
+            adapter.options.authenticated_length = get_bool(map, "authenticated-length", false);
             let encoding = get_str(map, "packet-encoding");
             adapter.udp_mode =
                 if encoding.as_deref() == Some("xudp") || get_bool(map, "xudp", false) {
