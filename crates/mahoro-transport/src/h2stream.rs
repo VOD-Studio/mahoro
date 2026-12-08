@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 
 use crate::http_path::request_path;
 
-const WRITE_CHUNK: usize = 16 * 1024;
+pub(crate) const WRITE_CHUNK: usize = 16 * 1024;
 
 /// Configuration from the outbound's `h2-opts` section.
 #[derive(Debug, Clone, Default)]
@@ -73,11 +73,9 @@ pub async fn connect_http2(
             response.status()
         )));
     }
-    let recv = response.into_body();
     Ok(Http2Stream {
         send,
-        recv,
-        pending: Bytes::new(),
+        read: ReceiveBody::new(response.into_body()),
         shutdown: false,
         _driver: driver,
     })
@@ -86,10 +84,83 @@ pub async fn connect_http2(
 /// An open request body (writes) and response body (reads) on one HTTP/2 connection.
 pub struct Http2Stream {
     send: SendStream<Bytes>,
-    recv: RecvStream,
-    pending: Bytes,
+    read: ReceiveBody,
     shutdown: bool,
     _driver: JoinSet<()>,
+}
+
+pub(crate) struct ReceiveBody {
+    stream: RecvStream,
+    pending: Bytes,
+}
+
+impl ReceiveBody {
+    pub(crate) fn new(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            pending: Bytes::new(),
+        }
+    }
+
+    pub(crate) fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_read_limit(cx, out, out.remaining())
+    }
+
+    pub(crate) fn poll_read_limit(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+        limit: usize,
+    ) -> Poll<io::Result<()>> {
+        let limit = out.remaining().min(limit);
+        if limit == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        while self.pending.is_empty() {
+            let Some(frame) = ready!(self.stream.poll_data(cx)) else {
+                return Poll::Ready(Ok(()));
+            };
+            self.pending = frame.map_err(io::Error::other)?;
+        }
+
+        let length = limit.min(self.pending.len());
+        self.stream
+            .flow_control()
+            .release_capacity(length)
+            .map_err(io::Error::other)?;
+        out.put_slice(&self.pending[..length]);
+        self.pending.advance(length);
+        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn poll_trailers(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<http::HeaderMap>>> {
+        self.stream.poll_trailers(cx).map_err(io::Error::other)
+    }
+}
+
+pub(crate) fn poll_send_capacity(
+    send: &mut SendStream<Bytes>,
+    cx: &mut Context<'_>,
+    wanted: usize,
+) -> Poll<io::Result<usize>> {
+    send.reserve_capacity(wanted);
+    let capacity = send.capacity();
+    if capacity == 0 {
+        send.poll_capacity(cx).map(|result| {
+            result
+                .ok_or(io::ErrorKind::BrokenPipe)?
+                .map_err(io::Error::other)
+        })
+    } else {
+        Poll::Ready(Ok(capacity))
+    }
 }
 
 impl AsyncRead for Http2Stream {
@@ -98,24 +169,7 @@ impl AsyncRead for Http2Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if out.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        while self.pending.is_empty() {
-            let Some(frame) = ready!(self.recv.poll_data(cx)) else {
-                return Poll::Ready(Ok(()));
-            };
-            self.pending = frame.map_err(io::Error::other)?;
-        }
-
-        let length = out.remaining().min(self.pending.len());
-        self.recv
-            .flow_control()
-            .release_capacity(length)
-            .map_err(io::Error::other)?;
-        out.put_slice(&self.pending[..length]);
-        self.pending.advance(length);
-        Poll::Ready(Ok(()))
+        self.read.poll_read(cx, out)
     }
 }
 
@@ -132,13 +186,7 @@ impl AsyncWrite for Http2Stream {
             return Poll::Ready(Ok(0));
         }
         let wanted = input.len().min(WRITE_CHUNK);
-        self.send.reserve_capacity(wanted);
-        let mut capacity = self.send.capacity();
-        if capacity == 0 {
-            capacity = ready!(self.send.poll_capacity(cx))
-                .ok_or(io::ErrorKind::BrokenPipe)?
-                .map_err(io::Error::other)?;
-        }
+        let capacity = ready!(poll_send_capacity(&mut self.send, cx, wanted))?;
         let length = wanted.min(capacity);
         self.send
             .send_data(Bytes::copy_from_slice(&input[..length]), false)

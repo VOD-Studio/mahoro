@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/mihomo/transport/gun"
 	"github.com/metacubex/tls"
 )
 
@@ -66,7 +67,7 @@ func certificate() tls.Certificate {
 	return pair
 }
 
-func relay(upstream *net.TCPAddr) http.HandlerFunc {
+func relay(upstream *net.TCPAddr, grpc, encryptedUpstream bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		event := map[string]any{
 			"event":          "request",
@@ -77,6 +78,8 @@ func relay(upstream *net.TCPAddr) http.HandlerFunc {
 			"http":           r.Proto,
 			"acceptEncoding": r.Header.Get("Accept-Encoding"),
 			"userAgent":      r.UserAgent(),
+			"contentType":    r.Header.Get("Content-Type"),
+			"connection":     r.RemoteAddr,
 			"sni":            "",
 		}
 		if r.TLS != nil {
@@ -85,6 +88,35 @@ func relay(upstream *net.TCPAddr) http.HandlerFunc {
 		emit(event)
 		if r.URL.Path == "/non-ok" {
 			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		if r.URL.Path == "/grpc-error" {
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Grpc-Status", "7")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		if grpc {
+			gun.NewServerHandler(gun.ServerOption{
+				ServiceName: r.URL.Path,
+				ConnHandler: func(front net.Conn) {
+					back, err := net.DialTCP("tcp4", nil, upstream)
+					if err != nil {
+						return
+					}
+					defer back.Close()
+					var backend io.ReadWriter = back
+					if encryptedUpstream {
+						backend = tls.Client(back, &tls.Config{InsecureSkipVerify: true})
+					}
+					go func() {
+						io.Copy(backend, front)
+						back.CloseWrite()
+					}()
+					io.Copy(front, backend)
+				},
+			}).ServeHTTP(w, r)
 			return
 		}
 
@@ -117,7 +149,7 @@ func relay(upstream *net.TCPAddr) http.HandlerFunc {
 	}
 }
 
-func serve(upstream *net.TCPAddr, secure bool) {
+func serve(upstream *net.TCPAddr, secure, grpc, encryptedUpstream bool) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
@@ -127,7 +159,7 @@ func serve(upstream *net.TCPAddr, secure bool) {
 	protocols.SetUnencryptedHTTP2(!secure)
 	server := &http.Server{
 		Protocols: protocols,
-		Handler:   relay(upstream),
+		Handler:   relay(upstream, grpc, encryptedUpstream),
 		ErrorLog:  log.New(io.Discard, "", 0),
 	}
 	if secure {
@@ -153,5 +185,5 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	serve(upstream, os.Args[2] == "tls")
+	serve(upstream, os.Args[2] == "tls", len(os.Args) > 3, len(os.Args) > 4)
 }

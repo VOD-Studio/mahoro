@@ -9,6 +9,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -19,6 +20,7 @@ use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::packetaddr::{self, PacketAddr};
@@ -108,7 +110,7 @@ fn metadata_to_socks_addr(metadata: &Metadata) -> io::Result<SocksAddr> {
     }
 }
 
-/// Optional stream transport wrapper (`tcp` / `ws` / `httpupgrade` / `http` / `h2`).
+/// Optional stream transport wrapper (`tcp`, `ws`, `httpupgrade`, `http`, `h2`, or `grpc`).
 #[derive(Debug, Clone, Default)]
 pub enum StreamNetwork {
     #[default]
@@ -117,6 +119,42 @@ pub enum StreamNetwork {
     HttpUpgrade(WsOptions),
     Http1(Http1Options),
     Http2(Http2Options),
+    Grpc {
+        client: Arc<GrpcClient>,
+        authority: String,
+    },
+}
+
+async fn dial_server_transport(
+    server: &str,
+    port: u16,
+    tls_opts: Option<&TlsClientOptions>,
+    require_h2_alpn: bool,
+    ctx: &DialContext,
+) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+    let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
+        stream
+    } else {
+        let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
+        Box::new(ctx.dialer.dial_tcp_concurrent(&addrs, None).await?)
+    };
+    let peer = tcp.as_ref().remote_ip();
+
+    let stream: BoxedStream = if let Some(t_opts) = tls_opts {
+        let options = ech::resolve(t_opts, server, ctx).await?;
+        let client = TlsClient::new(&options).map_err(|e| io::Error::other(e.to_string()))?;
+        let tls_stream = client
+            .connect(tcp, server)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if require_h2_alpn && tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+            return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
+        }
+        Box::new(tls_stream)
+    } else {
+        tcp
+    };
+    Ok((stream, peer))
 }
 
 /// Dials the configured peer over TCP and applies its TLS and stream transport.
@@ -127,32 +165,30 @@ async fn dial_server_stream(
     network: &StreamNetwork,
     ctx: &DialContext,
 ) -> io::Result<BoxedStream> {
-    let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
-        stream
-    } else {
-        let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
-        Box::new(ctx.dialer.dial_tcp_concurrent(&addrs, None).await?)
-    };
-    let peer = tcp.as_ref().remote_ip();
-
     let http2_tls = tls_opts
-        .filter(|_| matches!(network, StreamNetwork::Http2(_)))
+        .filter(|_| {
+            matches!(
+                network,
+                StreamNetwork::Http2(_) | StreamNetwork::Grpc { .. }
+            )
+        })
         .map(|opts| {
             let mut opts = opts.clone();
             opts.alpn = vec!["h2".to_owned()];
             opts
         });
-    let mut stream: BoxedStream = if let Some(t_opts) = http2_tls.as_ref().or(tls_opts) {
-        let options = ech::resolve(t_opts, server, ctx).await?;
-        let client = TlsClient::new(&options).map_err(|e| io::Error::other(e.to_string()))?;
-        let tls_stream = client
-            .connect(tcp, server)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Box::new(tls_stream)
-    } else {
-        tcp
-    };
+    let tls_opts = http2_tls.as_ref().or(tls_opts);
+    if let StreamNetwork::Grpc { client, authority } = network {
+        let (stream, peer) = tokio::time::timeout(
+            DEFAULT_TCP_TIMEOUT,
+            client.open(authority, || {
+                dial_server_transport(server, port, tls_opts, true, ctx)
+            }),
+        )
+        .await??;
+        return Ok(with_remote_ip(Box::new(stream), peer));
+    }
+    let (mut stream, peer) = dial_server_transport(server, port, tls_opts, false, ctx).await?;
 
     if let StreamNetwork::Ws(options) | StreamNetwork::HttpUpgrade(options) = network
         && options.max_early_data != 0
@@ -169,6 +205,7 @@ async fn dial_server_stream(
         StreamNetwork::Http2(options) => Box::new(
             tokio::time::timeout(DEFAULT_TCP_TIMEOUT, connect_http2(stream, options)).await??,
         ),
+        StreamNetwork::Grpc { .. } => unreachable!(),
     };
 
     Ok(with_remote_ip(stream, peer))
@@ -1758,6 +1795,13 @@ fn parse_v2ray_tls_opts(
     } else {
         parse_tls_opts(map, server)
     };
+    if matches!(network, StreamNetwork::Grpc { .. }) {
+        tls.server_name = Some(
+            get_str(map, "servername")
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| server.to_owned()),
+        );
+    }
     tls.ech = ech;
     Ok(Some(tls))
 }
@@ -1821,6 +1865,7 @@ fn parse_stream_network(
 fn parse_v2ray_stream_network(
     map: &IndexMap<String, DynValue>,
     server: &str,
+    port: u16,
 ) -> Result<StreamNetwork, String> {
     match get_str(map, "network")
         .unwrap_or_default()
@@ -1829,6 +1874,19 @@ fn parse_v2ray_stream_network(
     {
         "http" => return parse_http1_options(map.get("http-opts")).map(StreamNetwork::Http1),
         "h2" => {}
+        "grpc" => {
+            let authority = get_str(map, "servername")
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    Metadata {
+                        host: server.to_owned(),
+                        dst_port: port,
+                        ..Default::default()
+                    }
+                    .remote_address()
+                });
+            return parse_grpc_network(map, authority);
+        }
         _ => return parse_stream_network(map, server),
     }
     let options = match map.get("h2-opts") {
@@ -1855,6 +1913,47 @@ fn parse_v2ray_stream_network(
         Some(_) => return Err("h2-opts must be a mapping".to_owned()),
     };
     Ok(StreamNetwork::Http2(options))
+}
+
+fn parse_grpc_network(
+    map: &IndexMap<String, DynValue>,
+    authority: String,
+) -> Result<StreamNetwork, String> {
+    let options = match map.get("grpc-opts") {
+        Some(DynValue::Map(fields)) => {
+            let decoder = StructureDecoder::new_weak(fields);
+            let string = |key| {
+                decoder
+                    .get_string_opt(key)
+                    .map(|value| value.unwrap_or_default())
+                    .map_err(|error| error.to_string())
+            };
+            let number = |key| {
+                decoder
+                    .get_i64_opt(key)
+                    .map(|value| value.unwrap_or_default())
+                    .map_err(|error| error.to_string())
+            };
+            GrpcOptions {
+                service_name: string("grpc-service-name")?,
+                user_agent: string("grpc-user-agent")?,
+                ping_interval: Duration::from_nanos(
+                    number("ping-interval")?
+                        .saturating_mul(1_000_000_000)
+                        .max(0) as u64,
+                ),
+                max_connections: number("max-connections")?,
+                min_streams: number("min-streams")?,
+                max_streams: number("max-streams")?,
+            }
+        }
+        Some(DynValue::Null) | None => GrpcOptions::default(),
+        Some(_) => return Err("grpc-opts must be a mapping".to_owned()),
+    };
+    Ok(StreamNetwork::Grpc {
+        client: Arc::new(GrpcClient::new(options)),
+        authority,
+    })
 }
 
 fn parse_http1_options(options: Option<&DynValue>) -> Result<Http1Options, String> {
@@ -2138,12 +2237,28 @@ pub fn parse_proxy_at(
                 .ok_or_else(|| format!("trojan proxy `{name}` missing `password`"))?;
             let mut tls = parse_tls_opts(map, &server);
             tls.ech = ech::parse(map.get("ech-opts"))?;
-            let network = parse_stream_network(map, &server)?;
+            let network = if get_str(map, "network")
+                .is_some_and(|value| value.eq_ignore_ascii_case("grpc"))
+            {
+                let sni = get_str(map, "sni")
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| server.clone());
+                tls.server_name = Some(sni.clone());
+                let authority = if sni.parse::<Ipv6Addr>().is_ok() {
+                    format!("[{sni}]")
+                } else {
+                    sni
+                };
+                parse_grpc_network(map, authority)?
+            } else {
+                parse_stream_network(map, &server)?
+            };
             if !map.contains_key("alpn") {
                 let alpn = match network {
-                    StreamNetwork::Tcp | StreamNetwork::Http1(_) | StreamNetwork::Http2(_) => {
-                        trojan::DEFAULT_ALPN
-                    }
+                    StreamNetwork::Tcp
+                    | StreamNetwork::Http1(_)
+                    | StreamNetwork::Http2(_)
+                    | StreamNetwork::Grpc { .. } => trojan::DEFAULT_ALPN,
                     StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_) => trojan::DEFAULT_WS_ALPN,
                 };
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
@@ -2155,7 +2270,7 @@ pub fn parse_proxy_at(
         "vless" => {
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
-            let network = parse_v2ray_stream_network(map, &server)?;
+            let network = parse_v2ray_stream_network(map, &server, port)?;
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let mut adapter = VlessAdapter::new(
                 name,
@@ -2180,7 +2295,7 @@ pub fn parse_proxy_at(
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vmess proxy `{name}` missing `uuid`"))?;
             let cipher = get_str(map, "cipher").unwrap_or_else(|| "auto".to_string());
-            let network = parse_v2ray_stream_network(map, &server)?;
+            let network = parse_v2ray_stream_network(map, &server, port)?;
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
