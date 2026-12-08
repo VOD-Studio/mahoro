@@ -1,0 +1,288 @@
+//! Static & wildcard `hosts` lookup table plus system `/etc/hosts` loader.
+//!
+//! Ported from `reference/mihomo/component/resolver/hosts/hosts.go` and `dns/hosts.go`.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use mahoro_rules::trie::{DomainError, DomainTrie};
+
+/// Maximum age before re-stating the system hosts file (matches `cacheMaxAge = 5s`).
+const SYSTEM_HOSTS_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// A single resolved value in a `hosts:` entry: either a literal IP or a CNAME domain alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostValue {
+    /// Static IPv4 or IPv6 address.
+    Ip(IpAddr),
+    /// Domain alias (`hosts: { 'a.example': 'b.example' }`).
+    Domain(String),
+}
+
+impl HostValue {
+    /// Parses a string as a literal IP if possible, otherwise as a domain alias.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            Self::Ip(ip)
+        } else {
+            Self::Domain(trimmed.trim_end_matches('.').to_ascii_lowercase())
+        }
+    }
+}
+
+/// Combined custom YAML `hosts:` trie plus optional cached system `/etc/hosts` lookup.
+#[derive(Debug)]
+pub struct HostsTable {
+    trie: DomainTrie<Vec<HostValue>>,
+    use_system_hosts: bool,
+    system_hosts: Mutex<SystemHostsCache>,
+}
+
+impl Default for HostsTable {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl HostsTable {
+    /// Creates an empty [`HostsTable`], optionally backed by the OS hosts file.
+    #[must_use]
+    pub fn new(use_system_hosts: bool) -> Self {
+        Self {
+            trie: DomainTrie::new(),
+            use_system_hosts,
+            system_hosts: Mutex::new(SystemHostsCache::new(default_system_hosts_path())),
+        }
+    }
+
+    /// Creates a [`HostsTable`] backed by a custom system hosts file path (useful for tests).
+    #[must_use]
+    pub fn with_system_hosts_path(path: impl Into<PathBuf>, use_system_hosts: bool) -> Self {
+        Self {
+            trie: DomainTrie::new(),
+            use_system_hosts,
+            system_hosts: Mutex::new(SystemHostsCache::new(path.into())),
+        }
+    }
+
+    /// Inserts a custom host mapping pattern (exact, `*.`, `.`, `+.`) into the trie.
+    pub fn insert(&mut self, pattern: &str, values: Vec<HostValue>) -> Result<(), DomainError> {
+        let normalized = pattern.trim_end_matches('.');
+        self.trie.insert(normalized, values)
+    }
+
+    /// Inserts a single IP or domain alias for `pattern`.
+    pub fn insert_str(&mut self, pattern: &str, value: &str) -> Result<(), DomainError> {
+        self.insert(pattern, vec![HostValue::parse(value)])
+    }
+
+    /// Looks up `host` in custom hosts first, then system `/etc/hosts` if enabled.
+    #[must_use]
+    pub fn lookup(&self, host: &str) -> Option<Vec<HostValue>> {
+        let normalized = host.trim_end_matches('.');
+        if let Some(values) = self.trie.search(normalized) {
+            return Some(values.clone());
+        }
+        if self.use_system_hosts
+            && let Ok(mut cache) = self.system_hosts.lock()
+        {
+            let ips = cache.lookup_host(normalized);
+            if !ips.is_empty() {
+                return Some(ips.into_iter().map(HostValue::Ip).collect());
+            }
+        }
+        None
+    }
+
+    /// Reverse-looks up hostnames associated with `ip` in the system hosts file.
+    #[must_use]
+    pub fn lookup_addr(&self, ip: IpAddr) -> Vec<String> {
+        if !self.use_system_hosts {
+            return Vec::new();
+        }
+        self.system_hosts
+            .lock()
+            .map(|mut cache| cache.lookup_addr(ip))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+struct SystemHostsCache {
+    path: PathBuf,
+    by_name: HashMap<String, Vec<IpAddr>>,
+    by_addr: HashMap<IpAddr, Vec<String>>,
+    expires_at: Option<Instant>,
+    mtime: Option<SystemTime>,
+    size: u64,
+}
+
+impl SystemHostsCache {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            by_name: HashMap::new(),
+            by_addr: HashMap::new(),
+            expires_at: None,
+            mtime: None,
+            size: 0,
+        }
+    }
+
+    fn refresh(&mut self) {
+        let now = Instant::now();
+        if let Some(exp) = self.expires_at
+            && now < exp
+            && !self.by_name.is_empty()
+        {
+            return;
+        }
+
+        let meta = std::fs::metadata(&self.path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
+
+        if meta.is_some() && self.mtime == mtime && self.size == size && self.expires_at.is_some() {
+            self.expires_at = Some(now + SYSTEM_HOSTS_MAX_AGE);
+            return;
+        }
+
+        let (by_name, by_addr) = parse_hosts_file(&self.path);
+        self.by_name = by_name;
+        self.by_addr = by_addr;
+        self.mtime = mtime;
+        self.size = size;
+        self.expires_at = Some(now + SYSTEM_HOSTS_MAX_AGE);
+    }
+
+    fn lookup_host(&mut self, host: &str) -> Vec<IpAddr> {
+        self.refresh();
+        let key = abs_domain_name(&host.to_ascii_lowercase());
+        self.by_name.get(&key).cloned().unwrap_or_default()
+    }
+
+    fn lookup_addr(&mut self, ip: IpAddr) -> Vec<String> {
+        self.refresh();
+        self.by_addr.get(&ip).cloned().unwrap_or_default()
+    }
+}
+
+fn default_system_hosts_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/hosts")
+    }
+}
+
+/// Parses an `/etc/hosts`-formatted file into forward and reverse maps.
+fn parse_hosts_file(path: &Path) -> (HashMap<String, Vec<IpAddr>>, HashMap<IpAddr, Vec<String>>) {
+    let mut by_name: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let mut by_addr: HashMap<IpAddr, Vec<String>> = HashMap::new();
+
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return (by_name, by_addr);
+    };
+
+    for raw_line in contents.lines() {
+        let line = match raw_line.find('#') {
+            Some(idx) => &raw_line[..idx],
+            None => raw_line,
+        };
+        let mut fields = line.split_whitespace();
+        let Some(ip_str) = fields.next() else {
+            continue;
+        };
+        // Strip optional IPv6 zone identifier for pure IpAddr parsing.
+        let ip_clean = ip_str.split('%').next().unwrap_or(ip_str);
+        let Ok(ip) = ip_clean.parse::<IpAddr>() else {
+            continue;
+        };
+
+        for host in fields {
+            let abs = abs_domain_name(host);
+            let key = abs_domain_name(&host.to_ascii_lowercase());
+            by_addr.entry(ip).or_default().push(abs);
+            let addrs = by_name.entry(key).or_default();
+            if !addrs.contains(&ip) {
+                addrs.push(ip);
+            }
+        }
+    }
+
+    (by_name, by_addr)
+}
+
+/// Matches Go's `absDomainName` heuristic (`hosts.go:304`): names containing a dot get a
+/// trailing dot, while bare single-label names (like `localhost`) do not.
+fn abs_domain_name(name: &str) -> String {
+    if name.contains('.') && !name.ends_with('.') {
+        format!("{name}.")
+    } else {
+        name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{HostValue, HostsTable};
+
+    #[test]
+    fn custom_trie_and_system_hosts_lookup() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "mahoro-hosts-test-{}-{}.txt",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &tmp,
+            "# comment\n127.0.0.1 localhost local.dev\n::1 localhost ip6.dev # inline comment\n",
+        )
+        .unwrap();
+
+        let mut table = HostsTable::with_system_hosts_path(&tmp, true);
+        table.insert_str("*.internal.test", "10.0.0.42").unwrap();
+        table
+            .insert_str("alias.test", "target.example.com")
+            .unwrap();
+
+        assert_eq!(
+            table.lookup("api.internal.test"),
+            Some(vec![HostValue::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)))])
+        );
+        assert_eq!(
+            table.lookup("alias.test"),
+            Some(vec![HostValue::Domain("target.example.com".to_string())])
+        );
+        assert_eq!(
+            table.lookup("localhost"),
+            Some(vec![
+                HostValue::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                HostValue::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            ])
+        );
+        assert_eq!(
+            table.lookup("LOCAL.DEV"),
+            Some(vec![HostValue::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))])
+        );
+        assert!(
+            table
+                .lookup_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .contains(&"local.dev.".to_string())
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

@@ -1,25 +1,31 @@
-# Mahoro Port Handoff (Phase 1 Batch 3 / Wave 1D Complete)
+# Mahoro Port Handoff (Phase 2 / Wave 2A–2B Complete)
 
 ## Where the Port Stands
 
-- **Completed**: **Phase 0** + **Phase 1 Batch 1–3 (Wave 1A–1D Core Backbone)** — **21 / 187 units done** (+ `rules/provider` MRSv1 codec & dump wired):
-  - `mahoro-common`: `murmur3` (gate 109/109 exact), `constant/` & `constant/features/` (`Metadata`, `Network`, `InboundType`, `TunnelMode`, `DnsMode`, `FindProcessMode`, `LogLevel`, `RuleType`), `common/yaml/` (`serde-saphyr` YAML v3 compat), `common/structure/` (`DynValue` + `StructureDecoder` weak coercion)
-  - `mahoro-crypto`: `component/age/` (X25519 + ML-KEM-768 PQ, wired into `rust/app`), `component/generator/` (`uuid`/`ss-password`/`reality-keypair`/`wg-keypair`, wired into `rust/app`)
-  - `mahoro-rules`: `component/wildcard/` (gate 272/272 exact), `component/cidr/` (MRSv1 wire exact), `component/trie/` (`DomainTrie` + LOUDS `DomainSet` 58-byte MRSv1 wire exact), `rules/provider/` (MRSv1 codec + `DumpMrs` + `convert-ruleset mrs` wired), `component/geodata/strmatcher/`, `component/geodata/router/` (prost protobuf), `component/geodata/` + `standard/` + `memconservative/`, `component/mmdb/` (multi-schema GeoIP + ASN), `rules/wrapper/`, `rules/common/` (all 21 rule types incl. `fancy-regex`), `rules/logic/` (`AND`/`OR`/`NOT`/`SUB-RULE`), `rules/` (`ParseRule`)
-  - `mahoro-core`: `config/` (all 65 top-level YAML keys, `DefaultRawConfig` defaults, `age` pre-decryption, `custom-certifactes`, rule/sub-rule/adapter validation, wired into `rust/app` `-t`)
-- **Workspace Health**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**31/31** passing) all green with 0 warnings.
+- **Completed**: **Phase 0** + **Phase 1 Batch 1–3 (Core Backbone)** + **Phase 2 / Wave 2A–2B (Net, Sniffer, Cache, Stats, DNS/FakeIP)** — **35 / 187 units done** (+ `rules/provider/` MRSv1 & `dns/` UDP/TCP/Hosts/FakeIP/Policy/Cache):
+  - `mahoro-common`: `murmur3` (gate 109/109), `constant/` & `constant/features/`, `common/yaml/`, `common/structure/`
+  - `mahoro-crypto`: `component/age/` (X25519 + ML-KEM-768 PQ, wired), `component/generator/` (wired)
+  - `mahoro-rules`: `wildcard` (gate 272/272), `cidr`, `trie` (`DomainTrie` + LOUDS `DomainSet`), `mrs` (MRSv1 wire exact), `strmatcher`, `geodata/*`, `mmdb`, `rules/wrapper`, `rules/common` (21 rule types), `rules/logic` (`AND`/`OR`/`NOT`/`SUB-RULE`), `rules/`
+  - `mahoro-net`: `common/sockopt`, `component/keepalive`, `component/dialer` (async TCP/UDP + `tcp-concurrent` race), `component/auth` + `listener/auth`, `component/nat`, `constant/sniffer` + `component/sniffer` (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial AEAD+HP SNI)
+  - `mahoro-core`: `config/` (65-key YAML + `-t` wired), `component/profile/` + `component/profile/cachefile/` (pure-Rust `redb` `mahoro-cache.redb` per ADR-009, 6 tables + 1 MiB eviction + corrupt recovery), `tunnel/statistic/` (`ConnectionManager`, `ConnectionTracker`, `/connections`, `/traffic`, `/memory` JSON)
+  - `mahoro-dns`: `component/resolver/hosts/` (`HostsTable` + `/etc/hosts` mtime cache), `component/fakeip/` (IPv4/IPv6 CIDR pools + LRU + blacklist/whitelist filter), `component/resolver/` + `dns/` core (async UDP/TCP via `hickory-proto`, `nameserver-policy`, TTL cache, raw wire `exchange`)
+- **Workspace Health**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**44/44** passing) all green with 0 warnings.
 - **Whole-App Replay**: **20/20** CLI cases passing against `rust/app` Front Door ([replay-report.md](app-cases/replay-report.md))
-- **Fallback Rate**: **35.0%** (`7/20`, down from `100.0%` → `90.0%` → `70.0%` → `35.0%`):
-  - Remaining 7 fallbacks: 4 `convert-ruleset` `.mrs` write cases (zstd framing policy), 2 negative `-t` cases (exact Go `yaml.v3`/`base64` error text), 1 `-v` case (reference Go build string).
-- **Obligations Standing (`rust-anything obligations . --check`)**: `22` blockers (`16` root CLI flags + `6` unattested Go detector families; `0` waived, `0` attested, `0` bound)
+- **Fallback Rate**: **35.0%** (`7/20`).
+- **Obligations Standing (`rust-anything obligations . --check`)**: `22` blockers (`16` root CLI flags + `6` unattested Go detector families; `0` waived, `0` attested, `0` bound).
 
-## Next Phase
+## Next Phase (Wave 2C–2E)
 
-- **Recommended Next**: Enter **Phase 2 (Production MVP Kernel)** — Wave 2A–2E:
-  1. **Wave 2A**: Async runtime (`tokio`), `mahoro-net` (`Dialer`, socket options, `ProcessFinder`, `Sniffer`), `mahoro-core` `redb` cache (`mahoro-cache.redb`) & connection/traffic stats (`tunnel/statistic`).
-  2. **Wave 2B**: `mahoro-dns` (`Resolver` UDP/TCP/DoT/DoH/DoQ, `FakeIpPool`, `Hosts`).
-  3. **Wave 2C–2D**: `mahoro-tls` (`rustls` + `utls-boring` + Reality), `mahoro-outbound` (12 core outbounds + proxy groups + subscription `common/convert`), `mahoro-inbound` (`HTTP`/`SOCKS`/`Mixed`), `mahoro-core::tunnel`.
-  4. **Wave 2E**: `mahoro-api` (`axum` External Controller REST/WS API — 18 route groups + `app record --http` verification).
+1. **Wave 2C (`mahoro-tls` + `mahoro-transport` + encrypted DNS)**:
+   - `component/ca/`, `component/tls/` (`rustls` default + `utls-boring` feature + Reality + ECH parser)
+   - Upgrade `mahoro-dns` with DoT (`tls://`), DoH (`https://`), DoQ (`quic://`), and DoH3 (`h3://`)
+   - Transports: `socks4`, `socks5`, `ws`, `grpc`/`gun`, `httpupgrade`/`xhttp`, `shadowsocks` AEAD/2022, `vmess`, `vless` (+ Vision), `trojan`, `tuic`, `hysteria2`
+2. **Wave 2D (`mahoro-outbound` + `mahoro-inbound` + `mahoro-core::tunnel`)**:
+   - `adapter/`, `adapter/outbound/` (12 core outbounds: `DIRECT`, `REJECT`, `PASS`, `HTTP`, `SOCKS5`, `SS`, `VMess`, `VLESS`, `Trojan`, `Hysteria2`, `TUIC`, `AnyTLS`), `adapter/outboundgroup/` (`Selector`, `URLTest`, `Fallback`, `LoadBalance`, `Relay`)
+   - `listener/http/`, `listener/socks/`, `listener/mixed/`, `tunnel/` end-to-end TCP/UDP relay
+3. **Wave 2E (`mahoro-api` + `hub/route/` + `app record --http`)**:
+   - Full `axum` External Controller REST/WS API (18 route groups, Bearer secret auth, CORS)
+   - Record HTTP API cases against `reference/mihomo` via `rust-anything app record` and verify parity
 - **Commit Rule**: Commit atomically after every completed step.
 
 ## Key References
@@ -29,7 +35,3 @@
 - Decisions (ADR-001 ~ ADR-010): [rust/DECISIONS.md](DECISIONS.md)
 - Domain Glossary: [rust/GLOSSARY.md](GLOSSARY.md)
 - Research Reports: `rust/research/*.md`
-
-## Skill to Load Next
-
-- Load `rust-anything` (`.agents/plugins/rust-anything/skills/rust-anything/SKILL.md`), `whole-app.md`, and `languages/go.md`.

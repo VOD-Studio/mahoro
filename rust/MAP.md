@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3（Wave 1A–1D 核心主干）完成 **21 / 187 units**（`wildcard`、`murmur3`、`cidr`、`trie`、`age`、`generator`、`strmatcher`、`geodata/*`、`mmdb`、`constant/*`、`common/yaml`、`common/structure`、`rules/wrapper`、`rules/common`、`rules/logic`、`rules/`、`config/`，另 `rules/provider` MRSv1 已完成），`rust/app` Front Door 回退率降至 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 1 收尾或直接启动 Phase 2（核心网络底座、DNS/FakeIP、Tunnel、External Controller REST/WS API 与 12 主流协议 MVP）**。
+- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3 核心主干 + **Phase 2 / Wave 2A–2B（网络底座、嗅探、redb 缓存、流量统计、DNS/FakeIP）** 完成 **35 / 187 units**（工作区 `44/44` 单元测试零告警通过），`rust/app` Front Door 回退率 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 2 / Wave 2C–2E（`mahoro-tls` + `mahoro-transport` + 12 核心出站与代理组 + HTTP/SOCKS/Mixed 入站 + `Tunnel` + `mahoro-api` External Controller）**。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 35.0%）
 
@@ -98,7 +98,7 @@
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
 | 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | open |
 | 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | open |
-| 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | open |
+| 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | done (HostsTable trie + /etc/hosts mtime cache in mahoro-dns::hosts) |
 | 0 | `component/slowdown/` | 114 | 61 | 2 (0) | native-rust + app-replay | open |
 | 0 | `ntp/` | 19 | 84 | 3 (0) | native-rust + app-replay | open |
 | 0 | `transport/tuic/congestion/` | 1364 | 0 | 21 (2) | cgo-eligible | open |
@@ -115,7 +115,7 @@
 | 2 | `common/net/deadline/` | 741 | 0 | 9 (1) | cgo-eligible | open |
 | 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | open |
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
-| 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | open |
+| 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (DnsResolver async API + TTL cache + nameserver-policy) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
 | 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | open |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |
@@ -134,7 +134,7 @@
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo) |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
 | 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | done (ConnectionManager, ConnectionTracker, Snapshot/TrafficBlip/MemoryUsage JSON) |
-| 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | open |
+| 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (FakeIpPool v4/v6 CIDR + LRU + FakeIpFilter blacklist/whitelist) |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | open |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
@@ -149,7 +149,7 @@
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | open |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | open |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | open |
-| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | open |
+| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/Hosts/FakeIP/Policy/Cache done; DoT/DoH/DoQ/DoH3 in Wave 2C with mahoro-tls) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | open |

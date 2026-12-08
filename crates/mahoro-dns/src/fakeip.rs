@@ -1,0 +1,361 @@
+//! FakeIP CIDR address pool (IPv4 & IPv6) and `fake-ip-filter` matcher.
+//!
+//! Ported from `reference/mihomo/component/fakeip/{pool.go,memory.go}`.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+
+use mahoro_rules::trie::{DomainError, DomainTrie};
+
+/// Default mihomo IPv4 FakeIP CIDR (`198.18.0.1/16`).
+pub const DEFAULT_FAKEIP_RANGE_V4: &str = "198.18.0.1/16";
+/// Default mihomo IPv6 FakeIP CIDR (`fc00::/18`).
+pub const DEFAULT_FAKEIP_RANGE_V6: &str = "fc00::/18";
+
+/// Error constructing a [`FakeIpPool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeIpError {
+    /// CIDR string could not be parsed.
+    InvalidCidr(String),
+    /// Prefix is too small to hold gateway + reserved + at least two allocatable addresses.
+    RangeTooSmall,
+}
+
+impl fmt::Display for FakeIpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCidr(s) => write!(f, "invalid fake-ip CIDR: {s}"),
+            Self::RangeTooSmall => f.write_str("fake-ip CIDR does not contain enough usable IPs"),
+        }
+    }
+}
+
+impl std::error::Error for FakeIpError {}
+
+/// Filter mode for `dns.fake-ip-filter-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeIpFilterMode {
+    /// Domains matching the filter bypass FakeIP and resolve to real IPs (mihomo default).
+    #[default]
+    Blacklist,
+    /// Only domains matching the filter receive FakeIPs; all others resolve to real IPs.
+    Whitelist,
+}
+
+/// Evaluates whether a hostname should bypass FakeIP assignment (`dns.fake-ip-filter`).
+#[derive(Debug, Default)]
+pub struct FakeIpFilter {
+    mode: FakeIpFilterMode,
+    trie: DomainTrie<()>,
+}
+
+impl FakeIpFilter {
+    /// Creates a new filter in the given [`FakeIpFilterMode`].
+    #[must_use]
+    pub fn new(mode: FakeIpFilterMode) -> Self {
+        Self {
+            mode,
+            trie: DomainTrie::new(),
+        }
+    }
+
+    /// Inserts a domain pattern (`*.lan`, `+.msftconnecttest.com`, `localhost.ptlogin2.qq.com`).
+    pub fn insert(&mut self, pattern: &str) -> Result<(), DomainError> {
+        self.trie.insert(pattern.trim_end_matches('.'), ())
+    }
+
+    /// Returns `true` when `host` should skip FakeIP and use real DNS resolution.
+    #[must_use]
+    pub fn should_skip(&self, host: &str) -> bool {
+        let matched = self.trie.search(host.trim_end_matches('.')).is_some();
+        match self.mode {
+            FakeIpFilterMode::Blacklist => matched,
+            FakeIpFilterMode::Whitelist => !matched,
+        }
+    }
+}
+
+/// Parsed CIDR range represented uniformly as inclusive `u128` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CidrBounds {
+    is_v6: bool,
+    network: u128,
+    gateway: u128,
+    first: u128,
+    last: u128,
+}
+
+impl CidrBounds {
+    fn parse(cidr: &str) -> Result<Self, FakeIpError> {
+        let (addr_str, prefix_str) = cidr
+            .split_once('/')
+            .ok_or_else(|| FakeIpError::InvalidCidr(cidr.to_string()))?;
+        let ip: IpAddr = addr_str
+            .parse()
+            .map_err(|_| FakeIpError::InvalidCidr(cidr.to_string()))?;
+        let prefix: u32 = prefix_str
+            .parse()
+            .map_err(|_| FakeIpError::InvalidCidr(cidr.to_string()))?;
+
+        match ip {
+            IpAddr::V4(v4) => {
+                if prefix > 32 {
+                    return Err(FakeIpError::InvalidCidr(cidr.to_string()));
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                let network = u128::from(u32::from(v4) & mask);
+                let last = u128::from((u32::from(v4) & mask) | !mask);
+                // Matches mihomo: gateway = network + 1, first = gateway + 3 (e.g. 198.18.0.4).
+                let gateway = network + 1;
+                let first = gateway + 3;
+                if first >= last {
+                    return Err(FakeIpError::RangeTooSmall);
+                }
+                Ok(Self {
+                    is_v6: false,
+                    network,
+                    gateway,
+                    first,
+                    last,
+                })
+            }
+            IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    return Err(FakeIpError::InvalidCidr(cidr.to_string()));
+                }
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                let network = u128::from(v6) & mask;
+                let last = network | !mask;
+                let gateway = network.checked_add(1).ok_or(FakeIpError::RangeTooSmall)?;
+                let first = gateway.checked_add(3).ok_or(FakeIpError::RangeTooSmall)?;
+                if first >= last {
+                    return Err(FakeIpError::RangeTooSmall);
+                }
+                Ok(Self {
+                    is_v6: true,
+                    network,
+                    gateway,
+                    first,
+                    last,
+                })
+            }
+        }
+    }
+
+    fn to_ip(self, val: u128) -> IpAddr {
+        if self.is_v6 {
+            IpAddr::V6(Ipv6Addr::from(val))
+        } else {
+            IpAddr::V4(Ipv4Addr::from(val as u32))
+        }
+    }
+
+    fn contains(self, ip: IpAddr) -> bool {
+        match (self.is_v6, ip) {
+            (false, IpAddr::V4(v4)) => {
+                let n = u128::from(u32::from(v4));
+                n >= self.network && n <= self.last
+            }
+            (true, IpAddr::V6(v6)) => {
+                let n = u128::from(v6);
+                n >= self.network && n <= self.last
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PoolState {
+    offset: u128,
+    cycle: bool,
+    max_entries: usize,
+    host_to_ip: HashMap<String, IpAddr>,
+    ip_to_host: HashMap<IpAddr, String>,
+    lru_order: VecDeque<IpAddr>,
+}
+
+/// Thread-safe FakeIP address pool supporting IPv4 and IPv6 CIDRs with bounded LRU eviction.
+#[derive(Debug)]
+pub struct FakeIpPool {
+    bounds: CidrBounds,
+    state: Mutex<PoolState>,
+}
+
+impl FakeIpPool {
+    /// Creates a new [`FakeIpPool`] for `cidr` with an optional maximum in-memory entry cap
+    /// (`max_entries == 0` defaults to `1000`, matching mihomo's `fakeip.Options{Size: 1000}`).
+    pub fn new(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {
+        let bounds = CidrBounds::parse(cidr)?;
+        let cap = if max_entries == 0 { 1000 } else { max_entries };
+        Ok(Self {
+            bounds,
+            state: Mutex::new(PoolState {
+                offset: bounds.first - 1,
+                cycle: false,
+                max_entries: cap,
+                host_to_ip: HashMap::new(),
+                ip_to_host: HashMap::new(),
+                lru_order: VecDeque::new(),
+            }),
+        })
+    }
+
+    /// Returns the gateway IP (`network + 1`, e.g. `198.18.0.1`).
+    #[must_use]
+    pub fn gateway(&self) -> IpAddr {
+        self.bounds.to_ip(self.bounds.gateway)
+    }
+
+    /// Returns the broadcast / last IP in the CIDR range.
+    #[must_use]
+    pub fn broadcast(&self) -> IpAddr {
+        self.bounds.to_ip(self.bounds.last)
+    }
+
+    /// Returns `true` if `ip` falls anywhere inside this pool's CIDR range.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.bounds.contains(ip)
+    }
+
+    /// Allocates or retrieves the FakeIP assigned to `host` (case-insensitive per RFC 4343).
+    #[must_use]
+    pub fn lookup(&self, host: &str) -> IpAddr {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut state = self.state.lock().expect("fakeip pool lock poisoned");
+
+        if let Some(&ip) = state.host_to_ip.get(&key) {
+            return ip;
+        }
+
+        // Advance offset monotonically, wrapping to `first` before `last` (broadcast).
+        state.offset += 1;
+        if state.offset >= self.bounds.last {
+            state.cycle = true;
+            state.offset = self.bounds.first;
+        }
+        let ip = self.bounds.to_ip(state.offset);
+
+        // Evict existing owner of `ip` if the ring has wrapped.
+        if let Some(old_host) = state.ip_to_host.remove(&ip) {
+            state.host_to_ip.remove(&old_host);
+        }
+
+        // Enforce in-memory entry cap via FIFO/LRU eviction.
+        while state.ip_to_host.len() >= state.max_entries {
+            if let Some(oldest_ip) = state.lru_order.pop_front() {
+                if let Some(evicted_host) = state.ip_to_host.remove(&oldest_ip) {
+                    state.host_to_ip.remove(&evicted_host);
+                }
+            } else {
+                break;
+            }
+        }
+
+        state.host_to_ip.insert(key.clone(), ip);
+        state.ip_to_host.insert(ip, key);
+        state.lru_order.push_back(ip);
+        ip
+    }
+
+    /// Reverse-looks up the domain name previously mapped to `ip`.
+    #[must_use]
+    pub fn look_back(&self, ip: IpAddr) -> Option<String> {
+        let state = self.state.lock().expect("fakeip pool lock poisoned");
+        state.ip_to_host.get(&ip).cloned()
+    }
+
+    /// Returns `true` if `ip` currently has an active lease in the pool.
+    #[must_use]
+    pub fn exist(&self, ip: IpAddr) -> bool {
+        let state = self.state.lock().expect("fakeip pool lock poisoned");
+        state.ip_to_host.contains_key(&ip)
+    }
+
+    /// Clears all leases and resets the allocation cursor (`POST /cache/fakeip/flush`).
+    pub fn flush(&self) {
+        let mut state = self.state.lock().expect("fakeip pool lock poisoned");
+        state.host_to_ip.clear();
+        state.ip_to_host.clear();
+        state.lru_order.clear();
+        state.cycle = false;
+        state.offset = self.bounds.first - 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::{
+        DEFAULT_FAKEIP_RANGE_V4, DEFAULT_FAKEIP_RANGE_V6, FakeIpFilter, FakeIpFilterMode,
+        FakeIpPool,
+    };
+
+    #[test]
+    fn ipv4_and_ipv6_pool_allocation_wrapping_and_eviction() {
+        let pool = FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 2).unwrap();
+        assert_eq!(pool.gateway(), IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert_eq!(
+            pool.broadcast(),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 255, 255))
+        );
+
+        let ip1 = pool.lookup("Example.COM");
+        assert_eq!(ip1, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4)));
+        assert_eq!(pool.lookup("example.com."), ip1);
+        assert_eq!(pool.look_back(ip1).as_deref(), Some("example.com"));
+        assert!(pool.contains(ip1));
+
+        let ip2 = pool.lookup("two.example");
+        assert_eq!(ip2, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)));
+
+        // Cap is 2, so allocating a 3rd evicts `example.com`.
+        let ip3 = pool.lookup("three.example");
+        assert_eq!(ip3, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 6)));
+        assert!(!pool.exist(ip1));
+        assert!(pool.exist(ip2));
+        assert!(pool.exist(ip3));
+
+        pool.flush();
+        assert!(!pool.exist(ip3));
+        assert_eq!(pool.lookup("fresh.example"), ip1);
+
+        // IPv6 pool check
+        let pool6 = FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V6, 16).unwrap();
+        assert_eq!(
+            pool6.gateway(),
+            IpAddr::V6("fc00::1".parse::<Ipv6Addr>().unwrap())
+        );
+        let v6_first = pool6.lookup("v6.example");
+        assert_eq!(v6_first, IpAddr::V6("fc00::4".parse::<Ipv6Addr>().unwrap()));
+        assert_eq!(pool6.look_back(v6_first).as_deref(), Some("v6.example"));
+    }
+
+    #[test]
+    fn fakeip_filter_blacklist_and_whitelist_modes() {
+        let mut bl = FakeIpFilter::new(FakeIpFilterMode::Blacklist);
+        bl.insert("*.lan").unwrap();
+        bl.insert("+.msftconnecttest.com").unwrap();
+        assert!(bl.should_skip("printer.lan"));
+        assert!(bl.should_skip("msftconnecttest.com"));
+        assert!(bl.should_skip("www.msftconnecttest.com"));
+        assert!(!bl.should_skip("google.com"));
+
+        let mut wl = FakeIpFilter::new(FakeIpFilterMode::Whitelist);
+        wl.insert("+.openai.com").unwrap();
+        assert!(!wl.should_skip("api.openai.com"));
+        assert!(wl.should_skip("example.com"));
+    }
+}

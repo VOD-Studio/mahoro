@@ -12,4 +12,9 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+hickory-proto = "0.26"
+mahoro-common.workspace = true
+mahoro-net.workspace = true
+mahoro-rules.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
