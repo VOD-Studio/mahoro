@@ -821,19 +821,18 @@ impl ProxyAdapter for ShadowsocksAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            if !self.identity_keys.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Shadowsocks 2022 TCP identity headers are unavailable",
-                ));
-            }
             let tcp =
                 dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
             let peer = tcp.as_ref().remote_ip();
-            let mut ss = SsStream::new(tcp, self.cipher, self.master_key.clone());
             let target = metadata_to_socks_addr(metadata)?;
-            let addr_bytes = target.to_bytes()?;
-            ss.write_all(&addr_bytes).await?;
+            let ss = SsStream::connect(
+                tcp,
+                self.cipher,
+                self.master_key.clone(),
+                &self.identity_keys,
+                &target,
+            )
+            .await?;
             Ok(with_remote_ip(Box::new(ss), peer))
         })
     }

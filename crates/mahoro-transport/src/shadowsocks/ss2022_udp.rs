@@ -2,20 +2,19 @@
 
 use std::io;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
 use chacha20poly1305::XChaCha20Poly1305;
 use rand::RngExt;
 
-use super::{Aead, AeadInstance, KeyInit, SsCipherKind};
+use super::{
+    Aead, AeadInstance, AesHeaderCipher, KeyInit, SS2022_MAX_PADDING, SS2022_TIMESTAMP_TOLERANCE,
+    SsCipherKind, unix_timestamp,
+};
 use crate::socks5::SocksAddr;
 
 const PACKET_HEADER_SIZE: usize = 16;
 const XNONCE_SIZE: usize = 24;
 const SERVER_HEADER_SIZE: usize = 19;
-const TIMESTAMP_TOLERANCE: u64 = 30;
-const MAX_PADDING: usize = 900;
 const REPLAY_BLOCKS: usize = 128;
 const BLOCK_BITS: u64 = u64::BITS as u64;
 const REPLAY_WINDOW: u64 = (REPLAY_BLOCKS as u64 - 1) * BLOCK_BITS;
@@ -91,14 +90,14 @@ impl Ss2022Udp {
         header[8..].copy_from_slice(&packet_id.to_be_bytes());
 
         let mut rng = rand::rng();
-        let padding = if target.port() == 53 && payload.len() < MAX_PADDING {
-            rng.random_range(1..=MAX_PADDING - payload.len())
+        let padding = if target.port() == 53 && payload.len() < SS2022_MAX_PADDING {
+            rng.random_range(1..=SS2022_MAX_PADDING - payload.len())
         } else {
             0
         };
         let mut body = Vec::with_capacity(11 + padding + 19 + payload.len());
         body.push(0); // Client header.
-        body.extend_from_slice(&now()?.to_be_bytes());
+        body.extend_from_slice(&unix_timestamp()?.to_be_bytes());
         body.extend_from_slice(&(padding as u16).to_be_bytes());
         body.resize(body.len() + padding, 0);
         target.encode(&mut body)?;
@@ -140,11 +139,11 @@ impl Ss2022Udp {
         let (fixed, payload) = body
             .split_first_chunk::<SERVER_HEADER_SIZE>()
             .ok_or_else(|| invalid("short Shadowsocks 2022 UDP response"))?;
-        let now = now()?;
+        let now = unix_timestamp()?;
         if fixed[0] != 1 || read_u64(&fixed[9..17]) != self.session_id {
             return Err(invalid("invalid Shadowsocks 2022 UDP response session"));
         }
-        if read_u64(&fixed[1..9]).abs_diff(now) > TIMESTAMP_TOLERANCE {
+        if read_u64(&fixed[1..9]).abs_diff(now) > SS2022_TIMESTAMP_TOLERANCE {
             return Err(invalid("invalid Shadowsocks 2022 UDP timestamp"));
         }
         let padding = u16::from_be_bytes([fixed[17], fixed[18]]) as usize;
@@ -201,40 +200,6 @@ impl AesSession {
             .open(header[4..].try_into().unwrap(), ciphertext)
             .map_err(io::Error::other)?;
         Ok((header, body))
-    }
-}
-
-enum AesHeaderCipher {
-    Aes128(Box<aes::Aes128>),
-    Aes256(Box<aes::Aes256>),
-}
-
-impl AesHeaderCipher {
-    fn new(key: &[u8]) -> Self {
-        if let Ok(key) = <[u8; 16]>::try_from(key) {
-            Self::Aes128(Box::new(aes::Aes128::new(&key.into())))
-        } else {
-            let key: [u8; 32] = key.try_into().expect("validated AES key");
-            Self::Aes256(Box::new(aes::Aes256::new(&key.into())))
-        }
-    }
-
-    fn encrypt(&self, block: [u8; PACKET_HEADER_SIZE]) -> [u8; PACKET_HEADER_SIZE] {
-        let mut block = block.into();
-        match self {
-            Self::Aes128(cipher) => cipher.encrypt_block(&mut block),
-            Self::Aes256(cipher) => cipher.encrypt_block(&mut block),
-        }
-        block.into()
-    }
-
-    fn decrypt(&self, block: [u8; PACKET_HEADER_SIZE]) -> [u8; PACKET_HEADER_SIZE] {
-        let mut block = block.into();
-        match self {
-            Self::Aes128(cipher) => cipher.decrypt_block(&mut block),
-            Self::Aes256(cipher) => cipher.decrypt_block(&mut block),
-        }
-        block.into()
     }
 }
 
@@ -318,13 +283,6 @@ fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(bytes.try_into().expect("eight-byte UDP header field"))
 }
 
-fn now() -> io::Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs())
-}
-
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -374,9 +332,10 @@ mod tests {
             SsCipherKind::Blake3Chacha20Poly1305,
         ] {
             let session = Ss2022Udp::new(kind, &vec![0x53; kind.key_len()], &[]).unwrap();
-            let valid = response(&session, 2, now().unwrap(), session.session_id);
-            let wrong_client = response(&session, 2, now().unwrap(), session.session_id ^ 1);
-            let stale = response(&session, 2, now().unwrap() - 60, session.session_id);
+            let now = unix_timestamp().unwrap();
+            let valid = response(&session, 2, now, session.session_id);
+            let wrong_client = response(&session, 2, now, session.session_id ^ 1);
+            let stale = response(&session, 2, now - 60, session.session_id);
             let mut altered = valid.clone();
             *altered.last_mut().unwrap() ^= 1;
             assert!(session.decrypt(&wrong_client).is_err());
@@ -388,7 +347,7 @@ mod tests {
             assert!(session.decrypt(&valid).is_err());
             assert!(
                 session
-                    .decrypt(&response(&session, 1, now().unwrap(), session.session_id))
+                    .decrypt(&response(&session, 1, now, session.session_id))
                     .is_ok()
             );
         }

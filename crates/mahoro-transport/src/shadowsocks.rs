@@ -1,4 +1,4 @@
-//! Shadowsocks AEAD stream and packet framing, and Shadowsocks 2022 UDP sessions.
+//! Shadowsocks AEAD and Shadowsocks 2022 stream and packet framing.
 //!
 //! Ported from `reference/mihomo/transport/shadowsocks/{core,shadowaead}/`.
 
@@ -7,14 +7,16 @@ use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngExt;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::socks5::SocksAddr;
 
@@ -26,7 +28,10 @@ pub const MAX_CHUNK_SIZE: usize = 0x3fff;
 const TAG_SIZE: usize = 16;
 const NONCE_SIZE: usize = 12;
 const SS_SUBKEY_INFO: &[u8] = b"ss-subkey";
-const SS2022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+const SS2022_SESSION_KEY: &str = "shadowsocks 2022 session subkey";
+const SS2022_IDENTITY_KEY: &str = "shadowsocks 2022 identity subkey";
+const SS2022_MAX_PADDING: usize = 900;
+const SS2022_TIMESTAMP_TOLERANCE: u64 = 30;
 
 /// Supported Shadowsocks AEAD and Shadowsocks 2022 cipher methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,14 +102,58 @@ impl SsCipherKind {
     fn derive_subkey(self, master_key: &[u8], salt: &[u8]) -> Vec<u8> {
         let key_len = self.key_len();
         if self.is_ss2022() {
-            let mut ikm = Vec::with_capacity(master_key.len() + salt.len());
-            ikm.extend_from_slice(master_key);
-            ikm.extend_from_slice(salt);
-            let derived = blake3::derive_key(SS2022_SUBKEY_CONTEXT, &ikm);
-            derived[..key_len].to_vec()
+            derive_2022_key(SS2022_SESSION_KEY, master_key, salt)
         } else {
             hkdf_sha1(salt, master_key, SS_SUBKEY_INFO, key_len)
         }
+    }
+}
+
+fn derive_2022_key(context: &str, key: &[u8], salt: &[u8]) -> Vec<u8> {
+    let mut material = Vec::with_capacity(key.len() + salt.len());
+    material.extend_from_slice(key);
+    material.extend_from_slice(salt);
+    blake3::derive_key(context, &material)[..key.len()].to_vec()
+}
+
+fn unix_timestamp() -> io::Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs())
+}
+
+enum AesHeaderCipher {
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
+}
+
+impl AesHeaderCipher {
+    fn new(key: &[u8]) -> Self {
+        if let Ok(key) = <[u8; 16]>::try_from(key) {
+            Self::Aes128(Box::new(aes::Aes128::new(&key.into())))
+        } else {
+            let key: [u8; 32] = key.try_into().expect("validated AES key");
+            Self::Aes256(Box::new(aes::Aes256::new(&key.into())))
+        }
+    }
+
+    fn encrypt(&self, block: [u8; 16]) -> [u8; 16] {
+        let mut block = block.into();
+        match self {
+            Self::Aes128(cipher) => cipher.encrypt_block(&mut block),
+            Self::Aes256(cipher) => cipher.encrypt_block(&mut block),
+        }
+        block.into()
+    }
+
+    fn decrypt(&self, block: [u8; 16]) -> [u8; 16] {
+        let mut block = block.into();
+        match self {
+            Self::Aes128(cipher) => cipher.decrypt_block(&mut block),
+            Self::Aes256(cipher) => cipher.decrypt_block(&mut block),
+        }
+        block.into()
     }
 }
 
@@ -252,6 +301,9 @@ pub fn decrypt_udp_packet(
 
 enum ReadState {
     Salt,
+    Response2022 {
+        request_salt: Vec<u8>,
+    },
     ChunkLen {
         aead: AeadInstance,
         nonce: [u8; NONCE_SIZE],
@@ -279,8 +331,7 @@ pub struct SsStream<IO> {
 }
 
 impl<IO> SsStream<IO> {
-    /// Wraps `io` in a Shadowsocks AEAD stream using `kind` and derived `master_key`.
-    pub fn new(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
+    fn new(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
         Self {
             io,
             kind,
@@ -311,6 +362,43 @@ impl<IO> SsStream<IO> {
                         nonce: [0u8; NONCE_SIZE],
                     };
                 }
+                ReadState::Response2022 { request_salt } => {
+                    let salt_len = request_salt.len();
+                    let header_len = salt_len + (1 + 8 + salt_len + 2) + TAG_SIZE;
+                    if self.read_raw.len() < header_len {
+                        return Ok(());
+                    }
+                    let encrypted: Vec<_> = self.read_raw.drain(..header_len).collect();
+                    let (salt, header) = encrypted.split_at(salt_len);
+                    let key = self.kind.derive_subkey(&self.master_key, salt);
+                    let aead = AeadInstance::new(self.kind, &key);
+                    let mut nonce = [0; NONCE_SIZE];
+                    let header = aead
+                        .open(&nonce, header)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    let epoch = u64::from_be_bytes(header[1..9].try_into().unwrap());
+                    if header[0] != 1
+                        || &header[9..9 + salt_len] != request_salt.as_slice()
+                        || epoch.abs_diff(unix_timestamp()?) > SS2022_TIMESTAMP_TOLERANCE
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid Shadowsocks 2022 response header",
+                        ));
+                    }
+                    let payload_len =
+                        u16::from_be_bytes(header[9 + salt_len..].try_into().unwrap()) as usize;
+                    increment_nonce_le(&mut nonce);
+                    self.read_state = if payload_len == 0 {
+                        ReadState::ChunkLen { aead, nonce }
+                    } else {
+                        ReadState::ChunkBody {
+                            aead,
+                            nonce,
+                            payload_len,
+                        }
+                    };
+                }
                 ReadState::ChunkLen { aead, nonce } => {
                     if self.read_raw.len() < 2 + TAG_SIZE {
                         return Ok(());
@@ -320,8 +408,12 @@ impl<IO> SsStream<IO> {
                         .open(nonce, &ct)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     increment_nonce_le(nonce);
-                    let payload_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]))
-                        & MAX_CHUNK_SIZE;
+                    let size = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                    let payload_len = if self.kind.is_ss2022() {
+                        size
+                    } else {
+                        size & MAX_CHUNK_SIZE
+                    };
                     let next_nonce = *nonce;
                     // Transition state by swapping placeholder
                     let prev = std::mem::replace(&mut self.read_state, ReadState::Salt);
@@ -362,6 +454,76 @@ impl<IO> SsStream<IO> {
     }
 }
 
+impl<IO: AsyncWrite + Unpin> SsStream<IO> {
+    /// Sends the client preface and returns a stream for the authenticated response and relay.
+    pub async fn connect(
+        io: IO,
+        kind: SsCipherKind,
+        master_key: Vec<u8>,
+        identities: &[Vec<u8>],
+        target: &SocksAddr,
+    ) -> io::Result<Self> {
+        if master_key.len() != kind.key_len()
+            || identities.iter().any(|key| key.len() != kind.key_len())
+            || (!identities.is_empty()
+                && !matches!(
+                    kind,
+                    SsCipherKind::Blake3Aes128Gcm | SsCipherKind::Blake3Aes256Gcm
+                ))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Shadowsocks stream keys",
+            ));
+        }
+        let mut stream = Self::new(io, kind, master_key);
+        if !kind.is_ss2022() {
+            stream.write_all(&target.to_bytes()?).await?;
+            stream.flush().await?;
+            return Ok(stream);
+        }
+
+        let mut salt = vec![0; kind.key_len()];
+        rand::rng().fill(salt.as_mut_slice());
+        let mut request = salt.clone();
+        for (identity, next) in identities.iter().zip(
+            identities
+                .iter()
+                .skip(1)
+                .map(Vec::as_slice)
+                .chain([stream.master_key.as_slice()]),
+        ) {
+            let key = derive_2022_key(SS2022_IDENTITY_KEY, identity, &salt);
+            let hash = blake3::hash(next);
+            let header =
+                AesHeaderCipher::new(&key).encrypt(hash.as_bytes()[..16].try_into().unwrap());
+            request.extend_from_slice(&header);
+        }
+
+        let mut address = target.to_bytes()?;
+        let padding = rand::rng().random_range(1..=SS2022_MAX_PADDING);
+        address.extend_from_slice(&(padding as u16).to_be_bytes());
+        address.resize(address.len() + padding, 0);
+        let mut header = [0; 11];
+        header[1..9].copy_from_slice(&unix_timestamp()?.to_be_bytes());
+        header[9..].copy_from_slice(&(address.len() as u16).to_be_bytes());
+        let key = kind.derive_subkey(&stream.master_key, &salt);
+        let cipher = AeadInstance::new(kind, &key);
+        let mut nonce = [0; NONCE_SIZE];
+        request.extend_from_slice(&cipher.seal(&nonce, &header));
+        increment_nonce_le(&mut nonce);
+        request.extend_from_slice(&cipher.seal(&nonce, &address));
+        increment_nonce_le(&mut nonce);
+
+        stream.io.write_all(&request).await?;
+        stream.io.flush().await?;
+        stream.write_aead = Some(cipher);
+        stream.write_nonce = nonce;
+        stream.read_state = ReadState::Response2022 { request_salt: salt };
+        Ok(stream)
+    }
+}
+
 impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -369,6 +531,9 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             if !this.read_plain.is_empty() {
                 let to_copy = buf.remaining().min(this.read_plain.len());
@@ -390,6 +555,14 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
+                        if !this.read_raw.is_empty()
+                            || matches!(this.read_state, ReadState::ChunkBody { .. })
+                        {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated Shadowsocks stream frame",
+                            )));
+                        }
                         this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
@@ -441,7 +614,12 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
             this.write_nonce = [0u8; NONCE_SIZE];
         }
 
-        let chunk_len = buf.len().min(MAX_CHUNK_SIZE);
+        let max_chunk = if this.kind.is_ss2022() {
+            u16::MAX as usize
+        } else {
+            MAX_CHUNK_SIZE
+        };
+        let chunk_len = buf.len().min(max_chunk);
         let aead = this.write_aead.as_ref().expect("initialized above");
         let len_be = (chunk_len as u16).to_be_bytes();
         let enc_len = aead.seal(&this.write_nonce, &len_be);
@@ -755,10 +933,11 @@ pub(crate) fn md5_rfc1321(msg: &[u8]) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+    use std::io;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::{AeadInstance, NONCE_SIZE, increment_nonce_le, unix_timestamp};
     use crate::shadowsocks::{
         SsCipherKind, SsStream, decrypt_udp_packet, encrypt_udp_packet, md5_rfc1321,
     };
@@ -774,27 +953,19 @@ mod tests {
 
     #[tokio::test]
     async fn shadowsocks_stream_and_legacy_udp_roundtrip() {
-        let psk16 = BASE64_STD.encode([0x11u8; 16]);
-        let psk32 = BASE64_STD.encode([0x22u8; 32]);
-
         for (cipher_name, password) in [
             ("aes-128-gcm", "secret-pass"),
             ("aes-256-gcm", "secret-pass"),
             ("chacha20-ietf-poly1305", "secret-pass"),
-            ("2022-blake3-aes-128-gcm", psk16.as_str()),
-            ("2022-blake3-aes-256-gcm", psk32.as_str()),
-            ("2022-blake3-chacha20-poly1305", psk32.as_str()),
         ] {
             let kind = SsCipherKind::parse(cipher_name).unwrap();
             let key = kind.derive_master_key(password).unwrap();
 
-            if !kind.is_ss2022() {
-                let target = SocksAddr::Domain("example.com".to_string(), 53);
-                let enc = encrypt_udp_packet(kind, &key, &target, b"udp-payload").unwrap();
-                let (dec_addr, dec_payload) = decrypt_udp_packet(kind, &key, &enc).unwrap();
-                assert_eq!(dec_addr, target);
-                assert_eq!(dec_payload, b"udp-payload");
-            }
+            let target = SocksAddr::Domain("example.com".to_string(), 53);
+            let enc = encrypt_udp_packet(kind, &key, &target, b"udp-payload").unwrap();
+            let (dec_addr, dec_payload) = decrypt_udp_packet(kind, &key, &enc).unwrap();
+            assert_eq!(dec_addr, target);
+            assert_eq!(dec_payload, b"udp-payload");
 
             // Stream roundtrip (larger than MAX_CHUNK_SIZE to exercise multi-chunk nonce increment)
             let (c, s) = tokio::io::duplex(64 * 1024);
@@ -815,6 +986,52 @@ mod tests {
             client.read_exact(&mut back).await.unwrap();
             assert_eq!(back, msg);
             srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_2022_validates_the_response_before_relaying_its_first_chunk() {
+        let key = vec![0x55; 16];
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+        let target = SocksAddr::parse_host_port("127.0.0.1", 80);
+        let payload = vec![0x93; 20_000];
+        for valid_salt in [true, false] {
+            let (client, mut server) = tokio::io::duplex(65_536);
+            let mut client = SsStream::connect(client, kind, key.clone(), &[], &target)
+                .await
+                .unwrap();
+            let mut request_salt = [0; 16];
+            server.read_exact(&mut request_salt).await.unwrap();
+            if !valid_salt {
+                request_salt[0] ^= 1;
+            }
+            let salt = [0x42; 16];
+            let cipher = AeadInstance::new(kind, &kind.derive_subkey(&key, &salt));
+            let mut header = vec![1];
+            header.extend_from_slice(&unix_timestamp().unwrap().to_be_bytes());
+            header.extend_from_slice(&request_salt);
+            header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            let mut nonce = [0; NONCE_SIZE];
+            server.write_all(&salt).await.unwrap();
+            server
+                .write_all(&cipher.seal(&nonce, &header))
+                .await
+                .unwrap();
+            increment_nonce_le(&mut nonce);
+            server
+                .write_all(&cipher.seal(&nonce, &payload))
+                .await
+                .unwrap();
+
+            let mut received = vec![0; payload.len()];
+            let result = client.read_exact(&mut received).await;
+            if valid_salt {
+                result.unwrap();
+                assert_eq!(received, payload);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(received.iter().all(|&byte| byte == 0));
+            }
         }
     }
 }
