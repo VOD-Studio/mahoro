@@ -32,8 +32,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> PacketAddr<IO> {
         })?;
         let mut frame = Vec::with_capacity(2 + usize::from(size));
         frame.extend_from_slice(&size.to_be_bytes());
-        SocksAddr::from_socket_addr(target).encode(&mut frame)?;
-        frame[2] = if target.is_ipv4() { 1 } else { 2 };
+        encode_address(target, &mut frame)?;
         frame.extend_from_slice(payload);
         let mut writer = self.writer.lock().await;
         writer.write_all(&frame).await?;
@@ -46,6 +45,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> PacketAddr<IO> {
     }
 }
 
+pub(crate) fn encode_address(target: SocketAddr, out: &mut Vec<u8>) -> io::Result<()> {
+    let offset = out.len();
+    SocksAddr::from_socket_addr(target).encode(out)?;
+    out[offset] = if target.is_ipv4() { 1 } else { 2 };
+    Ok(())
+}
+
 fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
     let Some(size) = buffer.first_chunk::<2>() else {
         return Ok(None);
@@ -54,6 +60,15 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
     let Some(packet) = buffer.get(2..frame_len) else {
         return Ok(None);
     };
+    let (source, payload) = decode_packet(packet)?;
+    Ok(Some(PacketFrame::Datagram {
+        source,
+        payload,
+        frame_len,
+    }))
+}
+
+pub(crate) fn decode_packet(packet: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
     let (addr_len, atyp) = match packet.first() {
         Some(1) => (7, 1),
         Some(2) => (19, 4),
@@ -75,9 +90,8 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
     address[0] = atyp;
     let (source, _) = SocksAddr::decode_slice(&address[..addr_len])?;
     let source = source.to_socket_addr().expect("packetaddr IP source");
-    Ok(Some(PacketFrame::Datagram {
-        source: SocketAddr::new(source.ip().to_canonical(), source.port()),
-        payload: &packet[addr_len..],
-        frame_len,
-    }))
+    Ok((
+        SocketAddr::new(source.ip().to_canonical(), source.port()),
+        &packet[addr_len..],
+    ))
 }

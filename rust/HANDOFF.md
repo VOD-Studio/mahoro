@@ -1,6 +1,11 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。Trojan UDP 和 VLESS UDP 出站已通过 mihomo 实机对照。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **45 / 187**。VMess UDP 的三种模式已通过 mihomo 实机对照。复核参考源码后，包含旧版 `alterId` 和 HTTP/2 的 `transport/vmess/` 改回进行中。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## VMess UDP
+
+- [实机对照](app-cases/vmess-udp-parity.py) **7/7**，覆盖 AES-GCM、ChaCha20-Poly1305、`none`、WebSocket、SOCKS5 `dialer-proxy` 和 `packet` 别名。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
+- 普通 UDP 模式沿用会话首个数据报的目标，XUDP 和 `packetaddr` 则逐包携带目标。用例还核对连续数据报边界、IPv6、Hosts、空数据报、连接计数和关闭。普通模式下，空数据报在 AEAD 加密时被忽略，在 `none` 模式下结束当前会话。
 
 ## Trojan UDP
 
@@ -9,7 +14,7 @@
 ## VLESS UDP
 
 - [实机对照](app-cases/vless-udp-parity.py) **5/5**，覆盖默认 XUDP、显式 `packetaddr`、`packet` 别名、TCP/WebSocket/HTTPUpgrade 和 SOCKS5 `dialer-proxy`。两种数据报模式均验证 IPv6、Hosts 解析、多目标、流量统计和连接关闭。
-- XUDP 的读取测试覆盖保活帧、取消读取后恢复半帧，以及中继结束会话。XUDP 传输实现可供 VMess 接入时复用。
+- XUDP 的读取测试覆盖保活帧、取消读取后恢复半帧，以及中继结束会话。VLESS 和 VMess 共用 XUDP 帧处理。
 
 ## Shadowsocks
 
@@ -70,7 +75,7 @@ python3 rust/app-cases/rule-provider-parity.py
 
 ## 验证
 
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**67/67**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**72/72**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **30.0% (6/20)**。独立二进制为 **14/20**。六个差异是四个 MRS 压缩字节用例、一个无效 YAML 报错文案和一个版本输出。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
@@ -85,7 +90,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步接入 VMess UDP，再推进跨入站的会话复用和 FakeIP 数据报回写。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 下一步推进跨入站的会话复用和 FakeIP 数据报回写。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
