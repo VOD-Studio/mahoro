@@ -1,6 +1,7 @@
 //! Authenticated TCP and UDP sessions accepted by a named Trojan listener.
 
 mod brutal;
+mod shadow_tls;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,6 +33,7 @@ use tokio::sync::mpsc;
 use crate::socks::socks_addr_to_metadata;
 use crate::{PrefixedStream, ProxyRoute, web_upgrade};
 use brutal::Carrier;
+pub use shadow_tls::relay_shadow_tls_v1;
 
 pub struct TrojanHttpOptions<'a> {
     pub websocket_path: &'a str,

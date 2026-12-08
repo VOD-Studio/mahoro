@@ -22,6 +22,13 @@ pub struct NamedProxyConfig {
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
     pub mux: MuxOptions,
+    pub shadow_tls_v1: Option<ShadowTlsHandshake>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowTlsHandshake {
+    pub destination: String,
+    pub proxy: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +70,7 @@ impl NamedProxyConfig {
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
         let mut mux = MuxOptions::default();
+        let mut shadow_tls_v1 = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -83,9 +91,10 @@ impl NamedProxyConfig {
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            shadow_tls_v1 = parse_shadow_tls_v1(fields.get("shadow-tls"));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
-                extra_transport: trojan_needs_extra_transport(&fields),
+                extra_transport: trojan_needs_extra_transport(&fields, shadow_tls_v1.is_some()),
             }
         } else {
             NamedProxyProtocol::Http
@@ -114,22 +123,27 @@ impl NamedProxyConfig {
             websocket_path,
             trojan_ss,
             mux,
+            shadow_tls_v1,
         })
     }
 }
 
-fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
-    [
-        (
-            "shadow-tls",
-            inactive_shadow_tls as fn(&StructureDecoder<'_>) -> bool,
-        ),
-        ("res-tls", inactive_res_tls),
-        ("jls-config", inactive_jls),
-        ("reality-config", inactive_reality),
-    ]
-    .into_iter()
-    .any(|(layer, inactive)| !valid_optional_map(fields.get(layer), inactive))
+fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
+    let unhandled_shadow_tls = !native_shadow_tls
+        && !valid_optional_map(fields.get("shadow-tls"), |shadow| {
+            disabled(shadow) && valid_shadow_tls(shadow)
+        });
+    unhandled_shadow_tls
+        || [
+            (
+                "res-tls",
+                inactive_res_tls as fn(&StructureDecoder<'_>) -> bool,
+            ),
+            ("jls-config", inactive_jls),
+            ("reality-config", inactive_reality),
+        ]
+        .into_iter()
+        .any(|(layer, inactive)| !valid_optional_map(fields.get(layer), inactive))
 }
 
 // The reference validates the option's shape before deciding whether to start its
@@ -139,9 +153,29 @@ fn disabled(fields: &StructureDecoder<'_>) -> bool {
         && matches!(fields.get_bool_opt("enable"), Ok(None | Some(false)))
 }
 
-fn inactive_shadow_tls(fields: &StructureDecoder<'_>) -> bool {
-    disabled(fields)
-        && fields.get_i64_opt("version").is_ok()
+fn parse_shadow_tls_v1(value: Option<&DynValue>) -> Option<ShadowTlsHandshake> {
+    let Some(DynValue::Map(layer)) = value else {
+        return None;
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(layer);
+    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true)))
+        || !matches!(fields.get_i64_opt("version"), Ok(Some(1)))
+        || !valid_shadow_tls(&fields)
+    {
+        return None;
+    }
+    let Some(DynValue::Map(handshake)) = fields.get("handshake") else {
+        return Some(ShadowTlsHandshake::default());
+    };
+    let handshake = StructureDecoder::new_proxy_or_inbound(handshake);
+    Some(ShadowTlsHandshake {
+        destination: decode_text(&handshake, "dest", "dest").ok()?,
+        proxy: decode_text(&handshake, "proxy", "proxy").ok()?,
+    })
+}
+
+fn valid_shadow_tls(fields: &StructureDecoder<'_>) -> bool {
+    fields.get_i64_opt("version").is_ok()
         && fields.get_bool_opt("strict-mode").is_ok()
         && valid_text(fields, &["password", "wildcard-sni"])
         && valid_optional_map(fields.get("handshake"), valid_shadow_tls_handshake)
@@ -323,7 +357,11 @@ mod tests {
         ] {
             let entry = serde_json::from_str(options).unwrap();
             let fields = StructureDecoder::new_proxy_or_inbound(&entry);
-            assert!(trojan_needs_extra_transport(&fields), "{options}");
+            let shadow = parse_shadow_tls_v1(fields.get("shadow-tls"));
+            assert!(
+                trojan_needs_extra_transport(&fields, shadow.is_some()),
+                "{options}"
+            );
         }
     }
 }

@@ -15,6 +15,7 @@ use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
+    relay_shadow_tls_v1,
 };
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -202,18 +203,29 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         {
             return Err("client-auth requires certificate".to_owned());
         }
-        if !allow_insecure && config.trojan_ss.is_none() {
+        if !allow_insecure && config.trojan_ss.is_none() && config.shadow_tls_v1.is_none() {
             return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
         }
     }
-    tls::ProxyTls::load(
+    let tls = tls::ProxyTls::load(
         home,
         options,
         tls::HttpProtocols {
             websocket: !config.websocket_path.is_empty(),
             grpc: !config.grpc_service_name.is_empty(),
         },
-    )
+    )?;
+    if let Some(shadow) = &config.shadow_tls_v1 {
+        if tls.is_some() {
+            return Err(
+                "security modes are mutually exclusive: certificate, shadow-tls".to_owned(),
+            );
+        }
+        if shadow.destination.is_empty() {
+            return Err("shadow-tls: missing default handshake information".to_owned());
+        }
+    }
+    Ok(tls)
 }
 
 async fn serve(
@@ -224,7 +236,7 @@ async fn serve(
     tls: Option<tls::Acceptor>,
 ) {
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (mut stream, peer) = match listener.accept().await {
             Ok(connection) => connection,
             Err(error) => {
                 eprintln!("Listener {} accept err: {error}", config.listener.name);
@@ -262,6 +274,13 @@ async fn serve(
                     }
                 }
                 None => {
+                    if let Some(shadow) = &config.shadow_tls_v1
+                        && relay_shadow_tls_v1(&mut stream, shadow, current.running.tunnel.clone())
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
                     let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
                 }
             }

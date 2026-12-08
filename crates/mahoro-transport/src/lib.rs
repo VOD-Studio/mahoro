@@ -6,6 +6,7 @@ pub mod http1stream;
 mod http_path;
 pub mod packet_stream;
 pub mod packetaddr;
+pub mod shadow_tls;
 pub mod shadowsocks;
 pub mod sing_mux;
 pub mod smux;
