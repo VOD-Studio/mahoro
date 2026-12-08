@@ -12,4 +12,5 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-
+age = { version = "0.13", features = ["armor"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
