@@ -4,9 +4,9 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0、Phase 1 Batch 1–3、Phase 2 Wave 2A–2D 已完成，整单元进度 **52 / 187**。Wave 2E 已交付 External Controller REST/WS 与独立守护进程。工作区 **66/66**，实机控制面 **78/78**，新增生成器对照 **4/4**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。本波验证范围与上游单元的剩余差异见 [HANDOFF.md](HANDOFF.md)。
+- **Status Summary**: 整单元进度 **52 / 187**。Wave 2E 的 External Controller 和独立守护进程之后，本轮接通 inline、文件和 HTTP/HTTPS 规则 provider、`RULE-SET` 路由及控制接口。规则 provider 实机 **33/33**，工作区 **66/66**，控制面回归 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
-- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 35.0%）
+- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
 ## ADR Index
 
@@ -83,7 +83,7 @@
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | open |
 | 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (all 21 rule types incl. fancy-regex) |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
-| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | claimed for Phase 2 rule-provider runtime (2026-12-08) |
+| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (inline/file/HTTP runtime, RULE-SET routing and controller verified; bundle resources and MRS frame parity pending) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
 | 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | done (65-key RawConfig + DefaultRawConfig + age + rules validator) |
 
@@ -148,7 +148,7 @@
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | done (VMess AEAD KDF, AuthID, sealed headers, AES-128-GCM/ChaCha20/None stream in mahoro-transport::vmess) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | done (Tunnel mode/rule/FakeIP/SNI router + cancellable bidirectional relay + RawConfig builder in mahoro-core::tunnel) |
-| 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | open |
+| 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (rule-provider file watching, HTTP fetch, cache and refresh verified; shared bundle and proxy-provider support pending) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
@@ -164,7 +164,7 @@
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS verified against mihomo; provider, upgrade, restart and DoH routes pending) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS and rule-provider routes verified; proxy-provider, upgrade, restart and DoH routes pending) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup and CLI overrides verified; full service lifecycle pending) |
 | 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon and subcommands wired; legacy CLI replay and named-pipe differences remain) |
 
