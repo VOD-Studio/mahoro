@@ -4,7 +4,9 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: 0 / 187 units done（Phase 0 尚未执行）
+- **Status Summary**: Phase 0 done（Repo + 13-crate Workspace + `reference/mihomo` + 20/20 CLI replay + `rust/app` Front Door + 6/6 primary-source research reports）；0 / 187 units ported，下一步进入 **Phase 1 / Wave 1A**（`component/wildcard/`）。
+- **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
+- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 100.0%）
 
 ## ADR Index
 
@@ -23,12 +25,12 @@
 
 ## Research Backlog (`rust/research/`)
 
-- [ ] `rust/research/yaml-and-structure.md`
-- [ ] `rust/research/mrs-and-geodata.md`
-- [ ] `rust/research/utls-and-reality.md`
-- [ ] `rust/research/quic-and-congestion.md`
-- [ ] `rust/research/tun-and-smoltcp.md`
-- [ ] `rust/research/vpn-protocols.md`
+- [x] [rust/research/yaml-and-structure.md](research/yaml-and-structure.md)
+- [x] [rust/research/mrs-and-geodata.md](research/mrs-and-geodata.md)
+- [x] [rust/research/utls-and-reality.md](research/utls-and-reality.md)
+- [x] [rust/research/quic-and-congestion.md](research/quic-and-congestion.md)
+- [x] [rust/research/tun-and-smoltcp.md](research/tun-and-smoltcp.md)
+- [x] [rust/research/vpn-protocols.md](research/vpn-protocols.md)
 
 ## Units by Phase (187 units total, 112,595 LOC)
 
