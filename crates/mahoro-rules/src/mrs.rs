@@ -287,11 +287,9 @@ impl MrsRuleset {
         if extra_len < 0 {
             return Err(MrsError::InvalidLength(extra_len));
         }
-        if extra_len > 0 {
-            let skip =
-                usize::try_from(extra_len).map_err(|_| MrsError::InvalidLength(extra_len))?;
-            let mut discard = vec![0u8; skip];
-            decoder.read_exact(&mut discard)?;
+        let extra_len = extra_len as u64;
+        if io::copy(&mut decoder.by_ref().take(extra_len), &mut io::sink())? != extra_len {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
 
         match expected_behavior {
@@ -412,11 +410,11 @@ pub fn run_cli(args: &[String]) -> Result<(), MrsError> {
 }
 
 #[derive(Deserialize)]
-struct RulePayload {
+pub(crate) struct RulePayload {
     #[serde(default)]
-    payload: Vec<String>,
+    pub(crate) payload: Vec<String>,
     #[serde(default)]
-    rules: Vec<String>,
+    pub(crate) rules: Vec<String>,
 }
 
 pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<String>, MrsError> {

@@ -84,7 +84,7 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
         ConfigSource::Bytes(_) => "config.yaml".to_owned(),
     };
     match settings.load().and_then(|config| {
-        Tunnel::from_validated_config(&config, None, ConnectionManager::new())?;
+        Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)?;
         Ok(config)
     }) {
         Ok(config) => {
@@ -284,7 +284,8 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     if !config.raw.proxy_providers.is_empty() {
         return None;
     }
-    Tunnel::from_validated_config(&config, None, ConnectionManager::new()).ok()?;
+    Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)
+        .ok()?;
     Some(match start(settings, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

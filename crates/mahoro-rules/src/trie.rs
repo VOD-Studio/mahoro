@@ -31,6 +31,8 @@ pub enum DomainError {
     InvalidVersion(u8),
     /// Invalid bitmap or label section length (`< 1`).
     InvalidLength(i64),
+    /// The loaded trie has an incomplete or inconsistent node layout.
+    InvalidStructure,
     /// Underlying I/O error.
     Io(io::Error),
 }
@@ -43,6 +45,7 @@ impl fmt::Display for DomainError {
             }
             Self::InvalidVersion(v) => write!(f, "version is invalid: {v}"),
             Self::InvalidLength(n) => write!(f, "length is invalid: {n}"),
+            Self::InvalidStructure => f.write_str("invalid domain set structure"),
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -549,25 +552,15 @@ impl DomainSet {
             return Err(DomainError::InvalidVersion(version[0]));
         }
 
-        let leaves_len = read_pos_len(r)?;
-        let mut leaves = vec![0u64; leaves_len];
-        for word in &mut leaves {
-            let mut buf = [0u8; 8];
-            r.read_exact(&mut buf)?;
-            *word = u64::from_be_bytes(buf);
-        }
-
-        let bm_len = read_pos_len(r)?;
-        let mut label_bitmap = vec![0u64; bm_len];
-        for word in &mut label_bitmap {
-            let mut buf = [0u8; 8];
-            r.read_exact(&mut buf)?;
-            *word = u64::from_be_bytes(buf);
-        }
-
+        let leaves = read_words(r)?;
+        let label_bitmap = read_words(r)?;
         let labels_len = read_pos_len(r)?;
-        let mut labels = vec![0u8; labels_len];
-        r.read_exact(&mut labels)?;
+        let mut labels = Vec::new();
+        r.take(labels_len as u64).read_to_end(&mut labels)?;
+        if labels.len() != labels_len {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        check_node_layout(&label_bitmap, labels_len)?;
 
         let mut ds = Self {
             leaves,
@@ -618,6 +611,44 @@ impl DomainSet {
             rem -= 1;
         }
     }
+}
+
+fn read_words<R: Read>(reader: &mut R) -> Result<Vec<u64>, DomainError> {
+    let length = read_pos_len(reader)?;
+    let mut words = Vec::with_capacity(length.min(4_096));
+    for _ in 0..length {
+        let mut word = [0; 8];
+        reader.read_exact(&mut word)?;
+        words.push(u64::from_be_bytes(word));
+    }
+    Ok(words)
+}
+
+fn check_node_layout(bitmap: &[u64], labels: usize) -> Result<(), DomainError> {
+    // Each stored node ends with a set bit. Each unset bit adds one edge and one child.
+    let bits = labels
+        .checked_mul(2)
+        .and_then(|count| count.checked_add(1))
+        .ok_or(DomainError::InvalidStructure)?;
+    if bits.div_ceil(64) > bitmap.len() {
+        return Err(DomainError::InvalidStructure);
+    }
+    let mut pending = 1usize;
+    for index in 0..bits {
+        if get_bit(bitmap, index) {
+            pending -= 1;
+            if pending == 0 {
+                return if index == bits - 1 {
+                    Ok(())
+                } else {
+                    Err(DomainError::InvalidStructure)
+                };
+            }
+        } else {
+            pending += 1;
+        }
+    }
+    Err(DomainError::InvalidStructure)
 }
 
 fn build_domain_set(mut keys: Vec<String>) -> Option<DomainSet> {

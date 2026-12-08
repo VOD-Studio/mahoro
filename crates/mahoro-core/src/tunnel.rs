@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -30,7 +31,7 @@ use tokio::sync::Notify;
 
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
-use crate::rule_provider::{RuleProvider, RuleProviders};
+use crate::rule_provider::{RuleFileWatcher, RuleProvider, RuleProviders};
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
@@ -73,6 +74,7 @@ pub struct Tunnel {
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     rule_providers: RuleProviders,
+    rule_file_watcher: Mutex<Option<RuleFileWatcher>>,
     proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
@@ -112,6 +114,7 @@ impl Tunnel {
             sniffer_enabled: AtomicBool::new(false),
             rules: RwLock::new(Vec::new()),
             rule_providers: RuleProviders::new(),
+            rule_file_watcher: Mutex::new(None),
             proxies: RwLock::new(proxies),
             resolver,
             dialer: RwLock::new(dialer),
@@ -130,7 +133,7 @@ impl Tunnel {
             .iter()
             .map(|line| parse_rule_line(line, None).map_err(|e| format!("rule `{line}`: {e}")))
             .collect::<Result<_, _>>()?;
-        Self::build(raw, rules, cache, ConnectionManager::new())
+        Self::build(raw, rules, cache, ConnectionManager::new(), Path::new("."))
     }
 
     /// Rebuilds the routing tables while preserving the daemon's active connections and counters.
@@ -139,7 +142,16 @@ impl Tunnel {
         cache: Option<Arc<CacheStore>>,
         stats: Arc<ConnectionManager>,
     ) -> Result<Arc<Self>, String> {
-        Self::build(&config.raw, config.rules.clone(), cache, stats)
+        Self::from_validated_config_at(config, cache, stats, Path::new("."))
+    }
+
+    pub fn from_validated_config_at(
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
+        stats: Arc<ConnectionManager>,
+        home: &Path,
+    ) -> Result<Arc<Self>, String> {
+        Self::build(&config.raw, config.rules.clone(), cache, stats, home)
     }
 
     fn build(
@@ -147,6 +159,7 @@ impl Tunnel {
         rules: Vec<RuleRef>,
         cache: Option<Arc<CacheStore>>,
         stats: Arc<ConnectionManager>,
+        home: &Path,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
 
@@ -254,7 +267,7 @@ impl Tunnel {
         let resolver = Arc::new(DnsResolver::new(dns));
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         for (name, definition) in &raw.rule_providers {
-            let provider = RuleProvider::from_config(name, definition)
+            let provider = RuleProvider::from_config(name, definition, home)
                 .map_err(|error| format!("rule provider {name}: {error}"))?;
             tunnel
                 .rule_providers
@@ -319,6 +332,36 @@ impl Tunnel {
     #[must_use]
     pub fn rule_providers(&self) -> &RuleProviders {
         &self.rule_providers
+    }
+
+    pub async fn initialize_rule_providers(&self) {
+        match RuleFileWatcher::start(&self.rule_providers) {
+            Ok(watcher) => {
+                *self
+                    .rule_file_watcher
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = watcher;
+            }
+            Err(error) => eprintln!("watch rule providers: {error}"),
+        }
+        let mut loading = tokio::task::JoinSet::new();
+        for (name, provider) in &self.rule_providers {
+            let provider = provider.clone();
+            let name = name.clone();
+            loading.spawn(async move {
+                if let Err(error) = provider.initialize().await {
+                    eprintln!("initialize rule provider {name}: {error}");
+                }
+            });
+        }
+        while loading.join_next().await.is_some() {}
+    }
+
+    pub fn stop_rule_provider_updates(&self) {
+        self.rule_file_watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Returns the active [`TunnelMode`].

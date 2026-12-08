@@ -78,10 +78,14 @@ def free_ports(count):
 
 
 @contextlib.contextmanager
-def daemon(binary, body, controller_port, mixed_port):
+def daemon(binary, body, controller_port, mixed_port, fixtures=None):
     with tempfile.TemporaryDirectory(prefix="mahoro-controller-") as home:
         config = Path(home, "config.yaml")
         config.write_text(body)
+        for relative, contents in (fixtures or {}).items():
+            fixture = Path(home, relative)
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_bytes(contents)
         with open(Path(home, "process.log"), "w+") as log:
             process = subprocess.Popen(
                 [binary, "-d", home, "-f", str(config), "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET],
@@ -97,7 +101,7 @@ def daemon(binary, body, controller_port, mixed_port):
                     except OSError:
                         ready = False
                     if ready:
-                        yield
+                        yield Path(home)
                         return
                     time.sleep(0.025)
                 raise RuntimeError(f"{binary} failed to start")

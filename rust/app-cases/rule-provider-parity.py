@@ -27,13 +27,13 @@ def provider_list(port):
     return (status, headers, body), timestamps
 
 
-def wait_for_hits(port, index):
+def wait_for_hits(port, index, target_hits=1):
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
         status, _, body = request(port, "GET", "/rules")
         assert status == 200
         hits = [rule["extra"]["hitCount"] for rule in body["rules"]]
-        if hits[index]:
+        if hits[index] >= target_hits:
             return hits
         time.sleep(0.025)
     raise AssertionError(f"rule {index} missed: {hits}")
@@ -112,6 +112,82 @@ rules:
     return cases
 
 
+def wait_for_provider(port, name, count):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result, _ = provider_list(port)
+        if result[2]["providers"][name]["ruleCount"] == count:
+            return result
+        time.sleep(0.025)
+    raise AssertionError(f"provider {name} did not reach {count} rules: {result}")
+
+
+def file_providers(binary):
+    control, mixed = free_ports(2)
+    fixtures = {
+        "rules/hosts.yaml": b"payload:\n  - '+.before.example.test'\n",
+        "rules/ip.txt": b"# example\n192.0.2.0/24\ninvalid\n",
+        "rules/compiled.mrs": Path(__file__).with_name("convert-ruleset-domain-text.out")
+            .joinpath("domains.mrs").read_bytes(),
+    }
+    config = f"""
+mixed-port: {mixed}
+log-level: silent
+rule-providers:
+  hosts:
+    type: file
+    behavior: domain
+    path: rules/hosts.yaml
+    payload: ["+.fallback.example.test"]
+  networks:
+    type: file
+    behavior: ipcidr
+    format: text
+    path: rules/ip.txt
+  compiled:
+    type: file
+    behavior: domain
+    format: mrs
+    path: rules/compiled.mrs
+rules:
+  - RULE-SET,hosts,REJECT
+  - RULE-SET,compiled,REJECT
+  - MATCH,DIRECT
+"""
+    cases = {}
+    with daemon(binary, config, control, mixed, fixtures) as home:
+        cases["initial"] = wait_for_provider(control, "hosts", 1)
+        assert cases["initial"][2]["providers"]["compiled"]["ruleCount"] == 2
+        assert cases["initial"][2]["providers"]["networks"]["ruleCount"] == 1
+
+        path = home / "rules/hosts.yaml"
+        path.write_text("missing-payload")
+        cases["malformed update"] = request(control, "PUT", "/providers/rules/hosts")
+        cases["retained rules after parse failure"] = wait_for_provider(control, "hosts", 1)
+        cases["retained rules match"] = connect_for_hit(control, mixed, "a.before.example.test", 0)
+
+        new_file = path.with_suffix(".tmp")
+        new_file.write_text("rules:\n  - '+.after.example.test'\n  - 'another.example.test'\n")
+        new_file.replace(path)
+        cases["watch atomic replacement"] = wait_for_provider(control, "hosts", 2)
+        cases["file updated"] = request(control, "PUT", "/providers/rules/hosts")
+        cases["new rules match"] = connect_for_hit(control, mixed, "a.after.example.test", 0, hits=2)
+        cases["MRS rules match"] = connect_for_hit(control, mixed, "example.com", 1)
+
+        path.unlink()
+        status, headers, body = request(control, "PUT", "/providers/rules/hosts")
+        cases["missing file update"] = status, headers, {"message": body["message"].replace(str(home), "<config directory>")}
+        cases["retained rules after read failure"] = wait_for_provider(control, "hosts", 2)
+    return cases
+
+
+def connect_for_hit(control, mixed, host, index, hits=1):
+    with socket.create_connection((LOOPBACK, mixed), timeout=4) as client:
+        target = f"{host}:80"
+        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        return wait_for_hits(control, index, hits)
+
+
 def compare(name, expected, actual):
     failed = 0
     assert expected.keys() == actual.keys()
@@ -131,8 +207,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--case", choices=("inline", "file"))
     args = parser.parse_args()
-    return bool(compare("inline", inline(args.original), inline(args.build)))
+    cases = {"inline": inline, "file": file_providers}
+    selected = (args.case,) if args.case else cases
+    return bool(sum(compare(name, cases[name](args.original), cases[name](args.build)) for name in selected))
 
 
 if __name__ == "__main__":
