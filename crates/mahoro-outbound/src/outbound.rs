@@ -139,6 +139,15 @@ impl DirectAdapter {
     }
 }
 
+impl DirectAdapter {
+    pub fn compatible() -> Self {
+        Self {
+            name: "COMPATIBLE".to_owned(),
+            delays: DelayStore::new(),
+        }
+    }
+}
+
 impl Default for DirectAdapter {
     fn default() -> Self {
         Self::new()
@@ -150,7 +159,11 @@ impl ProxyAdapter for DirectAdapter {
         &self.name
     }
     fn proxy_type(&self) -> ProxyType {
-        ProxyType::Direct
+        if self.name == "COMPATIBLE" {
+            ProxyType::Compatible
+        } else {
+            ProxyType::Direct
+        }
     }
     fn support_udp(&self) -> bool {
         true
@@ -173,6 +186,9 @@ impl ProxyAdapter for DirectAdapter {
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
+    }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
     }
 }
 
@@ -211,6 +227,13 @@ impl RejectAdapter {
             delays: DelayStore::new(),
         }
     }
+    pub fn pass_rule() -> Self {
+        Self {
+            name: "PASS-RULE".to_owned(),
+            kind: ProxyType::PassRule,
+            delays: DelayStore::new(),
+        }
+    }
 }
 
 impl ProxyAdapter for RejectAdapter {
@@ -241,6 +264,9 @@ impl ProxyAdapter for RejectAdapter {
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
+    }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
     }
 }
 
@@ -354,6 +380,9 @@ impl ProxyAdapter for HttpAdapter {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.delays.alive()
     }
@@ -432,6 +461,9 @@ impl ProxyAdapter for Socks5Adapter {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.delays.alive()
     }
@@ -508,6 +540,9 @@ impl ProxyAdapter for ShadowsocksAdapter {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.delays.alive()
     }
@@ -582,6 +617,9 @@ impl ProxyAdapter for TrojanAdapter {
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
+    }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
     }
     fn alive(&self) -> bool {
         self.delays.alive()
@@ -678,6 +716,9 @@ impl ProxyAdapter for VlessAdapter {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.delays.alive()
     }
@@ -764,6 +805,9 @@ impl ProxyAdapter for VmessAdapter {
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
+    }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
     }
     fn alive(&self) -> bool {
         self.delays.alive()

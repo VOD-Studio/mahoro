@@ -438,7 +438,17 @@ impl DnsResolver {
             }
         }
 
-        let servers = self.select_nameservers(qname.trim_end_matches('.'));
+        self.exchange_upstream(req).await
+    }
+
+    /// Forwards a DNS control-plane query to the configured resolver, bypassing FakeIP.
+    pub async fn exchange_upstream(&self, req: &Message) -> Result<Message, DnsError> {
+        let question = req
+            .queries
+            .first()
+            .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
+        let name = question.name().to_utf8();
+        let servers = self.select_nameservers(name.trim_end_matches('.'));
         if servers.is_empty() {
             return Err(DnsError::NoNameServers);
         }

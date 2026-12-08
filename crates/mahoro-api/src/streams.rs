@@ -1,0 +1,194 @@
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::{Stream, StreamExt, stream};
+use mahoro_common::constant::LogLevel;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
+
+use crate::{ApiError, Controller, is_websocket};
+
+fn snapshot(state: &Controller) -> Value {
+    let snapshot = state.tunnel().stats().snapshot();
+    let connections = (!snapshot.connections.is_empty()).then_some(snapshot.connections);
+    json!({"downloadTotal": snapshot.download_total, "uploadTotal": snapshot.upload_total,
+        "connections": connections, "memory": snapshot.memory})
+}
+
+pub async fn connections(
+    State(state): State<Controller>,
+    Query(query): Query<Vec<(String, String)>>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    if !is_websocket(request.headers()) {
+        return Ok(Json(snapshot(&state)).into_response());
+    }
+    let ms = param(&query, "interval")
+        .filter(|s| !s.is_empty())
+        .map_or(Ok(1000), str::parse::<u64>)
+        .ok()
+        .filter(|&ms| ms > 0 && ms <= i64::MAX as u64 / 1_000_000)
+        .ok_or_else(ApiError::bad_request)?;
+    Ok(stream_response(
+        Some(ws),
+        periodic(Duration::from_millis(ms), true, move |_| snapshot(&state)),
+    ))
+}
+
+pub async fn close(State(state): State<Controller>, Path(id): Path<String>) -> StatusCode {
+    state.tunnel().stats().close_connection(&id);
+    StatusCode::NO_CONTENT
+}
+
+pub async fn close_all(State(state): State<Controller>) -> StatusCode {
+    state.tunnel().stats().close_all();
+    StatusCode::NO_CONTENT
+}
+
+pub async fn traffic(
+    State(state): State<Controller>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    request: Request,
+) -> Response {
+    stream_response(
+        is_websocket(request.headers()).then_some(ws),
+        periodic(Duration::from_secs(1), false, move |_| {
+            let tunnel = state.tunnel();
+            let stats = tunnel.stats();
+            let rate = stats.now();
+            let (up, down) = stats.total();
+            json!({"up": rate.up, "down": rate.down, "upTotal": up, "downTotal": down})
+        }),
+    )
+}
+
+pub async fn memory(
+    State(state): State<Controller>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    request: Request,
+) -> Response {
+    stream_response(
+        is_websocket(request.headers()).then_some(ws),
+        periodic(Duration::from_secs(1), false, move |first| {
+            let usage = state.tunnel().stats().memory_usage();
+            json!({"inuse": if first { 0 } else { usage.inuse }, "oslimit": usage.oslimit})
+        }),
+    )
+}
+
+pub async fn logs(
+    State(state): State<Controller>,
+    Query(query): Query<Vec<(String, String)>>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let level = match param(&query, "level").unwrap_or_default() {
+        "" | "info" => LogLevel::Info,
+        "debug" => LogLevel::Debug,
+        "warning" => LogLevel::Warning,
+        "error" => LogLevel::Error,
+        "silent" => LogLevel::Silent,
+        _ => return Err(ApiError::bad_request()),
+    };
+    let structured = param(&query, "format") == Some("structured");
+    let stream = stream::unfold(state.logs.subscribe(), move |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) if event.level as u8 >= level as u8 => {
+                    let text = if structured {
+                        let level = if event.level == LogLevel::Warning {
+                            "warn"
+                        } else {
+                            event.level.as_str()
+                        };
+                        json!({"time": chrono::Local::now().format("%H:%M:%S").to_string(), "level": level,
+                            "message": event.message, "fields": []})
+                    } else {
+                        json!({"type": event.level, "payload": event.message})
+                    };
+                    return Some((text, rx));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+                _ => {}
+            }
+        }
+    });
+    Ok(stream_response(
+        is_websocket(request.headers()).then_some(ws),
+        stream,
+    ))
+}
+
+fn param<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn periodic(
+    period: Duration,
+    immediate: bool,
+    sample: impl Fn(bool) -> Value,
+) -> impl Stream<Item = Value> {
+    let start = if immediate {
+        Instant::now()
+    } else {
+        Instant::now() + period
+    };
+    let mut ticks = interval_at(start, period);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    stream::unfold(
+        (ticks, sample, true),
+        |(mut ticks, sample, first)| async move {
+            ticks.tick().await;
+            Some((sample(first), (ticks, sample, false)))
+        },
+    )
+}
+
+fn stream_response(
+    ws: Option<Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>>,
+    samples: impl Stream<Item = Value> + Send + 'static,
+) -> Response {
+    match ws {
+        Some(Ok(ws)) => ws.on_upgrade(move |socket| send_ws(socket, samples)),
+        Some(Err(err)) => err.into_response(),
+        None => {
+            let samples = samples.map(|sample| {
+                Ok::<_, std::convert::Infallible>(Bytes::from(format!("{sample}\n")))
+            });
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(samples),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn send_ws(mut socket: WebSocket, samples: impl Stream<Item = Value>) {
+    let mut samples = std::pin::pin!(samples);
+    loop {
+        tokio::select! {
+            msg = socket.recv() => {
+                if matches!(msg, None | Some(Ok(Message::Close(_))) | Some(Err(_))) {
+                    break;
+                }
+            }
+            next = samples.next() => {
+                let Some(sample) = next else { break };
+                if socket.send(Message::Text(format!("{sample}\n").into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}

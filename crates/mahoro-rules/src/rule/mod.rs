@@ -80,6 +80,8 @@ pub struct RuleWrapper {
     disabled: AtomicBool,
     hit_count: AtomicU64,
     miss_count: AtomicU64,
+    hit_at: AtomicU64,
+    miss_at: AtomicU64,
 }
 
 impl RuleWrapper {
@@ -91,6 +93,8 @@ impl RuleWrapper {
             disabled: AtomicBool::new(false),
             hit_count: AtomicU64::new(0),
             miss_count: AtomicU64::new(0),
+            hit_at: AtomicU64::new(0),
+            miss_at: AtomicU64::new(0),
         }
     }
 
@@ -117,6 +121,14 @@ impl RuleWrapper {
         self.miss_count.load(Ordering::Relaxed)
     }
 
+    pub fn hit_at(&self) -> u64 {
+        self.hit_at.load(Ordering::Relaxed)
+    }
+
+    pub fn miss_at(&self) -> u64 {
+        self.miss_at.load(Ordering::Relaxed)
+    }
+
     /// Returns the wrapped [`RuleRef`].
     #[must_use]
     pub fn unwrap_inner(&self) -> &RuleRef {
@@ -134,9 +146,15 @@ impl Rule for RuleWrapper {
             return (false, String::new());
         }
         let (matched, adapter) = self.inner.matches(metadata, helper);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         if matched {
+            self.hit_at.fetch_max(now, Ordering::Relaxed);
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.miss_at.fetch_max(now, Ordering::Relaxed);
             self.miss_count.fetch_add(1, Ordering::Relaxed);
         }
         (matched, adapter)

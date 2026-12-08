@@ -31,6 +31,12 @@ use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec};
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
+fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
+    chrono::DateTime::from_timestamp(timestamp as i64, 0)
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+}
+
 const RELAY_BUF_SIZE: usize = 32 * 1024;
 const SNIFF_PEEK_TIMEOUT: Duration = Duration::from_millis(120);
 
@@ -43,6 +49,9 @@ pub struct RuleInfo {
     pub proxy: String,
     pub index: usize,
     pub disabled: bool,
+    pub size: i64,
+    pub hit_at: chrono::DateTime<chrono::Local>,
+    pub miss_at: chrono::DateTime<chrono::Local>,
     #[serde(rename = "hitCount")]
     pub hit_count: u64,
     #[serde(rename = "missCount")]
@@ -86,7 +95,14 @@ impl Tunnel {
             Arc::new(RejectAdapter::reject_drop()),
         );
         proxies.insert("PASS".to_string(), Arc::new(RejectAdapter::pass()));
-        proxies.insert("COMPATIBLE".to_string(), Arc::new(DirectAdapter::new()));
+        proxies.insert(
+            "COMPATIBLE".to_string(),
+            Arc::new(DirectAdapter::compatible()),
+        );
+        proxies.insert(
+            "PASS-RULE".to_string(),
+            Arc::new(RejectAdapter::pass_rule()),
+        );
 
         Self {
             mode: AtomicU8::new(mode_to_u8(mode)),
@@ -298,6 +314,9 @@ impl Tunnel {
                 proxy: rw.adapter().to_string(),
                 index,
                 disabled: rw.is_disabled(),
+                size: -1,
+                hit_at: rule_time(rw.hit_at()),
+                miss_at: rule_time(rw.miss_at()),
                 hit_count: rw.hit_count(),
                 miss_count: rw.miss_count(),
             })

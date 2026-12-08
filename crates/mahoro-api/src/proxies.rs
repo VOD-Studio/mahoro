@@ -1,0 +1,321 @@
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use mahoro_common::structure::DynValue;
+use mahoro_core::config::RawConfig;
+use mahoro_outbound::adapter::{ProxyAdapter, ProxyType, url_test_delay_expected};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{ApiError, Controller, RunningConfig, decode};
+
+const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+fn find(config: &RunningConfig, name: &str) -> Result<Arc<dyn ProxyAdapter>, ApiError> {
+    config
+        .tunnel
+        .get_proxy(name)
+        .ok_or_else(ApiError::not_found)
+}
+
+fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
+    let info = proxy.info();
+    let group = info.all.is_some();
+    let definition = if group {
+        &config.proxy_groups
+    } else {
+        &config.proxies
+    };
+    let definition = definition
+        .iter()
+        .find(|def| matches!(def.get("name"), Some(DynValue::String(name)) if name == &info.name));
+    let string = |key: &str| -> &str {
+        match definition.and_then(|d| d.get(key)) {
+            Some(DynValue::String(value)) => value,
+            _ => "",
+        }
+    };
+    let flag = |key: &str| {
+        matches!(
+            definition.and_then(|d| d.get(key)),
+            Some(DynValue::Bool(true))
+        )
+    };
+    let extra = proxy
+        .delay_store()
+        .map(|store| store.url_history())
+        .unwrap_or_default();
+    let alive = proxy.delay_store().is_none_or(|store| store.alive());
+    let mut result = json!({
+        "type": info.proxy_type, "name": info.name, "udp": info.udp && !flag("disable-udp"),
+        "uot": flag("udp-over-tcp"), "xudp": info.xudp, "tfo": flag("tfo"), "mptcp": flag("mptcp"),
+        "smux": false, "interface": string("interface-name"), "routing-mark": 0,
+        "provider-name": "", "dialer-proxy": string("dialer-proxy"), "alive": alive,
+        "history": proxy.delay_history(), "extra": extra,
+    });
+    if let Some(all) = info.all {
+        result["all"] = json!(all);
+        if info.proxy_type != ProxyType::LoadBalance {
+            result["now"] = json!(info.now);
+        }
+        let url = string("url");
+        result["testUrl"] = json!(if info.proxy_type == ProxyType::Selector {
+            if url == DEFAULT_TEST_URL { "" } else { url }
+        } else if url.is_empty() {
+            DEFAULT_TEST_URL
+        } else {
+            url
+        });
+        result["hidden"] = json!(info.hidden);
+        result["icon"] = json!(info.icon);
+        let fallback = string("empty-fallback");
+        result["emptyFallback"] = json!(if fallback.is_empty() {
+            "COMPATIBLE"
+        } else {
+            fallback
+        });
+        if info.proxy_type != ProxyType::Selector {
+            let status = string("expected-status");
+            result["expectedStatus"] = json!(if status.is_empty() { "*" } else { status });
+        }
+        if let Some(fixed) = proxy.fixed() {
+            result["fixed"] = json!(fixed);
+        }
+    } else {
+        result["id"] = if matches!(info.proxy_type, ProxyType::Pass | ProxyType::PassRule) {
+            json!("00000000-0000-0000-0000-000000000000")
+        } else {
+            json!(proxy.id().to_string())
+        };
+    }
+    result
+}
+
+pub async fn list(State(state): State<Controller>) -> Json<Value> {
+    let config = state.runtime.current();
+    let proxies: BTreeMap<_, _> = config
+        .tunnel
+        .proxies_info()
+        .into_keys()
+        .filter_map(|name| {
+            config
+                .tunnel
+                .get_proxy(&name)
+                .map(|proxy| (name, proxy_json(&config.raw, &*proxy)))
+        })
+        .collect();
+    Json(json!({"proxies": proxies}))
+}
+
+pub async fn groups(State(state): State<Controller>) -> Json<Value> {
+    let config = state.runtime.current();
+    let groups: Vec<_> = config
+        .tunnel
+        .proxies_info()
+        .into_iter()
+        .filter(|(_, info)| info.all.is_some())
+        .filter_map(|(name, _)| config.tunnel.get_proxy(&name))
+        .map(|proxy| proxy_json(&config.raw, &*proxy))
+        .collect();
+    Json(json!({"proxies": (!groups.is_empty()).then_some(groups)}))
+}
+
+pub async fn get(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.runtime.current();
+    let proxy = find(&config, &name)?;
+    Ok(Json(proxy_json(&config.raw, &*proxy)))
+}
+
+pub async fn group(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.runtime.current();
+    let proxy = find(&config, &name)?;
+    proxy.all().ok_or_else(ApiError::not_found)?;
+    Ok(Json(proxy_json(&config.raw, &*proxy)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Selection {
+    name: Option<String>,
+}
+
+pub async fn select(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let config = state.runtime.current();
+    let proxy = find(&config, &name)?;
+    let request: Option<Selection> = decode(&body)?;
+    if !matches!(
+        proxy.proxy_type(),
+        ProxyType::Selector | ProxyType::UrlTest | ProxyType::Fallback
+    ) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Must be a Selector"));
+    }
+    let selection = request.and_then(|r| r.name).unwrap_or_default();
+    if selection.is_empty() || config.tunnel.select_proxy(&name, &selection).is_err() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Selector update error: proxy not exist",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn unfix(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let config = state.runtime.current();
+    let proxy = find(&config, &name)?;
+    if !matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Fallback) {
+        return Err(ApiError::bad_request());
+    }
+    config
+        .tunnel
+        .select_proxy(&name, "")
+        .map_err(|_| ApiError::bad_request())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+struct DelayParams<'a> {
+    url: &'a str,
+    timeout: Duration,
+    expected: Vec<RangeInclusive<u16>>,
+}
+
+fn delay_params(params: &[(String, String)], group: bool) -> Result<DelayParams<'_>, ApiError> {
+    let param = |key| {
+        params
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default()
+    };
+    let timeout = param("timeout")
+        .parse::<i32>()
+        .ok()
+        .filter(|ms| group || i16::try_from(*ms).is_ok())
+        .ok_or_else(ApiError::bad_request)?;
+    let expected = param("expected").trim();
+    let mut ranges = Vec::new();
+    if !matches!(expected, "" | "*") {
+        let parts: Vec<_> = expected.split(['/', ',']).collect();
+        if parts.len() > 28 {
+            return Err(ApiError::bad_request());
+        }
+        for item in parts.into_iter().filter(|part| !part.is_empty()) {
+            let (start, end) = item.split_once('-').unwrap_or((item, item));
+            let start = start
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| ApiError::bad_request())?;
+            let end = end
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| ApiError::bad_request())?;
+            if start > end {
+                return Err(ApiError::bad_request());
+            }
+            ranges.push(start..=end);
+        }
+    }
+    Ok(DelayParams {
+        url: param("url"),
+        timeout: Duration::from_millis(timeout.max(0) as u64),
+        expected: ranges,
+    })
+}
+
+pub async fn delay(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.runtime.current();
+    let proxy = find(&config, &name)?;
+    let p = delay_params(&query, false)?;
+    let delay = url_test_delay_expected(
+        &*proxy,
+        &config.tunnel.dial_context(),
+        p.url,
+        p.timeout,
+        &p.expected,
+    )
+    .await
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout")
+        } else {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "An error occurred in the delay test",
+            )
+        }
+    })?;
+    Ok(Json(json!({"delay": delay})))
+}
+
+pub async fn group_delay(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state.runtime.current();
+    let proxy = find(&config, &name)?;
+    let members = proxy.all().ok_or_else(ApiError::not_found)?;
+    if matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Fallback) {
+        let _ = config.tunnel.select_proxy(&name, "");
+    }
+    let p = delay_params(&query, true)?;
+    let group_url = proxy_json(&config.raw, &*proxy);
+    let url = if proxy.proxy_type() == ProxyType::UrlTest {
+        group_url["testUrl"].as_str().unwrap_or(p.url)
+    } else {
+        p.url
+    };
+    let context = config.tunnel.dial_context();
+    let url: Arc<str> = Arc::from(url);
+    let expected = Arc::new(p.expected);
+    let mut tasks = tokio::task::JoinSet::new();
+    for member in members
+        .into_iter()
+        .filter_map(|name| config.tunnel.get_proxy(&name))
+    {
+        let context = context.clone();
+        let url = Arc::clone(&url);
+        let expected = Arc::clone(&expected);
+        tasks.spawn(async move {
+            let delay = url_test_delay_expected(&*member, &context, &url, p.timeout, &expected)
+                .await
+                .ok()?;
+            Some((member.name().to_owned(), delay))
+        });
+    }
+    let mut results = BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(Some((name, delay))) = result {
+            results.insert(name, delay);
+        }
+    }
+    if results.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "get delay: all proxies timeout",
+        ));
+    }
+    Ok(Json(json!(results)))
+}

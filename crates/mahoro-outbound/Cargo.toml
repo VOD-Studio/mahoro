@@ -32,4 +32,4 @@ mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
-uuid = "1.29"
+uuid = { version = "1.29", features = ["v4"] }

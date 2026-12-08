@@ -109,6 +109,9 @@ impl ProxyAdapter for SelectorGroup {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.current().alive()
     }
@@ -166,6 +169,7 @@ pub struct UrlTestGroup {
     fast_idx: RwLock<usize>,
     delays: DelayStore,
     meta: GroupMeta,
+    fixed: RwLock<Option<usize>>,
 }
 
 impl UrlTestGroup {
@@ -192,6 +196,7 @@ impl UrlTestGroup {
             timeout,
             fast_idx: RwLock::new(0),
             delays: DelayStore::new(),
+            fixed: RwLock::new(None),
             meta,
         })
     }
@@ -241,6 +246,13 @@ impl UrlTestGroup {
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
+        if let Ok(fixed) = self.fixed.read()
+            && let Some(index) = *fixed
+            && self.proxies[index].alive()
+        {
+            return Arc::clone(&self.proxies[index]);
+        }
+
         let idx = self
             .fast_idx
             .read()
@@ -281,6 +293,9 @@ impl ProxyAdapter for UrlTestGroup {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.proxies.iter().any(|p| p.alive())
     }
@@ -290,6 +305,32 @@ impl ProxyAdapter for UrlTestGroup {
     fn all(&self) -> Option<Vec<String>> {
         Some(self.proxies.iter().map(|p| p.name().to_string()).collect())
     }
+    fn select(&self, target: &str) -> Result<(), String> {
+        let index = if target.is_empty() {
+            None
+        } else {
+            Some(
+                self.proxies
+                    .iter()
+                    .position(|p| p.name() == target)
+                    .ok_or("proxy not exist")?,
+            )
+        };
+        *self.fixed.write().map_err(|_| "selection lock poisoned")? = index;
+        Ok(())
+    }
+
+    fn fixed(&self) -> Option<String> {
+        Some(
+            self.fixed
+                .read()
+                .ok()
+                .and_then(|index| *index)
+                .map(|index| self.proxies[index].name().to_owned())
+                .unwrap_or_default(),
+        )
+    }
+
     fn info(&self) -> ProxyInfo {
         ProxyInfo {
             name: self.name.clone(),
@@ -318,6 +359,7 @@ pub struct FallbackGroup {
     proxies: Vec<Arc<dyn ProxyAdapter>>,
     delays: DelayStore,
     meta: GroupMeta,
+    fixed: RwLock<Option<usize>>,
 }
 
 impl FallbackGroup {
@@ -333,11 +375,19 @@ impl FallbackGroup {
             name,
             proxies,
             delays: DelayStore::new(),
+            fixed: RwLock::new(None),
             meta,
         })
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
+        if let Ok(fixed) = self.fixed.read()
+            && let Some(index) = *fixed
+            && self.proxies[index].alive()
+        {
+            return Arc::clone(&self.proxies[index]);
+        }
+
         self.proxies
             .iter()
             .find(|p| p.alive())
@@ -377,6 +427,9 @@ impl ProxyAdapter for FallbackGroup {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.proxies.iter().any(|p| p.alive())
     }
@@ -386,6 +439,32 @@ impl ProxyAdapter for FallbackGroup {
     fn all(&self) -> Option<Vec<String>> {
         Some(self.proxies.iter().map(|p| p.name().to_string()).collect())
     }
+    fn select(&self, target: &str) -> Result<(), String> {
+        let index = if target.is_empty() {
+            None
+        } else {
+            Some(
+                self.proxies
+                    .iter()
+                    .position(|p| p.name() == target)
+                    .ok_or("proxy not exist")?,
+            )
+        };
+        *self.fixed.write().map_err(|_| "selection lock poisoned")? = index;
+        Ok(())
+    }
+
+    fn fixed(&self) -> Option<String> {
+        Some(
+            self.fixed
+                .read()
+                .ok()
+                .and_then(|index| *index)
+                .map(|index| self.proxies[index].name().to_owned())
+                .unwrap_or_default(),
+        )
+    }
+
     fn info(&self) -> ProxyInfo {
         ProxyInfo {
             name: self.name.clone(),
@@ -523,6 +602,9 @@ impl ProxyAdapter for LoadBalanceGroup {
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.delays.history()
     }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
     fn alive(&self) -> bool {
         self.proxies.iter().any(|p| p.alive())
     }
@@ -653,6 +735,11 @@ pub fn build_proxy_groups(
                 }
             };
 
+            if matches!(group.proxy_type(), ProxyType::Fallback | ProxyType::UrlTest)
+                && let Some(selected) = saved_selected.get(&name)
+            {
+                let _ = group.select(selected);
+            }
             registry.insert(name, group);
             progressed = true;
         }
@@ -670,7 +757,16 @@ pub fn build_proxy_groups(
 
     // Ensure `GLOBAL` selector exists (matching mihomo's synthetic GLOBAL group).
     if !registry.contains_key("GLOBAL") {
-        let all_members: Vec<Arc<dyn ProxyAdapter>> = registry.values().cloned().collect();
+        let all_members: Vec<Arc<dyn ProxyAdapter>> = registry
+            .values()
+            .filter(|proxy| {
+                !matches!(
+                    proxy.name(),
+                    "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
+                )
+            })
+            .cloned()
+            .collect();
         if !all_members.is_empty() {
             let global = SelectorGroup::new(
                 "GLOBAL".to_string(),

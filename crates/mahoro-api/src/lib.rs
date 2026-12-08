@@ -1,1 +1,418 @@
-//! mihomo-compatible External Controller REST/WebSocket API, DoH, and External UI server.
+//! mihomo-compatible External Controller.
+
+mod configs;
+mod dns;
+mod proxies;
+mod streams;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use mahoro_common::constant::LogLevel;
+use mahoro_core::cache::STORAGE_SIZE_LIMIT;
+use mahoro_core::config::{RawConfig, RawCors};
+use mahoro_core::tunnel::Tunnel;
+use mahoro_outbound::adapter::BoxFuture;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+
+pub use configs::{ConfigChange, ConfigPatch};
+
+/// The config and tunnel currently serving new inbound connections.
+#[derive(Clone)]
+pub struct RunningConfig {
+    pub raw: Arc<RawConfig>,
+    pub tunnel: Arc<Tunnel>,
+}
+
+/// Applies controller configuration changes to the running daemon.
+pub trait ConfigRuntime: Send + Sync {
+    fn current(&self) -> RunningConfig;
+    fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>>;
+}
+
+#[derive(Clone)]
+pub struct Controller {
+    runtime: Arc<dyn ConfigRuntime>,
+    logs: broadcast::Sender<LogEvent>,
+}
+
+#[derive(Clone)]
+struct LogEvent {
+    level: LogLevel,
+    message: String,
+}
+
+impl Controller {
+    pub fn new(runtime: Arc<dyn ConfigRuntime>) -> Self {
+        Self {
+            runtime,
+            logs: broadcast::channel(1024).0,
+        }
+    }
+
+    pub fn log(&self, level: LogLevel, message: impl Into<String>) {
+        let _ = self.logs.send(LogEvent {
+            level,
+            message: message.into(),
+        });
+    }
+
+    pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        axum::serve(listener, self.router()).await
+    }
+
+    pub fn router(self) -> Router {
+        let configs = get(configs::get).patch(configs::patch).put(configs::put);
+        let proxy = get(proxies::get)
+            .put(proxies::select)
+            .delete(proxies::unfix);
+        let connections = get(streams::connections).delete(streams::close_all);
+        Router::new()
+            .route("/", get(|| async { Json(json!({"hello": "mihomo"})) }))
+            .route("/version", get(version))
+            .route("/configs", configs.clone())
+            .route("/configs/", configs)
+            .route("/proxies", get(proxies::list))
+            .route("/proxies/", get(proxies::list))
+            .route("/proxies/{name}", proxy.clone())
+            .route("/proxies/{name}/", proxy)
+            .route("/proxies/{name}/delay", get(proxies::delay))
+            .route("/group", get(proxies::groups))
+            .route("/group/", get(proxies::groups))
+            .route("/group/{name}", get(proxies::group))
+            .route("/group/{name}/", get(proxies::group))
+            .route("/group/{name}/delay", get(proxies::group_delay))
+            .route("/rules", get(rules))
+            .route("/rules/", get(rules))
+            .route("/rules/disable", patch(disable_rules))
+            .route("/connections", connections.clone())
+            .route("/connections/", connections)
+            .route("/connections/{id}", axum::routing::delete(streams::close))
+            .route("/traffic", get(streams::traffic))
+            .route("/memory", get(streams::memory))
+            .route("/logs", get(streams::logs))
+            .route("/dns/query", get(dns::query))
+            .route("/cache/fakeip/flush", post(dns::flush_fakeip))
+            .route("/cache/dns/flush", post(dns::flush_dns))
+            .route(
+                "/storage/{key}",
+                get(get_storage).put(put_storage).delete(delete_storage),
+            )
+            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate))
+            .fallback(|| async { (StatusCode::NOT_FOUND, "404 page not found\n") })
+            .layer(middleware::from_fn_with_state(self.clone(), cors))
+            .with_state(self)
+    }
+
+    fn tunnel(&self) -> Arc<Tunnel> {
+        self.runtime.current().tunnel
+    }
+}
+
+async fn version() -> Json<Value> {
+    Json(json!({"meta": true, "version": concat!("mahoro-", env!("CARGO_PKG_VERSION"))}))
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self(status, message.into())
+    }
+
+    fn bad_request() -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "Body invalid")
+    }
+
+    fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "Resource not found")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"message": self.1}))).into_response()
+    }
+}
+
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|_| ApiError::bad_request())
+}
+
+fn is_websocket(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .is_some_and(|v| v == "websocket")
+}
+
+async fn authenticate(State(state): State<Controller>, request: Request, next: Next) -> Response {
+    let cfg = state.runtime.current().raw;
+    if cfg.secret.is_empty() {
+        return next.run(request).await;
+    }
+    let query_token = is_websocket(request.headers())
+        .then(|| Query::<Vec<(String, String)>>::try_from_uri(request.uri()).ok())
+        .flatten()
+        .and_then(|Query(pairs)| pairs.into_iter().find(|(key, _)| key == "token"))
+        .map(|(_, token)| token)
+        .filter(|token| !token.is_empty());
+    let header_token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if query_token
+        .as_deref()
+        .or(header_token)
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(cfg.secret.as_bytes())))
+    {
+        return next.run(request).await;
+    }
+    ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized").into_response()
+}
+
+fn allowed_origin(cfg: &RawCors, origin: &HeaderValue) -> Option<HeaderValue> {
+    let origin_text = origin.to_str().ok()?.to_ascii_lowercase();
+    for allowed in &cfg.allow_origins {
+        if allowed == "*" {
+            return Some(HeaderValue::from_static("*"));
+        }
+        let allowed = allowed.to_ascii_lowercase();
+        let matches = allowed == origin_text
+            || allowed.split_once('*').is_some_and(|(prefix, suffix)| {
+                origin_text.len() >= prefix.len() + suffix.len()
+                    && origin_text.starts_with(prefix)
+                    && origin_text.ends_with(suffix)
+            });
+        if matches {
+            return Some(origin.clone());
+        }
+    }
+    None
+}
+
+async fn cors(State(state): State<Controller>, request: Request, next: Next) -> Response {
+    let cfg = &state.runtime.current().raw.external_controller_cors;
+    let headers = request.headers();
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|o| allowed_origin(cfg, o));
+    if request.method() == Method::OPTIONS
+        && let Some(method) = headers.get(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
+        let mut response = StatusCode::OK.into_response();
+        for vary in [
+            "Origin",
+            "Access-Control-Request-Method",
+            "Access-Control-Request-Headers",
+        ] {
+            response
+                .headers_mut()
+                .append(header::VARY, HeaderValue::from_static(vary));
+        }
+        let requested = headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS);
+        let allowed_headers = requested.is_none_or(|h| {
+            h.to_str().is_ok_and(|h| {
+                h.split(',').all(|name| {
+                    ["authorization", "content-type"]
+                        .iter()
+                        .any(|allowed| name.trim().eq_ignore_ascii_case(allowed))
+                })
+            })
+        });
+        if let Some(origin) = origin
+            && allowed_headers
+            && matches!(
+                method.as_bytes(),
+                b"GET" | b"POST" | b"PUT" | b"PATCH" | b"DELETE"
+            )
+        {
+            let out = response.headers_mut();
+            out.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            out.insert(header::ACCESS_CONTROL_ALLOW_METHODS, method.clone());
+            if let Some(requested) = requested {
+                let names = requested
+                    .to_str()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|name| {
+                        if name.trim().eq_ignore_ascii_case("authorization") {
+                            "Authorization"
+                        } else {
+                            "Content-Type"
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if let Ok(value) = HeaderValue::from_str(&names) {
+                    out.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
+                }
+            }
+            out.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("300"),
+            );
+            if cfg.allow_private_network
+                && headers
+                    .get("access-control-request-private-network")
+                    .is_some_and(|v| v == "true")
+            {
+                out.insert(
+                    "access-control-allow-private-network",
+                    HeaderValue::from_static("true"),
+                );
+            }
+        }
+        return response;
+    }
+    let method_allowed = matches!(
+        *request.method(),
+        Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = origin.filter(|_| method_allowed) {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    response
+}
+
+async fn rules(State(state): State<Controller>) -> Json<Value> {
+    let rules: Vec<_> = state.tunnel().rules_info().into_iter().map(|r| json!({
+        "index": r.index, "type": r.rule_type, "payload": r.payload, "proxy": r.proxy, "size": r.size,
+        "extra": {"disabled": r.disabled, "hitCount": r.hit_count, "missCount": r.miss_count,
+            "hitAt": r.hit_at, "missAt": r.miss_at},
+    })).collect();
+    Json(json!({"rules": rules}))
+}
+
+async fn disable_rules(
+    State(state): State<Controller>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let updates: Option<HashMap<i64, bool>> = decode(&body)?;
+    let updates = updates
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, disabled)| usize::try_from(key).ok().map(|key| (key, disabled)))
+        .collect();
+    state.tunnel().set_rules_disabled(&updates);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_storage(State(state): State<Controller>, Path(key): Path<String>) -> Response {
+    let data = state
+        .tunnel()
+        .cache()
+        .and_then(|cache| cache.get_storage(&key).ok().flatten());
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        data.unwrap_or_else(|| b"null".to_vec()),
+    )
+        .into_response()
+}
+
+async fn put_storage(
+    State(state): State<Controller>,
+    Path(key): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    if body.len() > STORAGE_SIZE_LIMIT {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload exceeds 1MB limit",
+        ));
+    }
+    decode::<Value>(&body)?;
+    if let Some(cache) = state.tunnel().cache() {
+        cache
+            .set_storage(&key, &body)
+            .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_storage(State(state): State<Controller>, Path(key): Path<String>) -> StatusCode {
+    if let Some(cache) = state.tunnel().cache() {
+        let _ = cache.delete_storage(&key);
+    }
+    StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    struct TestRuntime(RunningConfig);
+
+    impl ConfigRuntime for TestRuntime {
+        fn current(&self) -> RunningConfig {
+            self.0.clone()
+        }
+
+        fn apply(&self, _change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_bypasses_bearer_auth_but_a_query_token_requires_websocket() {
+        let raw = RawConfig {
+            secret: "sample".to_owned(),
+            ..Default::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/version")
+            .header(header::ORIGIN, "https://example.test")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "Authorization"
+        );
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer sample"), StatusCode::OK),
+        ] {
+            let mut request = Request::builder().uri("/version?token=sample");
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, token);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+}

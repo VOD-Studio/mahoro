@@ -13,3 +13,17 @@ workspace = true
 
 [dependencies]
 
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+hickory-proto = "0.26"
+mahoro-common.workspace = true
+mahoro-core.workspace = true
+mahoro-outbound.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -2,9 +2,10 @@
 //!
 //! Ported from `reference/mihomo/adapter/adapter.go` and `constant/adapters.go`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -37,6 +38,7 @@ pub enum ProxyType {
     RejectDrop,
     Compatible,
     Pass,
+    PassRule,
     Dns,
     Shadowsocks,
     Socks5,
@@ -61,6 +63,7 @@ impl ProxyType {
             Self::RejectDrop => "RejectDrop",
             Self::Compatible => "Compatible",
             Self::Pass => "Pass",
+            Self::PassRule => "PassRule",
             Self::Dns => "Dns",
             Self::Shadowsocks => "Shadowsocks",
             Self::Socks5 => "Socks5",
@@ -91,9 +94,27 @@ pub struct DelayHistory {
 }
 
 /// Thread-safe ring buffer of recent delay measurements and liveness flag.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DelayStore {
+    id: uuid::Uuid,
     history: RwLock<VecDeque<DelayHistory>>,
+    urls: RwLock<BTreeMap<String, VecDeque<DelayHistory>>>,
+}
+
+impl Default for DelayStore {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            history: RwLock::default(),
+            urls: RwLock::default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct UrlHistory {
+    pub alive: bool,
+    pub history: Vec<DelayHistory>,
 }
 
 impl DelayStore {
@@ -105,15 +126,34 @@ impl DelayStore {
 
     /// Appends a delay measurement (`0` means unreachable / failed).
     pub fn push(&self, delay_ms: u16) {
-        if let Ok(mut guard) = self.history.write() {
-            if guard.len() >= MAX_DELAY_HISTORY {
-                guard.pop_front();
-            }
-            guard.push_back(DelayHistory {
-                time: Utc::now(),
-                delay: delay_ms,
-            });
+        if let Ok(mut history) = self.history.write() {
+            push_sample(&mut history, delay_ms);
         }
+    }
+
+    fn push_url(&self, url: &str, delay: u16) {
+        if let Ok(mut urls) = self.urls.write() {
+            push_sample(urls.entry(url.to_owned()).or_default(), delay);
+        }
+    }
+
+    pub fn url_history(&self) -> BTreeMap<String, UrlHistory> {
+        self.urls
+            .read()
+            .map(|urls| {
+                urls.iter()
+                    .map(|(url, history)| {
+                        (
+                            url.clone(),
+                            UrlHistory {
+                                alive: history.back().is_none_or(|sample| sample.delay > 0),
+                                history: history.iter().cloned().collect(),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Returns a snapshot of the recorded history.
@@ -144,6 +184,16 @@ impl DelayStore {
             .and_then(|g| g.back().map(|h| h.delay > 0))
             .unwrap_or(true)
     }
+}
+
+fn push_sample(history: &mut VecDeque<DelayHistory>, delay: u16) {
+    if history.len() >= MAX_DELAY_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(DelayHistory {
+        time: Utc::now(),
+        delay,
+    });
 }
 
 /// JSON payload returned for each entry in `GET /proxies` and `GET /proxies/:name`.
@@ -212,9 +262,22 @@ pub trait ProxyAdapter: Send + Sync {
     /// Returns recent latency measurements.
     fn delay_history(&self) -> Vec<DelayHistory>;
 
+    fn delay_store(&self) -> Option<&DelayStore> {
+        None
+    }
+
+    fn id(&self) -> uuid::Uuid {
+        self.delay_store()
+            .map_or_else(uuid::Uuid::nil, |store| store.id)
+    }
+
+    fn fixed(&self) -> Option<String> {
+        None
+    }
+
     /// Returns whether the proxy is considered alive.
     fn alive(&self) -> bool {
-        true
+        self.delay_store().is_none_or(DelayStore::alive)
     }
 
     /// Returns the currently selected member name if this adapter is a proxy group.
@@ -263,77 +326,98 @@ pub async fn url_test_delay(
     url: &str,
     timeout: Duration,
 ) -> io::Result<u16> {
-    let (use_tls, host, port, path) = parse_http_url(url)?;
-    let meta = Metadata {
-        network: Network::Tcp,
-        host: host.clone(),
-        dst_port: port,
-        ..Default::default()
-    };
+    url_test_delay_expected(adapter, ctx, url, timeout, &[]).await
+}
 
+pub async fn url_test_delay_expected(
+    adapter: &dyn ProxyAdapter,
+    ctx: &DialContext,
+    url: &str,
+    timeout: Duration,
+    expected: &[RangeInclusive<u16>],
+) -> io::Result<u16> {
     let start = Instant::now();
-    let res = tokio::time::timeout(timeout, async move {
-        let stream = adapter.dial_tcp(&meta, ctx).await?;
-        let req = format!(
-            "HEAD {path} HTTP/1.1\r\n\
-             Host: {host}\r\n\
-             User-Agent: clash-verge/mahoro\r\n\
-             Connection: close\r\n\r\n"
-        );
-        if use_tls {
-            let tls = mahoro_tls::client::TlsClient::new(
-                &mahoro_tls::client::TlsClientOptions::default(),
-            )
-            .map_err(|e| io::Error::other(e.to_string()))?;
-            let mut s = tls
-                .connect(stream, &host)
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            s.write_all(req.as_bytes()).await?;
-            s.flush().await?;
-            let mut buf = [0u8; 64];
-            let n = s.read(&mut buf).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "empty HTTP delay-test response",
-                ));
-            }
-        } else {
-            let mut s = stream;
-            s.write_all(req.as_bytes()).await?;
-            s.flush().await?;
-            let mut buf = [0u8; 64];
-            let n = s.read(&mut buf).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "empty HTTP delay-test response",
-                ));
-            }
-        }
-        Ok::<(), io::Error>(())
-    })
-    .await;
+    let result = if timeout.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "URL test timed out",
+        ))
+    } else {
+        match tokio::time::timeout(timeout, async {
+            let (use_tls, host, port, path) = parse_http_url(url)?;
+            let meta = Metadata {
+                network: Network::Tcp,
+                host: host.clone(),
+                dst_port: port,
+                ..Default::default()
+            };
+            let stream = adapter.dial_tcp(&meta, ctx).await?;
+            let default_port = if use_tls { 443 } else { 80 };
+            let authority = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            let authority = if port == default_port {
+                authority
+            } else {
+                format!("{authority}:{port}")
+            };
+            let request =
+                format!("HEAD {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
 
-    match res {
-        Ok(Ok(())) => {
-            let ms = start.elapsed().as_millis().clamp(1, u128::from(u16::MAX)) as u16;
-            adapter.record_delay(ms);
-            Ok(ms)
-        }
-        Ok(Err(e)) => {
-            adapter.record_delay(0);
-            Err(e)
-        }
-        Err(_) => {
-            adapter.record_delay(0);
-            Err(io::Error::new(
+            if use_tls {
+                let tls = mahoro_tls::client::TlsClient::new(&Default::default())
+                    .map_err(io::Error::other)?;
+                let mut stream = tls.connect(stream, &host).await.map_err(io::Error::other)?;
+                read_http_status(&mut stream, &request).await
+            } else {
+                let mut stream = stream;
+                read_http_status(&mut stream, &request).await
+            }
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "URL test timed out",
-            ))
+            )),
         }
+    };
+    let delay = start.elapsed().as_millis().clamp(1, u128::from(u16::MAX)) as u16;
+    adapter.record_delay(if result.is_ok() { delay } else { 0 });
+    if let Some(store) = adapter.delay_store() {
+        let satisfied = result.as_ref().is_ok_and(|status| {
+            expected.is_empty() || expected.iter().any(|range| range.contains(status))
+        });
+        store.push_url(url, if satisfied { delay } else { 0 });
     }
+    result.map(|_| delay)
+}
+
+async fn read_http_status(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: &str,
+) -> io::Result<u16> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let mut line = Vec::new();
+    BufReader::new(stream)
+        .take(1024)
+        .read_until(b'\n', &mut line)
+        .await?;
+    let status = std::str::from_utf8(&line).ok().and_then(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        fields
+            .next()
+            .filter(|version| version.starts_with("HTTP/"))?;
+        fields.next()?.parse::<u16>().ok()
+    });
+    status
+        .filter(|status| (100..=999).contains(status))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status line"))
 }
 
 fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {

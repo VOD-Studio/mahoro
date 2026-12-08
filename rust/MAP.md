@@ -163,10 +163,10 @@
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
-| 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | open |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | open |
-| 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | open |
-| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | open |
+| 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
+| 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
+| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
 
 ### Phase 3：透明代理、跨平台 TUN、协议服务端入站与 BSD/嵌入式（38 units, 16785 LOC）
 
