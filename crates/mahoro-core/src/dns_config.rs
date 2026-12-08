@@ -17,7 +17,7 @@ use mahoro_rules::geodata::loader::{
     load_ip_from_path, load_site_from_path,
 };
 use mahoro_rules::geodata::router::DomainMatcher;
-use mahoro_rules::mmdb::{self, IpReader};
+use mahoro_rules::mmdb::{self, AsnReader, IpReader};
 use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
@@ -34,6 +34,7 @@ pub(crate) enum Geodata {
     GeoIp,
     GeoSite,
     Mmdb,
+    Asn,
 }
 
 impl Geodata {
@@ -42,6 +43,7 @@ impl Geodata {
             Self::GeoIp => &["GeoIP.dat"],
             Self::GeoSite => &["GeoSite.dat"],
             Self::Mmdb => &["geoip.metadb", "Country.mmdb", "geoip.db"],
+            Self::Asn => &["ASN.mmdb"],
         };
         data_path(home, names)
     }
@@ -51,6 +53,7 @@ impl Geodata {
             Self::GeoIp => &raw.geox_url.geoip,
             Self::GeoSite => &raw.geox_url.geosite,
             Self::Mmdb => &raw.geox_url.mmdb,
+            Self::Asn => &raw.geox_url.asn,
         }
     }
 
@@ -58,7 +61,7 @@ impl Geodata {
         match self {
             Self::GeoIp => load_ip_from_path(path, "cn", loader).is_ok(),
             Self::GeoSite => load_site_from_path(path, "cn", loader).is_ok(),
-            Self::Mmdb => mmdb::verify(path),
+            Self::Mmdb | Self::Asn => mmdb::verify(path),
         }
     }
 
@@ -76,6 +79,9 @@ impl Geodata {
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
             Self::Mmdb => IpReader::from_bytes(bytes.to_vec())
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Self::Asn => AsnReader::from_bytes(bytes.to_vec())
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
         }
@@ -133,6 +139,7 @@ fn required_geodata(raw: &RawConfig, routing: &GeoRuleLists<'_>) -> impl Iterato
             || has_fakeip_geosite
             || (has_fallback && !filters.geosite.is_empty()))
         .then_some(Geodata::GeoSite),
+        routing.asn.then_some(Geodata::Asn),
     ]
     .into_iter()
     .flatten()

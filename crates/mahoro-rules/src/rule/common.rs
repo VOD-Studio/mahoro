@@ -577,7 +577,7 @@ impl IpAsnRule {
         is_source_ip: bool,
         no_resolve: bool,
     ) -> Result<Self, RuleError> {
-        if asn.is_empty() || !asn.bytes().all(|b| b.is_ascii_digit()) {
+        if asn.is_empty() {
             return Err(RuleError::InvalidPayload(format!("invalid IP-ASN: {asn}")));
         }
         Ok(Self {
@@ -604,6 +604,12 @@ impl Rule for IpAsnRule {
             && let Some(resolve) = helper.resolve_ip.as_deref_mut()
         {
             resolve(metadata);
+        }
+        if let Some(matches) = helper.match_asn {
+            return (
+                matches(&self.asn, metadata, self.is_source_ip),
+                self.adapter.clone(),
+            );
         }
         let field = if self.is_source_ip {
             &metadata.src_ip_asn

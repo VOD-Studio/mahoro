@@ -8,7 +8,7 @@ use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_path, build_geosite_matcher_from_path,
 };
 use mahoro_rules::geodata::router::{DomainMatcher, IpMatcher};
-use mahoro_rules::mmdb::IpReader;
+use mahoro_rules::mmdb::{AsnReader, IpReader};
 use mahoro_rules::rule::{Rule, RuleRef};
 
 use crate::config::RawConfig;
@@ -100,7 +100,7 @@ impl GeoIpRules {
                 }
             }
             Self::Mmdb { path, reader } => {
-                ip_reader(path, reader)?;
+                open_reader(path, reader, |path| IpReader::open(path))?;
             }
         }
         Ok(())
@@ -135,7 +135,7 @@ impl GeoIpRules {
                 matched
             }
             Self::Mmdb { path, reader } => {
-                let Ok(reader) = ip_reader(path, reader) else {
+                let Ok(reader) = open_reader(path, reader, |path| IpReader::open(path)) else {
                     return false;
                 };
                 slot.get_or_insert_with(|| reader.lookup_code(ip))
@@ -159,6 +159,45 @@ impl GeoIpRules {
     }
 }
 
+pub(crate) struct AsnRules {
+    path: PathBuf,
+    reader: OnceLock<AsnReader>,
+}
+
+impl AsnRules {
+    pub(crate) fn new(home: &Path) -> Self {
+        Self {
+            path: Geodata::Asn.path(home),
+            reader: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn preload(&self) -> Result<(), String> {
+        self.reader().map(|_| ())
+    }
+
+    pub(crate) fn matches(&self, expected: &str, metadata: &mut Metadata, source: bool) -> bool {
+        let (address, slot) = if source {
+            (metadata.src_ip, &mut metadata.src_ip_asn)
+        } else {
+            (metadata.dst_ip, &mut metadata.dst_ip_asn)
+        };
+        let Some(ip) = address.map(|ip| ip.to_canonical()) else {
+            return false;
+        };
+        let Ok(reader) = self.reader() else {
+            return false;
+        };
+        let (asn, organization) = reader.lookup_asn(ip);
+        *slot = format!("{asn} {organization}");
+        asn == expected
+    }
+
+    fn reader(&self) -> Result<&AsnReader, String> {
+        open_reader(&self.path, &self.reader, |path| AsnReader::open(path))
+    }
+}
+
 fn dat_matcher(
     path: &Path,
     loader: LoaderKind,
@@ -171,11 +210,15 @@ fn dat_matcher(
     })
 }
 
-fn ip_reader<'a>(path: &Path, reader: &'a OnceLock<IpReader>) -> Result<&'a IpReader, String> {
+fn open_reader<'a, T, E: std::fmt::Display>(
+    path: &Path,
+    reader: &'a OnceLock<T>,
+    open: impl FnOnce(&Path) -> Result<T, E>,
+) -> Result<&'a T, String> {
     if let Some(loaded) = reader.get() {
         return Ok(loaded);
     }
-    let loaded = IpReader::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let loaded = open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(reader.get_or_init(|| loaded))
 }
 
@@ -206,6 +249,7 @@ fn get_matcher<T: ?Sized>(
 pub(crate) struct GeoRuleLists<'a> {
     pub(crate) sites: BTreeSet<&'a str>,
     pub(crate) countries: BTreeSet<&'a str>,
+    pub(crate) asn: bool,
 }
 
 impl<'a> GeoRuleLists<'a> {
@@ -225,6 +269,7 @@ impl<'a> GeoRuleLists<'a> {
             RuleType::GeoIp | RuleType::SrcGeoIp if rule.payload() != "lan" => {
                 self.countries.insert(rule.payload());
             }
+            RuleType::IpAsn | RuleType::SrcIpAsn => self.asn = true,
             _ => {}
         }
         for child in rule.children() {

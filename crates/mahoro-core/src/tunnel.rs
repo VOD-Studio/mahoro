@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
-use crate::geo_rules::{GeoIpRules, GeoRuleLists, GeoSiteRules};
+use crate::geo_rules::{AsnRules, GeoIpRules, GeoRuleLists, GeoSiteRules};
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
@@ -85,6 +85,7 @@ pub struct Tunnel {
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     geosite_rules: Option<GeoSiteRules>,
     geoip_rules: Option<GeoIpRules>,
+    asn_rules: Option<AsnRules>,
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
@@ -130,6 +131,7 @@ impl Tunnel {
             rules: RwLock::new(Vec::new()),
             geosite_rules: None,
             geoip_rules: None,
+            asn_rules: None,
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
@@ -218,6 +220,7 @@ impl Tunnel {
         let mode = raw.mode;
         let sites = GeoSiteRules::new(raw, home);
         let ips = GeoIpRules::new(raw, home);
+        let asns = AsnRules::new(home);
         let geo = GeoRuleLists::from_rules(
             rules
                 .iter()
@@ -225,6 +228,9 @@ impl Tunnel {
         );
         sites.preload(&geo.sites)?;
         ips.preload(&geo.countries)?;
+        if geo.asn {
+            asns.preload()?;
+        }
         let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
 
         // Build DNS resolver from RawConfig
@@ -354,6 +360,7 @@ impl Tunnel {
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.geosite_rules = Some(sites);
         tunnel.geoip_rules = Some(ips);
+        tunnel.asn_rules = Some(asns);
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.rule_providers = rule_providers;
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
@@ -929,7 +936,12 @@ impl Tunnel {
                     .as_ref()
                     .is_some_and(|geo| geo.matches(country, metadata, source))
             }),
-            ..Default::default()
+            match_asn: Some(&|asn, metadata, source| {
+                self.asn_rules
+                    .as_ref()
+                    .is_some_and(|geo| geo.matches(asn, metadata, source))
+            }),
+            find_process: None,
         };
         let (matched, adapter) = rule.matches(metadata, &mut helper);
         (matched, adapter, requested_resolution)

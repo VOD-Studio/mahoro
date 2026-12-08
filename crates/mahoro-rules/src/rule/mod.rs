@@ -40,6 +40,7 @@ impl std::error::Error for RuleError {}
 pub type RuleSetMatcher<'a> = dyn Fn(&str, &mut Metadata, &mut RuleMatchHelper<'_>) -> bool + 'a;
 pub type GeoSiteMatcher<'a> = dyn Fn(&str, &str) -> bool + 'a;
 pub type GeoIpMatcher<'a> = dyn Fn(&str, &mut Metadata, bool) -> bool + 'a;
+pub type AsnMatcher<'a> = dyn Fn(&str, &mut Metadata, bool) -> bool + 'a;
 
 /// Optional callbacks invoked lazily by rules that need IP resolution, process lookup,
 /// or `PASS-RULE` inspection (mirroring `constant.RuleMatchHelper`).
@@ -56,6 +57,8 @@ pub struct RuleMatchHelper<'a> {
     pub match_geosite: Option<&'a GeoSiteMatcher<'a>>,
     /// Matches a country against the source or destination and fills its metadata.
     pub match_geoip: Option<&'a GeoIpMatcher<'a>>,
+    /// Looks up a source or destination ASN and fills its metadata.
+    pub match_asn: Option<&'a AsnMatcher<'a>>,
 }
 
 /// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).
