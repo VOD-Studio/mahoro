@@ -22,12 +22,14 @@ use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
-use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::packetaddr::{self, PacketAddr};
-use mahoro_transport::shadow_tls::{V1ClientStream, V2ClientHandshake};
+use mahoro_transport::shadow_tls::{
+    V1ClientStream, V2ClientHandshake, V3ClientHandshake, finalize_client_hello,
+};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
@@ -147,6 +149,7 @@ impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
 enum ShadowTlsClient {
     V1,
     V2(String),
+    V3(String),
 }
 
 impl std::fmt::Debug for ShadowTlsClient {
@@ -154,6 +157,7 @@ impl std::fmt::Debug for ShadowTlsClient {
         fmt.write_str(match self {
             Self::V1 => "ShadowTlsClient::V1",
             Self::V2(_) => "ShadowTlsClient::V2",
+            Self::V3(_) => "ShadowTlsClient::V3",
         })
     }
 }
@@ -271,6 +275,17 @@ async fn dial_server_transport(
                         }
                         tls.process_new_packets().is_ok()
                     }))
+                }
+                ShadowTlsClient::V3(password) => {
+                    let carrier = V3ClientHandshake::new(tcp, password.as_bytes());
+                    let password = password.clone();
+                    let stream =
+                        connect_with_finalized_hello(carrier, tls.options, server, move |hello| {
+                            finalize_client_hello(hello, password.as_bytes())
+                        })
+                        .await
+                        .map_err(io::Error::other)?;
+                    Box::new(stream.into_stream()?)
                 }
             };
             return Ok((stream, peer));
@@ -1955,10 +1970,10 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
         0 if password.is_empty() => return Ok(None),
         1 => ShadowTlsClient::V1,
         0 | 2 => ShadowTlsClient::V2(password),
-        3 => return Err("requested ShadowTLS outbound version is unavailable".to_owned()),
+        3 => ShadowTlsClient::V3(password),
         _ => return Err(format!("shadow-tls: unknown protocol version: {version}")),
     };
-    if matches!(client, ShadowTlsClient::V2(_))
+    if matches!(client, ShadowTlsClient::V2(_) | ShadowTlsClient::V3(_))
         && matches!(
             fields
                 .get_string_opt("client-fingerprint")

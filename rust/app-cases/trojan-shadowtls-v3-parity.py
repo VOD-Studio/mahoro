@@ -136,8 +136,8 @@ def verify_fallback(port, script, *, authenticated, name="localhost"):
         assert script.completed.get(timeout=5) == "fallback"
 
 
-def run(original, binary, cover, script, legacy, wildcard, tcp, udp):
-    carriers = ("Direct", "WebSocket", "HTTPUpgrade", "gRPC")
+def run(client, binary, cover, retry, mutual, client_identity, script, legacy, wildcard, tcp, udp, *, fingerprint=None):
+    carriers = ("Direct", "WebSocket", "HTTPUpgrade", "gRPC", "Retry", "Mutual")
     control, mixed, client_control, client_mixed, wire, strict, authed, public, *ports = free_ports(8 + len(carriers))
     layer = {
         "enable": True, "version": 3, "strict-mode": True,
@@ -147,12 +147,19 @@ def run(original, binary, cover, script, legacy, wildcard, tcp, udp):
     base = {"type": "trojan", "listen": LOOPBACK, "users": [{"username": "inner", "password": PASSWORD}]}
     listeners, proxies = [], []
     for name, port in zip(carriers, ports, strict=True):
-        listener = base | {"name": name, "port": port, "shadow-tls": layer}
+        upstream = {"Retry": retry, "Mutual": mutual}.get(name, cover)
+        shadow = layer | {
+            "handshake": {"dest": f"{LOOPBACK}:{upstream.server_address[1]}", "proxy": "Cover"},
+            "strict-mode": name != "Mutual",
+        }
+        listener = base | {"name": name, "port": port, "shadow-tls": shadow}
         proxy = {
             "type": "trojan", "name": name, "server": LOOPBACK, "port": port, "password": PASSWORD,
             "sni": "localhost", "skip-cert-verify": True, "udp": True,
             "shadow-tls-opts": {"version": 3, "password": OUTER.decode()},
         }
+        if name == "Direct" and fingerprint:
+            proxy["client-fingerprint"] = fingerprint
         if name in ("WebSocket", "HTTPUpgrade"):
             listener["ws-path"] = "/bridge"
             proxy["network"] = "ws"
@@ -161,6 +168,10 @@ def run(original, binary, cover, script, legacy, wildcard, tcp, udp):
             listener["grpc-service-name"] = "Bridge"
             proxy["network"] = "grpc"
             proxy["grpc-opts"] = {"grpc-service-name": "Bridge"}
+        elif name == "Mutual":
+            pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(mutual.identity[0].read_text())).hexdigest()
+            proxy.update({"skip-cert-verify": False, "fingerprint": pin,
+                          "certificate": "client.pem", "private-key": "client.key"})
         listeners.append(listener)
         proxies.append(proxy)
     for name, port, upstream in (("Wire", wire, script), ("Strict", strict, legacy)):
@@ -195,7 +206,9 @@ rules: ["MATCH,Route"]
         fallback = Path(directory, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         stack.enter_context(daemon(binary, config, control, mixed, env=env))
-        stack.enter_context(daemon(original, client_config, client_control, client_mixed))
+        cert, key = client_identity
+        credentials = {"client.pem": cert.read_bytes(), "client.key": key.read_bytes()}
+        stack.enter_context(daemon(client, client_config, client_control, client_mixed, credentials, env=env))
         for name in carriers:
             assert request(client_control, "PUT", "/proxies/Route", {"name": name})[0] == 204
             try:
@@ -210,8 +223,13 @@ rules: ["MATCH,Route"]
             except (AssertionError, OSError) as error:
                 error.add_note(f"carrier {name} on {binary}")
                 raise
+            upstream = {"Retry": retry, "Mutual": mutual}.get(name, cover)
+            expected = ("TLSv1.2", True, True) if name == "Mutual" else ("TLSv1.3", True, False)
             for _ in range(1 if name == "gRPC" else 2):
-                assert cover.handshakes.get(timeout=5) == ("TLSv1.3", True, False), (binary, name)
+                assert upstream.handshakes.get(timeout=5) == expected, (binary, name)
+                if name == "Retry":
+                    first, second = retry.client_hello_ids.get(timeout=5)
+                    assert len(first) == 32 and first == second
         verify_protocol(wire, script, tcp)
         verify_fallback(wire, script, authenticated=False)
         verify_fallback(strict, legacy, authenticated=True)
@@ -221,8 +239,9 @@ rules: ["MATCH,Route"]
         assert wildcard.destinations.get(timeout=5) == "wild.test:443"
         verify_fallback(public, wildcard, authenticated=False, name="public.test")
         assert wildcard.destinations.get(timeout=5) == "public.test:443"
-        assert not fallback.exists() or not fallback.read_bytes(), binary
-    print(f"{binary}: ShadowTLS v3 TCP/UDP, all four carriers, outer/inner identity, frame MAC, alert and fallback passed",
+        assert bool(fallback.exists() and fallback.read_bytes()) == bool(fingerprint), (client, binary)
+    profile = f" ({fingerprint} via reference fallback)" if fingerprint else ""
+    print(f"{client} -> {binary}{profile}: ShadowTLS v3 TCP/UDP, four carriers, TLS retry, mTLS, frame MAC, alert and fallback passed",
           flush=True)
 
 
@@ -235,9 +254,30 @@ def main():
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
         cert = v1["trojan"]["mtls"]["provider"]["loopback_certificate"]
-        cover = handshake_server(stack, stack.enter_context(cert("localhost")), handler=v2["TLSHandshake"])
+        identity = stack.enter_context(cert("localhost"))
+        cover = handshake_server(stack, identity, handler=v2["TLSHandshake"])
         cover.context.minimum_version = ssl.TLSVersion.TLSv1_3
         cover.context.num_tickets = 1
+        retry = handshake_server(stack, identity, handler=v2["TLSHandshake"])
+        retry.context.minimum_version = ssl.TLSVersion.TLSv1_3
+        retry.context.num_tickets = 1
+        retry.context.set_ecdh_curve("prime256v1")
+        retry.client_hello_ids = queue.Queue()
+
+        def observe_hello(stream, direction, _version, _type, message, data):
+            if direction == "read" and message.name == "CLIENT_HELLO":
+                session = data[39:39 + data[38]]
+                first = getattr(stream, "first_hello_id", None)
+                if first is None:
+                    stream.first_hello_id = session
+                else:
+                    retry.client_hello_ids.put((first, session))
+
+        retry.context._msg_callback = observe_hello
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-v3-ca-")))
+        ca, client_identity, _ = v1["trojan"]["mtls"]["credentials"](home)
+        mutual = handshake_server(stack, identity, ca=ca)
+        mutual.context.maximum_version = ssl.TLSVersion.TLSv1_2
         scripts = []
         for tls13, handler in ((True, ScriptedTLS), (False, ScriptedTLS), (True, RoutedTLS)):
             script = socketserver.ThreadingTCPServer((LOOPBACK, 0), handler)
@@ -250,7 +290,13 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), v1["h2"]["vmess"]["Echo"])))
         for binary in (original, args.build, args.front_door):
             if binary:
-                run(original, str(Path(binary).resolve()), cover, *scripts, tcp, udp)
+                binary = str(Path(binary).resolve())
+                run(original, binary, cover, retry, mutual, client_identity, *scripts, tcp, udp)
+                if binary != original:
+                    run(binary, original, cover, retry, mutual, client_identity, *scripts, tcp, udp)
+                    run(binary, binary, cover, retry, mutual, client_identity, *scripts, tcp, udp)
+                if args.front_door and binary == str(Path(args.front_door).resolve()):
+                    run(binary, original, cover, retry, mutual, client_identity, *scripts, tcp, udp, fingerprint="chrome")
 
 
 if __name__ == "__main__":

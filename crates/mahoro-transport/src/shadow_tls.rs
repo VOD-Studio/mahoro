@@ -19,7 +19,9 @@ const APPLICATION: u8 = 23;
 const MAX_FRAME_BODY: usize = 16_384;
 
 pub use v2::{V2ClientHandshake, V2Stream, read_client_hello, relay_v2};
-pub use v3::{V3Stream, authenticate_client_hello, relay_v3};
+pub use v3::{
+    V3ClientHandshake, V3Stream, authenticate_client_hello, finalize_client_hello, relay_v3,
+};
 
 fn new_mac(password: &[u8]) -> Hmac<Sha1> {
     Hmac::new_from_slice(password).expect("HMAC supports any key length")

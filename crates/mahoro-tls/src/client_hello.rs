@@ -1,0 +1,203 @@
+//! Connection-scoped ClientHello finalization for transports that keep the raw carrier.
+
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rustls_shaped as shaped_rustls;
+use shaped_rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use shaped_rustls::client::{
+    ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, FinalizesClientHello, Resumption,
+};
+use shaped_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use shaped_rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use shaped_rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::ca::{CaError, build_root_store, default_crypto_provider, parse_pem_keypair};
+use crate::client::{TlsClientError, TlsClientOptions, custom_certificate_verifier};
+
+struct Finalize<F> {
+    sign: F,
+    signed: AtomicBool,
+}
+
+impl<F> fmt::Debug for Finalize<F> {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("ClientHello session ID finalizer")
+    }
+}
+
+impl<F: Fn(&mut [u8]) -> io::Result<()> + Send + Sync> FinalizesClientHello for Finalize<F> {
+    fn finalize_client_hello(&self, hello: &mut Vec<u8>) -> Result<(), Error> {
+        // HelloRetryRequest reuses the signed session ID from ClientHello1.
+        if !self.signed.swap(true, Ordering::Relaxed) {
+            (self.sign)(hello).map_err(|error| Error::General(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct SessionIdPlan(Arc<dyn FinalizesClientHello>);
+
+impl ClientHelloCustomizer for SessionIdPlan {
+    fn build_client_hello_plan(
+        &self,
+        _: ClientHelloContext<'_>,
+    ) -> Result<Option<ClientHelloPlan>, Error> {
+        Ok(Some(ClientHelloPlan::new().with_finalizer(self.0.clone())))
+    }
+}
+
+#[derive(Debug)]
+struct CertificatePolicy {
+    policy: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for CertificatePolicy {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.policy
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .map(|_| ServerCertVerified::assertion())
+            .map_err(|error| Error::General(error.to_string()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Completes a TLS handshake with a finalized ClientHello and returns the carrier.
+/// The carrier must return bytes from at most one TLS record per read.
+pub async fn connect_with_finalized_hello<IO>(
+    mut carrier: IO,
+    opts: &TlsClientOptions,
+    server: &str,
+    sign: impl Fn(&mut [u8]) -> io::Result<()> + Send + Sync + 'static,
+) -> Result<IO, TlsClientError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let provider = Arc::new(shaped_rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(tls_error)?;
+    let builder = if let Some(policy) = custom_certificate_verifier(
+        opts,
+        opts.certificate_name.as_deref(),
+        default_crypto_provider(),
+    )? {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(CertificatePolicy { policy, provider }))
+    } else {
+        let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?.roots;
+        builder.with_root_certificates(shaped_rustls::RootCertStore { roots })
+    };
+    let mut config = match (&opts.client_cert_pem, &opts.client_key_pem) {
+        (Some(cert), Some(key)) if !cert.is_empty() && !key.is_empty() => {
+            let (certs, key) = parse_pem_keypair(cert.as_bytes(), key.as_bytes())?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(tls_error)?
+        }
+        _ => builder.with_no_client_auth(),
+    };
+    config.resumption = Resumption::disabled();
+    config.alpn_protocols = opts
+        .alpn
+        .iter()
+        .map(|protocol| protocol.as_bytes().to_vec())
+        .collect();
+    config.client_hello_customizer = Some(Arc::new(SessionIdPlan(Arc::new(Finalize {
+        sign,
+        signed: AtomicBool::new(false),
+    }))));
+    let name = opts
+        .server_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(server);
+    let name = ServerName::try_from(name.to_owned())
+        .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
+    let mut connection = ClientConnection::new(Arc::new(config), name).map_err(tls_error)?;
+
+    let mut read = vec![0; 16 * 1024];
+    let mut outgoing = Vec::new();
+    loop {
+        while connection.wants_write() {
+            outgoing.clear();
+            connection.write_tls(&mut outgoing)?;
+            carrier.write_all(&outgoing).await?;
+            carrier.flush().await?;
+        }
+        if !connection.is_handshaking() {
+            return Ok(carrier);
+        }
+        let received = carrier.read(&mut read).await?;
+        if received == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        let mut incoming = &read[..received];
+        while !incoming.is_empty() {
+            if connection.read_tls(&mut incoming)? == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            if let Err(error) = connection.process_new_packets() {
+                outgoing.clear();
+                if connection.write_tls(&mut outgoing).is_ok() {
+                    let _ = carrier.write_all(&outgoing).await;
+                }
+                return Err(tls_error(error));
+            }
+        }
+    }
+}
+
+fn tls_error(error: Error) -> TlsClientError {
+    CaError::Tls(error.to_string()).into()
+}

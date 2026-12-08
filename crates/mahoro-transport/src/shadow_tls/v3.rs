@@ -22,6 +22,23 @@ const RANDOM_LEN: usize = 32;
 const SESSION_LEN: usize = 32;
 const SESSION_LEN_OFFSET: usize = HELLO_RANDOM_OFFSET + RANDOM_LEN;
 
+/// Authenticates the already serialized handshake message before it is included in TLS's transcript.
+pub fn finalize_client_hello(hello: &mut [u8], password: &[u8]) -> io::Result<()> {
+    let length_at = SESSION_LEN_OFFSET - HEADER_LEN;
+    let session_end = length_at + 1 + SESSION_LEN;
+    if hello.len() < session_end || usize::from(hello[length_at]) != SESSION_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ShadowTLS v3 ClientHello session ID",
+        ));
+    }
+    let tag_at = session_end - TAG_LEN;
+    hello[tag_at..session_end].fill(0);
+    let tag = digest_tag::<TAG_LEN>(&new_mac(password).chain_update(&*hello));
+    hello[tag_at..session_end].copy_from_slice(&tag);
+    Ok(())
+}
+
 /// Finds the configured password whose MAC matches the ClientHello session ID.
 pub fn authenticate_client_hello<'a>(
     record: &[u8],
@@ -73,6 +90,142 @@ fn selects_tls13(record: &[u8]) -> Option<bool> {
 
 fn seeded_mac(password: &[u8], random: &[u8], purpose: &[u8]) -> Hmac<Sha1> {
     new_mac(password).chain_update(random).chain_update(purpose)
+}
+
+fn xor_key(password: &[u8], random: &[u8; RANDOM_LEN]) -> [u8; RANDOM_LEN] {
+    Sha256::new()
+        .chain_update(password)
+        .chain_update(random)
+        .finalize()
+        .into()
+}
+
+fn xor_payload(body: &mut [u8], key: &[u8; RANDOM_LEN]) {
+    for (byte, mask) in body.iter_mut().zip(key.iter().cycle()) {
+        *byte ^= mask;
+    }
+}
+
+/// Decodes authenticated server handshake records for the TLS client.
+pub struct V3ClientHandshake<IO> {
+    io: IO,
+    password: Vec<u8>,
+    reader: RecordReader,
+    delivered: usize,
+    random: Option<[u8; RANDOM_LEN]>,
+    key: [u8; RANDOM_LEN],
+    handshake_mac: Option<Hmac<Sha1>>,
+    authorized: bool,
+}
+
+impl<IO> V3ClientHandshake<IO> {
+    pub fn new(io: IO, password: &[u8]) -> Self {
+        Self {
+            io,
+            password: password.to_vec(),
+            reader: RecordReader::default(),
+            delivered: 0,
+            random: None,
+            key: [0; RANDOM_LEN],
+            handshake_mac: None,
+            authorized: false,
+        }
+    }
+
+    pub fn into_stream(self) -> io::Result<V3Stream<IO>> {
+        let random = self.random.filter(|_| self.authorized).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ShadowTLS v3 server authentication failed",
+            )
+        })?;
+        let incoming = seeded_mac(&self.password, &random, b"S");
+        let outgoing = seeded_mac(&self.password, &random, b"C");
+        let mut stream = V3Stream::new(self.io, Vec::new(), incoming, outgoing);
+        stream.handshake_ignore = self.handshake_mac;
+        Ok(stream)
+    }
+
+    fn decode_handshake_record(&mut self) -> io::Result<()> {
+        let buffer = &mut self.reader.buffer;
+        match buffer[0] {
+            HANDSHAKE if self.random.is_none() => {
+                if let Some(random) = server_random(buffer) {
+                    self.handshake_mac = Some(seeded_mac(&self.password, &random, b""));
+                    self.random = Some(random);
+                    self.key = xor_key(&self.password, &random);
+                    self.authorized = selects_tls13(buffer) != Some(true);
+                }
+            }
+            APPLICATION => {
+                self.authorized = false;
+                if let Some(mac) = &mut self.handshake_mac
+                    && buffer.len() > TAGGED_HEADER
+                {
+                    let (header, body) = buffer.split_at_mut(TAGGED_HEADER);
+                    mac.update(&*body);
+                    if mac
+                        .clone()
+                        .verify_truncated_left(&header[HEADER_LEN..])
+                        .is_err()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ShadowTLS v3 handshake MAC mismatch",
+                        ));
+                    }
+                    xor_payload(body, &self.key);
+                    header[3..HEADER_LEN].copy_from_slice(&(body.len() as u16).to_be_bytes());
+                    buffer.copy_within(TAGGED_HEADER.., HEADER_LEN);
+                    buffer.truncate(buffer.len() - TAG_LEN);
+                    self.authorized = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for V3ClientHandshake<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.delivered == 0 {
+            ready!(this.reader.poll_record(&mut this.io, cx))?;
+            this.decode_handshake_record()?;
+        }
+        let buffer = &this.reader.buffer;
+        let start = this.delivered;
+        let end = (buffer.len() - start).min(output.remaining()) + start;
+        output.put_slice(&buffer[start..end]);
+        this.delivered = if end == buffer.len() { 0 } else { end };
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for V3ClientHandshake<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, input)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
 }
 
 /// Runs the accepted v3 handshake. An unauthenticated connection continues as
@@ -136,10 +289,7 @@ async fn relay_authenticated(
     };
 
     let upstream_to_client = async {
-        let key = Sha256::new()
-            .chain_update(password)
-            .chain_update(random)
-            .finalize();
+        let key = xor_key(password, &random);
         let mut mac = seeded_mac(password, &random, b"");
         let mut record = Vec::new();
         loop {
@@ -159,9 +309,7 @@ async fn relay_authenticated(
                     "oversized ShadowTLS server record",
                 )
             })?;
-            for (byte, mask) in body.iter_mut().zip(key.iter().cycle()) {
-                *byte ^= mask;
-            }
+            xor_payload(body, &key);
             mac.update(&*body);
             let tag = digest_tag::<TAG_LEN>(&mac);
             header[3..].copy_from_slice(&length.to_be_bytes());
@@ -216,6 +364,7 @@ pub struct V3Stream<IO> {
     writer: RecordWriter,
     incoming: Hmac<Sha1>,
     outgoing: Hmac<Sha1>,
+    handshake_ignore: Option<Hmac<Sha1>>,
     read_error: Option<io::Error>,
     alert_queued: bool,
     read_closed: bool,
@@ -231,6 +380,7 @@ impl<IO> V3Stream<IO> {
             writer: RecordWriter::default(),
             incoming,
             outgoing,
+            handshake_ignore: None,
             read_error: None,
             alert_queued: false,
             read_closed: false,
@@ -252,6 +402,13 @@ impl<IO> V3Stream<IO> {
             )
         })?;
         let tag = &record[HEADER_LEN..TAGGED_HEADER];
+        if let Some(handshake) = &mut self.handshake_ignore {
+            handshake.update(body);
+            if handshake.clone().verify_truncated_left(tag).is_ok() {
+                return Ok(());
+            }
+            self.handshake_ignore = None;
+        }
         self.incoming.update(body);
         if self.incoming.clone().verify_truncated_left(tag).is_err() {
             return Err(io::Error::new(

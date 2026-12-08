@@ -6,6 +6,8 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{EchConfigListBytes, ServerName};
 use rustls::{
     ClientConfig,
@@ -19,6 +21,8 @@ use crate::ca::{
     CaError, FingerprintVerifier, InsecureSkipVerify, NamedServerVerifier, build_root_store,
     default_crypto_provider, parse_pem_keypair,
 };
+
+pub use crate::client_hello::connect_with_finalized_hello;
 
 /// Options configuring an outbound TLS connection (`component/tls`).
 #[derive(Debug, Clone, Default)]
@@ -156,32 +160,12 @@ impl TlsClient {
         }
         .map_err(|error| CaError::Tls(error.to_string()))?;
 
-        let wants_client_auth = if let Some(fp) =
-            opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty())
+        let wants_client_auth = if let Some(verifier) =
+            custom_certificate_verifier(opts, certificate_name, provider)?
         {
-            let verifier = FingerprintVerifier::new(fp, certificate_name, Arc::clone(&provider))?;
             builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
-        } else if let Some(name) = certificate_name {
-            let server_name = ServerName::try_from(name.to_owned())
-                .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
-            let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
-            let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|error| CaError::Tls(error.to_string()))?;
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NamedServerVerifier {
-                    server_name,
-                    verifier,
-                }))
-        } else if opts.skip_cert_verify {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(InsecureSkipVerify::new(Arc::clone(
-                    &provider,
-                ))))
+                .with_custom_certificate_verifier(verifier)
         } else {
             let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
             builder.with_root_certificates(roots)
@@ -221,6 +205,33 @@ impl TlsClient {
         let tls_stream = self.connector.connect(sni, stream).await?;
         Ok(tls_stream)
     }
+}
+
+pub(crate) fn custom_certificate_verifier(
+    opts: &TlsClientOptions,
+    certificate_name: Option<&str>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Option<Arc<dyn ServerCertVerifier>>, TlsClientError> {
+    let verifier: Arc<dyn ServerCertVerifier> =
+        if let Some(fp) = opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty()) {
+            Arc::new(FingerprintVerifier::new(fp, certificate_name, provider)?)
+        } else if let Some(name) = certificate_name {
+            let server_name = ServerName::try_from(name.to_owned())
+                .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
+            let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
+            let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|error| CaError::Tls(error.to_string()))?;
+            Arc::new(NamedServerVerifier {
+                server_name,
+                verifier,
+            })
+        } else if opts.skip_cert_verify {
+            Arc::new(InsecureSkipVerify::new(provider))
+        } else {
+            return Ok(None);
+        };
+    Ok(Some(verifier))
 }
 
 #[cfg(test)]
