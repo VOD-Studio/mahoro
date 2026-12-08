@@ -161,8 +161,8 @@
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (default and named HTTP/SOCKS4/SOCKS5 dispatch, same-port SOCKS5 UDP and TLS dispatch verified) |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API, TCP dialer-proxy and SOCKS5 UDP provider snapshots; remaining schemes and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, URLTest, Fallback and LoadBalance with TCP/UDP delegation, GLOBAL, provider membership, health and selection, L3 detection and nested rule inspection) |
-| 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | in_progress (named tunnel, HTTP, SOCKS and Mixed bindings, credentials, route overrides and TLS with client authentication verified; HTTP and Mixed ECH verified on Linux) |
-| 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | in_progress (named tunnel, HTTP, SOCKS and Mixed listener lifecycle verified) |
+| 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | in_progress (named tunnel, HTTP, SOCKS and Mixed bindings, credentials, route overrides and TLS with client authentication verified; HTTP and Mixed ECH and named REDIR verified on Linux) |
+| 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | in_progress (named tunnel, HTTP, SOCKS, Mixed and Linux REDIR listener lifecycle verified) |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
 | 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, default server certificates, certificate rotation, SIGHUP rebinding, rule and proxy providers, external DoH, restart, core upgrade, UI and geodata routes verified. Server ECH verified on Linux with `controller-ech`. Native Windows pipe verification and default-backend ECH pending.) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup, CLI overrides and SIGHUP controller recreation verified. Full service lifecycle pending.) |
@@ -191,7 +191,7 @@
 | 5 | `transport/snell/` | 2101 | 0 | 19 (2) | cgo-eligible | open |
 | 6 | `transport/hysteria/transport/` | 77 | 70 | 0 (0) | native-rust + app-replay | open |
 | 6 | `transport/ssr/protocol/` | 1005 | 0 | 1 (0) | native-rust + app-replay | open |
-| 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | open |
+| 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | in_progress (Linux named TCP REDIR verified with real IPv4 and IPv6 netfilter redirects; platform and top-level listener coverage pending) |
 | 7 | `listener/tproxy/` | 616 | 7 | 4 (1) | cgo-eligible | open |
 | 7 | `transport/hysteria/core/` | 752 | 0 | 9 (0) | native-rust + app-replay | open |
 | 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | open |

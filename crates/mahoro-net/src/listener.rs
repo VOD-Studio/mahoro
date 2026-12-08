@@ -3,8 +3,8 @@
 use std::io;
 use std::net::SocketAddr;
 
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::TcpListener;
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use tokio::net::{TcpListener, TcpStream};
 
 #[cfg(any(
     target_os = "linux",
@@ -20,6 +20,60 @@ const LISTEN_BACKLOG: i32 = 1024;
 pub struct TcpListenOptions {
     pub fast_open: bool,
     pub multipath: bool,
+}
+
+/// Queries the original destination of a TCP connection redirected by netfilter.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn original_tcp_destination(stream: &TcpStream, local: SocketAddr) -> io::Result<SocketAddr> {
+    let socket = SockRef::from(stream);
+    let destination = if local.ip().to_canonical().is_ipv4() {
+        socket.original_dst_v4()?
+    } else {
+        socket.original_dst_v6()?
+    };
+    destination
+        .as_socket()
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn original_tcp_destination(_: &TcpStream, _: SocketAddr) -> io::Result<SocketAddr> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Applies keepalive to an accepted REDIR socket, including the Go listener defaults.
+pub fn configure_redirected_tcp(
+    stream: &TcpStream,
+    disable_keepalive: bool,
+    idle: i32,
+    interval: i32,
+) {
+    use std::time::Duration;
+
+    let _ = stream.set_nodelay(true);
+    let socket = SockRef::from(stream);
+    if disable_keepalive || cfg!(target_os = "android") {
+        let _ = socket.set_keepalive(false);
+        return;
+    }
+    let mut options = TcpKeepalive::new();
+    if idle >= 0 {
+        options = options.with_time(Duration::from_secs(if idle == 0 {
+            15
+        } else {
+            idle as u64
+        }));
+    }
+    if interval >= 0 {
+        options = options.with_interval(Duration::from_secs(if interval == 0 {
+            15
+        } else {
+            interval as u64
+        }));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let options = options.with_retries(9);
+    let _ = socket.set_tcp_keepalive(&options);
 }
 
 /// Binds a TCP listener with the requested dual-stack, routing mark and TCP options.
