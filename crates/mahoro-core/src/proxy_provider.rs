@@ -16,7 +16,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_crypto::age;
 use mahoro_outbound::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, url_test_delay_expected,
+    RematchTarget, TrackedDatagram, url_test_delay_expected,
 };
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
 use mahoro_outbound::outbound::parse_proxy;
@@ -825,6 +825,9 @@ impl ProxyAdapter for ProviderProxy {
     }
     fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
         self.adapter.is_l3_protocol(metadata)
+    }
+    fn rematch_target(&self) -> Option<&RematchTarget> {
+        self.adapter.rematch_target()
     }
     fn dial_tcp<'a>(
         &'a self,

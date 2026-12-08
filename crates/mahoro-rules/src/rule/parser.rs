@@ -144,7 +144,7 @@ pub fn parse_rule_with_subrules(
         "IN-TYPE" => Arc::new(InTypeRule::new(payload, target)?),
         "IN-USER" => Arc::new(InUserRule::new(payload, target)),
         "IN-NAME" => Arc::new(InNameRule::new(payload, target)),
-        "REMATCH-NAME" => Arc::new(RematchNameRule::new(payload, target)),
+        "REMATCH-NAME" => Arc::new(RematchNameRule::new(payload, target)?),
         "SUB-RULE" => Arc::new(LogicRule::new_sub_rule(payload, target, sub_rules)?),
         "AND" => Arc::new(LogicRule::new_and(payload, target)?),
         "OR" => Arc::new(LogicRule::new_or(payload, target)?),

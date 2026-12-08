@@ -45,9 +45,11 @@ use uuid::Uuid;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
-    resolve_udp_target, with_pending_handshake, with_remote_ip,
+    DirectIpPreference, ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram,
+    resolve_direct_udp_target, resolve_udp_target, with_pending_handshake, with_remote_ip,
 };
+
+mod rematch;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
 async fn resolve_target_addrs(
@@ -1842,6 +1844,10 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         .get_bool_opt("tfo")
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
+    if proxy_type == "rematch" {
+        let target = RematchTarget::from_config(&name, &decoder)?;
+        return Ok(Arc::new(rematch::RematchAdapter::new(name, target)));
+    }
     if proxy_type == "direct" {
         let string = |key| {
             decoder

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
-use mahoro_common::structure::DynValue;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{Dialer, TcpConnection};
 use serde::Serialize;
@@ -148,6 +148,7 @@ pub enum ProxyType {
     Compatible,
     Pass,
     PassRule,
+    Rematch,
     Dns,
     Shadowsocks,
     Socks5,
@@ -173,6 +174,7 @@ impl ProxyType {
             Self::Compatible => "Compatible",
             Self::Pass => "Pass",
             Self::PassRule => "PassRule",
+            Self::Rematch => "Rematch",
             Self::Dns => "Dns",
             Self::Shadowsocks => "Shadowsocks",
             Self::Socks5 => "Socks5",
@@ -590,6 +592,33 @@ pub struct TrackedDatagram {
     pub remote_destination: String,
 }
 
+/// Metadata fields a REMATCH outbound can replace before rules run again.
+pub struct RematchTarget {
+    pub name: Option<String>,
+    pub sub_rule: Option<String>,
+}
+
+impl RematchTarget {
+    /// Reads the optional rewrites. An explicitly empty value clears that field.
+    pub fn from_config(proxy_name: &str, decoder: &StructureDecoder<'_>) -> Result<Self, String> {
+        let string = |key| {
+            decoder
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())
+        };
+        let target = Self {
+            name: string("target-rematch-name")?,
+            sub_rule: string("target-sub-rule")?,
+        };
+        if target.name.is_none() && target.sub_rule.is_none() {
+            return Err(format!(
+                "rematch {proxy_name} requires at least one of target-rematch-name or target-sub-rule"
+            ));
+        }
+        Ok(target)
+    }
+}
+
 /// Unified async outbound proxy interface mirroring mihomo's `constant.ProxyAdapter`.
 pub trait ProxyAdapter: Send + Sync {
     /// Unique proxy or group name.
@@ -608,6 +637,10 @@ pub trait ProxyAdapter: Send + Sync {
 
     /// Returns the selected group member for routing inspection without touching the provider.
     fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        None
+    }
+
+    fn rematch_target(&self) -> Option<&RematchTarget> {
         None
     }
 

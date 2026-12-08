@@ -81,7 +81,7 @@
 | 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | done (streaming seek varint decoder) |
 | 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | done (standard protobuf loader) |
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | done (BundleMRS.7z lookup, archive entries, cache materialization and file/HTTP provider parity) |
-| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite, GeoIP and ASN routing verified) |
+| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite, GeoIP, ASN and REMATCH-NAME routing verified) |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
 | 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (inline/file/HTTP runtime, bundle resources, classical geodata, RULE-SET routing and controller verified; MRS frame parity pending) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
@@ -147,13 +147,13 @@
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (AEAD TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305 and none; legacy alterId and HTTP/2 pending) |
-| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, nested PASS and PASS-RULE, direct and proxied UDP, cross-listener SOCKS/Mixed sessions, FakeIP UDP writeback and redir-host routing verified; REMATCH pending) |
+| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, nested PASS and PASS-RULE, REMATCH, direct and proxied UDP, cross-listener SOCKS/Mixed sessions, FakeIP UDP writeback and redir-host routing verified) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache, rule bundle fallback and refresh verified) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, Hosts, FakeIP, redir-host, LRU/ARC, fallback, outbound DNS, respect-rules, UDP truncation retry, remote TCP resolution, DoT security and connection reuse, DoH with redirects over HTTP/1.1, HTTP/2 and HTTP/3, bootstrap cache, multi-address TCP dialing, per-upstream record type filtering and ECS, direct and routed DoQ, system upstream, and Linux DHCP verified; Tailscale and EasyTier upstreams pending) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
-| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess including SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, named direct and Linux outbound Fast Open verified) |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, named direct, REMATCH and Linux outbound Fast Open verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS4/4a and SOCKS5 TCP, UDP association, forwarding and shared sessions with Mixed verified; custom listeners pending) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |

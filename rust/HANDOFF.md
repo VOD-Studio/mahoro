@@ -93,7 +93,8 @@
 - URLTest 复用选中的节点 10 秒。手动固定和解除固定会清除缓存，组内拨号失败触发的健康检查在开始和结束时清除缓存。省略 `tolerance` 时使用 0 毫秒。`/group/:name/delay` 使用组自己的探测 URL。[URLTest 实机对照](app-cases/url-test-cache-parity.py) 覆盖缓存内实际转发、到期换节点、容差、手动切换，以及在健康检查进行中读取选中节点后再次换路。
 - [代理组选项实机对照](app-cases/group-options-parity.py) 覆盖弱类型配置、包含选项的成员顺序、`default-selected` 与持久化选择、控制面字段、非法热重载和实际 TCP 转发。
 - Fallback 手动固定失效节点时会按组的探测 URL 和状态码要求复测，控制面等待复测结束。若固定节点仍失效，首次检查解除固定并从它之后继续寻找健康节点，下一次从组首开始。规则模式先检查再拨号，因此首条连接已从组首开始选路。节点从 provider 移除时保留固定名，直到手动解除固定。[Fallback 实机对照](app-cases/fallback-selection-parity.py)
-- 规则匹配会逐层检查代理组当前选中的节点。命中 `PASS` 后继续主规则，子规则中命中 `PASS-RULE` 后继续当前子规则列表。正常拨号保留完整代理组链，检查阶段的轮询不会消耗下一节点。TCP 和 UDP 均经实机对照，Front Door 回退日志为空。[命名隧道实机对照](app-cases/named-tunnel-parity.py) [负载均衡实机对照](app-cases/load-balance-parity.py)
+- 规则匹配会逐层检查代理组当前选中的节点。命中 `PASS` 后继续外层规则列表，子规则中命中 `PASS-RULE` 后继续当前子规则列表。正常拨号保留完整代理组链，检查阶段的轮询不会消耗下一节点。TCP 和 UDP 均经实机对照，Front Door 回退日志为空。[命名隧道实机对照](app-cases/named-tunnel-parity.py) [负载均衡实机对照](app-cases/load-balance-parity.py)
+- 静态代理和 provider 中的 `type: rematch` 可以更新 `rematchName` 和子规则链，再从规则列表开头匹配。同一节点在一次匹配中重复出现时终止循环，循环告警仍待接入日志。TCP、UDP、嵌套组、空值清除子规则和 `-t` 错误诊断均经实机对照，Front Door 回退日志为空。[REMATCH 实机对照](app-cases/rematch-parity.py)
 - [代理 provider 实机用例](app-cases/proxy-provider-parity.py) 共 **70/70**。其中 inline 17/17、文件 12/12、HTTP/HTTPS 14/14、健康检查 8/8、健康选路 5/5、代理组探测注册 4/4、静态代理组探测 10/10。静态代理组通过 Compatible provider 执行探测，支持默认周期、手动检查、lazy 和超时。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - `override-expr` 在常规字段覆盖和节点改名之后按顺序执行。验证覆盖路径更新、过滤与多结果管道、集合变换、正则匹配和插值。[Go 录制对照](app-cases/override-expr.jsonl) **112/112**，[实机用例](app-cases/override-expr-parity.py) **9/9**，包括语法和求值错误、文件更新、失败后保留节点与实际拨号。极端正则和 YAML 样式的逐字节等价仍待扩大验证。
 - [订阅链接实机用例](app-cases/proxy-subscription-parity.py) 共 **26/26**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。
@@ -150,7 +151,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**75/75**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**78/78**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
@@ -178,6 +179,7 @@ python3 rust/app-cases/controller-core-upgrade-parity.py --front-door
 cargo build --manifest-path rust/app/Cargo.toml
 python3 rust/app-cases/tunnel-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tunnel-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/rematch-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/debug/mihomo
 unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.ipv4.tcp_fastopen=519 net.mptcp.enabled=0 && python3 rust/app-cases/inbound-socket-parity.py --mptcp-fallback --fast-open-data --front-door rust/app/target/debug/mihomo'
 python3 rust/app-cases/outbound-mptcp-parity.py --front-door rust/app/target/debug/mihomo

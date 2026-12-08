@@ -15,9 +15,10 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::yaml;
 use mahoro_crypto::age;
 use mahoro_net::listener::TcpListenOptions;
+use mahoro_outbound::adapter::RematchTarget;
 use mahoro_rules::cidr::IpPrefix;
-use mahoro_rules::rule::RuleRef;
 use mahoro_rules::rule::parser::parse_rule_line;
+use mahoro_rules::rule::{RuleError, RuleRef};
 use serde::Deserialize;
 
 /// Built-in proxy adapter names always available in mihomo configs.
@@ -875,8 +876,15 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
 
     // Collect known adapter names (built-in + declared proxies + declared proxy-groups).
     let mut adapters: HashSet<String> = BUILTIN_ADAPTERS.iter().map(|s| (*s).to_owned()).collect();
-    for proxy in &raw.proxies {
+    for (index, proxy) in raw.proxies.iter().enumerate() {
         if let Some(DynValue::String(name)) = proxy.get("name") {
+            if matches!(proxy.get("type"), Some(DynValue::String(kind)) if kind.eq_ignore_ascii_case("rematch"))
+            {
+                let decoder = StructureDecoder::new_proxy_or_inbound(proxy);
+                RematchTarget::from_config(name, &decoder).map_err(|error| {
+                    ConfigError::ReferenceDiagnostic(format!("proxy {index}: {error}"))
+                })?;
+            }
             adapters.insert(name.clone());
         }
     }
@@ -907,8 +915,12 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         }
         let mut parsed_chain = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
-            let rule = parse_rule_line(line, None)
-                .map_err(|e| ConfigError::Validation(format!("sub-rule [{name}] {line}: {e}")))?;
+            let rule = parse_rule_line(line, None).map_err(|error| match error {
+                RuleError::EmptyRematchName => ConfigError::ReferenceDiagnostic(format!(
+                    "sub-rules[{name}][{index}] [{line}] error: {error}"
+                )),
+                _ => ConfigError::Validation(format!("sub-rule [{name}] {line}: {error}")),
+            })?;
             let target = rule.adapter();
             if rule.rule_type() == mahoro_common::constant::RuleType::SubRules
                 && !raw.sub_rules.contains_key(target)
@@ -928,8 +940,13 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
     // Compile & validate top-level rules.
     let mut rules = Vec::with_capacity(raw.rules.len());
     for (index, line) in raw.rules.iter().enumerate() {
-        let rule = parse_rule_line(line, Some(Arc::clone(&sub_rules)))
-            .map_err(|e| ConfigError::Validation(format!("rule [{line}]: {e}")))?;
+        let rule =
+            parse_rule_line(line, Some(Arc::clone(&sub_rules))).map_err(|error| match error {
+                RuleError::EmptyRematchName => ConfigError::ReferenceDiagnostic(format!(
+                    "rules[{index}] [{line}] error: {error}"
+                )),
+                _ => ConfigError::Validation(format!("rule [{line}]: {error}")),
+            })?;
         if rule.rule_type() == mahoro_common::constant::RuleType::SubRules {
             if !sub_rules.contains_key(rule.adapter()) {
                 return Err(ConfigError::Validation(format!(

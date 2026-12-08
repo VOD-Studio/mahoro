@@ -25,6 +25,8 @@ pub enum RuleError {
     UnsupportedType(String),
     /// Invalid rule payload format or value.
     InvalidPayload(String),
+    /// Empty entry in a REMATCH-NAME rule.
+    EmptyRematchName,
 }
 
 impl fmt::Display for RuleError {
@@ -33,6 +35,7 @@ impl fmt::Display for RuleError {
             Self::MissingPayload(tp) => write!(f, "missing subsequent parameters: {tp}"),
             Self::UnsupportedType(tp) => write!(f, "unsupported rule type: {tp}"),
             Self::InvalidPayload(msg) => f.write_str(msg),
+            Self::EmptyRematchName => f.write_str("rematch name couldn't be empty"),
         }
     }
 }

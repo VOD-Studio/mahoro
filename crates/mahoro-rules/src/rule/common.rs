@@ -1023,20 +1023,29 @@ impl Rule for UidRule {
     }
 }
 
-/// `REMATCH-NAME,<name>,<adapter>`
+/// `REMATCH-NAME,<name[/name...]>,<adapter>`
 #[derive(Debug)]
 pub struct RematchNameRule {
-    name: String,
+    raw: String,
+    names: Vec<String>,
     adapter: String,
 }
 
 impl RematchNameRule {
-    #[must_use]
-    pub fn new(name: &str, adapter: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-            adapter: adapter.to_owned(),
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let names: Vec<_> = payload
+            .split('/')
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect();
+        if names.iter().any(String::is_empty) {
+            return Err(RuleError::EmptyRematchName);
         }
+        Ok(Self {
+            raw: payload.to_owned(),
+            names,
+            adapter: adapter.to_owned(),
+        })
     }
 }
 
@@ -1050,7 +1059,10 @@ impl Rule for RematchNameRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        (metadata.rematch_name == self.name, self.adapter.clone())
+        (
+            self.names.contains(&metadata.rematch_name),
+            self.adapter.clone(),
+        )
     }
 
     fn adapter(&self) -> &str {
@@ -1058,7 +1070,7 @@ impl Rule for RematchNameRule {
     }
 
     fn payload(&self) -> &str {
-        &self.name
+        &self.raw
     }
 }
 

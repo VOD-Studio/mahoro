@@ -4,7 +4,7 @@
 //!
 //! Ported from `reference/mihomo/tunnel/tunnel.go`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -81,19 +81,16 @@ pub struct MatchOutcome {
     pub rule_payload: String,
 }
 
-fn proxy_chain_contains(
+fn find_proxy_in_chain(
     mut adapter: Arc<dyn ProxyAdapter>,
     metadata: &Metadata,
-    kind: ProxyType,
-) -> bool {
+    kinds: &[ProxyType],
+) -> Option<Arc<dyn ProxyAdapter>> {
     loop {
-        if adapter.proxy_type() == kind {
-            return true;
+        if kinds.contains(&adapter.proxy_type()) {
+            return Some(adapter);
         }
-        let Some(member) = adapter.unwrap_member(metadata) else {
-            return false;
-        };
-        adapter = member;
+        adapter = adapter.unwrap_member(metadata)?;
     }
 }
 
@@ -936,29 +933,46 @@ impl Tunnel {
                 }
             }
             TunnelMode::Rule => {
-                let matched = if let Some(rules) = self.sub_rules.get(&metadata.special_rules) {
-                    self.match_rule_list(metadata, rules.iter().map(|rule| (rule, None)))
+                let mut rematched = HashSet::new();
+                loop {
+                    let matched = if let Some(rules) = self.sub_rules.get(&metadata.special_rules) {
+                        self.match_rule_list(metadata, rules.iter().map(|rule| (rule, None)))
+                            .await
+                    } else {
+                        let rules = self
+                            .rules
+                            .read()
+                            .map(|rules| rules.clone())
+                            .unwrap_or_default();
+                        self.match_rule_list(
+                            metadata,
+                            rules
+                                .iter()
+                                .filter(|rule| !rule.is_disabled())
+                                .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
+                        )
                         .await
-                } else {
-                    let rules = self
-                        .rules
-                        .read()
-                        .map(|rules| rules.clone())
-                        .unwrap_or_default();
-                    self.match_rule_list(
-                        metadata,
-                        rules
-                            .iter()
-                            .filter(|rule| !rule.is_disabled())
-                            .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
-                    )
-                    .await
-                };
-                matched.unwrap_or_else(|| MatchOutcome {
-                    adapter: direct,
-                    rule_name: String::new(),
-                    rule_payload: String::new(),
-                })
+                    };
+                    let Some(matched) = matched else {
+                        return MatchOutcome {
+                            adapter: direct,
+                            rule_name: String::new(),
+                            rule_payload: String::new(),
+                        };
+                    };
+                    let Some(target) = matched.adapter.rematch_target() else {
+                        return matched;
+                    };
+                    if !rematched.insert(matched.adapter.name().to_owned()) {
+                        return matched;
+                    }
+                    if let Some(name) = &target.name {
+                        metadata.rematch_name.clone_from(name);
+                    }
+                    if let Some(sub_rule) = &target.sub_rule {
+                        metadata.special_rules.clone_from(sub_rule);
+                    }
+                }
             }
         }
     }
@@ -986,11 +1000,16 @@ impl Tunnel {
                 wrapper.record_match(matched);
             }
             if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
-                if proxy_chain_contains(Arc::clone(&adapter), metadata, ProxyType::Pass)
-                    || (metadata.network == Network::Udp && !adapter.support_udp())
-                {
-                    continue;
-                }
+                let adapter = match find_proxy_in_chain(
+                    Arc::clone(&adapter),
+                    metadata,
+                    &[ProxyType::Pass, ProxyType::Rematch],
+                ) {
+                    Some(action) if action.proxy_type() == ProxyType::Pass => continue,
+                    Some(action) => action,
+                    None if metadata.network == Network::Udp && !adapter.support_udp() => continue,
+                    None => adapter,
+                };
                 return Some(MatchOutcome {
                     adapter,
                     rule_name: rule.rule_type().as_str().to_string(),
@@ -1045,8 +1064,9 @@ impl Tunnel {
         let mut helper = RuleMatchHelper {
             resolve_ip: Some(&mut resolve_ip),
             check_pass_rule: Some(&|name, metadata| {
-                self.get_proxy(name)
-                    .is_some_and(|proxy| proxy_chain_contains(proxy, metadata, ProxyType::PassRule))
+                self.get_proxy(name).is_some_and(|proxy| {
+                    find_proxy_in_chain(proxy, metadata, &[ProxyType::PassRule]).is_some()
+                })
             }),
             match_rule_set: Some(&match_rule_set),
             match_geosite: Some(&|site, domain| {
