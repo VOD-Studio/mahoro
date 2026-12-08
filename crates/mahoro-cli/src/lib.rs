@@ -6,6 +6,7 @@ mod controller_pipe;
 mod controller_tls;
 mod executor;
 mod flags;
+mod tls_files;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};

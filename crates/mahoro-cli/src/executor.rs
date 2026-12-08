@@ -683,7 +683,9 @@ impl Executor {
         let mut dns = DnsListeners::default();
         dns.update(rx.clone()).await;
         let mut named_http = named_http::HttpListeners::default();
-        named_http.update(config.named_http, rx.clone()).await;
+        named_http
+            .update(config.named_http, rx.clone(), &home)
+            .await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(config.tunnels, config.named_tunnels, rx, &udp_sessions)
@@ -813,7 +815,7 @@ impl Executor {
         self.named_http
             .lock()
             .await
-            .update(config.named_http, self.live.subscribe())
+            .update(config.named_http, self.live.subscribe(), &self.home)
             .await;
         self.tunnels
             .lock()
@@ -1118,14 +1120,9 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     }
     if config.named_http.iter().any(|http| {
         let tls = &http.tls;
-        (!tls.certificate.is_empty() && !tls.private_key.is_empty())
-            || mahoro_tls::ca::ClientAuthMode::from_config(
-                &tls.client_auth_type,
-                !tls.client_auth_cert.is_empty(),
-            )
-            .verifies_chain()
+        !tls.certificate.is_empty() && !tls.private_key.is_empty() && !tls.ech_key.is_empty()
     }) {
-        return Err("TLS is unavailable for named HTTP listeners".to_owned());
+        return Err("ECH is unavailable for named HTTP listeners".to_owned());
     }
     Ok(())
 }

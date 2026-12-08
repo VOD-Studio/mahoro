@@ -6,7 +6,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::{Control, Handle, Server};
@@ -15,10 +14,10 @@ use mahoro_core::config::RawConfig;
 use mahoro_tls::ca::{
     ClientAuthMode, build_ephemeral_server_config, build_server_config_with_auth,
 };
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
+
+use crate::tls_files::{CertificateReload, watched_path};
 
 type TlsServer = Server<SocketAddr, RustlsAcceptor>;
 
@@ -122,8 +121,7 @@ impl Pem {
             return None;
         };
         // Watch the containing directory so an atomic file replacement keeps the watch active.
-        let parent = path.parent()?.canonicalize().ok()?;
-        Some(parent.join(path.file_name()?))
+        watched_path(path)
     }
 }
 
@@ -185,58 +183,5 @@ impl ServerIdentity {
             .flat_map(|(cert, key)| [cert.watched_path(), key.watched_path()])
             .flatten()
             .collect()
-    }
-}
-
-struct CertificateReload {
-    _watcher: RecommendedWatcher,
-    task: JoinHandle<()>,
-}
-
-impl CertificateReload {
-    fn watch(
-        paths: BTreeSet<PathBuf>,
-        reload: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Option<Self>, notify::Error> {
-        if paths.is_empty() {
-            return Ok(None);
-        }
-        let parents: BTreeSet<_> = paths
-            .iter()
-            .filter_map(|path| path.parent().map(Path::to_owned))
-            .collect();
-        let (wake, mut events) = mpsc::channel(1);
-        let queue = wake.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.is_ok_and(|event| {
-                    !event.kind.is_access() && event.paths.iter().any(|path| paths.contains(path))
-                }) {
-                    let _ = queue.try_send(());
-                }
-            })?;
-        for parent in parents {
-            watcher.watch(&parent, RecursiveMode::NonRecursive)?;
-        }
-        // Recheck after registration in case a file changed during listener setup.
-        let _ = wake.try_send(());
-        let reload = Arc::new(reload);
-        let task = tokio::spawn(async move {
-            while events.recv().await.is_some() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let reload = reload.clone();
-                let _ = tokio::task::spawn_blocking(move || reload()).await;
-            }
-        });
-        Ok(Some(Self {
-            _watcher: watcher,
-            task,
-        }))
-    }
-}
-
-impl Drop for CertificateReload {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }

@@ -1,4 +1,7 @@
+mod tls;
+
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +22,7 @@ pub(super) struct HttpListeners {
 struct ActiveHttpListener {
     config: Arc<NamedHttpConfig>,
     tasks: HashMap<u16, JoinHandle<()>>,
+    tls: Option<tls::HttpTls>,
 }
 
 impl HttpListeners {
@@ -26,6 +30,7 @@ impl HttpListeners {
         &mut self,
         listeners: Vec<NamedHttpConfig>,
         live: watch::Receiver<Arc<Live>>,
+        home: &Path,
     ) {
         let desired: HashMap<_, _> = listeners
             .iter()
@@ -49,13 +54,23 @@ impl HttpListeners {
 
         let options = live.borrow().running.raw.tcp_listen_options();
         for config in listeners {
-            let active = self
-                .entries
-                .entry(config.listener.name.clone())
-                .or_insert_with(|| ActiveHttpListener {
-                    config: Arc::new(config),
-                    tasks: HashMap::new(),
-                });
+            let active = match self.entries.entry(config.listener.name.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let tls = match tls::HttpTls::load(home, &config.tls) {
+                        Ok(tls) => tls,
+                        Err(error) => {
+                            eprintln!("Listener {} listen err: {error}", config.listener.name);
+                            continue;
+                        }
+                    };
+                    entry.insert(ActiveHttpListener {
+                        config: Arc::new(config),
+                        tasks: HashMap::new(),
+                        tls,
+                    })
+                }
+            };
             active.tasks.retain(|_, task| !task.is_finished());
             let base = &active.config.listener;
             let auth = active
@@ -90,6 +105,7 @@ impl HttpListeners {
                         active.config.clone(),
                         auth.clone(),
                         live.clone(),
+                        active.tls.as_ref().map(|tls| tls.config.clone()),
                     )),
                 );
             }
@@ -112,6 +128,7 @@ async fn serve(
     config: Arc<NamedHttpConfig>,
     users: Option<Arc<AuthStore>>,
     live: watch::Receiver<Arc<Live>>,
+    tls: Option<axum_server::tls_rustls::RustlsConfig>,
 ) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -132,6 +149,7 @@ async fn serve(
         }
         let config = config.clone();
         let users = users.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let auth = users.as_deref().or_else(|| {
                 current
@@ -145,15 +163,15 @@ async fn serve(
                 rule: &base.rule,
                 proxy: &base.proxy,
             };
-            let _ = handle_http_route(
-                stream,
-                peer,
-                local,
-                route,
-                auth,
-                current.running.tunnel.clone(),
-            )
-            .await;
+            let tunnel = current.running.tunnel.clone();
+            if let Some(tls) = tls {
+                let acceptor = tokio_rustls::TlsAcceptor::from(tls.get_inner());
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    let _ = handle_http_route(stream, peer, local, route, auth, tunnel).await;
+                }
+            } else {
+                let _ = handle_http_route(stream, peer, local, route, auth, tunnel).await;
+            }
         });
     }
 }
