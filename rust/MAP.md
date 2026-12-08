@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3 核心主干 + **Phase 2 / Wave 2A–2B（网络底座、嗅探、redb 缓存、流量统计、DNS/FakeIP）** 完成 **35 / 187 units**（工作区 `44/44` 单元测试零告警通过），`rust/app` Front Door 回退率 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 2 / Wave 2C–2E（`mahoro-tls` + `mahoro-transport` + 12 核心出站与代理组 + HTTP/SOCKS/Mixed 入站 + `Tunnel` + `mahoro-api` External Controller）**。
+- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3 核心主干 + **Phase 2 / Wave 2A–2C（网络底座、嗅探、redb 缓存、流量统计、DNS/DoT/DoH/FakeIP、`mahoro-tls`、SOCKS4/5、WS/HTTPUpgrade、SS AEAD/2022、Trojan、VLESS、VMess AEAD）** 完成 **46 / 187 units**（工作区 `59/59` 单元测试零告警通过），`rust/app` Front Door 回退率 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 2 / Wave 2D–2E（`mahoro-outbound` 出站适配器与代理组 + `mahoro-inbound` HTTP/SOCKS/Mixed 入站 + `Tunnel` 端到端数据平面 + `mahoro-api` External Controller REST/WS API）**。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 35.0%）
 
@@ -124,7 +124,7 @@
 | 5 | `component/dhcp/` | 100 | 71 | 2 (0) | native-rust + app-replay | open |
 | 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | done (SsCipherKind + EVP_BytesToKey + BLAKE3 KDF in mahoro-transport::shadowsocks) |
 | 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | open |
-| 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | open |
+| 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | done (VLESS v0 1-RTT stream, protobuf Addons, UDP framing in mahoro-transport::vless) |
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots + custom PEM/DER CA + SHA-256 fingerprint pin) |
@@ -146,7 +146,7 @@
 | 8 | `component/http/` | 96 | 62 | 6 (1) | cgo-eligible | open |
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
-| 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | open |
+| 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | done (VMess AEAD KDF, AuthID, sealed headers, AES-128-GCM/ChaCha20/None stream in mahoro-transport::vmess) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | open |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | open |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |

@@ -4,6 +4,8 @@ pub mod shadowsocks;
 pub mod socks4;
 pub mod socks5;
 pub mod trojan;
+pub mod vless;
+pub mod vmess;
 pub mod ws;
 
 /// Returns enabled transport compile-time feature tags (aligned with mihomo build tags).
