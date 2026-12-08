@@ -1,0 +1,82 @@
+# The CLI replay detector expects a subcommand when any are declared.
+# These cases instead begin with flags accepted by the root command.
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-d"
+cases = ["cli:test-config-file"]
+reason = "Sets the home directory for the file-based configuration check."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-f"
+cases = ["cli:test-config-file"]
+reason = "Selects the fixture file that the root command validates."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-config"
+cases = ["cli:test-config-base64"]
+reason = "Supplies the base64 configuration validated by the root command."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-age-secret-key"
+cases = ["cli:test-config-age-key-flag"]
+reason = "Passes an age identity to the root configuration check."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-ext-ui"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing a dashboard directory override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-ext-ctl"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing an HTTP controller address override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-ext-ctl-tls"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing an HTTPS controller address override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-ext-ctl-unix"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing a Unix socket controller override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-ext-ctl-pipe"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing a named pipe controller override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-ext-ctl-routing-mark"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing a numeric controller routing mark override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-secret"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing a controller secret override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-post-up"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing the post-up command override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-post-down"
+cases = ["cli:test-config-override-flags"]
+reason = "Exercises parsing the post-down command override in configuration test mode."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-m"
+cases = ["cli:test-config-geodata-flag"]
+reason = "Exercises the root geodata-mode flag during configuration validation."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-v"
+cases = ["cli:version"]
+reason = "Compares the version output and exit status of the root CLI."
+
+[[bind]]
+obligation = "flag:reference/mihomo/main.go#-t"
+cases = ["cli:test-config-file", "cli:test-config-invalid-yaml"]
+reason = "Checks the success and error outcomes of the root configuration test mode."
