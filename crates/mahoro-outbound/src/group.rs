@@ -313,6 +313,9 @@ impl ProxyAdapter for SelectorGroup {
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.current().is_l3_protocol(metadata)
+    }
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -600,6 +603,9 @@ impl ProxyAdapter for UrlTestGroup {
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.current().is_l3_protocol(metadata)
+    }
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -773,6 +779,9 @@ impl ProxyAdapter for FallbackGroup {
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.current().is_l3_protocol(metadata)
+    }
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
@@ -942,6 +951,9 @@ impl ProxyAdapter for LoadBalanceGroup {
     }
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp
+    }
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.pick(metadata, false).is_l3_protocol(metadata)
     }
     fn dial_datagram<'a>(
         &'a self,

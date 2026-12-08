@@ -230,28 +230,7 @@ impl DirectAdapter {
         };
         let resolver = direct.unwrap_or(&ctx.resolver);
         let preference = self.config.ip_preference;
-        let addrs = if ctx.dns_bootstrap && ip.is_none() {
-            if preference.only().is_some() || preference.preferred().is_some() {
-                let mut addresses = ctx
-                    .resolver
-                    .bootstrap_addrs(&metadata.host, metadata.dst_port)
-                    .await
-                    .map_err(io::Error::other)?;
-                if let Some(family) = preference.only() {
-                    addresses.retain(|addr| {
-                        addr.ip().to_canonical().is_ipv6() == (family == IpFamily::V6)
-                    });
-                }
-                addresses
-            } else {
-                vec![
-                    ctx.resolver
-                        .bootstrap_addr(&metadata.host, metadata.dst_port)
-                        .await
-                        .map_err(io::Error::other)?,
-                ]
-            }
-        } else if let Some(family) = preference.only() {
+        let addrs = if let Some(family) = preference.only() {
             let host = ip.map_or_else(|| metadata.host.clone(), |ip| ip.to_string());
             socket_addrs(
                 resolver
@@ -398,6 +377,9 @@ impl ProxyAdapter for DirectAdapter {
         self.kind
     }
     fn support_udp(&self) -> bool {
+        true
+    }
+    fn is_l3_protocol(&self, _metadata: &Metadata) -> bool {
         true
     }
     fn dial_tcp<'a>(
@@ -1792,6 +1774,10 @@ impl ProxyAdapter for ConfiguredProxy {
 
     fn support_udp(&self) -> bool {
         self.adapter.support_udp()
+    }
+
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.adapter.is_l3_protocol(metadata)
     }
 
     fn dialer_proxy(&self) -> Option<&str> {

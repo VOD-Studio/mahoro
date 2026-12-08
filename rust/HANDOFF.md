@@ -16,6 +16,7 @@
 - [`respect-rules` 实机对照](app-cases/dns-routing-parity.py) 覆盖主上游及 fallback 的 UDP 选路、`nameserver-policy` 的 TCP 选路、显式 `#DIRECT` 和 `#relay` 覆盖、配置重载。代理服务器仍通过专用 DNS 解析。DoT 和 DoH 通过共用的上游拨号路径完成 TLS 握手及查询，已有回环单元用例覆盖。
 - [上游截断实机对照](app-cases/dns-truncated-upstream-parity.py) 验证收到带 TC 标记的 UDP 应答后，对同一上游发起 TCP 查询。TCP 拨号重新按网络类型选路，完整答复进入缓存。覆盖引导解析、记录中途截断和 TCP 不可用时的控制面错误响应。
 - [TCP 上游远端解析实机对照](app-cases/dns-remote-bootstrap-parity.py) 验证显式选择远端代理时保留原始 DNS 上游域名，由代理解析。选择组切换到 `DIRECT` 后使用 `default-nameserver` 引导。DoT 和 DoH 回环用例也验证了连接时保留域名及 TLS 校验。
+- TCP DNS 上游通过最终节点的 L3 属性确定解析位置。选择组、URLTest、Fallback 和 LoadBalance 都委托到当前成员，识别过程不会推进轮询。L3 路由使用引导解析得到的 IP 再拨号，一致性哈希组会据此重新选节点。[实机对照](app-cases/dns-group-l3-parity.py) 验证嵌套组、命名直连 provider、空组回退、SOCKS5 收到域名或 IP、多地址引导和接口路由。
 - [DNS 上游配置实机对照](app-cases/dns-nameserver-config-parity.py) 核对 `-t` 与重载对空 `nameserver`、空 `default-nameserver`、非 IP 引导地址、IPv4/IPv6 和系统 DNS 别名的处理。
 - [DNS TLS 实机对照](app-cases/dns-tls-parity.py) 验证 DoT、DoH 通过 `tls.custom-certifactes` 信任本地证书，无效条目和有效条目并存时仍能完成握手，重载移除证书后重新拒绝连接。DoH 按 HTTP 正文边界返回，覆盖定长正文、保持连接的分块正文，以及正文不完整的错误。
 - [DoT 证书选项实机对照](app-cases/dns-dot-parity.py) 覆盖单个上游的 `skip-cert-verify` 和 `name-cert-verify`。证书名称覆盖保留原 SNI，仍校验证书信任链。两项同时启用时按指定名称校验。
@@ -89,7 +90,7 @@
 - 自动健康检查支持 `enable`、`interval`、`lazy`、`timeout` 和 `expected-status`。代理组可为 `use:` 注册探测 URL。URLTest、Fallback 和 LoadBalance 根据对应 URL 的健康结果选择节点。
 - LoadBalance 支持一致性哈希、轮询和粘性会话。两种哈希策略支持 `hash-key: in-user`，匿名请求仍按地址选路。一致性哈希使用与参考实现相同的公共后缀数据。粘性会话最多保存 1,000 项并在写入 10 分钟后过期。没有健康节点时回退到首节点。[实机对照](app-cases/load-balance-parity.py) 覆盖域名与用户亲和性、健康状态变化和配置错误，Front Door 回退日志为空。
 - URLTest、Fallback 和 LoadBalance 在代理拨号遭拒时立即触发 provider 探测，其他错误按组的 `timeout` 和 `max-failed-times` 累计。URLTest 对 UDP 建链错误使用相同规则。延迟握手的首写错误参与累计，首写成功重置计数。探测结果继续用于新连接选路。[拨号失败实机对照](app-cases/group-dial-health-parity.py) 覆盖静态节点、动态 provider、计数窗口、Selector、UDP 和 VLESS 延迟握手。
-- URLTest 复用选中的节点 10 秒。手动固定和解除固定会清除缓存，组内拨号失败触发的健康检查在开始和结束时清除缓存。省略 `tolerance` 时使用 0 毫秒。`/group/:name/delay` 使用组自己的探测 URL。[URLTest 实机对照](app-cases/url-test-cache-parity.py) 覆盖缓存内实际转发、到期换节点、容差、手动切换，以及在健康检查进行中读取选中节点后再次换路。
+- URLTest 复用选中的节点 10 秒。手动固定和解除固定会清除缓存，组内拨号失败触发的健康检查在开始和结束时清除缓存。省略 `tolerance` 时使用 0 毫秒。`/group/:name/delay` 使用组自己的探测 URL。[URLTest 实机对照](app-cases/url-test-cache-parity.py) 覆盖缓存内实际转发、到期换节点、容差、手动切换，以及在健康检查进行中读取选中节点后再次换路。代理组选项的弱类型解码仍待对齐，例如 Go 接受 `include-all-proxies: 1`。
 - [代理 provider 实机用例](app-cases/proxy-provider-parity.py) 共 **70/70**。其中 inline 17/17、文件 12/12、HTTP/HTTPS 14/14、健康检查 8/8、健康选路 5/5、代理组探测注册 4/4、静态代理组探测 10/10。静态代理组通过 Compatible provider 执行探测，支持默认周期、手动检查、lazy 和超时。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - `override-expr` 在常规字段覆盖和节点改名之后按顺序执行。验证覆盖路径更新、过滤与多结果管道、集合变换、正则匹配和插值。[Go 录制对照](app-cases/override-expr.jsonl) **112/112**，[实机用例](app-cases/override-expr-parity.py) **9/9**，包括语法和求值错误、文件更新、失败后保留节点与实际拨号。极端正则和 YAML 样式的逐字节等价仍待扩大验证。
 - [订阅链接实机用例](app-cases/proxy-subscription-parity.py) 共 **26/26**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。
@@ -186,6 +187,7 @@ python3 rust/app-cases/named-direct-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/load-balance-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/group-dial-health-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/url-test-cache-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/dns-group-l3-parity.py --front-door rust/app/target/debug/mihomo
 cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo

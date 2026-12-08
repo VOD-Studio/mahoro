@@ -1134,35 +1134,50 @@ impl DnsRoute {
         tunnel: &Tunnel,
         route: &str,
         metadata: &mut Metadata,
-    ) -> (Arc<dyn ProxyAdapter>, DialContext) {
+    ) -> (Option<Arc<dyn ProxyAdapter>>, DialContext) {
         let mut context = tunnel.dial_context();
         if route == RESPECT_RULES_TAG {
             let matched = tunnel.match_proxy_for_destination(metadata).await;
-            return (matched.adapter, context);
+            return (Some(matched.adapter), context);
         }
         if let Some(proxy) = tunnel.get_proxy(route) {
-            return (proxy, context);
+            return (Some(proxy), context);
         }
 
         let mut options = context.dialer.default_options().clone();
         options.interface_name = Some(route.to_owned());
         context.dialer = Arc::new(Dialer::new(options));
-        (Arc::new(DirectAdapter::new()), context)
+        (None, context)
     }
 
     fn metadata(host: &str, port: u16, ip: Option<IpAddr>, network: Network) -> Metadata {
+        let literal = host.parse::<IpAddr>().ok();
         Metadata {
             inbound_type: InboundType::Inner,
             network,
-            host: if host.parse::<IpAddr>().is_ok() {
+            host: if literal.is_some() {
                 String::new()
             } else {
                 host.to_owned()
             },
-            dst_ip: ip,
+            dst_ip: literal.map(|ip| ip.to_canonical()).or(ip),
             dst_port: port,
             ..Default::default()
         }
+    }
+
+    async fn resolve_destination(
+        metadata: &mut Metadata,
+        resolver: &DnsResolver,
+    ) -> io::Result<()> {
+        if metadata.dst_ip.is_none() {
+            let addr = resolver
+                .bootstrap_addr(&metadata.host, metadata.dst_port)
+                .await
+                .map_err(io::Error::other)?;
+            metadata.dst_ip = Some(addr.ip());
+        }
+        Ok(())
     }
 }
 
@@ -1177,9 +1192,25 @@ impl UpstreamRouter for DnsRoute {
         Box::pin(async move {
             let tunnel = self.tunnel()?;
             let mut metadata = Self::metadata(host, port, ip, Network::Tcp);
-            let (proxy, mut context) = Self::outbound(&tunnel, route, &mut metadata).await;
-            if ip.is_none() {
-                context = context.with_dns_bootstrap();
+            if route == RESPECT_RULES_TAG {
+                Self::resolve_destination(&mut metadata, &tunnel.resolver).await?;
+            }
+            let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            let Some(proxy) = proxy else {
+                let addrs = match metadata.dst_ip {
+                    Some(ip) => vec![SocketAddr::new(ip, port)],
+                    None => context
+                        .resolver
+                        .bootstrap_addrs(host, port)
+                        .await
+                        .map_err(io::Error::other)?,
+                };
+                let stream = context.dialer.dial_tcp_dual_stack(&addrs, None).await?;
+                return Ok(Box::new(stream) as Box<dyn DnsStream>);
+            };
+            if proxy.is_l3_protocol(&metadata) {
+                Self::resolve_destination(&mut metadata, &context.resolver).await?;
+                metadata.host.clear();
             }
             let stream = proxy.dial_tracked(&metadata, &context).await?;
             Ok(Box::new(tunnel.proxy_dialer.track(stream, metadata)) as Box<dyn DnsStream>)
@@ -1196,6 +1227,13 @@ impl UpstreamRouter for DnsRoute {
             let tunnel = self.tunnel()?;
             let mut metadata = Self::metadata(host, addr.port(), Some(addr.ip()), Network::Udp);
             let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            let proxy = proxy.unwrap_or_else(|| Arc::new(DirectAdapter::new()));
+            if !proxy.support_udp() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("proxy adapter [{}] UDP is not supported", proxy.name()),
+                ));
+            }
             let datagram = proxy.dial_datagram(&metadata, &context).await?;
             let peer = datagram.destination;
             let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);

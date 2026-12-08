@@ -27,6 +27,7 @@ use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
+use rand::seq::IteratorRandom;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
@@ -625,12 +626,15 @@ impl DnsResolver {
         self.proxy_server.as_deref().unwrap_or(self)
     }
 
-    /// Resolves a DNS server address using the configured bootstrap nameservers.
+    /// Chooses one bootstrap address, preferring IPv4 when both families are available.
     pub async fn bootstrap_addr(&self, host: &str, port: u16) -> Result<SocketAddr, DnsError> {
-        self.bootstrap_addrs(host, port)
-            .await?
+        let addrs = self.bootstrap_addrs(host, port).await?;
+        let is_ipv4 = |addr: &SocketAddr| addr.ip().to_canonical().is_ipv4();
+        let has_ipv4 = addrs.iter().any(is_ipv4);
+        addrs
             .into_iter()
-            .next()
+            .filter(|addr| !has_ipv4 || is_ipv4(addr))
+            .choose(&mut rand::rng())
             .ok_or_else(|| DnsError::ResolveFailed(format!("no bootstrap addresses for {host}")))
     }
 

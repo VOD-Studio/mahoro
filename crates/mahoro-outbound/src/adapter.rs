@@ -341,7 +341,6 @@ pub struct ProxyInfo {
 pub struct DialContext {
     pub dialer: Arc<Dialer>,
     pub resolver: Arc<DnsResolver>,
-    pub(crate) dns_bootstrap: bool,
     proxy_dialer: Option<Arc<dyn ProxyDialer>>,
     upstream_proxy: Option<Arc<str>>,
     visited_proxies: Vec<Arc<str>>,
@@ -379,7 +378,6 @@ impl DialContext {
         Self {
             dialer,
             resolver,
-            dns_bootstrap: false,
             proxy_dialer: None,
             upstream_proxy: None,
             visited_proxies: Vec::new(),
@@ -389,13 +387,6 @@ impl DialContext {
     #[must_use]
     pub fn with_proxy_dialer(mut self, dialer: Arc<dyn ProxyDialer>) -> Self {
         self.proxy_dialer = Some(dialer);
-        self
-    }
-
-    /// Resolves a DNS endpoint through bootstrap only when the chosen adapter needs a local IP.
-    #[must_use]
-    pub fn with_dns_bootstrap(mut self) -> Self {
-        self.dns_bootstrap = true;
         self
     }
 
@@ -463,7 +454,6 @@ impl DialContext {
         })?;
         let mut next = self.clone();
         next.upstream_proxy = None;
-        next.dns_bootstrap = false;
         next.visited_proxies.push(name.clone());
         Ok(Some((name, dialer.as_ref(), next)))
     }
@@ -610,6 +600,11 @@ pub trait ProxyAdapter: Send + Sync {
 
     /// Whether this adapter supports UDP relay.
     fn support_udp(&self) -> bool;
+
+    /// Reports whether this route needs the DNS caller to resolve a destination to an IP.
+    fn is_l3_protocol(&self, _metadata: &Metadata) -> bool {
+        false
+    }
 
     /// Dials an outbound TCP stream to `metadata`'s destination.
     fn dial_tcp<'a>(

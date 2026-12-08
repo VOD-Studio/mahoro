@@ -823,6 +823,9 @@ impl ProxyAdapter for ProviderProxy {
     fn support_udp(&self) -> bool {
         self.adapter.support_udp()
     }
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.adapter.is_l3_protocol(metadata)
+    }
     fn dial_tcp<'a>(
         &'a self,
         metadata: &'a Metadata,

@@ -160,7 +160,7 @@
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | native-rust + app-replay | in_progress (External UI updates, manual and scheduled geodata updates, Linux core replacement and restart verified. Windows and macOS core installation pending.) |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (mixed HTTP/SOCKS4/SOCKS5 TCP dispatch and same-port SOCKS5 UDP) |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API, TCP dialer-proxy and SOCKS5 UDP provider snapshots; remaining schemes and outbound transports pending) |
-| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | in_progress (TCP and UDP delegation, nested groups, GLOBAL, disable-udp, LoadBalance strategies, in-user affinity, dial-failure health checks and URLTest selection cache verified. Group L3 detection pending.) |
+| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | in_progress (TCP and UDP delegation, nested groups, GLOBAL, disable-udp, LoadBalance strategies, in-user affinity, dial-failure health checks, URLTest cache and group L3 detection verified. Weak decoding of group options pending.) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | in_progress (named tunnel lifecycle verified) |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
