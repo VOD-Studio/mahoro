@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
-use mahoro_outbound::adapter::ProxyType;
+use mahoro_outbound::adapter::{ProxyType, resolve_udp_target};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -48,35 +48,17 @@ impl Tunnel {
             })
     }
 
-    async fn udp_destination(
-        resolver: &DnsResolver,
-        host: &str,
-        ip: Option<IpAddr>,
-        port: u16,
-    ) -> io::Result<SocketAddr> {
-        let ip = if let Some(ip) = ip {
-            ip
-        } else {
-            resolver
-                .resolve_real_ip(host)
-                .await
-                .map_err(io::Error::other)?
-                .ips
-                .into_iter()
-                .next()
-                .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?
-        };
-        Ok(SocketAddr::new(ip.to_canonical(), port))
-    }
-
     async fn resolve_udp_packet(
         resolver: &DnsResolver,
         target: &SocksAddr,
+        uses_direct_dns: bool,
     ) -> io::Result<SocketAddr> {
-        match target {
-            SocksAddr::Domain(host, port) => {
-                Self::udp_destination(resolver, host, None, *port).await
-            }
+        let metadata = match target {
+            SocksAddr::Domain(host, port) => Metadata {
+                host: host.clone(),
+                dst_port: *port,
+                ..Default::default()
+            },
             _ => {
                 let addr = target.to_socket_addr().expect("IP target");
                 let ip = addr.ip().to_canonical();
@@ -89,10 +71,15 @@ impl Tunnel {
                     ..Default::default()
                 };
                 Self::apply_dns_mapping(resolver, &mut metadata);
-                Self::udp_destination(resolver, &metadata.host, metadata.dst_ip, metadata.dst_port)
-                    .await
+                metadata
             }
-        }
+        };
+        let resolver = if uses_direct_dns {
+            resolver.direct().unwrap_or(resolver)
+        } else {
+            resolver
+        };
+        resolve_udp_target(resolver, &metadata).await
     }
 
     /// Routes the first datagram and uses the selected outbound for the rest of the session.
@@ -113,22 +100,16 @@ impl Tunnel {
         ) {
             return Ok(());
         }
-        let ctx = self.dial_context();
-        let (destination, outbound) = timeout(DEFAULT_TCP_TIMEOUT, async {
-            let destination = Self::udp_destination(
-                &first.resolver,
-                &metadata.host,
-                metadata.dst_ip,
-                metadata.dst_port,
-            )
-            .await?;
-            let outbound = matched
-                .adapter
-                .dial_datagram(&metadata.pure(), destination, &ctx)
-                .await?;
-            Ok::<_, io::Error>((destination, outbound))
-        })
+        let mut ctx = self.dial_context();
+        ctx.resolver = first.resolver.clone();
+        let dial_metadata = metadata.pure();
+        let outbound = timeout(
+            DEFAULT_TCP_TIMEOUT,
+            matched.adapter.dial_datagram(&dial_metadata, &ctx),
+        )
         .await??;
+        let destination = outbound.destination;
+        let uses_direct_dns = outbound.uses_direct_dns;
         metadata.remote_dst = outbound.remote_destination;
         let tracker = UdpTracker(self.stats().track(NewTrackerParams {
             metadata,
@@ -159,9 +140,11 @@ impl Tunnel {
                 *reply.lock().expect("UDP reply target") = packet.reply;
                 let addr = match destinations.get(&packet.target).copied() {
                     Some(addr) => Some(addr),
-                    None => Self::resolve_udp_packet(&packet.resolver, &packet.target)
-                        .await
-                        .ok(),
+                    None => {
+                        Self::resolve_udp_packet(&packet.resolver, &packet.target, uses_direct_dns)
+                            .await
+                            .ok()
+                    }
                 };
                 if let Some(addr) = addr {
                     destinations.insert(packet.target.clone(), addr);

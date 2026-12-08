@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_dns::resolver::DnsResolver;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
@@ -40,7 +41,7 @@ use uuid::Uuid;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, with_remote_ip,
+    ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
 };
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -48,7 +49,7 @@ async fn resolve_target_addrs(
     host: &str,
     ip: Option<std::net::IpAddr>,
     port: u16,
-    ctx: &DialContext,
+    resolver: &DnsResolver,
 ) -> io::Result<Vec<SocketAddr>> {
     if let Some(addr_ip) = ip {
         return Ok(vec![SocketAddr::new(addr_ip, port)]);
@@ -62,9 +63,8 @@ async fn resolve_target_addrs(
             "destination has neither IP nor host",
         ));
     }
-    let resolved = ctx
-        .resolver
-        .resolve_ip(host)
+    let resolved = resolver
+        .resolve_real_ip(host)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(resolved
@@ -113,7 +113,7 @@ async fn dial_server_stream(
     let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
         stream
     } else {
-        let addrs = resolve_target_addrs(server, None, port, ctx).await?;
+        let addrs = resolve_target_addrs(server, None, port, &ctx.resolver).await?;
         Box::new(ctx.dialer.dial_tcp_concurrent(&addrs, None).await?)
     };
     let peer = tcp.as_ref().remote_ip();
@@ -268,20 +268,30 @@ impl ProxyAdapter for DirectAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let addrs =
-                resolve_target_addrs(&metadata.host, metadata.dst_ip, metadata.dst_port, ctx)
-                    .await?;
+            let direct = ctx.resolver.direct();
+            let ip = metadata
+                .dst_ip
+                .filter(|_| direct.is_none() || metadata.host.is_empty());
+            let addrs = resolve_target_addrs(
+                &metadata.host,
+                ip,
+                metadata.dst_port,
+                direct.unwrap_or(&ctx.resolver),
+            )
+            .await?;
             let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
             Ok(Box::new(tcp) as BoxedStream)
         })
     }
     fn dial_datagram<'a>(
         &'a self,
-        _metadata: &'a Metadata,
-        target: SocketAddr,
+        metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            let target =
+                resolve_udp_target(ctx.resolver.direct().unwrap_or(&ctx.resolver), metadata)
+                    .await?;
             let (socket, dual_stack) =
                 match ctx.dialer.bind_udp((Ipv6Addr::UNSPECIFIED, 0).into(), None) {
                     Ok(socket) => (socket, true),
@@ -294,6 +304,8 @@ impl ProxyAdapter for DirectAdapter {
                 };
             Ok(TrackedDatagram {
                 socket: Box::new(DirectDatagram { socket, dual_stack }),
+                destination: target,
+                uses_direct_dns: true,
                 chain: vec![self.name.to_owned()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: String::new(),
@@ -661,11 +673,11 @@ impl ProxyAdapter for Socks5Adapter {
     }
     fn dial_datagram<'a>(
         &'a self,
-        _metadata: &'a Metadata,
-        _target: SocketAddr,
+        metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
             let mut control = self.connect(ctx).await?;
             let bind = client_handshake(
                 &mut control,
@@ -681,6 +693,8 @@ impl ProxyAdapter for Socks5Adapter {
                     control: Mutex::new(control),
                     relay,
                 }),
+                destination: target,
+                uses_direct_dns: false,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -881,11 +895,11 @@ impl ProxyAdapter for ShadowsocksAdapter {
     }
     fn dial_datagram<'a>(
         &'a self,
-        _metadata: &'a Metadata,
-        target: SocketAddr,
+        metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
             let socket: Box<dyn DatagramSocket> = match self.udp_transport {
                 ShadowsocksUdpTransport::Kcp => {
                     return Err(io::Error::new(
@@ -929,6 +943,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
             };
             Ok(TrackedDatagram {
                 socket,
+                destination: target,
+                uses_direct_dns: false,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1035,15 +1051,17 @@ impl ProxyAdapter for TrojanAdapter {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        _target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
             let target = metadata_to_socks_addr(metadata)?;
             let stream = self.connect_stream(ctx).await?;
             let socket = TrojanUdp::connect(stream, &self.hex_key, &target).await?;
             Ok(TrackedDatagram {
                 socket: Box::new(socket),
+                destination,
+                uses_direct_dns: false,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1205,10 +1223,10 @@ impl ProxyAdapter for VlessAdapter {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
             let stream = self.connect_stream(ctx).await?;
             let socket: Box<dyn DatagramSocket> = match self.udp_mode {
                 VlessUdpMode::Xudp => {
@@ -1235,6 +1253,8 @@ impl ProxyAdapter for VlessAdapter {
             };
             Ok(TrackedDatagram {
                 socket,
+                destination: target,
+                uses_direct_dns: false,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1365,10 +1385,10 @@ impl ProxyAdapter for VmessAdapter {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
+            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
             let (command, destination) = match self.udp_mode {
                 VmessUdpMode::Fixed => (VMESS_CMD_UDP, SocksAddr::from_socket_addr(target)),
                 VmessUdpMode::PacketAddr => (
@@ -1396,6 +1416,8 @@ impl ProxyAdapter for VmessAdapter {
             };
             Ok(TrackedDatagram {
                 socket,
+                destination: target,
+                uses_direct_dns: false,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1554,12 +1576,11 @@ impl ProxyAdapter for ChainedProxy {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             self.adapter
-                .dial_datagram(metadata, target, &ctx.via_proxy(&self.upstream))
+                .dial_datagram(metadata, &ctx.via_proxy(&self.upstream))
                 .await
         })
     }

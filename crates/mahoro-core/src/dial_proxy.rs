@@ -87,7 +87,7 @@ impl ProxyDialer for RuntimeProxyDialer {
                 dst_port: target.port(),
                 ..Default::default()
             };
-            let dial = adapter.dial_datagram(&metadata, target, context).await?;
+            let dial = adapter.dial_datagram(&metadata, context).await?;
             metadata.remote_dst = dial.remote_destination;
             let tracker = self.stats.track(NewTrackerParams {
                 metadata,

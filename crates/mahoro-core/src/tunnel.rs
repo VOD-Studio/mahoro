@@ -221,6 +221,16 @@ impl Tunnel {
             .map(|s| NameServer::parse(s))
             .collect::<Result<_, _>>()
             .map_err(|error| error.to_string())?;
+        let direct_nameservers = raw
+            .dns
+            .direct_nameserver
+            .iter()
+            .enumerate()
+            .map(|(index, server)| {
+                NameServer::parse(server)
+                    .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let default_nameservers: Vec<NameServer> = raw
             .dns
             .default_nameserver
@@ -282,8 +292,12 @@ impl Tunnel {
             nameservers,
             fallback,
             default_nameservers,
-            policy: crate::dns_config::nameserver_policy(raw, home, &rule_providers)?,
-            hosts,
+            policy: Arc::new(crate::dns_config::nameserver_policy(
+                raw,
+                home,
+                &rule_providers,
+            )?),
+            hosts: Arc::new(hosts),
             use_hosts: raw.dns.use_hosts,
             fakeip_v4,
             fakeip_v6,
@@ -296,7 +310,12 @@ impl Tunnel {
             },
             ..Default::default()
         };
-        let resolver = Arc::new(DnsResolver::new(dns));
+        let mut resolver = DnsResolver::new(dns);
+        if raw.dns.enable {
+            resolver =
+                resolver.with_direct(direct_nameservers, raw.dns.direct_nameserver_follow_policy);
+        }
+        let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.rule_providers = rule_providers;

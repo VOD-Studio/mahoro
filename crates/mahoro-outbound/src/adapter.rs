@@ -417,8 +417,29 @@ pub trait DatagramSocket: Send + Sync {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>>;
 }
 
+pub async fn resolve_udp_target(
+    resolver: &DnsResolver,
+    metadata: &Metadata,
+) -> io::Result<SocketAddr> {
+    let ip = if let Some(ip) = metadata.dst_ip {
+        ip
+    } else {
+        resolver
+            .resolve_real_ip(&metadata.host)
+            .await
+            .map_err(io::Error::other)?
+            .ips
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?
+    };
+    Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
+}
+
 pub struct TrackedDatagram {
     pub socket: Box<dyn DatagramSocket>,
+    pub destination: SocketAddr,
+    pub uses_direct_dns: bool,
     pub chain: Vec<String>,
     pub provider_chain: Vec<String>,
     pub remote_destination: String,
@@ -445,7 +466,6 @@ pub trait ProxyAdapter: Send + Sync {
     fn dial_datagram<'a>(
         &'a self,
         _metadata: &'a Metadata,
-        _target: SocketAddr,
         _ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async {

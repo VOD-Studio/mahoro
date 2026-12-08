@@ -258,8 +258,8 @@ pub struct ResolverConfig {
     pub nameservers: Vec<NameServer>,
     pub fallback: Arc<DnsFallback>,
     pub default_nameservers: Vec<NameServer>,
-    pub policy: DnsPolicy,
-    pub hosts: HostsTable,
+    pub policy: Arc<DnsPolicy>,
+    pub hosts: Arc<HostsTable>,
     pub use_hosts: bool,
     pub fakeip_v4: Option<Arc<FakeIpPool>>,
     pub fakeip_v6: Option<Arc<FakeIpPool>>,
@@ -280,8 +280,8 @@ impl Default for ResolverConfig {
             nameservers: Vec::new(),
             fallback: Arc::default(),
             default_nameservers: Vec::new(),
-            policy: DnsPolicy::default(),
-            hosts: HostsTable::default(),
+            policy: Arc::default(),
+            hosts: Arc::default(),
             use_hosts: true,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -303,8 +303,7 @@ impl ResolverConfig {
         pattern: &str,
         servers: Vec<NameServer>,
     ) -> Result<(), DomainError> {
-        self.policy
-            .add_domain(pattern.trim_end_matches('.'), servers.into())
+        Arc::make_mut(&mut self.policy).add_domain(pattern.trim_end_matches('.'), servers.into())
     }
 }
 
@@ -314,6 +313,7 @@ pub struct DnsResolver {
     config: ResolverConfig,
     ipv6: AtomicBool,
     cache: Arc<WireCache>,
+    direct: Option<Box<DnsResolver>>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
 
@@ -327,14 +327,50 @@ impl DnsResolver {
                 config.cache_max_size,
                 config.cache_algorithm,
             )),
+            direct: None,
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
         }
     }
 
+    /// Adds a dedicated upstream and response cache for direct outbound lookups.
+    #[must_use]
+    pub fn with_direct(mut self, nameservers: Vec<NameServer>, follow_policy: bool) -> Self {
+        if nameservers.is_empty() {
+            return self;
+        }
+        let config = &self.config;
+        let policy = if follow_policy {
+            config.policy.clone()
+        } else {
+            Arc::default()
+        };
+        self.direct = Some(Box::new(Self::new(ResolverConfig {
+            ipv6: config.ipv6,
+            nameservers,
+            default_nameservers: config.default_nameservers.clone(),
+            policy,
+            hosts: config.hosts.clone(),
+            cache_max_size: config.cache_max_size,
+            cache_algorithm: config.cache_algorithm,
+            timeout: config.timeout,
+            dial_options: config.dial_options.clone(),
+            tls_options: config.tls_options.clone(),
+            ..Default::default()
+        })));
+        self
+    }
+
+    pub fn direct(&self) -> Option<&Self> {
+        self.direct.as_deref()
+    }
+
     pub fn set_ipv6(&self, enabled: bool) {
         self.ipv6.store(enabled, Ordering::Relaxed);
+        if let Some(direct) = self.direct() {
+            direct.set_ipv6(enabled);
+        }
     }
 
     /// Resolves `host` to one or more IP addresses (`A`, and `AAAA` when `ipv6` is enabled).
@@ -713,6 +749,9 @@ impl DnsResolver {
     /// Clears all cached DNS responses (`POST /cache/dns/flush`).
     pub fn flush_cache(&self) {
         self.cache.clear();
+        if let Some(direct) = self.direct() {
+            direct.flush_cache();
+        }
     }
 
     /// Clears all FakeIP leases (`POST /cache/fakeip/flush`).
@@ -1355,7 +1394,7 @@ mod tests {
             mode: DnsMode::Normal,
             ipv6: false,
             nameservers: vec![NameServer::parse(&format!("udp://{udp_addr}")).unwrap()],
-            hosts,
+            hosts: Arc::new(hosts),
             ..Default::default()
         };
         config
@@ -1393,7 +1432,7 @@ mod tests {
             mode: DnsMode::FakeIp,
             ipv6: false,
             nameservers: vec![NameServer::parse(&format!("udp://{udp_addr}")).unwrap()],
-            hosts: HostsTable::new(false),
+            hosts: Arc::new(HostsTable::new(false)),
             fakeip_v4: Some(Arc::new(
                 FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap(),
             )),
@@ -1545,7 +1584,7 @@ mod tests {
             nameservers: vec![
                 NameServer::parse(&format!("tls://127.0.0.1:{}", dot_addr.port())).unwrap(),
             ],
-            hosts: HostsTable::new(false),
+            hosts: Arc::new(HostsTable::new(false)),
             tls_options: tls_options.clone(),
             ..Default::default()
         });
@@ -1557,7 +1596,7 @@ mod tests {
                 NameServer::parse(&format!("https://127.0.0.1:{}/dns-query", doh_addr.port()))
                     .unwrap(),
             ],
-            hosts: HostsTable::new(false),
+            hosts: Arc::new(HostsTable::new(false)),
             tls_options,
             ..Default::default()
         });

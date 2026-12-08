@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -74,12 +73,11 @@ impl GroupMembers {
         group: &dyn ProxyAdapter,
         select: impl FnOnce() -> Arc<dyn ProxyAdapter>,
         metadata: &Metadata,
-        target: SocketAddr,
         ctx: &DialContext,
     ) -> io::Result<TrackedDatagram> {
         self.touch();
         let proxy = select();
-        let mut dial = proxy.dial_datagram(metadata, target, ctx).await?;
+        let mut dial = proxy.dial_datagram(metadata, ctx).await?;
         dial.chain.push(group.name().to_owned());
         dial.provider_chain.push(group.provider_name().to_owned());
         Ok(dial)
@@ -245,12 +243,11 @@ impl ProxyAdapter for SelectorGroup {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(
             self.proxies
-                .dial_datagram(self, || self.current(), metadata, target, ctx),
+                .dial_datagram(self, || self.current(), metadata, ctx),
         )
     }
     fn dial_tcp<'a>(
@@ -515,12 +512,11 @@ impl ProxyAdapter for UrlTestGroup {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(
             self.proxies
-                .dial_datagram(self, || self.current(), metadata, target, ctx),
+                .dial_datagram(self, || self.current(), metadata, ctx),
         )
     }
     fn dial_tcp<'a>(
@@ -692,12 +688,11 @@ impl ProxyAdapter for FallbackGroup {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(
             self.proxies
-                .dial_datagram(self, || self.current(), metadata, target, ctx),
+                .dial_datagram(self, || self.current(), metadata, ctx),
         )
     }
     fn dial_tcp<'a>(
@@ -920,12 +915,11 @@ impl ProxyAdapter for LoadBalanceGroup {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(
             self.proxies
-                .dial_datagram(self, || self.pick(metadata), metadata, target, ctx),
+                .dial_datagram(self, || self.pick(metadata), metadata, ctx),
         )
     }
     fn dial_tcp<'a>(

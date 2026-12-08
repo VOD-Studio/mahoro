@@ -8,11 +8,12 @@ use mahoro_rules::trie::{DomainError, DomainTrie};
 
 use crate::resolver::NameServer;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DnsPolicy {
     blocks: Vec<PolicyBlock>,
 }
 
+#[derive(Clone)]
 enum PolicyBlock {
     Domains(DomainTrie<Arc<[NameServer]>>),
     Matcher(Arc<dyn DomainMatcher>, Arc<[NameServer]>),

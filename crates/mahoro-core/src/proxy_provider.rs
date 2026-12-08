@@ -3,7 +3,6 @@
 mod override_expr;
 mod subscription;
 
-use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -834,14 +833,10 @@ impl ProxyAdapter for ProviderProxy {
     fn dial_datagram<'a>(
         &'a self,
         metadata: &'a Metadata,
-        target: SocketAddr,
         context: &'a DialContext,
     ) -> BoxFuture<'a, std::io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let mut dial = self
-                .adapter
-                .dial_datagram(metadata, target, context)
-                .await?;
+            let mut dial = self.adapter.dial_datagram(metadata, context).await?;
             if let Some(provider) = dial.provider_chain.first_mut() {
                 provider.clone_from(&self.provider_name);
             }
