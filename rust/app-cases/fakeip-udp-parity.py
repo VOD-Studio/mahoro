@@ -2,6 +2,7 @@
 """Check SOCKS5 UDP routing and source restoration for DNS-issued FakeIP leases."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import ipaddress
 from pathlib import Path
@@ -9,6 +10,7 @@ import runpy
 import socket
 import socketserver
 import struct
+import tempfile
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
@@ -148,6 +150,58 @@ def verify_reload(binary, upstream, echo, echo6):
     print(f"{binary}: FakeIP reload lease, allocation cursor and active UDP parity passed")
 
 
+def verify_persistence(binary, upstream, echo, echo6):
+    ctl, plain, mixed, listen = socks["free_ports"](4)
+    config = config_for(upstream, plain, mixed, listen)
+    stored = config + "profile:\n  store-fake-ip: true\n"
+    daemon = socks["daemon"]
+    with tempfile.TemporaryDirectory(prefix="mahoro-fakeip-restart-") as home:
+        with daemon(binary, stored, ctl, mixed, home=home):
+            assert lease(listen, "reserved.test", 1) == "198.18.0.4"
+            assert lease(listen, "echo.test", 1) == "198.18.0.5"
+            assert lease(listen, "reserved.test", 28) == "fd00:198:18::4"
+            assert lease(listen, "echo6.test", 28) == "fd00:198:18::5"
+
+        with daemon(binary, config, ctl, mixed, home=home):
+            assert lease(listen, "memory-only.test", 1) == "198.18.0.4"
+
+        with daemon(binary, stored, ctl, mixed, home=home), ExitStack() as stack:
+            client = socks["start_client"](stack)
+            # The TCP/UDP tunnel can reverse trusted leases without first repeating a DNS query.
+            source = exchange(client, plain, target("198.18.0.5", echo), b"restored IPv4")
+            if echo6 is not None:
+                assert exchange(client, mixed, target("fd00:198:18::5", echo6), b"restored IPv6") == source
+            assert lease(listen, "new.test", 1) == "198.18.0.6"
+            assert lease(listen, "new.test", 28) == "fd00:198:18::6"
+            assert lease(listen, "echo.test", 1) == "198.18.0.5"
+            assert lease(listen, "echo6.test", 28) == "fd00:198:18::5"
+            assert socks["request"](ctl, "POST", "/cache/fakeip/flush")[0] == 204
+
+        with daemon(binary, stored, ctl, mixed, home=home), ExitStack() as stack:
+            client = socks["start_client"](stack, 0.25)
+            socks["no_reply"](
+                client, mixed, b"\0\0\0" + target("198.18.0.5", echo) + b"flushed before restart",
+            )
+            connection(ctl, client, wanted=False)
+            assert lease(listen, "reset.test", 1) == "198.18.0.4"
+            assert lease(listen, "reset.test", 28) == "fd00:198:18::4"
+            with ThreadPoolExecutor(max_workers=8) as queries:
+                leases = list(queries.map(
+                    lambda index: lease(listen, f"parallel-{index}.test", 1), range(8),
+                ))
+            assert sorted(map(ipaddress.ip_address, leases)) == [
+                ipaddress.ip_address(f"198.18.0.{index}") for index in range(5, 13)
+            ]
+
+        moved = stored.replace("198.18.0.1/16", "198.19.0.1/29")
+        with daemon(binary, moved, ctl, mixed, home=home):
+            assert [lease(listen, f"wrapped-{index}.test", 1) for index in range(4)] == [
+                "198.19.0.4", "198.19.0.5", "198.19.0.6", "198.19.0.4",
+            ]
+            assert lease(listen, "wrapped-0.test", 1) == "198.19.0.5"
+    print(f"{binary}: persistent IPv4/IPv6 FakeIP leases, restart, and flush parity passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -165,6 +219,7 @@ def main():
             if binary:
                 verify(str(Path(binary).resolve()), upstream, echo, echo6)
                 verify_reload(str(Path(binary).resolve()), upstream, echo, echo6)
+                verify_persistence(str(Path(binary).resolve()), upstream, echo, echo6)
 
 
 if __name__ == "__main__":

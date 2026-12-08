@@ -77,15 +77,11 @@ fn record_json(record: &Record) -> Value {
 }
 
 pub async fn flush_fakeip(State(state): State<Controller>) -> Result<StatusCode, ApiError> {
-    let tunnel = state.tunnel();
-    if let Some(cache) = tunnel.cache() {
-        cache
-            .fakeip_v4()
-            .flush()
-            .and_then(|()| cache.fakeip_v6().flush())
-            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
-    }
-    tunnel.resolver().flush_fakeip();
+    let resolver = state.tunnel().resolver().clone();
+    tokio::task::spawn_blocking(move || resolver.flush_fakeip())
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

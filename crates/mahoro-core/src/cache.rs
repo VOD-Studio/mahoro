@@ -6,12 +6,16 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use mahoro_dns::fakeip::FakeIpLeaseStore;
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
 /// Default cache filename in the Mahoro home directory (ADR-009).
 pub const DEFAULT_CACHE_FILENAME: &str = "mahoro-cache.redb";
@@ -28,6 +32,7 @@ const TABLE_FAKEIP_HOST: TableDefinition<&str, &[u8]> = TableDefinition::new("fa
 const TABLE_FAKEIP_IP: TableDefinition<&[u8], &str> = TableDefinition::new("fakeip_ip");
 const TABLE_FAKEIP6_HOST: TableDefinition<&str, &[u8]> = TableDefinition::new("fakeip6_host");
 const TABLE_FAKEIP6_IP: TableDefinition<&[u8], &str> = TableDefinition::new("fakeip6_ip");
+const TABLE_FAKEIP_CURSOR: TableDefinition<u8, &[u8]> = TableDefinition::new("fakeip_cursor");
 const TABLE_STORAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("storage");
 const TABLE_ETAG: TableDefinition<&str, &[u8]> = TableDefinition::new("etag");
 const TABLE_SUBSCRIPTION_INFO: TableDefinition<&str, &str> =
@@ -106,7 +111,10 @@ pub struct CacheStore {
     db: Database,
     path: PathBuf,
     store_selected: AtomicBool,
+    active_fakeip_ranges: RwLock<ActiveFakeIpRanges>,
 }
+
+type ActiveFakeIpRanges = Option<[Option<Range<IpAddr>>; 2]>;
 
 impl fmt::Debug for CacheStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -167,6 +175,9 @@ impl CacheStore {
                 .open_table(TABLE_FAKEIP6_IP)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
             let _ = write_txn
+                .open_table(TABLE_FAKEIP_CURSOR)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
                 .open_table(TABLE_STORAGE)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
             let _ = write_txn
@@ -184,6 +195,7 @@ impl CacheStore {
             db,
             path,
             store_selected: AtomicBool::new(true),
+            active_fakeip_ranges: RwLock::new(None),
         })
     }
 
@@ -259,6 +271,7 @@ impl CacheStore {
             db: &self.db,
             host_table: TABLE_FAKEIP_HOST,
             ip_table: TABLE_FAKEIP_IP,
+            address_family: 4,
         }
     }
 
@@ -268,7 +281,23 @@ impl CacheStore {
             db: &self.db,
             host_table: TABLE_FAKEIP6_HOST,
             ip_table: TABLE_FAKEIP6_IP,
+            address_family: 6,
         }
+    }
+
+    pub(crate) fn persistent_fakeip(self: &Arc<Self>, ipv6: bool) -> Arc<dyn FakeIpLeaseStore> {
+        Arc::new(PersistentFakeIp {
+            cache: self.clone(),
+            ipv6,
+        })
+    }
+
+    /// Prevents DNS tasks from a retired configuration from modifying the active pool.
+    pub fn set_fakeip_ranges(&self, ranges: [Option<Range<IpAddr>>; 2]) {
+        *self
+            .active_fakeip_ranges
+            .write()
+            .expect("FakeIP ranges lock") = Some(ranges);
     }
 
     // -------------------------------------------------------------------------
@@ -478,6 +507,7 @@ pub struct FakeIpStore<'a> {
     db: &'a Database,
     host_table: TableDefinition<'static, &'static str, &'static [u8]>,
     ip_table: TableDefinition<'static, &'static [u8], &'static str>,
+    address_family: u8,
 }
 
 impl FakeIpStore<'_> {
@@ -514,41 +544,66 @@ impl FakeIpStore<'_> {
 
     /// Atomically persists the bidirectional mapping `host <-> ip`.
     pub fn put_lease(&self, host: &str, ip: IpAddr) -> Result<(), CacheError> {
-        let ip_bytes = ip_to_bytes(ip);
         let write_txn = self
             .db
             .begin_write()
             .map_err(|e| CacheError::Db(e.to_string()))?;
-        {
-            let mut htable = write_txn
-                .open_table(self.host_table)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let mut itable = write_txn
-                .open_table(self.ip_table)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-
-            // If this IP previously belonged to another host, clear the stale forward mapping.
-            let prev_host = itable
-                .get(ip_bytes.as_slice())
-                .map_err(|e| CacheError::Db(e.to_string()))?
-                .map(|g| g.value().to_string());
-            if let Some(old_host) = prev_host
-                && old_host != host
-            {
-                let _ = htable
-                    .remove(old_host.as_str())
-                    .map_err(|e| CacheError::Db(e.to_string()))?;
-            }
-
-            htable
-                .insert(host, ip_bytes.as_slice())
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            itable
-                .insert(ip_bytes.as_slice(), host)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-        }
+        self.write_lease(&write_txn, host, ip)?;
         write_txn
             .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))
+    }
+
+    fn write_lease(
+        &self,
+        txn: &WriteTransaction,
+        host: &str,
+        ip: IpAddr,
+    ) -> Result<(), CacheError> {
+        let ip = ip_to_bytes(ip);
+        let mut htable = txn
+            .open_table(self.host_table)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let mut itable = txn
+            .open_table(self.ip_table)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+
+        let previous_ip = htable
+            .get(host)
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .map(|g| g.value().to_vec());
+        if let Some(previous_ip) = previous_ip
+            && previous_ip != ip
+            && itable
+                .get(previous_ip.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?
+                .is_some_and(|entry| entry.value() == host)
+        {
+            itable
+                .remove(previous_ip.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        let previous_host = itable
+            .get(ip.as_slice())
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .map(|g| g.value().to_string());
+        if let Some(previous_host) = previous_host
+            && previous_host != host
+            && htable
+                .get(previous_host.as_str())
+                .map_err(|e| CacheError::Db(e.to_string()))?
+                .is_some_and(|entry| entry.value() == ip)
+        {
+            htable
+                .remove(previous_host.as_str())
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+
+        htable
+            .insert(host, ip.as_slice())
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        itable
+            .insert(ip.as_slice(), host)
             .map_err(|e| CacheError::Db(e.to_string()))?;
         Ok(())
     }
@@ -590,24 +645,182 @@ impl FakeIpStore<'_> {
             .db
             .begin_write()
             .map_err(|e| CacheError::Db(e.to_string()))?;
-        {
-            let mut htable = write_txn
-                .open_table(self.host_table)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let mut itable = write_txn
-                .open_table(self.ip_table)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            htable
-                .retain(|_, _| false)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            itable
-                .retain(|_, _| false)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-        }
+        self.clear_leases(&write_txn)?;
+        write_txn
+            .open_table(TABLE_FAKEIP_CURSOR)
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .remove(self.address_family)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
         write_txn
             .commit()
             .map_err(|e| CacheError::Db(e.to_string()))?;
         Ok(())
+    }
+
+    fn clear_leases(&self, txn: &WriteTransaction) -> Result<(), CacheError> {
+        txn.open_table(self.host_table)
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .retain(|_, _| false)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        txn.open_table(self.ip_table)
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .retain(|_, _| false)
+            .map_err(|e| CacheError::Db(e.to_string()))
+    }
+}
+
+#[derive(Debug)]
+struct PersistentFakeIp {
+    cache: Arc<CacheStore>,
+    ipv6: bool,
+}
+
+impl PersistentFakeIp {
+    fn store(&self) -> FakeIpStore<'_> {
+        if self.ipv6 {
+            self.cache.fakeip_v6()
+        } else {
+            self.cache.fakeip_v4()
+        }
+    }
+
+    fn active_range(
+        &self,
+        range: &Range<IpAddr>,
+    ) -> io::Result<RwLockReadGuard<'_, ActiveFakeIpRanges>> {
+        let ranges = self
+            .cache
+            .active_fakeip_ranges
+            .read()
+            .expect("FakeIP ranges lock");
+        if let Some(ranges) = ranges.as_ref()
+            && ranges[usize::from(self.ipv6)].as_ref() != Some(range)
+        {
+            return Err(io::Error::other("FakeIP range changed during query"));
+        }
+        Ok(ranges)
+    }
+}
+
+impl FakeIpLeaseStore for PersistentFakeIp {
+    fn allocate(&self, host: &str, range: Range<IpAddr>) -> io::Result<IpAddr> {
+        let _active_range = self.active_range(&range)?;
+        let store = self.store();
+        {
+            let txn = store.db.begin_read().map_err(io::Error::other)?;
+            let cursor = fakeip_cursor(
+                &txn.open_table(TABLE_FAKEIP_CURSOR)
+                    .map_err(io::Error::other)?,
+                store.address_family,
+            )?;
+            if cursor.is_none_or(|cursor| range.contains(&cursor))
+                && let Some(ip) = fakeip_by_host(
+                    &txn.open_table(store.host_table).map_err(io::Error::other)?,
+                    host,
+                )?
+                .filter(|ip| range.contains(ip))
+            {
+                return Ok(ip);
+            }
+        }
+
+        let txn = store.db.begin_write().map_err(io::Error::other)?;
+        let cursor = fakeip_cursor(
+            &txn.open_table(TABLE_FAKEIP_CURSOR)
+                .map_err(io::Error::other)?,
+            store.address_family,
+        )?;
+        let cursor = match cursor {
+            Some(ip) if !range.contains(&ip) => {
+                store.clear_leases(&txn).map_err(io::Error::other)?;
+                None
+            }
+            cursor => {
+                let leases = txn.open_table(store.host_table).map_err(io::Error::other)?;
+                if let Some(ip) = fakeip_by_host(&leases, host)?.filter(|ip| range.contains(ip)) {
+                    return Ok(ip);
+                }
+                if cursor.is_some() {
+                    cursor
+                } else {
+                    // Earlier cache databases could contain leases without a saved cursor.
+                    let table = txn.open_table(store.ip_table).map_err(io::Error::other)?;
+                    let start = ip_to_bytes(range.start);
+                    let end = ip_to_bytes(range.end);
+                    table
+                        .range(start.as_slice()..end.as_slice())
+                        .map_err(io::Error::other)?
+                        .next_back()
+                        .transpose()
+                        .map_err(io::Error::other)?
+                        .and_then(|(ip, _)| bytes_to_ip(ip.value()))
+                }
+            }
+        };
+        let next = cursor
+            .map(next_fakeip)
+            .filter(|ip| range.contains(ip))
+            .unwrap_or(range.start);
+        store
+            .write_lease(&txn, host, next)
+            .map_err(io::Error::other)?;
+        txn.open_table(TABLE_FAKEIP_CURSOR)
+            .map_err(io::Error::other)?
+            .insert(store.address_family, ip_to_bytes(next).as_slice())
+            .map_err(io::Error::other)?;
+        txn.commit().map_err(io::Error::other)?;
+        Ok(next)
+    }
+
+    fn lookup_ip(&self, ip: IpAddr, range: Range<IpAddr>) -> io::Result<Option<String>> {
+        let _active_range = self.active_range(&range)?;
+        let store = self.store();
+        let txn = store.db.begin_read().map_err(io::Error::other)?;
+        let cursor = fakeip_cursor(
+            &txn.open_table(TABLE_FAKEIP_CURSOR)
+                .map_err(io::Error::other)?,
+            store.address_family,
+        )?;
+        if !range.contains(&ip) || cursor.is_some_and(|cursor| !range.contains(&cursor)) {
+            return Ok(None);
+        }
+        let table = txn.open_table(store.ip_table).map_err(io::Error::other)?;
+        Ok(table
+            .get(ip_to_bytes(ip).as_slice())
+            .map_err(io::Error::other)?
+            .map(|entry| entry.value().to_string()))
+    }
+
+    fn flush(&self, range: Range<IpAddr>) -> io::Result<()> {
+        let _active_range = self.active_range(&range)?;
+        self.store().flush().map_err(io::Error::other)
+    }
+}
+
+fn fakeip_cursor(
+    table: &impl ReadableTable<u8, &'static [u8]>,
+    address_family: u8,
+) -> io::Result<Option<IpAddr>> {
+    Ok(table
+        .get(address_family)
+        .map_err(io::Error::other)?
+        .and_then(|value| bytes_to_ip(value.value())))
+}
+
+fn fakeip_by_host(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    host: &str,
+) -> io::Result<Option<IpAddr>> {
+    Ok(table
+        .get(host)
+        .map_err(io::Error::other)?
+        .and_then(|value| bytes_to_ip(value.value())))
+}
+
+fn next_fakeip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(ip) => Ipv4Addr::from_bits(ip.to_bits().saturating_add(1)).into(),
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits().saturating_add(1)).into(),
     }
 }
 
@@ -656,7 +869,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
+    use super::{Arc, CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
 
     fn unique_temp_db(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -799,5 +1012,30 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retired_fakeip_requests_cannot_replace_or_flush_the_active_range() {
+        let path = unique_temp_db("fakeip-range");
+        let store = Arc::new(CacheStore::open(&path).unwrap());
+        let old = "198.18.0.4".parse::<IpAddr>().unwrap().."198.18.0.7".parse().unwrap();
+        let current = "198.19.0.4".parse::<IpAddr>().unwrap().."198.19.0.7".parse().unwrap();
+        let pool = store.persistent_fakeip(false);
+        store.set_fakeip_ranges([Some(old.clone()), None]);
+        assert_eq!(pool.allocate("old.test", old.clone()).unwrap(), old.start);
+        store.set_fakeip_ranges([Some(current.clone()), None]);
+        assert_eq!(
+            pool.allocate("new.test", current.clone()).unwrap(),
+            current.start
+        );
+        assert!(pool.allocate("late.test", old.clone()).is_err());
+        assert!(pool.flush(old).is_err());
+        assert_eq!(
+            pool.lookup_ip(current.start, current).unwrap().as_deref(),
+            Some("new.test")
+        );
+        drop(pool);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 }

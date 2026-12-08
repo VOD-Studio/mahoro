@@ -78,8 +78,10 @@ def free_ports(count):
 
 
 @contextlib.contextmanager
-def daemon(binary, body, controller_port, mixed_port, fixtures=None):
-    with tempfile.TemporaryDirectory(prefix="mahoro-controller-") as home:
+def daemon(binary, body, controller_port, mixed_port, fixtures=None, *, home=None):
+    directory = (tempfile.TemporaryDirectory(prefix="mahoro-controller-")
+                 if home is None else contextlib.nullcontext(str(home)))
+    with directory as home:
         config = Path(home, "config.yaml")
         config.write_text(body)
         for relative, contents in (fixtures or {}).items():

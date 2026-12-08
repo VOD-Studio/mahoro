@@ -219,13 +219,22 @@ impl Tunnel {
         } else {
             DnsMode::Normal
         };
+        let fakeip_pool = |cidr, ipv6| {
+            let pool = match cache.as_ref() {
+                Some(cache) if raw.profile.store_fake_ip => {
+                    FakeIpPool::persistent(cidr, cache.persistent_fakeip(ipv6))
+                }
+                _ => FakeIpPool::new(cidr, 1000),
+            };
+            pool.map(Arc::new)
+        };
         let fakeip_v4 = if dns_mode == DnsMode::FakeIp {
             let cidr = if raw.dns.fake_ip_range.is_empty() {
                 DEFAULT_FAKEIP_RANGE_V4
             } else {
                 raw.dns.fake_ip_range.as_str()
             };
-            FakeIpPool::new(cidr, 1000).ok().map(Arc::new)
+            fakeip_pool(cidr, false).ok()
         } else {
             None
         };
@@ -245,7 +254,7 @@ impl Tunnel {
         }
 
         let fakeip_v6 = (dns_mode == DnsMode::FakeIp && !raw.dns.fake_ip_range6.is_empty())
-            .then(|| FakeIpPool::new(&raw.dns.fake_ip_range6, 1000).map(Arc::new))
+            .then(|| fakeip_pool(&raw.dns.fake_ip_range6, true))
             .transpose()
             .map_err(|error| error.to_string())?;
         let mut dns = ResolverConfig {
@@ -982,7 +991,7 @@ mod tests {
         });
 
         let fake_pool = Arc::new(FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 32).unwrap());
-        let fake_ip = fake_pool.lookup("blocked.example");
+        let fake_ip = fake_pool.lookup("blocked.example").unwrap();
 
         let resolver = Arc::new(DnsResolver::new(ResolverConfig {
             fakeip_v4: Some(fake_pool),

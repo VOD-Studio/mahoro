@@ -1,12 +1,13 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **45 / 187**。`dns.listen`、FakeIP UDP 回写、SOCKS/Mixed 跨入口 UDP 会话和 VMess UDP 已通过 mihomo 实机对照。复核参考源码后，包含旧版 `alterId` 和 HTTP/2 的 `transport/vmess/` 改回进行中。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **45 / 187**。FakeIP 现已支持配置重载和守护进程重启时恢复租约，并通过 mihomo 实机对照。复核参考源码后，包含旧版 `alterId` 和 HTTP/2 的 `transport/vmess/` 改回进行中。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
 - `dns.listen` 同时提供 UDP 和带长度帧的 TCP DNS。重载支持原地址换解析器、换端口和停用监听。
 - [实机对照](app-cases/dns-listener-parity.py) 覆盖 Hosts 本地地址及域名别名、NXDOMAIN、UDP 截断、EDNS、同一 TCP 连接的连续查询、IPv4/IPv6 FakeIP 和自定义 TTL。控制面 `/dns/query` 继续查询真实上游。DNS 监听器的原始应答缓存仍待迁移。
 - [FakeIP 重载实机对照](app-cases/fakeip-udp-parity.py) 验证同网段重载保留 IPv4/IPv6 租约和分配位置。切换网段后，已经查询过的域名保留原租约，新域名从新网段分配。新建和已建立的 UDP 会话均可继续使用已有租约，存量会话也可使用重载后首次分配的目标。
+- `profile.store-fake-ip: true` 将 IPv4/IPv6 租约的双向记录和分配位置在同一事务中写入 `mahoro-cache.redb`。实机验证重启后的反查转发、关闭存储时使用内存池、并发分配、网段更换、地址回绕及清空后重启。切换配置时，缓存拒绝旧网段的迟到写入。
 
 ## VMess UDP
 
@@ -83,7 +84,7 @@ python3 rust/app-cases/rule-provider-parity.py
 
 ## 验证
 
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**72/72**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**73/73**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **30.0% (6/20)**。独立二进制为 **14/20**。六个差异是四个 MRS 压缩字节用例、一个无效 YAML 报错文案和一个版本输出。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
@@ -98,7 +99,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步接通 `profile.store-fake-ip`，验证守护进程重启后恢复租约。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 下一步迁移完整 DNS 应答缓存，再接入 `redir-host` 反查选路。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

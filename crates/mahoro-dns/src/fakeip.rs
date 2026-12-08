@@ -4,8 +4,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
@@ -185,11 +187,25 @@ struct PoolState {
     lru_order: VecDeque<IpAddr>,
 }
 
-/// Thread-safe FakeIP address pool supporting IPv4 and IPv6 CIDRs with bounded LRU eviction.
+/// A persistent FakeIP store for one address family.
+pub trait FakeIpLeaseStore: fmt::Debug + Send + Sync {
+    /// Reuses an existing lease or commits both directions and the cursor atomically.
+    fn allocate(&self, host: &str, range: Range<IpAddr>) -> io::Result<IpAddr>;
+    fn lookup_ip(&self, ip: IpAddr, range: Range<IpAddr>) -> io::Result<Option<String>>;
+    fn flush(&self, range: Range<IpAddr>) -> io::Result<()>;
+}
+
+#[derive(Debug)]
+enum LeaseStorage {
+    Memory(Mutex<PoolState>),
+    Persistent(Arc<dyn FakeIpLeaseStore>),
+}
+
+/// Thread-safe FakeIP address pool supporting IPv4 and IPv6.
 #[derive(Debug)]
 pub struct FakeIpPool {
     bounds: CidrBounds,
-    state: Mutex<PoolState>,
+    storage: LeaseStorage,
 }
 
 impl FakeIpPool {
@@ -200,15 +216,31 @@ impl FakeIpPool {
         let cap = if max_entries == 0 { 1000 } else { max_entries };
         Ok(Self {
             bounds,
-            state: Mutex::new(PoolState {
+            storage: LeaseStorage::Memory(Mutex::new(PoolState {
                 offset: bounds.first - 1,
                 cycle: false,
                 max_entries: cap,
                 host_to_ip: HashMap::new(),
                 ip_to_host: HashMap::new(),
                 lru_order: VecDeque::new(),
-            }),
+            })),
         })
+    }
+
+    /// Uses the daemon's durable store for this address family.
+    pub fn persistent(cidr: &str, store: Arc<dyn FakeIpLeaseStore>) -> Result<Self, FakeIpError> {
+        Ok(Self {
+            bounds: CidrBounds::parse(cidr)?,
+            storage: LeaseStorage::Persistent(store),
+        })
+    }
+
+    pub(crate) fn is_persistent(&self) -> bool {
+        matches!(self.storage, LeaseStorage::Persistent(_))
+    }
+
+    pub(crate) fn allocation_range(&self) -> Range<IpAddr> {
+        self.bounds.to_ip(self.bounds.first)..self.bounds.to_ip(self.bounds.last)
     }
 
     /// Returns the gateway IP (`network + 1`, e.g. `198.18.0.1`).
@@ -230,13 +262,18 @@ impl FakeIpPool {
     }
 
     /// Allocates or retrieves the FakeIP assigned to `host` (case-insensitive per RFC 4343).
-    #[must_use]
-    pub fn lookup(&self, host: &str) -> IpAddr {
+    pub fn lookup(&self, host: &str) -> io::Result<IpAddr> {
         let key = host.trim_end_matches('.').to_ascii_lowercase();
-        let mut state = self.state.lock().expect("fakeip pool lock poisoned");
+        let state = match &self.storage {
+            LeaseStorage::Memory(state) => state,
+            LeaseStorage::Persistent(store) => {
+                return store.allocate(&key, self.allocation_range());
+            }
+        };
+        let mut state = state.lock().expect("fakeip pool lock poisoned");
 
         if let Some(&ip) = state.host_to_ip.get(&key) {
-            return ip;
+            return Ok(ip);
         }
 
         // Advance offset monotonically, wrapping to `first` before `last` (broadcast).
@@ -267,31 +304,52 @@ impl FakeIpPool {
         state.host_to_ip.insert(key.clone(), ip);
         state.ip_to_host.insert(ip, key);
         state.lru_order.push_back(ip);
-        ip
+        Ok(ip)
     }
 
     /// Reverse-looks up the domain name previously mapped to `ip`.
     #[must_use]
     pub fn look_back(&self, ip: IpAddr) -> Option<String> {
-        let state = self.state.lock().expect("fakeip pool lock poisoned");
-        state.ip_to_host.get(&ip).cloned()
+        match &self.storage {
+            LeaseStorage::Memory(state) => state
+                .lock()
+                .expect("fakeip pool lock poisoned")
+                .ip_to_host
+                .get(&ip)
+                .cloned(),
+            LeaseStorage::Persistent(store) => {
+                store.lookup_ip(ip, self.allocation_range()).ok().flatten()
+            }
+        }
     }
 
     /// Returns `true` if `ip` currently has an active lease in the pool.
     #[must_use]
     pub fn exist(&self, ip: IpAddr) -> bool {
-        let state = self.state.lock().expect("fakeip pool lock poisoned");
-        state.ip_to_host.contains_key(&ip)
+        match &self.storage {
+            LeaseStorage::Memory(state) => state
+                .lock()
+                .expect("fakeip pool lock poisoned")
+                .ip_to_host
+                .contains_key(&ip),
+            LeaseStorage::Persistent(store) => store
+                .lookup_ip(ip, self.allocation_range())
+                .is_ok_and(|host| host.is_some()),
+        }
     }
 
     /// Copies the old pool's leases and carries its cursor forward for the same range.
     pub(crate) fn inherit_leases(&self, previous: &Self) {
-        let previous_state = previous
-            .state
+        let (LeaseStorage::Memory(state), LeaseStorage::Memory(previous_state)) =
+            (&self.storage, &previous.storage)
+        else {
+            return;
+        };
+        let previous_state = previous_state
             .lock()
             .expect("fakeip pool lock poisoned")
             .clone();
-        let mut state = self.state.lock().expect("fakeip pool lock poisoned");
+        let mut state = state.lock().expect("fakeip pool lock poisoned");
         state.host_to_ip = previous_state.host_to_ip;
         state.ip_to_host = previous_state.ip_to_host;
         state.lru_order = previous_state.lru_order;
@@ -302,13 +360,18 @@ impl FakeIpPool {
     }
 
     /// Clears all leases and resets the allocation cursor (`POST /cache/fakeip/flush`).
-    pub fn flush(&self) {
-        let mut state = self.state.lock().expect("fakeip pool lock poisoned");
+    pub fn flush(&self) -> io::Result<()> {
+        let state = match &self.storage {
+            LeaseStorage::Memory(state) => state,
+            LeaseStorage::Persistent(store) => return store.flush(self.allocation_range()),
+        };
+        let mut state = state.lock().expect("fakeip pool lock poisoned");
         state.host_to_ip.clear();
         state.ip_to_host.clear();
         state.lru_order.clear();
         state.cycle = false;
         state.offset = self.bounds.first - 1;
+        Ok(())
     }
 }
 
@@ -330,25 +393,25 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(198, 18, 255, 255))
         );
 
-        let ip1 = pool.lookup("Example.COM");
+        let ip1 = pool.lookup("Example.COM").unwrap();
         assert_eq!(ip1, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4)));
-        assert_eq!(pool.lookup("example.com."), ip1);
+        assert_eq!(pool.lookup("example.com.").unwrap(), ip1);
         assert_eq!(pool.look_back(ip1).as_deref(), Some("example.com"));
         assert!(pool.contains(ip1));
 
-        let ip2 = pool.lookup("two.example");
+        let ip2 = pool.lookup("two.example").unwrap();
         assert_eq!(ip2, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)));
 
         // Cap is 2, so allocating a 3rd evicts `example.com`.
-        let ip3 = pool.lookup("three.example");
+        let ip3 = pool.lookup("three.example").unwrap();
         assert_eq!(ip3, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 6)));
         assert!(!pool.exist(ip1));
         assert!(pool.exist(ip2));
         assert!(pool.exist(ip3));
 
-        pool.flush();
+        pool.flush().unwrap();
         assert!(!pool.exist(ip3));
-        assert_eq!(pool.lookup("fresh.example"), ip1);
+        assert_eq!(pool.lookup("fresh.example").unwrap(), ip1);
 
         // IPv6 pool check
         let pool6 = FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V6, 16).unwrap();
@@ -356,7 +419,7 @@ mod tests {
             pool6.gateway(),
             IpAddr::V6("fc00::1".parse::<Ipv6Addr>().unwrap())
         );
-        let v6_first = pool6.lookup("v6.example");
+        let v6_first = pool6.lookup("v6.example").unwrap();
         assert_eq!(v6_first, IpAddr::V6("fc00::4".parse::<Ipv6Addr>().unwrap()));
         assert_eq!(pool6.look_back(v6_first).as_deref(), Some("v6.example"));
     }

@@ -423,6 +423,14 @@ impl Executor {
                 BoundListener::bind(key).map_err(|err| format!("listen {key}: {err}"))?;
             pending.push((key, listener));
         }
+        cache.set_fakeip_ranges(
+            sender
+                .borrow()
+                .running
+                .tunnel
+                .resolver()
+                .persistent_fakeip_ranges(),
+        );
         let udp_sessions = SocksUdpSessions::default();
         let listeners = pending
             .into_iter()
@@ -583,6 +591,8 @@ impl Executor {
                 .tunnel
                 .resolver()
                 .inherit_fakeip_leases(self.live.borrow().running.tunnel.resolver());
+            self.cache
+                .set_fakeip_ranges(live.running.tunnel.resolver().persistent_fakeip_ranges());
         } else {
             live.running
                 .tunnel

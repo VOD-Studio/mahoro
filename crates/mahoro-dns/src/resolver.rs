@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -361,12 +363,12 @@ impl DnsResolver {
         {
             let mut ips = Vec::new();
             if let Some(pool4) = &self.config.fakeip_v4 {
-                ips.push(pool4.lookup(&lowered));
+                ips.push(Self::fakeip_address(pool4, &lowered).await?);
             }
             if self.ipv6.load(Ordering::Relaxed)
                 && let Some(pool6) = &self.config.fakeip_v6
             {
-                ips.push(pool6.lookup(&lowered));
+                ips.push(Self::fakeip_address(pool6, &lowered).await?);
             }
             if !ips.is_empty() {
                 return Ok(ResolveResult {
@@ -537,11 +539,14 @@ impl DnsResolver {
                 }
                 _ => return self.exchange_for_service(req).await,
             };
-            let ips: Vec<_> = pool.map(|pool| pool.lookup(&domain)).into_iter().collect();
+            let ip = match pool {
+                Some(pool) => Some(Self::fakeip_address(pool, &domain).await?),
+                None => None,
+            };
             return Ok(build_ip_response(
                 req,
                 question,
-                &ips,
+                ip.as_slice(),
                 self.config.fakeip_ttl,
             ));
         }
@@ -558,6 +563,17 @@ impl DnsResolver {
         response.metadata.authoritative = true;
         response.queries.clone_from(&req.queries);
         Ok(response)
+    }
+
+    async fn fakeip_address(pool: &Arc<FakeIpPool>, domain: &str) -> io::Result<IpAddr> {
+        if pool.is_persistent() {
+            let pool = pool.clone();
+            let domain = domain.to_owned();
+            return tokio::task::spawn_blocking(move || pool.lookup(&domain))
+                .await
+                .map_err(io::Error::other)?;
+        }
+        pool.lookup(domain)
     }
 
     /// Forwards a DNS control-plane query to the configured resolver, bypassing FakeIP.
@@ -608,13 +624,18 @@ impl DnsResolver {
     }
 
     /// Clears all FakeIP leases (`POST /cache/fakeip/flush`).
-    pub fn flush_fakeip(&self) {
-        if let Some(pool) = &self.config.fakeip_v4 {
-            pool.flush();
-        }
-        if let Some(pool) = &self.config.fakeip_v6 {
-            pool.flush();
-        }
+    pub fn flush_fakeip(&self) -> io::Result<()> {
+        let v4 = self
+            .config
+            .fakeip_v4
+            .as_ref()
+            .map_or(Ok(()), |pool| pool.flush());
+        let v6 = self
+            .config
+            .fakeip_v6
+            .as_ref()
+            .map_or(Ok(()), |pool| pool.flush());
+        v4.and(v6)
     }
 
     /// Retains FakeIP leases when the DNS configuration is replaced.
@@ -627,6 +648,19 @@ impl DnsResolver {
                 current.inherit_leases(old);
             }
         }
+    }
+
+    /// Returns the active persistent allocation range for IPv4 and IPv6, respectively.
+    #[must_use]
+    pub fn persistent_fakeip_ranges(&self) -> [Option<Range<IpAddr>>; 2] {
+        [
+            self.config.fakeip_v4.as_ref(),
+            self.config.fakeip_v6.as_ref(),
+        ]
+        .map(|pool| {
+            pool.filter(|pool| pool.is_persistent())
+                .map(|pool| pool.allocation_range())
+        })
     }
 
     fn select_nameservers(&self, domain: &str) -> Vec<NameServer> {
