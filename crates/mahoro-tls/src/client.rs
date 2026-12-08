@@ -90,10 +90,16 @@ impl fmt::Debug for TlsClient {
 impl TlsClient {
     /// Builds a new [`TlsClient`] from [`TlsClientOptions`].
     pub fn new(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
-        Ok(Self {
-            connector: TokioTlsConnector::from(Arc::new(Self::rustls_config(opts, None)?)),
-            default_server_name: opts.server_name.clone(),
-        })
+        let config = Self::rustls_config(opts, None)?;
+        Ok(Self::from_rustls_config(config, opts.server_name.clone()))
+    }
+
+    /// Wraps an already configured rustls client with its optional SNI override.
+    pub fn from_rustls_config(config: ClientConfig, default_server_name: Option<String>) -> Self {
+        Self {
+            connector: TokioTlsConnector::from(Arc::new(config)),
+            default_server_name,
+        }
     }
 
     /// Builds a shared TLS configuration, optionally verifying against a name distinct from SNI.

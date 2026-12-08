@@ -23,7 +23,7 @@ use crate::quic_socket::{QuicTarget, retry_connection};
 use crate::resolver::DnsError;
 
 #[derive(Default)]
-pub(crate) struct Doh3Pool(Mutex<HashMap<QuicTarget, Arc<Doh3Client>>>);
+pub(crate) struct Doh3Pool(Mutex<HashMap<(QuicTarget, bool), Arc<Doh3Client>>>);
 
 impl fmt::Debug for Doh3Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -32,34 +32,20 @@ impl fmt::Debug for Doh3Pool {
 }
 
 impl Doh3Pool {
-    pub async fn exchange<F>(
+    pub fn client(
         &self,
         target: QuicTarget,
         tls: &TlsClientOptions,
-        timeout: Duration,
-        path: &str,
-        query: &[u8],
-        open: impl Fn() -> F,
-    ) -> Result<Message, DnsError>
-    where
-        F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>> + Send,
-    {
-        let (uri, id) = query_uri(&target, path, query)?;
-        let client = {
-            let mut clients = self.0.lock().expect("DoH3 client pool lock");
-            if let Some(client) = clients.get(&target) {
-                client.clone()
-            } else {
-                let client = Arc::new(Doh3Client::new(&target, tls)?);
-                clients.insert(target, client.clone());
-                client
-            }
-        };
-        let mut response = tokio::time::timeout(timeout, client.exchange(uri, &open))
-            .await
-            .map_err(|_| doh3_error("query timed out"))??;
-        response.metadata.id = id;
-        Ok(response)
+        prefer_h3: bool,
+    ) -> Result<Arc<Doh3Client>, DnsError> {
+        let mut clients = self.0.lock().expect("DoH3 client pool lock");
+        let key = (target, prefer_h3);
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(Doh3Client::new(&key.0, tls)?);
+        clients.insert(key, client.clone());
+        Ok(client)
     }
 }
 
@@ -86,10 +72,12 @@ fn query_uri(target: &QuicTarget, path: &str, query: &[u8]) -> Result<(Uri, u16)
     Ok((uri, id))
 }
 
-struct Doh3Client {
+pub(crate) struct Doh3Client {
     config: ClientConfig,
     server_name: String,
     session: tokio::sync::Mutex<Option<Doh3Session>>,
+    target: QuicTarget,
+    prefer_h3: tokio::sync::Mutex<Option<bool>>,
 }
 
 struct Doh3Session {
@@ -111,10 +99,54 @@ impl Doh3Client {
             config: target.client_config("h3", tls, quinn::TransportConfig::default())?,
             server_name: target.server_name(tls).to_owned(),
             session: tokio::sync::Mutex::new(None),
+            target: target.clone(),
+            prefer_h3: tokio::sync::Mutex::new(None),
         })
     }
 
-    async fn exchange<F>(&self, uri: Uri, open: &impl Fn() -> F) -> Result<Message, DnsError>
+    pub async fn exchange<F>(
+        &self,
+        timeout: Duration,
+        path: &str,
+        query: &[u8],
+        open: impl Fn() -> F,
+    ) -> Result<Message, DnsError>
+    where
+        F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
+    {
+        let (uri, id) = query_uri(&self.target, path, query)?;
+        let mut response = tokio::time::timeout(timeout, self.exchange_uri(uri, &open))
+            .await
+            .map_err(|_| doh3_error("query timed out"))??;
+        response.metadata.id = id;
+        Ok(response)
+    }
+
+    pub async fn prefer_http3<F>(
+        &self,
+        open: &impl Fn() -> F,
+        tcp_probe: impl Future<Output = Result<(), DnsError>>,
+    ) -> bool
+    where
+        F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
+    {
+        let mut preferred = self.prefer_h3.lock().await;
+        if let Some(preference) = *preferred {
+            return preference;
+        }
+        let preference = tokio::select! {
+            quic = self.sender(open) => quic.is_ok(),
+            tls = tcp_probe => tls.is_err(),
+        };
+        *preferred = Some(preference);
+        preference
+    }
+
+    pub async fn reset_preference(&self) {
+        *self.prefer_h3.lock().await = None;
+    }
+
+    async fn exchange_uri<F>(&self, uri: Uri, open: &impl Fn() -> F) -> Result<Message, DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {

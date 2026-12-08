@@ -173,10 +173,17 @@ func main() {
 		serveHTTP3(cert, os.Args[3])
 		return
 	}
-	listener, err := quic.ListenAddr(os.Args[3], &tls.Config{
+	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{"doq"},
-	}, nil)
+	}
+	if len(os.Args) == 5 && os.Args[4] == "slow-doq" {
+		tlsConfig.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			time.Sleep(150 * time.Millisecond)
+			return nil, nil
+		}
+	}
+	listener, err := quic.ListenAddr(os.Args[3], tlsConfig, nil)
 	if err != nil {
 		panic(err)
 	}

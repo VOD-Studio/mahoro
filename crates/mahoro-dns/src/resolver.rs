@@ -386,6 +386,7 @@ pub struct ResolverConfig {
     pub ipv6: bool,
     /// Global IPv6 setting for locating upstream servers.
     pub bootstrap_ipv6: bool,
+    pub prefer_h3: bool,
     pub tcp_concurrent: bool,
     pub nameservers: Vec<NameServer>,
     pub fallback: Arc<DnsFallback>,
@@ -410,6 +411,7 @@ impl Default for ResolverConfig {
             mode: DnsMode::Normal,
             ipv6: false,
             bootstrap_ipv6: false,
+            prefer_h3: false,
             tcp_concurrent: false,
             nameservers: Vec::new(),
             fallback: Arc::default(),
@@ -463,6 +465,7 @@ impl DnsResolver {
         let bootstrap = Arc::new(BootstrapResolver {
             servers: std::mem::take(&mut config.default_nameservers),
             ipv6: AtomicBool::new(config.bootstrap_ipv6),
+            prefer_h3: config.prefer_h3,
             doq: DoqPool::default(),
             doh3: Doh3Pool::default(),
             cache: Arc::new(WireCache::new(
@@ -1352,6 +1355,7 @@ async fn bootstrap_lookup(
 struct BootstrapResolver {
     servers: Vec<NameServer>,
     ipv6: AtomicBool,
+    prefer_h3: bool,
     cache: Arc<WireCache>,
     doq: DoqPool,
     doh3: Doh3Pool,
@@ -1440,7 +1444,8 @@ async fn exchange_upstream(
         && matches!(
             server.protocol,
             NameServerProtocol::Tcp | NameServerProtocol::Tls | NameServerProtocol::Https
-        );
+        )
+        && !(server.protocol == NameServerProtocol::Https && options.bootstrap.prefer_h3);
     if defer_hostname {
         return exchange_upstream_at(server, query, options, server.socket_addr().as_slice()).await;
     }
@@ -1472,8 +1477,19 @@ async fn exchange_upstream_at(
         NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
         NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, &options.tls).await,
         NameServerProtocol::Https => {
+            if options.bootstrap.prefer_h3 {
+                return exchange_preferred_doh(server, &upstream, options, query).await;
+            }
             let path = server.path.as_deref().unwrap_or("/dns-query");
-            exchange_doh(&upstream, path, query, timeout, &options.tls).await
+            exchange_doh(
+                &upstream,
+                path,
+                query,
+                timeout,
+                &options.tls,
+                &server.quic_security,
+            )
+            .await
         }
         NameServerProtocol::Quic | NameServerProtocol::Http3 => {
             exchange_quic_dns(server, query, options, || {
@@ -1496,35 +1512,15 @@ async fn exchange_quic_dns<F>(
 where
     F: Future<Output = Result<SocketAddr, DnsError>> + Send,
 {
-    let target = QuicTarget {
-        host: server.host.clone(),
-        port: server.port,
-        security: server.quic_security.clone(),
-        route: server.tag.clone(),
-    };
-    let open = || async {
-        let addr = resolve().await?;
-        if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed) {
-            return Err(DnsError::ResolveFailed(
-                "QUIC DNS upstream requires IPv6".into(),
-            ));
-        }
-        if let Some(route) = &server.tag {
-            let router = options.router.as_ref().ok_or_else(|| {
-                DnsError::ResolveFailed(format!("QUIC DNS route {route} has no router"))
-            })?;
-            let socket = router.connect_datagram(route, &server.host, addr).await?;
-            let peer = socket.peer();
-            return Ok((routed_endpoint(socket)?, peer));
-        }
-        Ok((direct_endpoint(&options.dialer, addr)?, addr))
-    };
+    let target = quic_target(server);
+    let open = || async { open_quic_dns(server, options, resolve().await?).await };
     if server.protocol == NameServerProtocol::Http3 {
         let path = server.path.as_deref().unwrap_or("/dns-query");
         return options
             .bootstrap
             .doh3
-            .exchange(target, &options.tls, options.timeout, path, query, open)
+            .client(target, &options.tls, false)?
+            .exchange(options.timeout, path, query, open)
             .await;
     }
     options
@@ -1532,6 +1528,107 @@ where
         .doq
         .exchange(target, &options.tls, options.timeout, query, open)
         .await
+}
+
+fn quic_target(server: &NameServer) -> QuicTarget {
+    QuicTarget {
+        host: server.host.clone(),
+        port: server.port,
+        security: server.quic_security.clone(),
+        route: server.tag.clone(),
+    }
+}
+
+async fn open_quic_dns(
+    server: &NameServer,
+    options: &UpstreamOptions,
+    addr: SocketAddr,
+) -> Result<(quinn::Endpoint, SocketAddr), DnsError> {
+    if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed) {
+        return Err(DnsError::ResolveFailed(
+            "QUIC DNS upstream requires IPv6".into(),
+        ));
+    }
+    if let Some(route) = &server.tag {
+        let router = options.router.as_ref().ok_or_else(|| {
+            DnsError::ResolveFailed(format!("QUIC DNS route {route} has no router"))
+        })?;
+        let socket = router.connect_datagram(route, &server.host, addr).await?;
+        let peer = socket.peer();
+        return Ok((routed_endpoint(socket)?, peer));
+    }
+    Ok((direct_endpoint(&options.dialer, addr)?, addr))
+}
+
+async fn exchange_preferred_doh(
+    server: &NameServer,
+    upstream: &UpstreamDial<'_>,
+    options: &UpstreamOptions,
+    query: &[u8],
+) -> Result<Message, DnsError> {
+    let addr = upstream.resolved_addr()?;
+    let path = server.path.as_deref().unwrap_or("/dns-query");
+    let timeout = options.timeout;
+    let client = options
+        .bootstrap
+        .doh3
+        .client(quic_target(server), &options.tls, true)?;
+    let open = || open_quic_dns(server, options, addr);
+    let exchange = async {
+        let probe = probe_doh_tls(upstream, &options.tls, &server.quic_security);
+        if client.prefer_http3(&open, probe).await {
+            client.exchange(timeout, path, query, open).await
+        } else {
+            exchange_doh(
+                upstream,
+                path,
+                query,
+                timeout,
+                &options.tls,
+                &server.quic_security,
+            )
+            .await
+        }
+    };
+    let response = tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| DnsError::ResolveFailed("DoH query timed out".into()))?;
+    if response.is_err() {
+        client.reset_preference().await;
+    }
+    response
+}
+
+async fn probe_doh_tls(
+    upstream: &UpstreamDial<'_>,
+    base_tls: &TlsClientOptions,
+    security: &QuicSecurity,
+) -> Result<(), DnsError> {
+    let tcp = upstream.connect().await?;
+    // The reference probe sends no SNI and omits certificate verification callbacks.
+    // With default verification, a TLS probe without a verification name fails.
+    if !security.skip_cert_verify
+        && security.certificate_name.is_none()
+        && !base_tls.skip_cert_verify
+    {
+        return Err(DnsError::ResolveFailed(
+            "DoH TLS probe has no verification name".into(),
+        ));
+    }
+    let mut opts = base_tls.clone();
+    opts.fingerprint = None;
+    opts.skip_cert_verify = true;
+    opts.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
+    let mut config = TlsClient::rustls_config(&opts, None)
+        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
+    config.enable_sni = false;
+    let client = TlsClient::from_rustls_config(config, None);
+    let mut tls = client
+        .connect(tcp, upstream.host)
+        .await
+        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
+    let _ = tls.shutdown().await;
+    Ok(())
 }
 
 async fn exchange_system(
@@ -1603,11 +1700,14 @@ async fn exchange_doh(
     query: &[u8],
     timeout: Duration,
     base_tls_opts: &TlsClientOptions,
+    security: &QuicSecurity,
 ) -> Result<Message, DnsError> {
     let mut tls_opts = base_tls_opts.clone();
     tls_opts.alpn = vec!["http/1.1".to_string()];
-    let tls_client =
-        TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+    tls_opts.skip_cert_verify |= security.skip_cert_verify;
+    let config = TlsClient::rustls_config(&tls_opts, security.certificate_name.as_deref())
+        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
+    let tls_client = TlsClient::from_rustls_config(config, tls_opts.server_name);
     let host = upstream.host;
     let authority = if host.contains(':') {
         format!("[{host}]")
