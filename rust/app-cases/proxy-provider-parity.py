@@ -28,7 +28,8 @@ LOOPBACK = controller["LOOPBACK"]
 
 
 class SocksRelay(socketserver.StreamRequestHandler):
-    health_delay = 0
+    # Mihomo rounds latency down to whole milliseconds and ignores zero for URLTest selection.
+    health_delay = 0.01
     health_status = b"204 No Content"
 
     def read_greeting(self):
@@ -537,6 +538,15 @@ rules:
   - "MATCH,REJECT"
 """
         with daemon(binary, config, ctl, mixed):
+            # The reference caches its selection, so read the group after every startup probe finishes.
+            wait_until(
+                lambda: request(ctl, "GET", "/providers/proxies/measured")[2]["proxies"],
+                lambda proxies: len(proxies) == 3 and all(
+                    proxy["extra"].get(url, {}).get("history") for proxy in proxies
+                ),
+                "the provider did not finish startup probes",
+            )
+
             def selected(group, name):
                 status, headers, proxy = wait_until(
                     lambda: request(ctl, "GET", f"/proxies/{group}"),
