@@ -3,10 +3,13 @@
 use std::io;
 use std::net::SocketAddr;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
-use crate::socks5::SocksAddr;
+use crate::{
+    packet_stream::{PacketFrame, PacketReader},
+    socks5::SocksAddr,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum UotVersion {
@@ -27,13 +30,8 @@ impl UotVersion {
 
 pub struct UotClient<IO> {
     version: UotVersion,
-    reader: Mutex<UotReader<IO>>,
+    reader: Mutex<PacketReader<ReadHalf<IO>>>,
     writer: Mutex<WriteHalf<IO>>,
-}
-
-struct UotReader<IO> {
-    stream: ReadHalf<IO>,
-    buffer: Vec<u8>,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
@@ -51,10 +49,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
             version,
-            reader: Mutex::new(UotReader {
-                stream: reader,
-                buffer: Vec::with_capacity(4096),
-            }),
+            reader: Mutex::new(PacketReader::new(reader)),
             writer: Mutex::new(writer),
         })
     }
@@ -83,35 +78,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
     }
 
     pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut reader = self.reader.lock().await;
-        let UotReader { stream, buffer } = &mut *reader;
-        loop {
-            if let Some((source, payload, frame_len)) = decode(buffer)? {
-                let size = payload.len();
-                output
-                    .get_mut(..size)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "UDP-over-TCP read buffer too small",
-                        )
-                    })?
-                    .copy_from_slice(payload);
-                buffer.drain(..frame_len);
-                return Ok((size, source));
-            }
-            // Preserve incomplete frames if the tunnel cancels a pending receive.
-            if stream.read_buf(buffer).await? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "UDP-over-TCP stream closed",
-                ));
-            }
-        }
+        self.reader.lock().await.receive(output, decode).await
     }
 }
 
-fn decode(buffer: &[u8]) -> io::Result<Option<(SocketAddr, &[u8], usize)>> {
+fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
     let Some(&family) = buffer.first() else {
         return Ok(None);
     };
@@ -139,11 +110,17 @@ fn decode(buffer: &[u8]) -> io::Result<Option<(SocketAddr, &[u8], usize)>> {
     address[0] = atyp;
     let (source, _) = SocksAddr::decode_slice(&address[..address_len])?;
     let source = source.to_socket_addr().expect("UDP-over-TCP IP source");
-    Ok(Some((source, payload, frame_len)))
+    Ok(Some(PacketFrame {
+        source,
+        payload,
+        frame_len,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
 
     #[tokio::test]

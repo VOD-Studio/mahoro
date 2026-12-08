@@ -18,7 +18,9 @@ use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
     encode_udp_packet,
 };
-use mahoro_transport::trojan::{self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN};
+use mahoro_transport::trojan::{
+    self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
+};
 use mahoro_transport::uot::{UotClient, UotVersion};
 use mahoro_transport::vless::{CMD_TCP as VLESS_CMD_TCP, VlessAddons, VlessStream};
 use mahoro_transport::vmess::{CMD_TCP as VMESS_CMD_TCP, VmessSecurity, VmessStream};
@@ -977,6 +979,27 @@ impl TrojanAdapter {
             delays: DelayStore::new(),
         }
     }
+
+    async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        dial_server_stream(&self.server, self.port, Some(&self.tls), &self.network, ctx).await
+    }
+}
+
+impl DatagramSocket for TrojanUdp<BoxedStream> {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(TrojanUdp::send_to(self, payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(TrojanUdp::recv_from(self, buffer))
+    }
 }
 
 impl ProxyAdapter for TrojanAdapter {
@@ -995,12 +1018,28 @@ impl ProxyAdapter for TrojanAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let mut stream =
-                dial_server_stream(&self.server, self.port, Some(&self.tls), &self.network, ctx)
-                    .await?;
+            let mut stream = self.connect_stream(ctx).await?;
             let target = metadata_to_socks_addr(metadata)?;
             trojan::write_header(&mut stream, &self.hex_key, TROJAN_CMD_TCP, &target).await?;
             Ok(stream)
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        _target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            let target = metadata_to_socks_addr(metadata)?;
+            let stream = self.connect_stream(ctx).await?;
+            let socket = TrojanUdp::connect(stream, &self.hex_key, &target).await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(socket),
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: self.server.clone(),
+            })
         })
     }
     fn record_delay(&self, delay_ms: u16) {
@@ -1430,8 +1469,15 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         "trojan" => {
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("trojan proxy `{name}` missing `password`"))?;
-            let tls = parse_tls_opts(map, &server);
+            let mut tls = parse_tls_opts(map, &server);
             let network = parse_stream_network(map, &server);
+            if !map.contains_key("alpn") {
+                let alpn = match network {
+                    StreamNetwork::Tcp => trojan::DEFAULT_ALPN,
+                    StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_) => trojan::DEFAULT_WS_ALPN,
+                };
+                tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
+            }
             Arc::new(TrojanAdapter::new(
                 name, server, port, &password, tls, network, udp,
             ))

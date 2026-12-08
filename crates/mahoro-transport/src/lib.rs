@@ -1,5 +1,6 @@
 //! Stream/packet transports, multiplexers, QUIC/congestion control, and obfuscation layers.
 
+mod packet_stream;
 pub mod shadowsocks;
 pub mod socks4;
 pub mod socks5;

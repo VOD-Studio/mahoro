@@ -1,6 +1,10 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。已接通三种传统 Shadowsocks AEAD 和三种 Shadowsocks 2022 方法的 TCP/UDP 出站，以及 UDP-over-TCP v1/v2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **46 / 187**。Trojan UDP 已接入 TLS、WebSocket、HTTPUpgrade 和 SOCKS5 上游。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## Trojan UDP
+
+- [实机对照](app-cases/trojan-udp-parity.py) **5/5**，覆盖三种传输、SOCKS5 `dialer-proxy`、错误密码拒绝、IPv6、空数据报、8192 字节分片、连接计数和关闭。Trojan 与 Shadowsocks UDP-over-TCP 共用可保留半帧的流读取器。
 
 ## Shadowsocks
 
@@ -76,7 +80,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步接入 Trojan UDP 出站，随后推进其他 UDP 协议、跨入站的会话复用和 FakeIP 数据报回写。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 下一步接入 VLESS UDP，随后推进其他 UDP 协议、跨入站的会话复用和 FakeIP 数据报回写。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

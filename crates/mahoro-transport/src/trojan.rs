@@ -3,10 +3,13 @@
 //! Ported from `reference/mihomo/transport/trojan/trojan.go`.
 
 use std::io;
+use std::net::SocketAddr;
 
 use sha2::{Digest, Sha224};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::Mutex;
 
+use crate::packet_stream::{PacketFrame, PacketReader};
 use crate::socks5::SocksAddr;
 
 /// Maximum single Trojan UDP packet payload length (matches `maxLength = 8192`).
@@ -111,24 +114,95 @@ pub async fn read_udp_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(Soc
     let addr = SocksAddr::read_async(r).await?;
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr).await?;
-    let len = usize::from(u16::from_be_bytes([hdr[0], hdr[1]]));
+    let len = udp_payload_length(&hdr)?;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        r.read_exact(&mut payload).await?;
+    }
+    Ok((addr, payload))
+}
+
+fn udp_payload_length(header: &[u8; 4]) -> io::Result<usize> {
+    let len = usize::from(u16::from_be_bytes([header[0], header[1]]));
     if len > MAX_PACKET_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Trojan UDP packet length {len} exceeds {MAX_PACKET_LEN}"),
         ));
     }
-    if &hdr[2..4] != CRLF {
+    if &header[2..4] != CRLF {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing CRLF in Trojan UDP packet",
         ));
     }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        r.read_exact(&mut payload).await?;
+    Ok(len)
+}
+
+fn decode_udp_packet(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
+    let (source, addr_len) = match SocksAddr::decode_slice(buffer) {
+        Ok(addr) => addr,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Some(header) = buffer[addr_len..].first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let header_len = addr_len + header.len();
+    let frame_len = header_len + udp_payload_length(header)?;
+    let Some(payload) = buffer.get(header_len..frame_len) else {
+        return Ok(None);
+    };
+    let source = source.to_socket_addr().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Trojan UDP source address",
+        )
+    })?;
+    let source = SocketAddr::new(source.ip().to_canonical(), source.port());
+    Ok(Some(PacketFrame {
+        source,
+        payload,
+        frame_len,
+    }))
+}
+
+/// A Trojan UDP association carried over an authenticated stream.
+pub struct TrojanUdp<IO> {
+    reader: Mutex<PacketReader<ReadHalf<IO>>>,
+    writer: Mutex<WriteHalf<IO>>,
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> TrojanUdp<IO> {
+    pub async fn connect(
+        mut stream: IO,
+        hex_key: &[u8; KEY_LEN],
+        target: &SocksAddr,
+    ) -> io::Result<Self> {
+        write_header(&mut stream, hex_key, CMD_UDP, target).await?;
+        stream.flush().await?;
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(Self {
+            reader: Mutex::new(PacketReader::new(reader)),
+            writer: Mutex::new(writer),
+        })
     }
-    Ok((addr, payload))
+
+    pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let mut writer = self.writer.lock().await;
+        let size =
+            write_udp_packet(&mut *writer, &SocksAddr::from_socket_addr(target), payload).await?;
+        writer.flush().await?;
+        Ok(size)
+    }
+
+    pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.reader
+            .lock()
+            .await
+            .receive(output, decode_udp_packet)
+            .await
+    }
 }
 
 #[cfg(test)]
