@@ -109,7 +109,7 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
             Ok(())
         }
         Err(error) => {
-            log_line("error", &error);
+            log_config_test_failure(&error);
             if matches!(settings.source, ConfigSource::Bytes(_)) {
                 println!("configuration test failed");
             } else {
@@ -139,7 +139,13 @@ fn info(message: &str) {
 
 fn log_line(level: &str, message: &str) {
     let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    println!("time=\"{now}\" level={level} msg={message:?}");
+    let message = mahoro_core::config::quote_diagnostic(message);
+    println!("time=\"{now}\" level={level} msg={message}");
+}
+
+/// Prints the error log for a failed configuration test.
+pub fn log_config_test_failure(message: &str) {
+    log_line("error", &mahoro_core::config::format_diagnostic(message));
 }
 
 fn collect_feature_tags() -> Vec<&'static str> {

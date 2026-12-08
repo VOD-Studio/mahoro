@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 from functools import partial
+import json
 from pathlib import Path
 import runpy
 import socket
@@ -43,6 +44,50 @@ def expect_route(ctl, stream, network, name, port, chains, rule=None, *, forced_
     assert state["chains"] == chains, state
     if rule is not None:
         assert (state["rule"], state["rulePayload"]) == rule, state
+
+
+def check_listen_addresses(check, home, ctl, base):
+    def config(address):
+        listener = {
+            "type": "tunnel", "name": "Address", "network": [],
+            "target": "127.0.0.1:1", "listen": address,
+        }
+        return base + f"\nlisteners: {json.dumps([listener], ensure_ascii=False)}\n"
+
+    for address in ("127.0.0.1", "::", "::1%lo", "::ffff:192.0.2.1"):
+        check(home, config(address))
+    for address, diagnostic in (
+        ("localhost", "unable to parse IP"),
+        ("%lo", "missing IPv6 address"),
+        ("127.0.0", "IPv4 address too short"),
+        ("127.0.0.1.2", "IPv4 address too long"),
+        ("127.0.0.999", "IPv4 field has value >255"),
+        ("127.0.00.1", "IPv4 field has octet with leading zero"),
+        ("127..0.1", 'IPv4 field must have at least one digit (at ".0.1")'),
+        ("127.0.0.猫", 'unexpected character (at "猫")'),
+        ("::g", 'each colon-separated field must have at least one digit (at "g")'),
+        ("::12345", 'each group must have 4 or less digits (at "12345")'),
+        ("1:2", "address string too short"),
+        ("::1:", 'colon must be followed by more characters (at ":")'),
+        ("::1::2", 'multiple :: in address (at ":2")'),
+        ("::1+2", 'unexpected character, want colon (at "+2")'),
+        ("::f\u0301", 'unexpected character, want colon (at "\u0301")'),
+        ("::1%", "zone must be a non-empty string"),
+        ("1:2:3:4:5:6:7:8:9", 'trailing garbage after address (at "9")'),
+        ("1:2:3:4:5:6:7::8", "the :: must expand to at least one field of zeros"),
+        ("1:192.0.2.1", 'embedded IPv4 address must replace the final 2 fields of the address (at "192.0.2.1")'),
+        ("::1:2:3:4:5:6:7:192.0.2.1", 'too many hex fields to fit an embedded IPv4 at the end of the address (at "192.0.2.1")'),
+        ("::ffff:192.0.2.999%lo", "IPv4 field has value >255"),
+        ("127.0.0.\t", 'unexpected character (at "\\t")'),
+    ):
+        quoted = json.dumps(address, ensure_ascii=False)
+        message = f"listener 0: ParseAddr({quoted}): {diagnostic}"
+        invalid = config(address)
+        # CLI displays the formatted log while PUT returns the original diagnostic.
+        log_message = message.replace("%lo", "%!l(MISSING)o").replace('%"', '%!"(MISSING)')
+        check(home, invalid, json.dumps(log_message, ensure_ascii=False)[1:-1])
+        response = request(ctl, "PUT", "/configs", {"payload": invalid})
+        assert response[0] == 400 and response[2] == {"message": message}, response
 
 
 def exercise(binary, tcp, udp, env=None):
@@ -150,6 +195,7 @@ listeners:
             (f"[{loose.replace('Loose', 'Loose, listen: localhost')}]", "unable to parse IP"),
         ):
             check(home, base + f"\nlisteners: {listeners}\n", expected)
+        check_listen_addresses(check, home, ctl, base)
 
         cycle = base.replace("IN-NAME,Sub,DIRECT", "SUB-RULE,(NETWORK,TCP),selected")
         check(home, cycle, "sub-rule error: circular references")

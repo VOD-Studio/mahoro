@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -20,6 +19,11 @@ use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{RuleError, RuleRef};
 use serde::Deserialize;
+
+mod diagnostic;
+mod listen_address;
+
+pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 
 /// Built-in proxy adapter names always available in mihomo configs.
 const BUILTIN_ADAPTERS: &[&str] = &[
@@ -297,19 +301,7 @@ impl NamedTunnelConfig {
         if listen.is_empty() {
             listen = "0.0.0.0".to_owned();
         }
-        let valid_ip = listen.parse::<IpAddr>().is_ok()
-            || listen
-                .split_once('%')
-                .is_some_and(|(ip, zone)| !zone.is_empty() && ip.parse::<Ipv6Addr>().is_ok());
-        if !valid_ip {
-            let message = format!("ParseAddr({listen:?}): unable to parse IP");
-            if listen.contains([':', '.']) {
-                return Err(ConfigError::Validation(format!(
-                    "listener {index}: {message}"
-                )));
-            }
-            return Err(invalid(message));
-        }
+        listen_address::validate(&listen).map_err(invalid)?;
         Ok(Self {
             name: string("name")?,
             listen,

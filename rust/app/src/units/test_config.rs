@@ -230,8 +230,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
 }
 
 fn report_failure(error: &str, display_path: Option<&str>) -> ExitCode {
-    let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    println!("time=\"{now}\" level=error msg={error:?}");
+    mahoro_cli::log_config_test_failure(error);
     if let Some(display_path) = display_path {
         println!("configuration file {display_path} test failed");
     } else {
