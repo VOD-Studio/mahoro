@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 use mahoro_api::{ConfigChange, ConfigRuntime, Controller, RunningConfig};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::CacheStore;
-use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
+use mahoro_core::config::{
+    RawConfig, TunnelConfig, ValidatedConfig, parse_and_validate, split_tunnel_address,
+};
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
@@ -16,6 +18,7 @@ use mahoro_dns::server;
 use mahoro_inbound::http::handle_http_conn;
 use mahoro_inbound::mixed::handle_mixed_conn;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_conn};
+use mahoro_inbound::tunnel::{self as tunnel_inbound, ForwardTarget};
 use mahoro_net::auth::AuthStore;
 use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
@@ -159,7 +162,7 @@ async fn inbound_addresses(raw: &RawConfig) -> Result<BTreeMap<SocketAddr, Inbou
     Ok(addresses)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ListenerTransport {
     Tcp,
     Udp,
@@ -307,6 +310,148 @@ fn listener_task(
 
 type ListenerTasks = BTreeMap<ListenerKey, JoinHandle<()>>;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TunnelBinding {
+    transport: ListenerTransport,
+    address: String,
+    target: String,
+    proxy: String,
+}
+
+impl TunnelBinding {
+    async fn bind(&self) -> io::Result<BoundListener> {
+        let (host, port) =
+            split_tunnel_address(&self.address).ok_or(io::ErrorKind::InvalidInput)?;
+        let port = if port.is_empty() {
+            0
+        } else {
+            port.parse().map_err(|_| io::ErrorKind::InvalidInput)?
+        };
+        let address = match host {
+            "" | "0.0.0.0" => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+            "localhost" => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            host => match host.parse::<IpAddr>() {
+                Ok(ip) => SocketAddr::new(ip, port),
+                Err(_)
+                    if host
+                        .split_once('%')
+                        .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok()) =>
+                {
+                    tokio::net::lookup_host((host, port))
+                        .await?
+                        .next()
+                        .ok_or(io::ErrorKind::AddrNotAvailable)?
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid network address: {}", self.address),
+                    ));
+                }
+            },
+        };
+        BoundListener::bind(ListenerKey {
+            address,
+            transport: self.transport,
+        })
+    }
+
+    fn forward_target(&self) -> Option<ForwardTarget> {
+        let (host, port) = split_tunnel_address(&self.target)?;
+        ForwardTarget::new(host, port.parse().ok()?, self.proxy.clone())
+    }
+}
+
+#[derive(Default)]
+struct TunnelListeners {
+    tasks: HashMap<TunnelBinding, JoinHandle<()>>,
+}
+
+impl TunnelListeners {
+    async fn update(
+        &mut self,
+        tunnels: Vec<TunnelConfig>,
+        live: watch::Receiver<Arc<Live>>,
+        udp_sessions: &SocksUdpSessions,
+    ) {
+        let mut desired = HashSet::new();
+        let mut ordered = Vec::new();
+        for tunnel in tunnels {
+            for network in tunnel.network {
+                let binding = TunnelBinding {
+                    transport: if network == "tcp" {
+                        ListenerTransport::Tcp
+                    } else {
+                        ListenerTransport::Udp
+                    },
+                    address: tunnel.address.clone(),
+                    target: tunnel.target.clone(),
+                    proxy: tunnel.proxy.clone(),
+                };
+                if desired.insert(binding.clone()) {
+                    ordered.push(binding);
+                }
+            }
+        }
+        let retired: Vec<_> = self
+            .tasks
+            .extract_if(|binding, task| !desired.contains(binding) || task.is_finished())
+            .map(|(_, task)| task)
+            .collect();
+        for task in &retired {
+            task.abort();
+        }
+        for task in retired {
+            let _ = task.await;
+        }
+        for binding in ordered {
+            if self.tasks.contains_key(&binding) {
+                continue;
+            }
+            let Some(target) = binding.forward_target() else {
+                eprintln!(
+                    "Start tunnel {} error: invalid target address {}",
+                    binding.target, binding.target
+                );
+                continue;
+            };
+            let listener = match binding.bind().await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    eprintln!("Start tunnel {} error: {error}", binding.target);
+                    continue;
+                }
+            };
+            let live = live.clone();
+            let udp_sessions = udp_sessions.clone();
+            let address = binding.address.clone();
+            let task = tokio::spawn(async move {
+                let current = move || live.borrow().running.tunnel.clone();
+                let result = match listener {
+                    BoundListener::Tcp(listener) => {
+                        tunnel_inbound::serve_tcp(listener, target, current).await
+                    }
+                    BoundListener::Udp(socket) => {
+                        tunnel_inbound::serve_udp(socket, target, current, udp_sessions).await
+                    }
+                };
+                if let Err(error) = result {
+                    eprintln!("tunnel listener {address}: {error}");
+                }
+            });
+            self.tasks.insert(binding, task);
+        }
+    }
+}
+
+impl Drop for TunnelListeners {
+    fn drop(&mut self) {
+        for task in self.tasks.values() {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Default)]
 struct DnsListeners {
     address: Option<SocketAddr>,
@@ -403,6 +548,7 @@ pub struct Executor {
     listeners: Arc<Mutex<ListenerTasks>>,
     udp_sessions: SocksUdpSessions,
     dns: Arc<Mutex<DnsListeners>>,
+    tunnels: Arc<Mutex<TunnelListeners>>,
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
@@ -443,13 +589,16 @@ impl Executor {
             .map(|(key, listener)| (key, listener.spawn(key, rx.clone(), &udp_sessions)))
             .collect();
         let mut dns = DnsListeners::default();
-        dns.update(rx).await;
+        dns.update(rx.clone()).await;
+        let mut tunnels = TunnelListeners::default();
+        tunnels.update(config.tunnels, rx, &udp_sessions).await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,
             listeners: Arc::new(Mutex::new(listeners)),
             udp_sessions,
             dns: Arc::new(Mutex::new(dns)),
+            tunnels: Arc::new(Mutex::new(tunnels)),
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
@@ -564,6 +713,11 @@ impl Executor {
         let raw = live.running.raw.clone();
         self.replace_listeners(listeners, live, true).await?;
         self.dns.lock().await.update(self.live.subscribe()).await;
+        self.tunnels
+            .lock()
+            .await
+            .update(config.tunnels, self.live.subscribe(), &self.udp_sessions)
+            .await;
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
         Ok(raw)

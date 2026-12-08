@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Compare fixed-target TCP and UDP forwarding through the public daemon entry point."""
+
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import struct
+import tempfile
+import time
+
+
+socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
+daemon, free_ports, read, request, serving = (
+    socks[name] for name in ("daemon", "free_ports", "read", "request", "serving")
+)
+check_config = runpy.run_path(str(Path(__file__).with_name("dns-policy-parity.py")))["check_config"]
+LOOPBACK = "127.0.0.1"
+
+
+class TcpEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(4096):
+            self.request.sendall(self.server.tag + data)
+
+
+class UdpEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        sock.sendto(
+            self.server.tag + struct.pack("!H", self.client_address[1]) + data,
+            self.client_address,
+        )
+
+
+def tcp_echo(stream, tag, payload):
+    stream.sendall(payload)
+    assert read(stream, len(tag) + len(payload)) == tag + payload
+
+
+def udp_echo(client, port, tag, payload):
+    client.sendto(payload, (LOOPBACK, port))
+    data, peer = client.recvfrom(65535)
+    assert peer == (LOOPBACK, port), peer
+    assert data[:len(tag)] == tag and data[len(tag) + 2:] == payload, data
+    return struct.unpack("!H", data[len(tag):len(tag) + 2])[0]
+
+
+def connection(port, client, network):
+    source = str(client.getsockname()[1])
+    for _ in range(100):
+        status, _, body = request(port, "GET", "/connections")
+        assert status == 200, body
+        for entry in body["connections"] or []:
+            meta = entry["metadata"]
+            if meta["type"] == "Tunnel" and meta["network"] == network and meta["sourcePort"] == source:
+                return entry
+        time.sleep(0.01)
+    raise AssertionError((network, source, body))
+
+
+def closed(port):
+    try:
+        with socket.create_connection((LOOPBACK, port), timeout=1):
+            raise AssertionError(f"listener {port} still accepts TCP")
+    except ConnectionRefusedError:
+        pass
+
+
+def exercise(binary, tcp, udp, env=None):
+    ctl, mixed, route, forward, only_udp = free_ports(5)
+    with socket.create_server((LOOPBACK, 0)) as blocked:
+        conflict = blocked.getsockname()[1]
+        tcp1, tcp2 = (peer.server_address[1] for peer in tcp)
+        udp1, udp2 = (peer.server_address[1] for peer in udp)
+        base = f"""
+mixed-port: {mixed}
+log-level: warning
+find-process-mode: off
+authentication: ["user:password"]
+lan-disallowed-ips: [127.0.0.1/32]
+hosts:
+  echo.test: {LOOPBACK}
+proxy-groups:
+  - {{name: Pick, type: select, proxies: [DIRECT]}}
+rules:
+  - DOMAIN,echo.test,DIRECT
+  - MATCH,REJECT
+tunnels:
+"""
+        def config(tcp_port, udp_port):
+            return base + f"""
+  - " tcp , {LOOPBACK}:{route}, echo.test.:{tcp1} "
+  - "tcp,{LOOPBACK}:{forward},{LOOPBACK}:{tcp_port},Pick"
+  - network: [udp]
+    address: ":{forward}"
+    target: "{LOOPBACK}:{udp_port}"
+    proxy: Pick
+  - {{network: [udp], address: "{LOOPBACK}:{only_udp}", target: "{LOOPBACK}:{udp1}", proxy: DIRECT}}
+  - "tcp,{LOOPBACK}:{conflict},{LOOPBACK}:{tcp1},DIRECT"
+"""
+
+        initial = config(tcp1, udp1)
+        with daemon(binary, initial, ctl, mixed, env=env) as home, ExitStack() as clients:
+            route_client = clients.enter_context(socket.create_connection((LOOPBACK, route), timeout=3))
+            tcp_echo(route_client, b"A", b"route")
+            routed = connection(ctl, route_client, "tcp")
+            assert (routed["rule"], routed["rulePayload"], routed["chains"]) == ("Domain", "echo.test", ["DIRECT"]), routed
+            assert routed["metadata"]["host"] == "echo.test", routed
+
+            stream = clients.enter_context(socket.create_connection((LOOPBACK, forward), timeout=3))
+            tcp_echo(stream, b"A", b"override")
+            forced = connection(ctl, stream, "tcp")
+            assert (forced["rule"], forced["chains"]) == ("", ["DIRECT", "Pick"]), forced
+            assert forced["metadata"]["inboundPort"] == str(forward), forced
+
+            client = clients.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            client.settimeout(3)
+            other = clients.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            other.settimeout(3)
+            source = udp_echo(client, forward, b"A", b"one")
+            assert udp_echo(client, forward, b"A", b"two") == source
+            other_source = udp_echo(other, forward, b"A", b"another client")
+            assert other_source != source
+            stats = connection(ctl, client, "udp")
+            assert (stats["rule"], stats["chains"]) == ("", ["DIRECT", "Pick"]), stats
+            assert stats["metadata"]["inboundPort"] == str(forward), stats
+            assert stats["metadata"]["destinationPort"] == str(udp1), stats
+            isolated = udp_echo(other, only_udp, b"A", b"UDP-only listener")
+            assert isolated == other_source, (isolated, other_source)
+            closed(only_udp)
+
+            check_config(binary, home, initial)
+            for entry, message in (
+                ("'quic,127.0.0.1:1,127.0.0.1:2'", "invalid tunnel network quic"),
+                ("'tcp,missing-port,127.0.0.1:2'", "invalid tunnel target or address missing-port"),
+                ("'tcp,127.0.0.1:1'", "invalid tunnel config"),
+                ("{network: [tcp], proxy: unknown}", "tunnel proxy unknown not found"),
+            ):
+                check_config(binary, home, base + f"  - {entry}\n", message)
+            bad = request(ctl, "PUT", "/configs", {"payload": base + "  - {proxy: unknown}\n"})
+            assert bad[0] == 400 and "tunnel proxy unknown not found" in bad[2]["message"], bad
+            tcp_echo(stream, b"A", b"after failed reload")
+
+            blocked.close()
+            changed = request(ctl, "PUT", "/configs", {"payload": config(tcp2, udp2)})
+            assert changed[0] == 204, changed
+            tcp_echo(stream, b"A", b"existing connection")
+            with socket.create_connection((LOOPBACK, forward), timeout=3) as new:
+                tcp_echo(new, b"B", b"new destination")
+            with socket.create_connection((LOOPBACK, conflict), timeout=3) as recovered:
+                tcp_echo(recovered, b"A", b"retry bind")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as new:
+                new.settimeout(3)
+                udp_echo(new, forward, b"B", b"new destination")
+            assert udp_echo(client, forward, b"B", b"retargeted UDP session") == source
+            assert udp_echo(other, only_udp, b"A", b"retained UDP session") == isolated
+
+            removed = request(ctl, "PUT", "/configs", {"payload": base + "  []\n"})
+            assert removed[0] == 204, removed
+            closed(forward)
+            closed(route)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind((LOOPBACK, only_udp))
+    print(f"{binary}: tunnel parsing, TCP/UDP routing, controller metadata, reload and bind recovery passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door")
+    args = parser.parse_args()
+    with ExitStack() as stack:
+        tcp = [socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho) for _ in range(2)]
+        udp = [socketserver.ThreadingUDPServer((LOOPBACK, 0), UdpEcho) for _ in range(2)]
+        for peers in (tcp, udp):
+            for peer, tag in zip(peers, (b"A", b"B")):
+                peer.tag = tag
+                stack.enter_context(serving(peer))
+        exercise(args.original, tcp, udp)
+        exercise(args.build, tcp, udp)
+        if args.front_door:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tunnel-"))
+            fallback = Path(directory, "fallback.jsonl")
+            exercise(args.front_door, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+
+
+if __name__ == "__main__":
+    main()

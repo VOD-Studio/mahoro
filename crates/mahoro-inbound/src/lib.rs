@@ -5,6 +5,8 @@
 pub mod http;
 pub mod mixed;
 pub mod socks;
+pub mod tunnel;
+pub mod udp;
 
 use std::io;
 use std::pin::Pin;

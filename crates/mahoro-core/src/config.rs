@@ -101,7 +101,7 @@ pub struct RawConfig {
     pub secret: String,
     pub interface_name: String,
     pub routing_mark: i32,
-    pub tunnels: Vec<DynValue>,
+    pub tunnels: Vec<RawTunnel>,
     pub geo_auto_update: bool,
     pub geo_update_interval: i32,
     pub geodata_mode: bool,
@@ -206,6 +206,75 @@ impl Default for RawConfig {
             tls: RawTls::default(),
             clash_for_android: RawClashForAndroid::default(),
         }
+    }
+}
+
+/// Fixed-target port forwarding supports both YAML mappings and comma-separated entries.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RawTunnel {
+    Shorthand(String),
+    Mapping(TunnelConfig),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TunnelConfig {
+    pub network: Vec<String>,
+    pub address: String,
+    pub target: String,
+    pub proxy: String,
+}
+
+impl RawTunnel {
+    fn parse(&self) -> Result<TunnelConfig, ConfigError> {
+        let line = match self {
+            Self::Shorthand(line) => line,
+            Self::Mapping(tunnel) => return Ok(tunnel.clone()),
+        };
+        let parts: Vec<_> = line.split(',').map(str::trim).collect();
+        let (network, address, target, proxy) = match parts.as_slice() {
+            [network, address, target] => (*network, *address, *target, ""),
+            [network, address, target, proxy] => (*network, *address, *target, *proxy),
+            _ => {
+                return Err(ConfigError::Validation(format!(
+                    "invalid tunnel config {line}"
+                )));
+            }
+        };
+        let mut networks = Vec::new();
+        for transport in network.split('/') {
+            if !matches!(transport, "tcp" | "udp") {
+                return Err(ConfigError::Validation(format!(
+                    "invalid tunnel network {transport}"
+                )));
+            }
+            networks.push(transport.to_owned());
+        }
+        for addr in [address, target] {
+            if split_tunnel_address(addr).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "invalid tunnel target or address {addr}"
+                )));
+            }
+        }
+        Ok(TunnelConfig {
+            network: networks,
+            address: address.to_owned(),
+            target: target.to_owned(),
+            proxy: proxy.to_owned(),
+        })
+    }
+}
+
+/// Splits a tunnel endpoint, allowing omitted hosts and bracketed IPv6 addresses.
+pub fn split_tunnel_address(addr: &str) -> Option<(&str, &str)> {
+    let (host, port) = addr.rsplit_once(':')?;
+    if let Some(host) = host.strip_prefix('[') {
+        let host = host.strip_suffix(']')?;
+        (!host.contains(['[', ']']) && !port.contains(['[', ']'])).then_some((host, port))
+    } else {
+        (!host.contains([':', '[', ']']) && !port.contains(['[', ']'])).then_some((host, port))
     }
 }
 
@@ -611,6 +680,8 @@ pub struct ValidatedConfig {
     pub rules: Vec<RuleRef>,
     /// Compiled named sub-rule chains.
     pub sub_rules: Arc<HashMap<String, Vec<RuleRef>>>,
+    /// Parsed fixed-target port forwards.
+    pub tunnels: Vec<TunnelConfig>,
 }
 
 impl ValidatedConfig {
@@ -634,6 +705,11 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).
 pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
     let raw = unmarshal_raw_config(buf)?;
+    let tunnels = raw
+        .tunnels
+        .iter()
+        .map(RawTunnel::parse)
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Validate DNS fake-ip-range CIDR if DNS is enabled.
     if raw.dns.enable && !raw.dns.fake_ip_range.is_empty() {
@@ -703,10 +779,21 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         rules.push(rule);
     }
 
+    for tunnel in &tunnels {
+        if !tunnel.proxy.is_empty() && tunnel.proxy != "GLOBAL" && !adapters.contains(&tunnel.proxy)
+        {
+            return Err(ConfigError::Validation(format!(
+                "tunnel proxy {} not found",
+                tunnel.proxy
+            )));
+        }
+    }
+
     Ok(ValidatedConfig {
         raw,
         rules,
         sub_rules,
+        tunnels,
     })
 }
 

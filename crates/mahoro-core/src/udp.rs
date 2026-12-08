@@ -93,7 +93,8 @@ impl Tunnel {
         if !self.accepts_udp_target(&first.target) {
             return Err(io::Error::other("invalid UDP destination"));
         }
-        let matched = self.match_proxy(&mut metadata).await;
+        Self::apply_dns_mapping(self.resolver(), &mut metadata);
+        let matched = self.match_inbound(&mut metadata).await?;
         if matches!(
             matched.adapter.proxy_type(),
             ProxyType::Reject | ProxyType::RejectDrop

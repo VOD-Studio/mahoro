@@ -845,6 +845,20 @@ impl Tunnel {
         self.match_proxy_for_destination(metadata).await
     }
 
+    pub(crate) async fn match_inbound(&self, metadata: &mut Metadata) -> io::Result<MatchOutcome> {
+        if !metadata.special_proxy.is_empty() {
+            let adapter = self.get_proxy(&metadata.special_proxy).ok_or_else(|| {
+                io::Error::other(format!("proxy {} not found", metadata.special_proxy))
+            })?;
+            return Ok(MatchOutcome {
+                adapter,
+                rule_name: String::new(),
+                rule_payload: String::new(),
+            });
+        }
+        Ok(self.match_proxy_for_destination(metadata).await)
+    }
+
     async fn match_proxy_for_destination(&self, metadata: &mut Metadata) -> MatchOutcome {
         let direct = self
             .get_proxy("DIRECT")
@@ -1006,7 +1020,7 @@ impl Tunnel {
             }
         }
 
-        let matched = self.match_proxy_for_destination(&mut metadata).await;
+        let matched = self.match_inbound(&mut metadata).await?;
         let ctx = self.dial_context();
         let hosts_target = if metadata.dns_mode == DnsMode::Mapping
             && let Some(HostValue::Ip(ip)) = self.resolver.host_override(&metadata.host)
