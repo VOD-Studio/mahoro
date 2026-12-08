@@ -6,7 +6,6 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
-import socket
 import socketserver
 import struct
 import tempfile
@@ -132,14 +131,15 @@ listeners: {json.dumps(listeners)}
                     wire.sendall(preface)
                     session = smux["Session"](Padding(wire) if port == framed else wire)
                     verify_streams(session, tcp, udp, second_udp, ctl, port, stream.getsockname()[1])
-            with trojan["connect"](framed) as stream:
-                ws["upgrade"](stream, "/bridge", framed=True)
-                wire = ws["WebSocket"](stream)
-                trojan["handshake"](wire, "local", MUX_ADDRESS)
-                wire.sendall(b"\0\0")
-                if stream.recv(1, socket.MSG_PEEK):
-                    opcode, _ = ws["read_frame"](stream)
-                    assert opcode == 8, opcode
+            for password in ("local", "wrong"):
+                with trojan["connect"](framed) as stream:
+                    ws["upgrade"](stream, "/bridge", framed=True)
+                    wire = ws["WebSocket"](stream)
+                    trojan["handshake"](wire, password, MUX_ADDRESS)
+                    if password == "local":
+                        wire.sendall(b"\0\0")
+                    assert ws["read_frame"](stream) == (8, struct.pack("!H", 1000))
+                    trojan["expect_closed"](stream)
         assert not fallback.exists() or not fallback.read_bytes(), binary
     print(f"{binary}: Trojan sing-mux smux TCP, fixed and addressed UDP, padding and stream isolation passed",
           flush=True)

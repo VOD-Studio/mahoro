@@ -291,6 +291,8 @@ pub struct WsStream<IO> {
     frame: FramePayload,
     flush_control: bool,
     eof: bool,
+    close_on_shutdown: bool,
+    close_sent: bool,
     write_buf: Vec<u8>,
     write_pos: usize,
 }
@@ -365,9 +367,17 @@ impl<IO> WsStream<IO> {
             frame: FramePayload::default(),
             flush_control: false,
             eof: false,
+            close_on_shutdown: false,
+            close_sent: false,
             write_buf: Vec::new(),
             write_pos: 0,
         }
+    }
+
+    /// Sends an RFC 6455 normal close before shutting down the underlying stream.
+    pub fn with_close_on_shutdown(mut self) -> Self {
+        self.close_on_shutdown = true;
+        self
     }
 
     fn read_buffered(&mut self, output: &mut ReadBuf<'_>) -> io::Result<()> {
@@ -418,14 +428,21 @@ impl<IO> WsStream<IO> {
                 }
             }
             self.eof = header.opcode == OP_CLOSE;
-            if header.opcode != OP_PONG {
-                let reply = if self.eof { OP_CLOSE } else { OP_PONG };
+            let reply = match header.opcode {
+                OP_CLOSE if !self.close_sent => {
+                    self.close_sent = true;
+                    Some(OP_CLOSE)
+                }
+                OP_PING => Some(OP_PONG),
+                _ => None,
+            };
+            if let Some(reply) = reply {
                 encode_ws_frame(reply, self.is_client, payload, &mut self.write_buf);
                 self.flush_control = true;
             }
             self.read_raw.drain(..end);
 
-            if self.flush_control {
+            if self.flush_control || self.eof {
                 return Ok(());
             }
         }
@@ -482,7 +499,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<IO> {
             if buf.filled().len() > start {
                 return Poll::Ready(Ok(()));
             }
-            if this.flush_control {
+            if this.flush_control || this.eof {
                 continue;
             }
 
@@ -511,6 +528,9 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.close_on_shutdown && this.close_sent && !buf.is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         if this.write_pos < this.write_buf.len() {
             while this.write_pos < this.write_buf.len() {
                 match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
@@ -589,6 +609,16 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.close_on_shutdown && !this.close_sent {
+            ready!(Pin::new(&mut *this).poll_flush(cx))?;
+            encode_ws_frame(
+                OP_CLOSE,
+                this.is_client,
+                &1000u16.to_be_bytes(),
+                &mut this.write_buf,
+            );
+            this.close_sent = true;
+        }
         if this.write_pos < this.write_buf.len()
             && let Poll::Pending = Pin::new(&mut *this).poll_flush(cx)?
         {

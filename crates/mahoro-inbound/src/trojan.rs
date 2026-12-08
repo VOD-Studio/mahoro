@@ -67,8 +67,11 @@ where
         return Ok(());
     };
     if upgrade.framed {
-        let stream = PrefixedStream::new(upgrade.early_data, WsStream::new(upgrade.stream, false));
-        handle_trojan_route(stream, peer, local, route, &auth, tunnel).await
+        let mut framed = WsStream::new(upgrade.stream, false).with_close_on_shutdown();
+        let stream = PrefixedStream::new(upgrade.early_data, &mut framed);
+        let result = handle_trojan_route(stream, peer, local, route, &auth, tunnel).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), framed.shutdown()).await;
+        result
     } else {
         let stream = PrefixedStream::new(upgrade.early_data, upgrade.stream);
         handle_trojan_route(stream, peer, local, route, &auth, tunnel).await
