@@ -1,28 +1,26 @@
-# Mahoro Port Handoff (Phase 1 Batch 2 / Wave 1C Complete)
+# Mahoro Port Handoff (Phase 1 Batch 3 / Wave 1D Complete)
 
 ## Where the Port Stands
 
-- **Completed**: **Phase 0** + **Phase 1 Batch 1–2 (Wave 1A–1C)** — **12 / 187 units done** (+ `rules/provider` MRSv1 codec & dump wired):
-  - `component/wildcard/` (`rust/units/wildcard-rs` gate pass 272/272 exact + `mahoro-rules::wildcard`)
-  - `common/murmur3/` (`rust/units/murmur3-rs` gate pass 109/109 exact + `mahoro-common::murmur3`)
-  - `component/cidr/` (`mahoro-rules::cidr`, MRSv1 byte-exact wire interop)
-  - `component/trie/` (`mahoro-rules::trie`, `DomainTrie` + LOUDS `DomainSet` 58-byte MRSv1 byte-exact interop)
-  - `component/age/` (`mahoro-crypto::age` X25519 + ML-KEM-768 PQ, wired into `rust/app`)
-  - `component/generator/` (`mahoro-crypto::generator` `uuid`/`ss-password`/`reality-keypair`/`wg-keypair`, wired into `rust/app`)
-  - `rules/provider/` (in_progress: `mahoro-rules::mrs` full MRSv1 encoder/decoder + `DumpMrs` + `convert-ruleset` mrs export wired; dynamic HTTP fetcher in Phase 2)
-  - `component/geodata/strmatcher/` (`mahoro-rules::strmatcher` Full/Substr/Domain/Regex + `MatcherGroup`)
-  - `component/geodata/router/` (`mahoro-rules::geodata::router` prost protobuf schema + Succinct/Mph/GeoIP matchers)
-  - `component/geodata/` + `standard/` + `memconservative/` (`mahoro-rules::geodata::loader` standard + streaming seek varint decoder + `@attr` + `!` negation)
-  - `component/mmdb/` (`mahoro-rules::mmdb` GeoIP2/GeoLite2 + `sing-geoip` + `Meta-geoip0` + GeoLite2/DBIP/ipinfo ASN)
-- **Workspace Health**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (24/24 passing) all green with 0 warnings.
-- **Whole-App Replay**: `20/20` CLI cases passing against `rust/app` Front Door ([replay-report.md](app-cases/replay-report.md))
-- **Fallback Rate**: **70.0%** (`14/20`, down from `100.0%`; note 4 `convert-ruleset` `.mrs` write cases currently defer to `reference/mihomo` because `libzstd` compressed container bytes differ from Go `klauspost/compress/zstd` even though decompressed payloads are 100% byte-identical)
+- **Completed**: **Phase 0** + **Phase 1 Batch 1–3 (Wave 1A–1D Core Backbone)** — **21 / 187 units done** (+ `rules/provider` MRSv1 codec & dump wired):
+  - `mahoro-common`: `murmur3` (gate 109/109 exact), `constant/` & `constant/features/` (`Metadata`, `Network`, `InboundType`, `TunnelMode`, `DnsMode`, `FindProcessMode`, `LogLevel`, `RuleType`), `common/yaml/` (`serde-saphyr` YAML v3 compat), `common/structure/` (`DynValue` + `StructureDecoder` weak coercion)
+  - `mahoro-crypto`: `component/age/` (X25519 + ML-KEM-768 PQ, wired into `rust/app`), `component/generator/` (`uuid`/`ss-password`/`reality-keypair`/`wg-keypair`, wired into `rust/app`)
+  - `mahoro-rules`: `component/wildcard/` (gate 272/272 exact), `component/cidr/` (MRSv1 wire exact), `component/trie/` (`DomainTrie` + LOUDS `DomainSet` 58-byte MRSv1 wire exact), `rules/provider/` (MRSv1 codec + `DumpMrs` + `convert-ruleset mrs` wired), `component/geodata/strmatcher/`, `component/geodata/router/` (prost protobuf), `component/geodata/` + `standard/` + `memconservative/`, `component/mmdb/` (multi-schema GeoIP + ASN), `rules/wrapper/`, `rules/common/` (all 21 rule types incl. `fancy-regex`), `rules/logic/` (`AND`/`OR`/`NOT`/`SUB-RULE`), `rules/` (`ParseRule`)
+  - `mahoro-core`: `config/` (all 65 top-level YAML keys, `DefaultRawConfig` defaults, `age` pre-decryption, `custom-certifactes`, rule/sub-rule/adapter validation, wired into `rust/app` `-t`)
+- **Workspace Health**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**31/31** passing) all green with 0 warnings.
+- **Whole-App Replay**: **20/20** CLI cases passing against `rust/app` Front Door ([replay-report.md](app-cases/replay-report.md))
+- **Fallback Rate**: **35.0%** (`7/20`, down from `100.0%` → `90.0%` → `70.0%` → `35.0%`):
+  - Remaining 7 fallbacks: 4 `convert-ruleset` `.mrs` write cases (zstd framing policy), 2 negative `-t` cases (exact Go `yaml.v3`/`base64` error text), 1 `-v` case (reference Go build string).
 - **Obligations Standing (`rust-anything obligations . --check`)**: `22` blockers (`16` root CLI flags + `6` unattested Go detector families; `0` waived, `0` attested, `0` bound)
 
-## Next Batch & Units
+## Next Phase
 
-- **Next**: **Phase 1 Batch 3 (Wave 1D)** — `mahoro-common` (`Metadata`, `constant`, `common/structure` weak-typed YAML decoder), `mahoro-rules` full 21 rule types (`rules/common/`) + logic rules (`AND`/`OR`/`NOT` in `rules/logic/`) + rule parser (`rules/`), and `mahoro-core` YAML config schema (`config/` — all 65 top-level keys) + wiring `-t` & `-v` into `rust/app` Front Door.
-- **Commit Rule**: Commit atomically after every completed step (`git commit` per unit/milestone).
+- **Recommended Next**: Enter **Phase 2 (Production MVP Kernel)** — Wave 2A–2E:
+  1. **Wave 2A**: Async runtime (`tokio`), `mahoro-net` (`Dialer`, socket options, `ProcessFinder`, `Sniffer`), `mahoro-core` `redb` cache (`mahoro-cache.redb`) & connection/traffic stats (`tunnel/statistic`).
+  2. **Wave 2B**: `mahoro-dns` (`Resolver` UDP/TCP/DoT/DoH/DoQ, `FakeIpPool`, `Hosts`).
+  3. **Wave 2C–2D**: `mahoro-tls` (`rustls` + `utls-boring` + Reality), `mahoro-outbound` (12 core outbounds + proxy groups + subscription `common/convert`), `mahoro-inbound` (`HTTP`/`SOCKS`/`Mixed`), `mahoro-core::tunnel`.
+  4. **Wave 2E**: `mahoro-api` (`axum` External Controller REST/WS API — 18 route groups + `app record --http` verification).
+- **Commit Rule**: Commit atomically after every completed step.
 
 ## Key References
 
@@ -30,7 +28,7 @@
 - Migration Map: [rust/MAP.md](MAP.md)
 - Decisions (ADR-001 ~ ADR-010): [rust/DECISIONS.md](DECISIONS.md)
 - Domain Glossary: [rust/GLOSSARY.md](GLOSSARY.md)
-- Research Reports: `rust/research/{yaml-and-structure,mrs-and-geodata,utls-and-reality,quic-and-congestion,tun-and-smoltcp,vpn-protocols}.md`
+- Research Reports: `rust/research/*.md`
 
 ## Skill to Load Next
 

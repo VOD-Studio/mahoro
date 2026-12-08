@@ -1,0 +1,186 @@
+//! Front door glue for root CLI `-t` configuration test (`mahoro_core::config`).
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use chrono::Local;
+use clap::ArgMatches;
+use mahoro_core::config::parse_and_validate;
+use mahoro_crypto::age;
+
+const KILL_SWITCH: &str = "RUST_ANYTHING_UNIT_CONFIG";
+
+struct RootFlags {
+    home_dir: String,
+    config_file: String,
+    config_string: String,
+    age_secret_key: String,
+    geodata_mode: bool,
+    test_config: bool,
+    version: bool,
+}
+
+impl RootFlags {
+    fn from_env_and_args(args: &[String]) -> Option<Self> {
+        let mut flags = Self {
+            home_dir: std::env::var("CLASH_HOME_DIR").unwrap_or_default(),
+            config_file: std::env::var("CLASH_CONFIG_FILE").unwrap_or_default(),
+            config_string: std::env::var("CLASH_CONFIG_STRING").unwrap_or_default(),
+            age_secret_key: std::env::var("CLASH_AGE_SECRET_KEY").unwrap_or_default(),
+            geodata_mode: false,
+            test_config: false,
+            version: false,
+        };
+
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            let norm = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+            let Some(flag_raw) = norm else {
+                break;
+            };
+            let (name, inline_val) = match flag_raw.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (flag_raw, None),
+            };
+            let next_val = |idx: &mut usize| -> Option<String> {
+                if let Some(v) = inline_val {
+                    Some(v.to_owned())
+                } else {
+                    *idx += 1;
+                    args.get(*idx).cloned()
+                }
+            };
+            match name {
+                "t" => flags.test_config = true,
+                "m" => flags.geodata_mode = true,
+                "v" => flags.version = true,
+                "d" => flags.home_dir = next_val(&mut i)?,
+                "f" => flags.config_file = next_val(&mut i)?,
+                "config" => flags.config_string = next_val(&mut i)?,
+                "age-secret-key" => flags.age_secret_key = next_val(&mut i)?,
+                // Known override flags accepted by mihomo (no-ops during `-t` config test)
+                "ext-ui"
+                | "ext-ctl"
+                | "ext-ctl-tls"
+                | "ext-ctl-unix"
+                | "ext-ctl-pipe"
+                | "ext-ctl-routing-mark"
+                | "secret"
+                | "post-up"
+                | "post-down" => {
+                    let _ = next_val(&mut i)?;
+                }
+                _ => return None,
+            }
+            i += 1;
+        }
+        Some(flags)
+    }
+}
+
+pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
+    if std::env::var_os(KILL_SWITCH).is_some_and(|v| v == "original") {
+        return None;
+    }
+    let args: Vec<String> = matches
+        .get_many::<OsString>("args")
+        .map(|vals| {
+            vals.map(|v| v.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let flags = RootFlags::from_env_and_args(&args)?;
+    if flags.version || !flags.test_config {
+        return None;
+    }
+
+    if !flags.age_secret_key.is_empty() {
+        if age::verify_secret_keys(&[&flags.age_secret_key]).is_err() {
+            return None;
+        }
+        age::set_global_secret_keys([flags.age_secret_key.clone()]);
+    }
+
+    let (config_bytes, display_path) = if !flags.config_string.is_empty() {
+        let Ok(bytes) = BASE64_STD.decode(&flags.config_string) else {
+            // Defer exact Go base64 error formatting to original.
+            return None;
+        };
+        (bytes, "config.yaml".to_owned())
+    } else if flags.config_file == "-" {
+        let mut buf = Vec::new();
+        if std::io::stdin().read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        (buf, "config.yaml".to_owned())
+    } else {
+        let cwd = std::env::current_dir().ok()?;
+        let home_dir = if flags.home_dir.is_empty() {
+            cwd.clone()
+        } else {
+            resolve_path(&cwd, Path::new(&flags.home_dir))
+        };
+        let cfg_path = if flags.config_file.is_empty() {
+            home_dir.join("config.yaml")
+        } else {
+            resolve_path(&cwd, Path::new(&flags.config_file))
+        };
+        let Ok(bytes) = std::fs::read(&cfg_path) else {
+            return None;
+        };
+        (bytes, cfg_path.display().to_string())
+    };
+
+    let start = Instant::now();
+    let Ok(validated) = parse_and_validate(&config_bytes) else {
+        // Defer exact Go YAML/parser error wording to original until error-text bar is settled.
+        return None;
+    };
+
+    let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let elapsed_ms = start.elapsed().as_millis();
+    let loader = if validated.raw.geodata_loader.is_empty() {
+        "memconservative"
+    } else {
+        validated.raw.geodata_loader.as_str()
+    };
+    let matcher = if validated.raw.geosite_matcher.is_empty() {
+        "succinct"
+    } else {
+        validated.raw.geosite_matcher.as_str()
+    };
+    let _ = flags.geodata_mode;
+
+    println!("time=\"{now}\" level=info msg=\"Start initial configuration in progress\"");
+    println!("time=\"{now}\" level=info msg=\"Geodata Loader mode: {loader}\"");
+    println!("time=\"{now}\" level=info msg=\"Geosite Matcher implementation: {matcher}\"");
+    println!(
+        "time=\"{now}\" level=info msg=\"Initial configuration complete, total time: {elapsed_ms}ms\""
+    );
+    println!("configuration file {display_path} test is successful");
+    Some(ExitCode::SUCCESS)
+}
+
+fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let joined = cwd.join(path);
+        // Clean trailing `/.` or `./` without resolving symlinks inconsistently
+        let mut clean = PathBuf::new();
+        for comp in joined.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                other => clean.push(other),
+            }
+        }
+        clean
+    }
+}

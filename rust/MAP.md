@@ -4,9 +4,9 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done；Phase 1 Batch 1–2（Wave 1A–1C）完成 **12 / 187 units**（含 `wildcard`、`murmur3`、`cidr`、`trie`、`age`、`generator`、`strmatcher`、`geodata/router`、`geodata`、`geodata/standard`、`geodata/memconservative`、`mmdb`，以及 `rules/provider` MRSv1 编解码），`rust/app` Front Door 回退率 **70.0% (14/20)**（20/20 全通过）；下一步进入 **Phase 1 Batch 3（Wave 1D：全量 21 种规则引擎 + 逻辑规则 + YAML 配置解析与 `-t` 接管）**。
+- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3（Wave 1A–1D 核心主干）完成 **21 / 187 units**（`wildcard`、`murmur3`、`cidr`、`trie`、`age`、`generator`、`strmatcher`、`geodata/*`、`mmdb`、`constant/*`、`common/yaml`、`common/structure`、`rules/wrapper`、`rules/common`、`rules/logic`、`rules/`、`config/`，另 `rules/provider` MRSv1 已完成），`rust/app` Front Door 回退率降至 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 1 收尾或直接启动 Phase 2（核心网络底座、DNS/FakeIP、Tunnel、External Controller REST/WS API 与 12 主流协议 MVP）**。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
-- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 70.0%）
+- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 35.0%）
 
 ## ADR Index
 

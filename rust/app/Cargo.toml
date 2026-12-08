@@ -10,7 +10,10 @@ name = "mihomo"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = "4"
+mahoro-core = { path = "../../crates/mahoro-core" }
 mahoro-crypto = { path = "../../crates/mahoro-crypto" }
 mahoro-rules = { path = "../../crates/mahoro-rules" }
 

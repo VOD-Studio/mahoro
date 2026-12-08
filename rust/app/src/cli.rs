@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use clap::{Arg, ArgAction, Command, value_parser};
+use clap::{Arg, Command, value_parser};
 
 /// The command `units::dispatch` gets when argv names no subcommand.
 pub const ROOT: &str = "mihomo";
@@ -13,19 +13,13 @@ fn rest() -> Arg {
         .value_parser(value_parser!(OsString))
 }
 
-/// Routes argv to a command. Anything this parser rejects runs the original, so it never
-/// has to match every way the original accepts its arguments.
+/// Routes argv to a command. Anything this parser rejects runs the original.
 pub fn command() -> Command {
     Command::new(ROOT)
         .disable_help_flag(true)
         .disable_version_flag(true)
         .disable_help_subcommand(true)
         .args_conflicts_with_subcommands(true)
-        .arg(Arg::new("short-d").short('d').action(ArgAction::Count))
-        .arg(Arg::new("short-f").short('f').action(ArgAction::Count))
-        .arg(Arg::new("short-m").short('m').action(ArgAction::Count))
-        .arg(Arg::new("short-t").short('t').action(ArgAction::Count))
-        .arg(Arg::new("short-v").short('v').action(ArgAction::Count))
         .arg(rest())
         .subcommand(Command::new("age").disable_help_flag(true).arg(rest()))
         .subcommand(
