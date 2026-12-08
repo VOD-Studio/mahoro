@@ -11,6 +11,7 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
     DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig, SignatureScheme,
+    client::WebPkiServerVerifier,
 };
 use sha2::{Digest, Sha256};
 
@@ -49,6 +50,56 @@ impl fmt::Display for CaError {
 }
 
 impl std::error::Error for CaError {}
+
+/// Uses the chosen verification name while leaving the requested SNI in the handshake.
+#[derive(Debug)]
+pub(crate) struct NamedServerVerifier {
+    pub server_name: ServerName<'static>,
+    pub verifier: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for NamedServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        self.verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.verifier
+            .verify_tls12_signature(message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.verifier
+            .verify_tls13_signature(message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.verifier.supported_verify_schemes()
+    }
+}
 
 /// Computes the lowercase hex SHA-256 fingerprint of a DER-encoded X.509 certificate.
 #[must_use]

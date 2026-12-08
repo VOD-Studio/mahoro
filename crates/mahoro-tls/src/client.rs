@@ -6,15 +6,15 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, client::WebPkiServerVerifier};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector as TokioTlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::ca::{
-    CaError, FingerprintVerifier, InsecureSkipVerify, build_root_store, default_crypto_provider,
-    parse_pem_keypair,
+    CaError, FingerprintVerifier, InsecureSkipVerify, NamedServerVerifier, build_root_store,
+    default_crypto_provider, parse_pem_keypair,
 };
 
 /// Options configuring an outbound TLS connection (`component/tls`).
@@ -90,27 +90,52 @@ impl fmt::Debug for TlsClient {
 impl TlsClient {
     /// Builds a new [`TlsClient`] from [`TlsClientOptions`].
     pub fn new(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
+        Ok(Self {
+            connector: TokioTlsConnector::from(Arc::new(Self::rustls_config(opts, None)?)),
+            default_server_name: opts.server_name.clone(),
+        })
+    }
+
+    /// Builds a shared TLS configuration, optionally verifying against a name distinct from SNI.
+    pub fn rustls_config(
+        opts: &TlsClientOptions,
+        certificate_name: Option<&str>,
+    ) -> Result<ClientConfig, TlsClientError> {
         let provider = default_crypto_provider();
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| CaError::Tls(e.to_string()))?;
 
-        let wants_client_auth =
-            if let Some(fp) = opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty()) {
-                let verifier = FingerprintVerifier::new(fp, Arc::clone(&provider))?;
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(verifier))
-            } else if opts.skip_cert_verify {
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(InsecureSkipVerify::new(
-                        Arc::clone(&provider),
-                    )))
-            } else {
-                let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
-                builder.with_root_certificates(roots)
-            };
+        let wants_client_auth = if let Some(fp) =
+            opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            let verifier = FingerprintVerifier::new(fp, Arc::clone(&provider))?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+        } else if let Some(name) = certificate_name {
+            let server_name = ServerName::try_from(name.to_owned())
+                .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
+            let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
+            let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|error| CaError::Tls(error.to_string()))?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NamedServerVerifier {
+                    server_name,
+                    verifier,
+                }))
+        } else if opts.skip_cert_verify {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureSkipVerify::new(Arc::clone(
+                    &provider,
+                ))))
+        } else {
+            let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
+            builder.with_root_certificates(roots)
+        };
 
         let mut config = match (&opts.client_cert_pem, &opts.client_key_pem) {
             (Some(cert), Some(key)) if !cert.is_empty() && !key.is_empty() => {
@@ -124,10 +149,7 @@ impl TlsClient {
 
         config.alpn_protocols = opts.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
 
-        Ok(Self {
-            connector: TokioTlsConnector::from(Arc::new(config)),
-            default_server_name: opts.server_name.clone(),
-        })
+        Ok(config)
     }
 
     /// Performs an async TLS handshake over `stream` using `server_name` (or the configured default SNI).

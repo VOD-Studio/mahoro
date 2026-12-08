@@ -1,5 +1,6 @@
 //! Policy-driven DNS resolver (UDP/TCP/DoT/DoH/DoQ/DoH3), FakeIP pool, and hosts table.
 
+mod doq;
 pub mod fakeip;
 pub mod fallback;
 pub mod hosts;
