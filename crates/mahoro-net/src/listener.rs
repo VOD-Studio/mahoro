@@ -11,6 +11,7 @@ const LISTEN_BACKLOG: i32 = 1024;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpListenOptions {
     pub fast_open: bool,
+    pub multipath: bool,
 }
 
 /// Binds a TCP listener with the requested dual-stack, routing mark and TCP options.
@@ -20,11 +21,35 @@ pub fn bind_tcp_listener(
     routing_mark: i32,
     options: TcpListenOptions,
 ) -> io::Result<TcpListener> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if options.multipath
+        && let Ok(listener) = bind_for_protocol(
+            address,
+            dual_stack,
+            routing_mark,
+            options.fast_open,
+            Protocol::from(libc::IPPROTO_MPTCP),
+        )
+    {
+        return Ok(listener);
+    }
+    bind_for_protocol(
+        address,
+        dual_stack,
+        routing_mark,
+        options.fast_open,
+        Protocol::TCP,
+    )
+}
+
+fn bind_for_protocol(
+    address: SocketAddr,
+    dual_stack: bool,
+    routing_mark: i32,
+    fast_open: bool,
+    protocol: Protocol,
+) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(protocol))?;
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     if dual_stack {
@@ -37,13 +62,13 @@ pub fn bind_tcp_listener(
     #[cfg(not(target_os = "linux"))]
     let _ = routing_mark;
 
-    if options.fast_open {
+    if fast_open {
         before_listen_fast_open(&socket)?;
     }
     socket.bind(&address.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     #[cfg(target_os = "macos")]
-    if options.fast_open {
+    if fast_open {
         set_tcp_option(&socket, libc::TCP_FASTOPEN, 1)?;
     }
     socket.set_nonblocking(true)?;

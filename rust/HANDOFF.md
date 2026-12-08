@@ -129,7 +129,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - `mahoro-cli` 从 YAML 文件、标准输入或 Base64 加载 RawConfig，启动 HTTP、SOCKS 和 Mixed TCP 监听器。支持端口热切换、SIGHUP 重新加载、SIGINT/SIGTERM 关闭和每秒流量统计。控制面支持 TCP、服务端 TLS 和 Unix socket，同时提供本地 External UI。
 - 顶层 `tunnels:` 支持缩写和映射两种配置，转发固定目标的 TCP 和 UDP。指定出站时优先使用该出站，否则按当前模式和规则路由。转发与 SOCKS 共用按客户端源地址索引的 UDP 会话，回包使用最新入口。控制面热重载可替换目标、移除监听器并重试之前绑定失败的端口。[固定目标转发实机对照](app-cases/tunnel-inbound-parity.py) 核对参考 mihomo、独立二进制和 Front Door，实机回退日志为空。
 - `listeners:` 下的 `type: tunnel` 支持端口列表和区间、入站名称、指定代理、指定规则链及嵌套 `SUB-RULE`。监听器可指定 Linux `routing-mark`。控制面热重载会应用监听器配置，已建立的 TCP 连接继续转发。[命名隧道实机对照](app-cases/named-tunnel-parity.py) 验证 TCP、UDP、`IN-NAME`、连接元数据、配置诊断、端口冲突和重载，Front Door 回退日志为空。
-- `inbound-tfo` 在新建的代理入站、固定目标转发和 DNS TCP 监听器上启用 TCP Fast Open。通过控制面重载保留的套接字沿用创建时的选项，SIGHUP 重绑控制面 TCP 和 TLS 时应用重载后的设置。首次启动控制面使用默认 TCP 选项。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 在 Linux 上读取内核套接字选项并验证实际 TCP 转发，Front Door 回退日志为空。
+- `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - SIGHUP 重新读取启动配置并应用 CLI 覆盖，重绑 TCP、TLS 和 Unix 控制面监听器。新监听器使用新的 Bearer、CORS 和 DoH 设置。旧的 HTTP 持久连接关闭，已升级的 WebSocket 继续收发。无效配置保留正在运行的监听器，单个监听器绑定失败时其他监听器继续服务。`PUT /configs` 只重新加载代理内核。[SIGHUP 实机对照](app-cases/controller-sighup-parity.py)
 - Windows 上可通过 `external-controller-pipe` 或 `-ext-ctl-pipe` 监听 `\\.\pipe\mahoro` 这类地址。管道的 REST 和 WebSocket 访问由 Windows ACL 控制，默认 ACL 与参考实现一致，可通过 `LISTEN_NAMEDPIPE_SDDL` 配置。管道名称冲突或 SDDL 无效时，其他控制面监听器仍可服务。[Windows 管道对照脚本](app-cases/controller-pipe-parity.py)
 - 独立命令提供 `-d`、`-f`、`-ext-ctl`、`-secret`、`-t`、`-v`、`age`、`generate` 和 `convert-ruleset`。常规守护进程入口已接入 Front Door，`RUST_ANYTHING_UNIT_DAEMON=original` 可切回参考实现。
@@ -168,6 +168,7 @@ cargo build --manifest-path rust/app/Cargo.toml
 python3 rust/app-cases/tunnel-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tunnel-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/debug/mihomo
+unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.ipv4.tcp_fastopen=519 net.mptcp.enabled=0 && python3 rust/app-cases/inbound-socket-parity.py --mptcp-fallback --fast-open-data --front-door rust/app/target/debug/mihomo'
 cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo
@@ -177,7 +178,7 @@ python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/deb
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
-- 透明代理及 HTTP、SOCKS 等其他自定义入站仍待迁移。固定目标转发目前支持数字监听端口，系统服务名、入站 MPTCP 及部分配置错误文案仍待对齐。命名隧道的非零 Linux `routing-mark` 和其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- 透明代理及 HTTP、SOCKS 等其他自定义入站仍待迁移。固定目标转发目前支持数字监听端口，系统服务名及部分配置错误文案仍待对齐。出站 MPTCP 和其他平台的入站 TFO 尚待迁移验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

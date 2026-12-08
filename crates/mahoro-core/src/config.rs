@@ -220,6 +220,7 @@ impl RawConfig {
     pub fn tcp_listen_options(&self) -> TcpListenOptions {
         TcpListenOptions {
             fast_open: self.inbound_tfo,
+            multipath: self.inbound_mptcp,
         }
     }
 }

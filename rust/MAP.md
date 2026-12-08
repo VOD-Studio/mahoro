@@ -96,7 +96,7 @@
 | 0 | `component/auth/` | 40 | 73 | 1 (0) | native-rust + app-replay | done (AuthStore constant-time verify) |
 | 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | done (ParseECHConfig/ParseECHConfigList in mahoro-tls::ech) |
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
-| 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | open |
+| 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | in_progress (Linux inbound MPTCP negotiation and fallback verified; outbound dialers pending) |
 | 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | open |
 | 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | done (HostsTable trie + /etc/hosts mtime cache in mahoro-dns::hosts) |
 | 0 | `component/slowdown/` | 114 | 61 | 2 (0) | native-rust + app-replay | open |
@@ -139,7 +139,7 @@
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and SOCKS5 UDP associations verified with inner tracking, connected UDP dialing used by WireGuard pending) |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
-| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | in_progress (top-level and named TCP/UDP forwards, port ranges, routing overrides, source NAT, reload and Linux inbound TFO verified; service names and MPTCP pending) |
+| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | in_progress (top-level and named TCP/UDP forwards, port ranges, routing overrides, source NAT, reload, routing marks and Linux inbound TFO and MPTCP verified; service names pending) |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
 | 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | open |
 | 7 | `transport/xhttp/` | 2457 | 0 | 17 (2) | cgo-eligible | open |
