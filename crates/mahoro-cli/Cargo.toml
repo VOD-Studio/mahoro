@@ -21,6 +21,7 @@ tun-userspace = ["mahoro-core/tun-userspace"]
 low-memory = ["mahoro-core/low-memory"]
 android-cmfa = ["mahoro-core/android-cmfa"]
 utls-boring = ["mahoro-tls/utls-boring"]
+controller-ech = ["mahoro-tls/openssl-ech", "dep:openssl", "dep:tokio-openssl"]
 proto-faketcp = ["mahoro-outbound/proto-faketcp"]
 proto-wireguard = ["mahoro-outbound/proto-wireguard"]
 proto-easytier = ["mahoro-outbound/proto-easytier"]
@@ -45,8 +46,10 @@ mahoro-inbound = { path = "../mahoro-inbound" }
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
 notify = "8.2"
+openssl = { version = "0.10.82", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
+tokio-openssl = { version = "0.6.5", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }

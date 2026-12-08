@@ -1,10 +1,10 @@
 //! Encrypted Client Hello (`ECHConfig` / `ECHConfigList`) wire parser.
 //!
-//! Ported from `reference/mihomo/component/ech/echparser/echparser.go` (RFC 9460 / draft-ietf-tls-esni-18).
+//! Ported from `reference/mihomo/component/ech/echparser/echparser.go` (RFC 9849).
 
 use std::fmt;
 
-/// ECH draft-13+ / RFC 9460 config version (`0xfe0d`).
+/// RFC 9849 ECH config version (`0xfe0d`).
 pub const EXTENSION_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 
 /// HPKE symmetric cipher suite pair inside an [`EchConfig`].
@@ -57,7 +57,7 @@ impl fmt::Display for EchParseError {
 impl std::error::Error for EchParseError {}
 
 /// Parses a single `ECHConfig`. Returns `Ok(None)` if the entry has an unsupported version
-/// and should be skipped per RFC 9460.
+/// and should be skipped per RFC 9849.
 pub fn parse_ech_config(enc: &[u8]) -> Result<(Option<EchConfig>, usize), EchParseError> {
     if enc.len() < 4 {
         return Err(EchParseError { field: "version" });
@@ -165,7 +165,10 @@ fn read_u8_vec<'a>(s: &mut &'a [u8], field: &'static str) -> Result<&'a [u8], Ec
     Ok(out)
 }
 
-fn read_u16_vec<'a>(s: &mut &'a [u8], field: &'static str) -> Result<&'a [u8], EchParseError> {
+pub(super) fn read_u16_vec<'a>(
+    s: &mut &'a [u8],
+    field: &'static str,
+) -> Result<&'a [u8], EchParseError> {
     let len = usize::from(read_u16(s, field)?);
     if s.len() < len {
         return Err(EchParseError { field });

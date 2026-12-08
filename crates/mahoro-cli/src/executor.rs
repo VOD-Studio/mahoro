@@ -816,7 +816,7 @@ fn core_asset_base() -> String {
     format!("mahoro-{os}-{arch}")
 }
 
-fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, String> {
     if !path.is_absolute() {
         return Err("path is not a absolute path".to_owned());
     }

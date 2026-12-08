@@ -4,6 +4,8 @@
 pub mod ca;
 pub mod client;
 pub mod ech;
+#[cfg(feature = "openssl-ech")]
+pub mod openssl_ech;
 
 /// Compile-time feature tags exposed for `-v` and `/version`.
 #[must_use]

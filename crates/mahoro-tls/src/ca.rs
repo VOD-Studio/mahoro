@@ -300,6 +300,12 @@ pub fn build_ephemeral_server_config(
     mode: ClientAuthMode,
     client_ca_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, CaError> {
+    let (certs, key) = ephemeral_keypair()?;
+    server_config(certs, key, alpn, mode, client_ca_pem)
+}
+
+pub(crate) fn ephemeral_keypair()
+-> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), CaError> {
     let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
         .map_err(|error| CaError::Tls(format!("generate RSA key: {error}")))?;
     let pkcs8 = key
@@ -318,13 +324,7 @@ pub fn build_ephemeral_server_config(
     let cert = params
         .self_signed(&signer)
         .map_err(|error| CaError::Tls(format!("generate self-signed certificate: {error}")))?;
-    server_config(
-        vec![cert.der().clone()],
-        pkcs8.clone_key().into(),
-        alpn,
-        mode,
-        client_ca_pem,
-    )
+    Ok((vec![cert.der().clone()], pkcs8.clone_key().into()))
 }
 
 fn server_config(

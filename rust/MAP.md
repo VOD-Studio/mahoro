@@ -128,7 +128,7 @@
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots, custom PEM/DER CA, SHA-256 fingerprint pin and default RSA controller certificate) |
-| 6 | `component/ech/` | 194 | 35 | 3 (1) | cgo-eligible | open |
+| 6 | `component/ech/` | 194 | 35 | 3 (1) | native-rust + app-replay | in_progress (ECH key generation, PEM key bundles and independent file rotation verified with Linux `controller-ech`. Default backend integration pending.) |
 | 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo; FakeIP restart and transactional allocation verified) |
@@ -164,7 +164,7 @@
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, generated default server certificates, certificate rotation, SIGHUP listener rebinding, rule-provider, proxy-provider, external DoH, restart, core upgrade, UI and geodata update routes verified. Windows named pipe implemented. Native Windows verification and server ECH pending.) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, default server certificates, certificate rotation, SIGHUP rebinding, rule and proxy providers, external DoH, restart, core upgrade, UI and geodata routes verified. Server ECH verified on Linux with `controller-ech`. Native Windows pipe verification and default-backend ECH pending.) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup, CLI overrides and SIGHUP controller recreation verified. Full service lifecycle pending.) |
 | 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon, named-pipe flags and subcommands wired. Legacy CLI replay differences remain.) |
 

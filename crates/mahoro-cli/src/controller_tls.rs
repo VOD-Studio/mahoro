@@ -1,11 +1,16 @@
+#[cfg(feature = "controller-ech")]
+mod ech;
+
 use std::collections::BTreeSet;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum_server::Server;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use axum_server::{Control, Handle, Server};
+use mahoro_api::Controller;
 use mahoro_core::config::RawConfig;
 use mahoro_tls::ca::{
     ClientAuthMode, build_ephemeral_server_config, build_server_config_with_auth,
@@ -13,11 +18,32 @@ use mahoro_tls::ca::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 type TlsServer = Server<SocketAddr, RustlsAcceptor>;
 
-pub(crate) async fn bind(
+pub(crate) async fn serve(
+    home: &Path,
+    raw: &RawConfig,
+    controller: &Controller,
+    control: Control,
+    tasks: &mut JoinSet<io::Result<()>>,
+) -> Result<(), String> {
+    #[cfg(feature = "controller-ech")]
+    if !raw.tls.ech_key.is_empty() {
+        return ech::serve(home, raw, controller, control, tasks).await;
+    }
+    let (server, reload) = bind(home, raw).await?;
+    let server = server.handle(Handle::with_control(control));
+    let router = controller.clone().router_with_config(raw);
+    tasks.spawn(async move {
+        let _reload = reload;
+        server.serve(router.into_make_service()).await
+    });
+    Ok(())
+}
+
+async fn bind(
     home: &Path,
     raw: &RawConfig,
 ) -> Result<(TlsServer, Option<CertificateReload>), String> {
@@ -29,14 +55,17 @@ pub(crate) async fn bind(
             .map_err(|error| error.to_string())??
     };
     let address = &raw.external_controller_tls;
-    let listener =
-        crate::controller_listeners::bind_tcp(address, raw.external_controller_routing_mark)
-            .await
-            .and_then(TcpListener::into_std)
-            .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
+    let listener = bind_tcp(raw)
+        .await?
+        .into_std()
+        .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
     let server = axum_server::from_tcp_rustls(listener, config.clone())
         .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
-    let rotation = match CertificateReload::start(identity, config) {
+    let rotation = match CertificateReload::watch(identity.watched_paths(), move || {
+        if let Ok(candidate) = identity.load() {
+            config.reload_from_config(candidate.get_inner());
+        }
+    }) {
         Ok(rotation) => rotation,
         Err(error) => {
             eprintln!("watch external-controller-tls key pair: {error}");
@@ -44,6 +73,13 @@ pub(crate) async fn bind(
         }
     };
     Ok((server, rotation))
+}
+
+async fn bind_tcp(raw: &RawConfig) -> Result<TcpListener, String> {
+    let address = &raw.external_controller_tls;
+    crate::controller_listeners::bind_tcp(address, raw.external_controller_routing_mark)
+        .await
+        .map_err(|error| format!("external-controller-tls {address}: {error}"))
 }
 
 enum Pem {
@@ -136,25 +172,27 @@ impl ServerIdentity {
             .map(RustlsConfig::from_config)
             .map_err(|error| format!("external-controller-tls: {error}"))
     }
+
+    fn watched_paths(&self) -> BTreeSet<PathBuf> {
+        self.key_pair
+            .as_ref()
+            .into_iter()
+            .flat_map(|(cert, key)| [cert.watched_path(), key.watched_path()])
+            .flatten()
+            .collect()
+    }
 }
 
-pub(crate) struct CertificateReload {
+struct CertificateReload {
     _watcher: RecommendedWatcher,
     task: JoinHandle<()>,
 }
 
 impl CertificateReload {
-    fn start(
-        identity: Arc<ServerIdentity>,
-        config: RustlsConfig,
+    fn watch(
+        paths: BTreeSet<PathBuf>,
+        reload: impl Fn() + Send + Sync + 'static,
     ) -> Result<Option<Self>, notify::Error> {
-        let Some((cert, key)) = &identity.key_pair else {
-            return Ok(None);
-        };
-        let paths: BTreeSet<_> = [cert.watched_path(), key.watched_path()]
-            .into_iter()
-            .flatten()
-            .collect();
         if paths.is_empty() {
             return Ok(None);
         }
@@ -177,15 +215,12 @@ impl CertificateReload {
         }
         // Recheck after registration in case a file changed during listener setup.
         let _ = wake.try_send(());
+        let reload = Arc::new(reload);
         let task = tokio::spawn(async move {
             while events.recv().await.is_some() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let identity = identity.clone();
-                if let Ok(Ok(candidate)) =
-                    tokio::task::spawn_blocking(move || identity.load()).await
-                {
-                    config.reload_from_config(candidate.get_inner());
-                }
+                let reload = reload.clone();
+                let _ = tokio::task::spawn_blocking(move || reload()).await;
             }
         });
         Ok(Some(Self {

@@ -62,21 +62,20 @@ impl ControllerListeners {
                 ),
             }
         }
-        if !raw.external_controller_tls.is_empty() {
-            match controller_tls::bind(home, &raw).await {
-                Ok((server, cert_reload)) => {
-                    let server = server.handle(Handle::with_control(self.control.clone()));
-                    let router = controller.clone().router_with_config(&raw);
-                    self.tasks.spawn(async move {
-                        let _cert_reload = cert_reload;
-                        server.serve(router.into_make_service()).await
-                    });
-                }
-                Err(error) => log_error(
-                    controller,
-                    format!("External controller tls listen error: {error}"),
-                ),
-            }
+        if !raw.external_controller_tls.is_empty()
+            && let Err(error) = controller_tls::serve(
+                home,
+                &raw,
+                controller,
+                self.control.clone(),
+                &mut self.tasks,
+            )
+            .await
+        {
+            log_error(
+                controller,
+                format!("External controller tls listen error: {error}"),
+            );
         }
         #[cfg(unix)]
         if !raw.external_controller_unix.is_empty() {
