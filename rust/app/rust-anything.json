@@ -1,0 +1,10 @@
+{
+  "schema": "rust-anything/front-door@1",
+  "name": "mihomo",
+  "commands": [
+    "age",
+    "convert-ruleset",
+    "generate"
+  ],
+  "units": []
+}

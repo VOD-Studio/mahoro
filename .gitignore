@@ -12,6 +12,7 @@ Cargo.lock
 *.mmdb
 *.dat
 *.mrs
+!rust/app-cases/**/*.mrs
 /rust/app-cases/shadow/
 /rust/obligations-fallbacks.jsonl
 .DS_Store
