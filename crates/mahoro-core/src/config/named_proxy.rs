@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
+use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_text, decode_udp, go_kind,
@@ -20,7 +21,7 @@ pub struct NamedProxyConfig {
     /// The HTTP route for Trojan WebSocket and HTTPUpgrade.
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
-    pub mux_padding: bool,
+    pub mux: MuxOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,7 @@ impl NamedProxyConfig {
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
-        let mut mux_padding = false;
+        let mut mux = MuxOptions::default();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -81,13 +82,10 @@ impl NamedProxyConfig {
                 &mut errors,
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
-            let (padding, brutal) =
-                collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            mux_padding = padding;
-            let extra_transport = brutal
-                || ["shadow-tls", "res-tls", "jls-config", "reality-config"]
-                    .iter()
-                    .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            let extra_transport = ["shadow-tls", "res-tls", "jls-config", "reality-config"]
+                .iter()
+                .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
                 extra_transport,
@@ -118,29 +116,29 @@ impl NamedProxyConfig {
             grpc_service_name,
             websocket_path,
             trojan_ss,
-            mux_padding,
+            mux,
         })
     }
 }
 
-fn decode_mux(value: Option<&DynValue>) -> Result<(bool, bool), String> {
+fn decode_mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
     let fields = match value {
-        None | Some(DynValue::Null) => return Ok((false, false)),
+        None | Some(DynValue::Null) => return Ok(MuxOptions::default()),
         Some(DynValue::Map(mapping)) => StructureDecoder::new_proxy_or_inbound(mapping),
         _ => return Err("'mux-option' is not a map".to_owned()),
     };
     let padding = decode_flag(&fields, "padding", false)?;
     let brutal = match fields.get("brutal") {
-        None | Some(DynValue::Null) => false,
+        None | Some(DynValue::Null) => None,
         Some(DynValue::Map(mapping)) => {
             let brutal = StructureDecoder::new_proxy_or_inbound(mapping);
-            decode_text(&brutal, "up", "up")?;
-            decode_text(&brutal, "down", "down")?;
-            decode_flag(&brutal, "enabled", false)?
+            let up = decode_text(&brutal, "up", "up")?;
+            let down = decode_text(&brutal, "down", "down")?;
+            decode_flag(&brutal, "enabled", false)?.then(|| BrutalRates::new(&up, &down))
         }
         _ => return Err("'mux-option.brutal' is not a map".to_owned()),
     };
-    Ok((padding, brutal))
+    Ok(MuxOptions { padding, brutal })
 }
 
 fn decode_users(

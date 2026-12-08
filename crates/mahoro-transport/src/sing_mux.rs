@@ -1,5 +1,6 @@
 //! sing-mux session negotiation and per-stream framing.
 
+mod brutal;
 mod padding;
 
 use std::future::{Future, poll_fn};
@@ -21,6 +22,8 @@ use crate::packet_stream::PacketMode;
 use crate::socks5::SocksAddr;
 use padding::PaddingStream;
 
+pub use brutal::{BrutalRates, exchange_brutal};
+
 pub const DESTINATION: &str = "sp.mux.sing-box.arpa";
 pub const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 
@@ -29,6 +32,17 @@ pub enum Protocol {
     Smux,
     Yamux,
     H2Mux,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxOptions {
+    pub padding: bool,
+    pub brutal: Option<BrutalRates>,
+}
+
+pub struct Session {
+    pub protocol: Protocol,
+    pub padded: bool,
 }
 
 pub trait MuxStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -43,7 +57,7 @@ pub async fn serve<IO, Handle, Task>(
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Box<dyn MuxStream>, Protocol) -> Task,
+    Handle: Fn(Box<dyn MuxStream>, Session) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
     let version = io.read_u8().await?;
@@ -69,22 +83,60 @@ where
         ));
     }
     if padded {
-        serve_protocol(PaddingStream::new(io), protocol, handle).await
+        serve_protocol(PaddingStream::new(io), protocol, padded, handle).await
     } else {
-        serve_protocol(io, protocol, handle).await
+        serve_protocol(io, protocol, padded, handle).await
     }
 }
 
-async fn serve_protocol<IO, Handle, Task>(io: IO, protocol: u8, handle: Handle) -> io::Result<()>
+async fn serve_protocol<IO, Handle, Task>(
+    io: IO,
+    protocol: u8,
+    padded: bool,
+    handle: Handle,
+) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Box<dyn MuxStream>, Protocol) -> Task,
+    Handle: Fn(Box<dyn MuxStream>, Session) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
     match protocol {
-        0 => crate::smux::serve(io, |stream| handle(Box::new(stream), Protocol::Smux)).await,
-        1 => serve_yamux(io, |stream| handle(stream, Protocol::Yamux)).await,
-        2 => serve_h2mux(io, |stream| handle(Box::new(stream), Protocol::H2Mux)).await,
+        0 => {
+            crate::smux::serve(io, |stream| {
+                handle(
+                    Box::new(stream),
+                    Session {
+                        protocol: Protocol::Smux,
+                        padded,
+                    },
+                )
+            })
+            .await
+        }
+        1 => {
+            serve_yamux(io, |stream| {
+                handle(
+                    stream,
+                    Session {
+                        protocol: Protocol::Yamux,
+                        padded,
+                    },
+                )
+            })
+            .await
+        }
+        2 => {
+            serve_h2mux(io, |stream| {
+                handle(
+                    Box::new(stream),
+                    Session {
+                        protocol: Protocol::H2Mux,
+                        padded,
+                    },
+                )
+            })
+            .await
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported sing-mux protocol",

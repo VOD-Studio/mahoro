@@ -1,5 +1,7 @@
 //! Authenticated TCP and UDP sessions accepted by a named Trojan listener.
 
+mod brutal;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -11,14 +13,15 @@ use std::time::Duration;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+use mahoro_net::tcp_brutal::BrutalSocket;
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
-use mahoro_transport::sing_mux::{self, MuxStream, ReplyStream, StreamRequest};
+use mahoro_transport::sing_mux::{self, MuxOptions, MuxStream, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{
-    self, CMD_MUX, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanCipher, TrojanStream,
-    TrojanUdpReader,
+    self, CMD_MUX, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanCipher, TrojanEncryption,
+    TrojanStream, TrojanUdpReader,
 };
 use mahoro_transport::uot::UotVersion;
 use mahoro_transport::v2ray_mux::server as vmess_mux;
@@ -28,16 +31,49 @@ use tokio::sync::mpsc;
 
 use crate::socks::socks_addr_to_metadata;
 use crate::{PrefixedStream, ProxyRoute, web_upgrade};
+use brutal::Carrier;
 
 pub struct TrojanHttpOptions<'a> {
     pub websocket_path: &'a str,
     pub grpc_service: &'a str,
 }
 
+#[derive(Clone)]
+pub struct TrojanConnection {
+    pub peer: SocketAddr,
+    pub local: SocketAddr,
+    brutal: Carrier,
+}
+
+impl TrojanConnection {
+    pub fn new(
+        peer: SocketAddr,
+        local: SocketAddr,
+        socket: Option<&io::Result<Arc<BrutalSocket>>>,
+    ) -> Self {
+        Self {
+            peer,
+            local,
+            brutal: Carrier::from_capture(socket),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MuxContext {
+    options: MuxOptions,
+    carrier: Carrier,
+}
+
+impl MuxContext {
+    fn nested(self, carrier: Carrier) -> Self {
+        Self { carrier, ..self }
+    }
+}
+
 pub async fn handle_trojan_http<IO>(
     mut stream: IO,
-    peer: SocketAddr,
-    local: SocketAddr,
+    connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: Arc<TrojanUsers>,
     tunnel: Arc<Tunnel>,
@@ -57,8 +93,7 @@ where
     if h2 {
         return handle_trojan_grpc(
             stream,
-            peer,
-            local,
+            connection,
             route,
             auth,
             tunnel,
@@ -72,12 +107,12 @@ where
     if upgrade.framed {
         let mut framed = WsStream::new(upgrade.stream, false).with_close_on_shutdown();
         let stream = PrefixedStream::new(upgrade.early_data, &mut framed);
-        let result = handle_trojan_route(stream, peer, local, route, &auth, tunnel).await;
+        let result = handle_trojan_route(stream, connection, route, &auth, tunnel).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), framed.shutdown()).await;
         result
     } else {
         let stream = PrefixedStream::new(upgrade.early_data, upgrade.stream);
-        handle_trojan_route(stream, peer, local, route, &auth, tunnel).await
+        handle_trojan_route(stream, connection, route, &auth, tunnel).await
     }
 }
 
@@ -99,8 +134,7 @@ async fn peek_protocol(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, V
 
 async fn handle_trojan_grpc<IO>(
     stream: IO,
-    peer: SocketAddr,
-    local: SocketAddr,
+    mut connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: Arc<TrojanUsers>,
     tunnel: Arc<Tunnel>,
@@ -112,16 +146,18 @@ where
     let name: Arc<str> = Arc::from(route.name);
     let rule: Arc<str> = Arc::from(route.rule);
     let proxy: Arc<str> = Arc::from(route.proxy);
+    connection.brutal = Carrier::nested("*gun.h2ConnWrapper", "*gun.Conn");
     serve_grpc(stream, service, move |stream| {
         let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
         let (auth, tunnel) = (auth.clone(), tunnel.clone());
+        let connection = connection.clone();
         async move {
             let route = ProxyRoute {
                 name: &name,
                 rule: &rule,
                 proxy: &proxy,
             };
-            let _ = handle_trojan_route(stream, peer, local, route, &auth, tunnel).await;
+            let _ = handle_trojan_route(stream, connection, route, &auth, tunnel).await;
         }
     })
     .await
@@ -131,7 +167,7 @@ where
 pub struct TrojanUsers {
     users: HashMap<[u8; KEY_LEN], String>,
     cipher: Option<TrojanCipher>,
-    mux_padding: bool,
+    mux: MuxOptions,
 }
 
 impl TrojanUsers {
@@ -142,7 +178,7 @@ impl TrojanUsers {
                 .map(|(name, password)| (trojan::key_from_password(password), name.clone()))
                 .collect(),
             cipher: None,
-            mux_padding: false,
+            mux: MuxOptions::default(),
         }
     }
 
@@ -151,16 +187,15 @@ impl TrojanUsers {
         Ok(self)
     }
 
-    pub fn with_mux_padding(mut self, required: bool) -> Self {
-        self.mux_padding = required;
+    pub fn with_mux(mut self, options: MuxOptions) -> Self {
+        self.mux = options;
         self
     }
 }
 
 pub async fn handle_trojan_route<IO>(
     stream: IO,
-    peer: SocketAddr,
-    local: SocketAddr,
+    connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: &TrojanUsers,
     tunnel: Arc<Tunnel>,
@@ -183,29 +218,41 @@ where
     let mut metadata = socks_addr_to_metadata(
         &address,
         InboundType::Trojan,
-        peer,
-        local,
+        connection.peer,
+        connection.local,
         route.name,
         name.clone(),
     );
     metadata.special_rules = route.rule.to_owned();
     metadata.special_proxy = route.proxy.to_owned();
-    let mux_padding = auth.mux_padding;
+    let carrier = match auth.cipher.as_ref().and_then(TrojanCipher::encryption) {
+        None => connection.brutal,
+        Some(TrojanEncryption::Aead) => Carrier::nested("*shadowaead.Conn", "*shadowaead.Conn"),
+        Some(TrojanEncryption::Legacy) => {
+            Carrier::nested("*shadowstream.Conn", "*shadowstream.Conn")
+        }
+    };
+    let mux = MuxContext {
+        options: auth.mux,
+        carrier,
+    };
     if command == CMD_MUX {
+        let mux = mux.nested(Carrier::nested("*smux.Stream", "*smux.Stream"));
         return smux::serve(stream, move |mut child| {
             let mut metadata = metadata.clone();
             let tunnel = tunnel.clone();
+            let mux = mux.clone();
             async move {
                 let Ok((command, target)) = read_request(&mut child, true).await else {
                     return;
                 };
                 set_target(&mut metadata, target);
-                let _ = relay_request(child, metadata, command, mux_padding, tunnel).await;
+                let _ = relay_request(child, metadata, command, mux, tunnel).await;
             }
         })
         .await;
     }
-    relay_request(stream, metadata, command, mux_padding, tunnel).await
+    relay_request(stream, metadata, command, mux, tunnel).await
 }
 
 fn set_target(metadata: &mut Metadata, target: SocksAddr) {
@@ -241,14 +288,14 @@ async fn relay_request<IO>(
     mut stream: IO,
     mut metadata: Metadata,
     command: u8,
-    mux_padding: bool,
+    mux: MuxContext,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if command == CMD_TCP {
-        relay_tcp(&mut stream, metadata, mux_padding, tunnel).await
+        relay_tcp(&mut stream, metadata, mux, tunnel).await
     } else {
         metadata.network = Network::Udp;
         metadata.host.clear();
@@ -259,7 +306,7 @@ where
 fn relay_tcp<'a>(
     stream: &'a mut (dyn MuxStream + 'a),
     metadata: Metadata,
-    mux_padding: bool,
+    mux: MuxContext,
     tunnel: Arc<Tunnel>,
 ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
     Box::pin(async move {
@@ -267,20 +314,24 @@ fn relay_tcp<'a>(
             return relay_uot(stream, metadata, version, tunnel).await;
         }
         if metadata.host == sing_mux::DESTINATION {
-            return sing_mux::serve(stream, mux_padding, move |child, protocol| {
+            return sing_mux::serve(stream, mux.options.padding, move |child, session| {
                 let mut metadata = metadata.clone();
-                if protocol == sing_mux::Protocol::H2Mux {
+                if session.protocol == sing_mux::Protocol::H2Mux {
                     // Reference HTTP body streams do not have a local socket address.
                     metadata.in_ip = None;
                     metadata.in_port = 0;
                 }
-                relay_mux_child(child, metadata, mux_padding, tunnel.clone())
+                relay_mux_child(child, metadata, mux.clone(), session, tunnel.clone())
             })
             .await;
         }
         if metadata.host == vmess_mux::DESTINATION {
+            let mux = mux.nested(Carrier::nested(
+                "*vmess.serverMuxConn",
+                "*vmess.serverMuxConn",
+            ));
             return vmess_mux::serve(stream, move |child| {
-                relay_vmess_child(child, metadata.clone(), mux_padding, tunnel.clone())
+                relay_vmess_child(child, metadata.clone(), mux.clone(), tunnel.clone())
             })
             .await;
         }
@@ -291,7 +342,8 @@ fn relay_tcp<'a>(
 async fn relay_mux_child<IO>(
     mut stream: IO,
     mut metadata: Metadata,
-    mux_padding: bool,
+    mux: MuxContext,
+    session: sing_mux::Session,
     tunnel: Arc<Tunnel>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
@@ -304,9 +356,18 @@ async fn relay_mux_child<IO>(
         StreamRequest::Tcp(target) => {
             set_target(&mut metadata, target);
             if metadata.host == sing_mux::BRUTAL_EXCHANGE {
-                reject_brutal(&mut stream).await
+                sing_mux::exchange_brutal(&mut stream, mux.options.brutal, |rate| {
+                    mux.carrier.configure(rate, session.padded)
+                })
+                .await
             } else {
-                relay_tcp(&mut stream, metadata, mux_padding, tunnel).await
+                let top = match session.protocol {
+                    sing_mux::Protocol::Smux => "*smux.Stream",
+                    sing_mux::Protocol::Yamux => "*yamux.Stream",
+                    sing_mux::Protocol::H2Mux => "*mux.httpConn",
+                };
+                let mux = mux.nested(Carrier::nested("*mux.serverConn", top));
+                relay_tcp(&mut stream, metadata, mux, tunnel).await
             }
         }
         StreamRequest::Udp(mode) => {
@@ -320,7 +381,7 @@ async fn relay_mux_child<IO>(
 async fn relay_vmess_child(
     child: vmess_mux::Child,
     mut metadata: Metadata,
-    mux_padding: bool,
+    mux: MuxContext,
     tunnel: Arc<Tunnel>,
 ) {
     metadata.in_ip = None;
@@ -328,7 +389,7 @@ async fn relay_vmess_child(
     let _ = match child {
         vmess_mux::Child::Tcp(mut stream, target) => {
             set_target(&mut metadata, target);
-            relay_tcp(&mut stream, metadata, mux_padding, tunnel).await
+            relay_tcp(&mut stream, metadata, mux, tunnel).await
         }
         vmess_mux::Child::Udp(reader, writer) => {
             metadata.network = Network::Udp;
@@ -346,13 +407,6 @@ async fn relay_vmess_child(
             }
         }
     };
-}
-
-async fn reject_brutal(mut io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
-    let _receive_rate = io.read_u64().await?;
-    let message = b"brutal is not enabled by the server";
-    io.write_all(&[0, message.len() as u8]).await?;
-    io.write_all(message).await
 }
 
 async fn relay_uot<IO>(

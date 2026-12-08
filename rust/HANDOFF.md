@@ -82,6 +82,7 @@
 - Trojan 入站接受 sing UDP-over-TCP v1 和 v2 的特殊目的地。实机对照覆盖 v2 固定目的地、逐包寻址、IPv4、IPv6、域名、空数据报、关闭控制面会话后继续转发，以及 WebSocket、原生 smux 和 sing-mux 子流。[Trojan UDP-over-TCP 实机对照](app-cases/trojan-uot-inbound-parity.py)
 - UDP-over-TCP v2 和 sing-mux 的固定目的地数据报可承载 V2Fly packetaddr。实机使用同一子流访问多个 IPv4 和 IPv6 目标，并验证逐包寻址外层缺少回包地址时，上行仍能到达 packetaddr 指定的目标。[Trojan packetaddr 实机对照](app-cases/trojan-uot-inbound-parity.py)
 - Trojan 入站识别 VMess Mux 的 `v1.mux.cool`，处理独立 TCP 子流和逐包寻址 UDP。实机覆盖原始连接、WebSocket、原生 smux 和 sing-mux 子流，以及域名、IPv4/IPv6、TCP 半关闭、服务端主动结束、保活、未知子流错误和控制面元数据。[Trojan VMess Mux 实机对照](app-cases/trojan-vmess-mux-inbound-parity.py)
+- Trojan sing-mux 支持 `mux-option.brutal` 的带宽解析、协商和 Linux socket 参数。14 种载体与参考 mihomo 的实机响应一致，失败后同一会话仍可转发。本机内核缺少 `brutal` 算法，成功响应、速率上限和 socket 选项字节已通过临时系统调用替身验证。[Trojan TCP Brutal 实机对照](app-cases/trojan-brutal-parity.py)
 - Trojan WebSocket 在认证失败或 sing-mux 填充要求未满足时，发送状态码为 1000 的 Close 帧后关闭连接。参考 mihomo、独立 Mahoro 和 Front Door 均通过帧级对照。[WebSocket 拒绝实机对照](app-cases/trojan-sing-mux-parity.py)
 - Trojan-SS 的入站 `ss-option` 和出站 `ss-opts` 支持参考 mihomo 的 10 种 AEAD、10 种旧版流加密及 `DUMMY`。独立 Mahoro、Front Door 与参考 mihomo 的各方向均通过 23 项 TCP/UDP 用例，另外验证了无证书入站、错误凭据及不支持的算法。Front Door 回退日志为空。[Trojan-SS 实机对照](app-cases/trojan-ss-parity.py)
 - Trojan 传输断开后，空闲 UDP 会话保留到 60 秒超时，控制面可以提前关闭该会话。实机脚本的 `--verify-expiry` 会等待会话自然过期。[Trojan UDP 生命周期实机对照](app-cases/trojan-inbound-parity.py)
@@ -199,7 +200,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**80/80**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**86/86**。Windows GNU 目标的 CLI 通过交叉检查。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
@@ -238,6 +239,7 @@ python3 rust/app-cases/trojan-sing-mux-parity.py --front-door rust/app/target/de
 python3 rust/app-cases/trojan-sing-mux-client-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-uot-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-vmess-mux-inbound-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-brutal-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-ss-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/rematch-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/reject-outbound-parity.py --front-door rust/app/target/debug/mihomo --wait-for-expiry

@@ -14,6 +14,11 @@ use legacy::{LegacyCipher, LegacyStream};
 
 pub struct TrojanCipher(Cipher);
 
+pub enum TrojanEncryption {
+    Aead,
+    Legacy,
+}
+
 enum Cipher {
     Plain,
     Aead(SsCipherKind, Vec<u8>),
@@ -33,6 +38,14 @@ impl fmt::Debug for TrojanCipher {
 }
 
 impl TrojanCipher {
+    pub fn encryption(&self) -> Option<TrojanEncryption> {
+        match self.0 {
+            Cipher::Plain => None,
+            Cipher::Aead(..) => Some(TrojanEncryption::Aead),
+            Cipher::Legacy(_) => Some(TrojanEncryption::Legacy),
+        }
+    }
+
     pub fn new(method: &str, password: &str) -> Result<Self, String> {
         if password.is_empty() {
             return Err("empty password".to_owned());

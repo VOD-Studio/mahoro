@@ -85,7 +85,7 @@ impl VlessAddons {
     }
 }
 
-fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+pub(crate) fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push(((v as u8) & 0x7f) | 0x80);
         v >>= 7;

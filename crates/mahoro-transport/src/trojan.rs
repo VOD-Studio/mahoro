@@ -13,7 +13,7 @@ use crate::packet_stream::{PacketFrame, PacketReader};
 use crate::socks5::SocksAddr;
 
 mod shadowsocks;
-pub use shadowsocks::{TrojanCipher, TrojanStream};
+pub use shadowsocks::{TrojanCipher, TrojanEncryption, TrojanStream};
 
 /// Maximum single Trojan UDP packet payload length (matches `maxLength = 8192`).
 pub const MAX_PACKET_LEN: usize = 8192;

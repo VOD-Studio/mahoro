@@ -2,7 +2,6 @@ mod tls;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +14,10 @@ use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
-    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
+    TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
 use mahoro_net::auth::AuthStore;
+use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -48,8 +48,11 @@ enum Authentication {
 impl Authentication {
     fn from_config(config: &NamedProxyConfig) -> Result<Self, String> {
         if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
-            let mut users = TrojanUsers::new(config.users.as_deref().unwrap_or_default())
-                .with_mux_padding(config.mux_padding);
+            if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
+                return Err("TCP Brutal is only supported on Linux".to_owned());
+            }
+            let mut users =
+                TrojanUsers::new(config.users.as_deref().unwrap_or_default()).with_mux(config.mux);
             if let Some(ss) = &config.trojan_ss {
                 users = users.with_shadowsocks(&ss.method, &ss.password)?;
             }
@@ -240,21 +243,26 @@ async fn serve(
         let auth = auth.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
+            let socket = config
+                .mux
+                .brutal
+                .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
+            let connection = TrojanConnection::new(peer, local, socket.as_ref());
             match tls {
                 Some(tls::Acceptor::Rustls(tls_config)) => {
                     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ = handle_proxy(stream, peer, local, &config, &auth, &current).await;
+                        let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
                     }
                 }
                 #[cfg(feature = "controller-ech")]
                 Some(tls::Acceptor::Ech(acceptor)) => {
                     if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                        let _ = handle_proxy(stream, peer, local, &config, &auth, &current).await;
+                        let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
                     }
                 }
                 None => {
-                    let _ = handle_proxy(stream, peer, local, &config, &auth, &current).await;
+                    let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
                 }
             }
         });
@@ -272,8 +280,7 @@ fn route(config: &NamedProxyConfig) -> ProxyRoute<'_> {
 
 async fn handle_proxy<IO>(
     stream: IO,
-    peer: SocketAddr,
-    local: SocketAddr,
+    connection: TrojanConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
     current: &Live,
@@ -281,6 +288,7 @@ async fn handle_proxy<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (peer, local) = (connection.peer, connection.local);
     let route = route(config);
     let tunnel = current.running.tunnel.clone();
     let auth = match auth {
@@ -288,8 +296,7 @@ where
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return handle_trojan_http(
                     stream,
-                    peer,
-                    local,
+                    connection,
                     route,
                     users.clone(),
                     tunnel,
@@ -300,7 +307,7 @@ where
                 )
                 .await;
             }
-            return handle_trojan_route(stream, peer, local, route, users, tunnel).await;
+            return handle_trojan_route(stream, connection, route, users, tunnel).await;
         }
         Authentication::Local(users) => Some(users.as_ref()),
         Authentication::Global => {

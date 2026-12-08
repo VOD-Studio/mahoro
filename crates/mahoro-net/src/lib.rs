@@ -14,4 +14,5 @@ pub mod sniffer;
 ))]
 mod sockopt;
 mod tcp;
+pub mod tcp_brutal;
 pub mod transparent;
