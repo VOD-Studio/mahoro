@@ -1,0 +1,36 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "mihomo",
+  "run": [
+    "reference/mihomo/bin/mihomo"
+  ],
+  "normalize": [
+    "timestamps"
+  ],
+  "normalizers": {
+    "total_time": "total time: [0-9]+ms"
+  },
+  "timeout_secs": 10,
+  "recorded": [
+    "version",
+    "test-config-file",
+    "test-config-stdin",
+    "test-config-base64",
+    "test-config-invalid-yaml",
+    "test-config-invalid-base64",
+    "test-config-env-vars",
+    "test-config-geodata-flag",
+    "test-config-age-key-flag",
+    "test-config-override-flags",
+    "convert-ruleset-domain-text",
+    "convert-ruleset-domain-yaml",
+    "convert-ruleset-ipcidr-text",
+    "convert-ruleset-ipcidr-yaml",
+    "age-convert",
+    "age-decrypt",
+    "generate-uuid",
+    "generate-ss-password-128",
+    "generate-reality-keypair",
+    "generate-wg-keypair"
+  ]
+}

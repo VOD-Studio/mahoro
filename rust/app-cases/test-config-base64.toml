@@ -1,0 +1,4 @@
+bin.name = "mihomo"
+args = ["-t", "-config", "bWl4ZWQtcG9ydDogMAptb2RlOiBydWxlCmxvZy1sZXZlbDogc2lsZW50CnJ1bGVzOgogIC0gRE9NQUlOLVNVRkZJWCxleGFtcGxlLmNvbSxESVJFQ1QKICAtIE1BVENILERJUkVDVAo="]
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,5 @@
+bin.name = "mihomo"
+args = ["convert-ruleset", "domain", "yaml", "domains.yaml", "domains.mrs"]
+status.code = 0
+fs.sandbox = true
+fs.base = "convert-ruleset-domain-yaml.in"

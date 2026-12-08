@@ -1,0 +1,5 @@
+bin.name = "mihomo"
+args = ["age", "decrypt", "AGE-SECRET-KEY-1G0M98EC4WML3SX2Z5CKRVUD0WYY7RMW83P2CU7KF6LAXPPUCGLAQCUEXRJ", "cipher.age", "plain.txt"]
+status.code = 0
+fs.sandbox = true
+fs.base = "age-decrypt.in"

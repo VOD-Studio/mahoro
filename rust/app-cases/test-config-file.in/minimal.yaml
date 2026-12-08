@@ -1,0 +1,6 @@
+mixed-port: 0
+mode: rule
+log-level: silent
+rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - MATCH,DIRECT

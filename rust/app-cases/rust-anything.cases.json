@@ -1,0 +1,93 @@
+{
+  "schema": "rust-anything-cases/1",
+  "cases": {
+    "age-convert": {
+      "digest": "9de3eceaecd4a48ba469aa163e52fb4cc2cbaf70b7d8d9f60c44671519985867",
+      "wild": []
+    },
+    "age-decrypt": {
+      "digest": "9e72fb36d72b684f50d62dab8513a870cc90455d47dfda22cc52d32f3c42fe96",
+      "wild": []
+    },
+    "convert-ruleset-domain-text": {
+      "digest": "a4626156736d0494bc4a47cc01ff6d448750295db70795766b702b30a044a0e6",
+      "wild": []
+    },
+    "convert-ruleset-domain-yaml": {
+      "digest": "fbfacf52213e64f52bc5186d03e8a8a34e3c335523a0d5668205f8129ffae1de",
+      "wild": []
+    },
+    "convert-ruleset-ipcidr-text": {
+      "digest": "980f0655872cb7a949afbc59e4f24f9ae7464dd5c841d9cb2f7f2c54a04792e8",
+      "wild": []
+    },
+    "convert-ruleset-ipcidr-yaml": {
+      "digest": "360886f839805d6a409c734b3e73d6dbd2709a25522898742b8d5956d724b3df",
+      "wild": []
+    },
+    "generate-reality-keypair": {
+      "digest": "3299f8c773aea1a05659a54d94545c515594d0c4d7f125c51f8c211b548dbd87",
+      "wild": [
+        "stdout"
+      ]
+    },
+    "generate-ss-password-128": {
+      "digest": "b026b479d44c696fafd9f7c5a14ba325b17fc066344d4368e78711756abf43ab",
+      "wild": [
+        "stdout"
+      ]
+    },
+    "generate-uuid": {
+      "digest": "d58ba4751f0f619df1533af83215cc81e86928fa2f335ecac69945ed9d319ed9",
+      "wild": [
+        "stdout"
+      ]
+    },
+    "generate-wg-keypair": {
+      "digest": "44cd61cc4a336d6831e322e3477651ff804e3faa19352c4e15e39e4bfee5d3b6",
+      "wild": [
+        "stdout"
+      ]
+    },
+    "test-config-age-key-flag": {
+      "digest": "c58d3bcc2d254236f900744c59d0936e65151c59c9eb0ce9fb868831103e5033",
+      "wild": []
+    },
+    "test-config-base64": {
+      "digest": "ecb062d946c1e5585e11d4c4b192fb88be0c97f427d3782cc8dee85d62f3847a",
+      "wild": []
+    },
+    "test-config-env-vars": {
+      "digest": "e4c35f60a6e7e7890cc066a32f086a31cfb2f2f352fa636594d8797ea5fd664d",
+      "wild": []
+    },
+    "test-config-file": {
+      "digest": "244c95368924b0b6dd15baf5c31eed23aec49a8da6e04a51e8bde7c24387dc28",
+      "wild": []
+    },
+    "test-config-geodata-flag": {
+      "digest": "84e00fab82589ddef4c977f63ae5d847fae81e8169778dce5bab3e03c14aac6e",
+      "wild": []
+    },
+    "test-config-invalid-base64": {
+      "digest": "7543b0ad45471fc2a88b051a539f88e55d89760f2182bcd4c11855dd45d5d9ca",
+      "wild": []
+    },
+    "test-config-invalid-yaml": {
+      "digest": "ed084cc64aec42c2bf29cc3c94e440e51f0e53d82de1700de22bfde7b20a4550",
+      "wild": []
+    },
+    "test-config-override-flags": {
+      "digest": "5df0d83c0c7e823b71ed2fa1dd43bdbe2e17a8ac0ce9aa31a891aeb2878fb1f1",
+      "wild": []
+    },
+    "test-config-stdin": {
+      "digest": "3dde33212ec9507620778c62f702a053213f798725bc4344037e13050b413a18",
+      "wild": []
+    },
+    "version": {
+      "digest": "e3eab01cbbe74e2af3e353a194357679b2bab3ff6c039c465f8cbe62cc09bdcf",
+      "wild": []
+    }
+  }
+}

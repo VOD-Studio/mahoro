@@ -1,0 +1,5 @@
+bin.name = "mihomo"
+args = ["-t", "-age-secret-key", "AGE-SECRET-KEY-1G0M98EC4WML3SX2Z5CKRVUD0WYY7RMW83P2CU7KF6LAXPPUCGLAQCUEXRJ", "-d", ".", "-f", "minimal.yaml"]
+status.code = 0
+fs.sandbox = true
+fs.base = "test-config-age-key-flag.in"

@@ -1,0 +1,5 @@
+bin.name = "mihomo"
+args = ["convert-ruleset", "ipcidr", "yaml", "ipcidr.yaml", "ipcidr.mrs"]
+status.code = 0
+fs.sandbox = true
+fs.base = "convert-ruleset-ipcidr-yaml.in"

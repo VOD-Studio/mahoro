@@ -1,0 +1,5 @@
+time="[..]" level=info msg="Start initial configuration in progress"
+time="[..]" level=info msg="Geodata Loader mode: memconservative"
+time="[..]" level=info msg="Geosite Matcher implementation: succinct"
+time="[..]" level=info msg="Initial configuration complete, [..]"
+configuration file config.yaml test is successful

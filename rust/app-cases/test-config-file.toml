@@ -1,0 +1,5 @@
+bin.name = "mihomo"
+args = ["-t", "-d", ".", "-f", "minimal.yaml"]
+status.code = 0
+fs.sandbox = true
+fs.base = "test-config-file.in"

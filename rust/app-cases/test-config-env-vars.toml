@@ -1,0 +1,7 @@
+bin.name = "mihomo"
+args = ["-t"]
+env.add.CLASH_CONFIG_FILE = "minimal.yaml"
+env.add.CLASH_HOME_DIR = "."
+status.code = 0
+fs.sandbox = true
+fs.base = "test-config-env-vars.in"

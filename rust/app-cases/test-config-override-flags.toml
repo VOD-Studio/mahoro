@@ -1,0 +1,5 @@
+bin.name = "mihomo"
+args = ["-t", "-d", ".", "-f", "minimal.yaml", "-ext-ui", "ui", "-ext-ctl", "127.0.0.1:9090", "-ext-ctl-tls", "127.0.0.1:9443", "-ext-ctl-unix", "/tmp/mahoro.sock", "-ext-ctl-pipe", "mahoro-pipe", "-ext-ctl-routing-mark", "123", "-secret", "test-secret", "-post-up", "true", "-post-down", "true"]
+status.code = 0
+fs.sandbox = true
+fs.base = "test-config-override-flags.in"

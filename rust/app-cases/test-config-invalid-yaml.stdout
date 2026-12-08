@@ -1,0 +1,2 @@
+time="[..]" level=error msg="yaml: line 1: did not find expected ',' or ']'"
+configuration file [CWD]/invalid.yaml test failed
