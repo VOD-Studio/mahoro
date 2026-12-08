@@ -133,7 +133,7 @@
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo) |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
-| 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | open |
+| 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | done (ConnectionManager, ConnectionTracker, Snapshot/TrafficBlip/MemoryUsage JSON) |
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | open |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | open |
