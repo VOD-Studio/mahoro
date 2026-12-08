@@ -14,5 +14,8 @@ workspace = true
 [features]
 default = []
 low-memory = []
-[dependencies]
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
+zstd = "0.14"

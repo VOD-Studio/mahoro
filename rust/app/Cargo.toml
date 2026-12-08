@@ -12,5 +12,6 @@ path = "src/main.rs"
 [dependencies]
 clap = "4"
 mahoro-crypto = { path = "../../crates/mahoro-crypto" }
+mahoro-rules = { path = "../../crates/mahoro-rules" }
 
 [workspace]
