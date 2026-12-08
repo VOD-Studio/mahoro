@@ -4,7 +4,7 @@
 //! Ported from `reference/mihomo/adapter/outbound/`.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -14,13 +14,17 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::shadowsocks::{SsCipherKind, SsStream};
-use mahoro_transport::socks5::{CMD_CONNECT, Socks5User, SocksAddr, client_handshake};
+use mahoro_transport::socks5::{
+    CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
+    encode_udp_packet,
+};
 use mahoro_transport::trojan::{self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN};
 use mahoro_transport::vless::{CMD_TCP as VLESS_CMD_TCP, VlessAddons, VlessStream};
 use mahoro_transport::vmess::{CMD_TCP as VMESS_CMD_TCP, VmessSecurity, VmessStream};
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::adapter::{
@@ -492,6 +496,95 @@ impl Socks5Adapter {
             delays: DelayStore::new(),
         }
     }
+
+    async fn connect(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        dial_server_stream(
+            &self.server,
+            self.port,
+            self.tls.as_ref(),
+            &StreamNetwork::Tcp,
+            ctx,
+        )
+        .await
+    }
+
+    async fn relay_address(&self, reply: SocksAddr, ctx: &DialContext) -> io::Result<SocketAddr> {
+        let address = reply.to_socket_addr().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid SOCKS5 UDP relay address",
+            )
+        })?;
+        let mut ip = address.ip().to_canonical();
+        if ip.is_unspecified() {
+            ip = match self.server.parse::<IpAddr>() {
+                Ok(ip) => ip,
+                Err(_) => ctx
+                    .resolver
+                    .resolve_real_ip(&self.server)
+                    .await
+                    .map_err(io::Error::other)?
+                    .ips
+                    .into_iter()
+                    .min_by_key(|ip| ip.is_ipv6())
+                    .ok_or_else(|| io::Error::other("SOCKS5 UDP relay server did not resolve"))?,
+            };
+        }
+        Ok(SocketAddr::new(ip.to_canonical(), address.port()))
+    }
+}
+
+struct Socks5Datagram {
+    control: Mutex<BoxedStream>,
+    socket: UdpSocket,
+}
+
+impl DatagramSocket for Socks5Datagram {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            let packet = encode_udp_packet(&SocksAddr::from_socket_addr(target), payload)?;
+            self.socket.send(&packet).await?;
+            Ok(payload.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            let control_closed = async {
+                let mut control = self.control.lock().await;
+                tokio::io::copy(&mut *control, &mut tokio::io::sink()).await?;
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "SOCKS5 UDP control stream closed",
+                ))
+            };
+            let size = tokio::select! {
+                biased;
+                closed = control_closed => return closed,
+                datagram = self.socket.recv(buffer) => datagram?,
+            };
+            let (source, payload) = decode_udp_packet(&buffer[..size])?;
+            let source = source.to_socket_addr().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid SOCKS5 UDP source address",
+                )
+            })?;
+            let len = payload.len();
+            buffer.copy_within(size - len..size, 0);
+            Ok((
+                len,
+                SocketAddr::new(source.ip().to_canonical(), source.port()),
+            ))
+        })
+    }
 }
 
 impl ProxyAdapter for Socks5Adapter {
@@ -510,18 +603,50 @@ impl ProxyAdapter for Socks5Adapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let mut stream = dial_server_stream(
-                &self.server,
-                self.port,
-                self.tls.as_ref(),
-                &StreamNetwork::Tcp,
-                ctx,
-            )
-            .await?;
+            let mut stream = self.connect(ctx).await?;
             let target = metadata_to_socks_addr(metadata)?;
             let _bnd =
                 client_handshake(&mut stream, &target, CMD_CONNECT, self.user.as_ref()).await?;
             Ok(stream)
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        _metadata: &'a Metadata,
+        _target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            if !self.udp {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "SOCKS5 UDP is disabled",
+                ));
+            }
+            let mut control = self.connect(ctx).await?;
+            let bind = client_handshake(
+                &mut control,
+                &SocksAddr::Ipv4(Ipv4Addr::UNSPECIFIED, 0),
+                CMD_UDP_ASSOCIATE,
+                self.user.as_ref(),
+            )
+            .await?;
+            let relay = self.relay_address(bind, ctx).await?;
+            let local = match relay {
+                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            };
+            let socket = ctx.dialer.bind_udp(local, None)?;
+            socket.connect(relay).await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(Socks5Datagram {
+                    control: Mutex::new(control),
+                    socket,
+                }),
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: self.server.clone(),
+            })
         })
     }
     fn record_delay(&self, delay_ms: u16) {

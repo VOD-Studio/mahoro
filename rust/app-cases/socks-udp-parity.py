@@ -8,6 +8,7 @@ import runpy
 import socket
 import socketserver
 import struct
+import threading
 import time
 
 
@@ -27,6 +28,34 @@ class Echo(socketserver.BaseRequestHandler):
 
 class EchoV6(socketserver.UDPServer):
     address_family = socket.AF_INET6
+
+
+class RelayControl(socketserver.BaseRequestHandler):
+    def handle(self):
+        control = self.request
+        control.settimeout(3)
+        version, count = read(control, 2)
+        assert version == 5 and 2 in read(control, count)
+        control.sendall(b"\x05\x02")
+        version, size = read(control, 2)
+        user = read(control, size)
+        password = read(control, read(control, 1)[0])
+        if (version, user, password) != (1, b"user", b"pass"):
+            control.sendall(b"\x01\x01")
+            return
+        control.sendall(b"\x01\x00")
+        assert read(control, 10) == b"\x05\x03\x00" + target("0.0.0.0", 0)
+        control.sendall(b"\x05\x00\x00" + target("0.0.0.0", self.server.relay_port))
+        self.server.retire_control.wait(5)
+
+
+class RelayEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, server = self.request
+        assert packet[:8] == b"\0\0\0" + target(LOOPBACK, 0)[:5], packet.hex()
+        self.server.received.append((self.client_address, packet))
+        reply = packet[:10] + struct.pack("!H", self.client_address[1]) + packet[10:]
+        server.sendto(reply, self.client_address)
 
 
 def read(stream, size):
@@ -196,6 +225,49 @@ rules:
     print(f"{binary}: SOCKS5 UDP parity assertions passed")
 
 
+def verify_outbound(binary, primary, alternate):
+    ctl, mixed = free_ports(2)
+    relay = socketserver.UDPServer((LOOPBACK, 0), RelayEcho)
+    relay.received = []
+    upstream = socketserver.ThreadingTCPServer((LOOPBACK, 0), RelayControl)
+    upstream.retire_control = threading.Event()
+    upstream.relay_port = relay.server_address[1]
+    config = f"""
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+proxies:
+  - name: named-udp
+    type: socks5
+    server: {LOOPBACK}
+    port: {upstream.server_address[1]}
+    username: user
+    password: pass
+    udp: true
+rules:
+  - MATCH,named-udp
+"""
+    with serving(relay), serving(upstream), daemon(binary, config, ctl, mixed), ExitStack() as stack:
+        client = start_client(stack)
+        first, second = target(LOOPBACK, primary), target(LOOPBACK, alternate)
+        source = exchange(client, mixed, first, b"first")
+        assert exchange(client, mixed, second, b"second") == source
+        assert [packet for _, packet in relay.received] == [
+            b"\0\0\0" + first + b"first",
+            b"\0\0\0" + second + b"second",
+        ], relay.received
+        assert all(peer == (LOOPBACK, source) for peer, _ in relay.received)
+        entry = connection(ctl, client)
+        assert (entry["chains"], entry["providerChains"], entry["rule"]) == (
+            ["named-udp"], [""], "Match",
+        ), entry
+        assert entry["metadata"]["remoteDestination"] == LOOPBACK, entry
+        assert (entry["upload"], entry["download"]) == (11, 15), entry
+        upstream.retire_control.set()
+        connection(ctl, client, wanted=False)
+    print(f"{binary}: SOCKS5 outbound UDP parity assertions passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -210,7 +282,9 @@ def main():
             ipv6 = None
         for binary in (args.original, args.build):
             if binary:
-                verify(str(Path(binary).resolve()), primary, alternate, ipv6)
+                path = str(Path(binary).resolve())
+                verify(path, primary, alternate, ipv6)
+                verify_outbound(path, primary, alternate)
 
 
 if __name__ == "__main__":
