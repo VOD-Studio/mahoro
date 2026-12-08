@@ -332,7 +332,7 @@ impl Tunnel {
         for (name, group) in compatible {
             tunnel.proxy_providers.insert(
                 name.clone(),
-                Arc::new(ProxyProvider::compatible(name, group)?),
+                Arc::new(ProxyProvider::compatible(name, group)),
             );
         }
         validate_upstreams(&registry)?;

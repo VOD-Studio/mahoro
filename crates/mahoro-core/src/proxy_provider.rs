@@ -5,7 +5,7 @@ mod subscription;
 
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -20,7 +20,9 @@ use mahoro_outbound::adapter::{
 };
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
 use mahoro_outbound::outbound::parse_proxy;
-use mahoro_outbound::provider::{NameFilters, ProxySnapshot, ProxySource, parse_expected_status};
+use mahoro_outbound::provider::{
+    NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,7 +45,7 @@ pub struct ProxyProvider {
     resource_lock: tokio::sync::Mutex<()>,
     health: HealthSettings,
     extra_health: RwLock<ExtraHealth>,
-    last_touch: Mutex<Option<Instant>>,
+    activity: Arc<ProviderActivity>,
     last_health_check: tokio::sync::Mutex<Option<Instant>>,
     health_updates: watch::Sender<()>,
 }
@@ -218,15 +220,14 @@ impl ProxyProvider {
             resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings::parse(decoder.get("health-check"))?,
             extra_health: RwLock::default(),
-            last_touch: Mutex::new(None),
+            activity: Arc::default(),
             last_health_check: tokio::sync::Mutex::new(None),
             health_updates: watch::Sender::new(()),
         })
     }
 
-    pub(crate) fn compatible(name: String, group: CompatibleGroup) -> Result<Self, String> {
-        let expected = parse_expected_status(&group.expected_status)?;
-        Ok(Self {
+    pub(crate) fn compatible(name: String, group: CompatibleGroup) -> Self {
+        Self {
             name,
             source: Source::Compatible,
             state: RwLock::new(ProxyProviderSnapshot {
@@ -238,16 +239,16 @@ impl ProxyProvider {
             resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings {
                 url: group.test_url,
-                timeout: DEFAULT_TEST_TIMEOUT,
-                expected,
-                interval: None,
-                lazy: true,
+                timeout: group.timeout,
+                expected: group.expected_status,
+                interval: group.interval,
+                lazy: group.lazy,
             },
             extra_health: RwLock::default(),
-            last_touch: Mutex::new(None),
+            activity: group.activity,
             last_health_check: tokio::sync::Mutex::new(None),
             health_updates: watch::Sender::new(()),
-        })
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -472,12 +473,7 @@ impl ProxyProvider {
     }
 
     pub(crate) fn recently_used(&self, interval: Duration) -> bool {
-        !self.health.lazy
-            || self
-                .last_touch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some_and(|last_touch| last_touch.elapsed() < interval)
+        !self.health.lazy || self.activity.used_within(interval)
     }
 
     pub async fn health_check(&self, context: &DialContext) {
@@ -591,10 +587,7 @@ impl ProxySource for ProxyProvider {
 
     fn touch(&self) {
         if self.health.lazy && self.health_interval().is_some() {
-            *self
-                .last_touch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+            self.activity.touch();
         }
     }
 }

@@ -628,11 +628,79 @@ rules: ["MATCH,DIRECT"]
     return cases
 
 
+def static_group_probes(binary):
+    ctl, mixed, destination = free_ports(3)
+    cases = {}
+    with (
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as fast,
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SlowRelay)) as slow,
+    ):
+        def url(name):
+            return f"http://{LOOPBACK}:80/{name}"
+
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxies:
+  - {{name: fast, type: socks5, server: "{LOOPBACK}", port: {fast}}}
+  - {{name: slow, type: socks5, server: "{LOOPBACK}", port: {slow}}}
+proxy-groups:
+  - {{name: eager, type: url-test, url: "{url('eager')}", proxies: [slow, fast], tolerance: 1, interval: 1, lazy: false}}
+  - {{name: lazy, type: fallback, url: "{url('lazy')}", proxies: [fast], interval: 1}}
+  - {{name: scheduled-selector, type: select, url: "{url('scheduled-selector')}", proxies: [fast], interval: 1, lazy: false}}
+  - {{name: default-interval, type: fallback, url: "{url('default-interval')}", proxies: [fast]}}
+  - {{name: manual, type: select, url: "{url('manual')}", proxies: [slow], timeout: 25}}
+rules: ["MATCH,lazy"]
+"""
+        with daemon(binary, config, ctl, mixed):
+            def snapshots(name):
+                status, _, result = request(ctl, "GET", f"/providers/proxies/{name}")
+                assert status == 200 and result["vehicleType"] == "Compatible" and result["proxies"]
+                return {proxy["name"]: proxy["extra"].get(url(name), {}) for proxy in result["proxies"]}
+
+            def history(name, count):
+                return wait_until(
+                    lambda: snapshots(name),
+                    lambda entries: all(len(entry.get("history", [])) >= count for entry in entries.values()),
+                    f"{name} did not record {count} probes",
+                )
+
+            def results(label, name, count=1):
+                entries = history(name, count)
+                cases[label] = {name: entry["alive"] for name, entry in entries.items()}
+                return entries
+
+            results("URLTest runs probes without use", "eager")
+            result = request(ctl, "GET", "/proxies/eager")
+            normalize_proxy(result[2])
+            assert result[2]["now"] == "fast"
+            cases["URLTest uses measured static proxies"] = result
+            results("select accepts an explicit probe interval", "scheduled-selector")
+            results("fallback uses the default probe interval", "default-interval")
+            results("non-lazy static group refreshes", "eager", 2)
+
+            lazy = history("lazy", 1)["fast"]
+            cases["unused static group only runs initial probe"] = len(lazy["history"])
+            assert len(lazy["history"]) == 1
+            with proxy_client(mixed, destination, "http") as stream:
+                stream.sendall(b"ping")
+                assert stream.recv(4) == b"pong"
+            results("actual traffic marks static group active", "lazy", 2)
+
+            cases["select without interval has no startup probe"] = snapshots("manual")
+            assert cases["select without interval has no startup probe"] == {"slow": {}}
+            cases["manual compatible provider health endpoint"] = request(ctl, "GET", "/providers/proxies/manual/healthcheck")
+            assert cases["manual compatible provider health endpoint"][0] == 204
+            manual = results("static provider timeout applies", "manual")["slow"]
+            assert not manual["alive"] and manual["history"][-1]["delay"] == 0
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file", "http", "health", "routing", "group-probes"))
+    parser.add_argument("--case", choices=("inline", "file", "http", "health", "routing", "group-probes", "static"))
     args = parser.parse_args()
     cases = {
         "inline": inline,
@@ -641,6 +709,7 @@ def main():
         "health": health_checks,
         "routing": health_routing,
         "group-probes": group_probes,
+        "static": static_group_probes,
     }
     selected = (args.case,) if args.case else cases
     return bool(sum(compare(name, cases[name](args.original), cases[name](args.build), "Proxy providers") for name in selected))

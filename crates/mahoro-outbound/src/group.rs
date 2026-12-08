@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -19,7 +20,9 @@ use crate::adapter::{
     ProxyType, TrackedStream, url_test_delay,
 };
 
-use crate::provider::{NameFilters, ProxySnapshot, ProxySource, parse_expected_status};
+use crate::provider::{
+    NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
+};
 
 #[derive(Default)]
 struct GroupSnapshot {
@@ -30,6 +33,7 @@ struct GroupSnapshot {
 struct GroupMembers {
     configured: ProxySnapshot,
     sources: Vec<Arc<dyn ProxySource>>,
+    static_activity: Option<Arc<ProviderActivity>>,
     include: Arc<NameFilters>,
     exclude: NameFilters,
     exclude_types: Vec<String>,
@@ -43,6 +47,7 @@ impl GroupMembers {
         Self {
             configured: proxies.into(),
             sources: Vec::new(),
+            static_activity: None,
             include: Arc::default(),
             exclude: NameFilters::default(),
             exclude_types: Vec::new(),
@@ -53,6 +58,9 @@ impl GroupMembers {
     }
 
     fn touch(&self) {
+        if let Some(activity) = &self.static_activity {
+            activity.touch();
+        }
         for source in &self.sources {
             source.touch();
         }
@@ -974,7 +982,11 @@ fn get_str_list(map: &IndexMap<String, DynValue>, key: &str) -> Vec<String> {
 pub struct CompatibleGroup {
     pub proxies: ProxySnapshot,
     pub test_url: String,
-    pub expected_status: String,
+    pub expected_status: Vec<RangeInclusive<u16>>,
+    pub interval: Option<Duration>,
+    pub timeout: Duration,
+    pub lazy: bool,
+    pub activity: Arc<ProviderActivity>,
 }
 
 pub fn build_proxy_groups(
@@ -1089,13 +1101,22 @@ pub fn build_proxy_groups_with_providers(
                 .unwrap_or_else(|| "*".to_owned());
             let expected = parse_expected_status(&expected_status)
                 .map_err(|error| format!("{name}: {error}"))?;
+            let interval = decoder
+                .get_u64_opt("interval")
+                .map_err(|error| error.to_string())?
+                .filter(|&seconds| seconds != 0)
+                .map(Duration::from_secs);
+            let timeout = decoder
+                .get_u64_opt("timeout")
+                .map_err(|error| error.to_string())?
+                .filter(|&milliseconds| milliseconds != 0)
+                .map_or(DEFAULT_TEST_TIMEOUT, Duration::from_millis);
+            let lazy = decoder
+                .get_bool_opt("lazy")
+                .map_err(|error| error.to_string())?
+                .unwrap_or(true);
             let url = match get_str(def, "url").filter(|url| !url.is_empty()) {
                 Some(url) => {
-                    let interval = decoder
-                        .get_u64_opt("interval")
-                        .map_err(|error| error.to_string())?
-                        .filter(|&seconds| seconds != 0)
-                        .map(Duration::from_secs);
                     for source in &sources {
                         source.register_health_check(&url, &expected, &include, interval);
                     }
@@ -1108,22 +1129,35 @@ pub fn build_proxy_groups_with_providers(
                     .unwrap_or(DEFAULT_TEST_URL)
                     .to_owned(),
             };
+            let mut static_activity = None;
             if !configured.is_empty() {
                 if providers.contains_key(&name) {
                     return Err(format!("{name}: duplicate provider"));
+                }
+                let activity = Arc::new(ProviderActivity::default());
+                let interval = interval.or_else(|| {
+                    (!kind.eq_ignore_ascii_case("select")).then(|| Duration::from_secs(300))
+                });
+                if lazy && interval.is_some() {
+                    static_activity = Some(activity.clone());
                 }
                 compatible.insert(
                     name.clone(),
                     CompatibleGroup {
                         proxies: configured.clone(),
                         test_url: url.clone(),
-                        expected_status,
+                        expected_status: expected,
+                        interval,
+                        timeout,
+                        lazy,
+                        activity,
                     },
                 );
             }
             let members = GroupMembers {
                 configured,
                 sources,
+                static_activity,
                 include,
                 exclude: NameFilters::parse(&get_str(def, "exclude-filter").unwrap_or_default())?,
                 exclude_types: get_str(def, "exclude-type")
@@ -1152,11 +1186,7 @@ pub fn build_proxy_groups_with_providers(
                         members,
                         url,
                         get_u16(def, "tolerance").unwrap_or(DEFAULT_TOLERANCE_MS),
-                        get_u16(def, "timeout")
-                            .filter(|timeout| *timeout != 0)
-                            .map_or(DEFAULT_TEST_TIMEOUT, |timeout| {
-                                Duration::from_millis(u64::from(timeout))
-                            }),
+                        timeout,
                         meta,
                     );
                     group.fixed = RwLock::new(selected.map(str::to_owned));
@@ -1209,7 +1239,11 @@ pub fn build_proxy_groups_with_providers(
             CompatibleGroup {
                 proxies: Arc::from(default_proxies.clone()),
                 test_url: String::new(),
-                expected_status: "*".to_owned(),
+                expected_status: Vec::new(),
+                interval: None,
+                timeout: DEFAULT_TEST_TIMEOUT,
+                lazy: true,
+                activity: Arc::default(),
             },
         );
         if !registry.contains_key("GLOBAL") {

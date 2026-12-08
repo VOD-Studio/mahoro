@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fancy_regex::Regex;
 
@@ -11,6 +11,26 @@ use crate::adapter::ProxyAdapter;
 
 /// One immutable generation of a provider's proxies.
 pub type ProxySnapshot = Arc<[Arc<dyn ProxyAdapter>]>;
+
+/// The last time a group used a provider, shared with its lazy health checks.
+#[derive(Default)]
+pub struct ProviderActivity(Mutex<Option<Instant>>);
+
+impl ProviderActivity {
+    pub fn touch(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    pub fn used_within(&self, interval: Duration) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|time| time.elapsed() < interval)
+    }
+}
 
 pub trait ProxySource: Send + Sync {
     fn proxies(&self) -> ProxySnapshot;
