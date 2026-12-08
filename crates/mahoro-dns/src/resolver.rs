@@ -29,7 +29,7 @@ use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
-use crate::upstream::{DnsStream, UpstreamRouter};
+use crate::upstream::{DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use crate::wire_cache::WireCache;
 
 /// Default per-upstream DNS query timeout.
@@ -393,6 +393,18 @@ impl DnsResolver {
 
     pub fn proxy_server(&self) -> &Self {
         self.proxy_server.as_deref().unwrap_or(self)
+    }
+
+    /// Resolves a DNS server address using the configured bootstrap nameservers.
+    pub async fn bootstrap_addr(&self, host: &str, port: u16) -> Result<SocketAddr, DnsError> {
+        resolve_bootstrap_addr(
+            host,
+            port,
+            &self.config.default_nameservers,
+            self.config.timeout,
+            &self.config.dial_options,
+        )
+        .await
     }
 
     fn outbound_resolvers(&self) -> impl Iterator<Item = &Self> {
@@ -994,25 +1006,27 @@ fn upstream_mappable(ip: IpAddr) -> bool {
 }
 
 async fn resolve_bootstrap_addr(
-    server: &NameServer,
+    host: &str,
+    port: u16,
     bootstrap: &[NameServer],
     timeout: Duration,
     dial_opts: &DialOptions,
 ) -> Result<SocketAddr, DnsError> {
-    if let Some(addr) = server.socket_addr() {
-        return Ok(addr);
+    if let Ok(ip) = host.parse() {
+        return Ok(SocketAddr::new(ip, port));
     }
 
     // Try configured `default-nameserver` bootstrap upstreams first.
     if !bootstrap.is_empty() {
-        let q = build_query_message(&server.host, RecordType::A)?
+        let q = build_query_message(host, RecordType::A)?
             .to_bytes()
             .map_err(|e| DnsError::Proto(e.to_string()))?;
         for ns in bootstrap {
             if let Some(ns_addr) = ns.socket_addr() {
                 let upstream = UpstreamDial {
-                    addr: ns_addr,
+                    addr: Some(ns_addr),
                     host: &ns.host,
+                    port: ns.port,
                     options: dial_opts,
                     route: None,
                 };
@@ -1024,7 +1038,7 @@ async fn resolve_bootstrap_addr(
                 if let Ok(msg) = res {
                     let (ips, _) = extract_ips_and_ttl(&msg, RecordType::A);
                     if let Some(&ip) = ips.first() {
-                        return Ok(SocketAddr::new(ip, server.port));
+                        return Ok(SocketAddr::new(ip, port));
                     }
                 }
             }
@@ -1032,18 +1046,18 @@ async fn resolve_bootstrap_addr(
     }
 
     // Fallback to OS resolver for bootstrap hostnames (e.g. `localhost`, `dns.google`).
-    let mut addrs = tokio::net::lookup_host((server.host.as_str(), server.port)).await?;
+    let mut addrs = tokio::net::lookup_host((host, port)).await?;
     addrs.next().ok_or_else(|| {
         DnsError::ResolveFailed(format!(
-            "bootstrap resolution returned no addresses for {}",
-            server.host
+            "bootstrap resolution returned no addresses for {host}"
         ))
     })
 }
 
 struct UpstreamDial<'a> {
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
     host: &'a str,
+    port: u16,
     options: &'a DialOptions,
     route: Option<(&'a dyn UpstreamRouter, &'a str)>,
 }
@@ -1052,15 +1066,28 @@ impl UpstreamDial<'_> {
     async fn connect(&self) -> Result<Box<dyn DnsStream>, DnsError> {
         if let Some((router, name)) = self.route {
             return router
-                .connect(name, self.host, self.addr)
+                .connect(name, self.host, self.port, self.addr.map(|addr| addr.ip()))
                 .await
                 .map_err(|error| DnsError::ResolveFailed(error.to_string()));
         }
         let socket = Dialer::new(self.options.clone())
-            .dial_tcp(self.addr, None)
+            .dial_tcp(self.resolved_addr()?, None)
             .await
             .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
         Ok(Box::new(socket))
+    }
+
+    fn resolved_addr(&self) -> Result<SocketAddr, DnsError> {
+        self.addr.ok_or_else(|| {
+            DnsError::ResolveFailed(format!("unresolved DNS endpoint {}", self.label()))
+        })
+    }
+
+    fn label(&self) -> String {
+        self.addr.map_or_else(
+            || format!("{}:{}", self.host, self.port),
+            |addr| addr.to_string(),
+        )
     }
 }
 
@@ -1073,11 +1100,26 @@ async fn exchange_upstream(
     bootstrap: &[NameServer],
     router: Option<&dyn UpstreamRouter>,
 ) -> Result<Message, DnsError> {
+    let route = router.zip(server.tag.as_deref());
+    let defer_hostname = route.is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
+        && matches!(
+            server.protocol,
+            NameServerProtocol::Tcp | NameServerProtocol::Tls | NameServerProtocol::Https
+        );
+    let addr = if defer_hostname {
+        server.socket_addr()
+    } else {
+        Some(
+            resolve_bootstrap_addr(&server.host, server.port, bootstrap, timeout, dial_opts)
+                .await?,
+        )
+    };
     let upstream = UpstreamDial {
-        addr: resolve_bootstrap_addr(server, bootstrap, timeout, dial_opts).await?,
+        addr,
         host: &server.host,
+        port: server.port,
         options: dial_opts,
-        route: router.zip(server.tag.as_deref()),
+        route,
     };
 
     match server.protocol {
@@ -1109,8 +1151,6 @@ async fn exchange_dot(
     }
     let tls_client =
         TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-    let addr = upstream.addr;
-
     let fut = async {
         let tcp = upstream.connect().await?;
         let mut tls = tls_client
@@ -1128,9 +1168,9 @@ async fn exchange_dot(
         Message::from_bytes(&buf).map_err(|e| DnsError::Proto(e.to_string()))
     };
 
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| DnsError::ResolveFailed(format!("DoT DNS query to {addr} timed out")))?
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        DnsError::ResolveFailed(format!("DoT DNS query to {} timed out", upstream.label()))
+    })?
 }
 
 async fn exchange_doh(
@@ -1144,9 +1184,8 @@ async fn exchange_doh(
     tls_opts.alpn = vec!["http/1.1".to_string()];
     let tls_client =
         TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-    let addr = upstream.addr;
     let host = upstream.host;
-    let port = addr.port();
+    let port = upstream.port;
 
     let host_header = if port == 443 {
         host.to_string()
@@ -1209,9 +1248,9 @@ async fn exchange_doh(
         Message::from_bytes(&body).map_err(|e| DnsError::Proto(e.to_string()))
     };
 
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| DnsError::ResolveFailed(format!("DoH DNS query to {addr} timed out")))?
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        DnsError::ResolveFailed(format!("DoH DNS query to {} timed out", upstream.label()))
+    })?
 }
 
 fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>, DnsError> {
@@ -1247,7 +1286,7 @@ async fn exchange_udp(
     query: &[u8],
     timeout: Duration,
 ) -> Result<Message, DnsError> {
-    let addr = upstream.addr;
+    let addr = upstream.resolved_addr()?;
     let fut = async {
         let wire = if let Some((router, name)) = upstream.route {
             router
@@ -1298,7 +1337,7 @@ async fn exchange_tcp(
     tokio::time::timeout(timeout, exchange_tcp_message(upstream, query))
         .await
         .map_err(|_| {
-            DnsError::ResolveFailed(format!("TCP DNS query to {} timed out", upstream.addr))
+            DnsError::ResolveFailed(format!("TCP DNS query to {} timed out", upstream.label()))
         })?
 }
 
@@ -1398,12 +1437,14 @@ mod tests {
             &'a self,
             route: &'a str,
             host: &'a str,
-            addr: SocketAddr,
+            port: u16,
+            ip: Option<IpAddr>,
         ) -> DnsIo<'a, Box<dyn DnsStream>> {
             Box::pin(async move {
                 assert_eq!(route, "relay");
-                assert_eq!(host, "127.0.0.1");
-                assert_eq!(addr.port(), 1);
+                assert_eq!(host, "localhost");
+                assert_eq!(port, 1);
+                assert_eq!(ip, None);
                 Ok(Box::new(TcpStream::connect(self.0).await?) as Box<dyn DnsStream>)
             })
         }
@@ -1728,8 +1769,8 @@ mod tests {
         assert_eq!(r_doh.ips, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
 
         for (url, endpoint, expected) in [
-            ("tls://127.0.0.1:1#relay", dot_addr, r_dot.ips),
-            ("https://127.0.0.1:1/dns-query#relay", doh_addr, r_doh.ips),
+            ("tls://localhost:1#relay", dot_addr, r_dot.ips),
+            ("https://localhost:1/dns-query#relay", doh_addr, r_doh.ips),
         ] {
             let routed = DnsResolver::new(ResolverConfig {
                 nameservers: vec![NameServer::parse(url).unwrap()],

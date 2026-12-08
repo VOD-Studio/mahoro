@@ -274,13 +274,22 @@ impl ProxyAdapter for DirectAdapter {
                     || metadata.host.is_empty()
                     || metadata.inbound_type == InboundType::Inner
             });
-            let addrs = resolve_target_addrs(
-                &metadata.host,
-                ip,
-                metadata.dst_port,
-                direct.unwrap_or(&ctx.resolver),
-            )
-            .await?;
+            let addrs = if ctx.dns_bootstrap && ip.is_none() {
+                let address = ctx
+                    .resolver
+                    .bootstrap_addr(&metadata.host, metadata.dst_port)
+                    .await
+                    .map_err(io::Error::other)?;
+                vec![address]
+            } else {
+                resolve_target_addrs(
+                    &metadata.host,
+                    ip,
+                    metadata.dst_port,
+                    direct.unwrap_or(&ctx.resolver),
+                )
+                .await?
+            };
             let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
             Ok(Box::new(tcp) as BoxedStream)
         })

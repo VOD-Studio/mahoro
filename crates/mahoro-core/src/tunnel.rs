@@ -993,7 +993,7 @@ impl DnsRoute {
         (Arc::new(DirectAdapter::new()), context)
     }
 
-    fn metadata(host: &str, addr: SocketAddr, network: Network) -> Metadata {
+    fn metadata(host: &str, port: u16, ip: Option<IpAddr>, network: Network) -> Metadata {
         Metadata {
             inbound_type: InboundType::Inner,
             network,
@@ -1002,8 +1002,8 @@ impl DnsRoute {
             } else {
                 host.to_owned()
             },
-            dst_ip: Some(addr.ip()),
-            dst_port: addr.port(),
+            dst_ip: ip,
+            dst_port: port,
             ..Default::default()
         }
     }
@@ -1014,12 +1014,16 @@ impl UpstreamRouter for DnsRoute {
         &'a self,
         route: &'a str,
         host: &'a str,
-        addr: SocketAddr,
+        port: u16,
+        ip: Option<IpAddr>,
     ) -> DnsIo<'a, Box<dyn DnsStream>> {
         Box::pin(async move {
             let tunnel = self.tunnel()?;
-            let mut metadata = Self::metadata(host, addr, Network::Tcp);
-            let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            let mut metadata = Self::metadata(host, port, ip, Network::Tcp);
+            let (proxy, mut context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            if ip.is_none() {
+                context = context.with_dns_bootstrap();
+            }
             let stream = proxy.dial_tracked(&metadata, &context).await?;
             Ok(Box::new(tunnel.proxy_dialer.track(stream, metadata)) as Box<dyn DnsStream>)
         })
@@ -1034,7 +1038,7 @@ impl UpstreamRouter for DnsRoute {
     ) -> DnsIo<'a, Vec<u8>> {
         Box::pin(async move {
             let tunnel = self.tunnel()?;
-            let mut metadata = Self::metadata(host, addr, Network::Udp);
+            let mut metadata = Self::metadata(host, addr.port(), Some(addr.ip()), Network::Udp);
             let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
             let datagram = proxy.dial_datagram(&metadata, &context).await?;
             let destination = datagram.destination;

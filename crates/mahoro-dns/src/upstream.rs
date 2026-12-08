@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -22,7 +22,8 @@ pub trait UpstreamRouter: Debug + Send + Sync {
         &'a self,
         route: &'a str,
         host: &'a str,
-        addr: SocketAddr,
+        port: u16,
+        ip: Option<IpAddr>,
     ) -> DnsIo<'a, Box<dyn DnsStream>>;
 
     fn exchange_datagram<'a>(
