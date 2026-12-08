@@ -27,7 +27,7 @@ use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::packetaddr::{self, PacketAddr};
-use mahoro_transport::shadow_tls::V1ClientStream;
+use mahoro_transport::shadow_tls::{V1ClientStream, V2ClientHandshake};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
@@ -132,15 +132,29 @@ pub enum StreamNetwork {
 #[derive(Clone, Copy)]
 struct StreamTls<'a> {
     options: &'a TlsClientOptions,
-    shadow_v1: bool,
+    shadow_tls: Option<&'a ShadowTlsClient>,
 }
 
 impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
     fn from(options: &'a TlsClientOptions) -> Self {
         Self {
             options,
-            shadow_v1: false,
+            shadow_tls: None,
         }
+    }
+}
+
+enum ShadowTlsClient {
+    V1,
+    V2(String),
+}
+
+impl std::fmt::Debug for ShadowTlsClient {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(match self {
+            Self::V1 => "ShadowTlsClient::V1",
+            Self::V2(_) => "ShadowTlsClient::V2",
+        })
     }
 }
 
@@ -232,13 +246,34 @@ async fn dial_server_transport(
     let peer = tcp.as_ref().remote_ip();
 
     let stream: BoxedStream = if let Some(tls) = tls {
-        if tls.shadow_v1 {
-            let client = TlsClient::new_tls12(tls.options).map_err(io::Error::other)?;
-            let stream = client
-                .connect(V1ClientStream::new(tcp), server)
-                .await
-                .map_err(io::Error::other)?;
-            return Ok((stream.into_inner().0.into_inner(), peer));
+        if let Some(shadow_tls) = tls.shadow_tls {
+            let stream: BoxedStream = match shadow_tls {
+                ShadowTlsClient::V1 => {
+                    let client = TlsClient::new_tls12(tls.options).map_err(io::Error::other)?;
+                    let stream = client
+                        .connect(V1ClientStream::new(tcp), server)
+                        .await
+                        .map_err(io::Error::other)?;
+                    stream.into_inner().0.into_inner()
+                }
+                ShadowTlsClient::V2(password) => {
+                    let client = TlsClient::new(tls.options).map_err(io::Error::other)?;
+                    let stream = client
+                        .connect(V2ClientHandshake::new(tcp, password.as_bytes()), server)
+                        .await
+                        .map_err(io::Error::other)?;
+                    let (stream, mut tls) = stream.into_inner();
+                    Box::new(stream.into_stream(move |mut record| {
+                        while !record.is_empty() {
+                            if !matches!(tls.read_tls(&mut record), Ok(count) if count != 0) {
+                                return false;
+                            }
+                        }
+                        tls.process_new_packets().is_ok()
+                    }))
+                }
+            };
+            return Ok((stream, peer));
         }
         let options = ech::resolve(tls.options, server, ctx).await?;
         let client = TlsClient::new(&options).map_err(|e| io::Error::other(e.to_string()))?;
@@ -267,7 +302,7 @@ async fn dial_server_stream(
     let alpn = match network {
         StreamNetwork::Http2(_) | StreamNetwork::Grpc { .. } => Some("h2"),
         StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_)
-            if tls.is_some_and(|tls| tls.shadow_v1) =>
+            if tls.is_some_and(|tls| tls.shadow_tls.is_some()) =>
         {
             Some("http/1.1")
         }
@@ -1344,7 +1379,7 @@ pub struct TrojanAdapter {
     port: u16,
     hex_key: [u8; TROJAN_KEY_LEN],
     tls: TlsClientOptions,
-    shadow_tls_v1: bool,
+    shadow_tls: Option<ShadowTlsClient>,
     client_key_files: Option<ClientKeyFiles>,
     network: StreamNetwork,
     ss_cipher: Option<trojan::TrojanCipher>,
@@ -1369,7 +1404,7 @@ impl TrojanAdapter {
             port,
             hex_key: trojan::key_from_password(password),
             tls,
-            shadow_tls_v1: false,
+            shadow_tls: None,
             client_key_files: None,
             network,
             ss_cipher: None,
@@ -1383,7 +1418,7 @@ impl TrojanAdapter {
             ClientKeyFiles::tls_options(&self.tls, self.client_key_files.as_ref()).await?;
         let tls = StreamTls {
             options: &options,
-            shadow_v1: self.shadow_tls_v1,
+            shadow_tls: self.shadow_tls.as_ref(),
         };
         let stream =
             dial_server_stream(&self.server, self.port, Some(tls), &self.network, ctx).await?;
@@ -1902,9 +1937,9 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
     }
 }
 
-fn parse_shadow_tls_v1(fields: &StructureDecoder<'_>) -> Result<bool, String> {
+fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsClient>, String> {
     let options = match fields.get("shadow-tls-opts") {
-        None | Some(DynValue::Null) => return Ok(false),
+        None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
         Some(_) => return Err("'shadow-tls-opts' is not a map".to_owned()),
     };
@@ -1916,11 +1951,42 @@ fn parse_shadow_tls_v1(fields: &StructureDecoder<'_>) -> Result<bool, String> {
         .get_string_opt("password")
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
-    match version {
-        0 if password.is_empty() => return Ok(false),
-        1 => {}
-        0 | 2 | 3 => return Err("requested ShadowTLS outbound version is unavailable".to_owned()),
+    let client = match version {
+        0 if password.is_empty() => return Ok(None),
+        1 => ShadowTlsClient::V1,
+        0 | 2 => ShadowTlsClient::V2(password),
+        3 => return Err("requested ShadowTLS outbound version is unavailable".to_owned()),
         _ => return Err(format!("shadow-tls: unknown protocol version: {version}")),
+    };
+    if matches!(client, ShadowTlsClient::V2(_))
+        && matches!(
+            fields
+                .get_string_opt("client-fingerprint")
+                .map_err(|error| error.to_string())?
+                .as_deref(),
+            Some(
+                "chrome"
+                    | "firefox"
+                    | "safari"
+                    | "ios"
+                    | "android"
+                    | "edge"
+                    | "360"
+                    | "qq"
+                    | "random"
+                    | "chrome120"
+                    | "firefox120"
+                    | "safari16"
+                    | "chrome_psk"
+                    | "chrome_psk_shuffle"
+                    | "chrome_padding_psk_shuffle"
+                    | "chrome_pq"
+                    | "chrome_pq_psk"
+                    | "randomized"
+            )
+        )
+    {
+        return Err("requested ShadowTLS client fingerprint is unavailable".to_owned());
     }
     for (layer, keys) in [
         (
@@ -1944,7 +2010,7 @@ fn parse_shadow_tls_v1(fields: &StructureDecoder<'_>) -> Result<bool, String> {
             }
         }
     }
-    Ok(true)
+    Ok(Some(client))
 }
 
 fn parse_v2ray_tls_opts(
@@ -2436,8 +2502,8 @@ pub fn parse_proxy_at(
             }
             let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            adapter.shadow_tls_v1 = parse_shadow_tls_v1(&fields)?;
-            if adapter.shadow_tls_v1 {
+            adapter.shadow_tls = parse_shadow_tls(&fields)?;
+            if adapter.shadow_tls.is_some() {
                 let text = |key| {
                     fields
                         .get_string_opt(key)

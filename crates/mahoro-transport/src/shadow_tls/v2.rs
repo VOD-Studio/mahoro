@@ -10,7 +10,7 @@ use tokio::io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrit
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{HANDSHAKE, HEADER_LEN, read_record};
+use super::{HANDSHAKE, HEADER_LEN, HandshakeRecord, read_record};
 
 const APPLICATION: u8 = 23;
 const MAX_FRAME_BODY: usize = 16_384;
@@ -21,6 +21,81 @@ fn digest_tag(mac: &Hmac<Sha1>) -> [u8; TAG_LEN] {
     mac.clone().finalize().into_bytes()[..TAG_LEN]
         .try_into()
         .unwrap()
+}
+
+/// Tracks the server bytes consumed by the TLS client until the v2 handoff.
+pub struct V2ClientHandshake<IO> {
+    io: IO,
+    record: HandshakeRecord,
+    mac: Hmac<Sha1>,
+    yield_after_record: bool,
+}
+
+impl<IO> V2ClientHandshake<IO> {
+    pub fn new(io: IO, password: &[u8]) -> Self {
+        Self {
+            io,
+            record: HandshakeRecord::default(),
+            mac: Hmac::new_from_slice(password).expect("HMAC supports any key length"),
+            yield_after_record: false,
+        }
+    }
+
+    pub fn into_stream(
+        self,
+        verify_residual: impl FnMut(&[u8]) -> bool + Send + 'static,
+    ) -> V2Stream<IO> {
+        let mut stream = V2Stream::new(self.io, Vec::new());
+        stream.first_tag = Some(digest_tag(&self.mac));
+        stream.residual_tls = Some(ResidualTls {
+            verify: Box::new(verify_residual),
+            record: Vec::new(),
+            filled: 0,
+        });
+        stream
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for V2ClientHandshake<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        // Give the TLS driver a chance to finish after processing each record.
+        // Its read loop can otherwise consume another record after Finished.
+        if std::mem::take(&mut this.yield_after_record) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let start = output.filled().len();
+        this.yield_after_record =
+            ready!(this.record.poll_read(&mut this.io, cx, output))?.is_some();
+        this.mac.update(&output.filled()[start..]);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for V2ClientHandshake<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, input)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
 }
 
 struct Transcript {
@@ -176,7 +251,8 @@ pub async fn relay_v2(
         Ok::<(), io::Error>(())
     };
 
-    let (initial, ()) = tokio::try_join!(client_to_upstream, upstream_to_client)?;
+    // Resolve a ready client handoff before forwarding more upstream records.
+    let (initial, ()) = tokio::try_join!(biased; client_to_upstream, upstream_to_client)?;
     Ok(initial)
 }
 
@@ -189,6 +265,16 @@ pub struct V2Stream<IO> {
     remaining: usize,
     pending_write: Vec<u8>,
     written: usize,
+    first_tag: Option<[u8; TAG_LEN]>,
+    residual_tls: Option<ResidualTls>,
+}
+
+type ResidualVerifier = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
+struct ResidualTls {
+    verify: ResidualVerifier,
+    record: Vec<u8>,
+    filled: usize,
 }
 
 impl<IO> V2Stream<IO> {
@@ -201,6 +287,8 @@ impl<IO> V2Stream<IO> {
             remaining: 0,
             pending_write: Vec::new(),
             written: 0,
+            first_tag: None,
+            residual_tls: None,
         }
     }
 }
@@ -218,12 +306,43 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for V2Stream<IO> {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if !this.initial.is_empty() {
-            let count = this.initial.len().min(output.remaining());
-            output.put_slice(&this.initial.split_to(count));
-            return Poll::Ready(Ok(()));
-        }
-        while this.remaining == 0 {
+        loop {
+            if !this.initial.is_empty() {
+                let count = this.initial.len().min(output.remaining());
+                output.put_slice(&this.initial.split_to(count));
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(tls) = &mut this.residual_tls
+                && tls.filled != 0
+            {
+                while tls.filled < tls.record.len() {
+                    let mut body = ReadBuf::new(&mut tls.record[tls.filled..]);
+                    ready!(Pin::new(&mut this.io).poll_read(cx, &mut body))?;
+                    if body.filled().is_empty() {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    tls.filled += body.filled().len();
+                }
+                tls.filled = 0;
+                if !(tls.verify)(&tls.record) {
+                    // The upstream's records precede the first v2 application record.
+                    this.initial = Bytes::from(std::mem::take(&mut tls.record)).slice(HEADER_LEN..);
+                    this.residual_tls = None;
+                }
+                continue;
+            }
+            if this.remaining != 0 {
+                let limit = this.remaining.min(output.remaining());
+                let mut body = ReadBuf::new(output.initialize_unfilled_to(limit));
+                ready!(Pin::new(&mut this.io).poll_read(cx, &mut body))?;
+                let count = body.filled().len();
+                if count == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+                this.remaining -= count;
+                output.advance(count);
+                return Poll::Ready(Ok(()));
+            }
             while this.header_read < HEADER_LEN {
                 let mut header = ReadBuf::new(&mut this.header[this.header_read..]);
                 ready!(Pin::new(&mut this.io).poll_read(cx, &mut header))?;
@@ -242,18 +361,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for V2Stream<IO> {
                     format!("shadow-tls: unexpected TLS record type: {}", this.header[0]),
                 )));
             }
-            this.remaining = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
+            let size = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
+            if let Some(tls) = &mut this.residual_tls {
+                tls.record.resize(HEADER_LEN + size, 0);
+                tls.record[..HEADER_LEN].copy_from_slice(&this.header);
+                tls.filled = HEADER_LEN;
+            } else {
+                this.remaining = size;
+            }
         }
-        let limit = this.remaining.min(output.remaining());
-        let mut body = ReadBuf::new(output.initialize_unfilled_to(limit));
-        ready!(Pin::new(&mut this.io).poll_read(cx, &mut body))?;
-        let count = body.filled().len();
-        if count == 0 {
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
-        this.remaining -= count;
-        output.advance(count);
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -281,10 +397,15 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for V2Stream<IO> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_pending_write(cx))?;
-        let count = input.len().min(MAX_FRAME_BODY);
+        let tag = this.first_tag.take();
+        let tag_len = tag.as_ref().map_or(0, |tag| tag.len());
+        let count = input.len().min(MAX_FRAME_BODY - tag_len);
         this.pending_write.extend_from_slice(&[APPLICATION, 3, 3]);
         this.pending_write
-            .extend_from_slice(&(count as u16).to_be_bytes());
+            .extend_from_slice(&((count + tag_len) as u16).to_be_bytes());
+        if let Some(tag) = tag {
+            this.pending_write.extend_from_slice(&tag);
+        }
         this.pending_write.extend_from_slice(&input[..count]);
         if let Poll::Ready(result) = this.poll_pending_write(cx) {
             result?;
@@ -302,5 +423,48 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for V2Stream<IO> {
         let this = self.get_mut();
         ready!(this.poll_pending_write(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn v2_client_tags_once_and_splits_large_writes() {
+        let (carrier, mut peer) = tokio_io::duplex(32 * 1024);
+        let record = [HANDSHAKE, 3, 3, 0, 3, 1, 2, 3];
+        peer.write_all(&record).await.unwrap();
+        peer.write_all(&[APPLICATION, 3, 3, 0, 1, 42])
+            .await
+            .unwrap();
+        peer.write_all(&[APPLICATION, 3, 3, 0, 3, 4, 5, 6])
+            .await
+            .unwrap();
+
+        let mut handshake = V2ClientHandshake::new(carrier, b"test");
+        let mut handshake_bytes = [0; HEADER_LEN + 3];
+        handshake.read_exact(&mut handshake_bytes).await.unwrap();
+        assert_eq!(handshake_bytes, record);
+        let mut stream = handshake.into_stream(|record| record[HEADER_LEN..] == [42]);
+        let mut first_data = [0; 3];
+        stream.read_exact(&mut first_data).await.unwrap();
+        assert_eq!(first_data, [4, 5, 6]);
+
+        let large = vec![7; MAX_FRAME_BODY];
+        stream.write_all(&large).await.unwrap();
+        let mut output = Vec::new();
+        read_record(&mut peer, &mut output).await.unwrap();
+        let mac = Hmac::<Sha1>::new_from_slice(b"test")
+            .unwrap()
+            .chain_update(record);
+        assert_eq!(&output[HEADER_LEN..HEADER_LEN + TAG_LEN], &digest_tag(&mac));
+        assert_eq!(output.len(), HEADER_LEN + MAX_FRAME_BODY);
+        assert_eq!(
+            &output[HEADER_LEN + TAG_LEN..],
+            &large[..MAX_FRAME_BODY - TAG_LEN]
+        );
+        read_record(&mut peer, &mut output).await.unwrap();
+        assert_eq!(&output[HEADER_LEN..], &[7; TAG_LEN]);
     }
 }

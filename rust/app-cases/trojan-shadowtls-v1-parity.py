@@ -150,8 +150,8 @@ rules: ["MATCH,Route"]
           flush=True)
 
 
-def handshake_server(stack, identity, ca=None):
-    server = socketserver.ThreadingTCPServer((LOOPBACK, 0), HandshakeServer)
+def handshake_server(stack, identity, ca=None, *, handler=HandshakeServer):
+    server = socketserver.ThreadingTCPServer((LOOPBACK, 0), handler)
     server.identity = identity
     server.handshakes = queue.Queue()
     server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

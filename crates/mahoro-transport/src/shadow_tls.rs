@@ -12,7 +12,7 @@ const HEADER_LEN: usize = 5;
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const HANDSHAKE: u8 = 22;
 
-pub use v2::{V2Stream, read_client_hello, relay_v2};
+pub use v2::{V2ClientHandshake, V2Stream, read_client_hello, relay_v2};
 
 async fn read_record(src: &mut (impl AsyncRead + Unpin), record: &mut Vec<u8>) -> io::Result<()> {
     record.resize(HEADER_LEN, 0);
@@ -66,9 +66,7 @@ async fn relay_finished(
 /// the raw carrier back to the caller.
 pub struct V1ClientStream<IO> {
     io: IO,
-    header: [u8; HEADER_LEN],
-    header_read: usize,
-    remaining: usize,
+    record: HandshakeRecord,
     saw_change_cipher_spec: bool,
     finished: bool,
 }
@@ -77,9 +75,7 @@ impl<IO> V1ClientStream<IO> {
     pub fn new(io: IO) -> Self {
         Self {
             io,
-            header: [0; HEADER_LEN],
-            header_read: 0,
-            remaining: 0,
+            record: HandshakeRecord::default(),
             saw_change_cipher_spec: false,
             finished: false,
         }
@@ -97,33 +93,58 @@ impl<IO: AsyncRead + Unpin> AsyncRead for V1ClientStream<IO> {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.finished || output.remaining() == 0 {
+        if this.finished {
             return Poll::Ready(Ok(()));
         }
-        if this.header_read < HEADER_LEN {
-            let start = this.header_read;
-            let end = (HEADER_LEN - start).min(output.remaining()) + start;
-            let mut header = ReadBuf::new(&mut this.header[start..end]);
-            ready!(Pin::new(&mut this.io).poll_read(cx, &mut header))?;
-            this.header_read += header.filled().len();
-            output.put_slice(header.filled());
-            if this.header_read == HEADER_LEN {
-                this.remaining = usize::from(u16::from_be_bytes([this.header[3], this.header[4]]));
-            }
-        } else {
-            let limit = this.remaining.min(output.remaining());
-            let mut body = ReadBuf::new(output.initialize_unfilled_to(limit));
-            ready!(Pin::new(&mut this.io).poll_read(cx, &mut body))?;
-            let count = body.filled().len();
-            this.remaining -= count;
-            output.advance(count);
-        }
-        if this.header_read == HEADER_LEN && this.remaining == 0 {
+        if let Some(kind) = ready!(this.record.poll_read(&mut this.io, cx, output))? {
             this.finished = this.saw_change_cipher_spec;
-            this.saw_change_cipher_spec |= this.header[0] == CHANGE_CIPHER_SPEC;
-            this.header_read = 0;
+            this.saw_change_cipher_spec |= kind == CHANGE_CIPHER_SPEC;
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+/// Supplies at most the remainder of one record to the TLS parser on each read.
+#[derive(Default)]
+struct HandshakeRecord {
+    header: [u8; HEADER_LEN],
+    header_read: usize,
+    remaining: usize,
+}
+
+impl HandshakeRecord {
+    fn poll_read(
+        &mut self,
+        io: &mut (impl AsyncRead + Unpin),
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<Option<u8>>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(None));
+        }
+        if self.header_read < HEADER_LEN {
+            let start = self.header_read;
+            let end = (HEADER_LEN - start).min(output.remaining()) + start;
+            let mut header = ReadBuf::new(&mut self.header[start..end]);
+            ready!(Pin::new(io).poll_read(cx, &mut header))?;
+            self.header_read += header.filled().len();
+            output.put_slice(header.filled());
+            if self.header_read == HEADER_LEN {
+                self.remaining = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+            }
+        } else {
+            let limit = self.remaining.min(output.remaining());
+            let mut body = ReadBuf::new(output.initialize_unfilled_to(limit));
+            ready!(Pin::new(io).poll_read(cx, &mut body))?;
+            let count = body.filled().len();
+            self.remaining -= count;
+            output.advance(count);
+        }
+        if self.header_read == HEADER_LEN && self.remaining == 0 {
+            self.header_read = 0;
+            return Poll::Ready(Ok(Some(self.header[0])));
+        }
+        Poll::Ready(Ok(None))
     }
 }
 

@@ -60,6 +60,18 @@ class TLSEcho(socketserver.BaseRequestHandler):
                 stream.sendall(data)
 
 
+class TLSHandshake(socketserver.BaseRequestHandler):
+    def handle(self):
+        with self.server.context.wrap_socket(self.request, server_side=True) as stream:
+            version = stream.version()
+            try:
+                closed = stream.recv(1) == b""
+            except (BrokenPipeError, ConnectionResetError):
+                # The upstream can close before OpenSSL flushes its TLS 1.3 session ticket.
+                closed = True
+            self.server.handshakes.put((version, closed, False))
+
+
 def exchange_records(stream):
     stream.sendall(CLIENT_HELLO[:4])
     stream.sendall(CLIENT_HELLO[4:])
@@ -106,7 +118,7 @@ def verify_tls_fallback(port, identity):
             assert read(stream, len(payload)) == payload
 
 
-def run(client, server, covers, script, tls_echo, tcp, udp):
+def run(client, server, covers, script, tls_echo, tcp, udp, fingerprint=None):
     carriers = ("Default", "Mapped", "WebSocket", "HTTPUpgrade", "gRPC")
     control, mixed, client_control, client_mixed, wire, transparent, *ports = free_ports(6 + len(carriers))
     default, mapped = covers
@@ -127,6 +139,10 @@ def run(client, server, covers, script, tls_echo, tcp, udp):
             "skip-cert-verify": True, "udp": True,
             "shadow-tls-opts": {"version": 2, "password": OUTER_PASSWORD},
         }
+        if name == "Default":
+            proxy["shadow-tls-opts"].pop("version")
+            if fingerprint:
+                proxy["client-fingerprint"] = fingerprint
         if name in ("WebSocket", "HTTPUpgrade"):
             listener["ws-path"] = "/bridge"
             proxy["network"] = "ws"
@@ -165,22 +181,28 @@ rules: ["MATCH,Route"]
         for name in carriers:
             cover, tls = (mapped, "TLSv1.2") if name in ("Mapped", "WebSocket", "gRPC") else (default, "TLSv1.3")
             assert request(client_control, "PUT", "/proxies/Route", {"name": name})[0] == 204
-            with v1["grpc"]["tunnel"](client_mixed, tcp, b"v2 handshake") as stream:
-                _, _, body = request(control, "GET", "/connections")
-                flows = [item for item in body["connections"]
-                         if (item["metadata"]["network"], item["metadata"]["inboundName"]) == ("tcp", name)]
-                assert len(flows) == 1 and flows[0]["metadata"]["inboundUser"] == "v2-user", body
-                stream.sendall(b"v2 application")
-                assert read(stream, 14) == b"v2 application"
-            v1["h2"]["shared"]["udp_roundtrip"](client_control, client_mixed, udp)
+            payload = b"v2 handshake" * (1800 if name == "Default" else 1)
+            try:
+                with v1["grpc"]["tunnel"](client_mixed, tcp, payload) as stream:
+                    _, _, body = request(control, "GET", "/connections")
+                    flows = [item for item in body["connections"]
+                             if (item["metadata"]["network"], item["metadata"]["inboundName"]) == ("tcp", name)]
+                    assert len(flows) == 1 and flows[0]["metadata"]["inboundUser"] == "v2-user", body
+                    stream.sendall(b"v2 application")
+                    assert read(stream, 14) == b"v2 application"
+                v1["h2"]["shared"]["udp_roundtrip"](client_control, client_mixed, udp)
+            except (AssertionError, OSError) as error:
+                error.add_note(f"{client} -> {server}, carrier {name} ({tls})")
+                raise
             for _ in range(1 if name == "gRPC" else 2):
                 assert cover.handshakes.get(timeout=5) == (tls, True, False), (client, server, name)
         verify_handoff(wire, script, tcp, previous=False)
         verify_handoff(wire, script, tcp, previous=True)
         verify_fallback(wire, script)
         verify_tls_fallback(transparent, default.identity)
-        assert not fallback.exists() or not fallback.read_bytes(), (client, server)
-    print(f"{client} -> {server}: ShadowTLS v2 TLS 1.2 and 1.3, TCP/UDP, SNI, tag handoff and fallback passed",
+        assert bool(fallback.exists() and fallback.read_bytes()) == bool(fingerprint), (client, server)
+    profile = f" ({fingerprint} via reference fallback)" if fingerprint else ""
+    print(f"{client} -> {server}{profile}: ShadowTLS v2 TLS 1.2 and 1.3, TCP/UDP, SNI, tag handoff and fallback passed",
           flush=True)
 
 
@@ -194,12 +216,12 @@ def main():
     with ExitStack() as stack:
         cert = v1["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(cert("localhost"))
-        default = handshake_server(stack, identity)
+        default = handshake_server(stack, identity, handler=TLSHandshake)
         mapped = handshake_server(stack, identity)
         mapped.context.maximum_version = ssl.TLSVersion.TLSv1_2
         # A TLS 1.3-only upstream removes ambiguity in the default SNI case.
         default.context.minimum_version = ssl.TLSVersion.TLSv1_3
-        default.context.num_tickets = 0
+        default.context.num_tickets = 1
         script = socketserver.ThreadingTCPServer((LOOPBACK, 0), ScriptedTLS)
         script.completed = queue.Queue()
         stack.enter_context(serving(script))
@@ -211,7 +233,13 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), v1["h2"]["vmess"]["Echo"])))
         for binary in (original, args.build, args.front_door):
             if binary:
-                run(original, str(Path(binary).resolve()), (default, mapped), script, tls_echo, tcp, udp)
+                binary = str(Path(binary).resolve())
+                run(original, binary, (default, mapped), script, tls_echo, tcp, udp)
+                if binary != original:
+                    run(binary, original, (default, mapped), script, tls_echo, tcp, udp)
+                    run(binary, binary, (default, mapped), script, tls_echo, tcp, udp)
+                if args.front_door and binary == str(Path(args.front_door).resolve()):
+                    run(binary, original, (default, mapped), script, tls_echo, tcp, udp, fingerprint="chrome")
 
 
 if __name__ == "__main__":
