@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
@@ -103,6 +104,7 @@ fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
         .dns
         .nameserver_policy
         .keys()
+        .chain(raw.dns.proxy_server_nameserver_policy.keys())
         .any(|key| matches!(policy_selector(key).0, PolicySelector::GeoSite));
     let has_fakeip_geosite = raw.dns.uses_fake_ip()
         && raw.dns.fake_ip_filter.iter().any(|line| {
@@ -167,11 +169,13 @@ pub(crate) fn nameserver_policy(
     raw: &RawConfig,
     home: &Path,
     providers: &RuleProviders,
+    entries: &IndexMap<String, StringOrVec>,
+    field: &str,
 ) -> Result<DnsPolicy, String> {
     let mut policy = DnsPolicy::default();
     let mut geosite = None;
     let mut index = 0;
-    for (key, servers) in &raw.dns.nameserver_policy {
+    for (key, servers) in entries {
         let servers = match servers {
             StringOrVec::Single(server) => vec![server.as_str()],
             StringOrVec::List(servers) => servers
@@ -182,15 +186,7 @@ pub(crate) fn nameserver_policy(
                 })
                 .collect(),
         };
-        let servers: Arc<[NameServer]> = servers
-            .into_iter()
-            .enumerate()
-            .map(|(index, server)| {
-                NameServer::parse(server)
-                    .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into();
+        let servers: Arc<[NameServer]> = parse_nameservers(servers)?.into();
         let (selector, list) = policy_selector(key);
         let list = if !matches!(selector, PolicySelector::Domain) && key.contains(',') {
             list.split_once(':').map_or(list, |(list, _)| list)
@@ -201,7 +197,7 @@ pub(crate) fn nameserver_policy(
             match selector {
                 PolicySelector::Domain => policy
                     .add_domain(entry, servers.clone())
-                    .map_err(|error| format!("dns.nameserver-policy[{index}]: {error}"))?,
+                    .map_err(|error| format!("{field}[{index}]: {error}"))?,
                 PolicySelector::GeoSite => {
                     let domain_matcher = geosite_matcher(raw, home, &mut geosite, entry)?;
                     policy.add_matcher(Arc::from(domain_matcher), servers.clone());
@@ -214,6 +210,19 @@ pub(crate) fn nameserver_policy(
         }
     }
     Ok(policy)
+}
+
+pub(crate) fn parse_nameservers<'a>(
+    servers: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<NameServer>, String> {
+    servers
+        .into_iter()
+        .enumerate()
+        .map(|(index, server)| {
+            NameServer::parse(server)
+                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
+        })
+        .collect()
 }
 
 fn geosite_matcher(

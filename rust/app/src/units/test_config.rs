@@ -148,6 +148,9 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         Tunnel::needs_dns_geodata(&config.raw)
             || !config.raw.dns.nameserver_policy.is_empty()
             || !config.raw.dns.direct_nameserver.is_empty()
+            || !config.raw.dns.proxy_server_nameserver.is_empty()
+            || !config.raw.dns.proxy_server_nameserver_policy.is_empty()
+            || config.raw.dns.respect_rules
             || config.raw.dns.uses_fake_ip()
     });
     if let Some(config) = &validated

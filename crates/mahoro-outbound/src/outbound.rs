@@ -113,7 +113,7 @@ async fn dial_server_stream(
     let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
         stream
     } else {
-        let addrs = resolve_target_addrs(server, None, port, &ctx.resolver).await?;
+        let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
         Box::new(ctx.dialer.dial_tcp_concurrent(&addrs, None).await?)
     };
     let peer = tcp.as_ref().remote_ip();
@@ -582,6 +582,7 @@ impl Socks5Adapter {
                 Ok(ip) => ip,
                 Err(_) => ctx
                     .resolver
+                    .proxy_server()
                     .resolve_real_ip(&self.server)
                     .await
                     .map_err(io::Error::other)?
@@ -914,6 +915,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 ShadowsocksUdpTransport::Datagram => {
                     let ip = ctx
                         .resolver
+                        .proxy_server()
                         .resolve_real_ip(&self.server)
                         .await
                         .map_err(io::Error::other)?

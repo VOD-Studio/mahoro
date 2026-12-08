@@ -189,6 +189,11 @@ impl Tunnel {
         home: &Path,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
+        if raw.dns.respect_rules && raw.dns.proxy_server_nameserver.is_empty() {
+            return Err(
+                "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty".into(),
+            );
+        }
 
         // Build DNS resolver from RawConfig
         let mut hosts = HostsTable::new(raw.dns.use_system_hosts);
@@ -221,16 +226,9 @@ impl Tunnel {
             .map(|s| NameServer::parse(s))
             .collect::<Result<_, _>>()
             .map_err(|error| error.to_string())?;
-        let direct_nameservers = raw
-            .dns
-            .direct_nameserver
-            .iter()
-            .enumerate()
-            .map(|(index, server)| {
-                NameServer::parse(server)
-                    .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let direct_nameservers = crate::dns_config::parse_nameservers(
+            raw.dns.direct_nameserver.iter().map(String::as_str),
+        )?;
         let default_nameservers: Vec<NameServer> = raw
             .dns
             .default_nameserver
@@ -286,6 +284,19 @@ impl Tunnel {
                 .map_err(|error| format!("rule provider {name}: {error}"))?;
             rule_providers.insert(name.clone(), Arc::new(provider));
         }
+        let proxy_nameservers = crate::dns_config::parse_nameservers(
+            raw.dns.proxy_server_nameserver.iter().map(String::as_str),
+        )?;
+        let proxy_policy = crate::dns_config::nameserver_policy(
+            raw,
+            home,
+            &rule_providers,
+            &raw.dns.proxy_server_nameserver_policy,
+            "dns.proxy-server-nameserver-policy",
+        )?;
+        if proxy_nameservers.is_empty() && !raw.dns.proxy_server_nameserver_policy.is_empty() {
+            return Err("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set".into());
+        }
         let dns = ResolverConfig {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
@@ -296,6 +307,8 @@ impl Tunnel {
                 raw,
                 home,
                 &rule_providers,
+                &raw.dns.nameserver_policy,
+                "dns.nameserver-policy",
             )?),
             hosts: Arc::new(hosts),
             use_hosts: raw.dns.use_hosts,
@@ -312,8 +325,9 @@ impl Tunnel {
         };
         let mut resolver = DnsResolver::new(dns);
         if raw.dns.enable {
-            resolver =
-                resolver.with_direct(direct_nameservers, raw.dns.direct_nameserver_follow_policy);
+            resolver = resolver
+                .with_proxy_server(proxy_nameservers, proxy_policy)
+                .with_direct(direct_nameservers, raw.dns.direct_nameserver_follow_policy);
         }
         let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());

@@ -314,6 +314,7 @@ pub struct DnsResolver {
     ipv6: AtomicBool,
     cache: Arc<WireCache>,
     direct: Option<Box<DnsResolver>>,
+    proxy_server: Option<Box<DnsResolver>>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
 
@@ -328,6 +329,7 @@ impl DnsResolver {
                 config.cache_algorithm,
             )),
             direct: None,
+            proxy_server: None,
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
@@ -337,16 +339,32 @@ impl DnsResolver {
     /// Adds a dedicated upstream and response cache for direct outbound lookups.
     #[must_use]
     pub fn with_direct(mut self, nameservers: Vec<NameServer>, follow_policy: bool) -> Self {
-        if nameservers.is_empty() {
-            return self;
-        }
-        let config = &self.config;
         let policy = if follow_policy {
-            config.policy.clone()
+            self.config.policy.clone()
         } else {
             Arc::default()
         };
-        self.direct = Some(Box::new(Self::new(ResolverConfig {
+        self.direct = self.upstream_resolver(nameservers, policy);
+        self
+    }
+
+    /// Adds a dedicated upstream and response cache for resolving proxy server addresses.
+    #[must_use]
+    pub fn with_proxy_server(mut self, nameservers: Vec<NameServer>, policy: DnsPolicy) -> Self {
+        self.proxy_server = self.upstream_resolver(nameservers, Arc::new(policy));
+        self
+    }
+
+    fn upstream_resolver(
+        &self,
+        nameservers: Vec<NameServer>,
+        policy: Arc<DnsPolicy>,
+    ) -> Option<Box<Self>> {
+        if nameservers.is_empty() {
+            return None;
+        }
+        let config = &self.config;
+        Some(Box::new(Self::new(ResolverConfig {
             ipv6: config.ipv6,
             nameservers,
             default_nameservers: config.default_nameservers.clone(),
@@ -358,18 +376,27 @@ impl DnsResolver {
             dial_options: config.dial_options.clone(),
             tls_options: config.tls_options.clone(),
             ..Default::default()
-        })));
-        self
+        })))
     }
 
     pub fn direct(&self) -> Option<&Self> {
         self.direct.as_deref()
     }
 
+    pub fn proxy_server(&self) -> &Self {
+        self.proxy_server.as_deref().unwrap_or(self)
+    }
+
+    fn outbound_resolvers(&self) -> impl Iterator<Item = &Self> {
+        [self.direct(), self.proxy_server.as_deref()]
+            .into_iter()
+            .flatten()
+    }
+
     pub fn set_ipv6(&self, enabled: bool) {
         self.ipv6.store(enabled, Ordering::Relaxed);
-        if let Some(direct) = self.direct() {
-            direct.set_ipv6(enabled);
+        for resolver in self.outbound_resolvers() {
+            resolver.set_ipv6(enabled);
         }
     }
 
@@ -749,8 +776,8 @@ impl DnsResolver {
     /// Clears all cached DNS responses (`POST /cache/dns/flush`).
     pub fn flush_cache(&self) {
         self.cache.clear();
-        if let Some(direct) = self.direct() {
-            direct.flush_cache();
+        for resolver in self.outbound_resolvers() {
+            resolver.flush_cache();
         }
     }
 
