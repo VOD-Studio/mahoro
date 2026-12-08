@@ -2,12 +2,15 @@
 //!
 //! Ported from `reference/mihomo/adapter/adapter.go` and `constant/adapters.go`.
 
+use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -15,14 +18,64 @@ use mahoro_common::metadata::{Metadata, Network};
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::Dialer;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// Maximum delay history entries retained per proxy (matches mihomo's `maxHistory = 10`).
 pub const MAX_DELAY_HISTORY: usize = 10;
 
 /// Type-erased async bidirectional byte stream returned by outbound adapters.
-pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
+    fn remote_ip(&self) -> Option<IpAddr>;
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
+    fn remote_ip(&self) -> Option<IpAddr> {
+        let stream = self as &dyn Any;
+        if let Some(tcp) = stream.downcast_ref::<tokio::net::TcpStream>() {
+            return tcp.peer_addr().ok().map(|peer| peer.ip().to_canonical());
+        }
+        stream
+            .downcast_ref::<StreamWithPeer>()
+            .and_then(|stream| stream.peer)
+    }
+}
+
+struct StreamWithPeer {
+    stream: BoxedStream,
+    peer: Option<IpAddr>,
+}
+
+pub(crate) fn with_remote_ip(stream: BoxedStream, peer: Option<IpAddr>) -> BoxedStream {
+    Box::new(StreamWithPeer { stream, peer })
+}
+
+impl AsyncRead for StreamWithPeer {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StreamWithPeer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 /// Boxed [`AsyncStream`] returned by [`ProxyAdapter::dial_tcp`].
 pub type BoxedStream = Box<dyn AsyncStream>;

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
+    with_remote_ip,
 };
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -95,6 +96,7 @@ async fn dial_server_stream(
 ) -> io::Result<BoxedStream> {
     let addrs = resolve_target_addrs(server, None, port, ctx).await?;
     let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
+    let peer = tcp.peer_addr().ok().map(|addr| addr.ip().to_canonical());
 
     let mut stream: BoxedStream = if let Some(t_opts) = tls_opts {
         let client = TlsClient::new(t_opts).map_err(|e| io::Error::other(e.to_string()))?;
@@ -115,7 +117,7 @@ async fn dial_server_stream(
         }
     };
 
-    Ok(stream)
+    Ok(with_remote_ip(stream, peer))
 }
 
 // =============================================================================
@@ -527,11 +529,12 @@ impl ProxyAdapter for ShadowsocksAdapter {
         Box::pin(async move {
             let tcp =
                 dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
+            let peer = tcp.as_ref().remote_ip();
             let mut ss = SsStream::new(tcp, self.cipher, self.master_key.clone());
             let target = metadata_to_socks_addr(metadata)?;
             let addr_bytes = target.to_bytes()?;
             ss.write_all(&addr_bytes).await?;
-            Ok(Box::new(ss) as BoxedStream)
+            Ok(with_remote_ip(Box::new(ss), peer))
         })
     }
     fn record_delay(&self, delay_ms: u16) {
@@ -700,6 +703,7 @@ impl ProxyAdapter for VlessAdapter {
             )
             .await?;
             let target = metadata_to_socks_addr(metadata)?;
+            let peer = stream.as_ref().remote_ip();
             let vless = VlessStream::new(
                 stream,
                 self.uuid,
@@ -707,7 +711,7 @@ impl ProxyAdapter for VlessAdapter {
                 Some(&target),
                 self.addons.as_ref(),
             )?;
-            Ok(Box::new(vless) as BoxedStream)
+            Ok(with_remote_ip(Box::new(vless), peer))
         })
     }
     fn record_delay(&self, delay_ms: u16) {
@@ -795,9 +799,10 @@ impl ProxyAdapter for VmessAdapter {
             )
             .await?;
             let target = metadata_to_socks_addr(metadata)?;
+            let peer = stream.as_ref().remote_ip();
             let vmess =
                 VmessStream::client(stream, self.uuid, self.security, VMESS_CMD_TCP, &target)?;
-            Ok(Box::new(vmess) as BoxedStream)
+            Ok(with_remote_ip(Box::new(vmess), peer))
         })
     }
     fn record_delay(&self, delay_ms: u16) {

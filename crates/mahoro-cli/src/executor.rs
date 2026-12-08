@@ -58,11 +58,13 @@ struct Live {
     allowed: Vec<IpRange>,
     denied: Vec<IpRange>,
     skip_auth: Vec<IpRange>,
+    sniffing_configured: bool,
 }
 
 impl Live {
     async fn new(raw: RawConfig, tunnel: Arc<Tunnel>) -> Result<Self, String> {
         let addresses = inbound_addresses(&raw).await?;
+        let sniffing_configured = raw.sniffer.enable;
         let auth = AuthStore::from_entries(raw.authentication.iter().map(String::as_str));
         let allowed = prefixes(&raw.lan_allowed_ips)?;
         let denied = prefixes(&raw.lan_disallowed_ips)?;
@@ -77,6 +79,7 @@ impl Live {
             allowed,
             denied,
             skip_auth,
+            sniffing_configured,
         })
     }
 }
@@ -164,9 +167,8 @@ fn listener_task(
                 continue;
             };
             let ip = peer.ip().to_canonical();
-            if !ip.is_loopback()
-                && (!live.allowed.iter().any(|range| range.contains(ip))
-                    || live.denied.iter().any(|range| range.contains(ip)))
+            if !live.allowed.iter().any(|range| range.contains(ip))
+                || live.denied.iter().any(|range| range.contains(ip))
             {
                 continue;
             }
@@ -217,6 +219,7 @@ impl Executor {
         cache: Arc<CacheStore>,
     ) -> Result<Self, String> {
         let stats = ConnectionManager::new();
+        cache.set_store_selected(config.raw.profile.store_selected);
         let tunnel = Tunnel::from_validated_config(&config, Some(cache.clone()), stats)?;
         let live = Live::new(config.raw, tunnel).await?;
         let (sender, rx) = watch::channel(Arc::new(live));
@@ -244,7 +247,7 @@ impl Executor {
         let old = self.current();
         let mut rebuild = false;
         let live = match change {
-            ConfigChange::Patch(patch) => {
+            ConfigChange::Patch(mut patch) => {
                 if patch.tun.as_ref().is_some_and(|v| !v.is_object())
                     || patch.tuic_server.as_ref().is_some_and(|v| !v.is_object())
                 {
@@ -262,9 +265,15 @@ impl Executor {
                 {
                     return Err("requested inbound type is unavailable".to_owned());
                 }
+                let configured = self.live.borrow().sniffing_configured;
+                if !configured {
+                    patch.sniffing = None;
+                }
                 let mut raw = (*old.raw).clone();
                 patch.apply_to(&mut raw);
-                Live::new(raw, old.tunnel.clone()).await?
+                let mut live = Live::new(raw, old.tunnel.clone()).await?;
+                live.sniffing_configured = configured;
+                live
             }
             ConfigChange::Reload {
                 path,
@@ -366,13 +375,17 @@ impl Executor {
             .set_store_selected(live.running.raw.profile.store_selected);
         let live = Arc::new(live);
         self.live.send_replace(live.clone());
-        tasks.retain(|address, task| {
-            let active = live.addresses.contains_key(address);
-            if !active {
+        let retired: Vec<_> = tasks
+            .keys()
+            .filter(|addr| !live.addresses.contains_key(addr))
+            .copied()
+            .collect();
+        for address in retired {
+            if let Some(task) = tasks.remove(&address) {
                 task.abort();
+                let _ = task.await;
             }
-            active
-        });
+        }
         for (address, listener) in pending {
             tasks.insert(
                 address,

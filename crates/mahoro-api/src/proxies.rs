@@ -218,19 +218,25 @@ fn delay_params(params: &[(String, String)], group: bool) -> Result<DelayParams<
             return Err(ApiError::bad_request());
         }
         for item in parts.into_iter().filter(|part| !part.is_empty()) {
-            let (start, end) = item.split_once('-').unwrap_or((item, item));
-            let start = start
-                .trim()
-                .parse::<u16>()
-                .map_err(|_| ApiError::bad_request())?;
-            let end = end
-                .trim()
-                .parse::<u16>()
-                .map_err(|_| ApiError::bad_request())?;
-            if start > end {
-                return Err(ApiError::bad_request());
-            }
-            ranges.push(start..=end);
+            let item = item.trim();
+            let (start, end) = if item.is_empty() {
+                ("0", "0")
+            } else {
+                item.split_once('-').unwrap_or((item, item))
+            };
+            let parse_number = |number: &str| -> Result<u16, ApiError> {
+                let number = number.trim_matches(['[', ']', ' ']);
+                if number.starts_with('+') {
+                    return Err(ApiError::bad_request());
+                }
+                number
+                    .parse::<u64>()
+                    .map(|n| n as u16)
+                    .map_err(|_| ApiError::bad_request())
+            };
+            let start = parse_number(start)?;
+            let end = parse_number(end)?;
+            ranges.push(start.min(end)..=end.max(start));
         }
     }
     Ok(DelayParams {

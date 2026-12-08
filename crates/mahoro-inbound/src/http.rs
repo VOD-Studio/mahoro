@@ -110,7 +110,8 @@ where
             .await?;
         stream.flush().await?;
 
-        let meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, authed_user);
+        let mut meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, authed_user);
+        meta.inbound_type = InboundType::Https;
         tunnel.handle_tcp(stream, meta).await
     } else {
         // Plain HTTP proxy request: extract host/port and rewrite absolute URI to origin-form path

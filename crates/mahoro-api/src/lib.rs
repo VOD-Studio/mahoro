@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -16,11 +17,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use mahoro_common::constant::LogLevel;
-use mahoro_core::cache::STORAGE_SIZE_LIMIT;
+use mahoro_core::cache::{STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
 use mahoro_core::config::{RawConfig, RawCors};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_outbound::adapter::BoxFuture;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -262,7 +263,7 @@ async fn cors(State(state): State<Controller>, request: Request, next: Next) -> 
             out.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
             out.insert(header::ACCESS_CONTROL_ALLOW_METHODS, method.clone());
             if let Some(requested) = requested {
-                let names = requested
+                let mut names: Vec<_> = requested
                     .to_str()
                     .unwrap_or_default()
                     .split(',')
@@ -273,9 +274,9 @@ async fn cors(State(state): State<Controller>, request: Request, next: Next) -> 
                             "Content-Type"
                         }
                     })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if let Ok(value) = HeaderValue::from_str(&names) {
+                    .collect();
+                names.sort_unstable();
+                if let Ok(value) = HeaderValue::from_str(&names.join(", ")) {
                     out.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, value);
                 }
             }
@@ -350,19 +351,25 @@ async fn get_storage(State(state): State<Controller>, Path(key): Path<String>) -
 async fn put_storage(
     State(state): State<Controller>,
     Path(key): Path<String>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<StatusCode, ApiError> {
+    let too_large = || ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload exceeds 1MB limit");
+    let body = body.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            too_large()
+        } else {
+            ApiError::bad_request()
+        }
+    })?;
+    decode::<IgnoredAny>(&body)?;
     if body.len() > STORAGE_SIZE_LIMIT {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload exceeds 1MB limit",
-        ));
+        return Err(too_large());
     }
-    decode::<Value>(&body)?;
-    if let Some(cache) = state.tunnel().cache() {
-        cache
-            .set_storage(&key, &body)
-            .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    if key.len() <= STORAGE_KEY_SIZE_LIMIT
+        && let Some(cache) = state.tunnel().cache()
+        && let Err(error) = cache.set_storage(&key, &body)
+    {
+        state.log(LogLevel::Warning, format!("storage write failed: {error}"));
     }
     Ok(StatusCode::NO_CONTENT)
 }

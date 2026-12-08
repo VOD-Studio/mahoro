@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Compare live External Controller contracts against the pinned mihomo binary."""
+
+import argparse
+import base64
+import contextlib
+import difflib
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import socketserver
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+
+LOOPBACK = "127.0.0.1"
+SECRET = "wave-2e-loopback"
+BEARER = f"Bearer {SECRET}"
+TOKEN_QUERY = f"token={SECRET}"
+SELECTOR = "/proxies/Choose%2FProxy"
+HEADERS = {
+    "content-type",
+    "vary",
+    "access-control-allow-origin",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-private-network",
+    "access-control-max-age",
+}
+
+
+class Target(http.server.BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+class DnsTarget(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, server = self.request
+        end = packet.index(b"\x00", 12) + 5
+        question = packet[12:end]
+        response = packet[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0)
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4)
+        server.sendto(response + question + answer + socket.inet_aton("192.0.2.8"), self.client_address)
+
+
+@contextlib.contextmanager
+def serving(server):
+    with server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def free_ports(count):
+    with contextlib.ExitStack() as stack:
+        reservations = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for sock in reservations:
+            sock.bind((LOOPBACK, 0))
+        return tuple(sock.getsockname()[1] for sock in reservations)
+
+
+@contextlib.contextmanager
+def daemon(binary, body, controller_port, mixed_port):
+    with tempfile.TemporaryDirectory(prefix="mahoro-controller-") as home:
+        config = Path(home, "config.yaml")
+        config.write_text(body)
+        with open(Path(home, "process.log"), "w+") as log:
+            process = subprocess.Popen(
+                [binary, "-d", home, "-f", str(config), "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET],
+                stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TZ="UTC"),
+            )
+            try:
+                for _ in range(200):
+                    if process.poll() is not None:
+                        break
+                    try:
+                        status, _, current = request(controller_port, "GET", "/configs")
+                        ready = status == 200 and current["mixed-port"] == mixed_port
+                    except OSError:
+                        ready = False
+                    if ready:
+                        yield
+                        return
+                    time.sleep(0.025)
+                raise RuntimeError(f"{binary} failed to start")
+            except Exception:
+                log.seek(0)
+                print(f"Process log for {binary}\n{log.read()}")
+                raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+def request(port, method, path, body=None, auth=BEARER, headers=None):
+    fields = {} if headers is None else dict(headers)
+    if auth is not None:
+        fields["Authorization"] = auth
+    if isinstance(body, dict):
+        body = json.dumps(body)
+    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=5)
+    try:
+        connection.request(method, path, body, fields)
+        response = connection.getresponse()
+        content_type = response.getheader("Content-Type", "")
+        picked_headers = {
+            name: response.getheader(name) for name in HEADERS
+            if response.getheader(name) is not None
+        }
+        if "vary" in picked_headers:
+            picked_headers["vary"] = sorted(name.strip() for name in picked_headers["vary"].split(","))
+        raw = response.readline() if path in ("/traffic", "/memory") and response.status == 200 else response.read()
+        value = json.loads(raw) if content_type == "application/json" and raw else raw.decode()
+        return response.status, picked_headers, value
+    finally:
+        connection.close()
+
+
+@contextlib.contextmanager
+def websocket(port, path, auth=None):
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    with socket.create_connection((LOOPBACK, port), timeout=5) as client, client.makefile("rb") as reader:
+        headers = [
+            f"GET {path} HTTP/1.1", f"Host: {LOOPBACK}:{port}", "Upgrade: websocket",
+            "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13",
+        ]
+        if auth is not None:
+            headers.append(f"Authorization: {auth}")
+        client.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+        status = int(reader.readline().split()[1])
+        response = http.client.parse_headers(reader)
+        assert status == 101, (path, status, dict(response))
+        accept = base64.b64encode(hashlib.sha1(f"{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode()).digest())
+        assert response["Sec-WebSocket-Accept"].encode() == accept
+
+        def receive():
+            opcode, size = reader.read(2)
+            assert opcode == 0x81 and size < 128, (opcode, size)
+            if size == 126:
+                size = struct.unpack("!H", reader.read(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", reader.read(8))[0]
+            return json.loads(reader.read(size))
+
+        yield receive
+
+
+def set_dynamic_fields(response, key):
+    status, headers, body = response
+    assert status == 200, response
+    if key == "version":
+        assert isinstance(body["version"], str)
+        body["version"] = "<build version>"
+    elif key in ("proxies", "group"):
+        proxies = body["proxies"]
+        if isinstance(proxies, dict):
+            proxies = proxies.values()
+        for proxy in proxies:
+            if "id" in proxy:
+                body_id = uuid.UUID(proxy["id"])
+                proxy["id"] = "nil UUID" if body_id.int == 0 else f"UUID v{body_id.version}"
+    elif key == "rules":
+        for rule in body["rules"]:
+            for field in ("hitAt", "missAt"):
+                assert isinstance(rule["extra"][field], str)
+    elif key == "delay":
+        for name, delay in body.items():
+            assert type(delay) is int and 0 < delay <= 65535
+            body[name] = "<delay in ms>"
+    return status, headers, body
+
+
+def proxy_client(port, target_port, protocol):
+    client = socket.create_connection((LOOPBACK, port), timeout=5)
+    try:
+        if protocol == "http":
+            target = f"{LOOPBACK}:{target_port}"
+            client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+            with client.makefile("rb") as reader:
+                assert b" 200 " in reader.readline()
+                http.client.parse_headers(reader)
+        elif protocol == "socks5":
+            client.sendall(b"\x05\x01\x00")
+            assert client.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+            client.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", target_port))
+            header = client.recv(4, socket.MSG_WAITALL)
+            assert header[:2] == b"\x05\x00", header
+            assert header[3] in (1, 4)
+            client.recv(6 if header[3] == 1 else 18, socket.MSG_WAITALL)
+        else:
+            client.sendall(b"\x04\x01" + struct.pack("!H", target_port) + socket.inet_aton(LOOPBACK) + b"test\x00")
+            assert client.recv(8, socket.MSG_WAITALL)[:2] == b"\x00\x5a"
+        return client
+    except BaseException:
+        client.close()
+        raise
+
+
+def record(binary, ports, dns_port, http_port):
+    port, mixed, next_port, http_in, socks_in = ports
+    dns_config = f"""
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  nameserver: ["udp://{LOOPBACK}:{dns_port}"]
+"""
+    config = f"""
+mixed-port: {mixed}
+port: {http_in}
+socks-port: {socks_in}
+external-controller: "{LOOPBACK}:1"
+secret: overwritten-by-flag
+global-ua: parity-fixture/1
+log-level: info
+find-process-mode: off
+proxy-groups:
+  - name: Choose/Proxy
+    type: select
+    proxies: [DIRECT, REJECT]
+rules:
+  - DOMAIN-SUFFIX,example.test,Choose/Proxy
+  - MATCH,DIRECT
+""" + dns_config
+    delay_query = urllib.parse.urlencode({"url": f"http://{LOOPBACK}:{http_port}/delay", "timeout": "1000", "expected": "200-299"})
+    cases = {}
+    with daemon(binary, config, port, mixed):
+        def case(name, method, path, body=None, *, auth=BEARER, headers=None, dynamic=None):
+            result = request(port, method, path, body, auth, headers)
+            cases[name] = set_dynamic_fields(result, dynamic) if dynamic else result
+            return result[2]
+
+        case("root", "GET", "/")
+        case("version", "GET", "/version", dynamic="version")
+        case("missing Bearer", "GET", "/", auth=None)
+        case("wrong Bearer", "GET", "/", auth="Bearer overwritten-by-flag")
+        case("lowercase scheme", "GET", "/", auth=f"bearer {SECRET}")
+        case("query token on HTTP", "GET", f"/?{TOKEN_QUERY}", auth=None)
+        case("unknown path", "GET", "/missing", auth=None)
+        cors = {"Origin": "https://panel.example.test"}
+        case("CORS unauthorized", "GET", "/", auth=None, headers=cors)
+        preflight = {**cors, "Access-Control-Request-Method": "PATCH", "Access-Control-Request-Headers": "authorization, content-type",
+                     "Access-Control-Request-Private-Network": "true"}
+        case("CORS preflight", "OPTIONS", "/configs", auth=None, headers=preflight)
+        case("CORS denied header", "OPTIONS", "/configs", auth=None, headers={**preflight, "Access-Control-Request-Headers": "x-other"})
+        case("configs", "GET", "/configs")
+        case("invalid PATCH", "PATCH", "/configs", {"mode": "invalid"})
+        case("patch configs", "PATCH", "/configs", {"mode": "GLOBAL", "sniffing": True})
+        case("patched configs", "GET", "/configs/")
+        case("reset mode", "PATCH", "/configs", {"mode": "rule", "sniffing": False})
+        case("relative reload path", "PUT", "/configs", {"path": "config.yaml"})
+        case("proxy registry", "GET", "/proxies", dynamic="proxies")
+        case("proxy missing", "GET", "/proxies/missing")
+        case("proxy detail", "GET", SELECTOR + "/")
+        case("select unknown", "PUT", SELECTOR, {"name": "missing"})
+        case("select proxy", "PUT", SELECTOR, {"name": "REJECT"})
+        case("selected detail", "GET", SELECTOR)
+        case("unfix selector", "DELETE", SELECTOR)
+        case("reset selector", "PUT", SELECTOR, {"name": "DIRECT"})
+        case("not a group", "GET", "/group/DIRECT")
+        case("group list", "GET", "/group", dynamic="group")
+        cases["group list"][2]["proxies"].sort(key=lambda proxy: proxy["name"])
+        case("group detail", "GET", "/group/Choose%2FProxy")
+        case("rules", "GET", "/rules", dynamic="rules")
+        case("disable rule", "PATCH", "/rules/disable", {"-1": True, "0": True, "9": True})
+        case("disabled rule", "GET", "/rules", dynamic="rules")
+        case("invalid rules patch", "PATCH", "/rules/disable", {"NaN": True})
+        case("DNS A", "GET", "/dns/query?name=api.example.test&type=A")
+        case("invalid DNS type", "GET", "/dns/query?name=api.example.test&type=a")
+        case("flush fakeip", "POST", "/cache/fakeip/flush")
+        case("flush DNS", "POST", "/cache/dns/flush")
+        case("get missing storage", "GET", "/storage/abc%2Fdef")
+        case("put storage", "PUT", "/storage/abc%2Fdef", '{"enabled": true}')
+        case("get storage", "GET", "/storage/abc%2Fdef")
+        case("invalid storage", "PUT", "/storage/abc%2Fdef", "bad JSON")
+        long_key = "/storage/" + ("a" * 65)
+        case("ignore long storage key", "PUT", long_key, "true")
+        case("get long storage key", "GET", long_key)
+        case("oversize storage", "PUT", "/storage/large", '"' + ("x" * (1024 * 1024)) + '"')
+        case("delete storage", "DELETE", "/storage/abc%2Fdef")
+        case("deleted storage", "GET", "/storage/abc%2Fdef")
+        case("empty snapshot", "GET", "/connections")
+        case("delete unknown connection", "DELETE", "/connections/absent")
+        case("delete all connections", "DELETE", "/connections")
+        case("proxy delay invalid expected", "GET", "/proxies/DIRECT/delay?timeout=1&expected=abc")
+        case("proxy delay", "GET", f"/proxies/DIRECT/delay?{delay_query}", dynamic="delay")
+        reversed_range = delay_query.replace("200-299", "299-200")
+        case("delay reversed expected range", "GET", f"/proxies/DIRECT/delay?{reversed_range}", dynamic="delay")
+        case("group delay", "GET", f"/group/Choose%2FProxy/delay?{delay_query}", dynamic="delay")
+        case("proxy timeout", "GET", "/proxies/DIRECT/delay?timeout=0")
+        case("invalid log level", "GET", "/logs?level=bogus")
+        upgrade_headers = {"Upgrade": "websocket", "Connection": "Upgrade"}
+        case("invalid WS token overrides Bearer", "GET", "/connections?token=bogus", headers=upgrade_headers)
+        with websocket(port, f"/connections?{TOKEN_QUERY}&interval=50") as receive:
+            cases["connections WS query token"] = receive()
+            cases["connections WS interval"] = receive()
+        with websocket(port, "/traffic", auth=BEARER) as receive:
+            cases["traffic WS"] = receive()
+        with websocket(port, f"/memory?{TOKEN_QUERY}") as receive:
+            cases["memory WS initial"] = receive()
+            memory = receive()
+            assert memory["inuse"] > 0
+            cases["memory WS later"] = {**memory, "inuse": "<memory bytes>"}
+        case("traffic HTTP stream", "GET", "/traffic")
+
+        with socket.socket() as backend:
+            backend.bind((LOOPBACK, 0))
+            backend.listen()
+            backend.settimeout(5)
+            target = backend.getsockname()[1]
+            for name, inbound, protocol in (
+                ("mixed HTTP", mixed, "http"), ("mixed SOCKS4", mixed, "socks4"),
+                ("mixed SOCKS5", mixed, "socks5"), ("HTTP", http_in, "http"), ("SOCKS5", socks_in, "socks5"),
+            ):
+                with proxy_client(inbound, target, protocol) as client:
+                    upstream, _ = backend.accept()
+                    with upstream:
+                        upstream.settimeout(5)
+                        client.sendall(b"up")
+                        assert upstream.recv(2, socket.MSG_WAITALL) == b"up"
+                        upstream.sendall(b"down")
+                        assert client.recv(4, socket.MSG_WAITALL) == b"down"
+                        snapshot = request(port, "GET", "/connections")[2]
+                        active = snapshot["connections"]
+                        assert len(active) == 1, snapshot
+                        tracked = active[0]
+                        assert tracked["upload"] >= 2 and tracked["download"] >= 4, tracked
+                        tracked["id"] = str(uuid.UUID(tracked["id"]))
+                        result = request(port, "DELETE", f"/connections/{tracked['id']}")
+                        assert client.recv(1) == b""
+                        tracked["id"] = "<connection ID>"
+                        tracked["start"] = "<start time>"
+                        metadata = tracked["metadata"]
+                        assert metadata["sourcePort"] == str(client.getsockname()[1])
+                        metadata["sourcePort"] = "<client port>"
+                        assert metadata["destinationPort"] == str(target)
+                        metadata["destinationPort"] = "<target port>"
+                        tracked["upload"] = "<upload bytes>"
+                        tracked["download"] = "<download bytes>"
+                        cases[f"{name} tracker"] = tracked
+                        cases[f"{name} closed"] = result
+
+        with websocket(port, f"/logs?{TOKEN_QUERY}&level=info&format=structured") as receive:
+            case("PATCH HTTP port", "PATCH", "/configs", {"port": next_port})
+            log = receive()
+            assert re.fullmatch(r"\d\d:\d\d:\d\d", log["time"]) and log["message"]
+            cases["structured logs WS"] = {**log, "time": "<timestamp>", "message": "<log message>"}
+        with socket.create_connection((LOOPBACK, next_port), timeout=2):
+            pass
+        case("PUT config payload", "PUT", "/configs?force=true", {"payload": "mode: direct\nlog-level: silent"})
+        reloaded = case("reloaded config", "GET", "/configs")
+        assert re.fullmatch(r"clash\.meta/[\w.-]+", reloaded["global-ua"])
+        reloaded["global-ua"] = "clash.meta/<build version>"
+        case("DNS disabled", "GET", "/dns/query?name=api.example.test")
+    return cases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    args = parser.parse_args()
+    ports = free_ports(5)
+    with serving(http.server.ThreadingHTTPServer((LOOPBACK, 0), Target)) as http_port, \
+         serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), DnsTarget)) as dns_port:
+        original = record(args.original, ports, dns_port, http_port)
+        build = record(args.build, ports, dns_port, http_port)
+    failed = 0
+    for name, expected in original.items():
+        actual = build[name]
+        if expected != actual:
+            failed += 1
+            def lines(value):
+                return json.dumps(value, indent=2, sort_keys=True).splitlines()
+            print(f"FAIL {name}")
+            print("\n".join(difflib.unified_diff(lines(expected), lines(actual), fromfile="mihomo", tofile="mahoro", lineterm="")))
+    print(f"External Controller parity {len(original) - failed}/{len(original)}")
+    return bool(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

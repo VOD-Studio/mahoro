@@ -555,11 +555,15 @@ impl Tunnel {
         let chains = matched.adapter.chain(&metadata);
         let ctx = self.dial_context();
         let mut outbound = matched.adapter.dial_tcp(&metadata, &ctx).await?;
+        if let Some(ip) = outbound.as_ref().remote_ip() {
+            metadata.remote_dst = ip.to_string();
+        }
+        let provider_chains = vec![String::new(); chains.len()];
 
         let tracker = self.stats.track(NewTrackerParams {
             metadata,
             chains,
-            provider_chains: Vec::new(),
+            provider_chains,
             rule: matched.rule_name,
             rule_payload: matched.rule_payload,
             initial_upload: 0,
