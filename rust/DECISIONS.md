@@ -1,0 +1,63 @@
+# Mahoro Architecture Decision Records
+
+> Source of truth for the Mahoro (mihomo → Rust) whole-app port. ADRs are numbered in order and never renumbered; a changed decision gets a new ADR that supersedes the old one.
+
+## ADR-001: 分阶段全量重写路线（Phase 0–5）
+Status: accepted (2026-12-08)
+Context: `metacubex/mihomo` (`Meta` 分支) 包含 857 个 Go 源文件、112,595 有效行、187 个迁移单元、30+ 种协议与 149 个外部依赖，一次性全量重写交付周期长、风险不可控。
+Decision: 将全量重写划分为 6 个可独立验收的阶段：Phase 0（仓库、参考环境、Front Door、契约录制与一手调研）、Phase 1（48 单元：基础原语、离线子命令、Geo/MRS、21 种规则引擎与 YAML 配置）、Phase 2（76 单元：核心网络底座、DNS/FakeIP、Sniffer、Tunnel、External Controller API 与 12 主流协议 MVP）、Phase 3（38 单元：跨平台 TUN/Redir/TProxy、主流协议入站、WireGuard/Hysteria1/SSR/Snell/SSH/ShadowTLS/AnyTLS 与 BSD/嵌入式）、Phase 4（25 单元：前沿长尾协议、重型 VPN 与 Android/CMFA）、Phase 5（`obligations --check` 清零、`app lift`、调优与切流发布）。
+Consequences: 每阶段产出可运行、可回归对比的里程碑，在 Checkpoint 向用户汇报 `gate` / `app replay` / 回退率 / `obligations --check` 后进入下一阶段。
+
+## ADR-002: 完全兼容性契约
+Status: accepted (2026-12-08)
+Context: 现有 Clash/mihomo 生态依赖标准 YAML 订阅配置、`.mrs` 规则集、GeoIP/GeoSite/MMDB 数据，以及 MetaCubeXD、Zashboard、Clash Verge Rev、Mihomo Party、FlClash 等面板与 GUI 启动器。
+Decision: Mahoro 作为 mihomo 的 drop-in 替代品，100% 兼容 mihomo YAML 配置（含 65 个顶级 key 与历史拼写如 `tls.custom-certifactes`、YAML anchor/merge key）、CLI flags、全部 13 个 `CLASH_*` 环境变量、`.mrs`/Geo 数据格式与 External Controller REST/WS API。
+Consequences: 任何与 mihomo 基线行为的偏差默认视为移植缺陷；确需刻意变更时必须经用户批准并新增 ADR（或按规登记 `known-diffs.jsonl`）。
+
+## ADR-003: 只读参考源码组织与混合迁移策略
+Status: accepted (2026-12-08)
+Context: `rust-anything analyze` 实测 mihomo 1,172 个导出符号中仅 150 个（12.8%）可经 Go cgo 桥接，核心网络与协议模块重度依赖指针、`net.Conn`、`context.Context` 与 goroutine。
+Decision: 在 Mahoro 仓库本地保留加入 `.gitignore` 的只读目录 `reference/mihomo/`（不提交进 Git），通过 `rust/obligations-source.toml` 关联。纯算法/解析单元走 `rust-anything` cgo `bridge → record → diff → gate` 差分验证；高耦合网络 I/O 与控制面在 Rust (`tokio`) 中原生重塑，通过 `rust/app` Front Door 与 `app record` / `app replay` 在进程边界持续等价校验，最终由 `app lift` 剥离全部 Go 回退。
+Consequences: 仓库保持纯 Rust 干净结构，同时全程具备自动化契约回归与防退化门禁。
+
+## ADR-004: 全平台分期支持与 Cargo Feature 裁剪矩阵
+Status: accepted (2026-12-08)
+Context: mihomo 官方构建覆盖 Linux / macOS / Windows / FreeBSD / Android 与 30+ 架构，包含 74 个平台专属文件与 7 组 build tags。
+Decision: 从 Phase 0 起通过平台抽象隔离系统调用，分三批点亮全平台：Batch 1（Phase 1–2）覆盖 Linux / macOS / Windows (`x86_64`, `aarch64`)；Batch 2（Phase 3）扩展至 FreeBSD (`amd64`, `arm64`) 与 Linux 嵌入式/OpenWrt（`armv7`, `mips`, `mipsel`, `riscv64`, `loongarch64` musl 静态构建 + `low-memory`）；Batch 3（Phase 4）覆盖 Android（`arm64`, `armv7`, `android-cmfa` 嵌入模式与 TUN fd/protect 回调）。并通过 Cargo Feature 完整映射 mihomo build tags。
+Consequences: 全平台目标最终 100% 覆盖，同时嵌入式与移动端可按需裁剪二进制体积和内存占用。
+
+## ADR-005: 对齐基线分支与开源许可证
+Status: accepted (2026-12-08)
+Context: `metacubex/mihomo` 默认分支 `main` 为占位仓库，真实源码位于 `Meta` 分支，采用 GPL-3.0 许可证。
+Decision: 对齐 `Meta` 稳定分支（初始锁定基线 commit `0455d0d28c4526937380505153e65a843d8612e8`），Mahoro 采用 **GPL-3.0** 开源协议。
+Consequences: 参考并逐单元移植/校验 mihomo 逻辑完全合规，且可通过 `rust-anything map` 与 `app drift` 跟踪上游 `Meta` 演进。
+
+## ADR-006: 品牌标识与第三方 GUI/面板版本兼容
+Status: accepted (2026-12-08)
+Context: 面板依赖 `/version` 的 `"meta": true` 判断内核类型，部分 GUI 启动器会解析 `-v` 输出。
+Decision: `/version` 固定返回 `{"meta": true, "version": "mahoro-<ver>"}`；`-v` 默认输出 `Mahoro <ver> <os> <arch> with rustc <rustc_ver> <build_time>` 及 `Use tags:`，并提供可选兼容开关给严格匹配 `Mihomo Meta` 字符串的旧 GUI。
+Consequences: 明确 Mahoro 独立品牌身份的同时，不破坏现有面板与桌面客户端生态。
+
+## ADR-007: TLS（`rustls`）与 uTLS 指纹伪装（`utls-boring`）双后端
+Status: accepted (2026-12-08)
+Context: `client-fingerprint` 与 Reality 需要高保真模拟 Chrome/Firefox/Safari/iOS 等 ClientHello 指纹，纯 Rust `rustls` 当前难以直接覆盖所有指纹细节；而部分冷门嵌入式架构缺乏 BoringSSL C 交叉编译链。
+Decision: 默认使用纯 Rust **`rustls`**；通过可选 feature **`utls-boring`**（基于 BoringSSL）提供真实 uTLS 指纹伪装，无 C 交叉工具链的嵌入式架构可关闭该 feature 降级编译。
+Consequences: 主流平台具备完整反审查指纹能力，冷门架构保持纯 Rust 零 C 依赖可编译性。
+
+## ADR-008: TUN 用户态 TCP/IP 协议栈首期选型
+Status: accepted (2026-12-08)
+Context: Rust 无原生 `gvisor` 协议栈，而 `tun.stack` 需兼容 `system`、`gvisor` 与 `mixed`。
+Decision: `system` 栈使用 OS 原生路由与本地 socket；`gvisor` 与 `mixed` 的用户态栈首期统一采用纯 Rust **`smoltcp`** 实现。若 Phase 3 压测显示高并发吞吐不达标，再作为可选 feature 引入 `lwip` 后端。
+Consequences: 避免早期引入 C 协议栈绑定复杂度，保障内存安全与跨平台一致性。
+
+## ADR-009: 本地持久化缓存替换（`bbolt` → `redb`）
+Status: accepted (2026-12-08)
+Context: mihomo 使用 Go `bbolt`（`cache.db`）持久化选中节点、FakeIP 映射与 `/storage/{key}`，Rust 生态无成熟的 `bbolt` 写入库。
+Decision: 使用纯 Rust 嵌入式 KV 数据库 **`redb`**（独立文件 `mahoro-cache.redb`）替代 `bbolt`，不实现 `bbolt` 二进制页写入兼容；若后续需要无感继承旧节点选择，可单独提供轻量 `bbolt` 只读导入工具。
+Consequences: 消除高风险第三方二进制存储格式维护成本，获得更好的崩溃一致性与性能。
+
+## ADR-010: 重型 VPN 协议独立 Cargo Feature 隔离路线
+Status: accepted (2026-12-08)
+Context: `wireguard`/`amneziawg`、`easytier`、`openvpn`、`tailscale`、`zerotier` 引入大量依赖并显著增大二进制体积。
+Decision: 全部重型 VPN 协议以独立可选 Cargo Feature 隔离（`proto-wireguard`、`proto-easytier`、`proto-openvpn`、`proto-tailscale`、`proto-zerotier`）。其中 `easytier` 直接复用上游原生 Rust crate，`wireguard`/`amneziawg` 使用纯 Rust `boringtun`/`gotatun`，`openvpn` 纯 Rust 实现，`tailscale` 与 `zerotier` 优先采用纯 Rust 协议实现并在 Phase 4 前完成一手可行性调研（`rust/research/vpn-protocols.md`）。
+Consequences: 核心代理内核保持精简，全功能版与路由器裁剪版可由同一份代码按 feature 构建。

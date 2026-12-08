@@ -1,0 +1,29 @@
+lang = "go"
+entry = ["reference/mihomo/main.go"]
+
+# Subcommands dispatched via os.Args[1] in reference/mihomo/main.go
+commands = [
+  "convert-ruleset",
+  "generate",
+  "age",
+]
+
+# CLI flags registered via flag.*Var in reference/mihomo/main.go:init()
+flags = [
+  "-d",
+  "-f",
+  "-config",
+  "-age-secret-key",
+  "-ext-ui",
+  "-ext-ctl",
+  "-ext-ctl-tls",
+  "-ext-ctl-unix",
+  "-ext-ctl-pipe",
+  "-ext-ctl-routing-mark",
+  "-secret",
+  "-post-up",
+  "-post-down",
+  "-m",
+  "-v",
+  "-t",
+]

@@ -1,0 +1,249 @@
+# Mahoro Port Map
+
+- **Goal**: 将 `metacubex/mihomo`（`Meta` 分支 @ `0455d0d28c4526937380505153e65a843d8612e8`）全量重写为纯 Rust 代理内核 **Mahoro**（GPL-3.0），100% 兼容 mihomo 配置、CLI、环境变量与 External Controller REST/WS API。
+- **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
+- **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
+- **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
+- **Status Summary**: 0 / 187 units done（Phase 0 尚未执行）
+
+## ADR Index
+
+| ADR | Title | Status |
+| --- | --- | --- |
+| ADR-001 | 分阶段全量重写路线（Phase 0–5） | accepted (2026-12-08) |
+| ADR-002 | 完全兼容性契约（YAML / CLI / REST & WS API / MRS） | accepted (2026-12-08) |
+| ADR-003 | 只读参考源码组织（`.gitignore` `reference/mihomo/`）与混合迁移策略 | accepted (2026-12-08) |
+| ADR-004 | 全平台分期支持与 Cargo Feature 裁剪矩阵 | accepted (2026-12-08) |
+| ADR-005 | 对齐 `Meta` 分支基线与 GPL-3.0 许可证 | accepted (2026-12-08) |
+| ADR-006 | 品牌标识与第三方 GUI/面板版本兼容 | accepted (2026-12-08) |
+| ADR-007 | TLS（`rustls`）与 uTLS 指纹伪装（`utls-boring`）双后端 | accepted (2026-12-08) |
+| ADR-008 | TUN 用户态 TCP/IP 协议栈首期选型（纯 Rust `smoltcp`） | accepted (2026-12-08) |
+| ADR-009 | 本地持久化缓存替换（`bbolt` → 纯 Rust `redb`） | accepted (2026-12-08) |
+| ADR-010 | 重型 VPN 协议独立 Cargo Feature 隔离路线 | accepted (2026-12-08) |
+
+## Research Backlog (`rust/research/`)
+
+- [ ] `rust/research/yaml-and-structure.md`
+- [ ] `rust/research/mrs-and-geodata.md`
+- [ ] `rust/research/utls-and-reality.md`
+- [ ] `rust/research/quic-and-congestion.md`
+- [ ] `rust/research/tun-and-smoltcp.md`
+- [ ] `rust/research/vpn-protocols.md`
+
+## Units by Phase (187 units total, 112,595 LOC)
+
+### Phase 1：基础内核、离线子命令、规则引擎与 YAML 配置（48 units, 16153 LOC）
+
+| Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
+| ---: | --- | ---: | ---: | --- | --- | --- |
+| 0 | `common/arc/` | 208 | 51 | 2 (0) | native-rust + app-replay | open |
+| 0 | `common/atomic/` | 360 | 29 | 9 (0) | native-rust + app-replay | open |
+| 0 | `common/batch/` | 88 | 64 | 2 (0) | native-rust + app-replay | open |
+| 0 | `common/buf/` | 46 | 73 | 10 (0) | native-rust + app-replay | open |
+| 0 | `common/cmd/` | 58 | 76 | 2 (2) | cgo-unit + wire | open |
+| 0 | `common/deque/` | 421 | 37 | 0 (0) | native-rust + app-replay | open |
+| 0 | `common/lru/` | 208 | 39 | 6 (0) | native-rust + app-replay | open |
+| 0 | `common/maphash/` | 114 | 76 | 7 (0) | native-rust + app-replay | open |
+| 0 | `common/murmur3/` | 146 | 55 | 4 (2) | cgo-unit + wire | open |
+| 0 | `common/observable/` | 88 | 64 | 1 (0) | native-rust + app-replay | open |
+| 0 | `common/once/` | 117 | 61 | 7 (0) | native-rust + app-replay | open |
+| 0 | `common/orderedmap/` | 364 | 25 | 3 (0) | native-rust + app-replay | open |
+| 0 | `common/picker/` | 66 | 71 | 2 (0) | native-rust + app-replay | open |
+| 0 | `common/pool/` | 156 | 15 | 5 (2) | cgo-unit + wire | open |
+| 0 | `common/queue/` | 51 | 80 | 1 (0) | native-rust + app-replay | open |
+| 0 | `common/singledo/` | 57 | 74 | 1 (0) | native-rust + app-replay | open |
+| 0 | `common/singleflight/` | 142 | 49 | 0 (0) | native-rust + app-replay | open |
+| 0 | `common/structure/` | 504 | 25 | 1 (0) | native-rust + app-replay | open |
+| 0 | `common/utils/` | 445 | 3 | 24 (7) | cgo-unit + wire | open |
+| 0 | `common/yaml/` | 10 | 95 | 2 (0) | native-rust + app-replay | open |
+| 0 | `component/age/` | 224 | 62 | 9 (2) | cgo-unit + wire | open |
+| 0 | `component/cidr/` | 136 | 59 | 2 (0) | native-rust + app-replay | open |
+| 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | open |
+| 0 | `component/wildcard/` | 58 | 100 | 1 (1) | cgo-unit + wire | open |
+| 0 | `constant/features/` | 86 | 83 | 1 (1) | cgo-unit + wire | open |
+| 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | open |
+| 1 | `common/xsync/` | 981 | 0 | 4 (0) | native-rust + app-replay | open |
+| 1 | `log/` | 192 | 60 | 9 (0) | native-rust + app-replay | open |
+| 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | open |
+| 2 | `component/trie/` | 1103 | 0 | 6 (1) | cgo-unit + wire | open |
+| 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | open |
+| 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | open |
+| 6 | `common/callback/` | 93 | 69 | 3 (0) | native-rust + app-replay | open |
+| 6 | `component/mmdb/` | 159 | 59 | 6 (1) | cgo-unit + wire | open |
+| 6 | `constant/provider/` | 154 | 75 | 2 (0) | native-rust + app-replay | open |
+| 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | open |
+| 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
+| 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | open |
+| 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | open |
+| 9 | `component/geodata/` | 448 | 26 | 27 (14) | cgo-unit + wire | open |
+| 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | open |
+| 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | open |
+| 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | open |
+| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | open |
+| 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | open |
+| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | open |
+| 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | open |
+| 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | open |
+
+### Phase 2：核心数据平面、DNS、控制面与 12 大主流协议（生产 MVP）（76 units, 55574 LOC）
+
+| Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
+| ---: | --- | ---: | ---: | --- | --- | --- |
+| 0 | `common/contextutils/` | 73 | 73 | 4 (0) | native-rust + app-replay | open |
+| 0 | `common/sockopt/` | 68 | 63 | 3 (0) | native-rust + app-replay | open |
+| 0 | `component/auth/` | 40 | 73 | 1 (0) | native-rust + app-replay | open |
+| 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | open |
+| 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
+| 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | open |
+| 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | open |
+| 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | open |
+| 0 | `component/slowdown/` | 114 | 61 | 2 (0) | native-rust + app-replay | open |
+| 0 | `ntp/` | 19 | 84 | 3 (0) | native-rust + app-replay | open |
+| 0 | `transport/tuic/congestion/` | 1364 | 0 | 21 (2) | cgo-eligible | open |
+| 0 | `transport/tuic/congestion_v2/` | 1707 | 0 | 12 (0) | native-rust + app-replay | open |
+| 1 | `common/net/packet/` | 428 | 0 | 3 (0) | native-rust + app-replay | open |
+| 1 | `component/iface/` | 158 | 49 | 5 (0) | native-rust + app-replay | open |
+| 1 | `component/keepalive/` | 174 | 59 | 15 (7) | cgo-eligible | open |
+| 1 | `component/profile/` | 5 | 100 | 0 (0) | native-rust + app-replay | open |
+| 1 | `listener/auth/` | 23 | 81 | 1 (0) | native-rust + app-replay | open |
+| 1 | `transport/simple-obfs/` | 466 | 22 | 4 (0) | native-rust + app-replay | open |
+| 1 | `transport/socks4/` | 160 | 63 | 2 (0) | native-rust + app-replay | open |
+| 1 | `transport/socks5/` | 396 | 24 | 11 (0) | native-rust + app-replay | open |
+| 1 | `transport/vless/encryption/` | 1045 | 0 | 15 (7) | cgo-eligible | open |
+| 2 | `common/net/deadline/` | 741 | 0 | 9 (1) | cgo-eligible | open |
+| 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | open |
+| 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
+| 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | open |
+| 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | open |
+| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | open |
+| 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |
+| 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | open |
+| 4 | `transport/vless/vision/` | 554 | 11 | 2 (0) | native-rust + app-replay | open |
+| 5 | `component/dhcp/` | 100 | 71 | 2 (0) | native-rust + app-replay | open |
+| 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | open |
+| 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | open |
+| 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | open |
+| 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
+| 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
+| 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | open |
+| 6 | `component/ech/` | 194 | 35 | 3 (1) | cgo-eligible | open |
+| 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | open |
+| 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
+| 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | open |
+| 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
+| 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | open |
+| 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | open |
+| 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
+| 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | open |
+| 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | open |
+| 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
+| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | open |
+| 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
+| 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | open |
+| 7 | `transport/xhttp/` | 2457 | 0 | 17 (2) | cgo-eligible | open |
+| 8 | `component/http/` | 96 | 62 | 6 (1) | cgo-eligible | open |
+| 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
+| 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
+| 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | open |
+| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | open |
+| 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | open |
+| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | open |
+| 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
+| 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
+| 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | open |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | open |
+| 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | open |
+| 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | open |
+| 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | open |
+| 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
+| 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | open |
+| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | cgo-eligible | open |
+| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | open |
+| 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
+| 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
+| 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | open |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | open |
+| 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | open |
+| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | open |
+
+### Phase 3：透明代理、跨平台 TUN、协议服务端入站与 BSD/嵌入式（38 units, 16785 LOC）
+
+| Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
+| ---: | --- | ---: | ---: | --- | --- | --- |
+| 0 | `component/memory/` | 1285 | 15 | 8 (2) | cgo-eligible | open |
+| 0 | `component/power/` | 85 | 75 | 2 (0) | native-rust + app-replay | open |
+| 0 | `transport/anytls/pipe/` | 205 | 50 | 2 (1) | cgo-eligible | open |
+| 0 | `transport/anytls/skiplist/` | 683 | 0 | 6 (0) | native-rust + app-replay | open |
+| 0 | `transport/hysteria/congestion/` | 190 | 52 | 1 (0) | native-rust + app-replay | open |
+| 0 | `transport/hysteria/obfs/` | 52 | 65 | 2 (0) | native-rust + app-replay | open |
+| 0 | `transport/hysteria/pmtud_fix/` | 8 | 100 | 0 (0) | native-rust + app-replay | open |
+| 0 | `transport/hysteria/utils/` | 43 | 85 | 2 (1) | cgo-eligible | open |
+| 1 | `transport/hysteria/conns/udp/` | 352 | 29 | 2 (0) | native-rust + app-replay | open |
+| 1 | `transport/ssr/tools/` | 86 | 66 | 5 (4) | cgo-eligible | open |
+| 2 | `transport/anytls/util/` | 77 | 81 | 3 (0) | native-rust + app-replay | open |
+| 2 | `transport/hysteria/conns/wechat/` | 84 | 67 | 1 (0) | native-rust + app-replay | open |
+| 2 | `transport/ssr/obfs/` | 702 | 17 | 1 (0) | native-rust + app-replay | open |
+| 3 | `transport/anytls/padding/` | 84 | 74 | 2 (0) | native-rust + app-replay | open |
+| 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | open |
+| 5 | `transport/hysteria/conns/faketcp/` | 590 | 0 | 5 (0) | native-rust + app-replay | open |
+| 5 | `transport/snell/` | 2101 | 0 | 19 (2) | cgo-eligible | open |
+| 6 | `transport/hysteria/transport/` | 77 | 70 | 0 (0) | native-rust + app-replay | open |
+| 6 | `transport/ssr/protocol/` | 1005 | 0 | 1 (0) | native-rust + app-replay | open |
+| 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | open |
+| 7 | `listener/tproxy/` | 616 | 7 | 4 (1) | cgo-eligible | open |
+| 7 | `transport/hysteria/core/` | 752 | 0 | 9 (0) | native-rust + app-replay | open |
+| 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | open |
+| 8 | `listener/reality/` | 102 | 58 | 0 (0) | native-rust + app-replay | open |
+| 8 | `listener/sing/` | 395 | 0 | 8 (0) | native-rust + app-replay | open |
+| 9 | `transport/anytls/` | 89 | 61 | 1 (0) | native-rust + app-replay | open |
+| 10 | `listener/hysteria2_realm/` | 749 | 0 | 2 (1) | cgo-eligible | open |
+| 10 | `listener/shadowtls/` | 69 | 74 | 2 (0) | native-rust + app-replay | open |
+| 10 | `listener/sing_hysteria2/` | 273 | 28 | 1 (0) | native-rust + app-replay | open |
+| 10 | `listener/sing_tun/` | 1044 | 0 | 2 (1) | cgo-eligible | open |
+| 10 | `listener/tuic/` | 206 | 40 | 1 (0) | native-rust + app-replay | open |
+| 11 | `listener/anytls/` | 234 | 34 | 1 (0) | native-rust + app-replay | open |
+| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | open |
+| 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
+| 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
+| 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |
+| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | open |
+| 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | open |
+
+### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）
+
+| Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
+| ---: | --- | ---: | ---: | --- | --- | --- |
+| 0 | `android_tz.go` | 12 | 93 | 0 (0) | native-rust + app-replay | open |
+| 0 | `transport/mkcp/` | 1409 | 0 | 2 (0) | native-rust + app-replay | open |
+| 1 | `transport/openvpn/` | 4589 | 0 | 27 (9) | cgo-eligible | open |
+| 1 | `transport/sudoku/crypto/` | 481 | 15 | 6 (0) | native-rust + app-replay | open |
+| 1 | `transport/sudoku/multiplex/` | 686 | 10 | 2 (0) | native-rust + app-replay | open |
+| 1 | `transport/sudoku/obfs/sudoku/` | 1330 | 0 | 9 (2) | cgo-eligible | open |
+| 2 | `transport/kcptun/` | 408 | 11 | 3 (0) | native-rust + app-replay | open |
+| 2 | `transport/masque/` | 568 | 0 | 5 (0) | native-rust + app-replay | open |
+| 6 | `component/easytier/` | 651 | 22 | 11 (5) | cgo-eligible | open |
+| 7 | `listener/mieru/` | 109 | 62 | 1 (0) | native-rust + app-replay | open |
+| 7 | `transport/jls/` | 642 | 0 | 6 (0) | native-rust + app-replay | open |
+| 7 | `transport/mekya/` | 971 | 0 | 2 (0) | native-rust + app-replay | open |
+| 7 | `transport/restls/` | 68 | 78 | 4 (0) | native-rust + app-replay | open |
+| 7 | `transport/shadowquic/` | 1416 | 0 | 30 (2) | cgo-eligible | open |
+| 7 | `transport/sudoku/obfs/httpmask/` | 3832 | 0 | 9 (1) | cgo-eligible | open |
+| 7 | `transport/tlsmirror/` | 2099 | 0 | 10 (2) | cgo-eligible | open |
+| 8 | `listener/tlsmirror/` | 89 | 78 | 0 (0) | native-rust + app-replay | open |
+| 8 | `transport/sudoku/` | 2314 | 0 | 40 (9) | cgo-eligible | open |
+| 9 | `transport/gost/` | 483 | 14 | 2 (0) | native-rust + app-replay | open |
+| 9 | `transport/trusttunnel/` | 1177 | 0 | 3 (0) | native-rust + app-replay | open |
+| 10 | `listener/jls/` | 41 | 76 | 2 (0) | native-rust + app-replay | open |
+| 10 | `listener/restls/` | 35 | 79 | 1 (0) | native-rust + app-replay | open |
+| 10 | `listener/shadowquic/` | 219 | 47 | 1 (0) | native-rust + app-replay | open |
+| 10 | `listener/sudoku/` | 285 | 53 | 1 (0) | native-rust + app-replay | open |
+| 10 | `listener/trusttunnel/` | 169 | 68 | 1 (0) | native-rust + app-replay | open |
+
+## Out of Scope / Deferred Notes
+
+- 无永久剔除功能：全部 187 个单元均已排入 Phase 1–4；重型 VPN 与冷门嵌入式裁剪通过 Cargo Features 开关控制（见 ADR-004、ADR-010）。
+- 旧版 Go `bbolt` 二进制 `cache.db` 直接写入不在范围内（见 ADR-009，改用 `redb`）。
+
+## Open Questions
+
+- 无阻塞性未决问题（ADR-001 ~ ADR-010 已冻结）。待 Phase 0 启动后按 `rust/research/` 结论补充各专题细则 ADR。

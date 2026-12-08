@@ -1,0 +1,17 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Reference mihomo source & built reference binary (ADR-003)
+/reference/
+
+# Local runtime / test scratch artifacts
+*.db
+*.redb
+*.mmdb
+*.dat
+*.mrs
+/rust/app-cases/shadow/
+/rust/obligations-fallbacks.jsonl
+.DS_Store
