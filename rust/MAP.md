@@ -92,8 +92,8 @@
 | Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
 | ---: | --- | ---: | ---: | --- | --- | --- |
 | 0 | `common/contextutils/` | 73 | 73 | 4 (0) | native-rust + app-replay | open |
-| 0 | `common/sockopt/` | 68 | 63 | 3 (0) | native-rust + app-replay | open |
-| 0 | `component/auth/` | 40 | 73 | 1 (0) | native-rust + app-replay | open |
+| 0 | `common/sockopt/` | 68 | 63 | 3 (0) | native-rust + app-replay | done (socket2 safe reuse/mark/bind_device) |
+| 0 | `component/auth/` | 40 | 73 | 1 (0) | native-rust + app-replay | done (AuthStore constant-time verify) |
 | 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | open |
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
 | 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | open |
@@ -105,9 +105,9 @@
 | 0 | `transport/tuic/congestion_v2/` | 1707 | 0 | 12 (0) | native-rust + app-replay | open |
 | 1 | `common/net/packet/` | 428 | 0 | 3 (0) | native-rust + app-replay | open |
 | 1 | `component/iface/` | 158 | 49 | 5 (0) | native-rust + app-replay | open |
-| 1 | `component/keepalive/` | 174 | 59 | 15 (7) | cgo-eligible | open |
+| 1 | `component/keepalive/` | 174 | 59 | 15 (7) | cgo-eligible | done (socket2 TcpKeepalive in mahoro-net::dialer) |
 | 1 | `component/profile/` | 5 | 100 | 0 (0) | native-rust + app-replay | open |
-| 1 | `listener/auth/` | 23 | 81 | 1 (0) | native-rust + app-replay | open |
+| 1 | `listener/auth/` | 23 | 81 | 1 (0) | native-rust + app-replay | done (mahoro-net::auth) |
 | 1 | `transport/simple-obfs/` | 466 | 22 | 4 (0) | native-rust + app-replay | open |
 | 1 | `transport/socks4/` | 160 | 63 | 2 (0) | native-rust + app-replay | open |
 | 1 | `transport/socks5/` | 396 | 24 | 11 (0) | native-rust + app-replay | open |
@@ -116,7 +116,7 @@
 | 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | open |
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | open |
-| 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | open |
+| 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
 | 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | open |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |
 | 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | open |
@@ -129,7 +129,7 @@
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | open |
 | 6 | `component/ech/` | 194 | 35 | 3 (1) | cgo-eligible | open |
-| 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | open |
+| 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | open |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |

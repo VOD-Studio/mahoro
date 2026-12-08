@@ -1,0 +1,253 @@
+//! Cross-platform async TCP/UDP dialer and socket options (`component/dialer`, `common/sockopt`,
+//! `component/keepalive`).
+//!
+//! Uses safe `socket2` APIs (zero `unsafe` code) for TCP keepalive, `SO_REUSEADDR`, Linux
+//! `SO_MARK` / `SO_BINDTODEVICE`, and concurrent happy-eyeballs dialing (`tcp-concurrent`).
+
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+/// Default TCP connect timeout (5 seconds, matching mihomo's `DefaultTCPTimeout`).
+pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default TCP keepalive idle duration (`keep-alive-idle` default).
+pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(600);
+/// Default TCP keepalive probe interval (`keep-alive-interval` default).
+pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Per-dial socket options mirroring `component/dialer.option`.
+#[derive(Debug, Clone)]
+pub struct DialOptions {
+    /// Outbound network interface name (`interface-name`).
+    pub interface_name: Option<String>,
+    /// Linux netfilter routing mark (`routing-mark`, `SO_MARK`).
+    pub routing_mark: Option<u32>,
+    /// Disable TCP keepalive probes (`disable-keep-alive`).
+    pub disable_keepalive: bool,
+    /// TCP keepalive idle time.
+    pub keepalive_idle: Duration,
+    /// TCP keepalive probe interval.
+    pub keepalive_interval: Duration,
+    /// Connect timeout per dial attempt.
+    pub connect_timeout: Duration,
+    /// Enable `SO_REUSEADDR` on bound sockets.
+    pub reuse_addr: bool,
+}
+
+impl Default for DialOptions {
+    fn default() -> Self {
+        Self {
+            interface_name: None,
+            routing_mark: None,
+            disable_keepalive: false,
+            keepalive_idle: DEFAULT_KEEPALIVE_IDLE,
+            keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
+            connect_timeout: DEFAULT_TCP_TIMEOUT,
+            reuse_addr: true,
+        }
+    }
+}
+
+/// Async outbound TCP/UDP dialer.
+#[derive(Debug, Clone, Default)]
+pub struct Dialer {
+    default_options: DialOptions,
+}
+
+impl Dialer {
+    /// Creates a [`Dialer`] with custom default [`DialOptions`].
+    #[must_use]
+    pub fn new(default_options: DialOptions) -> Self {
+        Self { default_options }
+    }
+
+    /// Returns the dialer's default options.
+    #[must_use]
+    pub const fn default_options(&self) -> &DialOptions {
+        &self.default_options
+    }
+
+    /// Dials a single TCP `SocketAddr` with configured socket options and connect timeout.
+    pub async fn dial_tcp(
+        &self,
+        addr: SocketAddr,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<TcpStream> {
+        let opts = opts.unwrap_or(&self.default_options);
+        dial_tcp_addr(addr, opts).await
+    }
+
+    /// Concurrently races TCP connects to all `addrs` (`tcp-concurrent: true`), returning
+    /// the first established stream and aborting all remaining attempts.
+    pub async fn dial_tcp_concurrent(
+        &self,
+        addrs: &[SocketAddr],
+        opts: Option<&DialOptions>,
+    ) -> io::Result<TcpStream> {
+        let opts = opts.unwrap_or(&self.default_options);
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no target addresses to dial",
+            ));
+        }
+        if addrs.len() == 1 {
+            return dial_tcp_addr(addrs[0], opts).await;
+        }
+
+        let mut set: JoinSet<io::Result<TcpStream>> = JoinSet::new();
+        for &addr in addrs {
+            let owned_opts = opts.clone();
+            set.spawn(async move { dial_tcp_addr(addr, &owned_opts).await });
+        }
+
+        let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "all dial attempts failed");
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(stream)) => {
+                    set.abort_all();
+                    return Ok(stream);
+                }
+                Ok(Err(e)) => last_err = e,
+                Err(join_err) => {
+                    last_err = io::Error::other(join_err.to_string());
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Binds a local UDP socket with configured socket options (`SO_REUSEADDR`, mark, iface).
+    pub fn bind_udp(
+        &self,
+        local_addr: SocketAddr,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<UdpSocket> {
+        let opts = opts.unwrap_or(&self.default_options);
+        let domain = match local_addr {
+            SocketAddr::V4(_) => Domain::IPV4,
+            SocketAddr::V6(_) => Domain::IPV6,
+        };
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_nonblocking(true)?;
+        if opts.reuse_addr {
+            sock.set_reuse_address(true)?;
+        }
+        apply_platform_options(&sock, opts)?;
+        sock.bind(&local_addr.into())?;
+        let std_udp: std::net::UdpSocket = sock.into();
+        UdpSocket::from_std(std_udp)
+    }
+}
+
+async fn dial_tcp_addr(addr: SocketAddr, opts: &DialOptions) -> io::Result<TcpStream> {
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    sock.set_tcp_nodelay(true)?;
+    if !opts.disable_keepalive {
+        let ka = TcpKeepalive::new()
+            .with_time(opts.keepalive_idle)
+            .with_interval(opts.keepalive_interval);
+        let _ = sock.set_tcp_keepalive(&ka);
+    }
+    apply_platform_options(&sock, opts)?;
+
+    let std_stream: std::net::TcpStream = sock.into();
+    let tcp_sock = TcpSocket::from_std_stream(std_stream);
+    match timeout(opts.connect_timeout, tcp_sock.connect(addr)).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("tcp connect timeout to {addr}"),
+        )),
+    }
+}
+
+#[allow(unused_variables)]
+fn apply_platform_options(sock: &Socket, opts: &DialOptions) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+    {
+        if let Some(mark) = opts.routing_mark
+            && mark != 0
+        {
+            sock.set_mark(mark)?;
+        }
+        if let Some(ref iface) = opts.interface_name
+            && !iface.is_empty()
+        {
+            sock.bind_device(Some(iface.as_bytes()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DialOptions, Dialer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn dial_tcp_and_concurrent_race_succeed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).await.unwrap();
+                s.write_all(&buf).await.unwrap();
+            }
+        });
+
+        let dialer = Dialer::new(DialOptions::default());
+
+        let mut c1 = dialer.dial_tcp(addr, None).await.unwrap();
+        c1.write_all(b"ping").await.unwrap();
+        let mut resp = [0u8; 4];
+        c1.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"ping");
+
+        // Race a closed/unreachable local port alongside the live listener
+        let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = unused_listener.local_addr().unwrap();
+        drop(unused_listener);
+
+        let mut c2 = dialer
+            .dial_tcp_concurrent(&[closed_addr, addr], None)
+            .await
+            .unwrap();
+        c2.write_all(b"pong").await.unwrap();
+        c2.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_udp_loopback_roundtrip() {
+        let dialer = Dialer::default();
+        let s1 = dialer
+            .bind_udp("127.0.0.1:0".parse().unwrap(), None)
+            .unwrap();
+        let s2 = dialer
+            .bind_udp("127.0.0.1:0".parse().unwrap(), None)
+            .unwrap();
+        s1.send_to(b"hello-udp", s2.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = s2.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello-udp");
+    }
+}
