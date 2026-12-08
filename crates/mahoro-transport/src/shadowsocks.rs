@@ -9,12 +9,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, typenum::Unsigned};
+use aes_gcm::aead::{Aead, KeyInit, Nonce};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use chacha20poly1305::ChaCha20Poly1305;
+use ccm::Ccm;
+use ccm::consts::{U12, U16};
+use chacha20poly1305::{ChaCha8Poly1305, ChaCha20Poly1305, XChaCha20Poly1305};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -26,7 +28,7 @@ pub use ss2022_udp::Ss2022Udp;
 /// Maximum AEAD plaintext chunk size (`0x3FFF` = 16,383 bytes per Shadowsocks AEAD spec).
 pub const MAX_CHUNK_SIZE: usize = 0x3fff;
 const TAG_SIZE: usize = 16;
-const NONCE_SIZE: usize = 12;
+const MAX_NONCE_SIZE: usize = 24;
 const SS_SUBKEY_INFO: &[u8] = b"ss-subkey";
 const SS2022_SESSION_KEY: &str = "shadowsocks 2022 session subkey";
 const SS2022_IDENTITY_KEY: &str = "shadowsocks 2022 identity subkey";
@@ -37,8 +39,14 @@ const SS2022_TIMESTAMP_TOLERANCE: u64 = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsCipherKind {
     Aes128Gcm,
+    Aes192Gcm,
     Aes256Gcm,
+    Aes128Ccm,
+    Aes192Ccm,
+    Aes256Ccm,
+    Chacha8IetfPoly1305,
     Chacha20IetfPoly1305,
+    Xchacha20IetfPoly1305,
     Blake3Aes128Gcm,
     Blake3Aes256Gcm,
     Blake3Chacha20Poly1305,
@@ -49,8 +57,18 @@ impl SsCipherKind {
     pub fn parse(name: &str) -> Result<Self, SsError> {
         match name.trim().to_ascii_lowercase().as_str() {
             "aes-128-gcm" | "aead_aes_128_gcm" => Ok(Self::Aes128Gcm),
+            "aes-192-gcm" | "aead_aes_192_gcm" => Ok(Self::Aes192Gcm),
             "aes-256-gcm" | "aead_aes_256_gcm" => Ok(Self::Aes256Gcm),
+            "aes-128-ccm" | "aead_aes_128_ccm" => Ok(Self::Aes128Ccm),
+            "aes-192-ccm" | "aead_aes_192_ccm" => Ok(Self::Aes192Ccm),
+            "aes-256-ccm" | "aead_aes_256_ccm" => Ok(Self::Aes256Ccm),
+            "chacha8-ietf-poly1305" | "aead_chacha8_poly1305" => Ok(Self::Chacha8IetfPoly1305),
             "chacha20-ietf-poly1305" | "aead_chacha20_poly1305" => Ok(Self::Chacha20IetfPoly1305),
+            // mihomo's XChaCha8 constructor selects the 20-round extended-nonce implementation.
+            "xchacha20-ietf-poly1305"
+            | "aead_xchacha20_poly1305"
+            | "xchacha8-ietf-poly1305"
+            | "aead_xchacha8_poly1305" => Ok(Self::Xchacha20IetfPoly1305),
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Blake3Aes256Gcm),
             "2022-blake3-chacha20-poly1305" => Ok(Self::Blake3Chacha20Poly1305),
@@ -58,13 +76,17 @@ impl SsCipherKind {
         }
     }
 
-    /// Key / salt length in bytes (16 for AES-128-GCM, 32 for AES-256-GCM & ChaCha20).
+    /// Key and salt length in bytes.
     #[must_use]
     pub const fn key_len(self) -> usize {
         match self {
-            Self::Aes128Gcm | Self::Blake3Aes128Gcm => 16,
+            Self::Aes128Gcm | Self::Aes128Ccm | Self::Blake3Aes128Gcm => 16,
+            Self::Aes192Gcm | Self::Aes192Ccm => 24,
             Self::Aes256Gcm
+            | Self::Aes256Ccm
+            | Self::Chacha8IetfPoly1305
             | Self::Chacha20IetfPoly1305
+            | Self::Xchacha20IetfPoly1305
             | Self::Blake3Aes256Gcm
             | Self::Blake3Chacha20Poly1305 => 32,
         }
@@ -178,60 +200,58 @@ impl fmt::Display for SsError {
 impl std::error::Error for SsError {}
 
 /// Runtime AEAD cipher instance holding a derived session subkey.
-enum AeadInstance {
-    Aes128(Box<Aes128Gcm>),
-    Aes256(Box<Aes256Gcm>),
-    Chacha20(Box<ChaCha20Poly1305>),
+struct AeadInstance(Box<dyn Cipher>);
+
+trait Cipher: Send + Sync {
+    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8>;
+    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError>;
+}
+
+impl<C: Aead + Send + Sync> Cipher for C {
+    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let nonce = Nonce::<C>::try_from(&nonce[..C::NonceSize::USIZE]).expect("cipher nonce size");
+        self.encrypt(&nonce, plaintext).expect("AEAD encrypt")
+    }
+
+    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
+        let nonce = Nonce::<C>::try_from(&nonce[..C::NonceSize::USIZE]).expect("cipher nonce size");
+        self.decrypt(&nonce, ciphertext)
+            .map_err(|_| SsError::DecryptFailed)
+    }
 }
 
 impl AeadInstance {
     fn new(kind: SsCipherKind, subkey: &[u8]) -> Self {
+        fn create<C: Aead + KeyInit + Send + Sync + 'static>(key: &[u8]) -> AeadInstance {
+            AeadInstance(Box::new(
+                C::new_from_slice(key).expect("derived Shadowsocks subkey size"),
+            ))
+        }
         match kind {
-            SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => {
-                let key: [u8; 16] = subkey.try_into().expect("16-byte AES-128 key");
-                Self::Aes128(Box::new(Aes128Gcm::new(&key.into())))
-            }
-            SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => {
-                let key: [u8; 32] = subkey.try_into().expect("32-byte AES-256 key");
-                Self::Aes256(Box::new(Aes256Gcm::new(&key.into())))
-            }
+            SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => create::<Aes128Gcm>(subkey),
+            SsCipherKind::Aes192Gcm => create::<AesGcm<aes::Aes192, U12>>(subkey),
+            SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => create::<Aes256Gcm>(subkey),
+            SsCipherKind::Aes128Ccm => create::<Ccm<aes::Aes128, U16, U12>>(subkey),
+            SsCipherKind::Aes192Ccm => create::<Ccm<aes::Aes192, U16, U12>>(subkey),
+            SsCipherKind::Aes256Ccm => create::<Ccm<aes::Aes256, U16, U12>>(subkey),
+            SsCipherKind::Chacha8IetfPoly1305 => create::<ChaCha8Poly1305>(subkey),
             SsCipherKind::Chacha20IetfPoly1305 | SsCipherKind::Blake3Chacha20Poly1305 => {
-                let key: [u8; 32] = subkey.try_into().expect("32-byte ChaCha20 key");
-                Self::Chacha20(Box::new(ChaCha20Poly1305::new(&key.into())))
+                create::<ChaCha20Poly1305>(subkey)
             }
+            SsCipherKind::Xchacha20IetfPoly1305 => create::<XChaCha20Poly1305>(subkey),
         }
     }
 
-    fn seal(&self, nonce: &[u8; NONCE_SIZE], plaintext: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Aes128(c) => c
-                .encrypt(&(*nonce).into(), plaintext)
-                .expect("AEAD encrypt"),
-            Self::Aes256(c) => c
-                .encrypt(&(*nonce).into(), plaintext)
-                .expect("AEAD encrypt"),
-            Self::Chacha20(c) => c
-                .encrypt(&(*nonce).into(), plaintext)
-                .expect("AEAD encrypt"),
-        }
+    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        self.0.seal(nonce, plaintext)
     }
 
-    fn open(&self, nonce: &[u8; NONCE_SIZE], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
-        match self {
-            Self::Aes128(c) => c
-                .decrypt(&(*nonce).into(), ciphertext)
-                .map_err(|_| SsError::DecryptFailed),
-            Self::Aes256(c) => c
-                .decrypt(&(*nonce).into(), ciphertext)
-                .map_err(|_| SsError::DecryptFailed),
-            Self::Chacha20(c) => c
-                .decrypt(&(*nonce).into(), ciphertext)
-                .map_err(|_| SsError::DecryptFailed),
-        }
+    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
+        self.0.open(nonce, ciphertext)
     }
 }
 
-fn increment_nonce_le(nonce: &mut [u8; NONCE_SIZE]) {
+fn increment_nonce_le(nonce: &mut [u8; MAX_NONCE_SIZE]) {
     for b in nonce.iter_mut() {
         let (val, carry) = b.overflowing_add(1);
         *b = val;
@@ -262,7 +282,7 @@ pub fn encrypt_udp_packet(
 
     let mut plain = target.to_bytes()?;
     plain.extend_from_slice(payload);
-    let ct = aead.seal(&[0u8; NONCE_SIZE], &plain);
+    let ct = aead.seal(&[0u8; MAX_NONCE_SIZE], &plain);
 
     let mut out = Vec::with_capacity(salt_len + ct.len());
     out.extend_from_slice(&salt);
@@ -293,7 +313,7 @@ pub fn decrypt_udp_packet(
     let subkey = kind.derive_subkey(master_key, salt);
     let aead = AeadInstance::new(kind, &subkey);
     let plain = aead
-        .open(&[0u8; NONCE_SIZE], &packet[salt_len..])
+        .open(&[0u8; MAX_NONCE_SIZE], &packet[salt_len..])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let (addr, consumed) = SocksAddr::decode_slice(&plain)?;
     Ok((addr, plain[consumed..].to_vec()))
@@ -306,11 +326,11 @@ enum ReadState {
     },
     ChunkLen {
         aead: AeadInstance,
-        nonce: [u8; NONCE_SIZE],
+        nonce: [u8; MAX_NONCE_SIZE],
     },
     ChunkBody {
         aead: AeadInstance,
-        nonce: [u8; NONCE_SIZE],
+        nonce: [u8; MAX_NONCE_SIZE],
         payload_len: usize,
     },
 }
@@ -325,13 +345,13 @@ pub struct SsStream<IO> {
     read_plain: VecDeque<u8>,
     eof: bool,
     write_aead: Option<AeadInstance>,
-    write_nonce: [u8; NONCE_SIZE],
+    write_nonce: [u8; MAX_NONCE_SIZE],
     write_buf: Vec<u8>,
     write_pos: usize,
 }
 
 impl<IO> SsStream<IO> {
-    fn new(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
+    pub(crate) fn new(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
         Self {
             io,
             kind,
@@ -341,7 +361,7 @@ impl<IO> SsStream<IO> {
             read_plain: VecDeque::new(),
             eof: false,
             write_aead: None,
-            write_nonce: [0u8; NONCE_SIZE],
+            write_nonce: [0u8; MAX_NONCE_SIZE],
             write_buf: Vec::new(),
             write_pos: 0,
         }
@@ -359,7 +379,7 @@ impl<IO> SsStream<IO> {
                     let subkey = self.kind.derive_subkey(&self.master_key, &salt);
                     self.read_state = ReadState::ChunkLen {
                         aead: AeadInstance::new(self.kind, &subkey),
-                        nonce: [0u8; NONCE_SIZE],
+                        nonce: [0u8; MAX_NONCE_SIZE],
                     };
                 }
                 ReadState::Response2022 { request_salt } => {
@@ -372,7 +392,7 @@ impl<IO> SsStream<IO> {
                     let (salt, header) = encrypted.split_at(salt_len);
                     let key = self.kind.derive_subkey(&self.master_key, salt);
                     let aead = AeadInstance::new(self.kind, &key);
-                    let mut nonce = [0; NONCE_SIZE];
+                    let mut nonce = [0; MAX_NONCE_SIZE];
                     let header = aead
                         .open(&nonce, header)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -509,7 +529,7 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
         header[9..].copy_from_slice(&(address.len() as u16).to_be_bytes());
         let key = kind.derive_subkey(&stream.master_key, &salt);
         let cipher = AeadInstance::new(kind, &key);
-        let mut nonce = [0; NONCE_SIZE];
+        let mut nonce = [0; MAX_NONCE_SIZE];
         request.extend_from_slice(&cipher.seal(&nonce, &header));
         increment_nonce_le(&mut nonce);
         request.extend_from_slice(&cipher.seal(&nonce, &address));
@@ -611,7 +631,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
             let subkey = this.kind.derive_subkey(&this.master_key, &salt);
             this.write_buf.extend_from_slice(&salt);
             this.write_aead = Some(AeadInstance::new(this.kind, &subkey));
-            this.write_nonce = [0u8; NONCE_SIZE];
+            this.write_nonce = [0u8; MAX_NONCE_SIZE];
         }
 
         let max_chunk = if this.kind.is_ss2022() {
@@ -937,7 +957,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{AeadInstance, NONCE_SIZE, increment_nonce_le, unix_timestamp};
+    use super::{AeadInstance, MAX_NONCE_SIZE, increment_nonce_le, unix_timestamp};
     use crate::shadowsocks::{
         SsCipherKind, SsStream, decrypt_udp_packet, encrypt_udp_packet, md5_rfc1321,
     };
@@ -1011,7 +1031,7 @@ mod tests {
             header.extend_from_slice(&unix_timestamp().unwrap().to_be_bytes());
             header.extend_from_slice(&request_salt);
             header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            let mut nonce = [0; NONCE_SIZE];
+            let mut nonce = [0; MAX_NONCE_SIZE];
             server.write_all(&salt).await.unwrap();
             server
                 .write_all(&cipher.seal(&nonce, &header))

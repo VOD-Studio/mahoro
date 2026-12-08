@@ -186,7 +186,7 @@ impl AesSession {
             let identity = std::array::from_fn(|i| header[i] ^ hash[i]);
             packet.extend_from_slice(&cipher.encrypt(identity));
         }
-        packet.extend_from_slice(&self.outgoing.seal(header[4..].try_into().unwrap(), body));
+        packet.extend_from_slice(&self.outgoing.seal(&header[4..], body));
         packet
     }
 
@@ -197,7 +197,7 @@ impl AesSession {
         let header = self.server_header.decrypt(*encrypted_header);
         let key = self.kind.derive_subkey(&self.key, &header[..8]);
         let body = AeadInstance::new(self.kind, &key)
-            .open(header[4..].try_into().unwrap(), ciphertext)
+            .open(&header[4..], ciphertext)
             .map_err(io::Error::other)?;
         Ok((header, body))
     }
@@ -310,7 +310,7 @@ mod tests {
                 let server_key = aes.kind.derive_subkey(&aes.key, &server_id);
                 let cipher = AeadInstance::new(aes.kind, &server_key);
                 let mut packet = aes.server_header.encrypt(header).to_vec();
-                packet.extend_from_slice(&cipher.seal(header[4..].try_into().unwrap(), &body));
+                packet.extend_from_slice(&cipher.seal(&header[4..], &body));
                 packet
             }
             PacketCipher::ChaCha(cipher) => {

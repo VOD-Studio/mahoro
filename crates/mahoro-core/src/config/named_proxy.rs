@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_common::trojan_ss::TrojanSsOptions;
 
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_text, decode_udp, go_kind,
@@ -18,6 +19,7 @@ pub struct NamedProxyConfig {
     pub grpc_service_name: String,
     /// The HTTP route for Trojan WebSocket and HTTPUpgrade.
     pub websocket_path: String,
+    pub trojan_ss: Option<TrojanSsOptions>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,7 @@ impl NamedProxyConfig {
         let users = collect_error(&mut errors, decode_users(fields.get("users"), user_fields));
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
+        let mut trojan_ss = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -65,6 +68,10 @@ impl NamedProxyConfig {
                 NamedProxyProtocol::Mixed { udp }
             }
         } else if trojan {
+            trojan_ss = collect_error(
+                &mut errors,
+                TrojanSsOptions::parse(fields.get("ss-option"), "ss-option"),
+            );
             let allow_insecure =
                 collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
             websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
@@ -78,7 +85,6 @@ impl NamedProxyConfig {
                 "jls-config",
                 "reality-config",
                 "mux-option",
-                "ss-option",
             ]
             .iter()
             .any(|option| !matches!(fields.get(option), None | Some(DynValue::Null)));
@@ -111,6 +117,7 @@ impl NamedProxyConfig {
             tls,
             grpc_service_name,
             websocket_path,
+            trojan_ss,
         })
     }
 }

@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
@@ -1241,6 +1242,7 @@ pub struct TrojanAdapter {
     hex_key: [u8; TROJAN_KEY_LEN],
     tls: TlsClientOptions,
     network: StreamNetwork,
+    ss_cipher: Option<trojan::TrojanCipher>,
     udp: bool,
     delays: DelayStore,
 }
@@ -1263,13 +1265,22 @@ impl TrojanAdapter {
             hex_key: trojan::key_from_password(password),
             tls,
             network,
+            ss_cipher: None,
             udp,
             delays: DelayStore::new(),
         }
     }
 
     async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
-        dial_server_stream(&self.server, self.port, Some(&self.tls), &self.network, ctx).await
+        let stream =
+            dial_server_stream(&self.server, self.port, Some(&self.tls), &self.network, ctx)
+                .await?;
+        if let Some(cipher) = &self.ss_cipher {
+            let peer = stream.as_ref().remote_ip();
+            Ok(with_remote_ip(Box::new(cipher.wrap(stream)), peer))
+        } else {
+            Ok(stream)
+        }
     }
 }
 
@@ -1309,6 +1320,9 @@ impl ProxyAdapter for TrojanAdapter {
             let mut stream = self.connect_stream(ctx).await?;
             let target = metadata_to_socks_addr(metadata)?;
             trojan::write_header(&mut stream, &self.hex_key, TROJAN_CMD_TCP, &target).await?;
+            if self.ss_cipher.is_some() {
+                stream.flush().await?;
+            }
             Ok(stream)
         })
     }
@@ -2263,9 +2277,12 @@ pub fn parse_proxy_at(
                 };
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
             }
-            Arc::new(TrojanAdapter::new(
-                name, server, port, &password, tls, network, udp,
-            ))
+            let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
+            let fields = StructureDecoder::new_proxy_or_inbound(map);
+            if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {
+                adapter.ss_cipher = Some(trojan::TrojanCipher::new(&ss.method, &ss.password)?);
+            }
+            Arc::new(adapter)
         }
         "vless" => {
             let uuid = get_str(map, "uuid")

@@ -35,6 +35,7 @@ struct ActiveProxyListener {
     config: Arc<NamedProxyConfig>,
     tasks: HashMap<(u16, ListenerTransport), JoinHandle<()>>,
     tls: Option<tls::ProxyTls>,
+    auth: Authentication,
 }
 
 #[derive(Clone)]
@@ -45,15 +46,19 @@ enum Authentication {
 }
 
 impl Authentication {
-    fn from_config(config: &NamedProxyConfig) -> Self {
+    fn from_config(config: &NamedProxyConfig) -> Result<Self, String> {
         if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
-            Self::Trojan(Arc::new(TrojanUsers::new(
-                config.users.as_deref().unwrap_or_default(),
-            )))
+            let mut users = TrojanUsers::new(config.users.as_deref().unwrap_or_default());
+            if let Some(ss) = &config.trojan_ss {
+                users = users.with_shadowsocks(&ss.method, &ss.password)?;
+            }
+            Ok(Self::Trojan(Arc::new(users)))
         } else if let Some(users) = &config.users {
-            Self::Local(Arc::new(AuthStore::from_credentials(users.iter().cloned())))
+            Ok(Self::Local(Arc::new(AuthStore::from_credentials(
+                users.iter().cloned(),
+            ))))
         } else {
-            Self::Global
+            Ok(Self::Global)
         }
     }
 }
@@ -91,6 +96,13 @@ impl ProxyListeners {
             let active = match self.entries.entry(config.listener.name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
+                    let auth = match Authentication::from_config(&config) {
+                        Ok(auth) => auth,
+                        Err(error) => {
+                            eprintln!("Listener {} listen err: {error}", config.listener.name);
+                            continue;
+                        }
+                    };
                     let tls = match load_tls(home, &config) {
                         Ok(tls) => tls,
                         Err(error) => {
@@ -102,12 +114,13 @@ impl ProxyListeners {
                         config: Arc::new(config),
                         tasks: HashMap::new(),
                         tls,
+                        auth,
                     })
                 }
             };
             active.tasks.retain(|_, task| !task.is_finished());
             let base = &active.config.listener;
-            let auth = Authentication::from_config(&active.config);
+            let auth = active.auth.clone();
             let transports: &'static [ListenerTransport] = match active.config.protocol {
                 NamedProxyProtocol::Socks { udp: true }
                 | NamedProxyProtocol::Mixed { udp: true } => {
@@ -185,7 +198,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         {
             return Err("client-auth requires certificate".to_owned());
         }
-        if !allow_insecure {
+        if !allow_insecure && config.trojan_ss.is_none() {
             return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
         }
     }

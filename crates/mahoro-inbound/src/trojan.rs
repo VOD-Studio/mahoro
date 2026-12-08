@@ -13,7 +13,8 @@ use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
 use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{
-    self, CMD_MUX, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanUdpReader,
+    self, CMD_MUX, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanCipher, TrojanStream,
+    TrojanUdpReader,
 };
 use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -118,21 +119,30 @@ where
 }
 
 /// Each listener authenticates by password and records the associated username.
-pub struct TrojanUsers(HashMap<[u8; KEY_LEN], String>);
+pub struct TrojanUsers {
+    users: HashMap<[u8; KEY_LEN], String>,
+    cipher: Option<TrojanCipher>,
+}
 
 impl TrojanUsers {
     pub fn new(users: &[(String, String)]) -> Self {
-        Self(
-            users
+        Self {
+            users: users
                 .iter()
                 .map(|(name, password)| (trojan::key_from_password(password), name.clone()))
                 .collect(),
-        )
+            cipher: None,
+        }
+    }
+
+    pub fn with_shadowsocks(mut self, method: &str, password: &str) -> Result<Self, String> {
+        self.cipher = Some(TrojanCipher::new(method, password)?);
+        Ok(self)
     }
 }
 
 pub async fn handle_trojan_route<IO>(
-    mut stream: IO,
+    stream: IO,
     peer: SocketAddr,
     local: SocketAddr,
     route: ProxyRoute<'_>,
@@ -142,9 +152,13 @@ pub async fn handle_trojan_route<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let mut stream = match &auth.cipher {
+        Some(cipher) => cipher.wrap(stream),
+        None => TrojanStream::Plain(stream),
+    };
     let mut key = [0; KEY_LEN];
     stream.read_exact(&mut key).await?;
-    let name = auth.0.get(&key).ok_or_else(|| {
+    let name = auth.users.get(&key).ok_or_else(|| {
         io::Error::new(io::ErrorKind::PermissionDenied, "invalid Trojan password")
     })?;
     // The reference listener consumes both delimiters without comparing their values.

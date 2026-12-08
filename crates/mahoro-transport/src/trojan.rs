@@ -12,6 +12,9 @@ use tokio::sync::Mutex;
 use crate::packet_stream::{PacketFrame, PacketReader};
 use crate::socks5::SocksAddr;
 
+mod shadowsocks;
+pub use shadowsocks::{TrojanCipher, TrojanStream};
+
 /// Maximum single Trojan UDP packet payload length (matches `maxLength = 8192`).
 pub const MAX_PACKET_LEN: usize = 8192;
 /// Length of the hex-encoded SHA-224 password key (56 ASCII hex bytes).
