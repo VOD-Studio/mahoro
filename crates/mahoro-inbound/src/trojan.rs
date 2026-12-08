@@ -1,8 +1,10 @@
 //! Authenticated TCP and UDP sessions accepted by a named Trojan listener.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
-use mahoro_transport::sing_mux::{self, ReplyStream, StreamRequest};
+use mahoro_transport::sing_mux::{self, MuxStream, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{
@@ -19,6 +21,7 @@ use mahoro_transport::trojan::{
     TrojanUdpReader,
 };
 use mahoro_transport::uot::UotVersion;
+use mahoro_transport::v2ray_mux::server as vmess_mux;
 use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -235,7 +238,7 @@ async fn read_request(
 }
 
 async fn relay_request<IO>(
-    stream: IO,
+    mut stream: IO,
     mut metadata: Metadata,
     command: u8,
     mux_padding: bool,
@@ -245,6 +248,21 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if command == CMD_TCP {
+        relay_tcp(&mut stream, metadata, mux_padding, tunnel).await
+    } else {
+        metadata.network = Network::Udp;
+        metadata.host.clear();
+        relay_datagrams(stream, metadata, tunnel, DatagramFormat::Trojan).await
+    }
+}
+
+fn relay_tcp<'a>(
+    stream: &'a mut (dyn MuxStream + 'a),
+    metadata: Metadata,
+    mux_padding: bool,
+    tunnel: Arc<Tunnel>,
+) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+    Box::pin(async move {
         if let Some(version) = UotVersion::for_destination(&metadata.host) {
             return relay_uot(stream, metadata, version, tunnel).await;
         }
@@ -256,20 +274,26 @@ where
                     metadata.in_ip = None;
                     metadata.in_port = 0;
                 }
-                relay_mux_child(child, metadata, tunnel.clone())
+                relay_mux_child(child, metadata, mux_padding, tunnel.clone())
+            })
+            .await;
+        }
+        if metadata.host == vmess_mux::DESTINATION {
+            return vmess_mux::serve(stream, move |child| {
+                relay_vmess_child(child, metadata.clone(), mux_padding, tunnel.clone())
             })
             .await;
         }
         tunnel.handle_tcp(stream, metadata).await
-    } else {
-        metadata.network = Network::Udp;
-        metadata.host.clear();
-        relay_datagrams(stream, metadata, tunnel, DatagramFormat::Trojan).await
-    }
+    })
 }
 
-async fn relay_mux_child<IO>(mut stream: IO, mut metadata: Metadata, tunnel: Arc<Tunnel>)
-where
+async fn relay_mux_child<IO>(
+    mut stream: IO,
+    mut metadata: Metadata,
+    mux_padding: bool,
+    tunnel: Arc<Tunnel>,
+) where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let Ok(request) = StreamRequest::read(&mut stream).await else {
@@ -281,10 +305,8 @@ where
             set_target(&mut metadata, target);
             if metadata.host == sing_mux::BRUTAL_EXCHANGE {
                 reject_brutal(&mut stream).await
-            } else if let Some(version) = UotVersion::for_destination(&metadata.host) {
-                relay_uot(&mut stream, metadata, version, tunnel).await
             } else {
-                tunnel.handle_tcp(&mut stream, metadata).await
+                relay_tcp(&mut stream, metadata, mux_padding, tunnel).await
             }
         }
         StreamRequest::Udp(mode) => {
@@ -293,6 +315,37 @@ where
         }
     };
     let _ = stream.shutdown().await;
+}
+
+async fn relay_vmess_child(
+    child: vmess_mux::Child,
+    mut metadata: Metadata,
+    mux_padding: bool,
+    tunnel: Arc<Tunnel>,
+) {
+    metadata.in_ip = None;
+    metadata.in_port = 0;
+    let _ = match child {
+        vmess_mux::Child::Tcp(mut stream, target) => {
+            set_target(&mut metadata, target);
+            relay_tcp(&mut stream, metadata, mux_padding, tunnel).await
+        }
+        vmess_mux::Child::Udp(reader, writer) => {
+            metadata.network = Network::Udp;
+            let (replies, mut received) =
+                mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
+            let send = async {
+                while let Some((source, payload)) = received.recv().await {
+                    writer.send(source, payload).await?;
+                }
+                Ok(())
+            };
+            tokio::select! {
+                result = send => result,
+                result = route_datagrams(reader, metadata, tunnel, replies) => result,
+            }
+        }
+    };
 }
 
 async fn reject_brutal(mut io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
@@ -338,6 +391,40 @@ impl<IO: AsyncRead + Unpin> DatagramReader<'_, IO> {
     }
 }
 
+trait DatagramInput: Send {
+    fn can_reply(&self) -> bool;
+    fn receive(&mut self) -> impl Future<Output = io::Result<(SocksAddr, Vec<u8>)>> + Send;
+}
+
+struct FramedInput<'a, IO> {
+    reader: DatagramReader<'a, IO>,
+    buffer: Vec<u8>,
+}
+
+impl<IO: AsyncRead + Unpin + Send> DatagramInput for FramedInput<'_, IO> {
+    fn can_reply(&self) -> bool {
+        match &self.reader {
+            DatagramReader::Trojan(_) => true,
+            DatagramReader::Framed(reader) => reader.can_reply(),
+        }
+    }
+
+    async fn receive(&mut self) -> io::Result<(SocksAddr, Vec<u8>)> {
+        let (length, target) = self.reader.read(&mut self.buffer).await?;
+        Ok((target, self.buffer[..length].to_vec()))
+    }
+}
+
+impl DatagramInput for vmess_mux::UdpReceiver {
+    fn can_reply(&self) -> bool {
+        self.can_reply()
+    }
+
+    async fn receive(&mut self) -> io::Result<(SocksAddr, Vec<u8>)> {
+        self.recv().await
+    }
+}
+
 async fn relay_datagrams<IO>(
     stream: IO,
     metadata: Metadata,
@@ -348,9 +435,19 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let reader = match &format {
-        DatagramFormat::Trojan => DatagramReader::Trojan(TrojanUdpReader::new(reader)),
-        DatagramFormat::Framed(mode) => DatagramReader::Framed(mode.reader(reader)),
+    let (reader, max_payload) = match &format {
+        DatagramFormat::Trojan => (
+            DatagramReader::Trojan(TrojanUdpReader::new(reader)),
+            MAX_PACKET_LEN,
+        ),
+        DatagramFormat::Framed(mode) => (
+            DatagramReader::Framed(mode.reader(reader)),
+            usize::from(u16::MAX),
+        ),
+    };
+    let input = FramedInput {
+        reader,
+        buffer: vec![0; max_payload],
     };
     let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
     let send = async {
@@ -368,28 +465,24 @@ where
     };
     tokio::select! {
         result = send => result,
-        result = route_datagrams(reader, metadata, tunnel, replies) => result,
+        result = route_datagrams(input, metadata, tunnel, replies) => result,
     }
 }
 
 async fn route_datagrams(
-    mut reader: DatagramReader<'_, impl AsyncRead + Unpin + Send>,
+    mut reader: impl DatagramInput,
     metadata: Metadata,
     tunnel: Arc<Tunnel>,
     replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
-    let (buffer_len, can_reply) = match &reader {
-        DatagramReader::Trojan(_) => (MAX_PACKET_LEN, true),
-        DatagramReader::Framed(reader) => (usize::from(u16::MAX), reader.can_reply()),
-    };
-    let mut buffer = vec![0; buffer_len];
+    let can_reply = reader.can_reply();
     let mut receive = async || {
         loop {
-            let (length, target) = reader.read(&mut buffer).await?;
+            let (target, payload) = reader.receive().await?;
             if tunnel.accepts_udp_target(&target) {
                 return Ok::<_, io::Error>(UdpPacket {
                     target,
-                    payload: buffer[..length].to_vec(),
+                    payload,
                     resolver: tunnel.resolver().clone(),
                     reply: (),
                 });

@@ -414,31 +414,7 @@ pub fn parse_request_header_body(body: &[u8]) -> io::Result<VmessRequestHeader> 
     let target = if command == CMD_MUX {
         SocksAddr::Domain("v1.mux.cool".to_owned(), 666)
     } else {
-        let (prefix, address) = tail[..address_len]
-            .split_first_chunk::<3>()
-            .ok_or_else(short_header)?;
-        let port = u16::from_be_bytes([prefix[0], prefix[1]]);
-        match prefix[2] {
-            ATYP_IPV4 => {
-                let ip = address.first_chunk::<4>().ok_or_else(short_header)?;
-                SocksAddr::Ipv4(std::net::Ipv4Addr::from(*ip), port)
-            }
-            ATYP_DOMAIN => {
-                let (&len, text) = address.split_first().ok_or_else(short_header)?;
-                let host = text.get(..usize::from(len)).ok_or_else(short_header)?;
-                SocksAddr::Domain(String::from_utf8_lossy(host).into_owned(), port)
-            }
-            ATYP_IPV6 => {
-                let ip = address.first_chunk::<16>().ok_or_else(short_header)?;
-                SocksAddr::Ipv6(std::net::Ipv6Addr::from(*ip), port)
-            }
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported VMess atyp {other}"),
-                ));
-            }
-        }
+        decode_address(&tail[..address_len])?
     };
     Ok(VmessRequestHeader {
         data_iv,
@@ -449,6 +425,61 @@ pub fn parse_request_header_body(body: &[u8]) -> io::Result<VmessRequestHeader> 
         command,
         target,
     })
+}
+
+pub(crate) fn decode_address(bytes: &[u8]) -> io::Result<SocksAddr> {
+    let short_header =
+        || io::Error::new(io::ErrorKind::UnexpectedEof, "VMess header body too short");
+    let (prefix, address) = bytes.split_first_chunk::<3>().ok_or_else(short_header)?;
+    let port = u16::from_be_bytes([prefix[0], prefix[1]]);
+    match prefix[2] {
+        ATYP_IPV4 => {
+            let ip = address.first_chunk::<4>().ok_or_else(short_header)?;
+            Ok(SocksAddr::Ipv4(std::net::Ipv4Addr::from(*ip), port))
+        }
+        ATYP_DOMAIN => {
+            let (&len, text) = address.split_first().ok_or_else(short_header)?;
+            let host = text.get(..usize::from(len)).ok_or_else(short_header)?;
+            Ok(SocksAddr::Domain(
+                String::from_utf8_lossy(host).into_owned(),
+                port,
+            ))
+        }
+        ATYP_IPV6 => {
+            let ip = address.first_chunk::<16>().ok_or_else(short_header)?;
+            Ok(SocksAddr::Ipv6(std::net::Ipv6Addr::from(*ip), port))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported VMess atyp {other}"),
+        )),
+    }
+}
+
+pub(crate) fn encode_address(target: &SocksAddr, header: &mut Vec<u8>) -> io::Result<()> {
+    header.extend_from_slice(&target.port().to_be_bytes());
+    match target {
+        SocksAddr::Ipv4(ip, _) => {
+            header.push(ATYP_IPV4);
+            header.extend_from_slice(&ip.octets());
+        }
+        SocksAddr::Domain(host, _) => {
+            let len = u8::try_from(host.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "VMess domain exceeds 255 bytes",
+                )
+            })?;
+            header.push(ATYP_DOMAIN);
+            header.push(len);
+            header.extend_from_slice(host.as_bytes());
+        }
+        SocksAddr::Ipv6(ip, _) => {
+            header.push(ATYP_IPV6);
+            header.extend_from_slice(&ip.octets());
+        }
+    }
+    Ok(())
 }
 
 enum ChunkCipher {
@@ -759,29 +790,7 @@ impl<IO> VmessStream<IO> {
         hdr.push(0x00); // reserved
         hdr.push(command);
         if command != CMD_MUX {
-            hdr.extend_from_slice(&target.port().to_be_bytes());
-            match target {
-                SocksAddr::Ipv4(ip, _) => {
-                    hdr.push(ATYP_IPV4);
-                    hdr.extend_from_slice(&ip.octets());
-                }
-                SocksAddr::Domain(host, _) => {
-                    let bytes = host.as_bytes();
-                    let len = u8::try_from(bytes.len()).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "VMess domain exceeds 255 bytes",
-                        )
-                    })?;
-                    hdr.push(ATYP_DOMAIN);
-                    hdr.push(len);
-                    hdr.extend_from_slice(bytes);
-                }
-                SocksAddr::Ipv6(ip, _) => {
-                    hdr.push(ATYP_IPV6);
-                    hdr.extend_from_slice(&ip.octets());
-                }
-            }
+            encode_address(target, &mut hdr)?;
         }
         for _ in 0..pad_len {
             hdr.push(rng.random());
