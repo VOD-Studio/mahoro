@@ -4,6 +4,6 @@ Build: `rust/app/target/debug/mihomo`
 
 Passed: 20/20
 
-Fallback rate: 20.0% (4/20 cases answered by the original)
+Fallback rate: 0.0% (0/20 cases answered by the original)
 
 Every case matches.

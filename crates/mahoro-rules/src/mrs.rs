@@ -4,6 +4,7 @@
 //! `domain_strategy.go`, `ipcidr_strategy.go`, `provider.go`).
 
 mod frame;
+mod zstd_block;
 
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
@@ -11,7 +12,7 @@ use std::net::IpAddr;
 
 use serde::Deserialize;
 
-use self::frame::FrameWriter;
+use self::frame::{BLOCK_SIZE, FrameWriter, encode_single_block};
 use crate::cidr::{CidrError, IpCidrSet};
 use crate::trie::{DomainError, DomainSet, DomainSetBuilder};
 
@@ -311,20 +312,22 @@ impl MrsRuleset {
     /// Encodes this ruleset as a Zstandard-compressed MRSv1 stream (with XXH64 checksum enabled).
     pub fn encode_mrs<W: Write>(&self, w: W) -> Result<(), MrsError> {
         let mut encoder = FrameWriter::new(w);
+        self.write_payload(&mut encoder)?;
+        encoder.finish()?;
+        Ok(())
+    }
 
-        encoder.write_all(&MRS_MAGIC)?;
-        encoder.write_all(&[self.behavior().wire_byte()])?;
-        let count_i64 = i64::try_from(self.count()).map_err(|_| MrsError::InvalidLength(-1))?;
-        encoder.write_all(&count_i64.to_be_bytes())?;
-        // extra length = 0
-        encoder.write_all(&0_i64.to_be_bytes())?;
+    fn write_payload<W: Write>(&self, w: &mut W) -> Result<(), MrsError> {
+        w.write_all(&MRS_MAGIC)?;
+        w.write_all(&[self.behavior().wire_byte()])?;
+        let count = i64::try_from(self.count()).map_err(|_| MrsError::InvalidLength(-1))?;
+        w.write_all(&count.to_be_bytes())?;
+        w.write_all(&0_i64.to_be_bytes())?; // Reserved header bytes.
 
         match self {
-            Self::Domain { set, .. } => set.write_bin(&mut encoder)?,
-            Self::IpCidr { set, .. } => set.write_bin(&mut encoder)?,
+            Self::Domain { set, .. } => set.write_bin(w)?,
+            Self::IpCidr { set, .. } => set.write_bin(w)?,
         }
-
-        encoder.finish()?;
         Ok(())
     }
 
@@ -408,10 +411,53 @@ pub fn run_cli(args: &[String]) -> Result<(), MrsError> {
     let behavior = RuleBehavior::parse(&args[0])?;
     let format = RuleFormat::parse(&args[1])?;
     let source = std::fs::read(&args[2])?;
-    let mut target = std::fs::File::create(&args[3])?;
+    let mut target = create_target(&args[3])?;
     convert_to_mrs(&source, behavior, format, &mut target)?;
     target.flush()?;
     Ok(())
+}
+
+/// Handles conversions whose MRS payload fits in a single reference frame block.
+/// Returns `None` before opening the target if the caller should use mihomo.
+pub fn try_run_single_block_encoding(args: &[String]) -> Option<Result<(), MrsError>> {
+    let [behavior, format, source, target, ..] = args else {
+        return None;
+    };
+    let behavior = RuleBehavior::parse(behavior).ok()?;
+    let format = RuleFormat::parse(format).ok()?;
+    if format == RuleFormat::Mrs || !std::fs::metadata(source).ok()?.is_file() {
+        return None;
+    }
+    let source = std::fs::read(source).ok()?;
+    let ruleset = MrsRuleset::parse(&source, behavior, format).ok()?;
+    if ruleset.count() == 0 {
+        return None;
+    }
+    let mut buffer = vec![0; BLOCK_SIZE];
+    let mut remaining = buffer.as_mut_slice();
+    ruleset.write_payload(&mut remaining).ok()?;
+    let size = BLOCK_SIZE - remaining.len();
+    if size >= BLOCK_SIZE {
+        return None;
+    }
+    let bytes = encode_single_block(&buffer[..size]);
+    Some((|| {
+        let mut output = create_target(target)?;
+        output.write_all(&bytes)?;
+        output.flush()?;
+        Ok(())
+    })())
+}
+
+fn create_target(path: &str) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    options.open(path)
 }
 
 #[derive(Default, Deserialize)]

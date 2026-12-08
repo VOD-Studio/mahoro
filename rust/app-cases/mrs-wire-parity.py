@@ -74,12 +74,16 @@ def compare_frame_boundaries(root, binaries):
         # Non-adjacent /32 ranges keep the uncompressed length at 30 + 32 * count.
         source.write_text("".join(f"{IPv4Address(0x0a000000 + 2 * i)}/32\n" for i in range(count)))
         frames = []
+        compressed = []
         for i, binary in enumerate(binaries):
             target = root / f"stream-{i}.mrs"
             result = convert(binary, "ipcidr", "text", source, target)
             assert result.returncode == 0, (binary, result.stderr)
             assert len(decode(target)) == 30 + 32 * count
             frames.append(frame_envelope(target))
+            compressed.append(target.read_bytes())
+        if 30 + 32 * count < 128 * 1024 and len(compressed) == 2:
+            assert compressed[0] == compressed[1], (count, "single-block frame differs")
         assert len(frames) < 2 or frames[0] == frames[1], (count, frames)
     return len(sizes)
 
@@ -106,9 +110,9 @@ def main():
                 exported = root / f"{i}-{index}.txt"
                 result = convert(binary, behavior, "mrs", target, exported)
                 assert result.returncode == 0, (binary, i, result.stderr)
-                results.append((decode(target), exported.read_bytes()))
+                results.append((target.read_bytes(), decode(target), exported.read_bytes()))
             if len(results) == 2:
-                assert results[0] == results[1], (i, text, [value[1] for value in results])
+                assert results[0] == results[1], (i, text, [value[2] for value in results])
 
         source = root / "zero-count.mrs"
         wire = bytearray(decode(root / "0-0.mrs"))
@@ -121,7 +125,7 @@ def main():
             assert_rejected(result, target, "empty rule", binary)
         frames = compare_frame_boundaries(root, binaries)
     total = len(CASES) + 1
-    print(f"MRS rule payload and export parity {total}/{total}")
+    print(f"MRS single-block encoding, rule payload and export parity {total}/{total}")
     print(f"MRS frame header, block boundary, and checksum parity {frames}/{frames}")
 
 

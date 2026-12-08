@@ -2,9 +2,12 @@
 
 use std::io::{self, Write};
 
+use twox_hash::XxHash64;
 use zstd::stream::write::Encoder;
 
-const BLOCK_SIZE: usize = 128 * 1024;
+use super::zstd_block;
+
+pub(super) const BLOCK_SIZE: usize = 128 * 1024;
 const MIN_WINDOW_LOG: u32 = 10;
 const STREAM_WINDOW_LOG: u32 = 23;
 
@@ -34,7 +37,10 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn start_stream(&mut self) -> io::Result<()> {
-        let mut encoder = Self::encoder(self.output()?, STREAM_WINDOW_LOG, None)?;
+        let mut encoder = Encoder::new(self.output()?, 3)?;
+        encoder.include_checksum(true)?;
+        encoder.window_log(STREAM_WINDOW_LOG)?;
+        encoder.include_contentsize(false)?;
         encoder.write_all(&self.first_block)?;
         encoder.flush()?;
         self.first_block = Vec::new();
@@ -42,45 +48,45 @@ impl<W: Write> FrameWriter<W> {
         Ok(())
     }
 
-    fn encoder(output: W, window_log: u32, size: Option<u64>) -> io::Result<Encoder<'static, W>> {
-        let mut encoder = Encoder::new(output, 3)?;
-        encoder.include_checksum(true)?;
-        encoder.window_log(window_log)?;
-        encoder.include_contentsize(size.is_some())?;
-        encoder.set_pledged_src_size(size)?;
-        Ok(encoder)
-    }
-
     pub(super) fn finish(mut self) -> io::Result<()> {
         if let Some(encoder) = self.encoder.take() {
             encoder.finish()?;
         } else if !self.first_block.is_empty() {
-            let len = self.first_block.len();
-            let window_log = (len.ilog2() + 1).max(MIN_WINDOW_LOG);
-            if (256..=(1 << MIN_WINDOW_LOG)).contains(&len) {
-                // libzstd selects a single segment whenever a pledged size fits
-                // inside the window. The reference includes both fields here.
-                let mut encoder = FrameWriter::<Vec<u8>>::encoder(Vec::new(), window_log, None)?;
-                encoder.write_all(&self.first_block)?;
-                let frame = encoder.finish()?;
-                const HEADER_LEN: usize = 6;
-                let body = frame.get(HEADER_LEN..).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing Zstandard frame body")
-                })?;
-                let mut output = self.output()?;
-                let window = ((window_log - MIN_WINDOW_LOG) << 3) as u8;
-                let size = ((len - 256) as u16).to_le_bytes();
-                output.write_all(&[0x28, 0xb5, 0x2f, 0xfd, 0x44, window, size[0], size[1]])?;
-                output.write_all(body)?;
-            } else {
-                let content_size = (len > (1 << MIN_WINDOW_LOG)).then_some(len as u64);
-                let mut encoder = Self::encoder(self.output()?, window_log, content_size)?;
-                encoder.write_all(&self.first_block)?;
-                encoder.finish()?;
-            }
+            let frame = encode_single_block(&self.first_block);
+            self.output()?.write_all(&frame)?;
         }
         Ok(())
     }
+}
+
+/// Matches the reference streaming writer when Close encodes its first and only block.
+pub(super) fn encode_single_block(input: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len() + 16);
+    if input.is_empty() {
+        return output;
+    }
+    let len = input.len();
+    debug_assert!(len < BLOCK_SIZE);
+    output.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+    match len {
+        0..256 => output.extend_from_slice(&[0x04, 0x00]),
+        256..=1024 => {
+            let window = ((len.ilog2() + 1).max(MIN_WINDOW_LOG) - MIN_WINDOW_LOG) << 3;
+            output.extend_from_slice(&[0x44, window as u8]);
+            output.extend_from_slice(&((len - 256) as u16).to_le_bytes());
+        }
+        1025..=65791 => {
+            output.push(0x64);
+            output.extend_from_slice(&((len - 256) as u16).to_le_bytes());
+        }
+        _ => {
+            output.push(0xa4);
+            output.extend_from_slice(&(len as u32).to_le_bytes());
+        }
+    }
+    zstd_block::write(&mut output, input);
+    output.extend_from_slice(&(XxHash64::oneshot(0, input) as u32).to_le_bytes());
+    output
 }
 
 impl<W: Write> Write for FrameWriter<W> {
