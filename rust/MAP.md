@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done；Phase 1 Batch 1–3 核心主干 + **Phase 2 / Wave 2A–2D（端到端纯 Rust 代理数据平面 MVP：网络/嗅探/redb 缓存/统计/DNS+DoT+DoH+FakeIP/TLS/全套主流传输协议/核心出站+代理组/Tunnel/HTTP+SOCKS+Mixed 入站）** 完成 **52 / 187 units**（工作区 `64/64` 单元测试零告警通过），`rust/app` Front Door 回退率 **35.0% (7/20)**（20/20 全通过）；下一步进入 **Phase 2 / Wave 2E（`mahoro-api` External Controller REST/WS API、`hub/executor` 与 `mahoro-cli` 守护进程启动 + HTTP API 实机录制对比）**。
+- **Status Summary**: Phase 0、Phase 1 Batch 1–3、Phase 2 Wave 2A–2D 已完成，整单元进度 **52 / 187**。Wave 2E 已交付 External Controller REST/WS 与独立守护进程。工作区 **66/66**，实机控制面 **78/78**，新增生成器对照 **4/4**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。本波验证范围与上游单元的剩余差异见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 35.0%）
 
@@ -76,7 +76,7 @@
 | 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | done (SnifferType in mahoro-net::sniffer) |
 | 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | done (RuleWrapper disable + atomic hit/miss) |
-| 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | done (uuid/ss/reality/wg wired, fallback 70%; ech/vless/sudoku deferred) |
+| 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | done (uuid/ss/reality/wg + ECH/VLESS ML-KEM-768/VLESS X25519/Sudoku wired) |
 | 9 | `component/geodata/` | 448 | 26 | 27 (14) | cgo-unit + wire | done (attrs + negation + succinct/mph dispatcher) |
 | 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | done (streaming seek varint decoder) |
 | 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | done (standard protobuf loader) |
@@ -163,10 +163,10 @@
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
-| 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
-| 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
-| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | claimed by Wave 2E (2026-12-08) |
+| 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS verified against mihomo; provider, upgrade, restart and DoH routes pending) |
+| 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup and CLI overrides verified; full service lifecycle pending) |
+| 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon and subcommands wired; legacy CLI replay and named-pipe differences remain) |
 
 ### Phase 3：透明代理、跨平台 TUN、协议服务端入站与 BSD/嵌入式（38 units, 16785 LOC）
 

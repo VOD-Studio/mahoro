@@ -1,25 +1,30 @@
-# Mahoro Port Handoff (Phase 2 / Wave 2D Complete — End-to-End Proxy Data Plane MVP)
+# Mahoro Phase 2 / Wave 2E 交接
 
-## Where the Port Stands
+Wave 2E 已交付 External Controller 与独立守护进程。整单元进度 **52 / 187**。本波涉及的 `hub/executor/`、`hub/route/`、`hub/` 和 `main.go` 仍在 [迁移地图](MAP.md) 记为进行中，待各自的上游功能完整对齐。
 
-- **Completed**: **Phase 0** + **Phase 1 Batch 1–3** + **Phase 2 / Wave 2A–2D** — **52 / 187 units done** (+ `rules/provider/` MRSv1, `dns/` UDP/TCP/DoT/DoH, `adapter/outbound/` 10 core outbounds):
-  - `mahoro-common`: `murmur3` (gate 109/109), `constant/*`, `common/yaml`, `common/structure`
-  - `mahoro-crypto`: `component/age` (X25519 + ML-KEM-768 PQ, wired), `component/generator` (wired)
-  - `mahoro-rules`: `wildcard` (gate 272/272), `cidr`, `trie`, `mrs`, `strmatcher`, `geodata/*`, `mmdb`, `rules/*` (21 rule types + logic rules)
-  - `mahoro-net`: `sockopt`, `keepalive`, `dialer`, `auth`, `nat`, `sniffer` (TLS/HTTP/QUIC v1 & v2 Initial)
-  - `mahoro-tls`: `ca` (`webpki-roots` + custom PEM/DER CA + SHA-256 pin), `client` (`rustls`), `ech` (`ParseECHConfigList`)
-  - `mahoro-dns`: `hosts`, `fakeip` (v4/v6 CIDR + LRU + filter), `resolver` (UDP/TCP/DoT/DoH + `nameserver-policy` + bootstrap + TTL cache)
-  - `mahoro-transport`: `socks4`, `socks5`, `ws` (RFC 6455 + early-data + HTTPUpgrade), `shadowsocks` (AEAD + SS-2022 BLAKE3), `trojan`, `vless` (v0 1-RTT + Addons), `vmess` (AEAD)
-  - `mahoro-outbound`: `adapter` (`ProxyAdapter` trait + `url_test_delay`), `outbound` (`DIRECT`/`REJECT`/`REJECT-DROP`/`PASS`/`HTTP`/`SOCKS5`/`SS`/`Trojan`/`VLESS`/`VMess` + `parse_proxy`), `group` (`Selector`/`URLTest`/`Fallback`/`LoadBalance` + nested builder + `GLOBAL`)
-  - `mahoro-core`: `config` (65-key YAML + `-t` wired), `cache` (pure-Rust `redb` 6 tables), `stats` (`ConnectionManager`), `tunnel` (mode/rule/FakeIP/SNI router + cancellable bidirectional relay)
-  - `mahoro-inbound`: `http` (CONNECT & plain HTTP + Basic auth), `socks` (SOCKS4/4a & SOCKS5), `mixed` (same-port auto-dispatch, verified end-to-end with real HTTP+SOCKS4+SOCKS5 relay)
-- **Workspace Health**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**64/64** passing) all green with 0 warnings.
-- **Whole-App Replay**: **20/20** CLI cases passing against `rust/app` Front Door ([replay-report.md](app-cases/replay-report.md)), fallback **35.0% (7/20)**.
-- **Obligations Standing (`rust-anything obligations . --check`)**: `22` blockers (`16` root CLI flags + `6` unattested Go detector families; `0` waived, `0` attested, `0` bound).
+## 已交付
 
-## Next Phase (Wave 2E: External Controller API + Daemon Runtime + Live HTTP Parity)
+- `mahoro-api` 提供版本、配置查询与热更新、代理和代理组选择及延迟测试、规则开关、连接快照及关闭、DNS 查询、缓存清理和持久化存储。连接、流量、内存和日志支持 WebSocket。控制面支持 Bearer、WebSocket 查询令牌和 CORS。
+- `mahoro-cli` 从 YAML 文件、标准输入或 Base64 加载 RawConfig，启动 HTTP、SOCKS 和 Mixed TCP 监听器。支持端口热切换、SIGHUP 重新加载、SIGINT/SIGTERM 关闭和每秒流量统计。控制面支持 TCP、服务端 TLS 和 Unix socket，同时提供本地 External UI。
+- 独立命令提供 `-d`、`-f`、`-ext-ctl`、`-secret`、`-t`、`-v`、`age`、`generate` 和 `convert-ruleset`。常规守护进程入口已接入 Front Door，`RUST_ANYTHING_UNIT_DAEMON=original` 可切回参考实现。
 
-1. **`mahoro-api`** (`hub/route/`): Complete `axum` External Controller REST + WebSocket API (`/` hello, `/version`, `/configs` GET/PATCH/PUT, `/proxies`, `/proxies/:name`, `/proxies/:name/delay`, `/group`, `/rules`, `/rules/disable`, `/connections` GET/WS/DELETE, `/traffic` WS, `/memory` WS, `/logs` WS, `/dns/query`, `/cache/fakeip/flush`, `/cache/dns/flush`, `/storage/:key` GET/PUT/DELETE, Bearer secret auth + CORS).
-2. **`mahoro-cli`** (`hub/executor/` + `hub/` + `main.go`): Full standalone daemon startup (`-d`, `-f`, `-ext-ctl`, `-secret`, `-t`, `-v`, `age`, `generate`, `convert-ruleset`), spawning `MixedListener`/`HttpListener`/`SocksListener` + `ExternalController` + 1-second `stats.tick()` background loop!
-3. **HTTP API Parity Verification**: Record live External Controller HTTP cases against `reference/mihomo` and verify Mahoro's `mahoro-api` responses match the exact JSON contract!
-- **Commit Rule**: Commit atomically after every completed step.
+## 验证
+
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**66/66**。
+- [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
+- 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
+- [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **30.0% (6/20)**。独立二进制为 **14/20**。六个差异是四个 MRS 压缩字节用例、一个无效 YAML 报错文案和一个版本输出。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
+- `rust-anything obligations . --check` 报告 **22 blockers**，包括 16 个 CLI flag 与 6 个未 attested 的检测族。waived、attested、bound 各为 **0**。
+
+复现实机对照
+
+```sh
+cargo build -p mahoro-cli
+python3 rust/app-cases/controller-parity.py
+```
+
+## 后续兼容范围
+
+- 上游 provider、升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及 provider 生命周期、透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
+- Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
+- 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续会话使用 `rust-anything` 技能。
