@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。直接拨号的 DNS TCP 上游已支持多地址回退和双栈竞速，覆盖 TCP、DoT、DoH 和 UDP 截断后的 TCP 重试。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **46 / 187**。DNS 已接通直接拨号时的多地址回退和双栈竞速，以及逐上游的记录类型过滤和 EDNS Client Subnet。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -21,6 +21,7 @@
 - [加密引导实机对照](app-cases/dns-bootstrap-parity.py) 验证 `default-nameserver` 可使用 DoT 和 DoH，多个上游并行查询。主解析和直连专用解析复用引导缓存，并发查询同一引导域名时合并请求。清理主应答缓存保留引导缓存，配置重载重新建立缓存。用例同时核对 IPv6 回退、内置 `localhost` 映射和查无引导地址时的错误。
 - [引导地址实机对照](app-cases/dns-bootstrap-addresses-parity.py) 核对多个 A 记录中第一个地址拒绝连接、同时返回 A 和 AAAA、UDP 截断后改走 TCP 和 TLS 校验原始域名。双栈拨号并行尝试 IPv4 和 IPv6。`tcp-concurrent` 关闭时在各地址族内顺序拨号，打开时并行尝试全部地址。实机通过占满首地址的监听队列验证了 `tcp-concurrent` 热更新。
 - [上游记录类型过滤实机对照](app-cases/dns-upstream-types-parity.py) 覆盖 `disable-ipv4`、`disable-ipv6` 和 `disable-qtype-N`。禁用的查询直接返回空答复。其他查询的应答、权威和附加区段都会移除禁用类型。用例核对原始 DNS 报文、引导查询、策略路由和配置重载。
+- [EDNS Client Subnet 实机对照](app-cases/dns-upstream-ecs-parity.py) 验证 `ecs` 和 `ecs-override`，包括 IPv4、IPv6 的非整字节前缀、单个 IP、保留已有子网、覆盖子网时保留其他 EDNS 选项、引导查询及配置重载。新建 OPT 记录时 Mahoro 使用 512 字节，参考进程发送 0。按 EDNS 规则两者的有效载荷上限均为 512 字节。
 - [系统 DNS 实机对照](app-cases/dns-system-parity.py) 在独立网络及挂载命名空间验证 `system`、`system://`、`dhcp://system`、引导解析、A/TXT/NXDOMAIN、TCP 重试和系统上游列表重载。POSIX 读取 `/etc/resolv.conf`，Windows 通过 `ipconfig` 读取启用且有网关的网卡。清空应答缓存保留当前系统上游列表，配置重载重新发现上游。
 - 设置 `dns.enable: false` 后，出站通过进程共享的系统解析器查询。隔离实机用例覆盖配置重载期间的系统服务器地址复用，以及无可用系统地址时采用 mihomo 的备用服务器。Windows 系统上游发现模块通过了 Windows GNU 目标的编译检查，完整 Windows 构建仍需 MinGW C 工具链，运行时实机验证待完成。
 - [DNS 回退实机对照](app-cases/dns-fallback-parity.py) 验证策略优先级、按域名直接使用回退上游、CIDR/LAN/GeoIP/GeoSite 过滤、主上游出错与空应答，以及按需和并行查询。GeoIP 和 GeoSite 可读取数据目录中已有的 `.dat` 和 MMDB 文件。

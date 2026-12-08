@@ -14,12 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use hickory_proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
+use ipnet::IpNet;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
@@ -120,6 +122,7 @@ pub struct NameServer {
     /// Optional `#interface` or `#proxy` tag suffix.
     pub tag: Option<String>,
     disabled_types: Vec<RecordType>,
+    ecs: Option<EcsOptions>,
 }
 
 impl NameServer {
@@ -143,6 +146,7 @@ impl NameServer {
                 tag = (!part.is_empty()).then(|| part.to_owned());
             }
         }
+        let ecs = EcsOptions::from_params(&params);
         let disabled_types = disabled_query_types(params);
 
         if base.eq_ignore_ascii_case("system")
@@ -152,6 +156,7 @@ impl NameServer {
             return Ok(Self {
                 tag,
                 disabled_types,
+                ecs,
                 ..Self::system()
             });
         }
@@ -173,6 +178,7 @@ impl NameServer {
                 path: None,
                 tag,
                 disabled_types,
+                ecs,
             });
         }
 
@@ -196,6 +202,7 @@ impl NameServer {
                 path: None,
                 tag,
                 disabled_types,
+                ecs,
             });
         } else {
             (NameServerProtocol::Udp, base, 53)
@@ -216,6 +223,7 @@ impl NameServer {
             path,
             tag,
             disabled_types,
+            ecs,
         })
     }
 
@@ -227,6 +235,7 @@ impl NameServer {
             path: None,
             tag: None,
             disabled_types: Vec::new(),
+            ecs: None,
         }
     }
 
@@ -235,6 +244,48 @@ impl NameServer {
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         let ip: IpAddr = self.host.parse().ok()?;
         Some(SocketAddr::new(ip, self.port))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EcsOptions {
+    subnet: ClientSubnet,
+    replace: bool,
+}
+
+impl EcsOptions {
+    fn from_params(params: &HashMap<&str, &str>) -> Option<Self> {
+        let value = params.get("ecs")?;
+        let network = value
+            .parse::<IpNet>()
+            .ok()
+            .or_else(|| value.parse::<IpAddr>().ok().map(IpNet::from))?;
+        Some(Self {
+            subnet: network.trunc().into(),
+            replace: params.get("ecs-override") == Some(&"true"),
+        })
+    }
+
+    fn apply(self, request: &mut Message) -> bool {
+        let options = request.edns.get_or_insert_with(Edns::new).options_mut();
+        if let Some(existing) = options
+            .options
+            .iter_mut()
+            .find_map(|(_, option)| match option {
+                EdnsOption::Subnet(subnet) => Some(subnet),
+                _ => None,
+            })
+        {
+            if !self.replace {
+                return false;
+            }
+            let mut subnet = self.subnet;
+            subnet.set_scope_prefix(existing.scope_prefix());
+            *existing = subnet;
+        } else {
+            options.insert(EdnsOption::Subnet(self.subnet));
+        }
+        true
     }
 }
 
@@ -999,11 +1050,10 @@ impl DnsResolver {
                 let bytes = query_bytes.clone();
                 let options = options.clone();
                 set.spawn(async move {
-                    exchange_with_type_filter(
-                        &server,
-                        &bytes,
-                        exchange_upstream(&server, &bytes, &options),
-                    )
+                    let (server, options) = (&server, &options);
+                    exchange_with_options(server, bytes, |wire| async move {
+                        exchange_upstream(server, &wire, options).await
+                    })
                     .await
                 });
             }
@@ -1075,7 +1125,11 @@ async fn choose_fallback(
 
 fn synthetic_response(servers: &[NameServer], req: &Message) -> Option<Message> {
     let code = servers.iter().find_map(|server| match server.protocol {
-        NameServerProtocol::Rcode(code) if server.disabled_types.is_empty() => Some(code),
+        NameServerProtocol::Rcode(code)
+            if server.disabled_types.is_empty() && server.ecs.is_none() =>
+        {
+            Some(code)
+        }
         _ => None,
     })?;
     Some(rcode_response(req.clone(), code))
@@ -1087,17 +1141,21 @@ fn rcode_response(mut response: Message, code: ResponseCode) -> Message {
     response
 }
 
-async fn exchange_with_type_filter(
+async fn exchange_with_options<F>(
     server: &NameServer,
-    query: &[u8],
-    exchange: impl Future<Output = Result<Message, DnsError>>,
-) -> Result<Message, DnsError> {
+    mut query: Vec<u8>,
+    exchange: impl FnOnce(Vec<u8>) -> F,
+) -> Result<Message, DnsError>
+where
+    F: Future<Output = Result<Message, DnsError>>,
+{
     let disabled = &server.disabled_types;
-    if disabled.is_empty() {
-        return exchange.await;
+    if disabled.is_empty() && server.ecs.is_none() {
+        return exchange(query).await;
     }
 
-    let request = Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
+    let mut request =
+        Message::from_bytes(&query).map_err(|error| DnsError::Proto(error.to_string()))?;
     if let Some(question) = request.queries.first()
         && request
             .queries
@@ -1109,9 +1167,17 @@ async fn exchange_with_type_filter(
         return Ok(response);
     }
 
+    if let Some(ecs) = server.ecs
+        && ecs.apply(&mut request)
+    {
+        query = request
+            .to_bytes()
+            .map_err(|error| DnsError::Proto(error.to_string()))?;
+    }
+
     let mut response = match server.protocol {
         NameServerProtocol::Rcode(code) => rcode_response(request, code),
-        _ => exchange.await?,
+        _ => exchange(query).await?,
     };
     for section in [
         &mut response.answers,
@@ -1239,11 +1305,10 @@ async fn bootstrap_lookup(
                     let wire = wire.clone();
                     let options = options.clone();
                     set.spawn(async move {
-                        exchange_with_type_filter(
-                            &server,
-                            &wire,
-                            exchange_upstream_at(&server, &wire, &options, addr.as_slice()),
-                        )
+                        let (server, options) = (&server, &options);
+                        exchange_with_options(server, wire, |wire| async move {
+                            exchange_upstream_at(server, &wire, options, addr.as_slice()).await
+                        })
                         .await
                     });
                 }
