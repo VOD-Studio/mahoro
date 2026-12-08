@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
+use hickory_proto::rr::rdata::svcb::SvcParamValue;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use hyper::header::HeaderValue;
@@ -846,6 +847,31 @@ impl DnsResolver {
             from_fakeip: false,
             from_cache,
         })
+    }
+
+    /// Fetches the ECH parameter of an HTTPS record without applying address overlays.
+    pub async fn resolve_ech(&self, name: &str) -> Result<Vec<u8>, DnsError> {
+        let query = build_query_message(&name.to_ascii_lowercase(), RecordType::HTTPS)?;
+        let (response, _) = self.exchange_cached(&query).await?;
+        response
+            .answers
+            .into_iter()
+            .find_map(|record| {
+                let RData::HTTPS(https) = record.data else {
+                    return None;
+                };
+                https
+                    .0
+                    .svc_params
+                    .into_iter()
+                    .find_map(|(_, value)| match value {
+                        SvcParamValue::EchConfigList(config) => Some(config.0),
+                        _ => None,
+                    })
+            })
+            .ok_or_else(|| {
+                DnsError::ResolveFailed(format!("no ECH config found in DNS records for {name}"))
+            })
     }
 
     /// Serves a DNS query with the configured Hosts and FakeIP overlays.

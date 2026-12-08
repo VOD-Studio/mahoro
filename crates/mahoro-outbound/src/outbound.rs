@@ -54,6 +54,7 @@ use crate::adapter::{
     with_remote_ip,
 };
 
+mod ech;
 mod rematch;
 mod shadowsocks_plugin;
 mod websocket;
@@ -142,7 +143,8 @@ async fn dial_server_stream(
             opts
         });
     let mut stream: BoxedStream = if let Some(t_opts) = http2_tls.as_ref().or(tls_opts) {
-        let client = TlsClient::new(t_opts).map_err(|e| io::Error::other(e.to_string()))?;
+        let options = ech::resolve(t_opts, server, ctx).await?;
+        let client = TlsClient::new(&options).map_err(|e| io::Error::other(e.to_string()))?;
         let tls_stream = client
             .connect(tcp, server)
             .await
@@ -1000,12 +1002,6 @@ impl ShadowsocksAdapter {
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
         let mut stream = if let Some(plugin) = &self.v2ray_plugin {
-            if plugin.ech_enabled {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "v2ray-plugin outbound ECH is unavailable",
-                ));
-            }
             let tls = plugin.tls_for_connection().await?;
             dial_server_stream(
                 &self.server,
@@ -1743,6 +1739,29 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
     }
 }
 
+fn parse_v2ray_tls_opts(
+    map: &IndexMap<String, DynValue>,
+    server: &str,
+    network: &StreamNetwork,
+) -> Result<Option<TlsClientOptions>, String> {
+    let ech = ech::parse(map.get("ech-opts"))?;
+    if !get_bool(map, "tls", false) {
+        return Ok(None);
+    }
+    let mut tls = if ech.is_some()
+        && let StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) = network
+    {
+        let host = if ws.host.is_empty() { server } else { &ws.host };
+        let mut tls = parse_tls_opts(map, host);
+        tls.alpn = vec!["http/1.1".to_owned()];
+        tls
+    } else {
+        parse_tls_opts(map, server)
+    };
+    tls.ech = ech;
+    Ok(Some(tls))
+}
+
 fn parse_stream_network(
     map: &IndexMap<String, DynValue>,
     server: &str,
@@ -2118,6 +2137,7 @@ pub fn parse_proxy_at(
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("trojan proxy `{name}` missing `password`"))?;
             let mut tls = parse_tls_opts(map, &server);
+            tls.ech = ech::parse(map.get("ech-opts"))?;
             let network = parse_stream_network(map, &server)?;
             if !map.contains_key("alpn") {
                 let alpn = match network {
@@ -2135,8 +2155,8 @@ pub fn parse_proxy_at(
         "vless" => {
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
-            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             let network = parse_v2ray_stream_network(map, &server)?;
+            let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let mut adapter = VlessAdapter::new(
                 name,
                 server,
@@ -2160,8 +2180,8 @@ pub fn parse_proxy_at(
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vmess proxy `{name}` missing `uuid`"))?;
             let cipher = get_str(map, "cipher").unwrap_or_else(|| "auto".to_string());
-            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             let network = parse_v2ray_stream_network(map, &server)?;
+            let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             adapter.options.global_padding = get_bool(map, "global-padding", false);

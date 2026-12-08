@@ -6,8 +6,11 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, client::WebPkiServerVerifier};
+use rustls::pki_types::{EchConfigListBytes, ServerName};
+use rustls::{
+    ClientConfig,
+    client::{EchConfig, EchMode, WebPkiServerVerifier},
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector as TokioTlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -40,6 +43,14 @@ pub struct TlsClientOptions {
     pub client_key_pem: Option<String>,
     /// Optional uTLS browser fingerprint label (`client-fingerprint`, e.g. `chrome`).
     pub client_fingerprint: Option<String>,
+    /// ECH configuration bytes or the DNS name to query before connecting.
+    pub ech: Option<EchSource>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EchSource {
+    Config(Vec<u8>),
+    Dns(Option<String>),
 }
 
 /// Error returned when building a TLS connector or performing a TLS handshake.
@@ -110,9 +121,22 @@ impl TlsClient {
         certificate_name: Option<&str>,
     ) -> Result<ClientConfig, TlsClientError> {
         let provider = default_crypto_provider();
-        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| CaError::Tls(e.to_string()))?;
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
+        let builder = match &opts.ech {
+            Some(EchSource::Config(bytes)) => {
+                let configuration = EchConfig::new(
+                    EchConfigListBytes::from(bytes.as_slice()),
+                    crate::ech_hpke::all_suites(),
+                )
+                .map_err(|error| CaError::Tls(error.to_string()))?;
+                builder.with_ech(EchMode::Enable(configuration))
+            }
+            Some(EchSource::Dns(_)) => {
+                return Err(CaError::Tls("ECH configuration was not resolved".to_owned()).into());
+            }
+            None => builder.with_safe_default_protocol_versions(),
+        }
+        .map_err(|error| CaError::Tls(error.to_string()))?;
 
         let wants_client_auth = if let Some(fp) =
             opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty())

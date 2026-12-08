@@ -4,6 +4,7 @@
 pub mod ca;
 pub mod client;
 pub mod ech;
+mod ech_hpke;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_ech;
 

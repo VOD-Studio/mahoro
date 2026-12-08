@@ -16,7 +16,6 @@ pub(super) struct V2rayPlugin {
     tls: Option<TlsClientOptions>,
     client_key_files: Option<ClientKeyFiles>,
     pub(super) mux: bool,
-    pub(super) ech_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -115,19 +114,9 @@ impl V2rayPlugin {
         }
         ws.apply_early_data_query();
 
-        let mut ech_enabled = false;
         let mut client_key_files = None;
         let tls = if flag("tls", false)? {
-            match options.get("ech-opts") {
-                None | Some(DynValue::Null) => {}
-                Some(DynValue::Map(ech)) => {
-                    ech_enabled = StructureDecoder::new_weak(ech)
-                        .get_bool_opt("enable")
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or_default();
-                }
-                Some(_) => return Err("v2ray-plugin ech-opts must be a mapping".to_owned()),
-            }
+            let ech = super::ech::parse(options.get("ech-opts"))?;
             let certificate = text("certificate")?.filter(|value| !value.is_empty());
             let private_key = text("private-key")?.filter(|value| !value.is_empty());
             let (client_cert_pem, client_key_pem) = match (certificate, private_key) {
@@ -158,6 +147,7 @@ impl V2rayPlugin {
                 fingerprint: text("fingerprint")?,
                 client_cert_pem,
                 client_key_pem,
+                ech,
                 ..TlsClientOptions::default()
             })
         } else {
@@ -177,7 +167,6 @@ impl V2rayPlugin {
             tls,
             client_key_files,
             mux: flag("mux", true)?,
-            ech_enabled,
         })
     }
 
