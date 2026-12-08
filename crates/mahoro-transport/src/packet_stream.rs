@@ -3,9 +3,9 @@ use std::net::SocketAddr;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(crate) enum PacketFrame<'a> {
+pub(crate) enum PacketFrame<'a, Address = SocketAddr> {
     Datagram {
-        source: SocketAddr,
+        source: Address,
         payload: &'a [u8],
         frame_len: usize,
     },
@@ -26,11 +26,11 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         }
     }
 
-    pub(crate) async fn receive(
+    pub(crate) async fn receive<Address>(
         &mut self,
         output: &mut [u8],
-        decode: impl for<'a> Fn(&'a [u8]) -> io::Result<Option<PacketFrame<'a>>>,
-    ) -> io::Result<(usize, SocketAddr)> {
+        decode: impl for<'a> Fn(&'a [u8]) -> io::Result<Option<PacketFrame<'a, Address>>>,
+    ) -> io::Result<(usize, Address)> {
         loop {
             match decode(&self.buffer)? {
                 Some(PacketFrame::Datagram {

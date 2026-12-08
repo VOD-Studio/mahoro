@@ -48,7 +48,8 @@ enum Authentication {
 impl Authentication {
     fn from_config(config: &NamedProxyConfig) -> Result<Self, String> {
         if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
-            let mut users = TrojanUsers::new(config.users.as_deref().unwrap_or_default());
+            let mut users = TrojanUsers::new(config.users.as_deref().unwrap_or_default())
+                .with_mux_padding(config.mux_padding);
             if let Some(ss) = &config.trojan_ss {
                 users = users.with_shadowsocks(&ss.method, &ss.password)?;
             }

@@ -7,6 +7,7 @@ mod http_path;
 mod packet_stream;
 pub mod packetaddr;
 pub mod shadowsocks;
+pub mod sing_mux;
 pub mod smux;
 pub mod socks4;
 pub mod socks5;

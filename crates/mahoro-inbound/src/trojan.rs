@@ -10,6 +10,7 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
+use mahoro_transport::sing_mux::{self, PacketMode, ReplyStream, StreamRequest, UdpReader};
 use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{
@@ -122,6 +123,7 @@ where
 pub struct TrojanUsers {
     users: HashMap<[u8; KEY_LEN], String>,
     cipher: Option<TrojanCipher>,
+    mux_padding: bool,
 }
 
 impl TrojanUsers {
@@ -132,12 +134,18 @@ impl TrojanUsers {
                 .map(|(name, password)| (trojan::key_from_password(password), name.clone()))
                 .collect(),
             cipher: None,
+            mux_padding: false,
         }
     }
 
     pub fn with_shadowsocks(mut self, method: &str, password: &str) -> Result<Self, String> {
         self.cipher = Some(TrojanCipher::new(method, password)?);
         Ok(self)
+    }
+
+    pub fn with_mux_padding(mut self, required: bool) -> Self {
+        self.mux_padding = required;
+        self
     }
 }
 
@@ -174,6 +182,7 @@ where
     );
     metadata.special_rules = route.rule.to_owned();
     metadata.special_proxy = route.proxy.to_owned();
+    let mux_padding = auth.mux_padding;
     if command == CMD_MUX {
         return smux::serve(stream, move |mut child| {
             let mut metadata = metadata.clone();
@@ -182,20 +191,24 @@ where
                 let Ok((command, target)) = read_request(&mut child, true).await else {
                     return;
                 };
-                metadata.dst_ip = target
-                    .to_socket_addr()
-                    .map(|address| address.ip().to_canonical());
-                metadata.dst_port = target.port();
-                metadata.host = match target {
-                    SocksAddr::Domain(host, _) => host,
-                    _ => String::new(),
-                };
-                let _ = relay_request(child, metadata, command, tunnel).await;
+                set_target(&mut metadata, target);
+                let _ = relay_request(child, metadata, command, mux_padding, tunnel).await;
             }
         })
         .await;
     }
-    relay_request(stream, metadata, command, tunnel).await
+    relay_request(stream, metadata, command, mux_padding, tunnel).await
+}
+
+fn set_target(metadata: &mut Metadata, target: SocksAddr) {
+    metadata.dst_ip = target
+        .to_socket_addr()
+        .map(|address| address.ip().to_canonical());
+    metadata.dst_port = target.port();
+    metadata.host = match target {
+        SocksAddr::Domain(host, _) => host,
+        _ => String::new(),
+    };
 }
 
 async fn read_request(
@@ -220,51 +233,129 @@ async fn relay_request<IO>(
     stream: IO,
     mut metadata: Metadata,
     command: u8,
+    mux_padding: bool,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if command == CMD_TCP {
+        if metadata.host == sing_mux::DESTINATION {
+            return sing_mux::serve(stream, mux_padding, move |child| {
+                relay_mux_child(child, metadata.clone(), tunnel.clone())
+            })
+            .await;
+        }
         tunnel.handle_tcp(stream, metadata).await
     } else {
         metadata.network = Network::Udp;
         metadata.host.clear();
-        relay_datagrams(stream, metadata, tunnel).await
+        relay_datagrams(stream, metadata, tunnel, DatagramFormat::Trojan).await
     }
 }
 
-async fn relay_datagrams<IO>(stream: IO, metadata: Metadata, tunnel: Arc<Tunnel>) -> io::Result<()>
+async fn relay_mux_child<IO>(mut stream: IO, mut metadata: Metadata, tunnel: Arc<Tunnel>)
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let Ok(request) = StreamRequest::read(&mut stream).await else {
+        return;
+    };
+    let stream = ReplyStream::new(stream);
+    let _ = match request {
+        StreamRequest::Tcp(target) => {
+            set_target(&mut metadata, target);
+            if metadata.host == sing_mux::BRUTAL_EXCHANGE {
+                reject_brutal(stream).await
+            } else {
+                tunnel.handle_tcp(stream, metadata).await
+            }
+        }
+        StreamRequest::Udp(mode) => {
+            metadata.network = Network::Udp;
+            relay_datagrams(stream, metadata, tunnel, DatagramFormat::Sing(mode)).await
+        }
+    };
+}
+
+async fn reject_brutal(mut io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+    let _receive_rate = io.read_u64().await?;
+    let message = b"brutal is not enabled by the server";
+    io.write_all(&[0, message.len() as u8]).await?;
+    io.write_all(message).await?;
+    io.shutdown().await
+}
+
+enum DatagramFormat {
+    Trojan,
+    Sing(PacketMode),
+}
+
+enum DatagramReader<'a, IO> {
+    Trojan(TrojanUdpReader<IO>),
+    Sing(UdpReader<'a, IO>),
+}
+
+impl<IO: AsyncRead + Unpin> DatagramReader<'_, IO> {
+    async fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocksAddr)> {
+        match self {
+            Self::Trojan(reader) => reader
+                .recv_from(buffer)
+                .await
+                .map(|(size, address)| (size, SocksAddr::from_socket_addr(address))),
+            Self::Sing(reader) => reader.read(buffer).await,
+        }
+    }
+}
+
+async fn relay_datagrams<IO>(
+    stream: IO,
+    metadata: Metadata,
+    tunnel: Arc<Tunnel>,
+    format: DatagramFormat,
+) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (reader, mut writer) = tokio::io::split(stream);
+    let reader = match &format {
+        DatagramFormat::Trojan => DatagramReader::Trojan(TrojanUdpReader::new(reader)),
+        DatagramFormat::Sing(mode) => DatagramReader::Sing(mode.reader(reader)),
+    };
     let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
     let send = async {
         while let Some((source, payload)) = received.recv().await {
             let target = SocksAddr::from_socket_addr(source);
-            trojan::write_udp_packet(&mut writer, &target, &payload).await?;
+            match &format {
+                DatagramFormat::Trojan => {
+                    trojan::write_udp_packet(&mut writer, &target, &payload).await?;
+                }
+                DatagramFormat::Sing(mode) => mode.write(&mut writer, &target, &payload).await?,
+            }
             writer.flush().await?;
         }
         Ok(())
     };
     tokio::select! {
         result = send => result,
-        result = route_datagrams(TrojanUdpReader::new(reader), metadata, tunnel, replies) => result,
+        result = route_datagrams(reader, metadata, tunnel, replies) => result,
     }
 }
 
 async fn route_datagrams(
-    mut reader: TrojanUdpReader<impl AsyncRead + Unpin + Send>,
+    mut reader: DatagramReader<'_, impl AsyncRead + Unpin + Send>,
     metadata: Metadata,
     tunnel: Arc<Tunnel>,
     replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
-    let mut buffer = vec![0; MAX_PACKET_LEN];
+    let buffer_len = match &reader {
+        DatagramReader::Trojan(_) => MAX_PACKET_LEN,
+        DatagramReader::Sing(_) => usize::from(u16::MAX),
+    };
+    let mut buffer = vec![0; buffer_len];
     let mut receive = async || {
         loop {
-            let (length, address) = reader.recv_from(&mut buffer).await?;
-            let target = SocksAddr::from_socket_addr(address);
+            let (length, target) = reader.read(&mut buffer).await?;
             if tunnel.accepts_udp_target(&target) {
                 return Ok::<_, io::Error>(UdpPacket {
                     target,
@@ -282,8 +373,7 @@ async fn route_datagrams(
             None => receive().await?,
         };
         let mut session_metadata = metadata.clone();
-        session_metadata.dst_ip = first.target.to_socket_addr().map(|address| address.ip());
-        session_metadata.dst_port = first.target.port();
+        set_target(&mut session_metadata, first.target.clone());
         let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let upload = async {
             loop {
