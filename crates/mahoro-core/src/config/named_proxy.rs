@@ -210,7 +210,6 @@ impl NamedProxyConfig {
                 _ => None,
             };
             let extra_transport = (cipher.is_none() && method != "none")
-                || (udp && cipher.is_some_and(SsCipherKind::is_ss2022))
                 || mux != MuxOptions::default()
                 || shadowsocks_needs_extra_transport(&fields);
             shadowsocks = Some(NamedShadowsocks {

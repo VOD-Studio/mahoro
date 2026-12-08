@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{
     AeadInstance, AesHeaderCipher, MAX_NONCE_SIZE, ReadState, SS2022_IDENTITY_KEY,
-    SS2022_TIMESTAMP_TOLERANCE, SocksAddr, SsCipherKind, SsStream, TAG_SIZE, derive_2022_key,
-    increment_nonce_le, unix_timestamp,
+    SS2022_TIMESTAMP_TOLERANCE, SocksAddr, Ss2022UdpServer, SsCipherKind, SsStream, TAG_SIZE,
+    derive_2022_key, increment_nonce_le, unix_timestamp,
 };
 
 const IDENTITY_LEN: usize = 16;
@@ -97,6 +97,16 @@ impl Ss2022TcpServer {
                 last_clean: Instant::now(),
             }),
         })
+    }
+
+    pub fn udp_server(&self) -> Ss2022UdpServer {
+        Ss2022UdpServer::new(
+            self.kind,
+            &self.key,
+            self.users
+                .iter()
+                .map(|(hash, (index, key))| (*hash, *index, key.as_slice())),
+        )
     }
 
     /// Authenticates the opening request and returns its stream, destination, and user index.

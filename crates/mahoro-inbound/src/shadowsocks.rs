@@ -1,4 +1,4 @@
-//! Shadowsocks AEAD, Shadowsocks 2022 TCP and plaintext proxy listeners.
+//! Shadowsocks AEAD, Shadowsocks 2022 and plaintext proxy listeners.
 
 use std::borrow::Cow;
 use std::io;
@@ -8,7 +8,9 @@ use std::sync::Arc;
 use mahoro_common::metadata::InboundType;
 use mahoro_core::config::NamedShadowsocks;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_transport::shadowsocks::{Ss2022TcpServer, SsCipherKind, SsStream, decrypt_udp_packet};
+use mahoro_transport::shadowsocks::{
+    Ss2022TcpServer, Ss2022UdpServer, SsCipherKind, SsStream, decrypt_udp_packet,
+};
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
@@ -29,7 +31,10 @@ enum Protocol {
         cipher: SsCipherKind,
         keys: Vec<Arc<[u8]>>,
     },
-    Aead2022(Ss2022TcpServer),
+    Aead2022 {
+        tcp: Ss2022TcpServer,
+        udp: Box<Ss2022UdpServer>,
+    },
 }
 
 impl ShadowsocksService {
@@ -43,7 +48,8 @@ impl ShadowsocksService {
                 options.users.iter().map(|(_, password)| password.as_str()),
             )?;
             users.extend(options.users.iter().map(|(name, _)| name.clone()));
-            Protocol::Aead2022(service)
+            let udp = Box::new(service.udp_server());
+            Protocol::Aead2022 { tcp: service, udp }
         } else if let Some(cipher) = options.cipher {
             let derive = |password: &str| {
                 if password.is_empty() {
@@ -101,8 +107,8 @@ impl ShadowsocksService {
                 encrypted = io;
                 (&mut encrypted, target, self.users[key].clone())
             }
-            Protocol::Aead2022(service) => {
-                let (io, target, user) = service.accept(stream).await?;
+            Protocol::Aead2022 { tcp, .. } => {
+                let (io, target, user) = tcp.accept(stream).await?;
                 encrypted = io;
                 let user = user
                     .map(|index| self.users[index].clone())
@@ -136,7 +142,7 @@ impl ShadowsocksService {
     ) -> io::Result<()> {
         sessions
             .serve_decoded_datagrams(socket, |_, packet| {
-                let (target, payload, user, cipher) = match &self.protocol {
+                let (target, payload, user, format) = match &self.protocol {
                     Protocol::Aead { cipher, keys } => {
                         let (index, target, payload) =
                             keys.iter().enumerate().find_map(|(index, key)| {
@@ -148,14 +154,31 @@ impl ShadowsocksService {
                             target,
                             Cow::Owned(payload),
                             self.users[index].clone(),
-                            Some((*cipher, keys[index].clone())),
+                            UdpReplyFormat::Shadowsocks(Some((*cipher, keys[index].clone()))),
                         )
                     }
                     Protocol::Plain => {
                         let (target, end) = SocksAddr::decode_slice(packet).ok()?;
-                        (target, Cow::Borrowed(&packet[end..]), String::new(), None)
+                        (
+                            target,
+                            Cow::Borrowed(&packet[end..]),
+                            String::new(),
+                            UdpReplyFormat::Shadowsocks(None),
+                        )
                     }
-                    Protocol::Aead2022(_) => return None,
+                    Protocol::Aead2022 { udp, .. } => {
+                        let packet = udp.decode(packet).ok()?;
+                        let user = packet
+                            .user
+                            .map(|index| self.users[index].clone())
+                            .unwrap_or_default();
+                        (
+                            packet.target,
+                            Cow::Owned(packet.payload),
+                            user,
+                            UdpReplyFormat::Shadowsocks2022(packet.reply),
+                        )
+                    }
                 };
                 Some((
                     UdpIngress {
@@ -168,7 +191,7 @@ impl ShadowsocksService {
                         rule: route.rule.to_owned(),
                         tunnel: current_tunnel(),
                     },
-                    UdpReplyFormat::Shadowsocks(cipher),
+                    format,
                 ))
             })
             .await

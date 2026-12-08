@@ -26,7 +26,7 @@ use crate::socks5::SocksAddr;
 mod ss2022_tcp;
 mod ss2022_udp;
 pub use ss2022_tcp::Ss2022TcpServer;
-pub use ss2022_udp::Ss2022Udp;
+pub use ss2022_udp::{Ss2022Datagram, Ss2022Udp, Ss2022UdpReply, Ss2022UdpServer};
 
 /// Maximum AEAD plaintext chunk size (`0x3FFF` = 16,383 bytes per Shadowsocks AEAD spec).
 pub const MAX_CHUNK_SIZE: usize = 0x3fff;

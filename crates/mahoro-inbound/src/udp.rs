@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_net::transparent;
-use mahoro_transport::shadowsocks::{SsCipherKind, encrypt_udp_packet};
+use mahoro_transport::shadowsocks::{Ss2022UdpReply, SsCipherKind, encrypt_udp_packet};
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -24,6 +25,7 @@ pub(crate) enum UdpReplyFormat {
     Raw,
     Socks5,
     Shadowsocks(Option<(SsCipherKind, Arc<[u8]>)>),
+    Shadowsocks2022(Arc<Ss2022UdpReply>),
 }
 
 pub(crate) struct UdpIngress<'a> {
@@ -40,6 +42,12 @@ pub(crate) struct UdpIngress<'a> {
 type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
 type PacketSender = mpsc::Sender<UdpPacket<Reply>>;
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum SessionKey {
+    Source(SocketAddr),
+    Shadowsocks2022(u64),
+}
+
 #[derive(Clone)]
 enum Reply {
     Listener {
@@ -47,13 +55,73 @@ enum Reply {
         sender: mpsc::Sender<UdpResponse>,
         format: UdpReplyFormat,
     },
+    Roaming(Arc<RoamingReply>),
     Transparent,
 }
 
-/// Reuses the chosen outbound by client source address, even across UDP listeners.
+struct RoamingReply {
+    route_id: u64,
+    source: SocketAddr,
+    local: SocketAddr,
+    peer: Mutex<SocketAddr>,
+    sender: mpsc::Sender<UdpResponse>,
+    codec: Arc<Ss2022UdpReply>,
+}
+
+#[derive(Default)]
+struct RoamingReplies {
+    entries: HashMap<u64, (Instant, Arc<RoamingReply>)>,
+    last_clean: Option<Instant>,
+    next_route: u64,
+}
+
+impl RoamingReplies {
+    /// Keep reply affinity independently from the outbound tunnel's idle timer.
+    fn update(
+        &mut self,
+        codec: Arc<Ss2022UdpReply>,
+        peer: SocketAddr,
+        local: SocketAddr,
+        sender: &mpsc::Sender<UdpResponse>,
+    ) -> Arc<RoamingReply> {
+        const IDLE: Duration = Duration::from_secs(300);
+        let now = Instant::now();
+        if self
+            .last_clean
+            .is_none_or(|last| now.duration_since(last) >= IDLE)
+        {
+            self.entries
+                .retain(|_, (seen, _)| now.duration_since(*seen) < IDLE);
+            self.last_clean = Some(now);
+        }
+        let id = codec.client_session_id();
+        if let Some((seen, reply)) = self.entries.get_mut(&id)
+            && now.duration_since(*seen) < IDLE
+            && Arc::ptr_eq(&reply.codec, &codec)
+        {
+            *seen = now;
+            *reply.peer.lock().expect("Shadowsocks 2022 reply peer") = peer;
+            return reply.clone();
+        }
+        let reply = Arc::new(RoamingReply {
+            route_id: self.next_route,
+            source: peer,
+            local,
+            peer: Mutex::new(peer),
+            sender: sender.clone(),
+            codec,
+        });
+        self.next_route = self.next_route.wrapping_add(1);
+        self.entries.insert(id, (now, reply.clone()));
+        reply
+    }
+}
+
+/// Reuses the chosen outbound across UDP listeners receiving the same ingress session.
 #[derive(Clone, Default)]
 pub struct UdpSessions {
-    senders: Arc<Mutex<HashMap<SocketAddr, PacketSender>>>,
+    senders: Arc<Mutex<HashMap<SessionKey, PacketSender>>>,
+    roaming: Arc<Mutex<RoamingReplies>>,
 }
 
 impl UdpSessions {
@@ -87,17 +155,20 @@ impl UdpSessions {
                 }
             };
             if let Some((ingress, format)) = inbound(peer, &buffer[..size]) {
-                self.forward(
-                    peer,
-                    local,
-                    ingress,
-                    Reply::Listener {
+                let reply = match format {
+                    UdpReplyFormat::Shadowsocks2022(codec) => Reply::Roaming(
+                        self.roaming
+                            .lock()
+                            .expect("Shadowsocks 2022 reply routes")
+                            .update(codec, peer, local, &replies),
+                    ),
+                    format => Reply::Listener {
                         peer,
                         sender: replies.clone(),
                         format,
                     },
-                    0,
-                );
+                };
+                self.forward(peer, local, ingress, reply, 0);
             }
         }
     }
@@ -144,9 +215,17 @@ impl UdpSessions {
         if !ingress.tunnel.accepts_udp_target(&ingress.target) {
             return;
         }
+        let (peer, local) = match &reply {
+            Reply::Roaming(route) => (route.source, route.local),
+            _ => (peer, local),
+        };
         let source = match peer.ip().to_canonical() {
             IpAddr::V4(ip) => SocketAddr::new(ip.into(), peer.port()),
             IpAddr::V6(_) => peer,
+        };
+        let key = match &reply {
+            Reply::Roaming(route) => SessionKey::Shadowsocks2022(route.route_id),
+            _ => SessionKey::Source(source),
         };
         let packet = UdpPacket {
             target: ingress.target,
@@ -155,7 +234,7 @@ impl UdpSessions {
             reply,
         };
         let mut senders = self.senders.lock().expect("UDP sessions");
-        let packet = if let Some(sender) = senders.get(&source) {
+        let packet = if let Some(sender) = senders.get(&key) {
             match sender.try_send(packet) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
                 Err(mpsc::error::TrySendError::Closed(packet)) => packet,
@@ -182,7 +261,7 @@ impl UdpSessions {
             tunnel: ingress.tunnel.clone(),
             sockets: Mutex::new(TransparentSockets::default()),
         };
-        senders.insert(source, sender);
+        senders.insert(key, sender);
         drop(senders);
 
         let sessions = Arc::downgrade(&self.senders);
@@ -211,8 +290,8 @@ impl UdpSessions {
                 .await;
             if let Some(sessions) = sessions.upgrade() {
                 let mut senders = sessions.lock().expect("UDP sessions");
-                if senders.get(&source).is_some_and(mpsc::Sender::is_closed) {
-                    senders.remove(&source);
+                if senders.get(&key).is_some_and(mpsc::Sender::is_closed) {
+                    senders.remove(&key);
                 }
             }
         });
@@ -256,13 +335,16 @@ impl WriteBack {
                         packet.extend_from_slice(&payload);
                         packet
                     }
+                    UdpReplyFormat::Shadowsocks2022(_) => unreachable!("roaming UDP reply"),
                 };
-                let (result, sent) = oneshot::channel();
-                sender
-                    .send((peer, payload, result))
-                    .await
-                    .map_err(io::Error::other)?;
-                sent.await.map_err(io::Error::other)?
+                send_datagram(peer, sender, payload).await
+            }
+            Reply::Roaming(route) => {
+                let packet = route
+                    .codec
+                    .encrypt(&SocksAddr::from_socket_addr(origin), &payload)?;
+                let peer = *route.peer.lock().expect("Shadowsocks 2022 reply peer");
+                send_datagram(peer, route.sender.clone(), packet).await
             }
             Reply::Transparent => self.reply_socket(origin)?.send(&payload).await.map(|_| ()),
         }
@@ -315,4 +397,17 @@ impl WriteBack {
         state.sockets.insert(origin, socket.clone());
         Ok(socket)
     }
+}
+
+async fn send_datagram(
+    peer: SocketAddr,
+    sender: mpsc::Sender<UdpResponse>,
+    payload: Vec<u8>,
+) -> io::Result<()> {
+    let (result, sent) = oneshot::channel();
+    sender
+        .send((peer, payload, result))
+        .await
+        .map_err(io::Error::other)?;
+    sent.await.map_err(io::Error::other)?
 }

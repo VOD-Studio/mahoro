@@ -1,4 +1,4 @@
-//! Client-side Shadowsocks 2022 datagram sessions.
+//! Shadowsocks 2022 datagram sessions.
 
 use std::io;
 use std::sync::Mutex;
@@ -12,8 +12,12 @@ use super::{
 };
 use crate::socks5::SocksAddr;
 
+mod server;
+pub use server::{Ss2022Datagram, Ss2022UdpReply, Ss2022UdpServer};
+
 const PACKET_HEADER_SIZE: usize = 16;
 const XNONCE_SIZE: usize = 24;
+const CLIENT_HEADER_SIZE: usize = 11;
 const SERVER_HEADER_SIZE: usize = 19;
 const REPLAY_BLOCKS: usize = 128;
 const BLOCK_BITS: u64 = u64::BITS as u64;
@@ -74,67 +78,19 @@ impl Ss2022Udp {
     }
 
     pub fn encrypt(&self, target: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let packet_id = {
-            let mut next = self
-                .packet_id
-                .lock()
-                .expect("Shadowsocks 2022 UDP packet ID");
-            let packet_id = *next;
-            *next = packet_id
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("Shadowsocks 2022 UDP packet IDs exhausted"))?;
-            packet_id
-        };
-        let mut header = [0; PACKET_HEADER_SIZE];
-        header[..8].copy_from_slice(&self.session_id.to_be_bytes());
-        header[8..].copy_from_slice(&packet_id.to_be_bytes());
-
-        let mut rng = rand::rng();
-        let padding = if target.port() == 53 && payload.len() < SS2022_MAX_PADDING {
-            rng.random_range(1..=SS2022_MAX_PADDING - payload.len())
-        } else {
-            0
-        };
-        let mut body = Vec::with_capacity(11 + padding + 19 + payload.len());
-        body.push(0); // Client header.
-        body.extend_from_slice(&unix_timestamp()?.to_be_bytes());
-        body.extend_from_slice(&(padding as u16).to_be_bytes());
-        body.resize(body.len() + padding, 0);
-        target.encode(&mut body)?;
-        body.extend_from_slice(payload);
+        let header = packet_header(self.session_id, next_packet_id(&self.packet_id)?);
+        let body = encode_body(target, payload, None)?;
 
         match &self.cipher {
             PacketCipher::Aes(aes) => Ok(aes.seal(header, &body)),
-            PacketCipher::ChaCha(cipher) => {
-                let nonce: [u8; XNONCE_SIZE] = rng.random();
-                let mut packet = nonce.to_vec();
-                let mut plaintext = header.to_vec();
-                plaintext.extend_from_slice(&body);
-                let ciphertext = cipher
-                    .encrypt(&nonce.into(), plaintext.as_slice())
-                    .map_err(|_| io::Error::other("Shadowsocks 2022 UDP encryption failed"))?;
-                packet.extend_from_slice(&ciphertext);
-                Ok(packet)
-            }
+            PacketCipher::ChaCha(cipher) => seal_xchacha(cipher, header, &body),
         }
     }
 
     pub fn decrypt(&self, packet: &[u8]) -> io::Result<(SocksAddr, Vec<u8>)> {
         let (header, body) = match &self.cipher {
             PacketCipher::Aes(aes) => aes.open(packet)?,
-            PacketCipher::ChaCha(cipher) => {
-                let (nonce, ciphertext) = packet
-                    .split_first_chunk::<XNONCE_SIZE>()
-                    .ok_or_else(|| invalid("short Shadowsocks 2022 UDP nonce"))?;
-                let mut body = cipher
-                    .decrypt(&(*nonce).into(), ciphertext)
-                    .map_err(|_| invalid("Shadowsocks 2022 UDP authentication failed"))?;
-                let header = *body
-                    .first_chunk::<PACKET_HEADER_SIZE>()
-                    .ok_or_else(|| invalid("short Shadowsocks 2022 UDP header"))?;
-                body.drain(..PACKET_HEADER_SIZE);
-                (header, body)
-            }
+            PacketCipher::ChaCha(cipher) => open_xchacha(cipher, packet)?,
         };
         let (fixed, payload) = body
             .split_first_chunk::<SERVER_HEADER_SIZE>()
@@ -146,17 +102,90 @@ impl Ss2022Udp {
         if read_u64(&fixed[1..9]).abs_diff(now) > SS2022_TIMESTAMP_TOLERANCE {
             return Err(invalid("invalid Shadowsocks 2022 UDP timestamp"));
         }
-        let padding = u16::from_be_bytes([fixed[17], fixed[18]]) as usize;
-        let payload = payload
-            .get(padding..)
-            .ok_or_else(|| invalid("invalid Shadowsocks 2022 UDP padding"))?;
-        let (source, consumed) = SocksAddr::decode_slice(payload)?;
+        let (source, payload) = decode_target(payload, [fixed[17], fixed[18]])?;
         self.servers
             .lock()
             .expect("Shadowsocks 2022 UDP sessions")
             .accept(read_u64(&header[..8]), read_u64(&header[8..]), now)?;
-        Ok((source, payload[consumed..].to_vec()))
+        Ok((source, payload.to_vec()))
     }
+}
+
+fn next_packet_id(next: &Mutex<u64>) -> io::Result<u64> {
+    let mut next = next.lock().expect("Shadowsocks 2022 UDP packet ID");
+    let id = *next;
+    *next = id
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Shadowsocks 2022 UDP packet IDs exhausted"))?;
+    Ok(id)
+}
+
+fn packet_header(session_id: u64, packet_id: u64) -> [u8; PACKET_HEADER_SIZE] {
+    let mut header = [0; PACKET_HEADER_SIZE];
+    header[..8].copy_from_slice(&session_id.to_be_bytes());
+    header[8..].copy_from_slice(&packet_id.to_be_bytes());
+    header
+}
+
+fn encode_body(target: &SocksAddr, payload: &[u8], reply_to: Option<u64>) -> io::Result<Vec<u8>> {
+    let padding = if target.port() == 53 && payload.len() < SS2022_MAX_PADDING {
+        rand::rng().random_range(1..=SS2022_MAX_PADDING - payload.len())
+    } else {
+        0
+    };
+    let mut body = Vec::with_capacity(SERVER_HEADER_SIZE + padding + 19 + payload.len());
+    body.push(u8::from(reply_to.is_some()));
+    body.extend_from_slice(&unix_timestamp()?.to_be_bytes());
+    if let Some(session_id) = reply_to {
+        body.extend_from_slice(&session_id.to_be_bytes());
+    }
+    body.extend_from_slice(&(padding as u16).to_be_bytes());
+    body.resize(body.len() + padding, 0);
+    target.encode(&mut body)?;
+    body.extend_from_slice(payload);
+    Ok(body)
+}
+
+fn decode_target(data: &[u8], padding: [u8; 2]) -> io::Result<(SocksAddr, &[u8])> {
+    let padding = usize::from(u16::from_be_bytes(padding));
+    let data = data
+        .get(padding..)
+        .ok_or_else(|| invalid("invalid Shadowsocks 2022 UDP padding"))?;
+    let (addr, consumed) = SocksAddr::decode_slice(data)?;
+    Ok((addr, &data[consumed..]))
+}
+
+fn seal_xchacha(
+    cipher: &XChaCha20Poly1305,
+    header: [u8; PACKET_HEADER_SIZE],
+    body: &[u8],
+) -> io::Result<Vec<u8>> {
+    let nonce: [u8; XNONCE_SIZE] = rand::random();
+    let mut packet = nonce.to_vec();
+    let mut plaintext = header.to_vec();
+    plaintext.extend_from_slice(body);
+    let ciphertext = cipher
+        .encrypt(&nonce.into(), plaintext.as_slice())
+        .map_err(|_| io::Error::other("Shadowsocks 2022 UDP encryption failed"))?;
+    packet.extend_from_slice(&ciphertext);
+    Ok(packet)
+}
+
+fn open_xchacha(
+    cipher: &XChaCha20Poly1305,
+    packet: &[u8],
+) -> io::Result<([u8; PACKET_HEADER_SIZE], Vec<u8>)> {
+    let (nonce, ciphertext) = packet
+        .split_first_chunk::<XNONCE_SIZE>()
+        .ok_or_else(|| invalid("short Shadowsocks 2022 UDP nonce"))?;
+    let mut body = cipher
+        .decrypt(&(*nonce).into(), ciphertext)
+        .map_err(|_| invalid("Shadowsocks 2022 UDP authentication failed"))?;
+    let header = *body
+        .first_chunk::<PACKET_HEADER_SIZE>()
+        .ok_or_else(|| invalid("short Shadowsocks 2022 UDP header"))?;
+    body.drain(..PACKET_HEADER_SIZE);
+    Ok((header, body))
 }
 
 enum PacketCipher {
@@ -256,6 +285,28 @@ impl ReplayWindow {
     }
 
     fn accept(&mut self, packet: u64) -> io::Result<()> {
+        self.check(packet)?;
+        self.add(packet);
+        Ok(())
+    }
+
+    fn check(&self, packet: u64) -> io::Result<()> {
+        if packet > self.last {
+            return Ok(());
+        }
+        if self.last - packet > REPLAY_WINDOW {
+            return Err(invalid(
+                "Shadowsocks 2022 UDP packet is outside the replay window",
+            ));
+        }
+        let bits = self.blocks[((packet / BLOCK_BITS) % REPLAY_BLOCKS as u64) as usize];
+        if bits & (1 << (packet % BLOCK_BITS)) != 0 {
+            return Err(invalid("duplicate Shadowsocks 2022 UDP packet"));
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, packet: u64) {
         let block = packet / BLOCK_BITS;
         if packet > self.last {
             let last_block = self.last / BLOCK_BITS;
@@ -264,18 +315,9 @@ impl ReplayWindow {
                 self.blocks[((last_block + i) % REPLAY_BLOCKS as u64) as usize] = 0;
             }
             self.last = packet;
-        } else if self.last - packet > REPLAY_WINDOW {
-            return Err(invalid(
-                "Shadowsocks 2022 UDP packet is outside the replay window",
-            ));
         }
         let bits = &mut self.blocks[(block % REPLAY_BLOCKS as u64) as usize];
-        let mask = 1 << (packet % BLOCK_BITS);
-        if *bits & mask != 0 {
-            return Err(invalid("duplicate Shadowsocks 2022 UDP packet"));
-        }
-        *bits |= mask;
-        Ok(())
+        *bits |= 1 << (packet % BLOCK_BITS);
     }
 }
 

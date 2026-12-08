@@ -18,7 +18,6 @@ import tempfile
 cases = Path(__file__).resolve().parent
 classic = runpy.run_path(str(cases / "shadowsocks-inbound-parity.py"))
 outbound = runpy.run_path(str(cases / "shadowsocks-tcp-parity.py"))
-udp = outbound["udp"]
 read, serving, daemon, free_ports, proxy_client, request = (
     outbound[name] for name in ("read", "serving", "daemon", "free_ports", "proxy_client", "request")
 )
@@ -172,19 +171,6 @@ listeners: {json.dumps(entries)}
     print(f"{binary}: SS2022 listener-wide replay tracking and reload passed", flush=True)
 
 
-def udp_fallback(front_door):
-    ctl, mixed, port = free_ports(3)
-    method, password = METHODS[0]
-    config = (f"mixed-port: {mixed}\nlog-level: warning\n"
-              f"listeners:{udp['listener']('UDP', method, password, port)}")
-    with tempfile.TemporaryDirectory(prefix="mahoro-ss2022-udp-fallback-") as directory:
-        log = Path(directory, "fallback")
-        with daemon(front_door, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
-            assert log.read_bytes(), "SS2022 UDP listener requires reference fallback"
-            with socket.create_connection((LOOPBACK, port), timeout=3):
-                pass
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -196,8 +182,6 @@ def main():
         for binary in (original, args.build, args.front_door):
             if binary:
                 verify(str(Path(binary).resolve()), original, endpoint)
-    if args.front_door:
-        udp_fallback(str(Path(args.front_door).resolve()))
 
 
 if __name__ == "__main__":
