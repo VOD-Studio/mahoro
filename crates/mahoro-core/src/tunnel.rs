@@ -17,7 +17,7 @@ use mahoro_common::constant::{DnsMode, TunnelMode};
 use mahoro_common::metadata::{Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
 use mahoro_dns::hosts::HostsTable;
-use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
+use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, NameServer, ResolverConfig};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
 use mahoro_outbound::adapter::{BoxFuture, DialContext, ProxyAdapter, ProxyInfo, ProxyType};
@@ -269,6 +269,10 @@ impl Tunnel {
             fakeip_filter,
             fakeip_ttl: raw.dns.fake_ip_ttl,
             cache_max_size: raw.dns.cache_max_size,
+            cache_algorithm: match raw.dns.cache_algorithm.as_str() {
+                "arc" => CacheAlgorithm::Arc,
+                _ => CacheAlgorithm::Lru,
+            },
             ..Default::default()
         };
         for (pattern, servers) in &raw.dns.nameserver_policy {

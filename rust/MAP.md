@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **45 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **73/73**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **46 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **73/73**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -38,7 +38,7 @@
 
 | Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
 | ---: | --- | ---: | ---: | --- | --- | --- |
-| 0 | `common/arc/` | 208 | 51 | 2 (0) | native-rust + app-replay | open |
+| 0 | `common/arc/` | 208 | 51 | 2 (0) | native-rust + app-replay | done (native ARC resident and ghost lists, Unix-second expiry and 41-operation DNS eviction replay) |
 | 0 | `common/atomic/` | 360 | 29 | 9 (0) | native-rust + app-replay | open |
 | 0 | `common/batch/` | 88 | 64 | 2 (0) | native-rust + app-replay | open |
 | 0 | `common/buf/` | 46 | 73 | 10 (0) | native-rust + app-replay | open |
@@ -149,7 +149,7 @@
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (AEAD TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305 and none; legacy alterId and HTTP/2 pending) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, direct and proxied UDP, cross-listener SOCKS/Mixed sessions and FakeIP UDP writeback verified) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache and refresh verified; bundle support pending) |
-| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, DNS reload, EDNS, Hosts, FakeIP and shared LRU response cache verified; upstream UDP/TCP/DoT/DoH, policy and bootstrap available; ARC cache, redir-host mapping and DoQ/DoH3 pending) |
+| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, DNS reload, EDNS, Hosts, FakeIP and shared LRU/ARC response caches verified; upstream UDP/TCP/DoT/DoH, policy and bootstrap available; redir-host mapping and DoQ/DoH3 pending) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |

@@ -51,9 +51,8 @@ def txt(port, label, *, identifier=0x6789, edns=0):
     return data[1:].decode(), ttl, opts
 
 
-def verify(binary, server, upstream):
-    ctl, mixed, listen = dns["free_ports"](3)
-    config = f"""
+def config_for(mixed, listen, upstream, algorithm, capacity):
+    return f"""
 mixed-port: {mixed}
 log-level: warning
 dns:
@@ -61,11 +60,16 @@ dns:
   listen: {LOOPBACK}:{listen}
   use-system-hosts: false
   enhanced-mode: redir-host
-  cache-algorithm: lru
-  cache-max-size: 2
+  cache-algorithm: {algorithm}
+  cache-max-size: {capacity}
   nameserver: [{LOOPBACK}:{upstream}]
   default-nameserver: [{LOOPBACK}:{upstream}]
 """
+
+
+def verify(binary, server, upstream):
+    ctl, mixed, listen = dns["free_ports"](3)
+    config = config_for(mixed, listen, upstream, "lru", 2)
     request = dns["request"]
     server.queries.clear()
     with dns["daemon"](binary, config, ctl, mixed):
@@ -112,6 +116,36 @@ dns:
     print(f"{binary}: DNS LRU, TTL, negative answers, concurrent misses and stale refresh parity passed")
 
 
+def verify_arc(binary, server, upstream):
+    ctl, mixed, listen = dns["free_ports"](3)
+    config = config_for(mixed, listen, upstream, "arc", 2)
+    server.queries.clear()
+    with dns["daemon"](binary, config, ctl, mixed):
+        query = question("a.test", 16)
+        flags, _, _ = decode(dns["wait_for_dns"](listen, query), query)
+        assert flags == 0x8580
+        # Ghost hits on each list shift the balance between frequency and recency.
+        labels = "abcabcacbdcabeaecdacbdcadceabdeadebceacba"
+        expected = "11112121312341423254534645376548557669789"
+        payloads = [txt(listen, label)[0] for label in labels]
+        assert payloads == list(expected), (labels, payloads)
+        queries_before_clear = server.queries["a"]
+        assert dns["request"](ctl, "POST", "/cache/dns/flush")[0] == 204
+        assert txt(listen, "a")[0] == str(queries_before_clear + 1)
+
+        assert txt(listen, "stale")[:2] == ("1", 1)
+        time.sleep(1.12)
+        assert txt(listen, "stale")[:2] == ("1", 1)
+        for _ in range(30):
+            if txt(listen, "stale")[0] == "2":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("stale ARC answer did not refresh")
+        assert server.queries["stale"] == 2
+    print(f"{binary}: DNS ARC adaptive eviction and stale refresh parity passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -122,7 +156,9 @@ def main():
     with dns["serving"](server) as upstream:
         for binary in (args.original, args.build):
             if binary:
-                verify(str(Path(binary).resolve()), server, upstream)
+                path = str(Path(binary).resolve())
+                verify(path, server, upstream)
+                verify_arc(path, server, upstream)
 
 
 if __name__ == "__main__":

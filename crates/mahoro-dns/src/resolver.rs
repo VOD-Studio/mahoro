@@ -214,6 +214,14 @@ pub struct ResolveResult {
     pub from_cache: bool,
 }
 
+/// Eviction policy for cached DNS responses.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum CacheAlgorithm {
+    #[default]
+    Lru,
+    Arc,
+}
+
 /// Configuration for [`DnsResolver`].
 #[derive(Debug)]
 pub struct ResolverConfig {
@@ -229,6 +237,7 @@ pub struct ResolverConfig {
     pub fakeip_filter: FakeIpFilter,
     pub fakeip_ttl: u32,
     pub cache_max_size: usize,
+    pub cache_algorithm: CacheAlgorithm,
     pub timeout: Duration,
     pub dial_options: DialOptions,
     pub tls_options: TlsClientOptions,
@@ -249,6 +258,7 @@ impl Default for ResolverConfig {
             fakeip_filter: FakeIpFilter::default(),
             fakeip_ttl: 1,
             cache_max_size: 4096,
+            cache_algorithm: CacheAlgorithm::Lru,
             timeout: DEFAULT_DNS_TIMEOUT,
             dial_options: DialOptions::default(),
             tls_options: TlsClientOptions::default(),
@@ -281,7 +291,10 @@ impl DnsResolver {
     pub fn new(config: ResolverConfig) -> Self {
         Self {
             ipv6: AtomicBool::new(config.ipv6),
-            cache: Arc::new(WireCache::new(config.cache_max_size)),
+            cache: Arc::new(WireCache::new(
+                config.cache_max_size,
+                config.cache_algorithm,
+            )),
             config,
         }
     }

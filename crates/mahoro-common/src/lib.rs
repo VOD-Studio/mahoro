@@ -1,5 +1,6 @@
 //! Core metadata, constants, config primitives, and shared utilities for Mahoro.
 
+pub mod arc;
 pub mod constant;
 pub mod metadata;
 pub mod murmur3;

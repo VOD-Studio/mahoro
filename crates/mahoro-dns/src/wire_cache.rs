@@ -5,14 +5,15 @@ use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Record, RecordType};
 use lru::LruCache;
+use mahoro_common::arc::ArcCache;
 use tokio::sync::watch;
 
-use crate::resolver::DnsError;
+use crate::resolver::{CacheAlgorithm, DnsError};
 
 type PendingResult = Result<Arc<Message>, Arc<DnsError>>;
 type PendingQuery = watch::Receiver<Option<PendingResult>>;
@@ -24,7 +25,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(query: &Query, response: &Message) -> Option<Self> {
+    fn new(query: &Query, response: &Message, round_expiration: bool) -> Option<Self> {
         if response.metadata.truncation
             || response.signature.is_some()
             || (query.query_type() == RecordType::TXT
@@ -49,10 +50,15 @@ impl Entry {
         let mut response = response.clone();
         // The DNS service adds an OPT record for the current client when needed.
         response.edns = None;
-        Some(Self {
-            response,
-            expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
-        })
+        let mut expires = Instant::now() + Duration::from_secs(u64::from(ttl));
+        if round_expiration {
+            // The reference ARC stores Unix-second deadlines.
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            expires -= Duration::from_nanos(u64::from(now.subsec_nanos()));
+        }
+        Some(Self { response, expires })
     }
 
     fn answer(&self, now: Instant) -> (Message, bool) {
@@ -86,8 +92,41 @@ fn age_section(records: &mut [Record], remaining: u32) {
 }
 
 #[derive(Debug)]
+enum Entries {
+    Lru(LruCache<Query, Entry>),
+    Arc(Box<ArcCache<Query, Entry>>),
+}
+
+impl Entries {
+    fn get(&mut self, query: &Query) -> Option<&Entry> {
+        match self {
+            Self::Lru(cache) => cache.get(query),
+            Self::Arc(cache) => cache.get(query),
+        }
+    }
+
+    fn put(&mut self, query: Query, response: &Message) {
+        if let Some(entry) = Entry::new(&query, response, matches!(self, Self::Arc(_))) {
+            match self {
+                Self::Lru(cache) => {
+                    cache.put(query, entry);
+                }
+                Self::Arc(cache) => cache.put(query, entry),
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Lru(cache) => cache.clear(),
+            Self::Arc(cache) => cache.clear(),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct State {
-    entries: LruCache<Query, Entry>,
+    entries: Entries,
     pending: HashMap<Query, PendingQuery>,
 }
 
@@ -95,10 +134,13 @@ struct State {
 pub(crate) struct WireCache(Mutex<State>);
 
 impl WireCache {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize, algorithm: CacheAlgorithm) -> Self {
         let capacity = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(4096).unwrap());
         Self(Mutex::new(State {
-            entries: LruCache::new(capacity),
+            entries: match algorithm {
+                CacheAlgorithm::Lru => Entries::Lru(LruCache::new(capacity)),
+                CacheAlgorithm::Arc => Entries::Arc(Box::new(ArcCache::new(capacity))),
+            },
             pending: HashMap::new(),
         }))
     }
@@ -165,10 +207,8 @@ impl WireCache {
             .is_some_and(|pending| pending.same_channel(request))
         {
             state.pending.remove(&key);
-            if let Ok(answer) = answer
-                && let Some(entry) = Entry::new(&key, answer)
-            {
-                state.entries.put(key, entry);
+            if let Ok(answer) = answer {
+                state.entries.put(key, answer);
             }
         }
     }
