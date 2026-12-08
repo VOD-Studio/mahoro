@@ -4,6 +4,7 @@ mod dhcp;
 mod doh;
 mod doh3;
 mod doq;
+mod dot;
 pub mod fakeip;
 pub mod fallback;
 pub mod hosts;

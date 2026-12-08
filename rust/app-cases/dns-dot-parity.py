@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Compare per-upstream DoT certificate verification."""
+"""Compare per-upstream DoT certificate verification and connection reuse."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 import runpy
 import socketserver
 import ssl
 import struct
+from threading import Barrier, Condition
 
 
 tls = runpy.run_path(str(Path(__file__).with_name("dns-tls-parity.py")))
@@ -23,15 +25,47 @@ CERTIFICATE_NAME = "certificate.test"
 class DnsTls(socketserver.BaseRequestHandler):
     def handle(self):
         stream = self.request
+        connection = self.client_address
+        requests = 0
         try:
-            length, = struct.unpack("!H", routing["read"](stream, 2))
-            query = routing["read"](stream, length)
-        except (OSError, ValueError, struct.error):
-            return
-        label = query[13:13 + query[12]].decode()
-        self.server.seen.append((label, stream.sni))
-        answer = routing["response"](query, ANSWER)
-        stream.sendall(struct.pack("!H", len(answer)) + answer)
+            with stream.makefile("rb") as reader:
+                while header := reader.read(2):
+                    if len(header) != 2:
+                        return
+                    length, = struct.unpack("!H", header)
+                    query = reader.read(length)
+                    if len(query) != length:
+                        return
+                    label = query[13:13 + query[12]].decode()
+                    self.server.seen.append((label, stream.sni, connection))
+                    if label == "retry-reused" and requests:
+                        return
+                    if label.startswith("burst-"):
+                        self.server.burst.wait()
+                    answer = routing["response"](query, ANSWER)
+                    if label == "wrong-id":
+                        answer = bytes([answer[0] ^ 1]) + answer[1:]
+                    stream.sendall(struct.pack("!H", len(answer)) + answer)
+                    requests += 1
+        except OSError:
+            pass
+        finally:
+            with self.server.closed_condition:
+                self.server.closed.add(connection)
+                self.server.closed_condition.notify_all()
+
+
+class Bootstrap(socketserver.BaseRequestHandler):
+    def handle(self):
+        query, sock = self.request
+        self.server.queries += 1
+        end = routing["dns"]["name_end"](query, 12) + 4
+        if self.server.deny:
+            answer = query[:2] + struct.pack("!5H", 0x8183, 1, 0, 0, 0) + query[12:end]
+        else:
+            answer = bytearray(routing["response"](query, LOOPBACK))
+            struct.pack_into("!I", answer, end + 6, 0)
+        sock.sendto(answer, self.client_address)
 
 
 def expect_answer(ctl, name):
@@ -43,17 +77,21 @@ def expect_error(ctl, name):
     assert status == 500 and "Answer" not in body, (name, status, body)
 
 
-def config(mixed, port, options="", certificate=""):
+def config(mixed, port, options="", certificate="", bootstrap_port=None):
+    if bootstrap_port is None:
+        bootstrap = LOOPBACK
+        hosts = f"hosts:\n  {UPSTREAM_NAME}: {LOOPBACK}\n"
+    else:
+        bootstrap = f"{LOOPBACK}:{bootstrap_port}"
+        hosts = ""
     return f"""
 mixed-port: {mixed}
 ipv6: false
 log-level: warning
-hosts:
-  {UPSTREAM_NAME}: {LOOPBACK}
-dns:
+{hosts}dns:
   enable: true
   use-system-hosts: false
-  default-nameserver: [{LOOPBACK}]
+  default-nameserver: ['{bootstrap}']
   nameserver: ['tls://{UPSTREAM_NAME}:{port}{options}']
 """ + (tls["tls_config"](certificate) if certificate else "")
 
@@ -81,10 +119,69 @@ def check_certificate_options(binary, upstream, certificate):
         replace(ctl, config(mixed, port, wrong_name, certificate))
         expect_error(ctl, "override-still-verifies.test")
 
-    assert upstream.seen == [
+    assert [(label, sni) for label, sni, _ in upstream.seen] == [
         ("matching-override", UPSTREAM_NAME), ("skip", UPSTREAM_NAME),
     ], upstream.seen
     print(f"{binary}: DoT certificate name, SNI, trust and skip-cert-verify passed")
+
+
+def check_connections(binary, upstream, certificate):
+    ctl, mixed = free_ports(2)
+    port = upstream.server_address[1]
+    verification = f"#name-cert-verify={CERTIFICATE_NAME}"
+    trusted = config(mixed, port, verification, certificate)
+    upstream.seen.clear()
+    upstream.burst = Barrier(9, timeout=4)
+
+    def connections(label):
+        return [connection for name, _, connection in upstream.seen if name == label]
+
+    with daemon(binary, trusted, ctl, mixed):
+        expect_answer(ctl, "first.test")
+        expect_answer(ctl, "second.test")
+        assert connections("first") == connections("second"), upstream.seen
+
+        expect_answer(ctl, "retry-reused.test")
+        failed, recovered = connections("retry-reused")
+        assert connections("second") == [failed] and recovered != failed, upstream.seen
+        expect_answer(ctl, "after-retry.test")
+        assert connections("after-retry") == [recovered], upstream.seen
+        expect_error(ctl, "wrong-id.test")
+
+        with ThreadPoolExecutor(max_workers=9) as workers:
+            list(workers.map(lambda i: expect_answer(ctl, f"burst-{i}.test"), range(9)))
+        burst = {connection for label, _, connection in upstream.seen if label.startswith("burst-")}
+        assert len(burst) == 9, upstream.seen
+        with upstream.closed_condition:
+            assert upstream.closed_condition.wait_for(lambda: bool(burst & upstream.closed), 2), burst
+            assert len(burst - upstream.closed) == 8, (burst, upstream.closed)
+        expect_answer(ctl, "after-burst.test")
+        assert connections("after-burst")[0] in burst, upstream.seen
+
+        replace(ctl, config(mixed, port, verification + "&disable-reuse=true", certificate))
+        expect_answer(ctl, "no-reuse-first.test")
+        expect_answer(ctl, "no-reuse-second.test")
+        assert connections("no-reuse-first") != connections("no-reuse-second"), upstream.seen
+        assert connections("no-reuse-first")[0] not in burst, upstream.seen
+
+    print(f"{binary}: DoT reuse, stale retry, DNS ID checks, idle limit and reload passed")
+
+
+def check_bootstrap_reuse(binary, upstream, bootstrap, certificate):
+    ctl, mixed = free_ports(2)
+    bootstrap.queries = 0
+    bootstrap.deny = False
+    settings = config(
+        mixed, upstream.server_address[1], f"#name-cert-verify={CERTIFICATE_NAME}",
+        certificate, bootstrap.server_address[1],
+    )
+    with daemon(binary, settings, ctl, mixed):
+        expect_answer(ctl, "before-bootstrap-loss.test")
+        assert bootstrap.queries == 1, bootstrap.queries
+        bootstrap.deny = True
+        expect_answer(ctl, "after-bootstrap-loss.test")
+        assert bootstrap.queries == 1, bootstrap.queries
+    print(f"{binary}: live DoT connection survives loss of bootstrap DNS")
 
 
 def main():
@@ -96,15 +193,22 @@ def main():
         cert, key = stack.enter_context(tls["providers"]["loopback_certificate"](CERTIFICATE_NAME))
         upstream = socketserver.ThreadingTCPServer((LOOPBACK, 0), DnsTls)
         upstream.seen = []
+        upstream.closed = set()
+        upstream.closed_condition = Condition()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         context.sni_callback = lambda stream, name, _: setattr(stream, "sni", name)
         upstream.socket = context.wrap_socket(upstream.socket, server_side=True)
         stack.enter_context(serving(upstream))
+        bootstrap = socketserver.UDPServer((LOOPBACK, 0), Bootstrap)
+        stack.enter_context(serving(bootstrap))
         certificate = cert.read_text()
         for binary in (args.original, args.build):
             if binary:
-                check_certificate_options(str(Path(binary).resolve()), upstream, certificate)
+                binary = str(Path(binary).resolve())
+                check_certificate_options(binary, upstream, certificate)
+                check_connections(binary, upstream, certificate)
+                check_bootstrap_reuse(binary, upstream, bootstrap, certificate)
 
 
 if __name__ == "__main__":

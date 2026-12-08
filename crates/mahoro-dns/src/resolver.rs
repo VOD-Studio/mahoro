@@ -27,7 +27,7 @@ use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 use url::{Host, Url};
@@ -36,13 +36,14 @@ use crate::dhcp::DhcpPool;
 use crate::doh::{DohRequest, DohResponse, DohTcpPool, basic_authorization, exchange_http1};
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
+use crate::dot::DotPool;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
 use crate::quic_socket::{QuicSecurity, TlsUpstream, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
-use crate::upstream::{DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
+use crate::upstream::{DnsStream, FramedDnsQuery, RESPECT_RULES_TAG, UpstreamRouter};
 use crate::wire_cache::WireCache;
 
 /// Default per-upstream DNS query timeout.
@@ -131,6 +132,7 @@ pub struct NameServer {
     ecs: Option<EcsOptions>,
     quic_security: QuicSecurity,
     http_authorization: Option<HeaderValue>,
+    disable_tls_reuse: bool,
 }
 
 impl NameServer {
@@ -156,6 +158,7 @@ impl NameServer {
         }
         let ecs = EcsOptions::from_params(&params);
         let h3_only = params.get("h3") == Some(&"true");
+        let disable_tls_reuse = params.get("disable-reuse") == Some(&"true");
         let quic_security = QuicSecurity {
             skip_cert_verify: params.get("skip-cert-verify") == Some(&"true"),
             certificate_name: params
@@ -197,6 +200,7 @@ impl NameServer {
                 ecs,
                 quic_security: QuicSecurity::default(),
                 http_authorization: None,
+                disable_tls_reuse: false,
             });
         }
 
@@ -230,6 +234,7 @@ impl NameServer {
                 ecs,
                 quic_security: QuicSecurity::default(),
                 http_authorization: None,
+                disable_tls_reuse: false,
             });
         } else {
             (NameServerProtocol::Udp, base, 53)
@@ -271,6 +276,7 @@ impl NameServer {
             ecs,
             quic_security,
             http_authorization,
+            disable_tls_reuse: protocol == NameServerProtocol::Tls && disable_tls_reuse,
         })
     }
 
@@ -285,6 +291,7 @@ impl NameServer {
             ecs: None,
             quic_security: QuicSecurity::default(),
             http_authorization: None,
+            disable_tls_reuse: false,
         }
     }
 
@@ -496,6 +503,7 @@ impl DnsResolver {
             prefer_h3: config.prefer_h3,
             dhcp: DhcpPool::default(),
             doq: DoqPool::default(),
+            dot: DotPool::default(),
             doh3: Doh3Pool::default(),
             doh_tcp: DohTcpPool::default(),
             cache: Arc::new(WireCache::new(
@@ -1394,6 +1402,7 @@ struct BootstrapResolver {
     cache: Arc<WireCache>,
     dhcp: DhcpPool,
     doq: DoqPool,
+    dot: DotPool,
     doh3: Doh3Pool,
     doh_tcp: DohTcpPool,
 }
@@ -1485,13 +1494,10 @@ async fn exchange_upstream(
     let defer_hostname = route.is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
         && matches!(
             server.protocol,
-            NameServerProtocol::Tcp
-                | NameServerProtocol::Tls
-                | NameServerProtocol::Http
-                | NameServerProtocol::Https
+            NameServerProtocol::Tcp | NameServerProtocol::Http | NameServerProtocol::Https
         )
         && !(server.protocol == NameServerProtocol::Https && options.bootstrap.prefer_h3);
-    if defer_hostname {
+    if defer_hostname || server.protocol == NameServerProtocol::Tls {
         return exchange_upstream_at(server, query, options, server.socket_addr().as_slice()).await;
     }
     let addrs = resolve_bootstrap_addrs(&server.host, server.port, options).await?;
@@ -1539,14 +1545,18 @@ async fn exchange_upstream_at(
         NameServerProtocol::Udp => exchange_udp(&upstream, query, timeout).await,
         NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
         NameServerProtocol::Tls => {
-            exchange_dot(
-                &upstream,
-                query,
-                timeout,
-                &options.tls,
-                &server.quic_security,
-            )
-            .await
+            options
+                .bootstrap
+                .dot
+                .exchange(
+                    tls_upstream(server),
+                    &options.tls,
+                    timeout,
+                    !server.disable_tls_reuse,
+                    query,
+                    || connect_dot(&upstream, options),
+                )
+                .await
         }
         NameServerProtocol::Http => exchange_doh(server, &upstream, options, query).await,
         NameServerProtocol::Https => {
@@ -1565,6 +1575,26 @@ async fn exchange_upstream_at(
             "DNS protocol {other:?} is not supported"
         ))),
     }
+}
+
+async fn connect_dot(
+    upstream: &UpstreamDial<'_>,
+    options: &UpstreamOptions,
+) -> Result<Box<dyn DnsStream>, DnsError> {
+    if !upstream.addrs.is_empty()
+        || upstream
+            .route
+            .is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
+    {
+        return upstream.connect().await;
+    }
+    let addrs = resolve_stream_upstream(upstream.host, upstream.port, options).await?;
+    UpstreamDial {
+        addrs: &addrs,
+        ..*upstream
+    }
+    .connect()
+    .await
 }
 
 async fn exchange_quic_dns<F>(
@@ -1747,46 +1777,6 @@ async fn exchange_udp_addresses(
     first_upstream_answer(pending).await
 }
 
-async fn exchange_dot(
-    upstream: &UpstreamDial<'_>,
-    query: &[u8],
-    timeout: Duration,
-    base_tls_opts: &TlsClientOptions,
-    security: &QuicSecurity,
-) -> Result<Message, DnsError> {
-    let len = u16::try_from(query.len())
-        .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".to_string()))?;
-
-    let mut tls_opts = base_tls_opts.clone();
-    if tls_opts.alpn.is_empty() {
-        tls_opts.alpn = vec!["dot".to_string()];
-    }
-    tls_opts.skip_cert_verify |= security.skip_cert_verify;
-    let tls_config = TlsClient::rustls_config(&tls_opts, security.certificate_name.as_deref())
-        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
-    let tls_client = TlsClient::from_rustls_config(tls_config, tls_opts.server_name);
-    let fut = async {
-        let tcp = upstream.connect().await?;
-        let mut tls = tls_client
-            .connect(tcp, upstream.host)
-            .await
-            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-        tls.write_all(&len.to_be_bytes()).await?;
-        tls.write_all(query).await?;
-        tls.flush().await?;
-        let mut hdr = [0u8; 2];
-        tls.read_exact(&mut hdr).await?;
-        let resp_len = usize::from(u16::from_be_bytes(hdr));
-        let mut buf = vec![0u8; resp_len];
-        tls.read_exact(&mut buf).await?;
-        Message::from_bytes(&buf).map_err(|e| DnsError::Proto(e.to_string()))
-    };
-
-    tokio::time::timeout(timeout, fut).await.map_err(|_| {
-        DnsError::ResolveFailed(format!("DoT DNS query to {} timed out", upstream.label()))
-    })?
-}
-
 async fn exchange_doh(
     server: &NameServer,
     upstream: &UpstreamDial<'_>,
@@ -1814,7 +1804,7 @@ async fn exchange_doh(
                 &resolved
             } else {
                 // A redirected origin uses the same DNS dialer, including its bootstrap resolver.
-                resolved = resolve_doh_redirect(host, port, options).await?;
+                resolved = resolve_stream_upstream(host, port, options).await?;
                 &resolved
             };
             let dial = UpstreamDial {
@@ -1834,12 +1824,12 @@ async fn exchange_doh(
         .map_err(|_| DnsError::ResolveFailed("DoH DNS query timed out".into()))?
 }
 
-fn resolve_doh_redirect<'a>(
+fn resolve_stream_upstream<'a>(
     host: &'a str,
     port: u16,
     options: &'a UpstreamOptions,
 ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DnsError>> + Send + 'a>> {
-    // Bootstrap DNS may itself use DoH and follow redirects.
+    // Bootstrap DNS can itself need an encrypted stream.
     Box::pin(resolve_bootstrap_addrs(host, port, options))
 }
 
@@ -1935,17 +1925,9 @@ async fn exchange_tcp_message(
     upstream: &UpstreamDial<'_>,
     query: &[u8],
 ) -> Result<Message, DnsError> {
-    let len = u16::try_from(query.len())
-        .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".to_string()))?;
+    let query = FramedDnsQuery::new(query)?;
     let mut stream = upstream.connect().await?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(query).await?;
-    let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).await?;
-    let resp_len = usize::from(u16::from_be_bytes(hdr));
-    let mut buf = vec![0u8; resp_len];
-    stream.read_exact(&mut buf).await?;
-    Message::from_bytes(&buf).map_err(|e| DnsError::Proto(e.to_string()))
+    query.exchange(stream.as_mut()).await
 }
 
 fn build_query_message(domain: &str, record_type: RecordType) -> Result<Message, DnsError> {

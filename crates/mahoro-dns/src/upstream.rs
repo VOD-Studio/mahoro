@@ -6,13 +6,48 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use hickory_proto::op::Message;
+use hickory_proto::serialize::binary::BinDecodable;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::resolver::DnsError;
 
 pub const RESPECT_RULES_TAG: &str = "RULES";
 
 pub trait DnsStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> DnsStream for T {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FramedDnsQuery<'a> {
+    wire: &'a [u8],
+    size: [u8; 2],
+}
+
+impl<'a> FramedDnsQuery<'a> {
+    pub fn new(wire: &'a [u8]) -> Result<Self, DnsError> {
+        let size = u16::try_from(wire.len())
+            .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".into()))?;
+        Ok(Self {
+            wire,
+            size: size.to_be_bytes(),
+        })
+    }
+
+    pub async fn exchange(
+        self,
+        stream: &mut (impl DnsStream + ?Sized),
+    ) -> Result<Message, DnsError> {
+        stream.write_all(&self.size).await?;
+        stream.write_all(self.wire).await?;
+        stream.flush().await?;
+        let mut size = [0; 2];
+        stream.read_exact(&mut size).await?;
+        let mut response = vec![0; usize::from(u16::from_be_bytes(size))];
+        stream.read_exact(&mut response).await?;
+        Message::from_bytes(&response).map_err(|error| DnsError::Proto(error.to_string()))
+    }
+}
 
 pub type DnsIo<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 

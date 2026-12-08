@@ -19,6 +19,7 @@
 - [DNS 上游配置实机对照](app-cases/dns-nameserver-config-parity.py) 核对 `-t` 与重载对空 `nameserver`、空 `default-nameserver`、非 IP 引导地址、IPv4/IPv6 和系统 DNS 别名的处理。
 - [DNS TLS 实机对照](app-cases/dns-tls-parity.py) 验证 DoT、DoH 通过 `tls.custom-certifactes` 信任本地证书，无效条目和有效条目并存时仍能完成握手，重载移除证书后重新拒绝连接。DoH 按 HTTP 正文边界返回，覆盖定长正文、保持连接的分块正文，以及正文不完整的错误。
 - [DoT 证书选项实机对照](app-cases/dns-dot-parity.py) 覆盖单个上游的 `skip-cert-verify` 和 `name-cert-verify`。证书名称覆盖保留原 SNI，仍校验证书信任链。两项同时启用时按指定名称校验。
+- DoT 每个上游最多保留 8 条空闲连接。实机核对并发借用、连接失效后的重试、DNS 交易 ID 校验、引导 DNS 不可用时继续使用现有连接，以及重载启用 `disable-reuse`。
 - [加密引导实机对照](app-cases/dns-bootstrap-parity.py) 验证 `default-nameserver` 可使用 DoT 和 DoH，多个上游并行查询。主解析和直连专用解析复用引导缓存，并发查询同一引导域名时合并请求。清理主应答缓存保留引导缓存，配置重载重新建立缓存。用例同时核对 IPv6 回退、内置 `localhost` 映射和查无引导地址时的错误。
 - [引导地址实机对照](app-cases/dns-bootstrap-addresses-parity.py) 核对多个 A 记录中第一个地址拒绝连接、同时返回 A 和 AAAA、UDP 截断后改走 TCP 和 TLS 校验原始域名。双栈拨号并行尝试 IPv4 和 IPv6。`tcp-concurrent` 关闭时在各地址族内顺序拨号，打开时并行尝试全部地址。实机通过占满首地址的监听队列验证了 `tcp-concurrent` 热更新。
 - [上游记录类型过滤实机对照](app-cases/dns-upstream-types-parity.py) 覆盖 `disable-ipv4`、`disable-ipv6` 和 `disable-qtype-N`。禁用的查询直接返回空答复。其他查询的应答、权威和附加区段都会移除禁用类型。用例核对原始 DNS 报文、引导查询、策略路由和配置重载。
@@ -130,7 +131,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- DNS 仍有部分上游专用配置待迁移。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
