@@ -462,8 +462,7 @@ impl Executor {
     async fn apply_change(&self, change: ConfigChange) -> Result<(), String> {
         let mut listeners = self.listeners.lock().await;
         let old = self.current();
-        let mut rebuild = false;
-        let live = match change {
+        match change {
             ConfigChange::Patch(mut patch) => {
                 if patch.tun.as_ref().is_some_and(|v| !v.is_object())
                     || patch.tuic_server.as_ref().is_some_and(|v| !v.is_object())
@@ -490,14 +489,13 @@ impl Executor {
                 patch.apply_to(&mut raw);
                 let mut live = Live::new(raw, old.tunnel.clone()).await?;
                 live.sniffing_configured = configured;
-                live
+                self.replace_listeners(&mut listeners, live, false).await
             }
             ConfigChange::Reload {
                 path,
                 payload,
                 force,
             } => {
-                rebuild = true;
                 let bytes = if !payload.is_empty() {
                     payload.into_bytes()
                 } else if path.is_empty() {
@@ -526,27 +524,48 @@ impl Executor {
                     raw.lan_disallowed_ips
                         .clone_from(&old.raw.lan_disallowed_ips);
                 }
-                ensure_supported_inbounds(raw)?;
-                Tunnel::prepare_geodata(&config, &self.home).await?;
-                let tunnel = Tunnel::from_validated_config_at(
-                    &config,
-                    Some(self.cache.clone()),
-                    old.tunnel.stats().clone(),
-                    &self.home,
-                )?;
-                tunnel.inherit_geodata_usage(&old.tunnel);
-                tunnel.initialize_providers().await;
-                Live::new(config.raw, tunnel).await?
+                self.reload(&mut listeners, config, &old).await?;
+                Ok(())
             }
-        };
-        self.replace_listeners(&mut listeners, live, rebuild)
-            .await?;
-        if rebuild {
-            self.dns.lock().await.update(self.live.subscribe()).await;
-            old.tunnel.stop_provider_updates();
-            self.auto_update_ui().await;
         }
-        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn reload_from_source(
+        &self,
+        flags: &crate::flags::Flags,
+    ) -> Result<Arc<RawConfig>, String> {
+        let mut listeners = self.listeners.lock().await;
+        let bytes = self.source.read().map_err(|error| error.to_string())?;
+        let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
+        flags.overrides(&mut config.raw);
+        crate::check_controller(&config.raw)?;
+        self.reload(&mut listeners, config, &self.current()).await
+    }
+
+    async fn reload(
+        &self,
+        listeners: &mut ListenerTasks,
+        config: ValidatedConfig,
+        old: &RunningConfig,
+    ) -> Result<Arc<RawConfig>, String> {
+        ensure_supported_inbounds(&config.raw)?;
+        Tunnel::prepare_geodata(&config, &self.home).await?;
+        let tunnel = Tunnel::from_validated_config_at(
+            &config,
+            Some(self.cache.clone()),
+            old.tunnel.stats().clone(),
+            &self.home,
+        )?;
+        tunnel.inherit_geodata_usage(&old.tunnel);
+        tunnel.initialize_providers().await;
+        let live = Live::new(config.raw, tunnel).await?;
+        let raw = live.running.raw.clone();
+        self.replace_listeners(listeners, live, true).await?;
+        self.dns.lock().await.update(self.live.subscribe()).await;
+        old.tunnel.stop_provider_updates();
+        self.auto_update_ui().await;
+        Ok(raw)
     }
 
     async fn auto_update_ui(&self) {

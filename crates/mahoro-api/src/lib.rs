@@ -100,12 +100,24 @@ impl Controller {
     }
 
     #[cfg(unix)]
-    pub fn unix_router(mut self) -> Router {
+    pub fn unix_router(self) -> Router {
+        let raw = self.runtime.current().raw;
+        self.unix_router_with_config(&raw)
+    }
+
+    #[cfg(unix)]
+    pub fn unix_router_with_config(mut self, raw: &RawConfig) -> Router {
         self.local_socket = true;
-        self.router()
+        self.router_with_config(raw)
     }
 
     pub fn router(self) -> Router {
+        let raw = self.runtime.current().raw;
+        self.router_with_config(&raw)
+    }
+
+    /// Builds a router with the listener's authentication policy, CORS and mounts.
+    pub fn router_with_config(self, raw: &RawConfig) -> Router {
         let configs = get(configs::get).patch(configs::patch).put(configs::put);
         let proxy = get(proxies::get)
             .put(proxies::select)
@@ -181,8 +193,11 @@ impl Controller {
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
         }
-        router = router.route_layer(middleware::from_fn_with_state(self.clone(), authenticate));
-        let raw = self.runtime.current().raw;
+        let secret = if self.local_socket { "" } else { &raw.secret };
+        router = router.route_layer(middleware::from_fn_with_state(
+            Arc::<str>::from(secret),
+            authenticate,
+        ));
         let ui = &raw.external_ui;
         if !ui.is_empty() {
             router = router
@@ -195,7 +210,10 @@ impl Controller {
         let mount = doh::Mount::new(&raw.external_doh_server);
         router
             .fallback(move |State(state), request| mount.clone().handle(state, request))
-            .layer(middleware::from_fn_with_state(self.clone(), cors))
+            .layer(middleware::from_fn_with_state(
+                Arc::new(raw.external_controller_cors.clone()),
+                cors,
+            ))
             .with_state(self)
     }
 
@@ -277,7 +295,7 @@ fn is_websocket(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v == "websocket")
 }
 
-async fn authenticate(State(state): State<Controller>, request: Request, next: Next) -> Response {
+async fn authenticate(State(secret): State<Arc<str>>, request: Request, next: Next) -> Response {
     if request.method() != Method::GET
         && matches!(
             request.uri().path(),
@@ -286,8 +304,7 @@ async fn authenticate(State(state): State<Controller>, request: Request, next: N
     {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let cfg = state.runtime.current().raw;
-    if state.local_socket || cfg.secret.is_empty() {
+    if secret.is_empty() {
         return next.run(request).await;
     }
     let query_token = is_websocket(request.headers())
@@ -304,7 +321,7 @@ async fn authenticate(State(state): State<Controller>, request: Request, next: N
     if query_token
         .as_deref()
         .or(header_token)
-        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(cfg.secret.as_bytes())))
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(secret.as_bytes())))
     {
         return next.run(request).await;
     }
@@ -331,12 +348,11 @@ fn allowed_origin(cfg: &RawCors, origin: &HeaderValue) -> Option<HeaderValue> {
     None
 }
 
-async fn cors(State(state): State<Controller>, request: Request, next: Next) -> Response {
-    let cfg = &state.runtime.current().raw.external_controller_cors;
+async fn cors(State(cfg): State<Arc<RawCors>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let origin = headers
         .get(header::ORIGIN)
-        .and_then(|o| allowed_origin(cfg, o));
+        .and_then(|o| allowed_origin(&cfg, o));
     if request.method() == Method::OPTIONS
         && let Some(method) = headers.get(header::ACCESS_CONTROL_REQUEST_METHOD)
     {

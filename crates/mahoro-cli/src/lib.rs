@@ -1,34 +1,32 @@
 //! Mahoro command-line interface and daemon startup.
 
+mod controller_listeners;
 mod controller_tls;
 mod executor;
 mod flags;
 
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum_server::{Control, Handle, Server};
 use base64::DecodeError;
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, PAD};
-use mahoro_api::{ConfigChange, ConfigRuntime, Controller};
+use mahoro_api::{ConfigRuntime, Controller};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{CacheStore, DEFAULT_CACHE_FILENAME};
 use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::{age, generator};
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::controller_listeners::ControllerListeners;
 use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 use crate::flags::Flags;
 
@@ -406,82 +404,26 @@ fn run_daemon(
     Ok(())
 }
 
-async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option<PathBuf>, String> {
+async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<PathBuf>, String> {
+    let mut signals = DaemonSignals::new()?;
     std::fs::create_dir_all(&settings.home).map_err(|error| error.to_string())?;
     let cache = Arc::new(
         CacheStore::open(settings.home.join(DEFAULT_CACHE_FILENAME))
             .map_err(|error| error.to_string())?,
     );
-    let raw = &mut config.raw;
-    let addr = &raw.external_controller;
-    let tcp = if addr.is_empty() {
-        None
-    } else {
-        Some(
-            controller_tcp(addr, raw.external_controller_routing_mark)
-                .await
-                .map_err(|error| format!("external-controller {addr}: {error}"))?,
-        )
-    };
-    let tls = if raw.external_controller_tls.is_empty() {
-        None
-    } else {
-        match controller_tls::bind(&settings.home, raw).await {
-            Ok(listener) => Some(listener),
-            Err(error) => {
-                eprintln!("External controller tls listen error: {error}");
-                None
-            }
-        }
-    };
-    #[cfg(unix)]
-    let unix = if raw.external_controller_unix.is_empty() {
-        None
-    } else {
-        Some(bind_unix(
-            settings.home.join(&raw.external_controller_unix),
-        )?)
-    };
-    if !raw.external_ui.is_empty() {
-        let path = settings.home.join(&raw.external_ui);
-        raw.external_ui = path.display().to_string();
-    }
-    let executor = Arc::new(Executor::start(config, settings.source, settings.home, cache).await?);
+    let executor =
+        Arc::new(Executor::start(config, settings.source, settings.home.clone(), cache).await?);
     let stats = executor.current().tunnel.stats().clone();
     let (restart, mut restart_requests) = mpsc::channel(1);
     let controller = Controller::new(executor.clone()).with_restart(restart);
-    let server_control = Control::new();
-    let mut tasks = JoinSet::new();
-    if let Some(listener) = tcp {
-        let address = listener.local_addr().map_err(|error| error.to_string())?;
-        let server = Server::<SocketAddr>::from_listener(listener)
-            .handle(Handle::with_control(server_control.clone()));
-        let router = controller.clone().router().into_make_service();
-        if executor.current().raw.log_level != LogLevel::Silent {
-            info(&format!("RESTful API listening at: {address}"));
-        }
-        tasks.spawn(server.serve(router));
-    }
-    if let Some((server, cert_reload)) = tls {
-        let router = controller.clone().router();
-        let server = server.handle(Handle::with_control(server_control.clone()));
-        tasks.spawn(async move {
-            let _cert_reload = cert_reload;
-            server.serve(router.into_make_service()).await
-        });
-    }
-    #[cfg(unix)]
-    if let Some((listener, cleanup)) = unix {
-        let server = Server::<std::os::unix::net::SocketAddr>::from_listener(listener)
-            .handle(Handle::with_control(server_control.clone()));
-        let router = controller.clone().unix_router();
-        tasks.spawn(async move {
-            let _cleanup = cleanup;
-            server.serve(router.into_make_service()).await
-        });
-    }
+    let mut servers = ControllerListeners::default();
+    servers
+        .replace(&settings.home, executor.current().raw, &controller)
+        .await;
+
+    let mut background_tasks = JoinSet::new();
     let ticker_stats = stats.clone();
-    let ticker = tasks.spawn(async move {
+    background_tasks.spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -490,7 +432,6 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
             ticker_stats.tick();
         }
     });
-    let mut background_tasks = JoinSet::new();
     if executor.current().raw.geo_auto_update {
         let executor = executor.clone();
         let controller = controller.clone();
@@ -498,96 +439,37 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
     }
     run_script(settings.flags.value("post-up")).await?;
 
-    let restart = tokio::select! {
-        Some(executable) = restart_requests.recv() => Some(executable),
-        result = shutdown_signals(&executor, &controller) => {
-            result?;
-            None
-        },
-        result = tasks.join_next() => {
-            if let Some(result) = result {
-                result.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
-            }
-            None
+    let restart = loop {
+        tokio::select! {
+            Some(executable) = restart_requests.recv() => break Some(executable),
+            signal = signals.next() => match signal? {
+                DaemonSignal::Shutdown => break None,
+                #[cfg(unix)]
+                DaemonSignal::Reload => match executor.reload_from_source(&settings.flags).await {
+                    Ok(raw) => {
+                        servers.replace(&settings.home, raw, &controller).await;
+                        controller.log(LogLevel::Info, "Configuration reloaded");
+                    }
+                    Err(error) => {
+                        eprintln!("Parse config error: {error}");
+                        controller.log(LogLevel::Error, error);
+                    }
+                },
+            },
+            () = servers.wait_for_exit(&controller) => {}
         }
     };
     background_tasks.shutdown().await;
     stats.close_all();
     if restart.is_some() {
         // Drain HTTP replies before releasing the listeners and replacing the process.
-        let deadline = Duration::from_secs(2);
-        ticker.abort();
-        server_control.graceful_shutdown(Some(deadline));
-        let _ = tokio::time::timeout(deadline, async {
-            while tasks.join_next().await.is_some() {}
-        })
-        .await;
+        servers.drain(Duration::from_secs(2)).await;
     }
-    tasks.shutdown().await;
+    servers.stop().await;
     if restart.is_none() {
         run_script(settings.flags.value("post-down")).await?;
     }
     Ok(restart)
-}
-
-async fn controller_tcp(address: &str, mark: i32) -> io::Result<TcpListener> {
-    let wildcard = address.starts_with(':');
-    let address = if wildcard {
-        format!("[::]{address}")
-    } else {
-        address.to_owned()
-    };
-    let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no controller addresses");
-    for address in tokio::net::lookup_host(address).await? {
-        let result = (|| {
-            let socket = Socket::new(
-                Domain::for_address(address),
-                Type::STREAM,
-                Some(Protocol::TCP),
-            )?;
-            #[cfg(not(windows))]
-            socket.set_reuse_address(true)?;
-            if wildcard {
-                socket.set_only_v6(false)?;
-            }
-            #[cfg(target_os = "linux")]
-            if mark != 0 {
-                socket.set_mark(mark as u32)?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = mark;
-            socket.bind(&address.into())?;
-            socket.listen(1024)?;
-            socket.set_nonblocking(true)?;
-            TcpListener::from_std(socket.into())
-        })();
-        match result {
-            Ok(listener) => return Ok(listener),
-            Err(err) => error = err,
-        }
-    }
-    Err(error)
-}
-
-#[cfg(unix)]
-struct UnixSocket(PathBuf);
-
-#[cfg(unix)]
-impl Drop for UnixSocket {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-#[cfg(unix)]
-fn bind_unix(path: PathBuf) -> Result<(tokio::net::UnixListener, UnixSocket), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let listener = tokio::net::UnixListener::bind(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let cleanup = UnixSocket(path);
-    std::fs::set_permissions(&cleanup.0, std::fs::Permissions::from_mode(0o600))
-        .map_err(|error| error.to_string())?;
-    Ok((listener, cleanup))
 }
 
 async fn run_script(script: &str) -> Result<(), String> {
@@ -617,34 +499,52 @@ async fn run_script(script: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
-async fn shutdown_signals(executor: &Executor, controller: &Controller) -> Result<(), String> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
-    let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
-    let mut reload = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
-    loop {
-        tokio::select! {
-            _ = interrupt.recv() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
-            _ = reload.recv() => {
-                match executor.apply(ConfigChange::Reload { path: String::new(), payload: String::new(), force: true }).await {
-                    Ok(()) => controller.log(LogLevel::Info, "Configuration reloaded"),
-                    Err(error) => {
-                        eprintln!("Parse config error: {error}");
-                        controller.log(LogLevel::Error, error);
-                    }
-                }
-            }
-        }
-    }
+enum DaemonSignal {
+    Shutdown,
+    #[cfg(unix)]
+    Reload,
 }
 
-#[cfg(not(unix))]
-async fn shutdown_signals(_executor: &Executor, _controller: &Controller) -> Result<(), String> {
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|error| error.to_string())
+struct DaemonSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    reload: tokio::signal::unix::Signal,
+}
+
+impl DaemonSignals {
+    fn new() -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let register = |kind| signal(kind).map_err(|error| error.to_string());
+            Ok(Self {
+                interrupt: register(SignalKind::interrupt())?,
+                terminate: register(SignalKind::terminate())?,
+                reload: register(SignalKind::hangup())?,
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    async fn next(&mut self) -> Result<DaemonSignal, String> {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => Ok(DaemonSignal::Shutdown),
+                _ = self.terminate.recv() => Ok(DaemonSignal::Shutdown),
+                _ = self.reload.recv() => Ok(DaemonSignal::Reload),
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c()
+            .await
+            .map(|()| DaemonSignal::Shutdown)
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]

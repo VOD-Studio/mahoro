@@ -22,10 +22,11 @@ pub(crate) async fn bind(
     let identity = Arc::new(ServerIdentity::from_config(home, raw)?);
     let config = identity.load()?;
     let address = &raw.external_controller_tls;
-    let listener = crate::controller_tcp(address, raw.external_controller_routing_mark)
-        .await
-        .and_then(TcpListener::into_std)
-        .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
+    let listener =
+        crate::controller_listeners::bind_tcp(address, raw.external_controller_routing_mark)
+            .await
+            .and_then(TcpListener::into_std)
+            .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
     let server = axum_server::from_tcp_rustls(listener, config.clone())
         .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
     let rotation = match CertificateReload::start(identity, config) {
