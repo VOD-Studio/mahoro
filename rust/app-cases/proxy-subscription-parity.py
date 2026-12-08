@@ -50,6 +50,12 @@ class HttpConnectRelay(socketserver.StreamRequestHandler):
         self.wfile.write(b"pong")
 
 
+class Echo(socketserver.StreamRequestHandler):
+    def handle(self):
+        while payload := self.rfile.read(4):
+            self.wfile.write(b"pong" if payload == b"ping" else payload)
+
+
 def provider_state(port, name, expected):
     path = f"/providers/proxies/{name}"
     status, headers, value = wait_until(
@@ -137,12 +143,69 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def shadowsocks(original, binary):
+    upstream_ctl, upstream_mixed, ss_port, ctl, mixed = free_ports(5)
+    cipher, password = "aes-128-gcm", "fixture+secret!"
+    upstream = f"""
+mixed-port: {upstream_mixed}
+log-level: silent
+listeners:
+  - name: ss-fixture
+    type: shadowsocks
+    listen: "{LOOPBACK}"
+    port: {ss_port}
+    cipher: "{cipher}"
+    password: "{password}"
+rules: ["MATCH,DIRECT"]
+"""
+    authority = f"{LOOPBACK}:{ss_port}"
+    standard = base64.b64encode(f"{cipher}:{password}".encode()).decode()
+    url_safe = base64.urlsafe_b64encode(f"{cipher}:{password}".encode()).decode().rstrip("=")
+    legacy = base64.b64encode(f"{cipher}:{password}@{authority}".encode()).decode().rstrip("=")
+    feed = f"""ss://{cipher}:fixture%2Bsecret%21@{authority}#Plain
+ss://{url_safe}@{authority}/?uot=1#SIP002
+ss://{standard}@{authority}#Standard%20Base64
+ss://{legacy}#Legacy
+ss://malformed@{authority}#Ignored
+"""
+    config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  nodes:
+    type: file
+    path: shadowsocks.txt
+proxy-groups:
+  - {{name: choose, type: select, use: [nodes]}}
+rules: ["MATCH,choose"]
+"""
+    cases = {}
+    with (
+        daemon(original, upstream, upstream_ctl, upstream_mixed),
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
+        daemon(binary, config, ctl, mixed, {"shadowsocks.txt": feed.encode()}),
+    ):
+        names = ["Plain", "SIP002", "Standard Base64", "Legacy"]
+        cases["all share link forms"] = provider_state(ctl, "nodes", names)
+        assert cases["all share link forms"][2]["proxies"][1]["uot"]
+        for name in names:
+            cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--case", choices=("basic", "ss"))
     args = parser.parse_args()
-    return bool(compare("HTTP and SOCKS", http_and_socks(args.original), http_and_socks(args.build), "Subscription"))
+    suites = {
+        "basic": http_and_socks,
+        "ss": lambda binary: shadowsocks(args.original, binary),
+    }
+    selected = [args.case] if args.case else suites
+    return bool(sum(compare(name, suites[name](args.original), suites[name](args.build), "Subscription")
+                    for name in selected))
 
 
 if __name__ == "__main__":

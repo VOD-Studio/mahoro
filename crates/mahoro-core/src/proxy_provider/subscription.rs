@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use base64::alphabet;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use mahoro_common::structure::DynValue;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -45,6 +46,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 "socks" | "socks5" | "socks5h" | "http" | "https" => {
                     basic_proxy(&scheme, body, &mut names)
                 }
+                "ss" => shadowsocks(body, &mut names),
                 _ => None,
             }
         })
@@ -105,10 +107,7 @@ fn unique_name(names: &mut HashMap<String, usize>, name: String) -> String {
 
 fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
     let link = parse_uri(body)?;
-    let server = link
-        .host_str()?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let server = hostname(&link)?;
     let port = link.port()?;
     let remark = link.fragment().filter(|remark| !remark.is_empty());
     let name = unique_name(
@@ -136,11 +135,8 @@ fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> 
     } else {
         "http"
     };
-    let mut definition = Definition::from([
-        ("name".to_owned(), DynValue::String(name)),
-        ("type".to_owned(), text(kind)),
-        ("server".to_owned(), text(server)),
-        ("port".to_owned(), DynValue::Uint(port.into())),
+    let mut definition = proxy_definition(kind, name, server, port);
+    definition.extend([
         ("username".to_owned(), text(username)),
         ("password".to_owned(), text(password)),
         ("skip-cert-verify".to_owned(), DynValue::Bool(true)),
@@ -149,6 +145,118 @@ fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> 
         definition.insert("tls".to_owned(), DynValue::Bool(true));
     }
     Some(definition)
+}
+
+fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let mut link = parse_uri(body)?;
+    let name = unique_name(
+        names,
+        unescape(link.fragment().unwrap_or_default()).into_owned(),
+    );
+    if link.port().is_none() {
+        let legacy = STANDARD_NO_PAD.decode(link.host_str()?).ok()?;
+        link = parse_uri(std::str::from_utf8(&legacy).ok()?)?;
+    }
+    let username = unescape(link.username());
+    let cipher;
+    let password;
+    let decoded;
+    if let Some(secret) = link.password() {
+        cipher = username.as_ref();
+        password = unescape(secret);
+    } else {
+        decoded = URL_SAFE_NO_PAD
+            .decode(username.as_bytes())
+            .or_else(|_| BASE64.decode(username.as_bytes()))
+            .ok()?;
+        let (method, secret) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+        cipher = method;
+        password = Cow::Borrowed(secret);
+    }
+    let mut definition = proxy_definition("ss", name, hostname(&link)?, link.port()?);
+    definition.extend([
+        ("cipher".to_owned(), text(cipher)),
+        ("password".to_owned(), text(&password)),
+        ("udp".to_owned(), DynValue::Bool(true)),
+    ]);
+    let query = query_values(&link);
+    if query_text(&query, "udp-over-tcp") == "true" || query_text(&query, "uot") == "1" {
+        definition.insert("udp-over-tcp".to_owned(), DynValue::Bool(true));
+    }
+    if let Some((plugin, options)) = query_text(&query, "plugin").split_once(';') {
+        let options = options.replace(';', "&");
+        let parameters = first_values(url::form_urlencoded::parse(options.as_bytes()));
+        let option = |key| query_text(&parameters, key);
+        let (kind, fields) = if plugin.contains("obfs") {
+            (
+                "obfs",
+                Definition::from([
+                    ("mode".to_owned(), text(option("obfs"))),
+                    ("host".to_owned(), text(option("obfs-host"))),
+                ]),
+            )
+        } else if plugin.contains("v2ray-plugin") {
+            (
+                "v2ray-plugin",
+                Definition::from([
+                    (
+                        "mode".to_owned(),
+                        text(nonempty(option("mode"), option("obfs"))),
+                    ),
+                    (
+                        "host".to_owned(),
+                        text(nonempty(option("host"), option("obfs-host"))),
+                    ),
+                    ("path".to_owned(), text(option("path"))),
+                    ("tls".to_owned(), DynValue::Bool(options.contains("tls"))),
+                ]),
+            )
+        } else {
+            return Some(definition);
+        };
+        definition.insert("plugin".to_owned(), text(kind));
+        definition.insert("plugin-opts".to_owned(), DynValue::Map(fields));
+    }
+    Some(definition)
+}
+
+fn hostname(link: &Url) -> Option<&str> {
+    Some(
+        link.host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']'),
+    )
+}
+
+fn proxy_definition(kind: &str, name: String, server: &str, port: u16) -> Definition {
+    Definition::from([
+        ("name".to_owned(), DynValue::String(name)),
+        ("type".to_owned(), text(kind)),
+        ("server".to_owned(), text(server)),
+        ("port".to_owned(), DynValue::Uint(port.into())),
+    ])
+}
+
+fn query_values(link: &Url) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
+    first_values(link.query_pairs())
+}
+
+fn first_values<'a>(
+    pairs: impl IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+) -> HashMap<Cow<'a, str>, Cow<'a, str>> {
+    let mut values = HashMap::new();
+    for (key, value) in pairs {
+        values.entry(key).or_insert(value);
+    }
+    values
+}
+
+fn query_text<'a>(values: &'a HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) -> &'a str {
+    values.get(key).map_or("", Cow::as_ref)
+}
+
+fn nonempty<'a>(value: &'a str, default: &'a str) -> &'a str {
+    if value.is_empty() { default } else { value }
 }
 
 fn text(value: &str) -> DynValue {
