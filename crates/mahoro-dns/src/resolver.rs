@@ -397,6 +397,26 @@ fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
     }
 }
 
+/// Address family for a targeted DNS lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    fn matches(self, ip: IpAddr) -> bool {
+        ip.to_canonical().is_ipv4() == (self == Self::V4)
+    }
+
+    fn record_type(self) -> RecordType {
+        match self {
+            Self::V4 => RecordType::A,
+            Self::V6 => RecordType::AAAA,
+        }
+    }
+}
+
 /// Result of a DNS resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveResult {
@@ -607,11 +627,20 @@ impl DnsResolver {
 
     /// Resolves a DNS server address using the configured bootstrap nameservers.
     pub async fn bootstrap_addr(&self, host: &str, port: u16) -> Result<SocketAddr, DnsError> {
-        resolve_bootstrap_addrs(host, port, &self.upstream_options())
+        self.bootstrap_addrs(host, port)
             .await?
             .into_iter()
             .next()
             .ok_or_else(|| DnsError::ResolveFailed(format!("no bootstrap addresses for {host}")))
+    }
+
+    /// Returns all bootstrap addresses for a DNS server.
+    pub async fn bootstrap_addrs(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, DnsError> {
+        resolve_bootstrap_addrs(host, port, &self.upstream_options()).await
     }
 
     fn outbound_resolvers(&self) -> impl Iterator<Item = &Self> {
@@ -647,12 +676,21 @@ impl DnsResolver {
 
     /// Resolves `host` to one or more IP addresses (`A`, and `AAAA` when `ipv6` is enabled).
     pub async fn resolve_ip(&self, host: &str) -> Result<ResolveResult, DnsError> {
-        self.resolve_ip_inner(host, 0, true).await
+        self.resolve_ip_inner(host, 0, true, None).await
     }
 
     /// Resolves the destination for IP rules, bypassing synthetic FakeIP allocation.
     pub async fn resolve_real_ip(&self, host: &str) -> Result<ResolveResult, DnsError> {
-        self.resolve_ip_inner(host, 0, false).await
+        self.resolve_ip_inner(host, 0, false, None).await
+    }
+
+    /// Resolves a single address family with the same host aliases and cache as normal dialing.
+    pub async fn resolve_real_ip_family(
+        &self,
+        host: &str,
+        family: IpFamily,
+    ) -> Result<ResolveResult, DnsError> {
+        self.resolve_ip_inner(host, 0, false, Some(family)).await
     }
 
     async fn resolve_ip_inner(
@@ -660,15 +698,22 @@ impl DnsResolver {
         host: &str,
         depth: usize,
         allow_fakeip: bool,
+        family: Option<IpFamily>,
     ) -> Result<ResolveResult, DnsError> {
         if depth > MAX_ALIAS_DEPTH {
             return Err(DnsError::ResolveFailed(format!(
                 "hosts alias loop detected for {host}"
             )));
         }
+        if family == Some(IpFamily::V6) && !self.ipv6.load(Ordering::Relaxed) {
+            return Err(DnsError::ResolveFailed("IPv6 disabled".to_owned()));
+        }
 
         let trimmed = host.trim().trim_end_matches('.');
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if family.is_some_and(|family| !family.matches(ip)) {
+                return Err(DnsError::ResolveFailed("IP version mismatch".to_owned()));
+            }
             return Ok(ResolveResult {
                 ips: vec![ip],
                 ttl: MAX_CACHE_TTL_SECS,
@@ -686,7 +731,9 @@ impl DnsResolver {
             for entry in entries {
                 match entry {
                     HostValue::Ip(ip) => {
-                        if ip.is_ipv4() || self.ipv6.load(Ordering::Relaxed) {
+                        if family.is_none_or(|family| family.matches(ip))
+                            && (ip.is_ipv4() || self.ipv6.load(Ordering::Relaxed))
+                        {
                             ips.push(ip);
                         }
                     }
@@ -706,7 +753,13 @@ impl DnsResolver {
                 });
             }
             if let Some(next_host) = alias {
-                return Box::pin(self.resolve_ip_inner(&next_host, depth + 1, allow_fakeip)).await;
+                return Box::pin(self.resolve_ip_inner(
+                    &next_host,
+                    depth + 1,
+                    allow_fakeip,
+                    family,
+                ))
+                .await;
             }
         }
 
@@ -735,6 +788,9 @@ impl DnsResolver {
         }
 
         // 3. Real upstream resolution (A, and optionally AAAA).
+        if let Some(family) = family {
+            return self.query_record(&lowered, family.record_type()).await;
+        }
         let a_res = self.query_record(&lowered, RecordType::A).await;
         if !self.ipv6.load(Ordering::Relaxed) {
             return a_res;

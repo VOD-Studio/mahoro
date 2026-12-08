@@ -11,7 +11,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 
 /// Default TCP connect timeout (5 seconds, matching mihomo's `DefaultTCPTimeout`).
 pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -19,6 +19,7 @@ pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(600);
 /// Default TCP keepalive probe interval (`keep-alive-interval` default).
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 
 /// Per-dial socket options mirroring `component/dialer.option`.
 #[derive(Debug, Clone)]
@@ -187,6 +188,41 @@ impl Dialer {
         }
     }
 
+    /// Races both families while allowing the preferred family to win before fallback.
+    pub async fn dial_tcp_preferred(
+        &self,
+        addrs: &[SocketAddr],
+        prefer_v6: bool,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<TcpStream> {
+        let (preferred, alternate): (Vec<_>, Vec<_>) = addrs
+            .iter()
+            .copied()
+            .partition(|addr| addr.is_ipv6() == prefer_v6);
+        if preferred.is_empty() || alternate.is_empty() {
+            return self.dial_tcp_concurrent(addrs, opts).await;
+        }
+        let deadline = Instant::now() + FAMILY_FALLBACK_DELAY;
+        let primary = self.dial_tcp_concurrent(&preferred, opts);
+        let fallback = self.dial_tcp_concurrent(&alternate, opts);
+        tokio::pin!(primary, fallback);
+        tokio::select! {
+            biased;
+            result = &mut primary => match result {
+                Ok(stream) => Ok(stream),
+                Err(_) => fallback.await,
+            },
+            result = &mut fallback => match result {
+                Ok(stream) => tokio::select! {
+                    biased;
+                    preferred = &mut primary => Ok(preferred.unwrap_or(stream)),
+                    () = sleep_until(deadline) => Ok(stream),
+                },
+                Err(_) => primary.await,
+            },
+        }
+    }
+
     /// Binds a local UDP socket with configured socket options (`SO_REUSEADDR`, mark, iface).
     pub fn bind_udp(
         &self,
@@ -206,7 +242,7 @@ impl Dialer {
         if opts.reuse_addr {
             sock.set_reuse_address(true)?;
         }
-        apply_platform_options(&sock, opts)?;
+        apply_platform_options(&sock, opts, None)?;
         sock.bind(&local_addr.into())?;
         let std_udp: std::net::UdpSocket = sock.into();
         UdpSocket::from_std(std_udp)
@@ -250,7 +286,7 @@ async fn connect_tcp(
             .with_interval(opts.keepalive_interval);
         let _ = sock.set_tcp_keepalive(&ka);
     }
-    apply_platform_options(&sock, opts)?;
+    apply_platform_options(&sock, opts, Some(addr.ip()))?;
 
     let std_stream: std::net::TcpStream = sock.into();
     let tcp_sock = TcpSocket::from_std_stream(std_stream);
@@ -258,7 +294,11 @@ async fn connect_tcp(
 }
 
 #[allow(unused_variables)]
-fn apply_platform_options(sock: &Socket, opts: &DialOptions) -> io::Result<()> {
+fn apply_platform_options(
+    sock: &Socket,
+    opts: &DialOptions,
+    peer: Option<IpAddr>,
+) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
     {
         if let Some(mark) = opts.routing_mark
@@ -268,11 +308,24 @@ fn apply_platform_options(sock: &Socket, opts: &DialOptions) -> io::Result<()> {
         }
         if let Some(ref iface) = opts.interface_name
             && !iface.is_empty()
+            && peer.is_none_or(global_unicast)
         {
             sock.bind_device(Some(iface.as_bytes()))?;
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+fn global_unicast(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || match ip {
+            IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast(),
+            IpAddr::V6(ip) => ip.is_unicast_link_local(),
+        })
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::DnsResolver;
+use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_net::dialer::DialOptions;
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::packetaddr::{self, PacketAddr};
@@ -43,8 +44,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
+    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    resolve_udp_target, with_remote_ip,
 };
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -151,28 +153,117 @@ async fn dial_server_stream(
 #[derive(Debug)]
 pub struct DirectAdapter {
     name: String,
+    kind: ProxyType,
+    config: DirectConfig,
     delays: DelayStore,
     loopback: Option<LoopbackDetector>,
+}
+
+#[derive(Debug, Default)]
+struct DirectConfig {
+    interface: Option<String>,
+    routing_mark: Option<u32>,
+    ip_preference: DirectIpPreference,
 }
 
 impl DirectAdapter {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_config(
+            "DIRECT".to_owned(),
+            ProxyType::Direct,
+            DirectConfig::default(),
+        )
+    }
+
+    pub fn compatible() -> Self {
+        Self::with_config(
+            "COMPATIBLE".to_owned(),
+            ProxyType::Compatible,
+            DirectConfig::default(),
+        )
+    }
+
+    fn with_config(name: String, kind: ProxyType, config: DirectConfig) -> Self {
         Self {
-            name: "DIRECT".to_string(),
+            name,
+            kind,
+            config,
             delays: DelayStore::new(),
             loopback: LoopbackDetector::from_environment(),
         }
     }
-}
 
-impl DirectAdapter {
-    pub fn compatible() -> Self {
-        Self {
-            name: "COMPATIBLE".to_owned(),
-            delays: DelayStore::new(),
-            loopback: LoopbackDetector::from_environment(),
+    fn socket_options(&self, ctx: &DialContext, skip_interface: bool) -> Option<DialOptions> {
+        let defaults = ctx.dialer.default_options();
+        if self.config.interface.is_none()
+            && self.config.routing_mark.is_none()
+            && !(skip_interface && defaults.interface_name.is_some())
+        {
+            return None;
         }
+        let mut options = defaults.clone();
+        options.routing_mark = self.config.routing_mark.or(options.routing_mark);
+        options.interface_name = if skip_interface {
+            None
+        } else {
+            self.config.interface.clone().or(options.interface_name)
+        };
+        Some(options)
+    }
+
+    async fn tcp_targets(
+        &self,
+        metadata: &Metadata,
+        ctx: &DialContext,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let direct = ctx.resolver.direct();
+        let ip = metadata.dst_ip.filter(|_| {
+            direct.is_none()
+                || metadata.host.is_empty()
+                || metadata.inbound_type == InboundType::Inner
+        });
+        let socket_addrs = |ips: Vec<IpAddr>| {
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip.to_canonical(), metadata.dst_port))
+                .collect::<Vec<_>>()
+        };
+        let resolver = direct.unwrap_or(&ctx.resolver);
+        let preference = self.config.ip_preference;
+        let addrs = if ctx.dns_bootstrap && ip.is_none() {
+            if preference.only().is_some() || preference.preferred().is_some() {
+                let mut addresses = ctx
+                    .resolver
+                    .bootstrap_addrs(&metadata.host, metadata.dst_port)
+                    .await
+                    .map_err(io::Error::other)?;
+                if let Some(family) = preference.only() {
+                    addresses.retain(|addr| {
+                        addr.ip().to_canonical().is_ipv6() == (family == IpFamily::V6)
+                    });
+                }
+                addresses
+            } else {
+                vec![
+                    ctx.resolver
+                        .bootstrap_addr(&metadata.host, metadata.dst_port)
+                        .await
+                        .map_err(io::Error::other)?,
+                ]
+            }
+        } else if let Some(family) = preference.only() {
+            let host = ip.map_or_else(|| metadata.host.clone(), |ip| ip.to_string());
+            socket_addrs(
+                resolver
+                    .resolve_real_ip_family(&host, family)
+                    .await
+                    .map_err(io::Error::other)?
+                    .ips,
+            )
+        } else {
+            resolve_target_addrs(&metadata.host, ip, metadata.dst_port, resolver).await?
+        };
+        Ok(addrs)
     }
 }
 
@@ -304,11 +395,7 @@ impl ProxyAdapter for DirectAdapter {
         &self.name
     }
     fn proxy_type(&self) -> ProxyType {
-        if self.name == "COMPATIBLE" {
-            ProxyType::Compatible
-        } else {
-            ProxyType::Direct
-        }
+        self.kind
     }
     fn support_udp(&self) -> bool {
         true
@@ -331,33 +418,22 @@ impl ProxyAdapter for DirectAdapter {
             {
                 return Err(reject_loopback(metadata));
             }
-            let direct = ctx.resolver.direct();
-            let ip = metadata.dst_ip.filter(|_| {
-                direct.is_none()
-                    || metadata.host.is_empty()
-                    || metadata.inbound_type == InboundType::Inner
-            });
-            let addrs = if ctx.dns_bootstrap && ip.is_none() {
-                let address = ctx
-                    .resolver
-                    .bootstrap_addr(&metadata.host, metadata.dst_port)
-                    .await
-                    .map_err(io::Error::other)?;
-                vec![address]
-            } else {
-                resolve_target_addrs(
-                    &metadata.host,
-                    ip,
-                    metadata.dst_port,
-                    direct.unwrap_or(&ctx.resolver),
-                )
-                .await?
-            };
+            let addrs = self.tcp_targets(metadata, ctx).await?;
+            let preference = self.config.ip_preference;
             let pending = self
                 .loopback
                 .as_ref()
                 .map(|detector| detector.begin_tcp(&addrs));
-            let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
+            let options = self.socket_options(ctx, false);
+            let tcp = if let Some(family) = preference.preferred() {
+                ctx.dialer
+                    .dial_tcp_preferred(&addrs, family == IpFamily::V6, options.as_ref())
+                    .await?
+            } else {
+                ctx.dialer
+                    .dial_tcp_concurrent(&addrs, options.as_ref())
+                    .await?
+            };
             if let (Some(detector), Ok(addr)) = (&self.loopback, tcp.local_addr()) {
                 let peer = tcp.peer_addr().ok().map(|addr| addr.ip().to_canonical());
                 let tracked = DirectStream {
@@ -381,19 +457,25 @@ impl ProxyAdapter for DirectAdapter {
             {
                 return Err(reject_loopback(metadata));
             }
-            let target =
-                resolve_udp_target(ctx.resolver.direct().unwrap_or(&ctx.resolver), metadata)
-                    .await?;
-            let (socket, dual_stack) =
-                match ctx.dialer.bind_udp((Ipv6Addr::UNSPECIFIED, 0).into(), None) {
-                    Ok(socket) => (socket, true),
-                    Err(_) if target.is_ipv4() => (
-                        ctx.dialer
-                            .bind_udp((Ipv4Addr::UNSPECIFIED, 0).into(), None)?,
-                        false,
-                    ),
-                    Err(err) => return Err(err),
-                };
+            let target = resolve_direct_udp_target(
+                ctx.resolver.direct().unwrap_or(&ctx.resolver),
+                metadata,
+                self.config.ip_preference,
+            )
+            .await?;
+            let options = self.socket_options(ctx, target.ip().is_loopback());
+            let (socket, dual_stack) = match ctx
+                .dialer
+                .bind_udp((Ipv6Addr::UNSPECIFIED, 0).into(), options.as_ref())
+            {
+                Ok(socket) => (socket, true),
+                Err(_) if target.is_ipv4() => (
+                    ctx.dialer
+                        .bind_udp((Ipv4Addr::UNSPECIFIED, 0).into(), options.as_ref())?,
+                    false,
+                ),
+                Err(err) => return Err(err),
+            };
             let registration = self.loopback.as_ref().and_then(|detector| {
                 socket
                     .local_addr()
@@ -407,7 +489,7 @@ impl ProxyAdapter for DirectAdapter {
                     _registration: registration,
                 }),
                 destination: target,
-                uses_direct_dns: true,
+                direct_ip_preference: Some(self.config.ip_preference),
                 chain: vec![self.name.to_owned()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: String::new(),
@@ -797,7 +879,7 @@ impl ProxyAdapter for Socks5Adapter {
                     relay,
                 }),
                 destination: target,
-                uses_direct_dns: false,
+                direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1048,7 +1130,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
             Ok(TrackedDatagram {
                 socket,
                 destination: target,
-                uses_direct_dns: false,
+                direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1165,7 +1247,7 @@ impl ProxyAdapter for TrojanAdapter {
             Ok(TrackedDatagram {
                 socket: Box::new(socket),
                 destination,
-                uses_direct_dns: false,
+                direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1358,7 +1440,7 @@ impl ProxyAdapter for VlessAdapter {
             Ok(TrackedDatagram {
                 socket,
                 destination: target,
-                uses_direct_dns: false,
+                direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1521,7 +1603,7 @@ impl ProxyAdapter for VmessAdapter {
             Ok(TrackedDatagram {
                 socket,
                 destination: target,
-                uses_direct_dns: false,
+                direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1651,6 +1733,22 @@ struct ConfiguredProxy {
 }
 
 impl ConfiguredProxy {
+    fn wrap(
+        adapter: Arc<dyn ProxyAdapter>,
+        upstream: Option<String>,
+        multipath: bool,
+    ) -> Arc<dyn ProxyAdapter> {
+        if multipath || upstream.is_some() {
+            Arc::new(Self {
+                adapter,
+                upstream: upstream.map(Arc::from),
+                multipath,
+            })
+        } else {
+            adapter
+        }
+    }
+
     fn dial_context(&self, context: &DialContext) -> DialContext {
         if let Some(upstream) = &self.upstream {
             return context.via_proxy(upstream);
@@ -1730,15 +1828,36 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
     let proxy_type = get_str(map, "type")
         .ok_or_else(|| format!("proxy `{name}` missing `type`"))?
         .to_ascii_lowercase();
+    let decoder = StructureDecoder::new_proxy_or_inbound(map);
+    let multipath = decoder
+        .get_bool_opt("mptcp")
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    if proxy_type == "direct" {
+        let string = |key| {
+            decoder
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())
+        };
+        let config = DirectConfig {
+            interface: string("interface-name")?.filter(|value| !value.is_empty()),
+            routing_mark: decoder
+                .get_i64_opt("routing-mark")
+                .map_err(|error| error.to_string())?
+                .map(|mark| mark as u32)
+                .filter(|mark| *mark != 0),
+            ip_preference: DirectIpPreference::from_config(
+                &string("ip-version")?.unwrap_or_default(),
+            ),
+        };
+        let adapter = DirectAdapter::with_config(name, ProxyType::Direct, config);
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), None, multipath));
+    }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
     let port =
         get_u16(map, "port").ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
-    let multipath = StructureDecoder::new_proxy_or_inbound(map)
-        .get_bool_opt("mptcp")
-        .map_err(|error| error.to_string())?
-        .unwrap_or(false);
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "http" => {
@@ -1851,14 +1970,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };
     let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-    if multipath || upstream.is_some() {
-        return Ok(Arc::new(ConfiguredProxy {
-            adapter,
-            upstream: upstream.map(Arc::from),
-            multipath,
-        }));
-    }
-    Ok(adapter)
+    Ok(ConfiguredProxy::wrap(adapter, upstream, multipath))
 }
 
 #[cfg(test)]

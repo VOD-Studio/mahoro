@@ -29,6 +29,8 @@ tunnels:
   - "udp,{LOOPBACK}:{udp_entry},{LOOPBACK}:{udp_end}"
   - "udp,{LOOPBACK}:{udp_end},{LOOPBACK}:{udp_target}"
 """
+    if proxy == "NamedDirect":
+        config += "proxies: [{name: NamedDirect, type: direct}]\n"
     env = {"DISABLE_LOOPBACK_DETECTOR": "True" if disabled else ""}
     if fallback is not None:
         env["RUST_ANYTHING_FALLBACK_LOG"] = str(fallback)
@@ -86,7 +88,9 @@ def main():
             if binary == args.front_door:
                 directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-loopback-"))
                 fallback = Path(directory, "fallback.jsonl")
-            for proxy, disabled in (("DIRECT", False), ("COMPATIBLE", False), ("DIRECT", True)):
+            for proxy, disabled in (
+                ("DIRECT", False), ("COMPATIBLE", False), ("DIRECT", True), ("NamedDirect", False),
+            ):
                 verify(binary, tcp_port, udp_port, proxy, disabled, fallback)
             if fallback is not None:
                 assert not fallback.exists() or not fallback.read_text(), fallback.read_text()

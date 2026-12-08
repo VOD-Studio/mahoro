@@ -85,7 +85,9 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
             Some(DynValue::Uint(value)) => *value as i64,
             _ => 0,
         },
-        "provider-name": proxy.provider_name(), "dialer-proxy": string("dialer-proxy"), "alive": alive,
+        "provider-name": proxy.provider_name(),
+        "dialer-proxy": if info.proxy_type == ProxyType::Direct { "" } else { string("dialer-proxy") },
+        "alive": alive,
         "history": proxy.delay_history(), "extra": extra,
     });
     if let Some(all) = info.all {

@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
-use mahoro_dns::resolver::DnsResolver;
+use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::Dialer;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -446,10 +446,85 @@ pub async fn resolve_udp_target(
     Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
 }
 
+/// Address family policy for a configured direct outbound.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DirectIpPreference {
+    #[default]
+    DualStack,
+    Ipv4Only,
+    Ipv6Only,
+    PreferIpv4,
+    PreferIpv6,
+}
+
+impl DirectIpPreference {
+    pub(crate) fn from_config(value: &str) -> Self {
+        match value.to_ascii_lowercase().as_str() {
+            "ipv4" => Self::Ipv4Only,
+            "ipv6" => Self::Ipv6Only,
+            "ipv4-prefer" => Self::PreferIpv4,
+            "ipv6-prefer" => Self::PreferIpv6,
+            _ => Self::DualStack,
+        }
+    }
+
+    pub(crate) fn only(self) -> Option<IpFamily> {
+        match self {
+            Self::Ipv4Only => Some(IpFamily::V4),
+            Self::Ipv6Only => Some(IpFamily::V6),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preferred(self) -> Option<IpFamily> {
+        match self {
+            Self::PreferIpv4 => Some(IpFamily::V4),
+            Self::PreferIpv6 => Some(IpFamily::V6),
+            _ => None,
+        }
+    }
+}
+
+pub async fn resolve_direct_udp_target(
+    resolver: &DnsResolver,
+    metadata: &Metadata,
+    preference: DirectIpPreference,
+) -> io::Result<SocketAddr> {
+    if metadata.dst_ip.is_some() {
+        return resolve_udp_target(resolver, metadata).await;
+    }
+    let address = if let Some(family) = preference.only() {
+        resolver
+            .resolve_real_ip_family(&metadata.host, family)
+            .await
+    } else if matches!(preference, DirectIpPreference::PreferIpv6) {
+        match resolver
+            .resolve_real_ip_family(&metadata.host, IpFamily::V6)
+            .await
+        {
+            Ok(ipv6) => Ok(ipv6),
+            Err(_) => {
+                resolver
+                    .resolve_real_ip_family(&metadata.host, IpFamily::V4)
+                    .await
+            }
+        }
+    } else {
+        resolver.resolve_real_ip(&metadata.host).await
+    };
+    let ips = address.map_err(io::Error::other)?.ips;
+    let ip = ips
+        .iter()
+        .find(|ip| ip.to_canonical().is_ipv4())
+        .or_else(|| ips.first())
+        .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?;
+    Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
+}
+
 pub struct TrackedDatagram {
     pub socket: Box<dyn DatagramSocket>,
     pub destination: SocketAddr,
-    pub uses_direct_dns: bool,
+    pub direct_ip_preference: Option<DirectIpPreference>,
     pub chain: Vec<String>,
     pub provider_chain: Vec<String>,
     pub remote_destination: String,
