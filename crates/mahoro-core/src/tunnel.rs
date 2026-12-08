@@ -279,6 +279,7 @@ impl Tunnel {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
             bootstrap_ipv6: raw.ipv6,
+            tcp_concurrent: raw.tcp_concurrent,
             nameservers,
             fallback,
             default_nameservers,
@@ -403,6 +404,7 @@ impl Tunnel {
         self.resolver
             .set_ipv6(raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6));
         self.resolver.set_bootstrap_ipv6(raw.ipv6);
+        self.resolver.set_tcp_concurrent(raw.tcp_concurrent);
         *self
             .dialer
             .write()

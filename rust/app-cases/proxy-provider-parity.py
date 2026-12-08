@@ -286,13 +286,14 @@ class SubscriptionFeed(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def loopback_certificate():
+def loopback_certificate(host=None):
     with tempfile.TemporaryDirectory(prefix="mahoro-subscription-tls-") as temp:
         key = Path(temp, "key.pem")
         cert = Path(temp, "cert.pem")
+        san = f"IP:{LOOPBACK}" + (f",DNS:{host}" if host else "")
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=Mahoro Subscription Fixture", "-addext", f"subjectAltName=IP:{LOOPBACK}",
+             "-subj", "/CN=Mahoro Subscription Fixture", "-addext", f"subjectAltName={san}",
              "-addext", "basicConstraints=critical,CA:FALSE",
              "-keyout", str(key), "-out", str(cert)],
             check=True, capture_output=True,

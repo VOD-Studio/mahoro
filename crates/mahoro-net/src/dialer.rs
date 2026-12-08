@@ -148,6 +148,36 @@ impl Dialer {
         Err(last_err)
     }
 
+    /// Races address families while using serial attempts within each family unless
+    /// `tcp-concurrent` enables a race across all addresses.
+    pub async fn dial_tcp_dual_stack(
+        &self,
+        addrs: &[SocketAddr],
+        opts: Option<&DialOptions>,
+    ) -> io::Result<TcpStream> {
+        if self.tcp_concurrent {
+            return self.dial_tcp_concurrent(addrs, opts).await;
+        }
+        let (ipv4, ipv6): (Vec<_>, Vec<_>) = addrs.iter().copied().partition(SocketAddr::is_ipv4);
+        if ipv4.is_empty() || ipv6.is_empty() {
+            return self.dial_tcp_concurrent(addrs, opts).await;
+        }
+
+        let ipv4 = self.dial_tcp_concurrent(&ipv4, opts);
+        let ipv6 = self.dial_tcp_concurrent(&ipv6, opts);
+        tokio::pin!(ipv4, ipv6);
+        tokio::select! {
+            result = &mut ipv4 => match result {
+                Ok(stream) => Ok(stream),
+                Err(_) => ipv6.await,
+            },
+            result = &mut ipv6 => match result {
+                Ok(stream) => Ok(stream),
+                Err(_) => ipv4.await,
+            },
+        }
+    }
+
     /// Binds a local UDP socket with configured socket options (`SO_REUSEADDR`, mark, iface).
     pub fn bind_udp(
         &self,

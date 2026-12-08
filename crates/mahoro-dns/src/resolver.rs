@@ -281,6 +281,7 @@ pub struct ResolverConfig {
     pub ipv6: bool,
     /// Global IPv6 setting for locating upstream servers.
     pub bootstrap_ipv6: bool,
+    pub tcp_concurrent: bool,
     pub nameservers: Vec<NameServer>,
     pub fallback: Arc<DnsFallback>,
     pub default_nameservers: Vec<NameServer>,
@@ -304,6 +305,7 @@ impl Default for ResolverConfig {
             mode: DnsMode::Normal,
             ipv6: false,
             bootstrap_ipv6: false,
+            tcp_concurrent: false,
             nameservers: Vec::new(),
             fallback: Arc::default(),
             default_nameservers: Vec::new(),
@@ -339,6 +341,7 @@ impl ResolverConfig {
 pub struct DnsResolver {
     config: ResolverConfig,
     ipv6: AtomicBool,
+    tcp_concurrent: AtomicBool,
     cache: Arc<WireCache>,
     bootstrap: Arc<BootstrapResolver>,
     direct: Option<Box<DnsResolver>>,
@@ -366,6 +369,7 @@ impl DnsResolver {
     fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
         Self {
             ipv6: AtomicBool::new(config.ipv6),
+            tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             cache: Arc::new(WireCache::new(
                 config.cache_max_size,
                 config.cache_algorithm,
@@ -428,6 +432,7 @@ impl DnsResolver {
         let mut resolver = Self::with_bootstrap(
             ResolverConfig {
                 ipv6: config.ipv6,
+                tcp_concurrent: self.tcp_concurrent.load(Ordering::Relaxed),
                 nameservers,
                 policy,
                 hosts: config.hosts.clone(),
@@ -454,7 +459,11 @@ impl DnsResolver {
 
     /// Resolves a DNS server address using the configured bootstrap nameservers.
     pub async fn bootstrap_addr(&self, host: &str, port: u16) -> Result<SocketAddr, DnsError> {
-        resolve_bootstrap_addr(host, port, &self.upstream_options()).await
+        resolve_bootstrap_addrs(host, port, &self.upstream_options())
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| DnsError::ResolveFailed(format!("no bootstrap addresses for {host}")))
     }
 
     fn outbound_resolvers(&self) -> impl Iterator<Item = &Self> {
@@ -479,6 +488,13 @@ impl DnsResolver {
 
     pub fn set_bootstrap_ipv6(&self, enabled: bool) {
         self.bootstrap.ipv6.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_tcp_concurrent(&self, enabled: bool) {
+        self.tcp_concurrent.store(enabled, Ordering::Relaxed);
+        for resolver in self.outbound_resolvers() {
+            resolver.set_tcp_concurrent(enabled);
+        }
     }
 
     /// Resolves `host` to one or more IP addresses (`A`, and `AAAA` when `ipv6` is enabled).
@@ -958,7 +974,8 @@ impl DnsResolver {
     fn upstream_options(&self) -> UpstreamOptions {
         UpstreamOptions {
             timeout: self.config.timeout,
-            dial: self.config.dial_options.clone(),
+            dialer: Dialer::new(self.config.dial_options.clone())
+                .with_tcp_concurrent(self.tcp_concurrent.load(Ordering::Relaxed)),
             tls: self.config.tls_options.clone(),
             bootstrap: self.bootstrap.clone(),
             hosts: self.config.hosts.clone(),
@@ -1061,59 +1078,61 @@ fn dns_hosts(
     Ok(Some(hosts))
 }
 
-async fn resolve_bootstrap_addr(
+async fn resolve_bootstrap_addrs(
     host: &str,
     port: u16,
     options: &UpstreamOptions,
-) -> Result<SocketAddr, DnsError> {
+) -> Result<Vec<SocketAddr>, DnsError> {
     if let Ok(ip) = host.parse() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
     let ipv6 = options.bootstrap.ipv6.load(Ordering::Relaxed);
-    let static_address = dns_hosts(&options.hosts, host, RecordType::A)?
+    let mut static_addrs: Vec<_> = dns_hosts(&options.hosts, host, RecordType::A)?
         .into_iter()
         .flatten()
         .filter_map(|entry| match entry {
-            HostValue::Ip(ip) if ipv6 || ip.is_ipv4() => Some(ip),
+            HostValue::Ip(ip) if ipv6 || ip.is_ipv4() => Some(SocketAddr::new(ip, port)),
             _ => None,
         })
-        .min_by_key(IpAddr::is_ipv6);
-    if let Some(ip) = static_address {
-        return Ok(SocketAddr::new(ip, port));
+        .collect();
+    if !static_addrs.is_empty() {
+        static_addrs.sort_by_key(SocketAddr::is_ipv6);
+        return Ok(static_addrs);
     }
 
     if options.bootstrap.servers.is_empty() {
         // A resolver constructed without bootstrap servers can still use OS resolution.
-        return tokio::net::lookup_host((host, port))
-            .await?
-            .next()
-            .ok_or_else(|| DnsError::ResolveFailed(format!("no bootstrap addresses for {host}")));
+        return Ok(tokio::net::lookup_host((host, port)).await?.collect());
     }
 
-    // Prefer IPv4 while populating the IPv6 cache concurrently when IPv6 is enabled.
+    // Start the AAAA lookup alongside A and give it a bounded window to finish after A.
     let ipv6_lookup = ipv6.then(|| {
         let host = host.to_owned();
         let options = options.clone();
         tokio::spawn(async move { bootstrap_lookup(&host, RecordType::AAAA, &options).await })
     });
-    let ipv4_error = match bootstrap_lookup(host, RecordType::A, options).await {
-        Ok(ip) => return Ok(SocketAddr::new(ip, port)),
-        Err(error) => error,
-    };
-    if let Some(lookup) = ipv6_lookup
-        && let Ok(Ok(Ok(ip))) = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await
+    let ipv4 = bootstrap_lookup(host, RecordType::A, options).await;
+    let ips = if let Some(lookup) = ipv6_lookup
+        && let Ok(Ok(Ok(ipv6))) = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await
     {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    Err(ipv4_error)
+        let mut ips = ipv4.unwrap_or_default();
+        ips.extend(ipv6);
+        ips
+    } else {
+        ipv4?
+    };
+    Ok(ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
 }
 
 async fn bootstrap_lookup(
     host: &str,
     record_type: RecordType,
     options: &UpstreamOptions,
-) -> Result<IpAddr, DnsError> {
+) -> Result<Vec<IpAddr>, DnsError> {
     let request = build_query_message(host, record_type)?;
     let query = &request.queries[0];
     let wire = request
@@ -1134,18 +1153,21 @@ async fn bootstrap_lookup(
                     let server = server.clone();
                     let wire = wire.clone();
                     let options = options.clone();
-                    set.spawn(
-                        async move { exchange_upstream_at(&server, &wire, &options, addr).await },
-                    );
+                    set.spawn(async move {
+                        exchange_upstream_at(&server, &wire, &options, addr.as_slice()).await
+                    });
                 }
                 first_upstream_answer(set).await
             }
         })
         .await?;
     let (ips, _) = extract_ips_and_ttl(&response, record_type);
-    ips.first().copied().ok_or_else(|| {
-        DnsError::ResolveFailed(format!("no bootstrap {record_type} address for {host}"))
-    })
+    if ips.is_empty() {
+        return Err(DnsError::ResolveFailed(format!(
+            "no bootstrap {record_type} address for {host}"
+        )));
+    }
+    Ok(ips)
 }
 
 #[derive(Debug)]
@@ -1158,7 +1180,7 @@ struct BootstrapResolver {
 #[derive(Clone)]
 struct UpstreamOptions {
     timeout: Duration,
-    dial: DialOptions,
+    dialer: Dialer,
     tls: TlsClientOptions,
     bootstrap: Arc<BootstrapResolver>,
     hosts: Arc<HostsTable>,
@@ -1167,10 +1189,10 @@ struct UpstreamOptions {
 }
 
 struct UpstreamDial<'a> {
-    addr: Option<SocketAddr>,
+    addrs: &'a [SocketAddr],
     host: &'a str,
     port: u16,
-    options: &'a DialOptions,
+    dialer: &'a Dialer,
     route: Option<(&'a dyn UpstreamRouter, &'a str)>,
 }
 
@@ -1178,27 +1200,33 @@ impl UpstreamDial<'_> {
     async fn connect(&self) -> Result<Box<dyn DnsStream>, DnsError> {
         if let Some((router, name)) = self.route {
             return router
-                .connect(name, self.host, self.port, self.addr.map(|addr| addr.ip()))
+                .connect(
+                    name,
+                    self.host,
+                    self.port,
+                    self.addrs.first().map(SocketAddr::ip),
+                )
                 .await
                 .map_err(|error| DnsError::ResolveFailed(error.to_string()));
         }
-        let socket = Dialer::new(self.options.clone())
-            .dial_tcp(self.resolved_addr()?, None)
+        let socket = self
+            .dialer
+            .dial_tcp_dual_stack(self.addrs, None)
             .await
             .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
         Ok(Box::new(socket))
     }
 
     fn resolved_addr(&self) -> Result<SocketAddr, DnsError> {
-        self.addr.ok_or_else(|| {
+        self.addrs.first().copied().ok_or_else(|| {
             DnsError::ResolveFailed(format!("unresolved DNS endpoint {}", self.label()))
         })
     }
 
     fn label(&self) -> String {
-        self.addr.map_or_else(
+        self.addrs.first().map_or_else(
             || format!("{}:{}", self.host, self.port),
-            |addr| addr.to_string(),
+            ToString::to_string,
         )
     }
 }
@@ -1209,7 +1237,7 @@ async fn exchange_upstream(
     options: &UpstreamOptions,
 ) -> Result<Message, DnsError> {
     if server.protocol == NameServerProtocol::System {
-        return exchange_upstream_at(server, query, options, None).await;
+        return exchange_upstream_at(server, query, options, &[]).await;
     }
 
     let route = options.router.as_deref().zip(server.tag.as_deref());
@@ -1218,30 +1246,29 @@ async fn exchange_upstream(
             server.protocol,
             NameServerProtocol::Tcp | NameServerProtocol::Tls | NameServerProtocol::Https
         );
-    let addr = if defer_hostname {
-        server.socket_addr()
-    } else {
-        Some(resolve_bootstrap_addr(&server.host, server.port, options).await?)
-    };
-    exchange_upstream_at(server, query, options, addr).await
+    if defer_hostname {
+        return exchange_upstream_at(server, query, options, server.socket_addr().as_slice()).await;
+    }
+    let addrs = resolve_bootstrap_addrs(&server.host, server.port, options).await?;
+    exchange_upstream_at(server, query, options, &addrs).await
 }
 
 async fn exchange_upstream_at(
     server: &NameServer,
     query: &[u8],
     options: &UpstreamOptions,
-    addr: Option<SocketAddr>,
+    addrs: &[SocketAddr],
 ) -> Result<Message, DnsError> {
     let timeout = options.timeout;
     if server.protocol == NameServerProtocol::System {
-        return exchange_system(&options.system_dns, query, timeout, &options.dial).await;
+        return exchange_system(&options.system_dns, query, timeout, &options.dialer).await;
     }
 
     let upstream = UpstreamDial {
-        addr,
+        addrs,
         host: &server.host,
         port: server.port,
-        options: &options.dial,
+        dialer: &options.dialer,
         route: options.router.as_deref().zip(server.tag.as_deref()),
     };
 
@@ -1263,20 +1290,20 @@ async fn exchange_system(
     system: &SystemDns,
     query: &[u8],
     timeout: Duration,
-    dial_options: &DialOptions,
+    dialer: &Dialer,
 ) -> Result<Message, DnsError> {
     let servers = system.servers().await?;
     let query: Arc<[u8]> = query.into();
     let mut pending = JoinSet::new();
     for &addr in servers.iter() {
         let query = query.clone();
-        let options = dial_options.clone();
+        let dialer = dialer.clone();
         pending.spawn(async move {
             let upstream = UpstreamDial {
-                addr: Some(addr),
+                addrs: std::slice::from_ref(&addr),
                 host: "",
                 port: addr.port(),
-                options: &options,
+                dialer: &dialer,
                 route: None,
             };
             exchange_udp(&upstream, &query, timeout).await
