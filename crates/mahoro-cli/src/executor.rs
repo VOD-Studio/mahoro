@@ -11,7 +11,7 @@ use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_inbound::http::handle_http_conn;
 use mahoro_inbound::mixed::handle_mixed_conn;
-use mahoro_inbound::socks::{handle_socks_conn, serve_socks_udp};
+use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_conn};
 use mahoro_net::auth::AuthStore;
 use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
@@ -206,26 +206,35 @@ impl BoundListener {
         }
     }
 
-    fn spawn(self, key: ListenerKey, live: watch::Receiver<Arc<Live>>) -> JoinHandle<()> {
+    fn spawn(
+        self,
+        key: ListenerKey,
+        live: watch::Receiver<Arc<Live>>,
+        udp_sessions: &SocksUdpSessions,
+    ) -> JoinHandle<()> {
         match self {
             Self::Tcp(listener) => listener_task(listener, key.address, live),
-            Self::Udp(socket) => tokio::spawn(async move {
-                let result = serve_socks_udp(socket, |peer| {
-                    let live = live.borrow();
-                    let kind = *live.addresses.get(&key.address)?;
-                    // The standard mixed port shares the SOCKS UDP inbound name.
-                    (kind.serves_udp() && live.accepts(peer.ip())).then(|| {
-                        (
-                            Inbound::Socks.name().to_string(),
-                            live.running.tunnel.clone(),
-                        )
-                    })
+            Self::Udp(socket) => {
+                let udp_sessions = udp_sessions.clone();
+                tokio::spawn(async move {
+                    let result = udp_sessions
+                        .serve(socket, |peer| {
+                            let live = live.borrow();
+                            let kind = *live.addresses.get(&key.address)?;
+                            // The standard mixed port shares the SOCKS UDP inbound name.
+                            (kind.serves_udp() && live.accepts(peer.ip())).then(|| {
+                                (
+                                    Inbound::Socks.name().to_string(),
+                                    live.running.tunnel.clone(),
+                                )
+                            })
+                        })
+                        .await;
+                    if let Err(error) = result {
+                        eprintln!("listener {key}: {error}");
+                    }
                 })
-                .await;
-                if let Err(error) = result {
-                    eprintln!("listener {key}: {error}");
-                }
-            }),
+            }
         }
     }
 }
@@ -287,6 +296,7 @@ type ListenerTasks = BTreeMap<ListenerKey, JoinHandle<()>>;
 pub struct Executor {
     live: watch::Sender<Arc<Live>>,
     listeners: Arc<Mutex<ListenerTasks>>,
+    udp_sessions: SocksUdpSessions,
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
@@ -311,14 +321,16 @@ impl Executor {
                 BoundListener::bind(key).map_err(|err| format!("listen {key}: {err}"))?;
             pending.push((key, listener));
         }
+        let udp_sessions = SocksUdpSessions::default();
         let listeners = pending
             .into_iter()
-            .map(|(key, listener)| (key, listener.spawn(key, rx.clone())))
+            .map(|(key, listener)| (key, listener.spawn(key, rx.clone(), &udp_sessions)))
             .collect();
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         Ok(Self {
             live: sender,
             listeners: Arc::new(Mutex::new(listeners)),
+            udp_sessions,
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
@@ -451,7 +463,10 @@ impl Executor {
                         let listener = BoundListener::bind(old).map_err(|rollback| {
                             format!("listen {key}: {error}; restore {old}: {rollback}")
                         })?;
-                        tasks.insert(old, listener.spawn(old, self.live.subscribe()));
+                        tasks.insert(
+                            old,
+                            listener.spawn(old, self.live.subscribe(), &self.udp_sessions),
+                        );
                     }
                     return Err(format!("listen {key}: {error}"));
                 }
@@ -478,7 +493,10 @@ impl Executor {
             }
         }
         for (key, listener) in pending {
-            tasks.insert(key, listener.spawn(key, self.live.subscribe()));
+            tasks.insert(
+                key,
+                listener.spawn(key, self.live.subscribe(), &self.udp_sessions),
+            );
         }
         Ok(())
     }

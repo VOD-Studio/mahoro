@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
@@ -15,8 +15,7 @@ use mahoro_transport::socks4;
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, oneshot};
 
 /// Handles a single accepted SOCKS5 connection.
 pub async fn handle_socks5_conn<IO>(
@@ -103,86 +102,120 @@ fn socks_addr_to_metadata(
     }
 }
 
-/// Receives SOCKS5 datagrams and runs one outbound session per client UDP source.
+type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
+
+#[derive(Clone)]
+struct SocksUdpReply {
+    peer: SocketAddr,
+    listener: mpsc::Sender<UdpResponse>,
+}
+
+/// The source NAT table shared by a daemon's SOCKS5 UDP listeners.
+#[derive(Clone, Default)]
+pub struct SocksUdpSessions {
+    senders: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<UdpPacket<SocksUdpReply>>>>>,
+}
+
+impl SocksUdpSessions {
+    pub async fn serve(
+        self,
+        socket: UdpSocket,
+        inbound: impl Fn(SocketAddr) -> Option<(String, Arc<Tunnel>)>,
+    ) -> io::Result<()> {
+        let local = socket.local_addr()?;
+        let mut buffer = vec![0; u16::MAX as usize];
+        let (replies, mut outgoing) = mpsc::channel::<UdpResponse>(128);
+
+        loop {
+            let (size, peer) = tokio::select! {
+                packet = socket.recv_from(&mut buffer) => packet?,
+                Some((peer, payload, result)) = outgoing.recv() => {
+                    let _ = result.send(socket.send_to(&payload, peer).await.map(|_| ()));
+                    continue;
+                }
+            };
+            let Some((name, tunnel)) = inbound(peer) else {
+                continue;
+            };
+            let Ok((target, data)) = socks5::decode_udp_packet(&buffer[..size]) else {
+                continue;
+            };
+            if target.port() == 0 {
+                continue;
+            }
+            let source = match peer.ip().to_canonical() {
+                IpAddr::V4(ip) => SocketAddr::new(ip.into(), peer.port()),
+                IpAddr::V6(_) => peer,
+            };
+            let packet = UdpPacket {
+                target,
+                payload: data.to_vec(),
+                reply: SocksUdpReply {
+                    peer,
+                    listener: replies.clone(),
+                },
+            };
+            let mut senders = self.senders.lock().expect("SOCKS UDP sessions");
+            let packet = if let Some(sender) = senders.get(&source) {
+                match sender.try_send(packet) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                    Err(mpsc::error::TrySendError::Closed(packet)) => packet,
+                }
+            } else {
+                packet
+            };
+            let mut metadata = socks_addr_to_metadata(
+                &packet.target,
+                InboundType::Socks5,
+                source,
+                local,
+                &name,
+                String::new(),
+            );
+            metadata.network = Network::Udp;
+            let (sender, packets) = mpsc::channel(128);
+            senders.insert(source, sender);
+            drop(senders);
+
+            let sessions = Arc::downgrade(&self.senders);
+            tokio::spawn(async move {
+                let _ = tunnel
+                    .handle_udp(
+                        metadata,
+                        packet,
+                        packets,
+                        |reply_to, origin, payload| async move {
+                            let reply = socks5::encode_udp_packet(
+                                &SocksAddr::from_socket_addr(origin),
+                                &payload,
+                            )?;
+                            let (result, sent) = oneshot::channel();
+                            reply_to
+                                .listener
+                                .send((reply_to.peer, reply, result))
+                                .await
+                                .map_err(io::Error::other)?;
+                            sent.await.map_err(io::Error::other)?
+                        },
+                    )
+                    .await;
+                if let Some(sessions) = sessions.upgrade() {
+                    let mut senders = sessions.lock().expect("SOCKS UDP sessions");
+                    if senders.get(&source).is_some_and(mpsc::Sender::is_closed) {
+                        senders.remove(&source);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Serves a standalone SOCKS5 UDP listener.
 pub async fn serve_socks_udp(
     socket: UdpSocket,
     inbound: impl Fn(SocketAddr) -> Option<(String, Arc<Tunnel>)>,
 ) -> io::Result<()> {
-    let local = socket.local_addr()?;
-    let mut buffer = vec![0; u16::MAX as usize];
-    let mut sessions: HashMap<SocketAddr, mpsc::Sender<UdpPacket>> = HashMap::new();
-    let mut relays = JoinSet::new();
-    let (replies, mut outgoing) = mpsc::channel::<(SocketAddr, Vec<u8>)>(128);
-
-    loop {
-        let (size, peer) = tokio::select! {
-            packet = socket.recv_from(&mut buffer) => packet?,
-            result = relays.join_next(), if !relays.is_empty() => {
-                if let Some(Ok(peer)) = result
-                    && sessions.get(&peer).is_some_and(mpsc::Sender::is_closed)
-                {
-                    sessions.remove(&peer);
-                }
-                continue;
-            }
-            Some((peer, payload)) = outgoing.recv() => {
-                let _ = socket.send_to(&payload, peer).await;
-                continue;
-            }
-        };
-        let Some((name, tunnel)) = inbound(peer) else {
-            continue;
-        };
-        let Ok((target, data)) = socks5::decode_udp_packet(&buffer[..size]) else {
-            continue;
-        };
-        if target.port() == 0 {
-            continue;
-        }
-        let packet = UdpPacket {
-            target,
-            payload: data.to_vec(),
-        };
-        let packet = if let Some(sender) = sessions.get(&peer) {
-            match sender.try_send(packet) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
-                Err(mpsc::error::TrySendError::Closed(packet)) => packet,
-            }
-        } else {
-            packet
-        };
-        let mut metadata = socks_addr_to_metadata(
-            &packet.target,
-            InboundType::Socks5,
-            peer,
-            local,
-            &name,
-            String::new(),
-        );
-        metadata.network = Network::Udp;
-        let (sender, packets) = mpsc::channel(128);
-        sessions.insert(peer, sender);
-        let replies = replies.clone();
-        relays.spawn(async move {
-            let _ = tunnel
-                .handle_udp(metadata, packet, packets, move |source, payload| {
-                    let replies = replies.clone();
-                    async move {
-                        let reply = socks5::encode_udp_packet(
-                            &SocksAddr::from_socket_addr(source),
-                            &payload,
-                        )?;
-                        replies
-                            .send((peer, reply))
-                            .await
-                            .map_err(io::Error::other)?;
-                        Ok(())
-                    }
-                })
-                .await;
-            peer
-        });
-    }
+    SocksUdpSessions::default().serve(socket, inbound).await
 }
 
 /// Standalone SOCKS4/5 proxy listener (`socks-port:`).

@@ -19,12 +19,13 @@ use crate::tunnel::Tunnel;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub struct UdpPacket {
+pub struct UdpPacket<R> {
     pub target: SocksAddr,
     pub payload: Vec<u8>,
+    pub reply: R,
 }
 
-// A listener can be retired while the relay is still active.
+// Dropping the relay must also unregister its tracker.
 struct UdpTracker(Arc<ConnectionTracker>);
 
 impl Drop for UdpTracker {
@@ -75,12 +76,12 @@ impl Tunnel {
     }
 
     /// Routes the first datagram and uses the selected outbound for the rest of the session.
-    pub async fn handle_udp<F: Future<Output = io::Result<()>> + Send>(
+    pub async fn handle_udp<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
         &self,
         mut metadata: Metadata,
-        first: UdpPacket,
-        mut packets: mpsc::Receiver<UdpPacket>,
-        write_back: impl Fn(SocketAddr, Vec<u8>) -> F + Send,
+        first: UdpPacket<R>,
+        mut packets: mpsc::Receiver<UdpPacket<R>>,
+        write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
         if metadata.dst_ip.is_some_and(|ip| {
             self.resolver().is_fakeip(ip) && self.resolver().lookup_fakeip_host(ip).is_none()
@@ -127,10 +128,13 @@ impl Tunnel {
         let socket = outbound.socket;
         let restored_ips = Mutex::new(HashMap::new());
         let activity = Notify::new();
+        let reply = Mutex::new(first.reply.clone());
         let upload = async {
             let mut destinations = HashMap::from([(first.target.clone(), destination)]);
             let mut next = Some(first);
             while let Some(packet) = next.take() {
+                // A reused session sends replies through the last processed ingress.
+                *reply.lock().expect("UDP reply target") = packet.reply;
                 let addr = match destinations.get(&packet.target).copied() {
                     Some(addr) => Some(addr),
                     None => self.resolve_udp_packet(&packet.target).await.ok(),
@@ -175,7 +179,9 @@ impl Tunnel {
                     .copied()
                     .unwrap_or(from.ip());
                 tracker.0.record_download(size as i64);
+                let reply = reply.lock().expect("UDP reply target").clone();
                 write_back(
+                    reply,
                     SocketAddr::new(source_ip, from.port()),
                     buffer[..size].to_vec(),
                 )

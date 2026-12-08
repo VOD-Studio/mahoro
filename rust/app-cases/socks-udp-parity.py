@@ -241,6 +241,63 @@ rules:
     print(f"{binary}: SOCKS5 UDP parity assertions passed")
 
 
+def verify_shared_session(binary, primary, alternate):
+    ctl, socks, mixed, replacement = free_ports(4)
+    config = f"""
+socks-port: {socks}
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+rules:
+  - IN-PORT,{mixed},REJECT
+  - IN-PORT,{replacement},REJECT
+  - MATCH,DIRECT
+"""
+    with daemon(binary, config, ctl, mixed), ExitStack() as stack:
+        client = start_client(stack)
+        first, second = target(LOOPBACK, primary), target(LOOPBACK, alternate)
+        source = exchange(client, socks, first, b"first")
+        entry = connection(ctl, client)
+        assert entry["metadata"]["inboundPort"] == str(socks)
+        delayed = start_client(stack)
+        delayed_target = target(*delayed.getsockname())
+        client.sendto(b"\0\0\0" + delayed_target + b"pending", (LOOPBACK, socks))
+        data, relay = delayed.recvfrom(65535)
+        assert data == b"pending" and relay == (LOOPBACK, source)
+        assert exchange(client, mixed, second, b"mixed") == source
+        delayed.sendto(struct.pack("!H", source) + data, relay)
+        assert client.recvfrom(65535) == (
+            b"\0\0\0" + delayed_target + struct.pack("!H", source) + data,
+            (LOOPBACK, mixed),
+        )
+        assert exchange(client, socks, first, b"socks") == source
+
+        retiring = start_client(stack)
+        retiring.sendto(b"\0\0\0" + delayed_target + b"retiring", (LOOPBACK, socks))
+        data, relay = delayed.recvfrom(65535)
+        assert data == b"retiring"
+        connection(ctl, retiring)
+        assert request(ctl, "PATCH", "/configs", {"socks-port": replacement})[0] == 204
+        delayed.sendto(data, relay)
+        connection(ctl, retiring, wanted=False)
+        assert exchange(client, replacement, second, b"replacement") == source
+        assert request(ctl, "PUT", "/configs", {"payload": config.replace(
+            "  - MATCH,DIRECT", "  - MATCH,REJECT",
+        )})[0] == 204
+        assert exchange(client, mixed, first, b"reload") == source
+
+        latest = connection(ctl, client)
+        assert latest["id"] == entry["id"] and latest["metadata"] == entry["metadata"]
+        assert latest["chains"] == ["DIRECT"]
+        assert (latest["upload"], latest["download"]) == (39, 51), latest
+        assert request(ctl, "DELETE", "/connections/" + entry["id"])[0] == 204
+        connection(ctl, client, wanted=False)
+        time.sleep(0.05)
+        client.settimeout(0.2)
+        no_reply(client, mixed, b"\0\0\0" + first + b"reject-after-close")
+    print(f"{binary}: SOCKS5 UDP shared session parity assertions passed")
+
+
 @contextmanager
 def socks_relay():
     relay = socketserver.UDPServer((LOOPBACK, 0), RelayEcho)
@@ -511,6 +568,7 @@ def main():
             if binary:
                 path = str(Path(binary).resolve())
                 verify(path, primary, alternate, ipv6)
+                verify_shared_session(path, primary, alternate)
                 verify_outbound(path, primary, alternate)
                 verify_groups(path, primary, alternate)
                 verify_provider(path, primary)

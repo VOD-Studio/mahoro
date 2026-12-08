@@ -27,6 +27,7 @@
 
 - `socks-port` 和 `mixed-port` 同时监听 TCP 和 UDP。UDP ASSOCIATE 保持 TCP 控制流，数据报按客户端 UDP 源地址复用出站 socket。两种端口的 UDP 连接都报告 `DEFAULT-SOCKS`。
 - [实机对照](app-cases/socks-udp-parity.py) 验证鉴权握手、IPv4/IPv6、Hosts 域名、多目标复用、空数据报、非法头丢弃、规则拒绝、跳过仅支持 TCP 的代理、配置重绑，以及 `/connections` 的字节计数和关闭。参考 mihomo、独立 Rust 二进制和 Front Door 均通过，Front Door 实机回退日志为空。
+- 从同一客户端 UDP 地址切换 SOCKS 与 Mixed 入口时，继续使用原来的出站端口、规则和连接 ID。包括迟到响应在内的回包从最近处理过数据报的入口发出。实机还覆盖了端口重绑、配置重载、回包入口已关闭时清理会话，以及控制面关闭后按新规则重新选路。
 - 静态 `type: socks5` 节点的 `udp: true` 接通出站转发。实机覆盖用户名密码鉴权、上游返回未指定的中继 IP、数据报封装、多目标复用、代理链字段和计数，以及上游 TCP 控制连接关闭后注销 UDP 会话。
 - UDP 会话接通 Selector、URLTest、Fallback、LoadBalance 和 GLOBAL。实机覆盖嵌套组、健康节点轮询、`disable-udp`、连接快照链路和运行时切换 Selector。已建立的会话沿用原节点。LoadBalance 的一致性哈希、粘性会话和无健康节点时的选路仍待对齐。
 - 规则可通过 `use:` 选择 provider 的 SOCKS5 UDP 节点。文件原子替换后，新会话使用刷新后的节点，既有会话继续使用原中继。实机核对了新旧 UDP 流量及 `providerChains`。
@@ -90,7 +91,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步推进跨入站的会话复用和 FakeIP 数据报回写。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 下一步接通 `dns.listen`，用真实 DNS 请求验证 FakeIP 分配、转发和数据报回写。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
