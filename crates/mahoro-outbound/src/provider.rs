@@ -80,6 +80,13 @@ impl NameFilters {
             .any(|regex| regex.is_match(name).unwrap_or(false))
     }
 
+    pub(crate) fn match_count(&self, name: &str) -> usize {
+        self.0
+            .iter()
+            .filter(|regex| regex.is_match(name).unwrap_or(false))
+            .count()
+    }
+
     /// Returns the first match for each name, preserving filter order first and source order second.
     pub fn ordered_indices(&self, names: &[&str]) -> Vec<usize> {
         let mut seen = HashSet::new();

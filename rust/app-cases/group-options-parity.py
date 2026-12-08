@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Compare weakly typed proxy-group options, controller views, and live routing."""
+
+import argparse
+from pathlib import Path
+import runpy
+import socketserver
+import tempfile
+
+
+ctl = runpy.run_path(str(Path(__file__).with_name("proxy-provider-parity.py")))
+LOOPBACK = ctl["LOOPBACK"]
+
+
+class Echo(socketserver.StreamRequestHandler):
+    def handle(self):
+        assert self.rfile.read(4) == b"ping"
+        self.wfile.write(b"pong")
+        self.rfile.read()
+
+
+def exercise(binary, target, env=None):
+    control, mixed = ctl["free_ports"](2)
+    config = f"""
+mixed-port: {mixed}
+log-level: warning
+find-process-mode: off
+profile: {{store-selected: true}}
+proxies:
+  - {{name: "101", type: direct}}
+  - {{name: local, type: direct}}
+proxy-providers:
+  "202":
+    type: inline
+    payload: [{{name: numeric-provider, type: direct}}]
+  alphabetic:
+    type: inline
+    payload: [{{name: named-provider, type: direct}}]
+proxy-groups:
+  - name: Included
+    type: select
+    include-all-proxies: 1
+    filter: "^local$`loc"
+    HIDDEN: -1
+    icon: 17
+    disable-udp: 1
+    interface-name: unused-interface
+    dialer-proxy: unused-proxy
+    routing-mark: 1234
+    udp-over-tcp: true
+  - {{name: NumericMember, type: select, proxies: [101]}}
+  - {{name: NumericProvider, type: select, proxies: null, use: [202]}}
+  - {{name: AllProviders, type: select, include-all-providers: -1}}
+  - {{name: All, type: select, include-all: 1}}
+  - {{name: Empty, type: select, use: [202], filter: absent, empty-fallback: 101}}
+  - {{name: Defaulted, type: select, proxies: [local, "101"], default-selected: 101}}
+  - {{name: DefaultMissing, type: select, proxies: [local, "101"], default-selected: 999}}
+rules: ["MATCH,Included"]
+"""
+
+    def request(method, path, body=None):
+        return ctl["request"](control, method, path, body)
+
+    def view(name):
+        status, _, body = request("GET", f"/proxies/{name}")
+        assert status == 200, (name, status, body)
+        return body
+
+    with ctl["daemon"](binary, config, control, mixed, env=env):
+        included = view("Included")
+        for key, expected in {
+            "all": ["local", "local"],
+            "now": "local",
+            "hidden": True,
+            "icon": "17",
+            "udp": False,
+            "interface": "",
+            "dialer-proxy": "",
+            "routing-mark": 0,
+            "uot": False,
+        }.items():
+            assert included[key] == expected, (key, included)
+        assert view("NumericMember")["all"] == ["101"]
+        assert view("NumericProvider")["all"] == ["numeric-provider"]
+        assert view("AllProviders")["all"] == ["numeric-provider", "named-provider"]
+        assert view("All")["all"] == ["101", "local", "numeric-provider", "named-provider"]
+        empty = view("Empty")
+        assert (empty["emptyFallback"], empty["all"], empty["now"]) == ("101", ["101"], "101"), empty
+        assert view("Defaulted")["now"] == "101"
+        assert view("DefaultMissing")["now"] == "local"
+
+        for old, new, diagnostic in (
+            ("HIDDEN: -1", 'HIDDEN: "true"', None),
+            ("include-all-proxies: 1", "include-all-proxies: []", None),
+            ("proxies: null, use: [202]", "proxies: DIRECT, use: [202]", None),
+            ("type: select, proxies: [101]", "type: Select, proxies: [101]", "unsupported type"),
+            ("type: select, proxies: [101]", "type: relay, proxies: [101]", "relay type was removed"),
+        ):
+            payload = config.replace(old, new, 1)
+            status, _, body = request("PUT", "/configs", {"payload": payload})
+            assert status == 400, (old, new, status, body)
+            if diagnostic:
+                assert diagnostic in body["message"], (diagnostic, body)
+
+        with ctl["proxy_client"](mixed, target, "socks5") as stream:
+            stream.sendall(b"ping")
+            with stream.makefile("rb") as data:
+                assert data.read(4) == b"pong"
+            connections = request("GET", "/connections")[2]["connections"]
+            port = str(stream.getsockname()[1])
+            tracked = next(conn for conn in connections if conn["metadata"]["sourcePort"] == port)
+            assert tracked["chains"] == ["local", "Included"], tracked
+
+        assert request("PUT", "/proxies/Defaulted", {"name": "local"})[0] == 204
+        assert request("PUT", "/configs", {"payload": config})[0] == 204
+        assert view("Defaulted")["now"] == "local"
+    print(f"{binary}: weak group options, include ordering, metadata, reload errors and routing passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door")
+    args = parser.parse_args()
+    server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)
+    with ctl["serving"](server) as target:
+        exercise(args.original, target)
+        exercise(args.build, target)
+        if args.front_door:
+            with tempfile.TemporaryDirectory(prefix="mahoro-group-options-") as directory:
+                fallback = Path(directory, "fallback.jsonl")
+                exercise(args.front_door, target, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+
+
+if __name__ == "__main__":
+    main()
