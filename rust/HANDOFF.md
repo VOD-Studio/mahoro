@@ -1,12 +1,13 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。已接通三种传统 Shadowsocks AEAD 和三种 Shadowsocks 2022 方法的 TCP/UDP 出站。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **46 / 187**。已接通三种传统 Shadowsocks AEAD 和三种 Shadowsocks 2022 方法的 TCP/UDP 出站，以及 UDP-over-TCP v1/v2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## Shadowsocks
 
 - AES-128-GCM、AES-256-GCM 和 ChaCha20-IETF-Poly1305 已接通原生 UDP 出站。[实机对照](app-cases/shadowsocks-udp-parity.py) 使用 mihomo 加密中继验证 IPv4、IPv6、多目标复用、Hosts、空数据报、连接计数与关闭，以及通过 SOCKS5 `dialer-proxy` 转发。
 - Shadowsocks 2022 UDP 实机覆盖 AES-128-GCM、AES-256-GCM 和 ChaCha20-Poly1305、AES 多用户身份头和 SOCKS5 上游，连同传统 AEAD 共 **10/10**。单元测试覆盖重放窗口、认证失败、时间戳、客户端会话 ID 和服务端会话轮换。
 - Shadowsocks 2022 TCP 的 [实机对照](app-cases/shadowsocks-tcp-parity.py) **6/6**。验证了三种方法、AES 多用户身份头、服务端先发数据、跨帧转发、TCP 半关闭和 SOCKS5 上游。单元测试验证响应中的请求盐绑定。扩展加密方法仍待迁移。
+- UDP-over-TCP 实机 **4/4**，覆盖传统 AEAD 和 Shadowsocks 2022 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 实机合计 **14/14**。
 
 ## SOCKS5 UDP
 
@@ -75,7 +76,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步接入 Shadowsocks UDP-over-TCP，随后推进其他 UDP 协议、跨入站的会话复用和 FakeIP 数据报回写。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 下一步接入 Trojan UDP 出站，随后推进其他 UDP 协议、跨入站的会话复用和 FakeIP 数据报回写。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

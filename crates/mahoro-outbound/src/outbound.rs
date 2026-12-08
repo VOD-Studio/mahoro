@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
-use mahoro_common::structure::DynValue;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
@@ -19,6 +19,7 @@ use mahoro_transport::socks5::{
     encode_udp_packet,
 };
 use mahoro_transport::trojan::{self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN};
+use mahoro_transport::uot::{UotClient, UotVersion};
 use mahoro_transport::vless::{CMD_TCP as VLESS_CMD_TCP, VlessAddons, VlessStream};
 use mahoro_transport::vmess::{CMD_TCP as VMESS_CMD_TCP, VmessSecurity, VmessStream};
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
@@ -703,8 +704,15 @@ pub struct ShadowsocksAdapter {
     master_key: Vec<u8>,
     identity_keys: Vec<Vec<u8>>,
     udp: bool,
-    udp_over_tcp: bool,
+    udp_transport: ShadowsocksUdpTransport,
     delays: DelayStore,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShadowsocksUdpTransport {
+    Datagram,
+    Stream(UotVersion),
+    Kcp,
 }
 
 impl ShadowsocksAdapter {
@@ -745,9 +753,28 @@ impl ShadowsocksAdapter {
             master_key,
             identity_keys,
             udp,
-            udp_over_tcp: false,
+            udp_transport: ShadowsocksUdpTransport::Datagram,
             delays: DelayStore::new(),
         })
+    }
+
+    async fn connect_stream(
+        &self,
+        target: &SocksAddr,
+        ctx: &DialContext,
+    ) -> io::Result<BoxedStream> {
+        let tcp =
+            dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
+        let peer = tcp.as_ref().remote_ip();
+        let ss = SsStream::connect(
+            tcp,
+            self.cipher,
+            self.master_key.clone(),
+            &self.identity_keys,
+            target,
+        )
+        .await?;
+        Ok(with_remote_ip(Box::new(ss), peer))
     }
 }
 
@@ -759,6 +786,23 @@ struct ShadowsocksDatagram {
 enum ShadowsocksUdpCipher {
     Legacy { kind: SsCipherKind, key: Vec<u8> },
     Ss2022(Box<Ss2022Udp>),
+}
+
+impl DatagramSocket for UotClient<BoxedStream> {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(UotClient::send_to(self, payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(UotClient::recv_from(self, buffer))
+    }
 }
 
 impl DatagramSocket for ShadowsocksDatagram {
@@ -821,59 +865,60 @@ impl ProxyAdapter for ShadowsocksAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let tcp =
-                dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
-            let peer = tcp.as_ref().remote_ip();
             let target = metadata_to_socks_addr(metadata)?;
-            let ss = SsStream::connect(
-                tcp,
-                self.cipher,
-                self.master_key.clone(),
-                &self.identity_keys,
-                &target,
-            )
-            .await?;
-            Ok(with_remote_ip(Box::new(ss), peer))
+            self.connect_stream(&target, ctx).await
         })
     }
     fn dial_datagram<'a>(
         &'a self,
         _metadata: &'a Metadata,
-        _target: SocketAddr,
+        target: SocketAddr,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            if self.udp_over_tcp {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Shadowsocks UDP-over-TCP is unavailable",
-                ));
-            }
-            let ip = ctx
-                .resolver
-                .resolve_real_ip(&self.server)
-                .await
-                .map_err(io::Error::other)?
-                .ips
-                .into_iter()
-                .next()
-                .ok_or_else(|| io::Error::other("Shadowsocks UDP relay server did not resolve"))?;
-            let relay =
-                DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx).await?;
-            let cipher = if self.cipher.is_ss2022() {
-                ShadowsocksUdpCipher::Ss2022(Box::new(Ss2022Udp::new(
-                    self.cipher,
-                    &self.master_key,
-                    &self.identity_keys,
-                )?))
-            } else {
-                ShadowsocksUdpCipher::Legacy {
-                    kind: self.cipher,
-                    key: self.master_key.clone(),
+            let socket: Box<dyn DatagramSocket> = match self.udp_transport {
+                ShadowsocksUdpTransport::Kcp => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Shadowsocks kcptun is unavailable",
+                    ));
+                }
+                ShadowsocksUdpTransport::Stream(version) => {
+                    let stream = self.connect_stream(&version.destination(), ctx).await?;
+                    Box::new(UotClient::connect(stream, version, target).await?)
+                }
+                ShadowsocksUdpTransport::Datagram => {
+                    let ip = ctx
+                        .resolver
+                        .resolve_real_ip(&self.server)
+                        .await
+                        .map_err(io::Error::other)?
+                        .ips
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            io::Error::other("Shadowsocks UDP relay server did not resolve")
+                        })?;
+                    let relay =
+                        DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx)
+                            .await?;
+                    let cipher = if self.cipher.is_ss2022() {
+                        ShadowsocksUdpCipher::Ss2022(Box::new(Ss2022Udp::new(
+                            self.cipher,
+                            &self.master_key,
+                            &self.identity_keys,
+                        )?))
+                    } else {
+                        ShadowsocksUdpCipher::Legacy {
+                            kind: self.cipher,
+                            key: self.master_key.clone(),
+                        }
+                    };
+                    Box::new(ShadowsocksDatagram { relay, cipher })
                 }
             };
             Ok(TrackedDatagram {
-                socket: Box::new(ShadowsocksDatagram { relay, cipher }),
+                socket,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
@@ -1364,8 +1409,22 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
             let mut adapter = ShadowsocksAdapter::new(name, server, port, &cipher, &password, udp)?;
-            adapter.udp_over_tcp = get_bool(map, "udp-over-tcp", false)
-                || get_str(map, "plugin").as_deref() == Some("kcptun");
+            let version = StructureDecoder::new_weak(map)
+                .get_i64_opt("udp-over-tcp-version")
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default();
+            let version = match version {
+                0 | 1 => UotVersion::Legacy,
+                2 => UotVersion::V2,
+                _ => return Err(format!("unknown udp over tcp protocol version: {version}")),
+            };
+            adapter.udp_transport = if get_str(map, "plugin").as_deref() == Some("kcptun") {
+                ShadowsocksUdpTransport::Kcp
+            } else if get_bool(map, "udp-over-tcp", false) {
+                ShadowsocksUdpTransport::Stream(version)
+            } else {
+                ShadowsocksUdpTransport::Datagram
+            };
             Arc::new(adapter)
         }
         "trojan" => {

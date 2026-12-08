@@ -147,12 +147,91 @@ rules: ["MATCH,Choose"]
             print(f"{binary}: {cipher} ({name}) UDP parity assertions passed", flush=True)
 
 
+def verify_uot(binary, original, primary, alternate, ipv6):
+    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_port, legacy_port, current_port = free_ports(8)
+    legacy = (*LEGACY[0], legacy_port)
+    current = (*SS2022[3], current_port)
+    relay = f"mixed-port: {relay_mixed}\nmode: direct\nlog-level: warning\nlisteners:"
+    relay += listener("legacy", *legacy).replace("udp: true", "udp: false")
+    relay += listener("ss2022", *current).replace("udp: true", "udp: false")
+    config = f"""
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+proxies:
+  - {{name: hop, type: socks5, server: {LOOPBACK}, port: {hop_port}}}
+"""
+    configs = [
+        ("legacy-default", legacy, None, None),
+        ("legacy-v2", legacy, 2, None),
+        ("2022-v1", current, 1, None),
+        ("2022-v2-chained", current, 2, "hop"),
+    ]
+    for name, case, version, dialer in configs:
+        config += proxy(name, *case, dialer=dialer)
+        config += "    udp-over-tcp: true\n"
+        if version is not None:
+            config += f"    udp-over-tcp-version: {version}\n"
+    selectors = ", ".join(name for name, *_ in configs)
+    config += f"""
+proxy-groups:
+  - {{name: Choose, type: select, proxies: [{selectors}]}}
+rules: ["MATCH,Choose"]
+"""
+    with ExitStack() as stack:
+        stack.enter_context(daemon(original, relay, relay_ctl, relay_mixed))
+        hop_config = f"mixed-port: {hop_port}\nmode: direct\nlog-level: warning\n"
+        stack.enter_context(daemon(original, hop_config, hop_ctl, hop_port))
+        stack.enter_context(daemon(binary, config, ctl, mixed))
+        for name, (_, _, port), version, dialer in configs:
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            client = start_client(stack)
+            first = target(LOOPBACK, primary)
+            large = bytes(range(256)) * 31
+            source = exchange(client, mixed, first, large)
+            assert exchange(client, mixed, target(LOOPBACK, alternate), b"") == source
+            assert exchange(client, mixed, first, b"next") == source
+            # The legacy writer includes address and length headers in its byte count.
+            uploaded, downloaded = len(large) + 4, len(large) + 10
+            if version != 2:
+                uploaded += 3 * 9
+            if ipv6 is not None:
+                assert exchange(client, mixed, target("::1", ipv6), b"v6") == source
+                uploaded += 2 + (21 if version != 2 else 0)
+                downloaded += 4
+            entry = connection(ctl, client)
+            assert entry["chains"] == [name, "Choose"], entry
+            assert (entry["upload"], entry["download"]) == (uploaded, downloaded), entry
+            if dialer:
+                inner = [
+                    row for row in snapshot(ctl)["connections"]
+                    if row["metadata"]["type"] == "Inner"
+                ]
+                assert len(inner) == 1 and inner[0]["chains"] == [dialer], inner
+                assert inner[0]["metadata"]["network"] == "tcp", inner
+                assert inner[0]["metadata"]["destinationPort"] == str(port), inner
+                assert inner[0]["upload"] > uploaded, inner
+            assert request(ctl, "DELETE", "/connections/" + entry["id"])[0] == 204
+            connection(ctl, client, wanted=False)
+            if dialer:
+                closed_id = inner[0]["id"]
+                for _ in range(100):
+                    if all(
+                        row["id"] != closed_id for row in snapshot(ctl)["connections"] or []
+                    ):
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("the UDP-over-TCP transport was not closed")
+            print(f"{binary}: {name} UDP-over-TCP parity assertions passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
-    parser.add_argument("--suite", choices=("all", "legacy", "2022"), default="all")
+    parser.add_argument("--suite", choices=("all", "legacy", "2022", "uot"), default="all")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [original]
@@ -170,6 +249,8 @@ def main():
                 verify(binary, original, LEGACY, primary, alternate, ipv6, via_socks=True)
             if args.suite in ("all", "2022"):
                 verify(binary, original, SS2022, primary, alternate, ipv6, via_socks=True)
+            if args.suite in ("all", "uot"):
+                verify_uot(binary, original, primary, alternate, ipv6)
 
 
 if __name__ == "__main__":
