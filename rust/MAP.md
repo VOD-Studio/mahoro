@@ -55,9 +55,9 @@
 | 0 | `common/queue/` | 51 | 80 | 1 (0) | native-rust + app-replay | open |
 | 0 | `common/singledo/` | 57 | 74 | 1 (0) | native-rust + app-replay | open |
 | 0 | `common/singleflight/` | 142 | 49 | 0 (0) | native-rust + app-replay | open |
-| 0 | `common/structure/` | 504 | 25 | 1 (0) | native-rust + app-replay | open |
+| 0 | `common/structure/` | 504 | 25 | 1 (0) | native-rust + app-replay | done (DynValue + StructureDecoder weak coercion) |
 | 0 | `common/utils/` | 445 | 3 | 24 (7) | cgo-unit + wire | open |
-| 0 | `common/yaml/` | 10 | 95 | 2 (0) | native-rust + app-replay | open |
+| 0 | `common/yaml/` | 10 | 95 | 2 (0) | native-rust + app-replay | done (serde-saphyr YAML v3 compat options) |
 | 0 | `component/age/` | 224 | 62 | 9 (2) | cgo-unit + wire | done (wired into front door, 20/20 replay) |
 | 0 | `component/cidr/` | 136 | 59 | 2 (0) | native-rust + app-replay | done (verified vs mihomo MRSv1 wire) |
 | 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | done (Full/Substr/Domain/Regex + MatcherGroup) |

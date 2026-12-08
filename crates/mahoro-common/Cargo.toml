@@ -12,7 +12,10 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.23"
+indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"
 
 [dev-dependencies]
 serde_json = "1"

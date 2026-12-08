@@ -1,0 +1,383 @@
+//! Weak-typed dynamic value and structure decoder mirroring `reference/mihomo/common/structure/`.
+//!
+//! Preserves mihomo's exact coercion rules (`rust/research/yaml-and-structure.md`):
+//! - `int*` accepts `int`, `uint`, `float` (truncated), and `string` (base-0: `0x`/`0o`/`0b`/`0`).
+//! - `uint*` accepts `uint`, `int` (wrapping), `float`, and `string` (base-0).
+//! - `bool` accepts `bool`, `int != 0`, `uint != 0` — rejects `string` and `float`.
+//! - `string` accepts `string`, `int`, `uint`, `float` — rejects `bool`.
+//! - `Vec<u8>` accepts byte sequences or standard Base64 strings.
+//! - `Null` values preserve pre-populated defaults instead of overwriting.
+//! - Optional key replacement (`_` → `-`) + ASCII case-insensitive fallback for `proxy`/`inbound`.
+
+use std::fmt;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+/// Untyped dynamic value produced by YAML/JSON/subscription parsing (`map[string]any` equivalent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DynValue {
+    /// YAML `null` / `~`.
+    Null,
+    /// Boolean scalar.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// Unsigned 64-bit integer.
+    Uint(u64),
+    /// 64-bit float.
+    Float(f64),
+    /// UTF-8 string.
+    String(String),
+    /// Sequence of dynamic values.
+    Seq(Vec<DynValue>),
+    /// Order-preserving string-keyed map.
+    Map(IndexMap<String, DynValue>),
+}
+
+/// Errors produced by [`StructureDecoder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StructureError {
+    /// Required field missing from map.
+    UnsetField(String),
+    /// Type mismatch or failed weak coercion.
+    TypeMismatch {
+        /// Field name.
+        field: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+impl fmt::Display for StructureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsetField(field) => write!(f, "unset field: {field}"),
+            Self::TypeMismatch { field, reason } => {
+                write!(f, "cannot decode field '{field}': {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StructureError {}
+
+/// Weak-typed decoder view over an [`IndexMap<String, DynValue>`] mirroring `structure.Decoder`.
+#[derive(Debug, Clone, Copy)]
+pub struct StructureDecoder<'a> {
+    map: &'a IndexMap<String, DynValue>,
+    weak: bool,
+    replace_underscore: bool,
+}
+
+impl<'a> StructureDecoder<'a> {
+    /// Creates a weak-typed decoder without key replacement (used for `group`, `provider`, `obfs`).
+    #[must_use]
+    pub const fn new_weak(map: &'a IndexMap<String, DynValue>) -> Self {
+        Self {
+            map,
+            weak: true,
+            replace_underscore: false,
+        }
+    }
+
+    /// Creates a weak-typed decoder with `_` → `-` normalization (used for `proxy`, `inbound`).
+    #[must_use]
+    pub const fn new_proxy_or_inbound(map: &'a IndexMap<String, DynValue>) -> Self {
+        Self {
+            map,
+            weak: true,
+            replace_underscore: true,
+        }
+    }
+
+    /// Looks up `key`: exact match first, then optional `_`→`-` + ASCII case-insensitive fallback.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&'a DynValue> {
+        if let Some(v) = self.map.get(key) {
+            return Some(v);
+        }
+        let target = if self.replace_underscore {
+            key.replace('_', "-")
+        } else {
+            key.to_owned()
+        };
+        for (k, v) in self.map {
+            let norm = if self.replace_underscore {
+                k.replace('_', "-")
+            } else {
+                k.clone()
+            };
+            if norm.eq_ignore_ascii_case(&target) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Decodes an optional `i64` (`None` or `Null` returns `Ok(None)` so caller keeps default).
+    pub fn get_i64_opt(&self, key: &str) -> Result<Option<i64>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        if matches!(val, DynValue::Null) {
+            return Ok(None);
+        }
+        decode_i64(key, val, self.weak).map(Some)
+    }
+
+    /// Decodes a required `i64`.
+    pub fn get_i64(&self, key: &str) -> Result<i64, StructureError> {
+        self.get_i64_opt(key)?
+            .ok_or_else(|| StructureError::UnsetField(key.to_owned()))
+    }
+
+    /// Decodes an optional `u64` (`None` or `Null` preserves default).
+    pub fn get_u64_opt(&self, key: &str) -> Result<Option<u64>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        if matches!(val, DynValue::Null) {
+            return Ok(None);
+        }
+        decode_u64(key, val, self.weak).map(Some)
+    }
+
+    /// Decodes a required `u64`.
+    pub fn get_u64(&self, key: &str) -> Result<u64, StructureError> {
+        self.get_u64_opt(key)?
+            .ok_or_else(|| StructureError::UnsetField(key.to_owned()))
+    }
+
+    /// Decodes an optional `bool` (accepts `bool`, `int != 0`, `uint != 0`; rejects `string`/`float`).
+    pub fn get_bool_opt(&self, key: &str) -> Result<Option<bool>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        if matches!(val, DynValue::Null) {
+            return Ok(None);
+        }
+        decode_bool(key, val, self.weak).map(Some)
+    }
+
+    /// Decodes an optional `String` (accepts `string`, `int`, `uint`, `float`; rejects `bool`).
+    pub fn get_string_opt(&self, key: &str) -> Result<Option<String>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        if matches!(val, DynValue::Null) {
+            return Ok(None);
+        }
+        decode_string(key, val, self.weak).map(Some)
+    }
+
+    /// Decodes a required `String`.
+    pub fn get_string(&self, key: &str) -> Result<String, StructureError> {
+        self.get_string_opt(key)?
+            .ok_or_else(|| StructureError::UnsetField(key.to_owned()))
+    }
+
+    /// Decodes `[]byte` from either a byte sequence or a standard Base64 string.
+    pub fn get_bytes_opt(&self, key: &str) -> Result<Option<Vec<u8>>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        match val {
+            DynValue::Null => Ok(None),
+            DynValue::String(s) => {
+                BASE64_STD
+                    .decode(s)
+                    .map(Some)
+                    .map_err(|e| StructureError::TypeMismatch {
+                        field: key.to_owned(),
+                        reason: format!("invalid base64: {e}"),
+                    })
+            }
+            DynValue::Seq(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let n = decode_u64(key, item, self.weak)?;
+                    let b = u8::try_from(n).map_err(|_| StructureError::TypeMismatch {
+                        field: key.to_owned(),
+                        reason: format!("byte out of range: {n}"),
+                    })?;
+                    out.push(b);
+                }
+                Ok(Some(out))
+            }
+            _ => Err(StructureError::TypeMismatch {
+                field: key.to_owned(),
+                reason: "expected base64 string or byte slice".to_owned(),
+            }),
+        }
+    }
+
+    /// Decodes a polymorphic `string` or `[]string` field (used by `hosts`, `nameserver-policy`).
+    pub fn get_string_slice_opt(&self, key: &str) -> Result<Option<Vec<String>>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        match val {
+            DynValue::Null => Ok(None),
+            DynValue::Seq(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if matches!(item, DynValue::Null) && self.weak {
+                        out.push(String::new());
+                    } else {
+                        out.push(decode_string(key, item, self.weak)?);
+                    }
+                }
+                Ok(Some(out))
+            }
+            other => Ok(Some(vec![decode_string(key, other, self.weak)?])),
+        }
+    }
+}
+
+fn decode_i64(field: &str, val: &DynValue, weak: bool) -> Result<i64, StructureError> {
+    match val {
+        DynValue::Int(n) => Ok(*n),
+        DynValue::Uint(n) if weak => Ok(*n as i64),
+        DynValue::Float(f) if weak => Ok(*f as i64),
+        DynValue::String(s) if weak => {
+            parse_go_int(s).ok_or_else(|| StructureError::TypeMismatch {
+                field: field.to_owned(),
+                reason: format!("cannot parse {s:?} as int"),
+            })
+        }
+        _ => Err(StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: "expected integer".to_owned(),
+        }),
+    }
+}
+
+fn decode_u64(field: &str, val: &DynValue, weak: bool) -> Result<u64, StructureError> {
+    match val {
+        DynValue::Uint(n) => Ok(*n),
+        DynValue::Int(n) if *n >= 0 => Ok(*n as u64),
+        DynValue::Int(n) if weak => Ok(*n as u64),
+        DynValue::Float(f) if weak => Ok(*f as u64),
+        DynValue::String(s) if weak => {
+            parse_go_uint(s).ok_or_else(|| StructureError::TypeMismatch {
+                field: field.to_owned(),
+                reason: format!("cannot parse {s:?} as uint"),
+            })
+        }
+        _ => Err(StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: "expected unsigned integer".to_owned(),
+        }),
+    }
+}
+
+fn decode_bool(field: &str, val: &DynValue, weak: bool) -> Result<bool, StructureError> {
+    match val {
+        DynValue::Bool(b) => Ok(*b),
+        DynValue::Int(n) if weak => Ok(*n != 0),
+        DynValue::Uint(n) if weak => Ok(*n != 0),
+        _ => Err(StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: "expected bool (or int in weak mode)".to_owned(),
+        }),
+    }
+}
+
+fn decode_string(field: &str, val: &DynValue, weak: bool) -> Result<String, StructureError> {
+    match val {
+        DynValue::String(s) => Ok(s.clone()),
+        DynValue::Int(n) if weak => Ok(n.to_string()),
+        DynValue::Uint(n) if weak => Ok(n.to_string()),
+        DynValue::Float(f) if weak => Ok(format!("{f:E}")),
+        _ => Err(StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: "expected string".to_owned(),
+        }),
+    }
+}
+
+/// Parses signed integer in Go `strconv.ParseInt(s, 0, 64)` base-0 format (`0x`, `0o`, `0b`, `0`).
+fn parse_go_int(s: &str) -> Option<i64> {
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let mag = parse_go_uint(rest)?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+/// Parses unsigned integer in Go `strconv.ParseUint(s, 0, 64)` base-0 format.
+fn parse_go_uint(s: &str) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        u64::from_str_radix(oct, 8).ok()
+    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).ok()
+    } else if s.len() > 1 && s.starts_with('0') {
+        u64::from_str_radix(&s[1..], 8).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DynValue, StructureDecoder};
+    use crate::yaml;
+    use indexmap::IndexMap;
+
+    #[test]
+    fn weak_coercion_and_key_replacement_match_mihomo() {
+        let raw = r#"
+port: "443"
+hex_val: "0x10"
+oct_val: "010"
+auth_str: 12345
+flag_int: 1
+flag_str: "true"
+bool_val: true
+raw_bytes: "aGVsbG8="
+empty_list: []
+null_field: null
+"#;
+        let map: IndexMap<String, DynValue> = yaml::from_str(raw).unwrap();
+        let dec = StructureDecoder::new_proxy_or_inbound(&map);
+
+        assert_eq!(dec.get_u64("port").unwrap(), 443);
+        assert_eq!(dec.get_i64("hex-val").unwrap(), 16);
+        assert_eq!(dec.get_i64("oct-val").unwrap(), 8);
+        assert_eq!(dec.get_string("auth-str").unwrap(), "12345");
+        assert_eq!(dec.get_bool_opt("flag-int").unwrap(), Some(true));
+        // Mihomo common/structure rejects string -> bool and bool -> string!
+        assert!(dec.get_bool_opt("flag-str").is_err());
+        assert!(dec.get_string_opt("bool-val").is_err());
+        assert_eq!(
+            dec.get_bytes_opt("raw-bytes").unwrap(),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            dec.get_string_slice_opt("empty-list").unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(dec.get_string_opt("null-field").unwrap(), None);
+    }
+}

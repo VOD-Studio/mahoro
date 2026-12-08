@@ -3,6 +3,8 @@
 pub mod constant;
 pub mod metadata;
 pub mod murmur3;
+pub mod structure;
+pub mod yaml;
 
 /// Crate identifier for workspace verification.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
