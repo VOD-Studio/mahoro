@@ -4,10 +4,24 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
 
-use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
+use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_httpupgrade_fast, connect_ws};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::adapter::{BoxFuture, BoxedStream};
+
+pub(super) async fn connect(
+    stream: BoxedStream,
+    options: &WsOptions,
+    raw: bool,
+) -> io::Result<BoxedStream> {
+    if !raw {
+        return Ok(Box::new(connect_ws(stream, options).await?));
+    }
+    if options.httpupgrade_fast_open {
+        return Ok(Box::new(connect_httpupgrade_fast(stream, options).await?));
+    }
+    connect_httpupgrade(stream, options).await
+}
 
 enum State {
     Waiting {
@@ -115,13 +129,9 @@ impl AsyncWrite for EarlyWebSocket {
             };
             let count = data.len().min(options.max_early_data);
             options.early_data = data[..count].to_vec();
-            self.state = State::Upgrading(Box::pin(async move {
-                if raw {
-                    connect_httpupgrade(stream, &options).await
-                } else {
-                    Ok(Box::new(connect_ws(stream, &options).await?) as BoxedStream)
-                }
-            }));
+            self.state = State::Upgrading(Box::pin(
+                async move { connect(stream, &options, raw).await },
+            ));
             if let Some(reader) = self.reader.take() {
                 reader.wake();
             }

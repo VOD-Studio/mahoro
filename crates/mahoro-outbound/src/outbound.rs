@@ -38,7 +38,7 @@ use mahoro_transport::vmess::{
     CMD_MUX as VMESS_CMD_MUX, CMD_TCP as VMESS_CMD_TCP, CMD_UDP as VMESS_CMD_UDP,
     VmessDatagramMode, VmessDatagrams, VmessOptions, VmessSecurity, VmessStream,
 };
-use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
+use mahoro_transport::ws::WsOptions;
 use mahoro_transport::xudp::Xudp;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
@@ -158,10 +158,8 @@ async fn dial_server_stream(
     }
     stream = match network {
         StreamNetwork::Tcp => stream,
-        StreamNetwork::Ws(ws_opts) => Box::new(connect_ws(stream, ws_opts).await?),
-        StreamNetwork::HttpUpgrade(ws_opts) => {
-            Box::new(connect_httpupgrade(stream, ws_opts).await?)
-        }
+        StreamNetwork::Ws(ws_opts) => websocket::connect(stream, ws_opts, false).await?,
+        StreamNetwork::HttpUpgrade(ws_opts) => websocket::connect(stream, ws_opts, true).await?,
         StreamNetwork::Http1(options) => Box::new(Http1Stream::new(stream, server, options)?),
         StreamNetwork::Http2(options) => Box::new(
             tokio::time::timeout(DEFAULT_TCP_TIMEOUT, connect_http2(stream, options)).await??,
@@ -1749,10 +1747,15 @@ fn parse_stream_network(
                 }
             }
             opts.early_data_header = get_str(ws_map, "early-data-header-name");
-            opts.max_early_data = StructureDecoder::new_weak(ws_map)
+            let decoder = StructureDecoder::new_weak(ws_map);
+            opts.max_early_data = decoder
                 .get_i64_opt("max-early-data")
                 .map_err(|error| error.to_string())?
                 .and_then(|size| usize::try_from(size).ok())
+                .unwrap_or_default();
+            opts.httpupgrade_fast_open = decoder
+                .get_bool_opt("v2ray-http-upgrade-fast-open")
+                .map_err(|error| error.to_string())?
                 .unwrap_or_default();
         }
         opts.apply_early_data_query();

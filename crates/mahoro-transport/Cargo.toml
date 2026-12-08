@@ -28,6 +28,7 @@ h2 = "0.4"
 hex = "0.4"
 hmac = "0.13"
 http = "1"
+httparse = "1"
 idna = "1"
 mahoro-net.workspace = true
 md-5 = "0.11"

@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Verify WebSocket and HTTPUpgrade first-write data using a loopback wire relay."""
+"""Verify early data and HTTPUpgrade fast open using a loopback wire relay."""
 
 import argparse
+import asyncio
 import base64
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack, suppress
 import hashlib
 import os
 from pathlib import Path
 from queue import Queue
 import runpy
-import socket
 import socketserver
 import ssl
 import struct
 import subprocess
 import tempfile
-from threading import Thread
 from urllib.parse import urlsplit
 
 
 CASES = Path(__file__).resolve().parent
 http = runpy.run_path(str(CASES / "proxy-http1-parity.py"))
 trojan = runpy.run_path(str(CASES / "trojan-udp-parity.py"))
+subscriptions = runpy.run_path(str(CASES / "proxy-subscription-parity.py"))
 vmess, vless, framing = http["vmess"], http["vless"], http["framing"]
 daemon, serving, LOOPBACK = http["daemon"], http["serving"], http["LOOPBACK"]
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -45,18 +45,27 @@ class Relay(socketserver.ThreadingTCPServer):
 
 class RelayHandler(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.settimeout(5)
-        with ExitStack() as stack:
-            client = self.request
-            if self.server.frontend_tls:
-                client = stack.enter_context(self.server.frontend_tls.wrap_socket(client, server_side=True))
-            reader = stack.enter_context(client.makefile("rb"))
-            first_line = reader.readline().decode().rstrip("\r\n")
+        with suppress(ConnectionResetError, BrokenPipeError):
+            asyncio.run(self.relay())
+
+    async def relay(self):
+        loop = asyncio.get_running_loop()
+        frontend_tls = self.server.frontend_tls
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await loop.connect_accepted_socket(
+            lambda: protocol, self.request, ssl=frontend_tls,
+            ssl_shutdown_timeout=1 if frontend_tls else None,
+        )
+        client = asyncio.StreamWriter(transport, protocol, reader, loop)
+        async with asyncio.timeout(8), AsyncExitStack() as stack:
+            stack.push_async_callback(self.close_stream, client)
+            first_line = (await reader.readline()).decode().rstrip("\r\n")
             if not first_line:
                 return
             method, target, version = first_line.split(" ")
             headers = {}
-            while (line := reader.readline()) != b"\r\n":
+            while (line := await reader.readline()) != b"\r\n":
                 assert line, "incomplete request"
                 key, value = line.decode().split(":", 1)
                 key = key.lower()
@@ -66,67 +75,99 @@ class RelayHandler(socketserver.BaseRequestHandler):
             key = headers.get("sec-websocket-key")
             early = path.path.removeprefix("/path/") if path.path.startswith("/path/") else (
                 headers.get("x-early-data") or headers.get("sec-websocket-protocol"))
+            first_byte = b""
+            if path.path.startswith("/fast-"):
+                assert key is None, headers
+                # Withhold the response until the client writes raw data outside the GET request.
+                first_byte = await reader.read(1)
+                assert first_byte, "peer closed before sending any bytes before 101"
+            tls = client.get_extra_info("ssl_object")
             self.server.requests.put((method, path, version, headers, bool(key),
-                                      getattr(client, "fixture_sni", None),
-                                      client.selected_alpn_protocol() if self.server.frontend_tls else None))
-            backend = stack.enter_context(socket.create_connection((LOOPBACK, self.server.backend), timeout=5))
-            if self.server.backend_tls:
-                backend = stack.enter_context(self.server.backend_tls.wrap_socket(backend))
+                                      getattr(tls, "fixture_sni", None),
+                                      tls.selected_alpn_protocol() if tls else None, first_byte))
+            rejected = {
+                "/fast-bad-status": b"HTTP/1.1 403 Forbidden\r\nConnection: Upgrade\r\nUpgrade: websocket",
+                "/fast-bad-connection": b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\nUpgrade: websocket",
+                "/fast-bad-upgrade": b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c",
+            }.get(path.path)
+            if rejected:
+                client.write(rejected + b"\r\n\r\nunexpected proxy bytes")
+                await client.drain()
+                return
+            backend_tls = self.server.backend_tls
+            responses, backend = await asyncio.open_connection(
+                LOOPBACK, self.server.backend, ssl=backend_tls,
+                ssl_shutdown_timeout=1 if backend_tls else None,
+            )
+            stack.push_async_callback(self.close_stream, backend)
             if early:
-                backend.sendall(decode_data(early))
+                backend.write(decode_data(early))
+            if first_byte:
+                backend.write(first_byte)
+            await backend.drain()
 
             response = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
             if key:
                 accept = base64.b64encode(hashlib.sha1(key.encode() + WS_GUID).digest())
                 response += b"Sec-WebSocket-Accept: " + accept + b"\r\n"
-            client.sendall(response + b"\r\n")
-            sender = Thread(target=self.upload, args=(reader, backend, bool(key)), daemon=True)
-            sender.start()
+            client.write(response + b"\r\n")
+            await client.drain()
+            directions = [asyncio.create_task(self.upload(reader, backend, bool(key))),
+                          asyncio.create_task(self.download(responses, client, bool(key)))]
             try:
-                while data := backend.recv(16384):
-                    if key:
-                        data = b"\x82\x7e" + struct.pack("!H", len(data)) + data if len(data) >= 126 else (
-                            bytes((0x82, len(data))) + data)
-                    client.sendall(data)
-            except OSError:
-                pass
+                completed, _ = await asyncio.wait(directions, return_when=asyncio.FIRST_COMPLETED)
+                for task in completed:
+                    task.result()
             finally:
-                try:
-                    client.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                sender.join(timeout=6)
+                for task in directions:
+                    task.cancel()
+                await asyncio.gather(*directions, return_exceptions=True)
 
     @staticmethod
-    def upload(reader, backend, framed):
-        try:
+    async def close_stream(writer):
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()
+
+    @staticmethod
+    async def download(backend, client, framed):
+        while data := await backend.read(16384):
             if framed:
-                while head := reader.read(2):
-                    assert len(head) == 2 and head[1] & 0x80, head
-                    size = head[1] & 0x7f
-                    if size > 125:
-                        size = int.from_bytes(reader.read(2 if size == 126 else 8))
-                    mask = reader.read(4)
-                    data = reader.read(size)
-                    assert len(mask) == 4 and len(data) == size
-                    if head[0] & 0x0f == 8:
-                        break
-                    assert head[0] & 0x0f in (0, 2), head
-                    backend.sendall(bytes(value ^ mask[i % 4] for i, value in enumerate(data)))
-            else:
-                while data := reader.read1(16384):
-                    backend.sendall(data)
-            backend.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+                header = (b"\x82\x7e" + struct.pack("!H", len(data)) if len(data) >= 126
+                          else bytes((0x82, len(data))))
+                client.write(header)
+            client.write(data)
+            await client.drain()
+
+    @staticmethod
+    async def upload(reader, backend, framed):
+        if not framed:
+            while data := await reader.read(16384):
+                backend.write(data)
+                await backend.drain()
+            return
+        while first := await reader.read(1):
+            second = (await reader.readexactly(1))[0]
+            assert second & 0x80, second
+            size = second & 0x7f
+            if size > 125:
+                size = int.from_bytes(await reader.readexactly(2 if size == 126 else 8))
+            mask = await reader.readexactly(4)
+            data = await reader.readexactly(size)
+            if first[0] & 0x0f == 8:
+                break
+            assert first[0] & 0x0f in (0, 2), first
+            backend.write(bytes(value ^ mask[i % 4] for i, value in enumerate(data)))
+            await backend.drain()
 
 
 def check_request(relay, protocol, secure, framed, path, query, field, count):
-    method, target, version, headers, got_framed, sni, alpn = relay.requests.get(timeout=5)
+    method, target, version, headers, got_framed, sni, alpn, first_byte = relay.requests.get(timeout=5)
     assert (method, version, got_framed) == ("GET", "HTTP/1.1", framed), (method, target, version, headers)
     assert target.query == query and not target.fragment, target
     assert headers["upgrade"].lower() == "websocket" and headers["connection"].lower() == "upgrade", headers
     assert (sni, alpn) == (("tunnel-sni.test", "http/1.1") if secure else (None, None)), (sni, alpn)
+    assert bool(first_byte) == path.startswith("/fast-"), (path, first_byte)
     if field == "path":
         assert target.path.startswith(path), target
         encoded = target.path[len(path):]
@@ -148,6 +189,8 @@ def check_request(relay, protocol, secure, framed, path, query, field, count):
 def verify(binary, relays, ports, tcp_port, udp_port):
     tls = "    tls: true\n    skip-cert-verify: true\n    servername: tunnel-sni.test\n    alpn: [http/1.1]\n"
     ws = "    network: ws\n"
+    fast_open = "v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true"
+    no_early_data = "sec-websocket-protocol"
     cases = [
         ("vm-path", "vmess", False, True, ws + "    ws-opts: {path: '/path/?x=1', max-early-data: 32}\n",
          "/path/", "x=1", "path", 32),
@@ -175,8 +218,26 @@ def verify(binary, relays, ports, tcp_port, udp_port):
       path: '/disabled?ed=0&x=1'
       max-early-data: 8
       early-data-header-name: X-Early-Data
+      v2ray-http-upgrade-fast-open: true
 """, "/disabled", "x=1", "sec-websocket-protocol", 0),
+        ("vm-fast", "vmess", False, False, ws + f"    ws-opts: {{path: /fast-vmess, {fast_open}}}\n",
+         "/fast-vmess", "", no_early_data, 0),
+        ("vl-fast-early", "vless", True, False, ws + tls + """    ws-opts:
+      path: /fast-early
+      v2ray-http-upgrade: true
+      v2ray-http-upgrade-fast-open: true
+      max-early-data: 8
+      early-data-header-name: X-Early-Data
+""", "/fast-early", "", "x-early-data", 8),
+        ("tr-fast", "trojan", True, False, f"""    sni: tunnel-sni.test
+    ws-opts: {{path: /fast-trojan, {fast_open}}}
+""", "/fast-trojan", "", no_early_data, 0),
     ]
+    rejected = ("status", "connection", "upgrade")
+    for fault in rejected:
+        path = "/fast-bad-" + fault
+        cases.append(("reject-" + fault, "vless", False, False,
+                      ws + f"    ws-opts: {{path: {path}, {fast_open}}}\n", path, "", no_early_data, 0))
     ctl, mixed = vmess["free_ports"](2)
     config = f"mixed-port: {mixed}\nmode: rule\nlog-level: warning\nproxies:"
     for name, protocol, secure, _, options, *_ in cases:
@@ -187,14 +248,20 @@ def verify(binary, relays, ports, tcp_port, udp_port):
             config += vmess["node"](name, port, "aes-128-gcm", options)
         else:
             config += vless["node"](name, port, options)
+    uri = (f"vless://{vless['UUID']}@{LOOPBACK}:{ports['vless', False]}"
+           "?type=httpupgrade&ed=2048&path=%2Ffast-uri#From-URI")
+    feed = {"fast-open.txt": (uri + "\n").encode()}
     config += f"""
+proxy-providers:
+  fast-feed: {{type: file, path: fast-open.txt}}
 proxy-groups:
-  - {{name: Choose, type: select, proxies: [{", ".join(case[0] for case in cases)}]}}
+  - {{name: Choose, type: select, proxies: [{", ".join(case[0] for case in cases)}], use: [fast-feed]}}
 rules: ["MATCH,Choose"]
 """
     with tempfile.TemporaryDirectory(prefix="mahoro-ws-early-data-") as directory:
         invalid = Path(directory, "invalid.yaml")
         invalid.write_text(config.replace("max-early-data: 32", "max-early-data: invalid", 1))
+        Path(directory, "fast-open.txt").write_bytes(feed["fast-open.txt"])
         validation_log = Path(directory, "validation-fallback.log")
         validation = subprocess.run([binary, "-d", directory, "-f", str(invalid), "-t"],
                                     capture_output=True, text=True, timeout=5,
@@ -202,20 +269,27 @@ rules: ["MATCH,Choose"]
         assert validation.returncode == 1 and "max-early-data" in (validation.stdout + validation.stderr), validation
         validation_via_go = validation_log.exists() and bool(validation_log.read_bytes())
         fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, config, ctl, mixed, feed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            subscriptions["provider_state"](ctl, "fast-feed", ["From-URI"])
+            cases.append(("From-URI", "vless", False, False, "", "/fast-uri", "", no_early_data, 0))
             for name, proto, secure, framed, _, path, query, field, count in cases:
                 assert vmess["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 relay = relays[proto, secure]
                 try:
-                    framing["tcp_roundtrip"](mixed, tcp_port)
+                    if name.startswith("reject-"):
+                        http["parity"]["expect_rejected"](mixed, tcp_port)
+                    else:
+                        framing["tcp_roundtrip"](mixed, tcp_port)
                     check_request(relay, proto, secure, framed, path, query, field, count)
-                    framing["udp_roundtrip"](ctl, mixed, udp_port)
-                    check_request(relay, proto, secure, framed, path, query, field, count)
+                    if not name.startswith("reject-"):
+                        framing["udp_roundtrip"](ctl, mixed, udp_port)
+                        check_request(relay, proto, secure, framed, path, query, field, count)
                 except Exception as error:
                     raise AssertionError(f"{binary}: {name}") from error
         assert not fallback.exists() or not fallback.read_bytes(), binary
     diagnostic = " (invalid-config diagnostic from Go)" if validation_via_go else ""
-    print(f"{binary}: {len(cases) * 2 + 1} WebSocket early data checks passed{diagnostic}", flush=True)
+    checks = len(cases) * 2 - len(rejected) + 1
+    print(f"{binary}: {checks} WebSocket early data and HTTPUpgrade checks passed{diagnostic}", flush=True)
 
 
 def main():

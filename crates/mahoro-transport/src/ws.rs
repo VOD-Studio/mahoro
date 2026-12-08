@@ -6,16 +6,20 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use http::header::HeaderName;
 use percent_encoding::percent_decode_str;
 use rand::RngExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::http_path::escape_path;
+
+mod httpupgrade;
+
+pub use httpupgrade::{HttpUpgradeStream, connect_httpupgrade, connect_httpupgrade_fast};
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -38,6 +42,8 @@ pub struct WsOptions {
     pub early_data_header: Option<String>,
     /// Optional initial payload to carry in early-data header (when enabled).
     pub early_data: Vec<u8>,
+    /// Enables writes before the peer replies to an HTTPUpgrade request.
+    pub httpupgrade_fast_open: bool,
 }
 
 impl Default for WsOptions {
@@ -49,6 +55,7 @@ impl Default for WsOptions {
             max_early_data: 0,
             early_data_header: None,
             early_data: Vec::new(),
+            httpupgrade_fast_open: false,
         }
     }
 }
@@ -160,26 +167,6 @@ fn split_request_target(input: &str) -> (&str, &str) {
     (path, query)
 }
 
-/// Performs an HTTPUpgrade (`Upgrade: websocket`) client handshake and returns the raw stream.
-pub async fn connect_httpupgrade<IO: AsyncRead + AsyncWrite + Unpin>(
-    mut io: IO,
-    opts: &WsOptions,
-) -> io::Result<IO> {
-    let req = opts.upgrade_request(None)?;
-    io.write_all(req.as_bytes()).await?;
-    io.flush().await?;
-
-    let head = read_http_header_block(&mut io).await?;
-    let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains(" 101 ") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("HTTPUpgrade rejected: {status_line}"),
-        ));
-    }
-    Ok(io)
-}
-
 /// Accepts an incoming HTTPUpgrade request on a server stream and replies `101 Switching Protocols`.
 pub async fn accept_httpupgrade<IO: AsyncRead + AsyncWrite + Unpin>(mut io: IO) -> io::Result<IO> {
     let head = read_http_header_block(&mut io).await?;
@@ -262,20 +249,39 @@ pub async fn accept_ws<IO: AsyncRead + AsyncWrite + Unpin>(mut io: IO) -> io::Re
 }
 
 async fn read_http_header_block<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
-    let mut buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while buf.len() < 16 * 1024 {
-        r.read_exact(&mut byte).await?;
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            return String::from_utf8(buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP headers"));
+    let mut head = HeaderBlock::default();
+    std::future::poll_fn(|cx| head.poll_read(r, cx)).await?;
+    String::from_utf8(head.0)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP headers"))
+}
+
+#[derive(Default)]
+struct HeaderBlock(Vec<u8>);
+
+impl HeaderBlock {
+    /// Reads only the header bytes so the subsequent stream can use the original reader.
+    fn poll_read(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut byte = [0];
+        while self.0.len() < 16 * 1024 {
+            let mut next = ReadBuf::new(&mut byte);
+            ready!(Pin::new(&mut *stream).poll_read(cx, &mut next))?;
+            if next.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.0.push(byte[0]);
+            if self.0.ends_with(b"\n\r\n") || self.0.ends_with(b"\n\n") {
+                return Poll::Ready(Ok(()));
+            }
         }
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP upgrade header exceeds 16 KiB",
+        )))
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "HTTP upgrade header exceeds 16 KiB",
-    ))
 }
 
 /// RFC 6455 framed WebSocket stream exposed as a continuous `AsyncRead + AsyncWrite` byte stream.
