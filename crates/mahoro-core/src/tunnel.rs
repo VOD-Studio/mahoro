@@ -268,6 +268,7 @@ impl Tunnel {
             fakeip_v6,
             fakeip_filter,
             fakeip_ttl: raw.dns.fake_ip_ttl,
+            cache_max_size: raw.dns.cache_max_size,
             ..Default::default()
         };
         for (pattern, servers) in &raw.dns.nameserver_policy {

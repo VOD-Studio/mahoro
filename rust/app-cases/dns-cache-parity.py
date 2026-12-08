@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Compare the shared DNS wire cache, TTL aging and refresh with mihomo."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import runpy
+import socketserver
+import struct
+import time
+
+
+dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
+LOOPBACK = dns["LOOPBACK"]
+question = dns["question"]
+decode = dns["decode"]
+udp_query = dns["udp_query"]
+
+
+class Upstream(socketserver.BaseRequestHandler):
+    def handle(self):
+        request, server = self.request
+        end = dns["name_end"](request, 12)
+        size = request[12]
+        first_label = request[13:13 + size].decode()
+        count = self.server.queries.get(first_label, 0) + 1
+        self.server.queries[first_label] = count
+        qtype, _ = struct.unpack_from("!2H", request, end)
+        if first_label == "concurrent":
+            time.sleep(0.15)
+        rcode = 3 if first_label == "missing" else 0
+        answers = b""
+        if not rcode:
+            payload = str(count).encode()
+            txt = bytes((len(payload),)) + payload
+            ttl = 1 if first_label == "stale" else 60
+            answers = b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, ttl, len(txt)) + txt
+        authority = b""
+        if rcode:
+            soa = b"\xc0\x0c\xc0\x0c" + struct.pack("!5I", 1, 3600, 600, 86400, 30)
+            authority = b"\xc0\x0c" + struct.pack("!HHIH", 6, 1, 30, len(soa)) + soa
+        response = request[:2] + struct.pack("!5H", 0x8180 | rcode, 1, bool(answers), bool(authority), 0)
+        server.sendto(response + request[12:end + 4] + answers + authority, self.client_address)
+
+
+def txt(port, label, *, identifier=0x6789, edns=0):
+    query = question(f"{label}.test", 16, identifier=identifier, edns=edns)
+    flags, records, opts = decode(udp_query(port, query), query)
+    assert flags == 0x8580 and len(records) == 1, (flags, records)
+    _, _, ttl, data = records[0]
+    return data[1:].decode(), ttl, opts
+
+
+def verify(binary, server, upstream):
+    ctl, mixed, listen = dns["free_ports"](3)
+    config = f"""
+mixed-port: {mixed}
+log-level: warning
+dns:
+  enable: true
+  listen: {LOOPBACK}:{listen}
+  use-system-hosts: false
+  enhanced-mode: redir-host
+  cache-algorithm: lru
+  cache-max-size: 2
+  nameserver: [{LOOPBACK}:{upstream}]
+  default-nameserver: [{LOOPBACK}:{upstream}]
+"""
+    request = dns["request"]
+    server.queries.clear()
+    with dns["daemon"](binary, config, ctl, mixed):
+        query = question("shared.test", 16)
+        decode(dns["wait_for_dns"](listen, query), query)
+        status, _, body = request(ctl, "GET", "/dns/query?name=shared.test&type=TXT")
+        assert status == 200 and len(body["Answer"]) == 1
+        payload, ttl, opts = txt(listen, "shared", identifier=0x2468, edns=1232)
+        assert payload == "1" and 1 <= ttl < 60 and opts == [(41, 1232, 0x8000, b"")]
+        assert server.queries["shared"] == 1
+
+        assert txt(listen, "second")[0] == "1"
+        assert txt(listen, "shared")[0] == "1"  # Keep this entry recent.
+        assert txt(listen, "third")[0] == "1"
+        assert txt(listen, "shared")[0] == "1"
+        assert txt(listen, "second")[0] == "2"
+
+        assert request(ctl, "POST", "/cache/dns/flush")[0] == 204
+        assert txt(listen, "shared")[0] == "2"
+        assert txt(listen, "_acme-challenge")[0] == "1"
+        assert txt(listen, "_acme-challenge")[0] == "2"
+
+        missing = question("missing.test", 1)
+        for _ in range(2):
+            assert decode(udp_query(listen, missing), missing)[0] == 0x8583
+        assert server.queries["missing"] == 1
+
+        with ThreadPoolExecutor(max_workers=8) as clients:
+            values = list(clients.map(
+                lambda index: txt(listen, "concurrent", identifier=index)[0], range(8),
+            ))
+        assert values == ["1"] * 8 and server.queries["concurrent"] == 1
+
+        assert txt(listen, "stale")[:2] == ("1", 1)
+        time.sleep(1.12)
+        assert txt(listen, "stale")[:2] == ("1", 1)
+        for _ in range(30):
+            if txt(listen, "stale")[0] == "2":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("stale answer did not refresh")
+        assert server.queries["stale"] == 2
+    print(f"{binary}: DNS LRU, TTL, negative answers, concurrent misses and stale refresh parity passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    args = parser.parse_args()
+    server = socketserver.UDPServer((LOOPBACK, 0), Upstream)
+    server.queries = {}
+    with dns["serving"](server) as upstream:
+        for binary in (args.original, args.build):
+            if binary:
+                verify(str(Path(binary).resolve()), server, upstream)
+
+
+if __name__ == "__main__":
+    main()

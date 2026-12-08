@@ -3,14 +3,14 @@
 //!
 //! Ported from `reference/mihomo/dns/` and `component/resolver/`.
 
-use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
@@ -25,6 +25,7 @@ use tokio::task::JoinSet;
 
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::hosts::{HostValue, HostsTable};
+use crate::wire_cache::WireCache;
 
 /// Default per-upstream DNS query timeout.
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,6 +51,8 @@ pub enum DnsError {
     Io(std::io::Error),
     /// DNS wire protocol encode/decode error.
     Proto(String),
+    /// Error shared by callers of the same upstream query.
+    Shared(Arc<Self>),
 }
 
 impl fmt::Display for DnsError {
@@ -61,6 +64,7 @@ impl fmt::Display for DnsError {
             Self::ResolveFailed(s) => write!(f, "dns resolve failed: {s}"),
             Self::Io(err) => write!(f, "dns I/O error: {err}"),
             Self::Proto(s) => write!(f, "dns protocol error: {s}"),
+            Self::Shared(error) => error.fmt(f),
         }
     }
 }
@@ -210,13 +214,6 @@ pub struct ResolveResult {
     pub from_cache: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CacheEntry {
-    ips: Vec<IpAddr>,
-    expires_at: Instant,
-    ttl: u32,
-}
-
 /// Configuration for [`DnsResolver`].
 #[derive(Debug)]
 pub struct ResolverConfig {
@@ -231,6 +228,7 @@ pub struct ResolverConfig {
     pub fakeip_v6: Option<Arc<FakeIpPool>>,
     pub fakeip_filter: FakeIpFilter,
     pub fakeip_ttl: u32,
+    pub cache_max_size: usize,
     pub timeout: Duration,
     pub dial_options: DialOptions,
     pub tls_options: TlsClientOptions,
@@ -250,6 +248,7 @@ impl Default for ResolverConfig {
             fakeip_v6: None,
             fakeip_filter: FakeIpFilter::default(),
             fakeip_ttl: 1,
+            cache_max_size: 4096,
             timeout: DEFAULT_DNS_TIMEOUT,
             dial_options: DialOptions::default(),
             tls_options: TlsClientOptions::default(),
@@ -273,7 +272,7 @@ impl ResolverConfig {
 pub struct DnsResolver {
     config: ResolverConfig,
     ipv6: AtomicBool,
-    cache: RwLock<HashMap<(String, RecordType), CacheEntry>>,
+    cache: Arc<WireCache>,
 }
 
 impl DnsResolver {
@@ -282,8 +281,8 @@ impl DnsResolver {
     pub fn new(config: ResolverConfig) -> Self {
         Self {
             ipv6: AtomicBool::new(config.ipv6),
+            cache: Arc::new(WireCache::new(config.cache_max_size)),
             config,
-            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -405,22 +404,8 @@ impl DnsResolver {
         domain: &str,
         record_type: RecordType,
     ) -> Result<ResolveResult, DnsError> {
-        let key = (domain.to_ascii_lowercase(), record_type);
-        if let Some(hit) = self.get_cached(&key) {
-            return Ok(hit);
-        }
-
-        let servers = self.select_nameservers(&key.0);
-        if servers.is_empty() {
-            return Err(DnsError::NoNameServers);
-        }
-
-        let query_msg = build_query_message(&key.0, record_type)?;
-        let query_bytes = query_msg
-            .to_bytes()
-            .map_err(|e| DnsError::Proto(e.to_string()))?;
-
-        let response = self.race_upstreams(servers, query_bytes).await?;
+        let query = build_query_message(&domain.to_ascii_lowercase(), record_type)?;
+        let (response, from_cache) = self.exchange_cached(&query).await?;
         let (ips, ttl) = extract_ips_and_ttl(&response, record_type);
         if ips.is_empty() {
             return Err(DnsError::ResolveFailed(format!(
@@ -429,12 +414,11 @@ impl DnsResolver {
         }
 
         let clamped_ttl = ttl.clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
-        self.put_cached(key, ips.clone(), clamped_ttl);
         Ok(ResolveResult {
             ips,
             ttl: clamped_ttl,
             from_fakeip: false,
-            from_cache: false,
+            from_cache,
         })
     }
 
@@ -558,10 +542,8 @@ impl DnsResolver {
 
     async fn exchange_for_service(&self, req: &Message) -> Result<Message, DnsError> {
         let mut response = self.exchange_upstream(req).await?;
-        response.metadata.id = req.metadata.id;
         response.metadata.recursion_desired = req.metadata.recursion_desired;
         response.metadata.authoritative = true;
-        response.queries.clone_from(&req.queries);
         Ok(response)
     }
 
@@ -578,17 +560,31 @@ impl DnsResolver {
 
     /// Forwards a DNS control-plane query to the configured resolver, bypassing FakeIP.
     pub async fn exchange_upstream(&self, req: &Message) -> Result<Message, DnsError> {
+        self.exchange_cached(req)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn exchange_cached(&self, req: &Message) -> Result<(Message, bool), DnsError> {
         let question = req
             .queries
             .first()
             .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
-        let name = question.name().to_utf8();
-        let servers = self.select_nameservers(name.trim_end_matches('.'));
-        if servers.is_empty() {
-            return Err(DnsError::NoNameServers);
-        }
-        let wire = req.to_bytes().map_err(|e| DnsError::Proto(e.to_string()))?;
-        self.race_upstreams(servers, wire).await
+        let upstream = || {
+            let name = question.name().to_utf8();
+            self.race_upstreams(
+                self.select_nameservers(name.trim_end_matches('.')),
+                req.to_bytes().map_err(|e| DnsError::Proto(e.to_string())),
+            )
+        };
+        let (mut response, cached) = if req.signature.is_some() {
+            (upstream().await?, false)
+        } else {
+            self.cache.exchange(question, upstream).await?
+        };
+        response.metadata.id = req.metadata.id;
+        response.queries.clone_from(&req.queries);
+        Ok((response, cached))
     }
 
     /// Reverse-looks up a FakeIP address in either the IPv4 or IPv6 pool.
@@ -618,9 +614,7 @@ impl DnsResolver {
 
     /// Clears all cached DNS responses (`POST /cache/dns/flush`).
     pub fn flush_cache(&self) {
-        if let Ok(mut map) = self.cache.write() {
-            map.clear();
-        }
+        self.cache.clear();
     }
 
     /// Clears all FakeIP leases (`POST /cache/fakeip/flush`).
@@ -672,85 +666,52 @@ impl DnsResolver {
         self.config.nameservers.clone()
     }
 
-    fn get_cached(&self, key: &(String, RecordType)) -> Option<ResolveResult> {
-        let now = Instant::now();
-        let entry = self.cache.read().ok()?.get(key).cloned()?;
-        if now >= entry.expires_at {
-            if let Ok(mut map) = self.cache.write() {
-                map.remove(key);
-            }
-            return None;
-        }
-        let remaining = entry
-            .expires_at
-            .saturating_duration_since(now)
-            .as_secs()
-            .min(u64::from(entry.ttl)) as u32;
-        Some(ResolveResult {
-            ips: entry.ips,
-            ttl: remaining.max(1),
-            from_fakeip: false,
-            from_cache: true,
-        })
-    }
-
-    fn put_cached(&self, key: (String, RecordType), ips: Vec<IpAddr>, ttl: u32) {
-        if let Ok(mut map) = self.cache.write() {
-            map.insert(
-                key,
-                CacheEntry {
-                    ips,
-                    expires_at: Instant::now() + Duration::from_secs(u64::from(ttl)),
-                    ttl,
-                },
-            );
-        }
-    }
-
-    async fn race_upstreams(
+    fn race_upstreams(
         &self,
         servers: Vec<NameServer>,
-        query_bytes: Vec<u8>,
-    ) -> Result<Message, DnsError> {
-        let mut set = JoinSet::new();
+        query_bytes: Result<Vec<u8>, DnsError>,
+    ) -> impl Future<Output = Result<Message, DnsError>> + Send + use<> {
         let timeout = self.config.timeout;
         let dial_opts = self.config.dial_options.clone();
         let tls_opts = self.config.tls_options.clone();
         let bootstrap = self.config.default_nameservers.clone();
 
-        for server in servers {
-            let bytes = query_bytes.clone();
-            let opts = dial_opts.clone();
-            let t_opts = tls_opts.clone();
-            let boot = bootstrap.clone();
-            set.spawn(async move {
-                exchange_upstream(&server, &bytes, timeout, &opts, &t_opts, &boot).await
-            });
-        }
-
-        let mut last_err = DnsError::NoNameServers;
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(Ok(msg))
-                    if !matches!(
-                        msg.metadata.response_code,
-                        ResponseCode::ServFail | ResponseCode::Refused
-                    ) =>
-                {
-                    set.abort_all();
-                    return Ok(msg);
-                }
-                Ok(Ok(msg)) => {
-                    last_err = DnsError::ResolveFailed(format!(
-                        "upstream returned rcode {:?}",
-                        msg.metadata.response_code
-                    ));
-                }
-                Ok(Err(err)) => last_err = err,
-                Err(join_err) => last_err = DnsError::ResolveFailed(join_err.to_string()),
+        async move {
+            let query_bytes = query_bytes?;
+            let mut set = JoinSet::new();
+            for server in servers {
+                let bytes = query_bytes.clone();
+                let opts = dial_opts.clone();
+                let t_opts = tls_opts.clone();
+                let boot = bootstrap.clone();
+                set.spawn(async move {
+                    exchange_upstream(&server, &bytes, timeout, &opts, &t_opts, &boot).await
+                });
             }
+
+            let mut last_err = DnsError::NoNameServers;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(msg))
+                        if !matches!(
+                            msg.metadata.response_code,
+                            ResponseCode::ServFail | ResponseCode::Refused
+                        ) =>
+                    {
+                        return Ok(msg);
+                    }
+                    Ok(Ok(msg)) => {
+                        last_err = DnsError::ResolveFailed(format!(
+                            "upstream returned rcode {:?}",
+                            msg.metadata.response_code
+                        ));
+                    }
+                    Ok(Err(err)) => last_err = err,
+                    Err(join_err) => last_err = DnsError::ResolveFailed(join_err.to_string()),
+                }
+            }
+            Err(last_err)
         }
-        Err(last_err)
     }
 }
 
