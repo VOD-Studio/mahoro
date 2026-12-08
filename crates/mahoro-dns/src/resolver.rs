@@ -16,6 +16,9 @@ use std::time::Duration;
 use hickory_proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, StatusCode, body::Bytes, header};
+use hyper_util::rt::TokioIo;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
@@ -1261,100 +1264,57 @@ async fn exchange_doh(
     let tls_client =
         TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
     let host = upstream.host;
-    let port = upstream.port;
-
-    let host_header = if port == 443 {
-        host.to_string()
+    let authority = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        format!("{host}:{port}")
+        host.to_string()
     };
-    let req_head = format!(
-        "POST {path} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Content-Type: application/dns-message\r\n\
-         Accept: application/dns-message\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        query.len()
-    );
+    let host_header = if upstream.port == 443 {
+        authority
+    } else {
+        format!("{authority}:{}", upstream.port)
+    };
+    let request = Request::post(path)
+        .header(header::HOST, host_header)
+        .header(header::CONTENT_TYPE, "application/dns-message")
+        .header(header::ACCEPT, "application/dns-message")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::copy_from_slice(query)))
+        .map_err(|error| DnsError::Proto(error.to_string()))?;
 
     let fut = async {
         let tcp = upstream.connect().await?;
-        let mut tls = tls_client
+        let tls = tls_client
             .connect(tcp, host)
             .await
             .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-        tls.write_all(req_head.as_bytes()).await?;
-        tls.write_all(query).await?;
-        tls.flush().await?;
-
-        let mut raw = Vec::with_capacity(1024);
-        tls.read_to_end(&mut raw).await?;
-
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| DnsError::Proto("malformed DoH HTTP response".to_string()))?;
-        let header_str = std::str::from_utf8(&raw[..header_end])
-            .map_err(|_| DnsError::Proto("non-UTF-8 DoH response headers".to_string()))?;
-        let mut lines = header_str.lines();
-        let status_line = lines.next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        if status_code != 200 {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|error| DnsError::Proto(error.to_string()))?;
+        let mut connection_task = JoinSet::new();
+        connection_task.spawn(connection);
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|error| DnsError::Proto(error.to_string()))?;
+        if response.status() != StatusCode::OK {
             return Err(DnsError::ResolveFailed(format!(
-                "DoH server returned HTTP {status_code}"
+                "DoH server returned HTTP {}",
+                response.status().as_u16()
             )));
         }
 
-        let is_chunked = lines.any(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-
-        let body_raw = &raw[header_end + 4..];
-        let body = if is_chunked {
-            decode_http_chunked(body_raw)?
-        } else {
-            body_raw.to_vec()
-        };
+        let body = Limited::new(response.into_body(), usize::from(u16::MAX))
+            .collect()
+            .await
+            .map_err(|error| DnsError::Proto(error.to_string()))?
+            .to_bytes();
         Message::from_bytes(&body).map_err(|e| DnsError::Proto(e.to_string()))
     };
 
     tokio::time::timeout(timeout, fut).await.map_err(|_| {
         DnsError::ResolveFailed(format!("DoH DNS query to {} timed out", upstream.label()))
     })?
-}
-
-fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>, DnsError> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| DnsError::Proto("truncated HTTP chunk header".to_string()))?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .map_err(|_| DnsError::Proto("invalid chunk size".to_string()))?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let chunk_len = usize::from_str_radix(size_str, 16)
-            .map_err(|_| DnsError::Proto("invalid hex chunk size".to_string()))?;
-        data = &data[crlf + 2..];
-        if chunk_len == 0 {
-            break;
-        }
-        if data.len() < chunk_len + 2 {
-            return Err(DnsError::Proto("truncated HTTP chunk body".to_string()));
-        }
-        out.extend_from_slice(&data[..chunk_len]);
-        data = &data[chunk_len + 2..];
-    }
-    Ok(out)
 }
 
 async fn exchange_udp(

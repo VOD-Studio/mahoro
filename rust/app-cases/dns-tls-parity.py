@@ -23,6 +23,8 @@ DOT, DOH = "192.0.2.80", "192.0.2.81"
 
 
 class DnsHttp(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         url = urlsplit(self.path)
         assert url.path == "/dns-query", self.path
@@ -38,11 +40,24 @@ class DnsHttp(BaseHTTPRequestHandler):
     def reply_dns(self, wire):
         response = retry["routing"]["response"](wire, self.server.answer)
         self.server.queries["https"] += 1
+        label = wire[13:13 + wire[12]].lower()
         self.send_response(200)
         self.send_header("Content-Type", "application/dns-message")
-        self.send_header("Content-Length", str(len(response)))
-        self.end_headers()
-        self.wfile.write(response)
+        if label == b"chunked":
+            self.close_connection = False
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Trailer", "X-Fixture")
+            self.end_headers()
+            for chunk in (response[:19], response[19:]):
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\nX-Fixture: clean\r\n\r\n")
+        else:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(len(response) + (label == b"incomplete")))
+            self.end_headers()
+            self.wfile.write(response)
         if self.server.graceful_shutdown:
             self.wfile.flush()
             self.connection.settimeout(2)
@@ -96,6 +111,24 @@ dns:
     print(f"{binary}: DoT/DoH trust, invalid certificate entries and trust reload passed")
 
 
+def check_http_framing(binary, doh, certificate):
+    ctl, mixed = free_ports(2)
+    config = f"""
+mixed-port: {mixed}
+ipv6: false
+log-level: warning
+dns:
+  enable: true
+  nameserver: ['https://{LOOPBACK}:{doh}/dns-query']
+""" + tls_config(certificate)
+    with daemon(binary, config, ctl, mixed):
+        retry["expect_answer"](ctl, "length.test", DOH)
+        retry["expect_answer"](ctl, "chunked.test", DOH)
+        status, _, result = request(ctl, "GET", "/dns/query?name=incomplete.test&type=A")
+        assert status == 500 and "Answer" not in result, (status, result)
+    print(f"{binary}: DoH Content-Length, chunked keep-alive and incomplete body passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -112,7 +145,11 @@ def main():
         doh_port = secure(stack, doh, cert, key, "http/1.1")
         for binary in (args.original, args.build):
             if binary:
-                check_trust(str(Path(binary).resolve()), dot_port, doh_port, cert.read_text())
+                binary = str(Path(binary).resolve())
+                doh.graceful_shutdown = True
+                check_trust(binary, dot_port, doh_port, cert.read_text())
+                doh.graceful_shutdown = False
+                check_http_framing(binary, doh_port, cert.read_text())
 
 
 if __name__ == "__main__":
