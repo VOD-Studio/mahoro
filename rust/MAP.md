@@ -157,14 +157,14 @@
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS4/4a and SOCKS5 TCP, UDP association, forwarding and shared sessions with Mixed verified; custom listeners pending) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
-| 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
+| 11 | `component/updater/` | 925 | 17 | 11 (7) | native-rust + app-replay | in_progress (External UI startup and update verified; core and geodata updates pending) |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (mixed HTTP/SOCKS4/SOCKS5 TCP dispatch and same-port SOCKS5 UDP) |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API, TCP dialer-proxy and SOCKS5 UDP provider snapshots; remaining schemes and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | in_progress (TCP and UDP delegation, nested groups, GLOBAL and disable-udp verified, exact LoadBalance strategies pending) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, rule-provider, proxy-provider, external DoH and restart routes verified; upgrade pending) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, rule-provider, proxy-provider, external DoH, restart and UI update routes verified; core and geodata upgrades pending) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup and CLI overrides verified; full service lifecycle pending) |
 | 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon and subcommands wired; legacy CLI replay and named-pipe differences remain) |
 

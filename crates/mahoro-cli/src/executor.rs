@@ -402,6 +402,7 @@ pub struct Executor {
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
+    ui_updates: Arc<Mutex<()>>,
 }
 
 impl Executor {
@@ -439,7 +440,7 @@ impl Executor {
         let mut dns = DnsListeners::default();
         dns.update(rx).await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
-        Ok(Self {
+        let executor = Self {
             live: sender,
             listeners: Arc::new(Mutex::new(listeners)),
             udp_sessions,
@@ -447,7 +448,10 @@ impl Executor {
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
-        })
+            ui_updates: Arc::new(Mutex::new(())),
+        };
+        executor.auto_update_ui().await;
+        Ok(executor)
     }
 
     async fn apply_change(&self, change: ConfigChange) -> Result<(), String> {
@@ -534,8 +538,21 @@ impl Executor {
         if rebuild {
             self.dns.lock().await.update(self.live.subscribe()).await;
             old.tunnel.stop_provider_updates();
+            self.auto_update_ui().await;
         }
         Ok(())
+    }
+
+    async fn auto_update_ui(&self) {
+        if let Err(error) = self.sync_ui(true).await {
+            eprintln!("Error downloading UI: {error}");
+        }
+    }
+
+    async fn sync_ui(&self, automatic: bool) -> Result<(), String> {
+        let _update = self.ui_updates.lock().await;
+        let current = self.current();
+        mahoro_core::ui::update(&current.raw, &current.tunnel, &self.home, automatic).await
     }
 
     async fn replace_listeners(
@@ -635,6 +652,15 @@ impl ConfigRuntime for Executor {
             tokio::spawn(async move { executor.apply_change(change).await })
                 .await
                 .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
+        let executor = self.clone();
+        Box::pin(async move {
+            tokio::spawn(async move { executor.sync_ui(false).await })
+                .await
+                .map_err(|error| error.to_string())?
         })
     }
 }

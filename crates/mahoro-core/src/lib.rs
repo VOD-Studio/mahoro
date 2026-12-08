@@ -10,6 +10,7 @@ pub mod rule_provider;
 pub mod stats;
 pub mod tunnel;
 pub mod udp;
+pub mod ui;
 
 /// Aggregates compile-time feature tags from core subsystems.
 pub fn feature_tags() -> Vec<&'static str> {

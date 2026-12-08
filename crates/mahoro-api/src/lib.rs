@@ -45,6 +45,9 @@ pub struct RunningConfig {
 pub trait ConfigRuntime: Send + Sync {
     fn current(&self) -> RunningConfig;
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>>;
+    fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("External UI updating is unavailable".to_owned()) })
+    }
 }
 
 #[derive(Clone)]
@@ -164,6 +167,7 @@ impl Controller {
             .route("/dns/query", get(dns::query))
             .route("/cache/fakeip/flush", post(dns::flush_fakeip))
             .route("/cache/dns/flush", post(dns::flush_dns))
+            .route("/upgrade/ui", post(update_ui))
             .route(
                 "/storage/{key}",
                 get(get_storage).put(put_storage).delete(delete_storage),
@@ -214,6 +218,14 @@ async fn restart(State(state): State<Controller>) -> Result<Json<Value>, ApiErro
             "restart is unavailable",
         ));
     }
+    Ok(Json(json!({"status": "ok"})))
+}
+
+async fn update_ui(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
+    state.runtime.update_ui().await.map_err(|error| {
+        state.log(LogLevel::Warning, &error);
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
+    })?;
     Ok(Json(json!({"status": "ok"})))
 }
 

@@ -50,13 +50,18 @@ impl From<&RawConfig> for HttpSettings {
 }
 
 pub(crate) struct HttpResource {
-    url: Url,
+    request: HttpRequest,
     source_url: String,
-    proxy: String,
-    headers: HeaderMap,
     pub(crate) file: ResourceFile,
     interval: Duration,
+}
+
+struct HttpRequest {
+    url: Url,
+    proxy: String,
+    headers: HeaderMap,
     limit: Option<u64>,
+    updater: bool,
 }
 
 enum Fetch {
@@ -71,13 +76,16 @@ impl HttpResource {
             return Err("geodata URL must use http or https".to_owned());
         }
         Ok(Self {
-            url,
+            request: HttpRequest {
+                url,
+                proxy: String::new(),
+                headers: HeaderMap::new(),
+                limit: None,
+                updater: false,
+            },
             source_url: source_url.to_owned(),
-            proxy: String::new(),
-            headers: HeaderMap::new(),
             file,
             interval: Duration::ZERO,
-            limit: None,
         })
     }
 
@@ -136,13 +144,16 @@ impl HttpResource {
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
         Ok(Self {
-            url,
+            request: HttpRequest {
+                url,
+                proxy: get("proxy")?,
+                headers: header,
+                limit: u64::try_from(limit).ok().filter(|&limit| limit != 0),
+                updater: false,
+            },
             source_url,
-            proxy: get("proxy")?,
-            headers: header,
             file: ResourceFile::new(home, &path)?,
             interval: Duration::from_secs(u64::try_from(interval).unwrap_or(0)),
-            limit: u64::try_from(limit).ok().filter(|&limit| limit != 0),
         })
     }
 
@@ -185,7 +196,8 @@ impl HttpResource {
         };
         let output = tokio::time::timeout(
             timeout,
-            self.request(tunnel, &settings.agent, &settings.tls, etag, &on_response),
+            self.request
+                .fetch(tunnel, &settings.agent, &settings.tls, etag, &on_response),
         )
         .await
         .map_err(|_| "context deadline exceeded".to_owned())??;
@@ -223,8 +235,46 @@ impl HttpResource {
         }
         Ok(content.map(|content| (content, new_hash)))
     }
+}
 
-    async fn request(
+pub(crate) async fn download_for_updater(
+    source_url: &str,
+    settings: &HttpSettings,
+    tunnel: &Tunnel,
+) -> Result<Vec<u8>, String> {
+    let url = Url::parse(source_url).map_err(|error| match error {
+        url::ParseError::RelativeUrlWithoutBase => {
+            format!("Get {source_url:?}: unsupported protocol scheme \"\"")
+        }
+        error => error.to_string(),
+    })?;
+    if !supported(&url) {
+        return Err(format!(
+            "Get {source_url:?}: unsupported protocol scheme {:?}",
+            url.scheme()
+        ));
+    }
+    let request = HttpRequest {
+        url,
+        proxy: String::new(),
+        headers: HeaderMap::new(),
+        limit: None,
+        updater: true,
+    };
+    let result = tokio::time::timeout(
+        GEODATA_TIMEOUT,
+        request.fetch(Some(tunnel), &settings.agent, &settings.tls, None, &|_| {}),
+    )
+    .await
+    .map_err(|_| "context deadline exceeded".to_owned())??;
+    match result {
+        Fetch::Content { bytes, .. } => Ok(bytes),
+        Fetch::Unchanged => Ok(Vec::new()),
+    }
+}
+
+impl HttpRequest {
+    async fn fetch(
         &self,
         tunnel: Option<&Tunnel>,
         agent: &str,
@@ -303,7 +353,7 @@ impl HttpResource {
             if status == StatusCode::NOT_MODIFIED && conditional.is_some() {
                 return Ok(Fetch::Unchanged);
             }
-            if !status.is_success() {
+            if !self.updater && !status.is_success() {
                 return Err(format!(
                     "{} {}",
                     status.as_u16(),
@@ -355,7 +405,13 @@ impl HttpResource {
         let port = url
             .port_or_known_default()
             .ok_or("provider URL has no port")?;
-        let outbound: BoxedStream = if let Some(tunnel) = tunnel {
+        let direct = || async {
+            tokio::net::TcpStream::connect((host, port))
+                .await
+                .map(|stream| Box::new(stream) as BoxedStream)
+                .map_err(|error| error.to_string())
+        };
+        let outbound = if let Some(tunnel) = tunnel {
             let dst_ip = host.parse::<IpAddr>().ok();
             let mut metadata = Metadata {
                 inbound_type: InboundType::Inner,
@@ -375,16 +431,13 @@ impl HttpResource {
                     .get_proxy(&self.proxy)
                     .ok_or_else(|| format!("proxy [{}] not found", self.proxy))?
             };
-            adapter
-                .dial_tcp(&metadata, &tunnel.dial_context())
-                .await
-                .map_err(|error| error.to_string())?
+            match adapter.dial_tcp(&metadata, &tunnel.dial_context()).await {
+                Ok(stream) => stream,
+                Err(_) if self.updater => direct().await?,
+                Err(error) => return Err(error.to_string()),
+            }
         } else {
-            Box::new(
-                tokio::net::TcpStream::connect((host, port))
-                    .await
-                    .map_err(|error| error.to_string())?,
-            )
+            direct().await?
         };
         if url.scheme() == "https" {
             let client = TlsClient::new(tls).map_err(|error| error.to_string())?;
