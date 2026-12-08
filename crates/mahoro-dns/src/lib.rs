@@ -6,4 +6,5 @@ pub mod hosts;
 pub mod policy;
 pub mod resolver;
 pub mod server;
+pub mod upstream;
 mod wire_cache;

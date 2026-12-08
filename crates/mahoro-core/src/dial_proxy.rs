@@ -11,8 +11,8 @@ use std::task::{Context, Poll, ready};
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_outbound::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer, TrackedStream,
-    with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer,
+    TrackedDatagram, TrackedStream, with_remote_ip,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, futures::OwnedNotified};
@@ -80,7 +80,7 @@ impl ProxyDialer for RuntimeProxyDialer {
     ) -> BoxFuture<'a, io::Result<Box<dyn DatagramSocket>>> {
         Box::pin(async move {
             let adapter = self.proxy(name)?;
-            let mut metadata = Metadata {
+            let metadata = Metadata {
                 inbound_type: InboundType::Inner,
                 network: Network::Udp,
                 dst_ip: Some(target.ip()),
@@ -88,25 +88,7 @@ impl ProxyDialer for RuntimeProxyDialer {
                 ..Default::default()
             };
             let dial = adapter.dial_datagram(&metadata, context).await?;
-            metadata.remote_dst = dial.remote_destination;
-            let tracker = self.stats.track(NewTrackerParams {
-                metadata,
-                chains: dial.chain,
-                provider_chains: dial.provider_chain,
-                rule: String::new(),
-                rule_payload: String::new(),
-                initial_upload: 0,
-                initial_download: 0,
-                push_to_manager: false,
-            });
-            let close = Arc::new(Notify::new());
-            let signal = close.clone();
-            tracker.set_on_close(move || signal.notify_waiters());
-            Ok(Box::new(TrackedProxyDatagram {
-                socket: dial.socket,
-                tracker,
-                close,
-            }) as Box<dyn DatagramSocket>)
+            Ok(self.track_datagram(dial, metadata))
         })
     }
 }
@@ -126,7 +108,7 @@ impl RuntimeProxyDialer {
             })
     }
 
-    fn track(&self, dial: TrackedStream, mut metadata: Metadata) -> BoxedStream {
+    pub(crate) fn track(&self, dial: TrackedStream, mut metadata: Metadata) -> BoxedStream {
         let peer = dial.stream.as_ref().remote_ip();
         if let Some(ip) = peer {
             metadata.remote_dst = ip.to_string();
@@ -152,6 +134,32 @@ impl RuntimeProxyDialer {
             write_close,
         };
         with_remote_ip(Box::new(stream), peer)
+    }
+
+    pub(crate) fn track_datagram(
+        &self,
+        dial: TrackedDatagram,
+        mut metadata: Metadata,
+    ) -> Box<dyn DatagramSocket> {
+        metadata.remote_dst = dial.remote_destination;
+        let tracker = self.stats.track(NewTrackerParams {
+            metadata,
+            chains: dial.chain,
+            provider_chains: dial.provider_chain,
+            rule: String::new(),
+            rule_payload: String::new(),
+            initial_upload: 0,
+            initial_download: 0,
+            push_to_manager: false,
+        });
+        let close = Arc::new(Notify::new());
+        let signal = close.clone();
+        tracker.set_on_close(move || signal.notify_waiters());
+        Box::new(TrackedProxyDatagram {
+            socket: dial.socket,
+            tracker,
+            close,
+        })
     }
 }
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use indexmap::IndexMap;
-use mahoro_common::metadata::Metadata;
+use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
@@ -269,9 +269,11 @@ impl ProxyAdapter for DirectAdapter {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let direct = ctx.resolver.direct();
-            let ip = metadata
-                .dst_ip
-                .filter(|_| direct.is_none() || metadata.host.is_empty());
+            let ip = metadata.dst_ip.filter(|_| {
+                direct.is_none()
+                    || metadata.host.is_empty()
+                    || metadata.inbound_type == InboundType::Inner
+            });
             let addrs = resolve_target_addrs(
                 &metadata.host,
                 ip,

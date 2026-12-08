@@ -6,20 +6,21 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, TunnelMode};
-use mahoro_common::metadata::{Metadata, Network};
+use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
 use mahoro_dns::resolver::{
     CacheAlgorithm, DnsResolver, NameServer, NameServerProtocol, ResolverConfig,
 };
+use mahoro_dns::upstream::{DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
 use mahoro_outbound::adapter::{BoxFuture, DialContext, ProxyAdapter, ProxyInfo, ProxyType};
@@ -219,15 +220,13 @@ impl Tunnel {
             }
         }
 
-        let nameservers: Vec<NameServer> = raw
-            .dns
-            .nameserver
-            .iter()
-            .map(|s| NameServer::parse(s))
-            .collect::<Result<_, _>>()
-            .map_err(|error| error.to_string())?;
+        let nameservers = crate::dns_config::parse_nameservers(
+            raw.dns.nameserver.iter().map(String::as_str),
+            raw.dns.respect_rules,
+        )?;
         let direct_nameservers = crate::dns_config::parse_nameservers(
             raw.dns.direct_nameserver.iter().map(String::as_str),
+            false,
         )?;
         let default_nameservers: Vec<NameServer> = raw
             .dns
@@ -286,6 +285,7 @@ impl Tunnel {
         }
         let proxy_nameservers = crate::dns_config::parse_nameservers(
             raw.dns.proxy_server_nameserver.iter().map(String::as_str),
+            false,
         )?;
         let proxy_policy = crate::dns_config::nameserver_policy(
             raw,
@@ -293,6 +293,7 @@ impl Tunnel {
             &rule_providers,
             &raw.dns.proxy_server_nameserver_policy,
             "dns.proxy-server-nameserver-policy",
+            false,
         )?;
         if proxy_nameservers.is_empty() && !raw.dns.proxy_server_nameserver_policy.is_empty() {
             return Err("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set".into());
@@ -309,6 +310,7 @@ impl Tunnel {
                 &rule_providers,
                 &raw.dns.nameserver_policy,
                 "dns.nameserver-policy",
+                raw.dns.respect_rules,
             )?),
             hosts: Arc::new(hosts),
             use_hosts: raw.dns.use_hosts,
@@ -389,7 +391,13 @@ impl Tunnel {
                 .map(|rule| Arc::new(RuleWrapper::new(rule)))
                 .collect(),
         );
-        Ok(Arc::new(tunnel))
+        let tunnel = Arc::new(tunnel);
+        if raw.dns.enable {
+            tunnel
+                .resolver
+                .set_upstream_router(Arc::new(DnsRoute(Arc::downgrade(&tunnel))));
+        }
+        Ok(tunnel)
     }
 
     fn dialer_for(raw: &RawConfig) -> Arc<Dialer> {
@@ -952,6 +960,95 @@ impl Tunnel {
         let relay_res = relay_bidirectional(inbound, outbound, &tracker, &cancel).await;
         tracker.close();
         relay_res
+    }
+}
+
+#[derive(Debug)]
+struct DnsRoute(Weak<Tunnel>);
+
+impl DnsRoute {
+    fn tunnel(&self) -> io::Result<Arc<Tunnel>> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| io::Error::other("DNS tunnel has retired"))
+    }
+
+    async fn outbound(
+        tunnel: &Tunnel,
+        route: &str,
+        metadata: &mut Metadata,
+    ) -> (Arc<dyn ProxyAdapter>, DialContext) {
+        let mut context = tunnel.dial_context();
+        if route == RESPECT_RULES_TAG {
+            let matched = tunnel.match_proxy_for_destination(metadata).await;
+            return (matched.adapter, context);
+        }
+        if let Some(proxy) = tunnel.get_proxy(route) {
+            return (proxy, context);
+        }
+
+        let mut options = context.dialer.default_options().clone();
+        options.interface_name = Some(route.to_owned());
+        context.dialer = Arc::new(Dialer::new(options));
+        (Arc::new(DirectAdapter::new()), context)
+    }
+
+    fn metadata(host: &str, addr: SocketAddr, network: Network) -> Metadata {
+        Metadata {
+            inbound_type: InboundType::Inner,
+            network,
+            host: if host.parse::<IpAddr>().is_ok() {
+                String::new()
+            } else {
+                host.to_owned()
+            },
+            dst_ip: Some(addr.ip()),
+            dst_port: addr.port(),
+            ..Default::default()
+        }
+    }
+}
+
+impl UpstreamRouter for DnsRoute {
+    fn connect<'a>(
+        &'a self,
+        route: &'a str,
+        host: &'a str,
+        addr: SocketAddr,
+    ) -> DnsIo<'a, Box<dyn DnsStream>> {
+        Box::pin(async move {
+            let tunnel = self.tunnel()?;
+            let mut metadata = Self::metadata(host, addr, Network::Tcp);
+            let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            let stream = proxy.dial_tracked(&metadata, &context).await?;
+            Ok(Box::new(tunnel.proxy_dialer.track(stream, metadata)) as Box<dyn DnsStream>)
+        })
+    }
+
+    fn exchange_datagram<'a>(
+        &'a self,
+        route: &'a str,
+        host: &'a str,
+        addr: SocketAddr,
+        query: &'a [u8],
+    ) -> DnsIo<'a, Vec<u8>> {
+        Box::pin(async move {
+            let tunnel = self.tunnel()?;
+            let mut metadata = Self::metadata(host, addr, Network::Udp);
+            let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            let datagram = proxy.dial_datagram(&metadata, &context).await?;
+            let destination = datagram.destination;
+            let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
+            socket.send_to(query, destination).await?;
+            let mut buffer = vec![0; 4096];
+            loop {
+                let (length, peer) = socket.recv_from(&mut buffer).await?;
+                if peer == destination {
+                    buffer.truncate(length);
+                    return Ok(buffer);
+                }
+            }
+        })
     }
 }
 

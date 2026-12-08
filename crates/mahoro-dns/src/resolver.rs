@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -29,6 +29,7 @@ use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
+use crate::upstream::{DnsStream, UpstreamRouter};
 use crate::wire_cache::WireCache;
 
 /// Default per-upstream DNS query timeout.
@@ -121,7 +122,12 @@ impl NameServer {
         let (base, tag) = match trimmed.split_once('#') {
             Some((left, right)) => (
                 left.trim(),
-                (!right.trim().is_empty()).then(|| right.trim().to_string()),
+                right
+                    .rsplit('&')
+                    .find(|part| !part.contains('='))
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned),
             ),
             None => (trimmed, None),
         };
@@ -315,6 +321,7 @@ pub struct DnsResolver {
     cache: Arc<WireCache>,
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
+    upstream_router: OnceLock<Arc<dyn UpstreamRouter>>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
 
@@ -330,6 +337,7 @@ impl DnsResolver {
             )),
             direct: None,
             proxy_server: None,
+            upstream_router: OnceLock::new(),
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
@@ -391,6 +399,13 @@ impl DnsResolver {
         [self.direct(), self.proxy_server.as_deref()]
             .into_iter()
             .flatten()
+    }
+
+    pub fn set_upstream_router(&self, router: Arc<dyn UpstreamRouter>) {
+        self.upstream_router.get_or_init(|| router.clone());
+        for resolver in self.outbound_resolvers() {
+            resolver.set_upstream_router(router.clone());
+        }
     }
 
     pub fn set_ipv6(&self, enabled: bool) {
@@ -874,6 +889,7 @@ impl DnsResolver {
         let dial_opts = self.config.dial_options.clone();
         let tls_opts = self.config.tls_options.clone();
         let bootstrap = self.config.default_nameservers.clone();
+        let router = self.upstream_router.get().cloned();
 
         async move {
             if let Some(response) = synthetic {
@@ -886,8 +902,18 @@ impl DnsResolver {
                 let opts = dial_opts.clone();
                 let t_opts = tls_opts.clone();
                 let boot = bootstrap.clone();
+                let router = router.clone();
                 set.spawn(async move {
-                    exchange_upstream(&server, &bytes, timeout, &opts, &t_opts, &boot).await
+                    exchange_upstream(
+                        &server,
+                        &bytes,
+                        timeout,
+                        &opts,
+                        &t_opts,
+                        &boot,
+                        router.as_deref(),
+                    )
+                    .await
                 });
             }
 
@@ -984,9 +1010,15 @@ async fn resolve_bootstrap_addr(
             .map_err(|e| DnsError::Proto(e.to_string()))?;
         for ns in bootstrap {
             if let Some(ns_addr) = ns.socket_addr() {
+                let upstream = UpstreamDial {
+                    addr: ns_addr,
+                    host: &ns.host,
+                    options: dial_opts,
+                    route: None,
+                };
                 let res = match ns.protocol {
-                    NameServerProtocol::Udp => exchange_udp(ns_addr, &q, timeout).await,
-                    NameServerProtocol::Tcp => exchange_tcp(ns_addr, &q, timeout, dial_opts).await,
+                    NameServerProtocol::Udp => exchange_udp(&upstream, &q, timeout).await,
+                    NameServerProtocol::Tcp => exchange_tcp(&upstream, &q, timeout).await,
                     _ => continue,
                 };
                 if let Ok(msg) = res {
@@ -1009,6 +1041,29 @@ async fn resolve_bootstrap_addr(
     })
 }
 
+struct UpstreamDial<'a> {
+    addr: SocketAddr,
+    host: &'a str,
+    options: &'a DialOptions,
+    route: Option<(&'a dyn UpstreamRouter, &'a str)>,
+}
+
+impl UpstreamDial<'_> {
+    async fn connect(&self) -> Result<Box<dyn DnsStream>, DnsError> {
+        if let Some((router, name)) = self.route {
+            return router
+                .connect(name, self.host, self.addr)
+                .await
+                .map_err(|error| DnsError::ResolveFailed(error.to_string()));
+        }
+        let socket = Dialer::new(self.options.clone())
+            .dial_tcp(self.addr, None)
+            .await
+            .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
+        Ok(Box::new(socket))
+    }
+}
+
 async fn exchange_upstream(
     server: &NameServer,
     query: &[u8],
@@ -1016,28 +1071,22 @@ async fn exchange_upstream(
     dial_opts: &DialOptions,
     tls_opts: &TlsClientOptions,
     bootstrap: &[NameServer],
+    router: Option<&dyn UpstreamRouter>,
 ) -> Result<Message, DnsError> {
-    let addr = resolve_bootstrap_addr(server, bootstrap, timeout, dial_opts).await?;
+    let upstream = UpstreamDial {
+        addr: resolve_bootstrap_addr(server, bootstrap, timeout, dial_opts).await?,
+        host: &server.host,
+        options: dial_opts,
+        route: router.zip(server.tag.as_deref()),
+    };
 
     match server.protocol {
-        NameServerProtocol::Udp => exchange_udp(addr, query, timeout).await,
-        NameServerProtocol::Tcp => exchange_tcp(addr, query, timeout, dial_opts).await,
-        NameServerProtocol::Tls => {
-            exchange_dot(addr, &server.host, query, timeout, dial_opts, tls_opts).await
-        }
+        NameServerProtocol::Udp => exchange_udp(&upstream, query, timeout).await,
+        NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
+        NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, tls_opts).await,
         NameServerProtocol::Https => {
             let path = server.path.as_deref().unwrap_or("/dns-query");
-            exchange_doh(
-                addr,
-                &server.host,
-                server.port,
-                path,
-                query,
-                timeout,
-                dial_opts,
-                tls_opts,
-            )
-            .await
+            exchange_doh(&upstream, path, query, timeout, tls_opts).await
         }
         other => Err(DnsError::ResolveFailed(format!(
             "protocol {other:?} not yet wired (QUIC/DoQ/DoH3 follow in Wave 2C/2D)"
@@ -1046,11 +1095,9 @@ async fn exchange_upstream(
 }
 
 async fn exchange_dot(
-    addr: SocketAddr,
-    sni: &str,
+    upstream: &UpstreamDial<'_>,
     query: &[u8],
     timeout: Duration,
-    dial_opts: &DialOptions,
     base_tls_opts: &TlsClientOptions,
 ) -> Result<Message, DnsError> {
     let len = u16::try_from(query.len())
@@ -1062,15 +1109,12 @@ async fn exchange_dot(
     }
     let tls_client =
         TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-    let dialer = Dialer::new(dial_opts.clone());
+    let addr = upstream.addr;
 
     let fut = async {
-        let tcp = dialer
-            .dial_tcp(addr, None)
-            .await
-            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        let tcp = upstream.connect().await?;
         let mut tls = tls_client
-            .connect(tcp, sni)
+            .connect(tcp, upstream.host)
             .await
             .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
         tls.write_all(&len.to_be_bytes()).await?;
@@ -1089,25 +1133,20 @@ async fn exchange_dot(
         .map_err(|_| DnsError::ResolveFailed(format!("DoT DNS query to {addr} timed out")))?
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal DoH helper takes resolved endpoint and options"
-)]
 async fn exchange_doh(
-    addr: SocketAddr,
-    host: &str,
-    port: u16,
+    upstream: &UpstreamDial<'_>,
     path: &str,
     query: &[u8],
     timeout: Duration,
-    dial_opts: &DialOptions,
     base_tls_opts: &TlsClientOptions,
 ) -> Result<Message, DnsError> {
     let mut tls_opts = base_tls_opts.clone();
     tls_opts.alpn = vec!["http/1.1".to_string()];
     let tls_client =
         TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-    let dialer = Dialer::new(dial_opts.clone());
+    let addr = upstream.addr;
+    let host = upstream.host;
+    let port = addr.port();
 
     let host_header = if port == 443 {
         host.to_string()
@@ -1125,10 +1164,7 @@ async fn exchange_doh(
     );
 
     let fut = async {
-        let tcp = dialer
-            .dial_tcp(addr, None)
-            .await
-            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        let tcp = upstream.connect().await?;
         let mut tls = tls_client
             .connect(tcp, host)
             .await
@@ -1207,19 +1243,25 @@ fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>, DnsError> {
 }
 
 async fn exchange_udp(
-    addr: SocketAddr,
+    upstream: &UpstreamDial<'_>,
     query: &[u8],
     timeout: Duration,
 ) -> Result<Message, DnsError> {
-    let bind_addr: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().expect("valid IPv6 unspecified")
-    } else {
-        "0.0.0.0:0".parse().expect("valid IPv4 unspecified")
-    };
-    let sock = UdpSocket::bind(bind_addr).await?;
-    sock.connect(addr).await?;
-
+    let addr = upstream.addr;
     let fut = async {
+        if let Some((router, name)) = upstream.route {
+            let response = router
+                .exchange_datagram(name, upstream.host, addr, query)
+                .await?;
+            return Message::from_bytes(&response).map_err(|e| DnsError::Proto(e.to_string()));
+        }
+        let bind_addr: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().expect("valid IPv6 unspecified")
+        } else {
+            "0.0.0.0:0".parse().expect("valid IPv4 unspecified")
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
+        sock.connect(addr).await?;
         sock.send(query).await?;
         let mut buf = vec![0u8; 4096];
         let n = sock.recv(&mut buf).await?;
@@ -1231,20 +1273,16 @@ async fn exchange_udp(
 }
 
 async fn exchange_tcp(
-    addr: SocketAddr,
+    upstream: &UpstreamDial<'_>,
     query: &[u8],
     timeout: Duration,
-    dial_opts: &DialOptions,
 ) -> Result<Message, DnsError> {
     let len = u16::try_from(query.len())
         .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".to_string()))?;
 
-    let dialer = Dialer::new(dial_opts.clone());
+    let addr = upstream.addr;
     let fut = async {
-        let mut stream = dialer
-            .dial_tcp(addr, None)
-            .await
-            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        let mut stream = upstream.connect().await?;
         stream.write_all(&len.to_be_bytes()).await?;
         stream.write_all(query).await?;
         let mut hdr = [0u8; 2];
@@ -1314,6 +1352,7 @@ fn extract_ips_and_ttl(msg: &Message, record_type: RecordType) -> (Vec<IpAddr>, 
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
@@ -1322,11 +1361,41 @@ mod tests {
     use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
     use mahoro_common::constant::DnsMode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
     use crate::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
     use crate::hosts::HostsTable;
     use crate::resolver::{DnsResolver, NameServer, NameServerProtocol, ResolverConfig};
+    use crate::upstream::{DnsIo, DnsStream, UpstreamRouter};
+
+    #[derive(Debug)]
+    struct LoopbackUpstreamRouter(SocketAddr);
+
+    impl UpstreamRouter for LoopbackUpstreamRouter {
+        fn connect<'a>(
+            &'a self,
+            route: &'a str,
+            host: &'a str,
+            addr: SocketAddr,
+        ) -> DnsIo<'a, Box<dyn DnsStream>> {
+            Box::pin(async move {
+                assert_eq!(route, "relay");
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(addr.port(), 1);
+                Ok(Box::new(TcpStream::connect(self.0).await?) as Box<dyn DnsStream>)
+            })
+        }
+
+        fn exchange_datagram<'a>(
+            &'a self,
+            _route: &'a str,
+            _host: &'a str,
+            _addr: SocketAddr,
+            _query: &'a [u8],
+        ) -> DnsIo<'a, Vec<u8>> {
+            Box::pin(async { Err(io::Error::other("unexpected UDP query")) })
+        }
+    }
 
     #[test]
     fn parses_mihomo_nameserver_urls() {
@@ -1512,31 +1581,33 @@ mod tests {
         let dot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dot_addr = dot_listener.local_addr().unwrap();
         tokio::spawn(async move {
-            if let Ok((tcp, _)) = dot_listener.accept().await
-                && let Ok(mut tls) = dot_acceptor.accept(tcp).await
-            {
-                let mut hdr = [0u8; 2];
-                tls.read_exact(&mut hdr).await.unwrap();
-                let len = usize::from(u16::from_be_bytes(hdr));
-                let mut buf = vec![0u8; len];
-                tls.read_exact(&mut buf).await.unwrap();
-                let req = Message::from_bytes(&buf).unwrap();
-                let q = req.queries[0].clone();
-                let mut resp = Message::response(req.metadata.id, OpCode::Query);
-                resp.metadata.message_type = MessageType::Response;
-                resp.metadata.response_code = ResponseCode::NoError;
-                resp.add_query(q.clone());
-                resp.add_answer(Record::from_rdata(
-                    q.name().clone(),
-                    60,
-                    RData::A(Ipv4Addr::new(1, 1, 1, 1).into()),
-                ));
-                let out = resp.to_bytes().unwrap();
-                tls.write_all(&(out.len() as u16).to_be_bytes())
-                    .await
-                    .unwrap();
-                tls.write_all(&out).await.unwrap();
-                let _ = tls.shutdown().await;
+            for _ in 0..2 {
+                if let Ok((tcp, _)) = dot_listener.accept().await
+                    && let Ok(mut tls) = dot_acceptor.accept(tcp).await
+                {
+                    let mut hdr = [0u8; 2];
+                    tls.read_exact(&mut hdr).await.unwrap();
+                    let len = usize::from(u16::from_be_bytes(hdr));
+                    let mut buf = vec![0u8; len];
+                    tls.read_exact(&mut buf).await.unwrap();
+                    let req = Message::from_bytes(&buf).unwrap();
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.metadata.message_type = MessageType::Response;
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.add_query(q.clone());
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(Ipv4Addr::new(1, 1, 1, 1).into()),
+                    ));
+                    let out = resp.to_bytes().unwrap();
+                    tls.write_all(&(out.len() as u16).to_be_bytes())
+                        .await
+                        .unwrap();
+                    tls.write_all(&out).await.unwrap();
+                    let _ = tls.shutdown().await;
+                }
             }
         });
 
@@ -1551,53 +1622,57 @@ mod tests {
         let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let doh_addr = doh_listener.local_addr().unwrap();
         tokio::spawn(async move {
-            if let Ok((tcp, _)) = doh_listener.accept().await
-                && let Ok(mut tls) = doh_acceptor.accept(tcp).await
-            {
-                let mut req_buf = vec![0u8; 4096];
-                let mut total = 0usize;
-                let header_end = loop {
-                    let n = tls.read(&mut req_buf[total..]).await.unwrap();
-                    total += n;
-                    if let Some(pos) = req_buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos;
+            for _ in 0..2 {
+                if let Ok((tcp, _)) = doh_listener.accept().await
+                    && let Ok(mut tls) = doh_acceptor.accept(tcp).await
+                {
+                    let mut req_buf = vec![0u8; 4096];
+                    let mut total = 0usize;
+                    let header_end = loop {
+                        let n = tls.read(&mut req_buf[total..]).await.unwrap();
+                        total += n;
+                        if let Some(pos) =
+                            req_buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            break pos;
+                        }
+                    };
+                    let head_str = std::str::from_utf8(&req_buf[..header_end]).unwrap();
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap();
+                    let body_start = header_end + 4;
+                    while total < body_start + content_len {
+                        let n = tls.read(&mut req_buf[total..]).await.unwrap();
+                        total += n;
                     }
-                };
-                let head_str = std::str::from_utf8(&req_buf[..header_end]).unwrap();
-                let content_len: usize = head_str
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse().ok())
-                            .flatten()
-                    })
-                    .unwrap();
-                let body_start = header_end + 4;
-                while total < body_start + content_len {
-                    let n = tls.read(&mut req_buf[total..]).await.unwrap();
-                    total += n;
+                    let req = Message::from_bytes(&req_buf[body_start..body_start + content_len])
+                        .unwrap();
+                    let q = req.queries[0].clone();
+                    let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                    resp.metadata.message_type = MessageType::Response;
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.add_query(q.clone());
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(Ipv4Addr::new(8, 8, 8, 8).into()),
+                    ));
+                    let out = resp.to_bytes().unwrap();
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    tls.write_all(http_resp.as_bytes()).await.unwrap();
+                    tls.write_all(&out).await.unwrap();
+                    let _ = tls.shutdown().await;
                 }
-                let req =
-                    Message::from_bytes(&req_buf[body_start..body_start + content_len]).unwrap();
-                let q = req.queries[0].clone();
-                let mut resp = Message::response(req.metadata.id, OpCode::Query);
-                resp.metadata.message_type = MessageType::Response;
-                resp.metadata.response_code = ResponseCode::NoError;
-                resp.add_query(q.clone());
-                resp.add_answer(Record::from_rdata(
-                    q.name().clone(),
-                    60,
-                    RData::A(Ipv4Addr::new(8, 8, 8, 8).into()),
-                ));
-                let out = resp.to_bytes().unwrap();
-                let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    out.len()
-                );
-                tls.write_all(http_resp.as_bytes()).await.unwrap();
-                tls.write_all(&out).await.unwrap();
-                let _ = tls.shutdown().await;
             }
         });
 
@@ -1624,10 +1699,26 @@ mod tests {
                     .unwrap(),
             ],
             hosts: Arc::new(HostsTable::new(false)),
-            tls_options,
+            tls_options: tls_options.clone(),
             ..Default::default()
         });
         let r_doh = doh_resolver.resolve_ip("doh.example").await.unwrap();
         assert_eq!(r_doh.ips, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
+
+        for (url, endpoint, expected) in [
+            ("tls://127.0.0.1:1#relay", dot_addr, r_dot.ips),
+            ("https://127.0.0.1:1/dns-query#relay", doh_addr, r_doh.ips),
+        ] {
+            let routed = DnsResolver::new(ResolverConfig {
+                nameservers: vec![NameServer::parse(url).unwrap()],
+                tls_options: tls_options.clone(),
+                ..Default::default()
+            });
+            routed.set_upstream_router(Arc::new(LoopbackUpstreamRouter(endpoint)));
+            assert_eq!(
+                routed.resolve_ip("routed.example").await.unwrap().ips,
+                expected
+            );
+        }
     }
 }

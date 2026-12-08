@@ -11,6 +11,7 @@ use mahoro_dns::fakeip::{FakeIpFilter, FakeIpFilterMode, FakeIpRule};
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
 use mahoro_dns::resolver::NameServer;
+use mahoro_dns::upstream::RESPECT_RULES_TAG;
 use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
     load_ip_from_path, load_site_from_path,
@@ -171,6 +172,7 @@ pub(crate) fn nameserver_policy(
     providers: &RuleProviders,
     entries: &IndexMap<String, StringOrVec>,
     field: &str,
+    respect_rules: bool,
 ) -> Result<DnsPolicy, String> {
     let mut policy = DnsPolicy::default();
     let mut geosite = None;
@@ -186,7 +188,7 @@ pub(crate) fn nameserver_policy(
                 })
                 .collect(),
         };
-        let servers: Arc<[NameServer]> = parse_nameservers(servers)?.into();
+        let servers: Arc<[NameServer]> = parse_nameservers(servers, respect_rules)?.into();
         let (selector, list) = policy_selector(key);
         let list = if !matches!(selector, PolicySelector::Domain) && key.contains(',') {
             list.split_once(':').map_or(list, |(list, _)| list)
@@ -214,13 +216,18 @@ pub(crate) fn nameserver_policy(
 
 pub(crate) fn parse_nameservers<'a>(
     servers: impl IntoIterator<Item = &'a str>,
+    respect_rules: bool,
 ) -> Result<Vec<NameServer>, String> {
     servers
         .into_iter()
         .enumerate()
         .map(|(index, server)| {
-            NameServer::parse(server)
-                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
+            let mut server = NameServer::parse(server)
+                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
+            if respect_rules && server.tag.is_none() {
+                server.tag = Some(RESPECT_RULES_TAG.to_owned());
+            }
+            Ok(server)
         })
         .collect()
 }
@@ -394,16 +401,10 @@ pub(crate) fn fallback(raw: &RawConfig, home: &Path) -> Result<DnsFallback, Stri
     if raw.dns.fallback.is_empty() {
         return Ok(DnsFallback::default());
     }
-    let nameservers = raw
-        .dns
-        .fallback
-        .iter()
-        .enumerate()
-        .map(|(index, server)| {
-            NameServer::parse(server)
-                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let nameservers = parse_nameservers(
+        raw.dns.fallback.iter().map(String::as_str),
+        raw.dns.respect_rules,
+    )?;
     let mut fallback = DnsFallback {
         nameservers,
         lazy: raw.dns.fallback_lazy_query,
