@@ -31,6 +31,7 @@
 - [x] [rust/research/quic-and-congestion.md](research/quic-and-congestion.md)
 - [x] [rust/research/tun-and-smoltcp.md](research/tun-and-smoltcp.md)
 - [x] [rust/research/vpn-protocols.md](research/vpn-protocols.md)
+- [x] [rust/research/sing-yamux.md](research/sing-yamux.md)
 
 ## Units by Phase (187 units total, 112,595 LOC)
 
@@ -196,7 +197,7 @@
 | 7 | `transport/hysteria/core/` | 752 | 0 | 9 (0) | native-rust + app-replay | open |
 | 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | open |
 | 8 | `listener/reality/` | 102 | 58 | 0 (0) | native-rust + app-replay | open |
-| 8 | `listener/sing/` | 395 | 0 | 8 (0) | native-rust + app-replay | in_progress (Trojan sing-mux SMUX and H2Mux, TCP and both UDP framing modes, and padding verified.) |
+| 8 | `listener/sing/` | 395 | 0 | 8 (0) | native-rust + app-replay | in_progress (Trojan sing-mux SMUX, H2Mux and YAMux, TCP and both UDP framing modes, and padding verified.) |
 | 9 | `transport/anytls/` | 89 | 61 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/hysteria2_realm/` | 749 | 0 | 2 (1) | cgo-eligible | open |
 | 10 | `listener/shadowtls/` | 69 | 74 | 2 (0) | native-rust + app-replay | open |
@@ -208,7 +209,7 @@
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, and sing-mux SMUX and H2Mux with padding verified. YAMux, TCP Brutal, special destinations and alternative security layers pending.) |
+| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, and sing-mux SMUX, H2Mux and YAMux with padding verified. YAMux idle keepalive, TCP Brutal, special destinations and alternative security layers pending.) |
 | 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | open |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）

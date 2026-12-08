@@ -2,7 +2,7 @@
 
 mod padding;
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -14,6 +14,7 @@ use http::Response;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::h2stream::Http2Stream;
 use crate::packet_stream::{PacketFrame, PacketReader};
@@ -26,6 +27,7 @@ pub const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     Smux,
+    Yamux,
     H2Mux,
 }
 
@@ -81,12 +83,45 @@ where
 {
     match protocol {
         0 => crate::smux::serve(io, |stream| handle(Box::new(stream), Protocol::Smux)).await,
+        1 => serve_yamux(io, |stream| handle(stream, Protocol::Yamux)).await,
         2 => serve_h2mux(io, |stream| handle(Box::new(stream), Protocol::H2Mux)).await,
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported sing-mux protocol",
         )),
     }
+}
+
+async fn serve_yamux<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(Box<dyn MuxStream>) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
+    const MAX_STREAMS: usize = 1000;
+    let mut config = yamux::Config::default();
+    // One spare slot lets us reset a single overflow stream without closing the session.
+    config.set_max_num_streams(MAX_STREAMS + 1);
+    let mut connection = yamux::Connection::new(io.compat(), config, yamux::Mode::Server);
+    let mut streams = JoinSet::new();
+    // Polling the session also drives reads and writes for its active children.
+    let result = loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = streams.join_next(), if !streams.is_empty() => continue,
+            stream = poll_fn(|cx| connection.poll_next_inbound(cx)) => stream,
+        };
+        match accepted {
+            Some(Ok(stream)) if streams.len() < MAX_STREAMS => {
+                streams.spawn(handle(Box::new(stream.compat())));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => break Err(io::Error::other(error)),
+            None => break Ok(()),
+        }
+    };
+    streams.detach_all();
+    result
 }
 
 async fn serve_h2mux<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
@@ -116,7 +151,7 @@ where
                 connection.graceful_shutdown();
                 let _ = timeout(
                     Duration::from_secs(1),
-                    std::future::poll_fn(|cx| connection.poll_closed(cx)),
+                    poll_fn(|cx| connection.poll_closed(cx)),
                 ).await;
                 break Ok(());
             }

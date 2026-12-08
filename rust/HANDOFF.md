@@ -78,6 +78,7 @@
 - 命名 Trojan 支持 smux v1 的独立 TCP 和 UDP 子流。在原始连接、WebSocket 和 gRPC 上，对照验证了交错转发、连接元数据、分帧、拒绝嵌套复用和 TCP 子流关闭。Front Door 回退日志为空。[Trojan smux 入站实机对照](app-cases/trojan-smux-inbound-parity.py)
 - Trojan 的 sing-mux 入站支持 smux v1、两种会话版本、TCP、固定目的地和逐包目的地 UDP，以及 `mux-option.padding`。实机对照覆盖连接元数据、并发子流、填充结束后切换到无填充帧和拒绝未填充连接。[Trojan sing-mux 实机对照](app-cases/trojan-sing-mux-parity.py)
 - sing-mux 入站支持 H2Mux。参考 mihomo 客户端在 TLS 和带填充的 WebSocket 上验证了同一会话并发转发、TCP 大流量、UDP、TCP 半关闭和控制面元数据。[Trojan sing-mux 客户端实机对照](app-cases/trojan-sing-mux-client-parity.py)
+- sing-mux 入站支持 YAMux。上述客户端用例同时覆盖 YAMux，并验证第 1,001 条子流被单独重置后原有子流仍可用。Rust 库的 RTT 探测与参考版的 30 秒空闲保活存在差异。[YAMux 依赖研究](research/sing-yamux.md)
 - Trojan-SS 的入站 `ss-option` 和出站 `ss-opts` 支持参考 mihomo 的 10 种 AEAD、10 种旧版流加密及 `DUMMY`。独立 Mahoro、Front Door 与参考 mihomo 的各方向均通过 23 项 TCP/UDP 用例，另外验证了无证书入站、错误凭据及不支持的算法。Front Door 回退日志为空。[Trojan-SS 实机对照](app-cases/trojan-ss-parity.py)
 - Trojan 传输断开后，空闲 UDP 会话保留到 60 秒超时，控制面可以提前关闭该会话。实机脚本的 `--verify-expiry` 会等待会话自然过期。[Trojan UDP 生命周期实机对照](app-cases/trojan-inbound-parity.py)
 
