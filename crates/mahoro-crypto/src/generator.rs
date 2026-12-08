@@ -6,6 +6,8 @@ use std::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_RAW_URL};
+use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+use ml_kem::{DecapsulationKey, KeyExport, MlKem768};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -17,7 +19,7 @@ pub const X25519_KEY_SIZE: usize = 32;
 pub enum GenerateDispatch {
     /// Handled natively in Rust.
     Handled,
-    /// Deferred to a later-wave protocol module (e.g. `ech-keypair`, `vless-*`, `sudoku-keypair`).
+    /// The requested generator is handled by another build of the kernel.
     Deferred,
 }
 
@@ -96,10 +98,81 @@ pub fn gen_wg_keypair() -> Result<(String, String), GeneratorError> {
     Ok((BASE64_STD.encode(priv_bytes), BASE64_STD.encode(pub_bytes)))
 }
 
-/// Executes the `generate` CLI subcommand.
-///
-/// Returns [`GenerateDispatch::Deferred`] for subcommands that depend on later-wave protocol
-/// modules (`ech-keypair`, `vless-mlkem768`, `vless-x25519`, `sudoku-keypair`).
+fn key_material<const N: usize>(input: &str, label: &str) -> Result<[u8; N], GeneratorError> {
+    if input.is_empty() {
+        let mut random = [0; N];
+        getrandom::fill(&mut random).map_err(|error| GeneratorError::Rng(error.to_string()))?;
+        return Ok(random);
+    }
+    let input = input.replace(['\r', '\n'], "");
+    BASE64_RAW_URL
+        .decode(input)
+        .ok()
+        .and_then(|data| data.try_into().ok())
+        .ok_or_else(|| GeneratorError::InvalidArg(format!("invalid length of {label}")))
+}
+
+fn print_vless_keys(secret: &[u8], public: &[u8], secret_label: &str, public_label: &str) {
+    let secret = BASE64_RAW_URL.encode(secret);
+    let public_key = BASE64_RAW_URL.encode(public);
+    let hash = BASE64_RAW_URL.encode(blake3::hash(public).as_bytes());
+    println!("{secret_label}: {secret}");
+    println!("{public_label}: {public_key}");
+    println!("Hash32: {hash}");
+    println!("-----------------------");
+    println!("      Lazy-Config      ");
+    println!("-----------------------");
+    println!("[Server] decryption: \"mlkem768x25519plus.native.600s.{secret}\"");
+    println!("[Client] encryption: \"mlkem768x25519plus.native.0rtt.{public_key}\"");
+}
+
+fn append_vector(target: &mut Vec<u8>, data: &[u8]) {
+    target.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    target.extend_from_slice(data);
+}
+
+fn gen_ech_config(name: &str) -> Result<(String, String), GeneratorError> {
+    let len = u8::try_from(name.len())
+        .map_err(|_| GeneratorError::InvalidArg("ECH public name exceeds 255 bytes".to_owned()))?;
+    let secret = key_material::<32>("", "ECH private key")?;
+    let public = PublicKey::from(&StaticSecret::from(secret)).to_bytes();
+    let mut contents = vec![0, 0, 0x20];
+    append_vector(&mut contents, &public);
+    append_vector(&mut contents, &[0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 3]);
+    contents.extend_from_slice(&[0, len]);
+    contents.extend_from_slice(name.as_bytes());
+    contents.extend_from_slice(&[0, 0]);
+
+    let mut config = vec![0xfe, 0x0d];
+    append_vector(&mut config, &contents);
+    let mut list = Vec::new();
+    append_vector(&mut list, &config);
+
+    let mut keys = Vec::new();
+    append_vector(&mut keys, &secret);
+    append_vector(&mut keys, &config);
+    let mut pem = String::from("-----BEGIN ECH KEYS-----\n");
+    let encoded = BASE64_STD.encode(keys);
+    for offset in (0..encoded.len()).step_by(64) {
+        pem.push_str(&encoded[offset..(offset + 64).min(encoded.len())]);
+        pem.push('\n');
+    }
+    pem.push_str("-----END ECH KEYS-----\n");
+    Ok((BASE64_STD.encode(list), pem))
+}
+
+fn gen_sudoku_keypair() -> Result<([u8; 64], [u8; 32]), GeneratorError> {
+    let secret = Scalar::from_bytes_mod_order_wide(&key_material::<64>("", "Sudoku private key")?);
+    let left = Scalar::from_bytes_mod_order_wide(&key_material::<64>("", "Sudoku split key")?);
+    let right = secret - left;
+    let mut private = [0; 64];
+    private[..32].copy_from_slice(&left.to_bytes());
+    private[32..].copy_from_slice(&right.to_bytes());
+    let public = EdwardsPoint::mul_base(&secret).compress().to_bytes();
+    Ok((private, public))
+}
+
+/// Executes the generate CLI subcommand.
 pub fn run_cli(args: &[String]) -> Result<GenerateDispatch, GeneratorError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(GeneratorError::InvalidArg(
@@ -142,8 +215,37 @@ pub fn run_cli(args: &[String]) -> Result<GenerateDispatch, GeneratorError> {
             println!("PublicKey: {public_key}");
             Ok(GenerateDispatch::Handled)
         }
-        "ech-keypair" | "vless-mlkem768" | "vless-x25519" | "sudoku-keypair" => {
-            Ok(GenerateDispatch::Deferred)
+        "ech-keypair" => {
+            let name = args.get(1).ok_or_else(|| {
+                GeneratorError::InvalidArg(
+                    "Using: generate ech-keypair <plain_server_name>".to_owned(),
+                )
+            })?;
+            let (config, key) = gen_ech_config(name)?;
+            println!("Config: {config}");
+            println!("Key: {key}");
+            Ok(GenerateDispatch::Handled)
+        }
+        "vless-mlkem768" => {
+            let input = args.get(1).map(String::as_str).unwrap_or_default();
+            let seed = key_material::<64>(input, "ML-KEM-768 seed")?;
+            let key = DecapsulationKey::<MlKem768>::from_seed(seed.into());
+            print_vless_keys(&seed, &key.encapsulation_key().to_bytes(), "Seed", "Client");
+            Ok(GenerateDispatch::Handled)
+        }
+        "vless-x25519" => {
+            let input = args.get(1).map(String::as_str).unwrap_or_default();
+            let mut secret = key_material::<32>(input, "X25519 private key")?;
+            clamp_x25519(&mut secret);
+            let public = PublicKey::from(&StaticSecret::from(secret));
+            print_vless_keys(&secret, public.as_bytes(), "PrivateKey", "Password");
+            Ok(GenerateDispatch::Handled)
+        }
+        "sudoku-keypair" => {
+            let (private, public) = gen_sudoku_keypair()?;
+            println!("PrivateKey: {}", hex::encode(private));
+            println!("PublicKey: {}", hex::encode(public));
+            Ok(GenerateDispatch::Handled)
         }
         _ => Ok(GenerateDispatch::Handled),
     }
@@ -152,14 +254,28 @@ pub fn run_cli(args: &[String]) -> Result<GenerateDispatch, GeneratorError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        gen_reality_keypair, gen_shadowsocks_password, gen_uuid_v4, gen_wg_keypair,
-        gen_x25519_keypair,
+        gen_reality_keypair, gen_shadowsocks_password, gen_sudoku_keypair, gen_uuid_v4,
+        gen_wg_keypair, gen_x25519_keypair,
     };
     use base64::Engine;
     use base64::engine::general_purpose::{
         STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_RAW_URL,
     };
+    use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
     use uuid::Uuid;
+
+    #[test]
+    fn sudoku_split_key_recovers_public_point() {
+        let (private, public) = gen_sudoku_keypair().unwrap();
+        let left = Scalar::from_canonical_bytes(private[..32].try_into().unwrap()).unwrap();
+        let right = Scalar::from_canonical_bytes(private[32..].try_into().unwrap()).unwrap();
+        assert_eq!(
+            EdwardsPoint::mul_base(&(left + right))
+                .compress()
+                .to_bytes(),
+            public
+        );
+    }
 
     #[test]
     fn uuid_v4_is_valid() {

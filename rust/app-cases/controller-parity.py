@@ -260,6 +260,9 @@ rules:
         case("lowercase scheme", "GET", "/", auth=f"bearer {SECRET}")
         case("query token on HTTP", "GET", f"/?{TOKEN_QUERY}", auth=None)
         case("unknown path", "GET", "/missing", auth=None)
+        case("version HEAD", "HEAD", "/version")
+        case("unregistered version method", "POST", "/version", auth=None)
+        case("unregistered method on missing proxy", "POST", "/proxies/missing")
         cors = {"Origin": "https://panel.example.test"}
         case("CORS unauthorized", "GET", "/", auth=None, headers=cors)
         preflight = {**cors, "Access-Control-Request-Method": "PATCH", "Access-Control-Request-Headers": "authorization, content-type",
@@ -378,6 +381,36 @@ rules:
     return cases
 
 
+def verify_generators(original, build):
+    def output(binary, name, *args):
+        return subprocess.check_output([binary, "generate", name, *args], text=True)
+
+    for name, length in (("vless-mlkem768", 64), ("vless-x25519", 32)):
+        seed = base64.urlsafe_b64encode(bytes(range(length))).decode().rstrip("=")
+        assert output(original, name, seed) == output(build, name, seed), name
+
+    def ech_shape(binary):
+        lines = output(binary, "ech-keypair", "cover.example.test").splitlines()
+        assert lines[0].startswith("Config: ")
+        assert lines[1] == "Key: -----BEGIN ECH KEYS-----"
+        end = lines.index("-----END ECH KEYS-----")
+        keys = base64.b64decode("".join(lines[2:end]), validate=True)
+        config_list = base64.b64decode(lines[0].removeprefix("Config: "), validate=True)
+        config = config_list[2:]
+        assert int.from_bytes(config_list[:2], "big") == len(config)
+        assert keys[:2] == b"\x00\x20"
+        assert int.from_bytes(keys[34:36], "big") == len(config) and keys[36:] == config
+        assert config[:2] == b"\xfe\x0d" and config[7:9] == b"\x00\x20"
+        return config[:9] + config[41:]
+
+    assert ech_shape(original) == ech_shape(build), "ech-keypair"
+    for binary in (original, build):
+        private, public = output(binary, "sudoku-keypair").splitlines()
+        assert re.fullmatch(r"PrivateKey: [0-9a-f]{128}", private)
+        assert re.fullmatch(r"PublicKey: [0-9a-f]{64}", public)
+    print("CLI generator parity 4/4")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -398,6 +431,7 @@ def main():
             print(f"FAIL {name}")
             print("\n".join(difflib.unified_diff(lines(expected), lines(actual), fromfile="mihomo", tofile="mahoro", lineterm="")))
     print(f"External Controller parity {len(original) - failed}/{len(original)}")
+    verify_generators(args.original, args.build)
     return bool(failed)
 
 

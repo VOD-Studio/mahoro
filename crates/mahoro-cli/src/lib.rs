@@ -4,12 +4,16 @@ mod executor;
 mod flags;
 
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use axum_server::tls_rustls::RustlsConfig;
+use base64::DecodeError;
+use base64::Engine;
+use base64::alphabet;
+use base64::engine::general_purpose::{GeneralPurpose, PAD};
 use mahoro_api::{ConfigChange, ConfigRuntime, Controller};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{CacheStore, DEFAULT_CACHE_FILENAME};
@@ -75,7 +79,6 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
         return start(settings, config).map_err(|error| (1, error));
     }
     let start = Instant::now();
-    info("Start initial configuration in progress");
     let display = match &settings.source {
         ConfigSource::File(path) => path.display().to_string(),
         ConfigSource::Bytes(_) => "config.yaml".to_owned(),
@@ -85,6 +88,7 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
         Ok(config)
     }) {
         Ok(config) => {
+            info("Start initial configuration in progress");
             info(&format!(
                 "Geodata Loader mode: {}",
                 config.raw.geodata_loader
@@ -101,7 +105,7 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
             Ok(())
         }
         Err(error) => {
-            println!("{error}");
+            log_line("error", &error);
             if matches!(settings.source, ConfigSource::Bytes(_)) {
                 println!("configuration test failed");
             } else {
@@ -113,8 +117,12 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
 }
 
 fn info(message: &str) {
+    log_line("info", message);
+}
+
+fn log_line(level: &str, message: &str) {
     let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    println!("time=\"{now}\" level=info msg={message:?}");
+    println!("time=\"{now}\" level={level} msg={message:?}");
 }
 
 fn collect_feature_tags() -> Vec<&'static str> {
@@ -160,22 +168,30 @@ impl Settings {
     fn new(flags: Flags, may_read_stdin: bool) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let home = if flags.value("d").is_empty() {
-            std::env::var_os("HOME")
+            let default_home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cwd.clone())
                 .join(".config")
-                .join("mihomo")
+                .join("mihomo");
+            match std::env::var_os("XDG_CONFIG_HOME") {
+                Some(xdg) if !default_home.exists() => PathBuf::from(xdg).join("mihomo"),
+                _ => default_home,
+            }
         } else {
             cwd.join(flags.value("d"))
         };
         let source = if !flags.value("config").is_empty() {
-            let text = flags.value("config").replace(['\r', '\n'], "");
-            ConfigSource::Bytes(
-                STANDARD
-                    .decode(text)
-                    .map_err(|error| format!("Initial configuration error: {error}"))?,
-            )
+            let bytes = decode_config_string(flags.value("config")).map_err(|offset| {
+                log_line(
+                    "fatal",
+                    &format!(
+                        "Initial configuration error: illegal base64 data at input byte {offset}"
+                    ),
+                );
+                String::new()
+            })?;
+            ConfigSource::Bytes(bytes)
         } else {
             match flags.value("f") {
                 "-" if may_read_stdin => {
@@ -226,6 +242,29 @@ impl Settings {
     }
 }
 
+fn decode_config_string(value: &str) -> Result<Vec<u8>, usize> {
+    let engine = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        PAD.with_decode_allow_trailing_bits(true),
+    );
+    let text = value.replace(['\r', '\n'], "");
+    engine.decode(&text).map_err(|error| {
+        let offset = match error {
+            DecodeError::InvalidByte(offset, _) | DecodeError::InvalidLastSymbol(offset, _) => {
+                offset
+            }
+            DecodeError::InvalidLength(_) => text.len() / 4 * 4,
+            DecodeError::InvalidPadding => text.find('=').unwrap_or(text.len() / 4 * 4),
+        };
+        value
+            .bytes()
+            .enumerate()
+            .filter(|(_, byte)| !matches!(byte, b'\r' | b'\n'))
+            .nth(offset)
+            .map_or(value.len(), |(original, _)| original)
+    })
+}
+
 /// Runs supported daemon invocations from the migration front door.
 pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     let flags = Flags::parse(args).ok()?;
@@ -235,10 +274,17 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     {
         return None;
     }
+    if !flags.value("config").is_empty() {
+        decode_config_string(flags.value("config")).ok()?;
+    }
     let settings = Settings::new(flags, false).ok()?;
     let config = settings.load().ok()?;
     ensure_supported_inbounds(&config.raw).ok()?;
     check_controller(&config.raw).ok()?;
+    if !config.raw.proxy_providers.is_empty() || !config.raw.rule_providers.is_empty() {
+        return None;
+    }
+    Tunnel::from_validated_config(&config, None, ConnectionManager::new()).ok()?;
     Some(match start(settings, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -249,10 +295,19 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
 }
 
 fn check_controller(raw: &RawConfig) -> Result<(), String> {
-    if !raw.external_controller_tls.is_empty() || !raw.external_controller_pipe.is_empty() {
-        Err("TLS and named pipe External Controller listeners are unavailable".to_owned())
+    if !raw.external_controller_pipe.is_empty() {
+        Err("External Controller named pipes are unavailable".to_owned())
     } else if !cfg!(unix) && !raw.external_controller_unix.is_empty() {
         Err("Unix sockets are unavailable on this platform".to_owned())
+    } else if !raw.external_controller_tls.is_empty()
+        && (!raw.tls.ech_key.is_empty()
+            || !raw.tls.client_auth_cert.is_empty()
+            || !matches!(
+                raw.tls.client_auth_type.as_str(),
+                "" | "no" | "NoClientCert"
+            ))
+    {
+        Err("External Controller TLS client authentication and ECH are unavailable".to_owned())
     } else {
         Ok(())
     }
@@ -285,6 +340,27 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), St
                 .map_err(|error| format!("external-controller {addr}: {error}"))?,
         )
     };
+    let tls = if raw.external_controller_tls.is_empty() {
+        None
+    } else {
+        let address = &raw.external_controller_tls;
+        let cert = read_pem(&settings.home, &raw.tls.certificate, "certificate")?;
+        let key = read_pem(&settings.home, &raw.tls.private_key, "private key")?;
+        let config = mahoro_tls::ca::build_server_config(
+            &cert,
+            &key,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .map_err(|error| format!("external-controller-tls: {error}"))?;
+        let listener = controller_tcp(address, raw.external_controller_routing_mark)
+            .await
+            .and_then(TcpListener::into_std)
+            .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
+        Some(
+            axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(config))
+                .map_err(|error| format!("external-controller-tls {address}: {error}"))?,
+        )
+    };
     #[cfg(unix)]
     let unix = if raw.external_controller_unix.is_empty() {
         None
@@ -308,6 +384,10 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), St
             info(&format!("RESTful API listening at: {address}"));
         }
         tasks.spawn(async move { controller.serve(listener).await });
+    }
+    if let Some(server) = tls {
+        let router = controller.clone().router();
+        tasks.spawn(async move { server.serve(router.into_make_service()).await });
     }
     #[cfg(unix)]
     if let Some((listener, _cleanup)) = unix {
@@ -340,6 +420,17 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), St
     stats.close_all();
     tasks.shutdown().await;
     run_script(settings.flags.value("post-down")).await
+}
+
+fn read_pem(home: &Path, value: &str, label: &str) -> Result<Vec<u8>, String> {
+    if value.trim_start().starts_with("-----BEGIN ") {
+        return Ok(value.as_bytes().to_vec());
+    }
+    if value.is_empty() {
+        return Err(format!("external-controller-tls: missing {label}"));
+    }
+    std::fs::read(home.join(value))
+        .map_err(|error| format!("external-controller-tls {label}: {error}"))
 }
 
 async fn controller_tcp(address: &str, mark: i32) -> io::Result<TcpListener> {

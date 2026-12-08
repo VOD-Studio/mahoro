@@ -24,6 +24,14 @@ fn find(config: &RunningConfig, name: &str) -> Result<Arc<dyn ProxyAdapter>, Api
         .ok_or_else(ApiError::not_found)
 }
 
+pub async fn reject_method(
+    State(state): State<Controller>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    find(&state.runtime.current(), &name)?;
+    Ok(StatusCode::METHOD_NOT_ALLOWED)
+}
+
 fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
     let info = proxy.info();
     let group = info.all.is_some();

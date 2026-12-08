@@ -86,7 +86,9 @@ impl Controller {
         let configs = get(configs::get).patch(configs::patch).put(configs::put);
         let proxy = get(proxies::get)
             .put(proxies::select)
-            .delete(proxies::unfix);
+            .delete(proxies::unfix)
+            .head(proxies::reject_method)
+            .fallback(proxies::reject_method);
         let connections = get(streams::connections).delete(streams::close_all);
         let mut router = Router::new()
             .route("/", get(|| async { Json(json!({"hello": "mihomo"})) }))
@@ -178,6 +180,14 @@ fn is_websocket(headers: &HeaderMap) -> bool {
 }
 
 async fn authenticate(State(state): State<Controller>, request: Request, next: Next) -> Response {
+    if request.method() != Method::GET
+        && matches!(
+            request.uri().path(),
+            "/" | "/version" | "/traffic" | "/memory" | "/logs"
+        )
+    {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let cfg = state.runtime.current().raw;
     if state.local_socket || cfg.secret.is_empty() {
         return next.run(request).await;

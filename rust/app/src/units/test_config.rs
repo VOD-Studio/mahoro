@@ -110,8 +110,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
 
     let (config_bytes, display_path) = if !flags.config_string.is_empty() {
         let Ok(bytes) = BASE64_STD.decode(&flags.config_string) else {
-            // Defer exact Go base64 error formatting to original.
-            return None;
+            return Some(mahoro_cli::run(&args));
         };
         (bytes, "config.yaml".to_owned())
     } else if flags.config_file == "-" {
