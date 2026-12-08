@@ -1,5 +1,7 @@
 //! Converts share links from plaintext or Base64 subscriptions into proxy definitions.
 
+mod v2ray;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -48,6 +50,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 }
                 "ss" => shadowsocks(body, &mut names),
                 "trojan" => trojan(body, &mut names),
+                "vless" | "vmess" => v2ray::xray(&scheme, body, &mut names),
                 _ => None,
             }
         })
@@ -327,13 +330,15 @@ fn proxy_definition(kind: &str, name: String, server: &str, port: u16) -> Defini
     ])
 }
 
-fn query_values(link: &Url) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
+type QueryValues<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
+
+fn query_values(link: &Url) -> QueryValues<'_> {
     first_values(link.query_pairs())
 }
 
 fn first_values<'a>(
     pairs: impl IntoIterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
-) -> HashMap<Cow<'a, str>, Cow<'a, str>> {
+) -> QueryValues<'a> {
     let mut values = HashMap::new();
     for (key, value) in pairs {
         values.entry(key).or_insert(value);
@@ -341,7 +346,7 @@ fn first_values<'a>(
     values
 }
 
-fn query_text<'a>(values: &'a HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) -> &'a str {
+fn query_text<'a>(values: &'a QueryValues<'_>, key: &str) -> &'a str {
     values.get(key).map_or("", Cow::as_ref)
 }
 

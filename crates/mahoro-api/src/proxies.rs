@@ -63,10 +63,22 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
         .map(|store| store.url_history())
         .unwrap_or_default();
     let alive = proxy.delay_store().is_none_or(|store| store.alive());
+    let uot = flag("udp-over-tcp")
+        || matches!(
+            info.proxy_type,
+            ProxyType::Trojan | ProxyType::Vless | ProxyType::Vmess
+        );
+    let xudp = match info.proxy_type {
+        ProxyType::Vless => {
+            !matches!(string("packet-encoding"), "packet" | "packetaddr")
+                && (flag("xudp") || !flag("packet-addr"))
+        }
+        ProxyType::Vmess => flag("xudp") || string("packet-encoding") == "xudp",
+        _ => info.xudp,
+    };
     let mut result = json!({
         "type": info.proxy_type, "name": info.name, "udp": info.udp && !flag("disable-udp"),
-        "uot": flag("udp-over-tcp") || info.proxy_type == ProxyType::Trojan,
-        "xudp": info.xudp, "tfo": flag("tfo"), "mptcp": flag("mptcp"),
+        "uot": uot, "xudp": xudp, "tfo": flag("tfo"), "mptcp": flag("mptcp"),
         "smux": false, "interface": string("interface-name"),
         "routing-mark": match definition.and_then(|def| def.get("routing-mark")) {
             Some(DynValue::Int(value)) => *value,

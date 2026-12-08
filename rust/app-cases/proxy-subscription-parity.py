@@ -74,7 +74,8 @@ def route_through(ctl, mixed, destination, group, name, provider):
     assert result[0] == 204
     with proxy_client(mixed, destination, "http") as stream:
         stream.sendall(b"ping")
-        assert stream.recv(4) == b"pong"
+        with stream.makefile("rb") as result:
+            assert result.read(4) == b"pong", name
         active = request(ctl, "GET", "/connections")[2]["connections"]
         connection = next(value for value in active if value["metadata"]["sourcePort"] == str(stream.getsockname()[1]))
         assert connection["chains"] == [name, group]
@@ -247,16 +248,75 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def xray(original, binary):
+    upstream_ctl, upstream_mixed, vless_port, vless_ws, vmess_port, ctl, mixed = free_ports(7)
+    uuid = "4a07b40a-4d43-4136-a19a-e45d2271641a"
+    upstream = f"""
+mixed-port: {upstream_mixed}
+log-level: silent
+listeners:
+  - name: vless-fixture
+    type: vless
+    listen: "{LOOPBACK}"
+    port: {vless_port}
+    allow-insecure: true
+    users: [{{username: fixture, uuid: "{uuid}"}}]
+  - name: websocket-fixture
+    type: vless
+    listen: "{LOOPBACK}"
+    port: {vless_ws}
+    allow-insecure: true
+    ws-path: /bridge
+    users: [{{username: fixture, uuid: "{uuid}"}}]
+  - name: vmess-fixture
+    type: vmess
+    listen: "{LOOPBACK}"
+    port: {vmess_port}
+    users: [{{username: fixture, uuid: "{uuid}", alterId: 0}}]
+rules: ["MATCH,DIRECT"]
+"""
+    obfuscated_host = base64.b64encode(f"{LOOPBACK}:{vless_port}".encode()).decode().rstrip("=")
+    feed = f"""vless://{uuid}@{LOOPBACK}:{vless_port}?security=none&encryption=none#VLESS%20TCP
+vless://{uuid}@{obfuscated_host}?packetEncoding=packet#Encoded%20Endpoint
+vless://{uuid}@{LOOPBACK}:{vless_ws}?type=ws&path=%2Fbridge&host=proxy.test#VLESS%20WS
+vmess://{uuid}@{LOOPBACK}:{vmess_port}?encryption=aes-128-gcm#VMess%20AEAD
+vless://{uuid}@invalid.test#Missing%20Port
+"""
+    config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  nodes:
+    type: file
+    path: xray.txt
+proxy-groups:
+  - {{name: choose, type: select, use: [nodes]}}
+rules: ["MATCH,choose"]
+"""
+    cases = {}
+    with (
+        daemon(original, upstream, upstream_ctl, upstream_mixed),
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
+        daemon(binary, config, ctl, mixed, {"xray.txt": feed.encode()}),
+    ):
+        names = ["VLESS TCP", "Encoded Endpoint", "VLESS WS", "VMess AEAD"]
+        cases["Xray share links"] = provider_state(ctl, "nodes", names)
+        for name in names:
+            cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss", "trojan"))
+    parser.add_argument("--case", choices=("basic", "ss", "trojan", "xray"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
         "ss": lambda binary: shadowsocks(args.original, binary),
         "trojan": lambda binary: trojan(args.original, binary),
+        "xray": lambda binary: xray(args.original, binary),
     }
     selected = [args.case] if args.case else suites
     return bool(sum(compare(name, suites[name](args.original), suites[name](args.build), "Subscription")
