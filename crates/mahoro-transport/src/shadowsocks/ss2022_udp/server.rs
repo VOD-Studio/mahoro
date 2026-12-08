@@ -3,12 +3,11 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::XChaCha20Poly1305;
-
 use super::{
-    AeadInstance, AesHeaderCipher, CLIENT_HEADER_SIZE, KeyInit, PACKET_HEADER_SIZE, ReplayWindow,
-    SS2022_TIMESTAMP_TOLERANCE, SocksAddr, SsCipherKind, XNONCE_SIZE, decode_target, encode_body,
-    invalid, next_packet_id, open_xchacha, packet_header, read_u64, seal_xchacha, unix_timestamp,
+    AeadInstance, AesHeaderCipher, CLIENT_HEADER_SIZE, PACKET_HEADER_SIZE, ReplayWindow,
+    SS2022_TIMESTAMP_TOLERANCE, SocksAddr, SsCipherKind, XNONCE_SIZE, chacha_packet_cipher,
+    decode_target, encode_body, invalid, next_packet_id, open_xchacha, packet_header, read_u64,
+    seal_xchacha, unix_timestamp,
 };
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -35,7 +34,7 @@ enum RequestCipher {
         key: Vec<u8>,
         users: HashMap<[u8; PACKET_HEADER_SIZE], (usize, Vec<u8>)>,
     },
-    ChaCha(Arc<XChaCha20Poly1305>),
+    ChaCha(Arc<AeadInstance>),
 }
 
 struct Sessions {
@@ -60,7 +59,7 @@ impl Ss2022UdpServer {
     ) -> Self {
         assert_eq!(key.len(), kind.key_len(), "validated SS2022 UDP key");
         let cipher = match kind {
-            SsCipherKind::Blake3Aes128Gcm | SsCipherKind::Blake3Aes256Gcm => RequestCipher::Aes {
+            kind if kind.supports_ss2022_identities() => RequestCipher::Aes {
                 kind,
                 header: AesHeaderCipher::new(key),
                 key: key.to_vec(),
@@ -71,10 +70,9 @@ impl Ss2022UdpServer {
                     })
                     .collect(),
             },
-            SsCipherKind::Blake3Chacha20Poly1305 => {
-                assert!(users.next().is_none(), "SS2022 ChaCha20 is single-user");
-                let key: [u8; 32] = key.try_into().expect("validated ChaCha20 key");
-                RequestCipher::ChaCha(Arc::new(XChaCha20Poly1305::new(&key.into())))
+            SsCipherKind::Blake3Chacha8Poly1305 | SsCipherKind::Blake3Chacha20Poly1305 => {
+                assert!(users.next().is_none(), "SS2022 ChaCha is single-user");
+                RequestCipher::ChaCha(Arc::new(chacha_packet_cipher(kind, key)))
             }
             _ => unreachable!("validated SS2022 UDP cipher"),
         };
@@ -195,7 +193,7 @@ impl ClientSession {
         Self::with_ids(client, server, user, Some(incoming), cipher)
     }
 
-    fn new_chacha(client: u64, cipher: Arc<XChaCha20Poly1305>) -> Self {
+    fn new_chacha(client: u64, cipher: Arc<AeadInstance>) -> Self {
         Self::with_ids(
             client,
             rand::random(),
@@ -261,7 +259,7 @@ impl ClientSession {
 
 enum ReplyCipher {
     Aes(AesHeaderCipher, AeadInstance),
-    ChaCha(Arc<XChaCha20Poly1305>),
+    ChaCha(Arc<AeadInstance>),
 }
 
 /// Maintains the server's packet counter and independent cipher for one client session.
@@ -287,7 +285,7 @@ impl Ss2022UdpReply {
                 packet.extend_from_slice(&cipher.seal(&header[4..], &body));
                 Ok(packet)
             }
-            ReplyCipher::ChaCha(cipher) => seal_xchacha(cipher, header, &body),
+            ReplyCipher::ChaCha(cipher) => Ok(seal_xchacha(cipher, header, &body)),
         }
     }
 }
@@ -304,6 +302,11 @@ mod tests {
             (SsCipherKind::Blake3Aes256Gcm, false),
             (SsCipherKind::Blake3Aes128Gcm, true),
             (SsCipherKind::Blake3Aes256Gcm, true),
+            (SsCipherKind::Blake3Aes128Ccm, false),
+            (SsCipherKind::Blake3Aes256Ccm, false),
+            (SsCipherKind::Blake3Aes128Ccm, true),
+            (SsCipherKind::Blake3Aes256Ccm, true),
+            (SsCipherKind::Blake3Chacha8Poly1305, false),
             (SsCipherKind::Blake3Chacha20Poly1305, false),
         ] {
             let key = vec![0x42; kind.key_len()];

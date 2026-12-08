@@ -1153,10 +1153,7 @@ impl ShadowsocksAdapter {
         udp: bool,
     ) -> Result<Self, String> {
         let cipher = SsCipherKind::parse(cipher_name).map_err(|e| e.to_string())?;
-        let (identities, password) = if matches!(
-            cipher,
-            SsCipherKind::Blake3Aes128Gcm | SsCipherKind::Blake3Aes256Gcm
-        ) {
+        let (identities, password) = if cipher.supports_ss2022_identities() {
             password
                 .rsplit_once(':')
                 .map_or((None, password), |(identities, key)| {

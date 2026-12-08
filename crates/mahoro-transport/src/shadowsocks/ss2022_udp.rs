@@ -3,12 +3,11 @@
 use std::io;
 use std::sync::Mutex;
 
-use chacha20poly1305::XChaCha20Poly1305;
 use rand::RngExt;
 
 use super::{
-    Aead, AeadInstance, AesHeaderCipher, KeyInit, SS2022_MAX_PADDING, SS2022_TIMESTAMP_TOLERANCE,
-    SsCipherKind, unix_timestamp,
+    AeadInstance, AesHeaderCipher, SS2022_MAX_PADDING, SS2022_TIMESTAMP_TOLERANCE, SsCipherKind,
+    unix_timestamp,
 };
 use crate::socks5::SocksAddr;
 
@@ -38,7 +37,7 @@ impl Ss2022Udp {
         }
         let session_id: u64 = rand::random();
         let cipher = match kind {
-            SsCipherKind::Blake3Aes128Gcm | SsCipherKind::Blake3Aes256Gcm => {
+            kind if kind.supports_ss2022_identities() => {
                 let identity_headers = identities
                     .iter()
                     .zip(identities.iter().skip(1).map(Vec::as_slice).chain([key]))
@@ -59,9 +58,10 @@ impl Ss2022Udp {
                     outgoing: AeadInstance::new(kind, &session_key),
                 }))
             }
-            SsCipherKind::Blake3Chacha20Poly1305 if identities.is_empty() => {
-                let key: [u8; 32] = key.try_into().expect("validated ChaCha20 key");
-                PacketCipher::ChaCha(Box::new(XChaCha20Poly1305::new(&key.into())))
+            SsCipherKind::Blake3Chacha8Poly1305 | SsCipherKind::Blake3Chacha20Poly1305
+                if identities.is_empty() =>
+            {
+                PacketCipher::ChaCha(chacha_packet_cipher(kind, key))
             }
             _ => {
                 return Err(invalid(
@@ -83,7 +83,7 @@ impl Ss2022Udp {
 
         match &self.cipher {
             PacketCipher::Aes(aes) => Ok(aes.seal(header, &body)),
-            PacketCipher::ChaCha(cipher) => seal_xchacha(cipher, header, &body),
+            PacketCipher::ChaCha(cipher) => Ok(seal_xchacha(cipher, header, &body)),
         }
     }
 
@@ -155,31 +155,34 @@ fn decode_target(data: &[u8], padding: [u8; 2]) -> io::Result<(SocksAddr, &[u8])
     Ok((addr, &data[consumed..]))
 }
 
-fn seal_xchacha(
-    cipher: &XChaCha20Poly1305,
-    header: [u8; PACKET_HEADER_SIZE],
-    body: &[u8],
-) -> io::Result<Vec<u8>> {
+fn chacha_packet_cipher(kind: SsCipherKind, key: &[u8]) -> AeadInstance {
+    let extended = match kind {
+        SsCipherKind::Blake3Chacha8Poly1305 => SsCipherKind::Xchacha8IetfPoly1305,
+        SsCipherKind::Blake3Chacha20Poly1305 => SsCipherKind::Xchacha20IetfPoly1305,
+        _ => unreachable!("Shadowsocks 2022 ChaCha datagrams require a ChaCha cipher"),
+    };
+    AeadInstance::new(extended, key)
+}
+
+fn seal_xchacha(cipher: &AeadInstance, header: [u8; PACKET_HEADER_SIZE], body: &[u8]) -> Vec<u8> {
     let nonce: [u8; XNONCE_SIZE] = rand::random();
     let mut packet = nonce.to_vec();
     let mut plaintext = header.to_vec();
     plaintext.extend_from_slice(body);
-    let ciphertext = cipher
-        .encrypt(&nonce.into(), plaintext.as_slice())
-        .map_err(|_| io::Error::other("Shadowsocks 2022 UDP encryption failed"))?;
+    let ciphertext = cipher.seal(&nonce, &plaintext);
     packet.extend_from_slice(&ciphertext);
-    Ok(packet)
+    packet
 }
 
 fn open_xchacha(
-    cipher: &XChaCha20Poly1305,
+    cipher: &AeadInstance,
     packet: &[u8],
 ) -> io::Result<([u8; PACKET_HEADER_SIZE], Vec<u8>)> {
     let (nonce, ciphertext) = packet
         .split_first_chunk::<XNONCE_SIZE>()
         .ok_or_else(|| invalid("short Shadowsocks 2022 UDP nonce"))?;
     let mut body = cipher
-        .decrypt(&(*nonce).into(), ciphertext)
+        .open(nonce, ciphertext)
         .map_err(|_| invalid("Shadowsocks 2022 UDP authentication failed"))?;
     let header = *body
         .first_chunk::<PACKET_HEADER_SIZE>()
@@ -190,7 +193,7 @@ fn open_xchacha(
 
 enum PacketCipher {
     Aes(Box<AesSession>),
-    ChaCha(Box<XChaCha20Poly1305>),
+    ChaCha(AeadInstance),
 }
 
 struct AesSession {
@@ -360,7 +363,7 @@ mod tests {
                 let mut plaintext = header.to_vec();
                 plaintext.extend(body);
                 let mut packet = nonce.to_vec();
-                packet.extend(cipher.encrypt(&nonce.into(), plaintext.as_slice()).unwrap());
+                packet.extend_from_slice(&cipher.seal(&nonce, &plaintext));
                 packet
             }
         }
@@ -371,6 +374,9 @@ mod tests {
         for kind in [
             SsCipherKind::Blake3Aes128Gcm,
             SsCipherKind::Blake3Aes256Gcm,
+            SsCipherKind::Blake3Aes128Ccm,
+            SsCipherKind::Blake3Aes256Ccm,
+            SsCipherKind::Blake3Chacha8Poly1305,
             SsCipherKind::Blake3Chacha20Poly1305,
         ] {
             let session = Ss2022Udp::new(kind, &vec![0x53; kind.key_len()], &[]).unwrap();

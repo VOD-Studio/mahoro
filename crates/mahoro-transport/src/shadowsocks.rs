@@ -53,6 +53,9 @@ pub enum SsCipherKind {
     Xchacha20IetfPoly1305,
     Blake3Aes128Gcm,
     Blake3Aes256Gcm,
+    Blake3Aes128Ccm,
+    Blake3Aes256Ccm,
+    Blake3Chacha8Poly1305,
     Blake3Chacha20Poly1305,
 }
 
@@ -74,6 +77,9 @@ impl SsCipherKind {
             }
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Blake3Aes256Gcm),
+            "2022-blake3-aes-128-ccm" => Ok(Self::Blake3Aes128Ccm),
+            "2022-blake3-aes-256-ccm" => Ok(Self::Blake3Aes256Ccm),
+            "2022-blake3-chacha8-poly1305" => Ok(Self::Blake3Chacha8Poly1305),
             "2022-blake3-chacha20-poly1305" => Ok(Self::Blake3Chacha20Poly1305),
             other => Err(SsError::UnsupportedCipher(other.to_string())),
         }
@@ -83,7 +89,7 @@ impl SsCipherKind {
     #[must_use]
     pub const fn key_len(self) -> usize {
         match self {
-            Self::Aes128Gcm | Self::Aes128Ccm | Self::Blake3Aes128Gcm => 16,
+            Self::Aes128Gcm | Self::Aes128Ccm | Self::Blake3Aes128Gcm | Self::Blake3Aes128Ccm => 16,
             Self::Aes192Gcm | Self::Aes192Ccm => 24,
             Self::Aes256Gcm
             | Self::Aes256Ccm
@@ -92,6 +98,8 @@ impl SsCipherKind {
             | Self::Chacha20IetfPoly1305
             | Self::Xchacha20IetfPoly1305
             | Self::Blake3Aes256Gcm
+            | Self::Blake3Aes256Ccm
+            | Self::Blake3Chacha8Poly1305
             | Self::Blake3Chacha20Poly1305 => 32,
         }
     }
@@ -99,9 +107,22 @@ impl SsCipherKind {
     /// Returns `true` for Shadowsocks 2022 BLAKE3 ciphers.
     #[must_use]
     pub const fn is_ss2022(self) -> bool {
+        self.supports_ss2022_identities()
+            || matches!(
+                self,
+                Self::Blake3Chacha8Poly1305 | Self::Blake3Chacha20Poly1305
+            )
+    }
+
+    /// AES-based Shadowsocks 2022 methods support extensible identity headers.
+    #[must_use]
+    pub const fn supports_ss2022_identities(self) -> bool {
         matches!(
             self,
-            Self::Blake3Aes128Gcm | Self::Blake3Aes256Gcm | Self::Blake3Chacha20Poly1305
+            Self::Blake3Aes128Gcm
+                | Self::Blake3Aes256Gcm
+                | Self::Blake3Aes128Ccm
+                | Self::Blake3Aes256Ccm
         )
     }
 
@@ -265,10 +286,16 @@ impl AeadInstance {
             SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => create::<Aes128Gcm>(subkey),
             SsCipherKind::Aes192Gcm => create::<AesGcm<aes::Aes192, U12>>(subkey),
             SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => create::<Aes256Gcm>(subkey),
-            SsCipherKind::Aes128Ccm => create::<Ccm<aes::Aes128, U16, U12>>(subkey),
+            SsCipherKind::Aes128Ccm | SsCipherKind::Blake3Aes128Ccm => {
+                create::<Ccm<aes::Aes128, U16, U12>>(subkey)
+            }
             SsCipherKind::Aes192Ccm => create::<Ccm<aes::Aes192, U16, U12>>(subkey),
-            SsCipherKind::Aes256Ccm => create::<Ccm<aes::Aes256, U16, U12>>(subkey),
-            SsCipherKind::Chacha8IetfPoly1305 => create::<ChaCha8Poly1305>(subkey),
+            SsCipherKind::Aes256Ccm | SsCipherKind::Blake3Aes256Ccm => {
+                create::<Ccm<aes::Aes256, U16, U12>>(subkey)
+            }
+            SsCipherKind::Chacha8IetfPoly1305 | SsCipherKind::Blake3Chacha8Poly1305 => {
+                create::<ChaCha8Poly1305>(subkey)
+            }
             SsCipherKind::Xchacha8IetfPoly1305 => Self(Box::new(Xchacha8(
                 subkey.try_into().expect("derived XChaCha8 key size"),
             ))),
@@ -575,11 +602,7 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
     ) -> io::Result<Self> {
         if master_key.len() != kind.key_len()
             || identities.iter().any(|key| key.len() != kind.key_len())
-            || (!identities.is_empty()
-                && !matches!(
-                    kind,
-                    SsCipherKind::Blake3Aes128Gcm | SsCipherKind::Blake3Aes256Gcm
-                ))
+            || (!identities.is_empty() && !kind.supports_ss2022_identities())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

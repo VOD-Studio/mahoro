@@ -40,6 +40,11 @@ SS2022 = (
     ("2022-blake3-chacha20-poly1305", PSK32),
     ("2022-blake3-aes-128-gcm", f"{PSK16}:{USER16}"),
     ("2022-blake3-aes-256-gcm", f"{PSK32}:{USER32}"),
+    ("2022-blake3-aes-128-ccm", PSK16),
+    ("2022-blake3-aes-256-ccm", PSK32),
+    ("2022-blake3-chacha8-poly1305", PSK32),
+    ("2022-blake3-aes-128-ccm", f"{PSK16}:{USER16}"),
+    ("2022-blake3-aes-256-ccm", f"{PSK32}:{USER32}"),
 )
 
 

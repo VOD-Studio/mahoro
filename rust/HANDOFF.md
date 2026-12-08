@@ -102,12 +102,12 @@
 ## Shadowsocks
 
 - 命名入站支持十种传统 AEAD 加密方法及显式配置的 `none`。参考 mihomo 客户端对照验证了 TCP、原生 UDP、UDP-over-TCP、多用户选路、错误密码、跨端口 UDP 回包、连接统计与凭据热重载。省略 `udp` 时默认启用。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[命名入站实机对照](app-cases/shadowsocks-inbound-parity.py)
-- Shadowsocks 2022 命名入站支持三种 TCP 加密方法。实机对照 **6/6**，覆盖 AES 多用户身份、长 PSK 归一化、跨端口拒绝重复请求、服务端先发数据、跨帧转发、TCP 半关闭和配置重载。[Shadowsocks 2022 TCP 入站实机对照](app-cases/shadowsocks-2022-inbound-parity.py)
-- Shadowsocks 2022 原生 UDP 入站实机 **5/5**，覆盖三种加密方法及两种 AES 多用户配置。用例验证同一会话换源端口和监听端口时继续转发、从首次接收端口回包、同源不同会话隔离、认证失败、重复数据报、控制面关闭后重建转发及计数。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[Shadowsocks 2022 UDP 入站实机对照](app-cases/shadowsocks-2022-udp-inbound-parity.py)
+- Shadowsocks 2022 命名入站支持参考 mihomo 的六种 TCP 加密方法。实机对照 **11/11**，覆盖 AES-GCM 和 AES-CCM 多用户身份、长 PSK 归一化、跨端口拒绝重复请求、服务端先发数据、跨帧转发、TCP 半关闭和配置重载。[Shadowsocks 2022 TCP 入站实机对照](app-cases/shadowsocks-2022-inbound-parity.py)
+- Shadowsocks 2022 原生 UDP 入站实机 **10/10**，覆盖六种加密方法及四种 AES 多用户配置。用例验证同一会话换源端口和监听端口时继续转发、从首次接收端口回包、同源不同会话隔离、认证失败、重复数据报、控制面关闭后重建转发及计数。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[Shadowsocks 2022 UDP 入站实机对照](app-cases/shadowsocks-2022-udp-inbound-parity.py)
 - AES-128-GCM、AES-256-GCM、ChaCha20-IETF-Poly1305 和 XChaCha8-IETF-Poly1305 已接通原生 UDP 出站。[实机对照](app-cases/shadowsocks-udp-parity.py) 使用 mihomo 加密中继验证 IPv4、IPv6、多目标复用、Hosts、空数据报、连接计数与关闭，以及通过 SOCKS5 `dialer-proxy` 转发。
-- Shadowsocks 2022 UDP 实机覆盖 AES-128-GCM、AES-256-GCM 和 ChaCha20-Poly1305、AES 多用户身份头和 SOCKS5 上游，连同传统 AEAD 共 **11/11**。单元测试覆盖重放窗口、认证失败、时间戳、客户端会话 ID 和服务端会话轮换。
-- Shadowsocks 2022 TCP 的 [实机对照](app-cases/shadowsocks-tcp-parity.py) **6/6**。验证了三种方法、AES 多用户身份头、服务端先发数据、跨帧转发、TCP 半关闭和 SOCKS5 上游。单元测试验证响应中的请求盐绑定。扩展加密方法仍待迁移。
-- UDP-over-TCP 实机 **4/4**，覆盖传统 AEAD 和 Shadowsocks 2022 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 出站实机合计 **15/15**。
+- Shadowsocks 2022 UDP 出站实机覆盖 AES-128/256-GCM、AES-128/256-CCM、ChaCha8 和 ChaCha20、四种 AES 多用户身份头及 SOCKS5 上游，连同传统 AEAD 共 **16/16**。单元测试覆盖重放窗口、认证失败、时间戳、客户端会话 ID 和服务端会话轮换。
+- Shadowsocks 2022 TCP 出站实机 **11/11**，覆盖六种方法、AES 多用户身份头、服务端先发数据、跨帧转发、TCP 半关闭和 SOCKS5 上游。单元测试验证响应中的请求盐绑定。[实机对照](app-cases/shadowsocks-tcp-parity.py)
+- UDP-over-TCP 实机 **4/4**，覆盖传统 AEAD 和 Shadowsocks 2022 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 出站实机合计 **20/20**。
 - [Shadowsocks `v2ray-plugin` 实机对照](app-cases/shadowsocks-v2ray-plugin-parity.py) **9/9**，覆盖默认单会话 Mux、关闭 Mux、WebSocket 早期数据、HTTPUpgrade 快速开启、内联证书双向 TLS、SIP002 订阅、原生 UDP 和 UDP-over-TCP。通过真实 mihomo Shadowsocks 入站验证传统 AEAD 与 Shadowsocks 2022。
 - 默认 rustls 后端支持 VMess、VLESS、Trojan 和 Shadowsocks `v2ray-plugin` 出站 ECH。独立 Mahoro、Front Door 和参考 mihomo 各通过 **11/11** 项，覆盖静态配置、通过代理 DNS 的 HTTPS 记录获取混合 ML-KEM-768/X25519 配置、WebSocket Host、TCP/UDP 转发，以及拒绝过期密钥、缺失记录和非法 Base64。Front Door 回退日志为空。[出站 ECH 实机对照](app-cases/proxy-ech-parity.py)
 - 同一脚本新增文件式客户端证书对照 **10/10**。静态节点和文件 provider 的相对路径均以配置目录为根，外部路径沿用 `SAFE_PATHS` 校验。新连接读取当前证书和私钥，验证缺失或不匹配时的拒绝、轮换后使用新证书，以及轮换期间已建立连接继续转发。

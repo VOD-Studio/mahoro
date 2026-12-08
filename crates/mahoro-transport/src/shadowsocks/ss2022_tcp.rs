@@ -68,14 +68,17 @@ impl Ss2022TcpServer {
         if password.is_empty() {
             return Err("missing psk".to_owned());
         }
-        if passwords.len() != 0 && kind == SsCipherKind::Blake3Chacha20Poly1305 {
-            return Err(
-                "shadowsocks: users is not supported for method: 2022-blake3-chacha20-poly1305"
-                    .to_owned(),
-            );
-        }
         let key_len = kind.key_len();
         let key = decode_key(password, key_len)?;
+        if passwords.len() != 0 && !kind.supports_ss2022_identities() {
+            let method = match kind {
+                SsCipherKind::Blake3Chacha8Poly1305 => "2022-blake3-chacha8-poly1305",
+                _ => "2022-blake3-chacha20-poly1305",
+            };
+            return Err(format!(
+                "shadowsocks: users is not supported for method: {method}"
+            ));
+        }
         let mut users = HashMap::new();
         for (index, password) in passwords.enumerate() {
             if password.is_empty() {
