@@ -734,7 +734,7 @@ impl Tunnel {
                 let global = self.get_proxy("GLOBAL").unwrap_or(direct);
                 MatchOutcome {
                     adapter: global,
-                    rule_name: "GLOBAL".to_string(),
+                    rule_name: String::new(),
                     rule_payload: String::new(),
                 }
             }

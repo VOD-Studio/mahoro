@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **49 / 187**。SOCKS5 UDP 直连与静态节点出站已通过参考 mihomo、独立 Rust 二进制和 Front Door 实机校验。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **67/67**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **48 / 187**。SOCKS5 UDP 直连、静态节点出站和代理组已通过实机校验。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **67/67**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -160,7 +160,7 @@
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (mixed HTTP/SOCKS4/SOCKS5 TCP dispatch and same-port SOCKS5 UDP) |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API and TCP dialer-proxy; remaining schemes and outbound transports pending) |
-| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
+| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | in_progress (TCP and UDP delegation, nested groups, GLOBAL and disable-udp verified; exact LoadBalance strategies pending) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |

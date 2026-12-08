@@ -2,7 +2,7 @@
 """Compare SOCKS5 UDP wire behavior, routing and live statistics with mihomo."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import runpy
 import socket
@@ -44,7 +44,23 @@ class RelayControl(socketserver.BaseRequestHandler):
             control.sendall(b"\x01\x01")
             return
         control.sendall(b"\x01\x00")
-        assert read(control, 10) == b"\x05\x03\x00" + target("0.0.0.0", 0)
+        command = read(control, 3)
+        if command == b"\x05\x01\x00":  # Compatible provider health probe.
+            atype = read(control, 1)[0]
+            size = {1: 4, 4: 16}.get(atype)
+            if size is None:
+                assert atype == 3
+                size = read(control, 1)[0]
+            read(control, size + 2)
+            control.sendall(b"\x05\x00\x00" + target("0.0.0.0", 0))
+            with control.makefile("rb") as reader:
+                if reader.readline():
+                    while reader.readline() not in (b"", b"\r\n"):
+                        pass
+                    control.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            return
+        assert command == b"\x05\x03\x00"
+        assert read(control, 7) == target("0.0.0.0", 0)
         control.sendall(b"\x05\x00\x00" + target("0.0.0.0", self.server.relay_port))
         self.server.retire_control.wait(5)
 
@@ -225,29 +241,48 @@ rules:
     print(f"{binary}: SOCKS5 UDP parity assertions passed")
 
 
-def verify_outbound(binary, primary, alternate):
-    ctl, mixed = free_ports(2)
+@contextmanager
+def socks_relay():
     relay = socketserver.UDPServer((LOOPBACK, 0), RelayEcho)
     relay.received = []
     upstream = socketserver.ThreadingTCPServer((LOOPBACK, 0), RelayControl)
     upstream.retire_control = threading.Event()
     upstream.relay_port = relay.server_address[1]
+    with serving(relay), serving(upstream):
+        try:
+            yield relay, upstream
+        finally:
+            upstream.retire_control.set()
+
+
+def socks_node(name, port):
+    return f"""  - name: {name}
+    type: socks5
+    server: {LOOPBACK}
+    port: {port}
+    username: user
+    password: pass
+    udp: true
+"""
+
+
+def verify_outbound(binary, primary, alternate):
+    ctl, mixed = free_ports(2)
+    with socks_relay() as (relay, upstream):
+        record_outbound(binary, ctl, mixed, primary, alternate, relay, upstream)
+    print(f"{binary}: SOCKS5 outbound UDP parity assertions passed")
+
+
+def record_outbound(binary, ctl, mixed, primary, alternate, relay, upstream):
     config = f"""
 mixed-port: {mixed}
 mode: rule
 log-level: warning
 proxies:
-  - name: named-udp
-    type: socks5
-    server: {LOOPBACK}
-    port: {upstream.server_address[1]}
-    username: user
-    password: pass
-    udp: true
-rules:
+{socks_node("named-udp", upstream.server_address[1])}rules:
   - MATCH,named-udp
 """
-    with serving(relay), serving(upstream), daemon(binary, config, ctl, mixed), ExitStack() as stack:
+    with daemon(binary, config, ctl, mixed), ExitStack() as stack:
         client = start_client(stack)
         first, second = target(LOOPBACK, primary), target(LOOPBACK, alternate)
         source = exchange(client, mixed, first, b"first")
@@ -265,7 +300,74 @@ rules:
         assert (entry["upload"], entry["download"]) == (11, 15), entry
         upstream.retire_control.set()
         connection(ctl, client, wanted=False)
-    print(f"{binary}: SOCKS5 outbound UDP parity assertions passed")
+
+
+def verify_groups(binary, primary, alternate):
+    ctl, mixed = free_ports(2)
+    with socks_relay() as (relay, upstream):
+        port = upstream.server_address[1]
+        config = f"""
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+proxies:
+{socks_node("relay-a", port)}{socks_node("relay-b", port)}proxy-groups:
+  - name: Disabled
+    type: select
+    proxies: [relay-a]
+    disable-udp: true
+  - name: Choose
+    type: select
+    proxies: [relay-a, relay-b]
+  - name: Fast
+    type: url-test
+    proxies: [Choose]
+    url: http://{LOOPBACK}:{primary}/
+  - name: Failover
+    type: fallback
+    proxies: [Fast]
+    url: http://{LOOPBACK}:{primary}/
+  - name: Balance
+    type: load-balance
+    strategy: round-robin
+    proxies: [relay-a, relay-b]
+    url: http://{LOOPBACK}:{primary}/
+rules:
+  - MATCH,Disabled
+  - DST-PORT,{primary},Failover
+  - MATCH,Balance
+"""
+        with daemon(binary, config, ctl, mixed), ExitStack() as stack:
+            status, _, body = request(ctl, "GET", "/proxies/Disabled")
+            assert status == 200 and body["udp"] is False, body
+            client = start_client(stack)
+            dst = target(LOOPBACK, primary)
+            before = exchange(client, mixed, dst, b"nested")
+            entry = connection(ctl, client)
+            assert entry["chains"] == ["relay-a", "Choose", "Fast", "Failover"], entry
+            assert entry["providerChains"] == ["", "", "", ""], entry
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": "relay-b"})[0] == 204
+            assert exchange(client, mixed, dst, b"established") == before
+            assert connection(ctl, client)["chains"] == entry["chains"]
+            new_client = start_client(stack)
+            exchange(new_client, mixed, dst, b"newly-selected")
+            assert connection(ctl, new_client)["chains"] == ["relay-b", "Choose", "Fast", "Failover"]
+
+            balanced = target(LOOPBACK, alternate)
+            for expected in ("relay-a", "relay-b", "relay-a"):
+                fresh = start_client(stack)
+                exchange(fresh, mixed, balanced, expected.encode())
+                entry = connection(ctl, fresh)
+                assert entry["chains"] == [expected, "Balance"], entry
+
+            assert request(ctl, "PUT", "/proxies/GLOBAL", {"name": "Choose"})[0] == 204
+            assert request(ctl, "PATCH", "/configs", {"mode": "global"})[0] == 204
+            global_client = start_client(stack)
+            exchange(global_client, mixed, dst, b"global")
+            entry = connection(ctl, global_client)
+            assert (entry["chains"], entry["rule"]) == (["relay-b", "Choose", "GLOBAL"], ""), entry
+            assert len(relay.received) == 7, relay.received
+    print(f"{binary}: UDP proxy group parity assertions passed")
 
 
 def main():
@@ -285,6 +387,7 @@ def main():
                 path = str(Path(binary).resolve())
                 verify(path, primary, alternate, ipv6)
                 verify_outbound(path, primary, alternate)
+                verify_groups(path, primary, alternate)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -17,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyInfo,
-    ProxyType, TrackedStream, url_test_delay,
+    ProxyType, TrackedDatagram, TrackedStream, url_test_delay,
 };
 
 use crate::provider::{
@@ -37,6 +38,7 @@ struct GroupMembers {
     include: Arc<NameFilters>,
     exclude: NameFilters,
     exclude_types: Vec<String>,
+    disable_udp: bool,
     fallback: ProxySnapshot,
     test_url: String,
     cache: RwLock<Option<GroupSnapshot>>,
@@ -51,6 +53,7 @@ impl GroupMembers {
             include: Arc::default(),
             exclude: NameFilters::default(),
             exclude_types: Vec::new(),
+            disable_udp: false,
             fallback: ProxySnapshot::default(),
             test_url: String::new(),
             cache: RwLock::new(None),
@@ -64,6 +67,22 @@ impl GroupMembers {
         for source in &self.sources {
             source.touch();
         }
+    }
+
+    async fn dial_datagram(
+        &self,
+        group: &dyn ProxyAdapter,
+        select: impl FnOnce() -> Arc<dyn ProxyAdapter>,
+        metadata: &Metadata,
+        target: SocketAddr,
+        ctx: &DialContext,
+    ) -> io::Result<TrackedDatagram> {
+        self.touch();
+        let proxy = select();
+        let mut dial = proxy.dial_datagram(metadata, target, ctx).await?;
+        dial.chain.push(group.name().to_owned());
+        dial.provider_chain.push(group.provider_name().to_owned());
+        Ok(dial)
     }
 
     fn members(&self) -> ProxySnapshot {
@@ -221,7 +240,18 @@ impl ProxyAdapter for SelectorGroup {
         ProxyType::Selector
     }
     fn support_udp(&self) -> bool {
-        self.current().support_udp()
+        !self.proxies.disable_udp && self.current().support_udp()
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(
+            self.proxies
+                .dial_datagram(self, || self.current(), metadata, target, ctx),
+        )
     }
     fn dial_tcp<'a>(
         &'a self,
@@ -480,7 +510,18 @@ impl ProxyAdapter for UrlTestGroup {
         ProxyType::UrlTest
     }
     fn support_udp(&self) -> bool {
-        self.current().support_udp()
+        !self.proxies.disable_udp && self.current().support_udp()
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(
+            self.proxies
+                .dial_datagram(self, || self.current(), metadata, target, ctx),
+        )
     }
     fn dial_tcp<'a>(
         &'a self,
@@ -646,7 +687,18 @@ impl ProxyAdapter for FallbackGroup {
         ProxyType::Fallback
     }
     fn support_udp(&self) -> bool {
-        self.current().support_udp()
+        !self.proxies.disable_udp && self.current().support_udp()
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(
+            self.proxies
+                .dial_datagram(self, || self.current(), metadata, target, ctx),
+        )
     }
     fn dial_tcp<'a>(
         &'a self,
@@ -863,7 +915,18 @@ impl ProxyAdapter for LoadBalanceGroup {
         ProxyType::LoadBalance
     }
     fn support_udp(&self) -> bool {
-        self.proxies.members().iter().any(|p| p.support_udp())
+        !self.proxies.disable_udp
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(
+            self.proxies
+                .dial_datagram(self, || self.pick(metadata), metadata, target, ctx),
+        )
     }
     fn dial_tcp<'a>(
         &'a self,
@@ -1164,6 +1227,10 @@ pub fn build_proxy_groups_with_providers(
                     .into_iter()
                     .flat_map(|types| types.split('|').map(str::to_owned).collect::<Vec<_>>())
                     .collect(),
+                disable_udp: decoder
+                    .get_bool_opt("disable-udp")
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or(false),
                 fallback: Arc::from([fallback_proxy.clone()]),
                 test_url: url.clone(),
                 cache: RwLock::new(None),
