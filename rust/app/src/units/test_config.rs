@@ -24,7 +24,6 @@ struct RootFlags {
     age_secret_key: String,
     geodata_mode: bool,
     test_config: bool,
-    version: bool,
 }
 
 impl RootFlags {
@@ -36,7 +35,6 @@ impl RootFlags {
             age_secret_key: std::env::var("CLASH_AGE_SECRET_KEY").unwrap_or_default(),
             geodata_mode: false,
             test_config: false,
-            version: false,
         };
 
         let mut i = 0;
@@ -61,7 +59,10 @@ impl RootFlags {
             match name {
                 "t" => flags.test_config = true,
                 "m" => flags.geodata_mode = true,
-                "v" => flags.version = true,
+                "v" | "compat-version" => match inline_val {
+                    Some("0" | "f" | "F" | "false" | "FALSE" | "False") => {}
+                    _ => return None,
+                },
                 "d" => flags.home_dir = next_val(&mut i)?,
                 "f" => flags.config_file = next_val(&mut i)?,
                 "config" => flags.config_string = next_val(&mut i)?,
@@ -99,7 +100,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         .unwrap_or_default();
 
     let flags = RootFlags::from_env_and_args(&args)?;
-    if flags.version || !flags.test_config {
+    if !flags.test_config {
         return None;
     }
 

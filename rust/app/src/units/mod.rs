@@ -14,7 +14,7 @@ use crate::cli;
 
 pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     match command {
-        cli::ROOT => test_config::run(matches).or_else(|| run_daemon(matches)),
+        cli::ROOT => run_root(matches),
         "age" => age::run(matches),
         "convert-ruleset" => convert_ruleset::run(matches),
         "generate" => generate::run(matches),
@@ -22,15 +22,20 @@ pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     }
 }
 
-fn run_daemon(matches: &ArgMatches) -> Option<ExitCode> {
-    if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original") {
-        return None;
-    }
+fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
     let args = matches
         .get_many::<OsString>("args")
         .into_iter()
         .flatten()
         .map(|arg| arg.to_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
-    mahoro_cli::try_run_daemon(&args)
+    mahoro_cli::try_run_version(&args)
+        .or_else(|| test_config::run(matches))
+        .or_else(|| {
+            if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original")
+            {
+                return None;
+            }
+            mahoro_cli::try_run_daemon(&args)
+        })
 }

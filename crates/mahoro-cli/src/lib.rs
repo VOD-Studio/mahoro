@@ -65,8 +65,8 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
         flags::usage();
         return Ok(());
     }
-    if flags.enabled("v") || flags.enabled("compat-version") {
-        print_version(flags.enabled("compat-version"));
+    if let Some(compatible) = version_mode(&flags) {
+        print_version(compatible);
         return Ok(());
     }
 
@@ -141,6 +141,21 @@ fn collect_feature_tags() -> Vec<&'static str> {
     tags
 }
 
+fn version_mode(flags: &Flags) -> Option<bool> {
+    let compatible = flags.enabled("compat-version");
+    (flags.enabled("v") || compatible).then_some(compatible)
+}
+
+/// Handles a supported version request without loading configuration.
+pub fn try_run_version(args: &[String]) -> Option<ExitCode> {
+    let flags = Flags::parse(args).ok()?;
+    if flags.enabled("h") || flags.enabled("help") {
+        return None;
+    }
+    print_version(version_mode(&flags)?);
+    Some(ExitCode::SUCCESS)
+}
+
 fn print_version(compatible: bool) {
     let brand = if compatible { "Mihomo Meta" } else { "Mahoro" };
     let build_time = env!("MAHORO_BUILD_EPOCH")
@@ -153,6 +168,9 @@ fn print_version(compatible: bool) {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         "x86" => "386",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
+        "loongarch64" => "loong64",
         arch => arch,
     };
     println!(
