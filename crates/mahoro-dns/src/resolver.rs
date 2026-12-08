@@ -849,10 +849,7 @@ impl DnsResolver {
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
         let qtype = question.query_type();
         let ipv6 = self.ipv6.load(Ordering::Relaxed);
-        if question.query_class() == DNSClass::IN
-            && self.config.mode == DnsMode::FakeIp
-            && !self.config.fakeip_filter.should_skip(&domain)
-        {
+        if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(&domain) {
             let pool = match qtype {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
                 RecordType::AAAA if ipv6 => self.config.fakeip_v6.as_ref(),

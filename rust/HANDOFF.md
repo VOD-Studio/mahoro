@@ -113,6 +113,7 @@ python3 rust/app-cases/rule-provider-parity.py
 ## Wave 2E 交付
 
 - `mahoro-api` 提供版本、配置查询与热更新、代理和代理组选择及延迟测试、规则开关、连接快照及关闭、DNS 查询、缓存清理和持久化存储。连接、流量、内存和日志支持 WebSocket。控制面支持 Bearer、WebSocket 查询令牌和 CORS。
+- `external-doh-server` 在配置的绝对路径上挂载公开的 DNS GET 和 POST，沿用控制面的 CORS。挂载路径在监听器启动时确定，后续请求使用热重载后的 DNS 配置。[DoH 实机对照](app-cases/controller-doh-parity.py) **38/38**，覆盖 HTTPS 证书校验、Bearer 边界、Hosts、FakeIP、无效报文、EDNS、512 与 2048 字节应答上限，以及 DNS 停用和恢复。
 - `mahoro-cli` 从 YAML 文件、标准输入或 Base64 加载 RawConfig，启动 HTTP、SOCKS 和 Mixed TCP 监听器。支持端口热切换、SIGHUP 重新加载、SIGINT/SIGTERM 关闭和每秒流量统计。控制面支持 TCP、服务端 TLS 和 Unix socket，同时提供本地 External UI。
 - 独立命令提供 `-d`、`-f`、`-ext-ctl`、`-secret`、`-t`、`-v`、`age`、`generate` 和 `convert-ruleset`。常规守护进程入口已接入 Front Door，`RUST_ANYTHING_UNIT_DAEMON=original` 可切回参考实现。
 
@@ -132,11 +133,12 @@ python3 rust/app-cases/rule-provider-parity.py
 ```sh
 cargo build -p mahoro-cli
 python3 rust/app-cases/controller-parity.py
+python3 rust/app-cases/controller-doh-parity.py
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
-- 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
+- 升级、应用重启和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

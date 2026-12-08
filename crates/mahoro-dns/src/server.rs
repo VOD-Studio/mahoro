@@ -4,8 +4,11 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
+use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::Name;
+use hickory_proto::serialize::binary::{
+    BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
@@ -17,6 +20,7 @@ const MAX_UDP_QUERIES: usize = 256;
 const MAX_TCP_CLIENTS: usize = 256;
 const TCP_IDLE: Duration = Duration::from_secs(8);
 const DEFAULT_EDNS_SIZE: u16 = 1232;
+const SAFE_RELAY_SIZE: u16 = 2048;
 
 pub async fn serve_udp(
     socket: UdpSocket,
@@ -104,6 +108,99 @@ async fn answer(resolver: &DnsResolver, wire: &[u8], udp: bool) -> Option<Vec<u8
             Err(_) => error_response(&query, ResponseCode::ServFail),
         }
     };
+    add_edns(&query, &mut response);
+    encode(&response, udp.then(|| query.max_payload())).ok()
+}
+
+/// Resolves a DNS packet received by a relay such as the controller's DoH endpoint.
+pub async fn relay_dns_packet(resolver: &DnsResolver, wire: &[u8]) -> Result<Vec<u8>, String> {
+    let query = decode_relay(wire)?;
+    let result = timeout(DEFAULT_DNS_TIMEOUT, resolver.exchange(&query)).await;
+    let (mut response, limit) = match result {
+        Ok(Ok(mut response)) => {
+            add_edns(&query, &mut response);
+            (response, Some(query.max_payload().min(SAFE_RELAY_SIZE)))
+        }
+        _ => (error_response(&query, ResponseCode::ServFail), None),
+    };
+    response.metadata.id = query.id;
+    response.metadata.message_type = MessageType::Response;
+    response.metadata.op_code = query.op_code;
+    if query.op_code == OpCode::Query {
+        response.metadata.recursion_desired = query.recursion_desired;
+        response.metadata.checking_disabled = query.checking_disabled;
+    }
+    response.queries.clear();
+    response.queries.extend(query.queries.first().cloned());
+    encode(&response, limit).map_err(|error| error.to_string())
+}
+
+fn decode_relay(wire: &[u8]) -> Result<Message, &'static str> {
+    let mut decoder = BinDecoder::new(wire);
+    let Header { metadata, counts } = Header::read(&mut decoder).map_err(|_| {
+        if wire.len() < 12 {
+            "dns: overflow unpacking uint16"
+        } else {
+            "dns: bad rdata"
+        }
+    })?;
+    let mut query = Message::query();
+    query.metadata = metadata;
+    // A header on its own is accepted regardless of the section counts.
+    if decoder.is_empty() {
+        return Ok(query);
+    }
+    for _ in 0..counts.queries {
+        let name = Name::read(&mut decoder).map_err(relay_decode_error)?;
+        // The reference accepts a question that ends at the name or omits the class.
+        let kind = match decoder.len() {
+            0 => 0,
+            _ => decoder
+                .read_u16()
+                .map_err(|_| "dns: overflow unpacking uint16")?
+                .unverified(),
+        };
+        let class = if decoder.len() < 2 {
+            decoder
+                .read_slice(decoder.len())
+                .map_err(relay_decode_error)?;
+            0
+        } else {
+            decoder.read_u16().map_err(relay_decode_error)?.unverified()
+        };
+        let mut question = Query::query(name, kind.into());
+        question.set_query_class(class.into());
+        query.add_query(question);
+    }
+    (query.answers, _, _) =
+        Message::read_records(&mut decoder, counts.answers.into(), false, query.op_code)
+            .map_err(relay_decode_error)?;
+    (query.authorities, _, _) = Message::read_records(
+        &mut decoder,
+        counts.authorities.into(),
+        false,
+        query.op_code,
+    )
+    .map_err(relay_decode_error)?;
+    (query.additionals, query.edns, query.signature) =
+        Message::read_records(&mut decoder, counts.additionals.into(), true, query.op_code)
+            .map_err(relay_decode_error)?;
+    if let Some(edns) = &query.edns {
+        query.metadata.merge_response_code(edns.rcode_high());
+    }
+    Ok(query)
+}
+
+fn relay_decode_error(error: DecodeError) -> &'static str {
+    match error {
+        DecodeError::InsufficientBytes => "dns: buffer size too small",
+        DecodeError::DomainNameTooLong(_) => "dns: domain name exceeded 255 wire-format octets",
+        DecodeError::PointerNotPriorToLabel { .. } => "dns: too many compression pointers",
+        _ => "dns: bad rdata",
+    }
+}
+
+fn add_edns(query: &Message, response: &mut Message) {
     if let Some(request_edns) = &query.edns
         && response.edns.is_none()
     {
@@ -112,13 +209,16 @@ async fn answer(resolver: &DnsResolver, wire: &[u8], udp: bool) -> Option<Vec<u8
             .set_dnssec_ok(request_edns.flags().dnssec_ok);
         response.set_edns(edns);
     }
+}
+
+fn encode(response: &Message, max_size: Option<u16>) -> Result<Vec<u8>, hickory_proto::ProtoError> {
     let mut wire = Vec::new();
     let mut encoder = BinEncoder::new(&mut wire);
-    if udp {
-        encoder.set_max_size(query.max_payload());
+    if let Some(max_size) = max_size {
+        encoder.set_max_size(max_size);
     }
-    response.emit(&mut encoder).ok()?;
-    Some(wire)
+    response.emit(&mut encoder)?;
+    Ok(wire)
 }
 
 fn error_response(query: &Message, code: ResponseCode) -> Message {

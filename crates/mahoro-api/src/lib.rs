@@ -2,6 +2,7 @@
 
 mod configs;
 mod dns;
+mod doh;
 mod proxies;
 mod proxy_providers;
 mod rule_providers;
@@ -154,7 +155,8 @@ impl Controller {
                 get(get_storage).put(put_storage).delete(delete_storage),
             )
             .route_layer(middleware::from_fn_with_state(self.clone(), authenticate));
-        let ui = &self.runtime.current().raw.external_ui;
+        let raw = self.runtime.current().raw;
+        let ui = &raw.external_ui;
         if !ui.is_empty() {
             router = router
                 .route(
@@ -163,8 +165,9 @@ impl Controller {
                 )
                 .nest_service("/ui/", ServeDir::new(ui));
         }
+        let mount = doh::Mount::new(&raw.external_doh_server);
         router
-            .fallback(|| async { (StatusCode::NOT_FOUND, "404 page not found\n") })
+            .fallback(move |State(state), request| mount.clone().handle(state, request))
             .layer(middleware::from_fn_with_state(self.clone(), cors))
             .with_state(self)
     }
