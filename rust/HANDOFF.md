@@ -47,7 +47,8 @@
 - [GeoIP 选路实机对照](app-cases/geoip-routing-parity.py) 验证 `GEOIP` 和 `SRC-GEOIP` 使用 `GeoIP.dat` 或 MMDB，覆盖数据下载、源地址匹配、`no-resolve`、反向 CIDR 匹配、热重载及控制面的记录数。伪国家 `lan` 和 DNS 回退共用地址分类。
 - [ASN 选路实机对照](app-cases/asn-routing-parity.py) 验证 `IP-ASN` 和 `SRC-IP-ASN` 从 `geox-url.asn` 补齐数据库。用例覆盖 GeoLite2-ASN、ipinfo MMDB、`no-resolve`、精确规则值、热重载和 `/connections` 的 ASN 编号及组织名。
 - [Geo 更新实机对照](app-cases/controller-geo-parity.py) 验证 `POST /upgrade/geo` 按已经启用的类别下载 GeoSite、GeoIP.dat 或 MMDB，以及 ASN。用例覆盖并发请求、ETag、保留未变化文件的修改时间、单个数据库校验失败时保留原文件，以及新数据立即用于选路、DNS 策略和回退。
-- 仅由动态 classical provider 引入列表时的下载和 Geo 数据定时更新仍待覆盖。
+- `geo-auto-update` 和以小时为单位的 `geo-update-interval` 已接入。启动时检查首个现存数据库的修改时间，达到周期后使用当前运行配置执行更新。[自动更新实机对照](app-cases/geo-auto-update-parity.py) 覆盖过期、未过期、停用、无效周期、缺失文件和更新失败。另有加速的定时测试验证周期请求及一次失败后的恢复。
+- 仅由动态 classical provider 引入列表时的下载仍待覆盖。
 
 ## VMess UDP
 
@@ -132,7 +133,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**73/73**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**74/74**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **20.0% (4/20)**。独立二进制为 **16/20**。四个差异均为 MRS 压缩帧字节。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
@@ -147,11 +148,12 @@ python3 rust/app-cases/controller-doh-parity.py
 python3 rust/app-cases/controller-restart-parity.py
 python3 rust/app-cases/controller-ui-parity.py
 python3 rust/app-cases/controller-geo-parity.py
+python3 rust/app-cases/geo-auto-update-parity.py
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
-- 内核升级路由、Geo 数据定时更新，以及透明代理和其他入站类型仍待迁移。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- 内核升级路由、透明代理和其他入站类型仍待迁移。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

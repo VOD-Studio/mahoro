@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, RuleType, TunnelMode};
@@ -438,6 +438,23 @@ impl Tunnel {
     pub fn inherit_geodata_usage(&self, previous: &Self) {
         let previous = previous.geodata_usage.load(Ordering::Relaxed);
         self.geodata_usage.fetch_or(previous, Ordering::Relaxed);
+    }
+
+    /// Returns the timestamp of the first existing database in Geo update order.
+    pub fn geodata_modified_at(home: &Path) -> io::Result<SystemTime> {
+        let mut last_error = io::Error::from(io::ErrorKind::NotFound);
+        for kind in [
+            Geodata::GeoIp,
+            Geodata::Mmdb,
+            Geodata::Asn,
+            Geodata::GeoSite,
+        ] {
+            match std::fs::metadata(kind.path(home)).and_then(|file| file.modified()) {
+                Ok(modified) => return Ok(modified),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
     }
 
     /// Refreshes the active databases and makes each successful replacement visible to matchers.

@@ -499,6 +499,12 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
             ticker_stats.tick();
         }
     });
+    let mut background_tasks = JoinSet::new();
+    if executor.current().raw.geo_auto_update {
+        let executor = executor.clone();
+        let controller = controller.clone();
+        background_tasks.spawn(async move { executor.run_geo_updater(&controller).await });
+    }
     run_script(settings.flags.value("post-up")).await?;
 
     let restart = tokio::select! {
@@ -514,6 +520,7 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
             None
         }
     };
+    background_tasks.shutdown().await;
     stats.close_all();
     if restart.is_some() {
         // Drain HTTP replies before releasing the listeners and replacing the process.

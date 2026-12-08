@@ -46,3 +46,6 @@ mahoro-net.workspace = true
 mahoro-rules.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -3,8 +3,10 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use mahoro_api::{ConfigChange, ConfigRuntime, RunningConfig};
+use mahoro_api::{ConfigChange, ConfigRuntime, Controller, RunningConfig};
+use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
 use mahoro_core::stats::ConnectionManager;
@@ -20,6 +22,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
 
 #[derive(Clone, Copy)]
 enum Inbound {
@@ -571,6 +574,59 @@ impl Executor {
             .await
     }
 
+    pub(crate) async fn run_geo_updater(&self, controller: &Controller) {
+        let interval = self.current().raw.geo_update_interval;
+        if interval <= 0 {
+            log_geo_updater_error(
+                controller,
+                format!("[GEO] Invalid update interval: {interval}"),
+            );
+            return;
+        }
+        self.run_geo_schedule(controller, Duration::from_secs(interval as u64 * 3600))
+            .await;
+    }
+
+    async fn run_geo_schedule(&self, controller: &Controller, period: Duration) {
+        let mut ticker = tokio::time::interval_at(Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let home = self.home.clone();
+        let modified = tokio::task::spawn_blocking(move || Tunnel::geodata_modified_at(&home))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        let modified = match modified {
+            Ok(modified) => modified,
+            Err(error) => {
+                log_geo_updater_error(
+                    controller,
+                    format!("[GEO] Get GEO database update time error: {error}"),
+                );
+                return;
+            }
+        };
+        if SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age > period)
+            && let Err(error) = self.sync_geodata().await
+        {
+            log_geo_updater_error(
+                controller,
+                format!("[GEO] Failed to update GEO database: {error}"),
+            );
+            return;
+        }
+        loop {
+            ticker.tick().await;
+            if let Err(error) = self.sync_geodata().await {
+                log_geo_updater_error(
+                    controller,
+                    format!("[GEO] Failed to update GEO database: {error}"),
+                );
+            }
+        }
+    }
+
     async fn replace_listeners(
         &self,
         tasks: &mut ListenerTasks,
@@ -657,6 +713,11 @@ impl Executor {
     }
 }
 
+fn log_geo_updater_error(controller: &Controller, message: String) {
+    eprintln!("{message}");
+    controller.log(LogLevel::Error, message);
+}
+
 impl ConfigRuntime for Executor {
     fn current(&self) -> RunningConfig {
         self.live.borrow().running.clone()
@@ -729,4 +790,83 @@ pub fn ensure_supported_inbounds(raw: &RawConfig) -> Result<(), String> {
         return Err("requested inbound type is unavailable".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn fresh_geo_data_refreshes_on_each_scheduled_tick() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("GeoSite.dat");
+        std::fs::write(
+            &database,
+            b"\x0a\x12\x0a\x02CN\x12\x0c\x08\x03\x12\x08old.test",
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = format!(
+            "geox-url:\n  geosite: http://{}/list\nrules:\n  - GEOSITE,cn,REJECT\n",
+            http.local_addr().unwrap()
+        );
+        let cache = CacheStore::open(home.path().join("cache.redb")).unwrap();
+        let executor = Arc::new(
+            Executor::start(
+                parse_and_validate(config.as_bytes()).unwrap(),
+                ConfigSource::Bytes(config.into_bytes()),
+                home.path().to_owned(),
+                Arc::new(cache),
+            )
+            .await
+            .unwrap(),
+        );
+        let controller = Controller::new(executor.clone());
+        let (sent, mut requests) = mpsc::unbounded_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            for response in [
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n\x0a\x12\x0a\x02CN\x12\x0c\x08\x03\x12\x08new.test",
+            ] {
+                let (connection, _) = http.accept().await.unwrap();
+                let mut connection = BufReader::new(connection);
+                let mut line = String::new();
+                while connection.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                connection.write_all(response).await.unwrap();
+                sent.send(Instant::now()).unwrap();
+            }
+        });
+        let period = Duration::from_millis(35);
+        let start = Instant::now();
+        tasks.spawn(async move { executor.run_geo_schedule(&controller, period).await });
+        let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+            (
+                requests.recv().await.unwrap(),
+                requests.recv().await.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(first.duration_since(start) >= period);
+        assert!(second.duration_since(start) >= period * 2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !std::fs::read(&database).unwrap().ends_with(b"new.test") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tasks.shutdown().await;
+    }
 }
