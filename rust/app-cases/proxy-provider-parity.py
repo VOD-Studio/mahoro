@@ -28,6 +28,9 @@ LOOPBACK = controller["LOOPBACK"]
 
 
 class SocksRelay(socketserver.StreamRequestHandler):
+    health_delay = 0
+    health_status = b"204 No Content"
+
     def handle(self):
         greeting = self.rfile.read(2)
         if not greeting:
@@ -47,7 +50,8 @@ class SocksRelay(socketserver.StreamRequestHandler):
         if payload == b"HEAD":
             while self.rfile.readline() not in (b"\r\n", b""):
                 pass
-            self.wfile.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            time.sleep(self.health_delay)
+            self.wfile.write(b"HTTP/1.1 " + self.health_status + b"\r\nConnection: close\r\n\r\n")
         elif payload == b"ping":
             self.wfile.write(b"pong")
             self.rfile.read()
@@ -483,13 +487,88 @@ rules: ["MATCH,lazy-group"]
     return cases
 
 
+class SlowRelay(SocksRelay):
+    health_delay = 0.12
+
+
+class UnhealthyRelay(SocksRelay):
+    health_status = b"503 Service Unavailable"
+
+
+def health_routing(binary):
+    ctl, mixed, url_test, fallback, balanced = free_ports(5)
+    cases = {}
+    with (
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as fast,
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SlowRelay)) as slow,
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), UnhealthyRelay)) as bad,
+    ):
+        url = f"http://{LOOPBACK}:80/health"
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  measured:
+    type: inline
+    payload:
+      - {{name: bad, type: socks5, server: "{LOOPBACK}", port: {bad}}}
+      - {{name: slow, type: socks5, server: "{LOOPBACK}", port: {slow}}}
+      - {{name: fast, type: socks5, server: "{LOOPBACK}", port: {fast}}}
+    health-check: {{enable: true, url: "{url}", expected-status: 204}}
+proxy-groups:
+  - {{name: quickest, type: url-test, tolerance: 1, use: [measured]}}
+  - {{name: priority, type: fallback, use: [measured]}}
+  - {{name: balanced, type: load-balance, strategy: round-robin, use: [measured]}}
+rules:
+  - "DST-PORT,{url_test},quickest"
+  - "DST-PORT,{fallback},priority"
+  - "DST-PORT,{balanced},balanced"
+  - "MATCH,REJECT"
+"""
+        with daemon(binary, config, ctl, mixed):
+            def selected(group, name):
+                status, headers, proxy = wait_until(
+                    lambda: request(ctl, "GET", f"/proxies/{group}"),
+                    lambda result: result[0] == 200 and result[2]["now"] == name,
+                    f"{group} did not select {name}",
+                )
+                normalize_proxy(proxy)
+                return status, headers, proxy
+
+            cases["URLTest picked shortest successful check"] = selected("quickest", "fast")
+            cases["fallback rejected unexpected status"] = selected("priority", "slow")
+
+            def connect(port):
+                with proxy_client(mixed, port, "http") as stream:
+                    stream.sendall(b"ping")
+                    assert stream.recv(4) == b"pong"
+                    stats = request(ctl, "GET", "/connections")[2]["connections"]
+                    match = next(record for record in stats if record["metadata"]["sourcePort"] == str(stream.getsockname()[1]))
+                    assert match["providerChains"] == ["measured", ""]
+                    return match["chains"]
+
+            cases["URLTest routes through fastest"] = connect(url_test)
+            cases["fallback routes through first healthy"] = connect(fallback)
+            cases["load balance routes through healthy members"] = sorted([connect(balanced), connect(balanced)])
+            assert cases["URLTest routes through fastest"] == ["fast", "quickest"]
+            assert cases["fallback routes through first healthy"] == ["slow", "priority"]
+            assert cases["load balance routes through healthy members"] == [["fast", "balanced"], ["slow", "balanced"]]
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file", "http", "health"))
+    parser.add_argument("--case", choices=("inline", "file", "http", "health", "routing"))
     args = parser.parse_args()
-    cases = {"inline": inline, "file": file_providers, "http": http_providers, "health": health_checks}
+    cases = {
+        "inline": inline,
+        "file": file_providers,
+        "http": http_providers,
+        "health": health_checks,
+        "routing": health_routing,
+    }
     selected = (args.case,) if args.case else cases
     return bool(sum(compare(name, cases[name](args.original), cases[name](args.build), "Proxy providers") for name in selected))
 

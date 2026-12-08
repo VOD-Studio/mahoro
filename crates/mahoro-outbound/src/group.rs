@@ -424,30 +424,43 @@ impl UrlTestGroup {
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
         let snapshot = self.proxies.members();
+        let alive = |proxy: &dyn ProxyAdapter| proxy.alive_for_url(&self.test_url);
         if let Some(proxy) = self.fixed.read().ok().and_then(|fixed| {
             let name = fixed.as_deref()?;
             snapshot
                 .iter()
-                .find(|proxy| proxy.name() == name && proxy.alive())
+                .find(|proxy| proxy.name() == name && alive(&***proxy))
                 .cloned()
         }) {
             return proxy;
         }
-        let selected = self
+        let delay = |proxy: &dyn ProxyAdapter| {
+            proxy
+                .delay_store()
+                .and_then(|store| store.last_delay_for_url(&self.test_url))
+                .filter(|&delay| delay > 0)
+                .unwrap_or(u16::MAX)
+        };
+        let fastest = snapshot
+            .iter()
+            .filter(|proxy| alive(&***proxy))
+            .min_by_key(|proxy| delay(&***proxy))
+            .unwrap_or(&snapshot[0]);
+        let mut selected = self
             .fast_selected
-            .read()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(proxy) = snapshot
+        if let Some(previous) = snapshot
             .iter()
-            .find(|proxy| proxy.name() == *selected && proxy.alive())
+            .find(|proxy| proxy.name() == *selected && alive(&***proxy))
+            && delay(&**previous) <= delay(&**fastest).saturating_add(self.tolerance)
         {
-            return proxy.clone();
+            return previous.clone();
         }
-        snapshot
-            .iter()
-            .find(|proxy| proxy.alive())
-            .unwrap_or(&snapshot[0])
-            .clone()
+        if *selected != fastest.name() {
+            *selected = fastest.name().to_owned();
+        }
+        fastest.clone()
     }
 }
 
@@ -604,14 +617,14 @@ impl FallbackGroup {
             let name = fixed.as_deref()?;
             snapshot
                 .iter()
-                .find(|proxy| proxy.name() == name && proxy.alive())
+                .find(|proxy| proxy.name() == name && proxy.alive_for_url(&self.proxies.test_url))
                 .cloned()
         }) {
             return proxy;
         }
         snapshot
             .iter()
-            .find(|proxy| proxy.alive())
+            .find(|proxy| proxy.alive_for_url(&self.proxies.test_url))
             .unwrap_or(&snapshot[0])
             .clone()
     }
@@ -799,7 +812,10 @@ impl LoadBalanceGroup {
 
     fn pick(&self, metadata: &Metadata) -> Arc<dyn ProxyAdapter> {
         let members = self.proxies.members();
-        let alive_list: Vec<_> = members.iter().filter(|p| p.alive()).collect();
+        let alive_list: Vec<_> = members
+            .iter()
+            .filter(|proxy| proxy.alive_for_url(&self.proxies.test_url))
+            .collect();
         let candidates: Vec<&Arc<dyn ProxyAdapter>> = if alive_list.is_empty() {
             members.iter().collect()
         } else {

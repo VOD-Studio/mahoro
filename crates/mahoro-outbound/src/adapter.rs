@@ -192,6 +192,15 @@ impl DelayStore {
         }
     }
 
+    pub(crate) fn last_delay_for_url(&self, url: &str) -> Option<u16> {
+        self.urls
+            .read()
+            .ok()?
+            .get(url)?
+            .back()
+            .map(|sample| sample.delay)
+    }
+
     pub fn url_history(&self) -> BTreeMap<String, UrlHistory> {
         self.urls
             .read()
@@ -378,6 +387,13 @@ pub trait ProxyAdapter: Send + Sync {
     /// Returns whether the proxy is considered alive.
     fn alive(&self) -> bool {
         self.delay_store().is_none_or(DelayStore::alive)
+    }
+
+    /// Uses the health result for this URL when it has been tested.
+    fn alive_for_url(&self, url: &str) -> bool {
+        self.delay_store()
+            .and_then(|store| store.last_delay_for_url(url))
+            .map_or_else(|| self.alive(), |delay| delay != 0)
     }
 
     /// Returns the currently selected member name if this adapter is a proxy group.
