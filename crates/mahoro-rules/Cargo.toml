@@ -18,10 +18,10 @@ low-memory = []
 [dependencies]
 fancy-regex = "0.21"
 mahoro-common.workspace = true
+mahoro-zstd.workspace = true
 maxminddb = "0.33"
 prost = "0.14"
 regex = "1"
-ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }

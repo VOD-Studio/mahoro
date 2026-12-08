@@ -37,7 +37,7 @@ class Remote(BaseHTTPRequestHandler):
         pass
 
 
-def build_archive(directory):
+def build_archives(directory):
     entries = Path(directory, "entries")
     entries.mkdir()
     compiled = Path(__file__).with_name("convert-ruleset-domain-text.out").joinpath("domains.mrs")
@@ -46,12 +46,20 @@ def build_archive(directory):
     (entries / "invalid.yaml").write_bytes(INVALID)
     for path in entries.iterdir():
         os.utime(path, (ARCHIVE_TIMESTAMP, ARCHIVE_TIMESTAMP))
-    archive = Path(directory, "bundle.7z")
-    subprocess.run(["bsdtar", "--format", "7zip", "-cf", str(archive), "entries"], cwd=directory, check=True)
-    return archive.read_bytes(), compiled.read_bytes()
+    archives = {}
+    for codec in ("lzma2", "zstd"):
+        archive = Path(directory, f"bundle-{codec}.7z")
+        subprocess.run(
+            ["bsdtar", "--format", "7zip", "--options", f"compression={codec}",
+             "-cf", str(archive), "entries"],
+            cwd=directory,
+            check=True,
+        )
+        archives[codec] = archive.read_bytes()
+    return archives, compiled.read_bytes()
 
 
-def exercise(binary, server, archive, compiled):
+def exercise(binary, server, archive, compiled, codec):
     control, mixed = free_ports(2)
     remote = f"http://{LOOPBACK}:{server.server_address[1]}"
     def config_file(name, entry, extra="", directory="rules"):
@@ -122,7 +130,7 @@ rules:
         assert server.paths.count("/seeded") == 1, server.paths
         provider["connect_for_hit"](control, mixed, "remote.test", 1, hits=2)
         provider["connect_for_hit"](control, mixed, "archive.test", 2)
-    print(f"{binary}: 7z rule bundle startup, compiled rules, cache precedence and HTTP refresh passed")
+    print(f"{binary}: 7z {codec} rule bundle startup, compiled rules, cache precedence and HTTP refresh passed")
 
 
 def main():
@@ -132,13 +140,14 @@ def main():
     args = parser.parse_args()
     with ExitStack() as stack:
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-rule-bundle-"))
-        archive, compiled = build_archive(directory)
+        archives, compiled = build_archives(directory)
         server = ThreadingHTTPServer((LOOPBACK, 0), Remote)
         server.paths = []
         stack.enter_context(serving(server))
         for binary in (args.original, args.build):
             if binary:
-                exercise(str(Path(binary).resolve()), server, archive, compiled)
+                for codec, archive in archives.items():
+                    exercise(str(Path(binary).resolve()), server, archive, compiled, codec)
 
 
 if __name__ == "__main__":

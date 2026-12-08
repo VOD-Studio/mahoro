@@ -118,7 +118,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 - `rule-providers` 支持 Domain、IPCIDR 和 Classical 规则，文件及 HTTP 源可读取 YAML、文本和 MRS。转发路径支持 `RULE-SET`、`src` 和 `no-resolve`，控制面支持 `GET /providers/rules` 和 `PUT /providers/rules/{name}`。
 - 文件保存或原子替换后自动刷新。HTTP 源支持自定义请求头、命名代理、ETag、本地缓存、大小限制和周期刷新。失败时继续使用最后一次成功加载的规则。Front Door 的 `-t` 校验 provider 配置，既有 Go 回退保留错误文案与标准输入。
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。
-- [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。
+- [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。实机覆盖 LZMA2 和 Zstandard 两种归档。7z 的 Zstandard 解压与 MRS 共用 Rust 解码器，独立二进制和 Front Door 的依赖中均已移除 libzstd。
 - Domain 与 IPCIDR 的文本、YAML 规则均由 Rust 流式编码为 MRS，Front Door 的正常转换走同一实现。与 mihomo 逐字节对照通过单块转换和导出 **17/17**、完整帧及分块边界 **11/11**。另有 **211/211** 组压缩载荷通过，包括跨块匹配、历史窗口淘汰、FSE 表复用和 Huffman 表复用。MRS 解码改用纯 Rust 的 `ruzstd`。解码实机 **22/22**，涵盖历史文件、串接帧、可跳过帧、256 MiB 声明窗口、校验和、截断与未知字典。另有 50 组由不同压缩级别和分帧方式生成的 Domain 与 IPCIDR 文件通过导出对照。[MRS 转换实机对照](app-cases/mrs-wire-parity.py)
 
 复现实机对照
@@ -169,7 +169,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**79/79**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**80/80**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
@@ -233,7 +233,7 @@ python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mih
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。Front Door 仍将部分规则转换错误交给 mihomo。BundleMRS.7z 容器的 Zstandard 压缩方法仍通过 libzstd 解压。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。Front Door 仍将部分规则转换错误交给 mihomo。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

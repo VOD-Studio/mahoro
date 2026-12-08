@@ -22,3 +22,6 @@ mahoro-crypto = { path = "../../crates/mahoro-crypto" }
 mahoro-rules = { path = "../../crates/mahoro-rules" }
 
 [workspace]
+
+[patch.crates-io]
+zstd = { path = "../../crates/mahoro-zstd" }

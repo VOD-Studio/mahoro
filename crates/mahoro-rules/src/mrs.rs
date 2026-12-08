@@ -4,17 +4,16 @@
 //! `domain_strategy.go`, `ipcidr_strategy.go`, `provider.go`).
 
 mod frame;
-mod frame_reader;
 mod zstd_block;
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
+use mahoro_zstd::Decoder;
 use serde::Deserialize;
 
 use self::frame::FrameWriter;
-use self::frame_reader::FrameReader;
 use crate::cidr::{CidrError, IpCidrSet};
 use crate::trie::{DomainError, DomainSet, DomainSetBuilder};
 
@@ -269,7 +268,7 @@ impl MrsRuleset {
             ));
         }
 
-        let mut decoder = FrameReader::new(buf);
+        let mut decoder = Decoder::for_mrs(buf);
 
         let mut magic = [0u8; 4];
         decoder.read_exact(&mut magic)?;

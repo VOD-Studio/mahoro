@@ -44,7 +44,8 @@ regex = "1"
 regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sevenz-rust2 = { version = "0.20.2", default-features = false, features = ["aes256", "brotli", "bzip2", "deflate", "lz4", "ppmd", "zstd"] }
+# This release uses the decoder API provided by the workspace zstd adapter.
+sevenz-rust2 = { version = "=0.20.2", default-features = false, features = ["aes256", "brotli", "bzip2", "deflate", "lz4", "ppmd", "zstd"] }
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"

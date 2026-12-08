@@ -1,0 +1,16 @@
+[package]
+name = "zstd"
+version = "0.13.6"
+description = "Mahoro's Rust Zstandard frame reader and decoder adapter for sevenz-rust2."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ruzstd = "0.9.1"

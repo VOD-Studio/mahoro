@@ -8,8 +8,8 @@ use twox_hash::XxHash64;
 use super::zstd_block;
 
 const BLOCK_SIZE: usize = 128 * 1024;
-pub(super) const MIN_WINDOW_LOG: u32 = 10;
-pub(super) const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const MIN_WINDOW_LOG: u32 = 10;
+const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// Buffers the first block so a short frame can advertise the same content size
 /// and window as the reference writer. Larger frames are streamed in 128 KiB blocks.
@@ -140,7 +140,7 @@ impl<W: Write> Write for FrameWriter<W> {
 mod tests {
     use std::io::{Read, Write};
 
-    use crate::mrs::frame_reader::FrameReader;
+    use mahoro_zstd::Decoder;
 
     use super::{BLOCK_SIZE, FrameWriter};
 
@@ -177,7 +177,7 @@ mod tests {
                 "input size {size}"
             );
             let mut decoded = Vec::new();
-            FrameReader::new(&compressed).read_to_end(&mut decoded)?;
+            Decoder::for_mrs(compressed.as_slice()).read_to_end(&mut decoded)?;
             assert_eq!(decoded, payload);
             let mut position = 4 + header.len();
             let mut blocks = 0;
