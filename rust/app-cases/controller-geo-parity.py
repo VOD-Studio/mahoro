@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import runpy
 import socket
 from threading import Event
@@ -16,6 +17,7 @@ asn = runpy.run_path(str(Path(__file__).with_name("asn-routing-parity.py")))
 controller = asn["controller"]
 fallback = asn["fallback"]
 LOOPBACK = controller["LOOPBACK"]
+ROUTES = ("/configs/geo", "/upgrade/geo")
 connect = asn["connect"]
 request = controller["request"]
 proto_bytes = fallback["proto_bytes"]
@@ -84,7 +86,7 @@ def check_routing(mixed, target, listen, new, asn_blocked):
     assert fallback["answer"](listen, f"policy-{suffix}") == "198.51.100.8"
 
 
-def verify(binary, mode, panel, archive, primary, backup):
+def verify(binary, mode, path, panel, archive, primary, backup, env):
     ctl, mixed, listen = controller["free_ports"](3)
     config = f"""
 mixed-port: {mixed}
@@ -123,11 +125,12 @@ rules:
     old, new = fixture(mode, False), fixture(mode, True)
     archive.files = {"/" + name.lower(): contents for name, contents in new.items()}
     archive.downloads.clear()
-    path = "/upgrade/geo"
+    other_path = next(route for route in ROUTES if route != path)
     target = panel.server_port
-    with controller["daemon"](binary, config, ctl, mixed, old) as home:
-        assert request(ctl, "POST", path, auth=None)[0] == 401
-        assert request(ctl, "GET", path)[0] == 405
+    with controller["daemon"](binary, config, ctl, mixed, old, env=env) as home:
+        for route in ROUTES:
+            assert request(ctl, "POST", route, auth=None)[0] == 401
+            assert request(ctl, "GET", route)[0] == 405
         assert not archive.downloads
         check_routing(mixed, target, listen, False, True)
         archive.gate.set()
@@ -137,7 +140,7 @@ rules:
             first = pool.submit(request, ctl, "POST", path)
             try:
                 assert archive.started.wait(3), first.result()
-                assert request(ctl, "POST", path)[::2] == (
+                assert request(ctl, "POST", other_path)[::2] == (
                     500, {"message": "GEO database is updating, skip"}
                 )
             finally:
@@ -176,7 +179,7 @@ rules:
     geoip: true
 """
     archive.downloads.clear()
-    with controller["daemon"](binary, dns_only, ctl, mixed, old):
+    with controller["daemon"](binary, dns_only, ctl, mixed, old, env=env):
         assert fallback["answer"](listen, "outside-geo") == "100.64.0.8"
         assert request(ctl, "POST", path)[0] == 204
         assert request(ctl, "POST", "/cache/dns/flush")[0] == 204
@@ -184,10 +187,10 @@ rules:
         assert archive.downloads == {"/geoip.dat" if mode == "dat" else "/country.mmdb": 1}
 
     archive.downloads.clear()
-    with controller["daemon"](binary, f"mixed-port: {mixed}\n", ctl, mixed, old):
+    with controller["daemon"](binary, f"mixed-port: {mixed}\n", ctl, mixed, old, env=env):
         assert request(ctl, "POST", path)[0] == 204
         assert not archive.downloads
-    print(f"{binary}: {mode} Geo update, concurrency, active matchers and corruption rollback passed")
+    print(f"{binary}: {path} ({mode}) update, shared lock, live matchers and rollback passed")
 
 
 def main():
@@ -204,8 +207,15 @@ def main():
     with serve(panel), serve(archive), serve(fallback["server"](True)) as primary, \
          serve(fallback["server"](False)) as backup:
         for binary in (args.original, args.build):
-            for mode in ("dat", "mmdb"):
-                verify(binary, mode, panel, archive, primary, backup)
+            if not binary:
+                continue
+            with TemporaryDirectory(prefix="mahoro-geo-controller-") as directory:
+                fallback_log = Path(directory, "fallback.log")
+                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}
+                for mode in ("dat", "mmdb"):
+                    for path in ROUTES:
+                        verify(binary, mode, path, panel, archive, primary, backup, env)
+                assert not fallback_log.exists() or not fallback_log.read_bytes(), binary
     return 0
 
 

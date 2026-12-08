@@ -47,7 +47,7 @@
 - `GEOSITE` 已接入真实流量选路，覆盖顶层规则、逻辑规则和 `sub-rules`。启动和 `-t` 会补齐所需数据库。控制面报告列表记录数，无法加载列表的配置热重载保留当前路由及禁用状态。[GeoSite 选路实机对照](app-cases/geosite-routing-parity.py) 验证了 `succinct` 和 `mph` 两种匹配器。
 - [GeoIP 选路实机对照](app-cases/geoip-routing-parity.py) 验证 `GEOIP` 和 `SRC-GEOIP` 使用 `GeoIP.dat` 或 MMDB，覆盖数据下载、源地址匹配、`no-resolve`、反向 CIDR 匹配、热重载及控制面的记录数。伪国家 `lan` 和 DNS 回退共用地址分类。
 - [ASN 选路实机对照](app-cases/asn-routing-parity.py) 验证 `IP-ASN` 和 `SRC-IP-ASN` 从 `geox-url.asn` 补齐数据库。用例覆盖 GeoLite2-ASN、ipinfo MMDB、`no-resolve`、精确规则值、热重载和 `/connections` 的 ASN 编号及组织名。
-- [Geo 更新实机对照](app-cases/controller-geo-parity.py) 验证 `POST /upgrade/geo` 按已经启用的类别下载 GeoSite、GeoIP.dat 或 MMDB，以及 ASN。用例覆盖并发请求、ETag、保留未变化文件的修改时间、单个数据库校验失败时保留原文件，以及新数据立即用于选路、DNS 策略和回退。
+- [Geo 更新实机对照](app-cases/controller-geo-parity.py) 验证 `POST /configs/geo` 和 `POST /upgrade/geo` 按已启用的类别下载 GeoSite、GeoIP.dat 或 MMDB，以及 ASN。用例覆盖两个入口的鉴权和共用并发更新锁、ETag、保留未变化文件的修改时间、单个数据库校验失败时保留原文件，以及新数据立即用于选路、DNS 策略和回退。
 - `geo-auto-update` 和以小时为单位的 `geo-update-interval` 已接入。启动时检查首个现存数据库的修改时间，达到周期后使用当前运行配置执行更新。[自动更新实机对照](app-cases/geo-auto-update-parity.py) 覆盖过期、未过期、停用、无效周期、缺失文件和更新失败。另有加速的定时测试验证周期请求及一次失败后的恢复。
 - [Classical provider 实机对照](app-cases/geodata-provider-parity.py) 验证 inline、文件与 HTTP 首次引用 GeoSite、GeoIP 和 ASN 时补齐数据库。无效列表只跳过对应规则，多个 provider 共用同一次下载。用例覆盖 `-t`、文件监听、HTTP 刷新、DNS 策略以及数据库更新后继续使用新匹配结果。
 

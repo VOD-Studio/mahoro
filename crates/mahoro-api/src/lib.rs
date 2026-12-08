@@ -222,6 +222,7 @@ impl Controller {
             router = router
                 .route("/upgrade", post(upgrade_core))
                 .route("/upgrade/", post(upgrade_core))
+                .route("/configs/geo", post(update_geodata))
                 .route("/upgrade/geo", post(update_geodata))
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
