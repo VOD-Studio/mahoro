@@ -1,18 +1,75 @@
 //! ShadowTLS handshakes and application record framing.
 
 mod v2;
+mod v3;
 
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use hmac::{Hmac, KeyInit, Mac};
+use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const HEADER_LEN: usize = 5;
 const CHANGE_CIPHER_SPEC: u8 = 20;
+const ALERT: u8 = 21;
 const HANDSHAKE: u8 = 22;
+const APPLICATION: u8 = 23;
+const MAX_FRAME_BODY: usize = 16_384;
 
 pub use v2::{V2ClientHandshake, V2Stream, read_client_hello, relay_v2};
+pub use v3::{V3Stream, authenticate_client_hello, relay_v3};
+
+fn new_mac(password: &[u8]) -> Hmac<Sha1> {
+    Hmac::new_from_slice(password).expect("HMAC supports any key length")
+}
+
+fn digest_tag<const N: usize>(mac: &Hmac<Sha1>) -> [u8; N] {
+    mac.clone().finalize().into_bytes()[..N].try_into().unwrap()
+}
+
+fn take_vector<'a>(input: &mut &'a [u8], length_bytes: usize) -> Option<&'a [u8]> {
+    let (size, body) = input.split_at_checked(length_bytes)?;
+    let length = size.iter().fold(0, |n, byte| (n << 8) | usize::from(*byte));
+    let (value, rest) = body.split_at_checked(length)?;
+    *input = rest;
+    Some(value)
+}
+
+#[derive(Default)]
+struct RecordWriter {
+    buffer: Vec<u8>,
+    written: usize,
+}
+
+impl RecordWriter {
+    fn queue(&mut self, kind: u8, prefix: &[u8], body: &[u8]) {
+        debug_assert!(self.buffer.is_empty());
+        let length = (prefix.len() + body.len()) as u16;
+        self.buffer.extend_from_slice(&[kind, 3, 3]);
+        self.buffer.extend_from_slice(&length.to_be_bytes());
+        self.buffer.extend_from_slice(prefix);
+        self.buffer.extend_from_slice(body);
+    }
+
+    fn poll_drain(
+        &mut self,
+        io: &mut (impl AsyncWrite + Unpin),
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.written < self.buffer.len() {
+            let count = ready!(Pin::new(&mut *io).poll_write(cx, &self.buffer[self.written..]))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.written += count;
+        }
+        self.buffer.clear();
+        self.written = 0;
+        Poll::Ready(Ok(()))
+    }
+}
 
 async fn read_record(src: &mut (impl AsyncRead + Unpin), record: &mut Vec<u8>) -> io::Result<()> {
     record.resize(HEADER_LEN, 0);

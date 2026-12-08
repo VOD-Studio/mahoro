@@ -15,7 +15,7 @@ use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
-    relay_shadow_tls_v1, relay_shadow_tls_v2,
+    relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3,
 };
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -288,6 +288,15 @@ async fn serve(
                     Some(ShadowTls::V2(options)) => {
                         if let Ok(Some(stream)) =
                             relay_shadow_tls_v2(stream, options, current.running.tunnel.clone())
+                                .await
+                        {
+                            let _ =
+                                handle_proxy(stream, connection, &config, &auth, &current).await;
+                        }
+                    }
+                    Some(ShadowTls::V3(options)) => {
+                        if let Ok(Some(stream)) =
+                            relay_shadow_tls_v3(stream, options, current.running.tunnel.clone())
                                 .await
                         {
                             let _ =

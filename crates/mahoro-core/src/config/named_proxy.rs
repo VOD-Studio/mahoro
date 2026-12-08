@@ -38,23 +38,56 @@ pub struct ShadowTlsV2 {
     pub by_server_name: IndexMap<String, ShadowTlsHandshake>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowTlsUser {
+    pub name: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowTlsWildcard {
+    Off,
+    Authed,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowTlsV3 {
+    pub users: Vec<ShadowTlsUser>,
+    pub handshake: ShadowTlsHandshake,
+    pub by_server_name: IndexMap<String, ShadowTlsHandshake>,
+    pub strict: bool,
+    pub wildcard: ShadowTlsWildcard,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShadowTls {
     V1(ShadowTlsHandshake),
     V2(ShadowTlsV2),
+    V3(ShadowTlsV3),
 }
 
 impl ShadowTls {
     pub fn validate(&self) -> Result<(), String> {
-        let handshake = match self {
-            Self::V1(handshake) => handshake,
-            Self::V2(options) => &options.handshake,
+        let (handshake, by_server_name, requires_default) = match self {
+            Self::V1(handshake) => (handshake, None, true),
+            Self::V2(options) => (&options.handshake, Some(&options.by_server_name), true),
+            Self::V3(options) => {
+                if options.users.is_empty() {
+                    return Err("shadow-tls: at least one user is required".to_owned());
+                }
+                (
+                    &options.handshake,
+                    Some(&options.by_server_name),
+                    options.wildcard == ShadowTlsWildcard::Off,
+                )
+            }
         };
-        if handshake.destination.is_empty() {
+        if requires_default && handshake.destination.is_empty() {
             return Err("shadow-tls: missing default handshake information".to_owned());
         }
-        if let Self::V2(options) = self {
-            for (host, handshake) in &options.by_server_name {
+        if let Some(by_server_name) = by_server_name {
+            for (host, handshake) in by_server_name {
                 if host.is_empty() || handshake.destination.is_empty() {
                     return Err(format!(
                         "shadow-tls: invalid handshake for server name {host:?}"
@@ -197,19 +230,48 @@ fn parse_shadow_tls(value: Option<&DynValue>) -> Option<ShadowTls> {
         return None;
     }
     let handshake = shadow_tls_handshake(fields.get("handshake"))?;
-    match fields.get_i64_opt("version").ok()? {
-        Some(1) => Some(ShadowTls::V1(handshake)),
-        Some(2) => {
-            let mut by_server_name = IndexMap::new();
-            if let Some(DynValue::Map(entries)) = fields.get("handshake-for-server-name") {
-                for (name, entry) in entries {
-                    by_server_name.insert(name.clone(), shadow_tls_handshake(Some(entry))?);
+    let version = fields.get_i64_opt("version").ok()?;
+    if version == Some(1) {
+        return Some(ShadowTls::V1(handshake));
+    }
+    let mut by_server_name = IndexMap::new();
+    if let Some(DynValue::Map(entries)) = fields.get("handshake-for-server-name") {
+        for (name, entry) in entries {
+            by_server_name.insert(name.clone(), shadow_tls_handshake(Some(entry))?);
+        }
+    }
+    match version {
+        Some(2) => Some(ShadowTls::V2(ShadowTlsV2 {
+            password: decode_text(&fields, "password", "password").ok()?,
+            handshake,
+            by_server_name,
+        })),
+        Some(3) => {
+            let mut users = Vec::new();
+            if let Some(DynValue::Seq(entries)) = fields.get("users") {
+                for user in entries {
+                    users.push(if let DynValue::Map(user) = user {
+                        let user = StructureDecoder::new_proxy_or_inbound(user);
+                        ShadowTlsUser {
+                            name: decode_text(&user, "name", "name").ok()?,
+                            password: decode_text(&user, "password", "password").ok()?,
+                        }
+                    } else {
+                        ShadowTlsUser::default()
+                    });
                 }
             }
-            Some(ShadowTls::V2(ShadowTlsV2 {
-                password: decode_text(&fields, "password", "password").ok()?,
+            let wildcard = match fields.get_string_opt("wildcard-sni").ok()?.as_deref() {
+                Some("authed") => ShadowTlsWildcard::Authed,
+                Some("all") => ShadowTlsWildcard::All,
+                _ => ShadowTlsWildcard::Off,
+            };
+            Some(ShadowTls::V3(ShadowTlsV3 {
+                users,
                 handshake,
                 by_server_name,
+                strict: decode_flag(&fields, "strict-mode", false).ok()?,
+                wildcard,
             }))
         }
         _ => None,

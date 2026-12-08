@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use mahoro_common::constant::MAHORO_NAME;
 use mahoro_common::metadata::{InboundType, Metadata};
-use mahoro_core::config::{ShadowTlsHandshake, ShadowTlsV2, split_tunnel_address};
+use mahoro_core::config::{
+    ShadowTlsHandshake, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard, split_tunnel_address,
+};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::shadow_tls;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
@@ -32,6 +34,41 @@ pub async fn relay_shadow_tls_v2<IO: AsyncRead + AsyncWrite + Unpin>(
     let initial =
         shadow_tls::relay_v2(&mut client, upstream, hello, options.password.as_bytes()).await?;
     Ok(initial.map(|request| shadow_tls::V2Stream::new(client, request)))
+}
+
+pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
+    mut client: IO,
+    options: &ShadowTlsV3,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<Option<shadow_tls::V3Stream<IO>>> {
+    let mut hello = Vec::new();
+    let name = shadow_tls::read_client_hello(&mut client, &mut hello)
+        .await?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ShadowTLS v3 requires SNI"))?
+        .to_owned();
+    let password = shadow_tls::authenticate_client_hello(
+        &hello,
+        options.users.iter().map(|user| user.password.as_str()),
+    );
+    let wildcard = options.wildcard == ShadowTlsWildcard::All
+        || (options.wildcard == ShadowTlsWildcard::Authed && password.is_some());
+    let upstream = if let Some(handshake) = options.by_server_name.get(&name) {
+        dial_handshake(handshake, tunnel)?
+    } else if wildcard {
+        let destination = if name.contains(':') {
+            format!("[{name}]:443")
+        } else {
+            format!("{name}:443")
+        };
+        let handshake = ShadowTlsHandshake {
+            destination,
+            proxy: options.handshake.proxy.clone(),
+        };
+        dial_handshake(&handshake, tunnel)?
+    } else {
+        dial_handshake(&options.handshake, tunnel)?
+    };
+    shadow_tls::relay_v3(client, upstream, hello, password, options.strict).await
 }
 
 fn dial_handshake(handshake: &ShadowTlsHandshake, tunnel: Arc<Tunnel>) -> io::Result<DuplexStream> {

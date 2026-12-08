@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP），Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **90/90**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP），Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **91/91**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
 
@@ -196,12 +196,12 @@
 | 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | in_progress (Linux named and top-level TCP REDIR verified with real IPv4 and IPv6 netfilter redirects; top-level UDP uses the native TPROXY listener; BSD platforms pending) |
 | 7 | `listener/tproxy/` | 616 | 7 | 4 (1) | native-rust + app-replay | in_progress (Linux named and top-level TCP/UDP verified for both address families; IPv4 automatic iptables, policy routing, DNS redirects, reload and cleanup verified; Android runtime verification pending) |
 | 7 | `transport/hysteria/core/` | 752 | 0 | 9 (0) | native-rust + app-replay | open |
-| 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | in_progress (v1 and v2 Trojan client and server verified in both directions, including SNI selection, tag handoff and transparent fallback for v2. Native browser fingerprints and v3 pending.) |
+| 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | in_progress (v1 and v2 Trojan client and server verified in both directions. v3 Trojan server verified with authenticated records, TLS fallback and alerts. Native browser fingerprints and v3 client pending.) |
 | 8 | `listener/reality/` | 102 | 58 | 0 (0) | native-rust + app-replay | open |
 | 8 | `listener/sing/` | 395 | 0 | 8 (0) | native-rust + app-replay | in_progress (Trojan sing-mux SMUX, H2Mux and YAMux, TCP and both UDP framing modes, padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, V2Fly packetaddr and VMess Mux verified.) |
 | 9 | `transport/anytls/` | 89 | 61 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/hysteria2_realm/` | 749 | 0 | 2 (1) | cgo-eligible | open |
-| 10 | `listener/shadowtls/` | 69 | 74 | 2 (0) | native-rust + app-replay | in_progress (v1 and v2 Trojan listeners verified with routed TLS handshakes, v2 SNI selection and fallback. v3 pending.) |
+| 10 | `listener/shadowtls/` | 69 | 74 | 2 (0) | native-rust + app-replay | in_progress (v1/v2/v3 Trojan listeners verified, including v3 exact and wildcard SNI routing and TLS fallback. Integration with other listener protocols pending.) |
 | 10 | `listener/sing_hysteria2/` | 273 | 28 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/sing_tun/` | 1044 | 0 | 2 (1) | cgo-eligible | open |
 | 10 | `listener/tuic/` | 206 | 40 | 1 (0) | native-rust + app-replay | open |
@@ -210,7 +210,7 @@
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, ShadowTLS v1/v2, sing-mux SMUX, H2Mux and YAMux with padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, packetaddr and VMess Mux verified. Inactive ShadowTLS, ResTLS, JLS and REALITY configurations verified. TCP Brutal on a supporting kernel, ShadowTLS v3 and enabled ResTLS, JLS and REALITY pending.) |
+| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, ShadowTLS v1/v2/v3, sing-mux SMUX, H2Mux and YAMux with padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, packetaddr and VMess Mux verified. Inactive ShadowTLS, ResTLS, JLS and REALITY configurations verified. TCP Brutal on a supporting kernel and enabled ResTLS, JLS and REALITY pending.) |
 | 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | open |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）

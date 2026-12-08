@@ -26,7 +26,8 @@ mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use named_proxy::{
-    NamedProxyConfig, NamedProxyProtocol, ShadowTls, ShadowTlsHandshake, ShadowTlsV2,
+    NamedProxyConfig, NamedProxyProtocol, ShadowTls, ShadowTlsHandshake, ShadowTlsUser,
+    ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard,
 };
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,

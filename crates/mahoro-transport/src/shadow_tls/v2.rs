@@ -3,25 +3,20 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use tokio::io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{HANDSHAKE, HEADER_LEN, HandshakeRecord, read_record};
+use super::{
+    APPLICATION, HANDSHAKE, HEADER_LEN, HandshakeRecord, MAX_FRAME_BODY, RecordWriter, digest_tag,
+    new_mac, read_record, take_vector,
+};
 
-const APPLICATION: u8 = 23;
-const MAX_FRAME_BODY: usize = 16_384;
 const TAG_LEN: usize = 8;
 const FALLBACK_RECORDS: usize = 3;
-
-fn digest_tag(mac: &Hmac<Sha1>) -> [u8; TAG_LEN] {
-    mac.clone().finalize().into_bytes()[..TAG_LEN]
-        .try_into()
-        .unwrap()
-}
 
 /// Tracks the server bytes consumed by the TLS client until the v2 handoff.
 pub struct V2ClientHandshake<IO> {
@@ -36,7 +31,7 @@ impl<IO> V2ClientHandshake<IO> {
         Self {
             io,
             record: HandshakeRecord::default(),
-            mac: Hmac::new_from_slice(password).expect("HMAC supports any key length"),
+            mac: new_mac(password),
             yield_after_record: false,
         }
     }
@@ -107,7 +102,7 @@ struct Transcript {
 impl Transcript {
     fn new(password: &[u8]) -> Self {
         Self {
-            mac: Hmac::new_from_slice(password).expect("HMAC supports any key length"),
+            mac: new_mac(password),
             latest: None,
             previous: None,
         }
@@ -166,14 +161,6 @@ fn server_name(record: &[u8]) -> Option<&str> {
         return None;
     }
     None
-}
-
-fn take_vector<'a>(input: &mut &'a [u8], length_bytes: usize) -> Option<&'a [u8]> {
-    let (size, body) = input.split_at_checked(length_bytes)?;
-    let length = size.iter().fold(0, |n, byte| (n << 8) | usize::from(*byte));
-    let (value, rest) = body.split_at_checked(length)?;
-    *input = rest;
-    Some(value)
 }
 
 /// Relays the handshake until an authenticated request or transparent fallback.
@@ -263,8 +250,7 @@ pub struct V2Stream<IO> {
     header: [u8; HEADER_LEN],
     header_read: usize,
     remaining: usize,
-    pending_write: Vec<u8>,
-    written: usize,
+    writer: RecordWriter,
     first_tag: Option<[u8; TAG_LEN]>,
     residual_tls: Option<ResidualTls>,
 }
@@ -285,8 +271,7 @@ impl<IO> V2Stream<IO> {
             header: [0; HEADER_LEN],
             header_read: 0,
             remaining: 0,
-            pending_write: Vec::new(),
-            written: 0,
+            writer: RecordWriter::default(),
             first_tag: None,
             residual_tls: None,
         }
@@ -300,7 +285,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for V2Stream<IO> {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Ready(result) = this.poll_pending_write(cx) {
+        if let Poll::Ready(result) = this.writer.poll_drain(&mut this.io, cx) {
             result?;
         }
         if output.remaining() == 0 {
@@ -373,22 +358,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for V2Stream<IO> {
     }
 }
 
-impl<IO: AsyncWrite + Unpin> V2Stream<IO> {
-    fn poll_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.written < self.pending_write.len() {
-            let count =
-                ready!(Pin::new(&mut self.io).poll_write(cx, &self.pending_write[self.written..]))?;
-            if count == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.written += count;
-        }
-        self.pending_write.clear();
-        self.written = 0;
-        Poll::Ready(Ok(()))
-    }
-}
-
 impl<IO: AsyncWrite + Unpin> AsyncWrite for V2Stream<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -396,18 +365,12 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for V2Stream<IO> {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        ready!(this.poll_pending_write(cx))?;
+        ready!(this.writer.poll_drain(&mut this.io, cx))?;
         let tag = this.first_tag.take();
-        let tag_len = tag.as_ref().map_or(0, |tag| tag.len());
-        let count = input.len().min(MAX_FRAME_BODY - tag_len);
-        this.pending_write.extend_from_slice(&[APPLICATION, 3, 3]);
-        this.pending_write
-            .extend_from_slice(&((count + tag_len) as u16).to_be_bytes());
-        if let Some(tag) = tag {
-            this.pending_write.extend_from_slice(&tag);
-        }
-        this.pending_write.extend_from_slice(&input[..count]);
-        if let Poll::Ready(result) = this.poll_pending_write(cx) {
+        let tag = tag.as_ref().map_or(&[][..], |tag| &tag[..]);
+        let count = input.len().min(MAX_FRAME_BODY - tag.len());
+        this.writer.queue(APPLICATION, tag, &input[..count]);
+        if let Poll::Ready(result) = this.writer.poll_drain(&mut this.io, cx) {
             result?;
         }
         Poll::Ready(Ok(count))
@@ -415,13 +378,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for V2Stream<IO> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_pending_write(cx))?;
+        ready!(this.writer.poll_drain(&mut this.io, cx))?;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_pending_write(cx))?;
+        ready!(this.writer.poll_drain(&mut this.io, cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
 }
@@ -455,10 +418,11 @@ mod tests {
         stream.write_all(&large).await.unwrap();
         let mut output = Vec::new();
         read_record(&mut peer, &mut output).await.unwrap();
-        let mac = Hmac::<Sha1>::new_from_slice(b"test")
-            .unwrap()
-            .chain_update(record);
-        assert_eq!(&output[HEADER_LEN..HEADER_LEN + TAG_LEN], &digest_tag(&mac));
+        let mac = new_mac(b"test").chain_update(record);
+        assert_eq!(
+            &output[HEADER_LEN..HEADER_LEN + TAG_LEN],
+            &digest_tag::<TAG_LEN>(&mac)
+        );
         assert_eq!(output.len(), HEADER_LEN + MAX_FRAME_BODY);
         assert_eq!(
             &output[HEADER_LEN + TAG_LEN..],
