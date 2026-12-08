@@ -205,7 +205,8 @@ pub fn parse_pem_keypair(
 }
 
 /// Returns the shared `rustls` crypto provider (portable `ring` backend).
-pub(crate) fn default_crypto_provider() -> Arc<CryptoProvider> {
+/// Returns the standard rustls provider used by Mahoro clients and servers.
+pub fn default_crypto_provider() -> Arc<CryptoProvider> {
     #[expect(
         deprecated,
         reason = "ring backend keeps cross-compilation portable without CMake; PQ/uTLS handled by optional features"

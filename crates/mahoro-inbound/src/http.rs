@@ -1,21 +1,29 @@
-//! HTTP proxy inbound listener supporting both `CONNECT` tunneling and plain HTTP forwarding,
-//! with optional `Proxy-Authorization: Basic` verification.
-//!
-//! Ported from `reference/mihomo/listener/http/`.
+//! HTTP proxy listener supporting CONNECT and HTTP/1 forwarding through the tunnel.
 
+mod forward;
+
+use std::convert::Infallible;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::{Body as _, Incoming};
+use hyper::ext::ReasonPhrase;
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version};
+use hyper_util::rt::TokioIo;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::TcpListener;
 
-use crate::PrefixedStream;
+use forward::{Body, ForwardClient, set_destination};
 
 /// Inbound name and optional routing overrides for an HTTP listener.
 #[derive(Clone, Copy, Default)]
@@ -25,7 +33,7 @@ pub struct HttpRoute<'a> {
     pub proxy: &'a str,
 }
 
-/// Handles a single accepted HTTP proxy connection (used by both `HttpListener` and `MixedListener`).
+/// Handles an accepted HTTP connection from a default, standalone or mixed listener.
 pub async fn handle_http_conn<IO>(
     stream: IO,
     peer_addr: SocketAddr,
@@ -46,7 +54,7 @@ where
 
 /// Handles an HTTP proxy connection with the named listener's routing overrides.
 pub async fn handle_http_route<IO>(
-    mut stream: IO,
+    stream: IO,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     route: HttpRoute<'_>,
@@ -56,173 +64,179 @@ pub async fn handle_http_route<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Some((header_buf, user)) = authenticate_http_head(&mut stream, auth).await? else {
-        return Ok(());
+    let proxy = Proxy {
+        inbound: Metadata {
+            network: Network::Tcp,
+            inbound_type: InboundType::Http,
+            src_ip: Some(peer_addr.ip().to_canonical()),
+            src_port: peer_addr.port(),
+            in_ip: Some(local_addr.ip().to_canonical()),
+            in_port: local_addr.port(),
+            in_name: route.name.to_owned(),
+            special_proxy: route.proxy.to_owned(),
+            special_rules: route.rule.to_owned(),
+            ..Default::default()
+        },
+        tunnel,
+        auth: auth.filter(|store| !store.is_empty()),
+        session: Mutex::default(),
     };
-
-    let head_str = String::from_utf8_lossy(&header_buf);
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target_uri = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("HTTP/1.1");
-
-    let mut host_header: Option<&str> = None;
-    let mut forward_headers: Vec<&str> = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("proxy-authorization") {
-                continue;
-            }
-            if k.eq_ignore_ascii_case("proxy-connection") {
-                continue;
-            }
-            if k.eq_ignore_ascii_case("host") {
-                host_header = Some(v.trim());
-            }
-            forward_headers.push(line);
-        }
-    }
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = parse_authority(target_uri, 443)?;
-        let response = format!("{version} 200 Connection established\r\n\r\n");
-        stream.write_all(response.as_bytes()).await?;
-        stream.flush().await?;
-
-        let mut meta = build_metadata(host, port, peer_addr, local_addr, route, user);
-        meta.inbound_type = InboundType::Https;
-        tunnel.handle_tcp(stream, meta).await
-    } else {
-        // Plain HTTP proxy request: extract host/port and rewrite absolute URI to origin-form path
-        let (host, port, origin_path) = parse_http_request_target(target_uri, host_header)?;
-        let mut rewritten = format!("{method} {origin_path} {version}\r\n");
-        if host_header.is_none() {
-            rewritten.push_str(&format!("Host: {host}:{port}\r\n"));
-        }
-        for hdr in forward_headers {
-            rewritten.push_str(hdr);
-            rewritten.push_str("\r\n");
-        }
-        rewritten.push_str("\r\n");
-
-        let meta = build_metadata(host, port, peer_addr, local_addr, route, user);
-        let prefixed = PrefixedStream::new(rewritten.into_bytes(), stream);
-        tunnel.handle_tcp(prefixed, meta).await
-    }
+    http1::Builder::new()
+        .auto_date_header(false)
+        .title_case_headers(true)
+        .max_buf_size(16 * 1024)
+        .serve_connection(
+            TokioIo::new(stream),
+            service_fn(|request| async { Ok::<_, Infallible>(proxy.handle(request).await) }),
+        )
+        .with_upgrades()
+        .await
+        .map_err(io::Error::other)
 }
 
-async fn read_http_head(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-) -> io::Result<Option<Vec<u8>>> {
-    let mut head = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    while head.len() < 16 * 1024 {
-        if stream.read(&mut byte).await? == 0 {
-            return Ok(None);
-        }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(Some(head));
-        }
-    }
-    stream
-        .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-        .await?;
-    Ok(None)
+struct Proxy<'a> {
+    inbound: Metadata,
+    tunnel: Arc<Tunnel>,
+    auth: Option<&'a AuthStore>,
+    session: Mutex<Session>,
 }
 
-async fn authenticate_http_head(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    auth: Option<&AuthStore>,
-) -> io::Result<Option<(Vec<u8>, String)>> {
-    let auth = auth.filter(|store| !store.is_empty());
-    while let Some(head) = read_http_head(stream).await? {
-        let text = String::from_utf8_lossy(&head);
-        let mut lines = text.split("\r\n");
-        let version = lines
-            .next()
-            .and_then(|line| line.split_whitespace().nth(2))
-            .unwrap_or("HTTP/1.1");
-        let header = |name: &str| {
-            lines
-                .clone()
-                .filter_map(|line| line.split_once(':'))
-                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.trim()))
+#[derive(Default)]
+struct Session {
+    authenticated: bool,
+    forward_client: Option<(String, ForwardClient)>,
+}
+
+impl Proxy<'_> {
+    async fn handle(&self, mut request: Request<Incoming>) -> Response<Body> {
+        let version = request.version();
+        let keep_alive = header_matches(request.headers(), "proxy-connection", "keep-alive");
+        let user = match self.authenticate(request.headers()) {
+            Ok(user) => user,
+            Err(status) => return error_response(version, status, keep_alive),
         };
-        let encoded = header("proxy-authorization").and_then(basic_credentials);
+        if request.method() == Method::CONNECT {
+            return self.connect(request, user);
+        }
+        let is_upgrade = connection_names(request.headers()).any(|name| name == header::UPGRADE);
+        // Only absolute HTTP(S) addresses identify an origin for a forward proxy.
+        let uri = request.uri();
+        let Some(authority) = uri
+            .authority()
+            .filter(|_| matches!(uri.scheme_str(), Some("http" | "https")))
+        else {
+            return error_response(version, StatusCode::BAD_REQUEST, keep_alive);
+        };
+        let host_header = if authority.port_u16() == Some(80) {
+            authority.host()
+        } else {
+            authority
+                .as_str()
+                .rsplit_once('@')
+                .map_or(authority.as_str(), |(_, host)| host)
+        };
+        let host = HeaderValue::from_str(host_header).expect("authority is a valid header value");
+        let upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
+        prepare_request(request.headers_mut(), host, is_upgrade);
+
+        let client = self.forward_client(user);
+        match client.request(request.map(BodyExt::boxed_unsync)).await {
+            Ok(mut response) => {
+                if let Some(downstream) = upgrade
+                    && response.status() == StatusCode::SWITCHING_PROTOCOLS
+                {
+                    let upstream = hyper::upgrade::on(&mut response);
+                    strip_proxy_headers(response.headers_mut());
+                    tokio::spawn(async move {
+                        if let Ok((client, server)) = tokio::try_join!(downstream, upstream) {
+                            let _ = copy_bidirectional(
+                                &mut TokioIo::new(client),
+                                &mut TokioIo::new(server),
+                            )
+                            .await;
+                        }
+                    });
+                    return response.map(BodyExt::boxed_unsync);
+                }
+
+                let origin_closed = header_matches(response.headers(), header::CONNECTION, "close")
+                    || (response.version() == Version::HTTP_10
+                        && !header_matches(response.headers(), header::CONNECTION, "keep-alive"));
+                let has_length = response
+                    .body()
+                    .size_hint()
+                    .exact()
+                    .is_some_and(|length| length > 0);
+                strip_hop_headers(response.headers_mut());
+                response_connection(
+                    response.headers_mut(),
+                    keep_alive && (has_length || !origin_closed),
+                );
+                response.map(BodyExt::boxed_unsync)
+            }
+            Err(_) => error_response(version, StatusCode::BAD_GATEWAY, keep_alive),
+        }
+    }
+
+    fn authenticate(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
+        let encoded = headers
+            .get(header::PROXY_AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(basic_credentials);
         let credentials = encoded.and_then(decode_basic_credentials);
-        if auth.is_none_or(|store| {
-            credentials
-                .as_ref()
-                .is_some_and(|(user, password)| store.verify(user, password))
-        }) {
-            return Ok(Some((
-                head,
-                credentials.map(|(user, _)| user).unwrap_or_default(),
-            )));
-        }
-
-        let challenge = encoded.is_none_or(str::is_empty);
-        let status = if challenge {
-            "407 Proxy Authentication Required"
-        } else {
-            "403 Forbidden"
+        let Some(auth) = self.auth else {
+            return Ok(credentials.map(|(user, _)| user).unwrap_or_default());
         };
-        let keep_alive = header("proxy-connection")
-            .is_some_and(|value| value.eq_ignore_ascii_case("keep-alive"));
-        let mut response = format!("{version} {status}\r\n");
-        if keep_alive {
-            response.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=4\r\n");
-        } else {
-            response.push_str("Connection: close\r\n");
+        let mut session = self.session.lock().expect("session lock");
+        if encoded.is_none_or(str::is_empty) {
+            return session
+                .authenticated
+                .then(String::new)
+                .ok_or(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         }
-        if challenge {
-            response.push_str("Proxy-Authenticate: Basic\r\n");
-        }
-        if keep_alive {
-            response.push_str("Proxy-Connection: keep-alive\r\n");
-        }
-        response.push_str("Content-Length: 0\r\n\r\n");
-        stream.write_all(response.as_bytes()).await?;
-        if !keep_alive {
-            return Ok(None);
-        }
+        let (user, _password) = credentials
+            .filter(|(user, password)| auth.verify(user, password))
+            .ok_or(StatusCode::FORBIDDEN)?;
+        session.authenticated = true;
+        Ok(user)
     }
-    Ok(None)
-}
 
-fn build_metadata(
-    host: String,
-    port: u16,
-    peer_addr: SocketAddr,
-    local_addr: SocketAddr,
-    route: HttpRoute<'_>,
-    user: String,
-) -> Metadata {
-    let (dst_ip, dst_host) = match host.parse::<IpAddr>() {
-        Ok(ip) => (Some(ip), String::new()),
-        Err(_) => (None, host),
-    };
-    Metadata {
-        network: Network::Tcp,
-        inbound_type: InboundType::Http,
-        src_ip: Some(peer_addr.ip().to_canonical()),
-        src_port: peer_addr.port(),
-        dst_ip,
-        dst_port: port,
-        host: dst_host,
-        in_name: route.name.to_owned(),
-        in_ip: Some(local_addr.ip().to_canonical()),
-        in_port: local_addr.port(),
-        in_user: user,
-        special_proxy: route.proxy.to_owned(),
-        special_rules: route.rule.to_owned(),
-        ..Default::default()
+    fn forward_client(&self, user: String) -> ForwardClient {
+        let mut session = self.session.lock().expect("session lock");
+        if let Some((name, client)) = &session.forward_client
+            && name == &user
+        {
+            return client.clone();
+        }
+        // An upstream pool belongs to one identity so changing users reruns routing.
+        let mut metadata = self.inbound.clone();
+        metadata.in_user.clone_from(&user);
+        let client = forward::client(self.tunnel.clone(), metadata);
+        session.forward_client = Some((user, client.clone()));
+        client
+    }
+
+    fn connect(&self, mut request: Request<Incoming>, user: String) -> Response<Body> {
+        let Some(authority) = request.uri().authority() else {
+            return error_response(request.version(), StatusCode::BAD_REQUEST, false);
+        };
+        let host = authority.host().trim_matches(['[', ']']);
+        let mut metadata = self.inbound.clone();
+        metadata.inbound_type = InboundType::Https;
+        metadata.in_user = user;
+        set_destination(&mut metadata, host, authority.port_u16().unwrap_or(443));
+        let tunnel = self.tunnel.clone();
+        let upgrade = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            if let Ok(stream) = upgrade.await {
+                let _ = tunnel.handle_tcp(TokioIo::new(stream), metadata).await;
+            }
+        });
+        let mut response = empty_response(request.version(), StatusCode::OK);
+        response
+            .extensions_mut()
+            .insert(ReasonPhrase::from_static(b"Connection established"));
+        response
     }
 }
 
@@ -238,49 +252,96 @@ fn decode_basic_credentials(encoded: &str) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
-fn parse_authority(authority: &str, default_port: u16) -> io::Result<(String, u16)> {
-    let trimmed = authority.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let (ip, after) = rest
-            .split_once(']')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 authority"))?;
-        let port = after
-            .strip_prefix(':')
-            .map(|p| p.parse::<u16>())
-            .transpose()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?
-            .unwrap_or(default_port);
-        return Ok((ip.to_string(), port));
-    }
-    if let Some((h, p)) = trimmed.rsplit_once(':')
-        && !h.is_empty()
-        && let Ok(port) = p.parse::<u16>()
-    {
-        return Ok((h.to_string(), port));
-    }
-    Ok((trimmed.to_string(), default_port))
+fn header_matches(headers: &HeaderMap, name: impl header::AsHeaderName, value: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|header| header.to_str().ok())
+        .is_some_and(|header| header.eq_ignore_ascii_case(value))
 }
 
-fn parse_http_request_target(
-    uri: &str,
-    host_header: Option<&str>,
-) -> io::Result<(String, u16, String)> {
-    if let Some(rest) = uri.strip_prefix("http://") {
-        let (auth, path) = match rest.split_once('/') {
-            Some((a, p)) => (a, format!("/{p}")),
-            None => (rest, "/".to_string()),
-        };
-        let (host, port) = parse_authority(auth, 80)?;
-        return Ok((host, port, path));
+fn connection_names(headers: &HeaderMap) -> impl Iterator<Item = HeaderName> + '_ {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+}
+
+fn prepare_request(headers: &mut HeaderMap, host: HeaderValue, upgrade: bool) {
+    if upgrade {
+        strip_proxy_headers(headers);
+    } else {
+        strip_hop_headers(headers);
     }
-    let host_hdr = host_header.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "plain HTTP proxy request missing Host header",
-        )
-    })?;
-    let (host, port) = parse_authority(host_hdr, 80)?;
-    Ok((host, port, uri.to_string()))
+    headers.insert(header::HOST, host);
+    headers
+        .entry(header::USER_AGENT)
+        .or_insert(HeaderValue::from_static("Go-http-client/1.1"));
+}
+
+fn strip_proxy_headers(headers: &mut HeaderMap) {
+    headers.remove(header::PROXY_AUTHORIZATION);
+    headers.remove(header::PROXY_AUTHENTICATE);
+    headers.remove("proxy-connection");
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) {
+    let nominated: Vec<_> = connection_names(headers).collect();
+    for name in nominated {
+        headers.remove(name);
+    }
+    strip_proxy_headers(headers);
+    for name in [
+        header::CONNECTION,
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+        HeaderName::from_static("keep-alive"),
+    ] {
+        headers.remove(name);
+    }
+}
+
+fn response_connection(headers: &mut HeaderMap, keep_alive: bool) {
+    if keep_alive {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=4"));
+        headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+    } else {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+fn empty_response(version: Version, status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed_unsync());
+    *response.version_mut() = version;
+    *response.status_mut() = status;
+    response
+}
+
+fn error_response(version: Version, status: StatusCode, keep_alive: bool) -> Response<Body> {
+    let mut response = empty_response(version, status);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONNECTION,
+        HeaderValue::from_static(if keep_alive { "keep-alive" } else { "close" }),
+    );
+    if keep_alive {
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=4"));
+    }
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        headers.insert(
+            header::PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Basic"),
+        );
+    }
+    if keep_alive {
+        headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    response
 }
 
 /// Standalone HTTP proxy listener (`port:`).
