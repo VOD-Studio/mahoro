@@ -249,9 +249,12 @@ pub struct RawDns {
 }
 
 impl RawDns {
-    pub fn fake_ip_uses_rules(&self) -> bool {
+    pub fn uses_fake_ip(&self) -> bool {
         self.enhanced_mode == DnsMode::FakeIp
-            && self.fake_ip_filter_mode.eq_ignore_ascii_case("rule")
+    }
+
+    pub fn fake_ip_uses_rules(&self) -> bool {
+        self.uses_fake_ip() && self.fake_ip_filter_mode.eq_ignore_ascii_case("rule")
     }
 }
 

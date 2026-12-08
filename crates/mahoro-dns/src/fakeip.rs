@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use mahoro_common::metadata::Metadata;
+use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
 /// Default mihomo IPv4 FakeIP CIDR (`198.18.0.1/16`).
@@ -48,11 +49,24 @@ pub enum FakeIpFilterMode {
 }
 
 /// Evaluates whether a hostname should bypass FakeIP assignment (`dns.fake-ip-filter`).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct FakeIpFilter {
     mode: FakeIpFilterMode,
     trie: DomainTrie<()>,
+    matchers: Vec<Arc<dyn DomainMatcher>>,
     rules: Vec<FakeIpRule>,
+}
+
+impl fmt::Debug for FakeIpFilter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FakeIpFilter")
+            .field("mode", &self.mode)
+            .field("trie", &self.trie)
+            .field("matchers", &self.matchers.len())
+            .field("rules", &self.rules)
+            .finish()
+    }
 }
 
 type FakeIpRuleMatcher = dyn Fn(&mut Metadata) -> bool + Send + Sync;
@@ -102,7 +116,11 @@ impl FakeIpFilter {
 
     /// Inserts a domain pattern (`*.lan`, `+.msftconnecttest.com`, `localhost.ptlogin2.qq.com`).
     pub fn insert(&mut self, pattern: &str) -> Result<(), DomainError> {
-        self.trie.insert(pattern.trim_end_matches('.'), ())
+        self.trie.insert(pattern, ())
+    }
+
+    pub fn add_matcher(&mut self, matcher: Arc<dyn DomainMatcher>) {
+        self.matchers.push(matcher);
     }
 
     /// Returns `true` when `host` should skip FakeIP and use real DNS resolution.
@@ -120,7 +138,11 @@ impl FakeIpFilter {
                 .find(|rule| (rule.matches)(&mut metadata))
                 .is_some_and(|rule| rule.use_real_ip);
         }
-        let matched = self.trie.search(host).is_some();
+        let matched = self.trie.search(host).is_some()
+            || self
+                .matchers
+                .iter()
+                .any(|matcher| matcher.apply_domain(host));
         match self.mode {
             FakeIpFilterMode::Blacklist => matched,
             FakeIpFilterMode::Whitelist => !matched,

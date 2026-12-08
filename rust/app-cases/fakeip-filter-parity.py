@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ordered FakeIP filtering with the pinned mihomo daemon."""
+"""Compare FakeIP rule and list filtering with the pinned mihomo daemon."""
 
 import argparse
 from collections import Counter
@@ -65,8 +65,12 @@ dns:
   fake-ip-range6: fd00:198:18::1/96
   fake-ip-ttl: 17
   nameserver: [{LOOPBACK}:{upstream}]
-  fake-ip-filter-mode: RuLe
 """
+    exercise_rules(binary, config + "  fake-ip-filter-mode: RuLe\n", ctl, mixed, listen, assets)
+    exercise_lists(binary, config, ctl, mixed, listen, assets)
+
+
+def exercise_rules(binary, config, ctl, mixed, listen, assets):
     rules = """  fake-ip-filter:
     - 'DOMAIN,keep.suffix.test,fake-ip'
     - 'DOMAIN-SUFFIX,suffix.test,REAL-IP'
@@ -127,14 +131,83 @@ dns:
     print(f"{binary}: FakeIP rule order, IPv4/IPv6, provider refresh and config validation passed")
 
 
+def exercise_lists(binary, config, ctl, mixed, listen, assets):
+    entries = """  fake-ip-filter:
+    - '+.suffix.test'
+    - '*.wild.test'
+    - 'GeoSite:cn@policy,other'
+    - 'RuLe-SeT:Domains,Classic'
+"""
+    blacklist = config + "  fake-ip-filter-mode: blacklist\n" + entries
+    whitelist = config + "  fake-ip-filter-mode: WhiteList\n" + entries
+    assets.downloads.clear()
+    with daemon(binary, blacklist, ctl, mixed, {"domains.txt": b"old.test\n"}) as home:
+        assert assets.downloads["/sites.dat"] == 1
+        geosite = home / "GeoSite.dat"
+        assert geosite.read_bytes() == assets.files["/sites.dat"]
+        cases = (
+            ("suffix.test", True),
+            ("a.b.suffix.test", True),
+            ("a.wild.test", True),
+            ("a.b.wild.test", False),
+            ("tagged.test", True),
+            ("untagged.test", False),
+            ("other.test", True),
+            ("classic.test", True),
+            ("old.test", True),
+            ("new.test", False),
+            ("unmatched.test", False),
+        )
+        for name, listed in cases:
+            expect_ip(listen, name, listed)
+
+        geosite.unlink()
+        assert request(ctl, "PUT", "/configs", {"payload": whitelist})[0] == 204
+        assert assets.downloads["/sites.dat"] == 2
+        for name, listed in cases:
+            expect_ip(listen, name, not listed)
+
+        updated = home / "updated.txt"
+        updated.write_text("new.test\n")
+        updated.replace(home / "domains.txt")
+        assert request(ctl, "PUT", "/providers/rules/Domains")[0] == 204
+        expect_ip(listen, "old.test", True)
+        expect_ip(listen, "new.test", False)
+
+        geosite.unlink()
+        policy["check_config"](binary, home, whitelist)
+        assert geosite.read_bytes() == assets.files["/sites.dat"]
+        assert assets.downloads["/sites.dat"] == 3
+
+        for entry, diagnostic in (
+            ("rule-set:Domains,Missing", '"rule-set:Domains,Missing": not found rule-set: Missing'),
+            ("rule-set:IpOnly", '"rule-set:IpOnly": rule provider type error, expect domain,actual IPCIDR'),
+            ("trailing.test.", "trailing dot is not allowed"),
+            ("bad..test", "label 2 is empty"),
+        ):
+            rejected = config + f"  fake-ip-filter: ['{entry}']\n"
+            diagnostic = f"dns.fake-ip-filter[0] {diagnostic}" if entry.startswith("rule-set:") else diagnostic
+            status, _, response = request(ctl, "PUT", "/configs", {"payload": rejected})
+            assert status == 400 and diagnostic in response["message"], (status, response)
+            # The CLI escapes quoted selectors in the structured log message.
+            policy["check_config"](binary, home, rejected, diagnostic.replace('"', '\\"'))
+        expect_ip(listen, "new.test", False)
+
+        empty = config + "  fake-ip-filter-mode: whitelist\n  fake-ip-filter: []\n"
+        assert request(ctl, "PUT", "/configs", {"payload": empty})[0] == 204
+        expect_ip(listen, "tagged.test", True)
+    print(f"{binary}: FakeIP blacklists, whitelists, GeoSite and rule-set selectors passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     args = parser.parse_args()
     assets = ThreadingHTTPServer((LOOPBACK, 0), fallback["GeodataSource"])
-    assets.files = {"/sites.dat": policy["geosite"](
-        "CN", ("tagged.test", "untagged.test"), tagged=("tagged.test",),
+    assets.files = {"/sites.dat": (
+        policy["geosite"]("CN", ("tagged.test", "untagged.test"), tagged=("tagged.test",))
+        + policy["geosite"]("OTHER", ("other.test",))
     )}
     assets.downloads = Counter()
     with dns["serving"](fallback["server"](primary=True)) as upstream, dns["serving"](assets):

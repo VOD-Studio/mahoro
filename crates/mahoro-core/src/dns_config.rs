@@ -104,8 +104,11 @@ fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
         .nameserver_policy
         .keys()
         .any(|key| matches!(policy_selector(key).0, PolicySelector::GeoSite));
-    let has_geosite_fakeip_rules = raw.dns.fake_ip_uses_rules()
+    let has_fakeip_geosite = raw.dns.uses_fake_ip()
         && raw.dns.fake_ip_filter.iter().any(|line| {
+            if !raw.dns.fake_ip_uses_rules() {
+                return matches!(policy_selector(line).0, PolicySelector::GeoSite);
+            }
             let (kind, payload, action, _) = parse_rule_payload(line, true);
             kind == "GEOSITE"
                 && !payload.is_empty()
@@ -119,10 +122,8 @@ fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
             } else {
                 Geodata::Mmdb
             }),
-        (has_geosite_policy
-            || has_geosite_fakeip_rules
-            || (has_fallback && !filters.geosite.is_empty()))
-        .then_some(Geodata::GeoSite),
+        (has_geosite_policy || has_fakeip_geosite || (has_fallback && !filters.geosite.is_empty()))
+            .then_some(Geodata::GeoSite),
     ]
     .into_iter()
     .flatten()
@@ -252,21 +253,11 @@ pub(crate) fn fakeip_filter(
     home: &Path,
     providers: &RuleProviders,
 ) -> Result<FakeIpFilter, String> {
+    if !raw.dns.uses_fake_ip() {
+        return Ok(FakeIpFilter::default());
+    }
     if !raw.dns.fake_ip_uses_rules() {
-        let mode = if raw
-            .dns
-            .fake_ip_filter_mode
-            .eq_ignore_ascii_case("whitelist")
-        {
-            FakeIpFilterMode::Whitelist
-        } else {
-            FakeIpFilterMode::Blacklist
-        };
-        let mut filter = FakeIpFilter::new(mode);
-        for pattern in &raw.dns.fake_ip_filter {
-            let _ = filter.insert(pattern);
-        }
-        return Ok(filter);
+        return fakeip_list(raw, home, providers);
     }
 
     let mut geosite = None;
@@ -281,6 +272,47 @@ pub(crate) fn fakeip_filter(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(FakeIpFilter::from_rules(rules))
+}
+
+fn fakeip_list(
+    raw: &RawConfig,
+    home: &Path,
+    providers: &RuleProviders,
+) -> Result<FakeIpFilter, String> {
+    let mode = if raw
+        .dns
+        .fake_ip_filter_mode
+        .eq_ignore_ascii_case("whitelist")
+    {
+        FakeIpFilterMode::Whitelist
+    } else {
+        FakeIpFilterMode::Blacklist
+    };
+    let mut filter = FakeIpFilter::new(mode);
+    let mut geosite = None;
+    for (index, pattern) in raw.dns.fake_ip_filter.iter().enumerate() {
+        let (selector, list) = policy_selector(pattern);
+        if matches!(selector, PolicySelector::Domain) {
+            filter
+                .insert(pattern)
+                .map_err(|error| format!("dns.fake-ip-filter[{index}]: {error}"))?;
+            continue;
+        }
+        let list = list.split_once(':').map_or(list, |(list, _)| list);
+        for entry in list.split(',') {
+            let matcher = if matches!(selector, PolicySelector::GeoSite) {
+                geosite_matcher(raw, home, &mut geosite, entry).map(Arc::from)
+            } else {
+                domain_rule_provider(providers, entry)
+                    .map(|provider| provider as Arc<dyn DomainMatcher>)
+            };
+            filter
+                .add_matcher(matcher.map_err(|error| {
+                    format!("dns.fake-ip-filter[{index}] {pattern:?}: {error}")
+                })?);
+        }
+    }
+    Ok(filter)
 }
 
 fn fakeip_rule(
