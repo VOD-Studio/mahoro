@@ -16,6 +16,7 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, PAD};
 use mahoro_api::{ConfigRuntime, Controller};
+#[cfg(unix)]
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{CacheStore, DEFAULT_CACHE_FILENAME};
 use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
