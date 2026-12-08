@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare encrypted ClientHello and real forwarding on a named HTTP listener."""
+"""Compare encrypted ClientHello and HTTP forwarding on named HTTP or Mixed listeners."""
 
 import argparse
 import http.server
@@ -43,7 +43,7 @@ def request(probe, port, origin, roots, config="", *, auth=CREDENTIALS, client=N
     return json.loads(subprocess.check_output(args, timeout=5))
 
 
-def exercise(binary, probe, origin, configs, identities, roots, clients, env):
+def exercise(binary, probe, origin, configs, identities, roots, clients, env, kind):
     first_config, first_key = configs[0]
     second_config, second_key = configs[1]
     (cert, key), (new_cert, new_key) = identities
@@ -51,7 +51,7 @@ def exercise(binary, probe, origin, configs, identities, roots, clients, env):
     before, after = ech["fingerprint"](cert), ech["fingerprint"](new_cert)
     ctl, mixed, inline, rotating, mutual = controller["free_ports"](5)
     template = {
-        "type": "http", "listen": LOOPBACK, "certificate": "server.pem", "private-key": "server.key",
+        "type": kind, "listen": LOOPBACK, "certificate": "server.pem", "private-key": "server.key",
         "users": [{"username": "named", "password": "password"}],
     }
     listeners = [
@@ -110,7 +110,7 @@ listeners: {json.dumps(listeners)}
         replace(home / "ech.pem", second_key.encode())
         ech["await_reply"](lambda: check(rotating), reject)
         assert check(rotating, second_config) == success(after)
-    print(f"{binary}: named HTTP ECH, Basic auth, mTLS, and independent rotation passed", flush=True)
+    print(f"{binary}: named {kind} ECH, HTTP forwarding, Basic auth, mTLS, and rotation passed", flush=True)
 
 
 def main():
@@ -118,6 +118,7 @@ def main():
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
     parser.add_argument("--front-door", type=Path)
+    parser.add_argument("--kind", choices=("http", "mixed"), default="http")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="mahoro-named-http-ech-") as directory:
@@ -140,7 +141,7 @@ def main():
             for binary in binaries:
                 fallback = root / "fallback.jsonl"
                 env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
-                exercise(binary.resolve(), probe, origin, configs, identities, roots, clients, env)
+                exercise(binary.resolve(), probe, origin, configs, identities, roots, clients, env, args.kind)
                 assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 

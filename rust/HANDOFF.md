@@ -148,6 +148,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 命名 HTTP 入站支持 TLS 1.2 和 1.3、内联或文件证书，以及客户端证书请求和校验模式。文件证书可热换，证书和私钥不匹配时继续使用最后一组有效凭据。实机核对轮换前连接、Basic 鉴权和 Front Door 零回退。[命名 HTTP TLS 实机对照](app-cases/named-http-tls-parity.py)
 - Linux 的 `controller-ech` 构建支持命名 HTTP 入站的 `ech-key`。实机对照覆盖内联和多密钥文件、密钥与证书独立热换、ECH 接受和空重试列表、Basic 鉴权、mTLS 及实际转发。Front Door 在这些用例中零回退。命名 HTTP 的 REALITY 仍待迁移。[命名 HTTP ECH 实机对照](app-cases/named-http-ech-parity.py)
 - 命名 SOCKS 入站支持 SOCKS4/4a、SOCKS5、默认开启的 UDP 中继，以及端口列表、用户鉴权和规则覆盖。实机核对双向 TLS、跨端口复用 UDP 会话、无效配置诊断、关闭 UDP 与更换账号后的旧连接续传。配置了 SOCKS5 账号的监听器会发起密码校验，即使客户端只声明了无认证方法。Front Door 在这些用例中零回退。[命名 SOCKS 实机对照](app-cases/named-socks-parity.py)
+- 命名 Mixed 入站在同一端口处理 HTTP、SOCKS4/4a、SOCKS5 和默认开启的 UDP 中继，沿用监听器级鉴权、路由覆盖和热重载。实机核对普通 TCP、mTLS、HTTP CONNECT、UDP 及 Linux ECH 下的 HTTP 转发和证书轮换。两组对照的 Front Door 回退日志均为空。[TCP/UDP 实机对照](app-cases/named-socks-parity.py) · [ECH 实机对照](app-cases/named-http-ech-parity.py)
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
 - 出站 `tfo` 已接入 Linux TCP 拨号与控制面。内核允许时随 SYN 发送首包，服务端先发数据时等待客户端首包最多 200 毫秒，随后发起普通握手。内核关闭客户端 Fast Open 时，显式启用 `tfo` 的拨号会失败。[出站 Fast Open 实机对照](app-cases/outbound-tfo-parity.py) 核对 SYN 数据、普通 TCP 对端、`dialer-proxy`、provider 覆盖热更新和 Linux 内核禁用行为。Front Door 回退日志为空。
@@ -215,13 +216,15 @@ cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-ech-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-socks-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/named-socks-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/named-http-ech-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
-- 透明代理、命名 Mixed 等其他自定义入站仍待迁移。其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- 透明代理及其他自定义协议入站仍待迁移。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

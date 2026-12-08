@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Compare named SOCKS listeners, their TCP/UDP routes, TLS, and live reload."""
+"""Compare named SOCKS or Mixed listeners, their routes, TLS, and live reload."""
 
 import argparse
+import base64
+import http.client
 import json
 from pathlib import Path
 import runpy
@@ -53,7 +55,20 @@ def expect_route(ctl, stream, network, name, listener_port, protocol, user, chai
     assert state["chains"] == [chain] and state["rule"] == rule, state
 
 
-def exercise(binary, tcp, udp, identity, clients, env):
+def http_connect(stream, target_port, credentials=None):
+    authority = f"{LOOPBACK}:{target_port}"
+    headers = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"
+    if credentials:
+        auth = base64.b64encode(credentials).decode()
+        headers += f"Proxy-Authorization: Basic {auth}\r\n"
+    stream.sendall((headers + "\r\n").encode())
+    with stream.makefile("rb") as response:
+        status = int(response.readline().split()[1])
+        http.client.parse_headers(response)
+    return status
+
+
+def exercise(binary, tcp, udp, identity, clients, env, kind):
     ctl, mixed, first, second, inherited, open_port, tls = free_ports(7)
     target_tcp, target_udp = tcp.server_address[1], udp.server_address[1]
     cert, key = identity
@@ -78,7 +93,7 @@ sub-rules:
     - MATCH,REJECT
   deny: ["MATCH,REJECT"]
 """
-    template = {"type": "socks", "listen": LOOPBACK}
+    template = {"type": kind, "listen": LOOPBACK}
     listeners = [
         template | {"name": "Local", "port": f"{second}/{first}", "rule": "selected",
                     "users": [{"username": "local", "password": "before"}]},
@@ -138,6 +153,20 @@ sub-rules:
             command(stream, target_tcp)
             tcp_echo(stream, b"T", b"SOCKS over mutually authenticated TLS")
 
+        if kind == "mixed":
+            with connect(second) as stream:
+                assert http_connect(stream, target_tcp, b"local:before") == 200
+                tcp_echo(stream, b"T", b"HTTP CONNECT on the SOCKS port")
+                expect_route(ctl, stream, "tcp", "Local", second, "HTTPS", "local", "ByRule", "InUser", "selected")
+            with connect(second, "127.0.0.3") as stream:
+                assert http_connect(stream, target_tcp) == 407
+            with connect(second) as stream:
+                assert http_connect(stream, target_tcp, b"global:secret") == 403
+            with connect(tls) as raw, context.wrap_socket(raw, server_hostname=ech["INNER"]) as stream:
+                assert http_connect(stream, target_tcp) == 200
+                tcp_echo(stream, b"T", b"HTTP CONNECT on the TLS SOCKS port")
+                expect_route(ctl, stream, "tcp", "TLS", tls, "HTTPS", "", "Forced", "", proxy="Forced")
+
         with connect(second) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
             assert authenticate(control, b"local", b"before") == b"\x01\x00"
             command(control, 0, cmd=3)
@@ -181,7 +210,7 @@ sub-rules:
             tcp_echo(stream, b"T", b"updated listener")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as no_udp:
             no_udp.bind((LOOPBACK, second))
-    print(f"{binary}: named SOCKS4/5, TLS, UDP, routes, and live reload passed", flush=True)
+    print(f"{binary}: named {kind} TLS, TCP and UDP routes, authentication, and reload passed", flush=True)
 
 
 def main():
@@ -189,6 +218,7 @@ def main():
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
     parser.add_argument("--front-door", type=Path)
+    parser.add_argument("--kind", choices=("socks", "mixed"), default="socks")
     args = parser.parse_args()
     tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), tunnel["TcpEcho"])
     udp = socketserver.ThreadingUDPServer((LOOPBACK, 0), tunnel["UdpEcho"])
@@ -204,7 +234,7 @@ def main():
         for binary in binaries:
             fallback = root / "fallback.jsonl"
             env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
-            exercise(binary.resolve(), tcp, udp, identity, clients, env)
+            exercise(binary.resolve(), tcp, udp, identity, clients, env, args.kind)
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 

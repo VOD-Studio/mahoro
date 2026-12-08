@@ -754,7 +754,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                 named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
                 &named_tunnels.last().expect("appended named tunnel").name
             }
-            Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks") => {
+            Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed") => {
                 named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
                 &named_proxy
                     .last()

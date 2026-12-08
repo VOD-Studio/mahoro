@@ -1118,7 +1118,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "tunnel"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());

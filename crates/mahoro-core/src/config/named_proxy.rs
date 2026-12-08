@@ -4,7 +4,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use super::named_tunnel::{NamedListenerConfig, collect_error, decode_text, go_kind};
 use super::{ConfigError, RawTls};
 
-/// HTTP or SOCKS proxy listener declared under `listeners:`.
+/// HTTP, SOCKS, or Mixed proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedProxyConfig {
     pub listener: NamedListenerConfig,
@@ -18,6 +18,7 @@ pub struct NamedProxyConfig {
 pub enum NamedProxyProtocol {
     Http,
     Socks { udp: bool },
+    Mixed { udp: bool },
 }
 
 impl NamedProxyConfig {
@@ -34,7 +35,7 @@ impl NamedProxyConfig {
         }
         let mut errors = Vec::new();
         let users = collect_error(&mut errors, decode_users(fields.get("users")));
-        let protocol = if kind == "socks" {
+        let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(
                 &mut errors,
                 fields
@@ -47,7 +48,11 @@ impl NamedProxyConfig {
                         )
                     }),
             );
-            NamedProxyProtocol::Socks { udp }
+            if kind == "socks" {
+                NamedProxyProtocol::Socks { udp }
+            } else {
+                NamedProxyProtocol::Mixed { udp }
+            }
         } else {
             NamedProxyProtocol::Http
         };

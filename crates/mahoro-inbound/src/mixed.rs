@@ -10,9 +10,11 @@ use std::sync::Arc;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
 use mahoro_transport::{socks4, socks5};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::http::handle_http_conn;
+use crate::ProxyRoute;
+use crate::http::handle_http_route;
 use crate::socks::{handle_socks4_conn, handle_socks5_conn, serve_socks_udp};
 
 /// Mixed HTTP + SOCKS4 + SOCKS5 listener (`mixed-port`).
@@ -84,14 +86,27 @@ pub async fn handle_mixed_conn(
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
-    let mut first = [0];
-    if stream.peek(&mut first).await? == 0 {
-        return Ok(());
-    }
-    match first[0] {
-        socks4::VERSION => handle_socks4_conn(stream, peer, local, name, auth, tunnel).await,
-        socks5::VERSION => handle_socks5_conn(stream, peer, local, name, auth, tunnel).await,
-        _ => handle_http_conn(stream, peer, local, name, auth, tunnel).await,
+    handle_mixed_route(stream, peer, local, name.into(), auth, tunnel).await
+}
+
+/// Detects the protocol on a plain or TLS stream and applies the named listener's routing overrides.
+pub async fn handle_mixed_route<IO>(
+    stream: IO,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: Option<&AuthStore>,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stream = BufReader::with_capacity(1, stream);
+    match stream.fill_buf().await?.first().copied() {
+        Some(socks4::VERSION) => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
+        Some(socks5::VERSION) => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
+        Some(_) => handle_http_route(stream, peer, local, route, auth, tunnel).await,
+        None => Ok(()),
     }
 }
 

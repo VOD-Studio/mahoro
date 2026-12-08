@@ -13,6 +13,7 @@ use mahoro_core::config::{NamedProxyConfig, NamedProxyProtocol};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
+use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_net::auth::AuthStore;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -88,7 +89,8 @@ impl ProxyListeners {
                 .as_ref()
                 .map(|users| Arc::new(AuthStore::from_credentials(users.iter().cloned())));
             let transports: &'static [ListenerTransport] = match active.config.protocol {
-                NamedProxyProtocol::Socks { udp: true } => {
+                NamedProxyProtocol::Socks { udp: true }
+                | NamedProxyProtocol::Mixed { udp: true } => {
                     &[ListenerTransport::Tcp, ListenerTransport::Udp]
                 }
                 _ => &[ListenerTransport::Tcp],
@@ -238,6 +240,9 @@ where
         }
         NamedProxyProtocol::Socks { .. } => {
             handle_socks_route(stream, peer, local, route, auth, tunnel).await
+        }
+        NamedProxyProtocol::Mixed { .. } => {
+            handle_mixed_route(stream, peer, local, route, auth, tunnel).await
         }
     }
 }
