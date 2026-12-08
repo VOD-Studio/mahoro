@@ -20,6 +20,9 @@ mahoro-rules.workspace = true
 mahoro-tls.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
+[target.'cfg(windows)'.dependencies]
+ipconfig = { version = "0.3.4", default-features = false }
+
 [dev-dependencies]
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }

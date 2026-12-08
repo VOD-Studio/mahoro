@@ -29,6 +29,7 @@ use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
+use crate::system::SystemDns;
 use crate::upstream::{DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use crate::wire_cache::WireCache;
 
@@ -325,6 +326,7 @@ pub struct DnsResolver {
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
     upstream_router: OnceLock<Arc<dyn UpstreamRouter>>,
+    system_dns: Arc<SystemDns>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
 
@@ -341,6 +343,7 @@ impl DnsResolver {
             direct: None,
             proxy_server: None,
             upstream_router: OnceLock::new(),
+            system_dns: Arc::default(),
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
@@ -375,7 +378,7 @@ impl DnsResolver {
             return None;
         }
         let config = &self.config;
-        Some(Box::new(Self::new(ResolverConfig {
+        let mut resolver = Self::new(ResolverConfig {
             ipv6: config.ipv6,
             nameservers,
             default_nameservers: config.default_nameservers.clone(),
@@ -387,7 +390,9 @@ impl DnsResolver {
             dial_options: config.dial_options.clone(),
             tls_options: config.tls_options.clone(),
             ..Default::default()
-        })))
+        });
+        resolver.system_dns = self.system_dns.clone();
+        Some(Box::new(resolver))
     }
 
     pub fn direct(&self) -> Option<&Self> {
@@ -406,6 +411,7 @@ impl DnsResolver {
             &self.config.default_nameservers,
             self.config.timeout,
             &self.config.dial_options,
+            &self.system_dns,
         )
         .await
     }
@@ -900,11 +906,14 @@ impl DnsResolver {
         let synthetic = synthetic_response(servers, query);
         let servers = servers.to_vec();
         let query_bytes = query.to_bytes().map_err(|e| DnsError::Proto(e.to_string()));
-        let timeout = self.config.timeout;
-        let dial_opts = self.config.dial_options.clone();
-        let tls_opts = self.config.tls_options.clone();
-        let bootstrap = self.config.default_nameservers.clone();
-        let router = self.upstream_router.get().cloned();
+        let options = UpstreamOptions {
+            timeout: self.config.timeout,
+            dial: self.config.dial_options.clone(),
+            tls: self.config.tls_options.clone(),
+            bootstrap: self.config.default_nameservers.clone().into(),
+            router: self.upstream_router.get().cloned(),
+            system_dns: self.system_dns.clone(),
+        };
 
         async move {
             if let Some(response) = synthetic {
@@ -914,48 +923,32 @@ impl DnsResolver {
             let mut set = JoinSet::new();
             for server in servers {
                 let bytes = query_bytes.clone();
-                let opts = dial_opts.clone();
-                let t_opts = tls_opts.clone();
-                let boot = bootstrap.clone();
-                let router = router.clone();
-                set.spawn(async move {
-                    exchange_upstream(
-                        &server,
-                        &bytes,
-                        timeout,
-                        &opts,
-                        &t_opts,
-                        &boot,
-                        router.as_deref(),
-                    )
-                    .await
-                });
+                let options = options.clone();
+                set.spawn(async move { exchange_upstream(&server, &bytes, &options).await });
             }
-
-            let mut last_err = DnsError::NoNameServers;
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok(Ok(msg))
-                        if !matches!(
-                            msg.metadata.response_code,
-                            ResponseCode::ServFail | ResponseCode::Refused
-                        ) =>
-                    {
-                        return Ok(msg);
-                    }
-                    Ok(Ok(msg)) => {
-                        last_err = DnsError::ResolveFailed(format!(
-                            "upstream returned rcode {:?}",
-                            msg.metadata.response_code
-                        ));
-                    }
-                    Ok(Err(err)) => last_err = err,
-                    Err(join_err) => last_err = DnsError::ResolveFailed(join_err.to_string()),
-                }
-            }
-            Err(last_err)
+            first_upstream_answer(set).await
         }
     }
+}
+
+async fn first_upstream_answer(
+    mut set: JoinSet<Result<Message, DnsError>>,
+) -> Result<Message, DnsError> {
+    let mut last_err = DnsError::NoNameServers;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(msg)) => {
+                let code = msg.metadata.response_code;
+                if !matches!(code, ResponseCode::ServFail | ResponseCode::Refused) {
+                    return Ok(msg);
+                }
+                last_err = DnsError::ResolveFailed(format!("upstream returned rcode {code:?}"));
+            }
+            Ok(Err(err)) => last_err = err,
+            Err(join_err) => last_err = DnsError::ResolveFailed(join_err.to_string()),
+        }
+    }
+    Err(last_err)
 }
 
 async fn choose_fallback(
@@ -1014,6 +1007,7 @@ async fn resolve_bootstrap_addr(
     bootstrap: &[NameServer],
     timeout: Duration,
     dial_opts: &DialOptions,
+    system_dns: &SystemDns,
 ) -> Result<SocketAddr, DnsError> {
     if let Ok(ip) = host.parse() {
         return Ok(SocketAddr::new(ip, port));
@@ -1025,7 +1019,9 @@ async fn resolve_bootstrap_addr(
             .to_bytes()
             .map_err(|e| DnsError::Proto(e.to_string()))?;
         for ns in bootstrap {
-            if let Some(ns_addr) = ns.socket_addr() {
+            let result = if ns.protocol == NameServerProtocol::System {
+                exchange_system(system_dns, &q, timeout, dial_opts).await
+            } else if let Some(ns_addr) = ns.socket_addr() {
                 let upstream = UpstreamDial {
                     addr: Some(ns_addr),
                     host: &ns.host,
@@ -1033,16 +1029,18 @@ async fn resolve_bootstrap_addr(
                     options: dial_opts,
                     route: None,
                 };
-                let res = match ns.protocol {
+                match ns.protocol {
                     NameServerProtocol::Udp => exchange_udp(&upstream, &q, timeout).await,
                     NameServerProtocol::Tcp => exchange_tcp(&upstream, &q, timeout).await,
                     _ => continue,
-                };
-                if let Ok(msg) = res {
-                    let (ips, _) = extract_ips_and_ttl(&msg, RecordType::A);
-                    if let Some(&ip) = ips.first() {
-                        return Ok(SocketAddr::new(ip, port));
-                    }
+                }
+            } else {
+                continue;
+            };
+            if let Ok(msg) = result {
+                let (ips, _) = extract_ips_and_ttl(&msg, RecordType::A);
+                if let Some(&ip) = ips.first() {
+                    return Ok(SocketAddr::new(ip, port));
                 }
             }
         }
@@ -1055,6 +1053,16 @@ async fn resolve_bootstrap_addr(
             "bootstrap resolution returned no addresses for {host}"
         ))
     })
+}
+
+#[derive(Clone)]
+struct UpstreamOptions {
+    timeout: Duration,
+    dial: DialOptions,
+    tls: TlsClientOptions,
+    bootstrap: Arc<[NameServer]>,
+    router: Option<Arc<dyn UpstreamRouter>>,
+    system_dns: Arc<SystemDns>,
 }
 
 struct UpstreamDial<'a> {
@@ -1097,13 +1105,14 @@ impl UpstreamDial<'_> {
 async fn exchange_upstream(
     server: &NameServer,
     query: &[u8],
-    timeout: Duration,
-    dial_opts: &DialOptions,
-    tls_opts: &TlsClientOptions,
-    bootstrap: &[NameServer],
-    router: Option<&dyn UpstreamRouter>,
+    options: &UpstreamOptions,
 ) -> Result<Message, DnsError> {
-    let route = router.zip(server.tag.as_deref());
+    let timeout = options.timeout;
+    if server.protocol == NameServerProtocol::System {
+        return exchange_system(&options.system_dns, query, timeout, &options.dial).await;
+    }
+
+    let route = options.router.as_deref().zip(server.tag.as_deref());
     let defer_hostname = route.is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
         && matches!(
             server.protocol,
@@ -1113,30 +1122,63 @@ async fn exchange_upstream(
         server.socket_addr()
     } else {
         Some(
-            resolve_bootstrap_addr(&server.host, server.port, bootstrap, timeout, dial_opts)
-                .await?,
+            resolve_bootstrap_addr(
+                &server.host,
+                server.port,
+                &options.bootstrap,
+                timeout,
+                &options.dial,
+                &options.system_dns,
+            )
+            .await?,
         )
     };
     let upstream = UpstreamDial {
         addr,
         host: &server.host,
         port: server.port,
-        options: dial_opts,
+        options: &options.dial,
         route,
     };
 
     match server.protocol {
         NameServerProtocol::Udp => exchange_udp(&upstream, query, timeout).await,
         NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
-        NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, tls_opts).await,
+        NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, &options.tls).await,
         NameServerProtocol::Https => {
             let path = server.path.as_deref().unwrap_or("/dns-query");
-            exchange_doh(&upstream, path, query, timeout, tls_opts).await
+            exchange_doh(&upstream, path, query, timeout, &options.tls).await
         }
         other => Err(DnsError::ResolveFailed(format!(
             "protocol {other:?} not yet wired (QUIC/DoQ/DoH3 follow in Wave 2C/2D)"
         ))),
     }
+}
+
+async fn exchange_system(
+    system: &SystemDns,
+    query: &[u8],
+    timeout: Duration,
+    dial_options: &DialOptions,
+) -> Result<Message, DnsError> {
+    let servers = system.servers().await?;
+    let query: Arc<[u8]> = query.into();
+    let mut pending = JoinSet::new();
+    for &addr in servers.iter() {
+        let query = query.clone();
+        let options = dial_options.clone();
+        pending.spawn(async move {
+            let upstream = UpstreamDial {
+                addr: Some(addr),
+                host: "",
+                port: addr.port(),
+                options: &options,
+                route: None,
+            };
+            exchange_udp(&upstream, &query, timeout).await
+        });
+    }
+    first_upstream_answer(pending).await
 }
 
 async fn exchange_dot(
