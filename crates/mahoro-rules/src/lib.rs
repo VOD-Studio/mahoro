@@ -2,6 +2,7 @@
 
 pub mod cidr;
 pub mod geodata;
+pub mod mmdb;
 pub mod mrs;
 pub mod strmatcher;
 pub mod trie;

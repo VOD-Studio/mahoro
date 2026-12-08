@@ -16,6 +16,7 @@ default = []
 low-memory = []
 
 [dependencies]
+maxminddb = "0.33"
 prost = "0.14"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

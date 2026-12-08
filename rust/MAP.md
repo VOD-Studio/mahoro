@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done；Phase 1 Batch 1（Wave 1A–1B）完成 **6 / 187 units**（`wildcard`、`murmur3`、`cidr`、`trie`、`age`、`generator`），`rust/app` Front Door 回退率降至 **70.0% (14/20)**；下一步进入 **Phase 1 Batch 2（Wave 1C：`rules/provider` MRS 编解码 + `convert-ruleset` 接管、`component/mmdb`、`component/geodata`）**。
+- **Status Summary**: Phase 0 done；Phase 1 Batch 1–2（Wave 1A–1C）完成 **12 / 187 units**（含 `wildcard`、`murmur3`、`cidr`、`trie`、`age`、`generator`、`strmatcher`、`geodata/router`、`geodata`、`geodata/standard`、`geodata/memconservative`、`mmdb`，以及 `rules/provider` MRSv1 编解码），`rust/app` Front Door 回退率 **70.0% (14/20)**（20/20 全通过）；下一步进入 **Phase 1 Batch 3（Wave 1D：全量 21 种规则引擎 + 逻辑规则 + YAML 配置解析与 `-t` 接管）**。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 70.0%）
 
@@ -71,7 +71,7 @@
 | 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | done (prost protobuf + Succinct/Mph/GeoIP matchers) |
 | 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | open |
 | 6 | `common/callback/` | 93 | 69 | 3 (0) | native-rust + app-replay | open |
-| 6 | `component/mmdb/` | 159 | 59 | 6 (1) | cgo-unit + wire | open |
+| 6 | `component/mmdb/` | 159 | 59 | 6 (1) | cgo-unit + wire | done (GeoIP2 + sing-geoip + Meta-geoip0 + ASN multi-schema) |
 | 6 | `constant/provider/` | 154 | 75 | 2 (0) | native-rust + app-replay | open |
 | 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | open |
 | 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
