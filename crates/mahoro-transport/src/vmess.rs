@@ -1,5 +1,5 @@
 //! VMess AEAD protocol codec (nested HMAC-SHA256 KDF, AuthID, sealed request/response headers,
-//! and AES-128-GCM / ChaCha20-Poly1305 / None chunked data stream).
+//! and AES-128-GCM / ChaCha20-Poly1305 / None data framing).
 //!
 //! Ported from `reference/mihomo/transport/vmess/{header.go,aead.go,conn.go,user.go}`.
 
@@ -18,6 +18,7 @@ use aes_gcm::aead::{Aead, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
+use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -40,6 +41,8 @@ const KDF_SALT_RESP_IV: &[u8] = b"AEAD Resp Header IV";
 
 pub const VERSION: u8 = 1;
 pub const OPT_CHUNK_STREAM: u8 = 0x01;
+const OPT_CHUNK_MASKING: u8 = 0x04;
+const OPT_GLOBAL_PADDING: u8 = 0x08;
 
 pub const CMD_TCP: u8 = 1;
 pub const CMD_UDP: u8 = 2;
@@ -52,6 +55,7 @@ pub const ATYP_IPV6: u8 = 3;
 /// Maximum VMess AEAD data chunk size (matches `chunkSize = 1 << 14`).
 const CHUNK_SIZE: usize = 1 << 14;
 const TAG_SIZE: usize = 16;
+const PADDING_MODULUS: u16 = 64;
 
 /// VMess payload encryption mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +318,7 @@ pub struct VmessRequestHeader {
     pub data_key: [u8; 16],
     pub resp_v: u8,
     pub security: VmessSecurity,
+    pub options: u8,
     pub command: u8,
     pub target: SocksAddr,
 }
@@ -390,6 +395,7 @@ pub fn parse_request_header_body(body: &[u8]) -> io::Result<VmessRequestHeader> 
         data_key,
         resp_v,
         security,
+        options: fixed[34],
         command,
         target,
     })
@@ -456,7 +462,94 @@ enum VmessReadState {
     RespHeaderLen,
     RespHeaderBody { body_len: usize },
     ChunkLen,
-    ChunkBody { chunk_len: usize },
+    ChunkBody { chunk_len: usize, padding: usize },
+}
+
+/// VMess client data framing negotiated in the request header.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VmessOptions {
+    pub global_padding: bool,
+}
+
+impl VmessOptions {
+    fn request_flags(self, security: VmessSecurity, command: u8) -> u8 {
+        if security == VmessSecurity::None {
+            return if command == CMD_UDP {
+                OPT_CHUNK_STREAM
+            } else {
+                0
+            };
+        }
+        let mut options = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
+        if self.global_padding {
+            options |= OPT_GLOBAL_PADDING;
+        }
+        options
+    }
+}
+
+struct ChunkFraming {
+    options: u8,
+    shake: Option<Box<Shake128Reader>>,
+}
+
+impl ChunkFraming {
+    fn new(options: u8, iv: &[u8; 16]) -> Self {
+        let shake = (options & (OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING) != 0).then(|| {
+            let mut hash = Shake128::default();
+            Update::update(&mut hash, iv);
+            Box::new(hash.finalize_xof())
+        });
+        Self { options, shake }
+    }
+
+    fn chunked(&self) -> bool {
+        self.options & OPT_CHUNK_STREAM != 0
+    }
+
+    fn draw(&mut self) -> u16 {
+        let mut bytes = [0u8; 2];
+        if let Some(shake) = &mut self.shake {
+            shake.read(&mut bytes);
+        }
+        u16::from_be_bytes(bytes)
+    }
+
+    fn padding(&mut self) -> u16 {
+        if self.options & OPT_GLOBAL_PADDING != 0 {
+            self.draw() % PADDING_MODULUS
+        } else {
+            0
+        }
+    }
+
+    fn mask(&mut self, length: u16) -> u16 {
+        if self.options & OPT_CHUNK_MASKING != 0 {
+            length ^ self.draw()
+        } else {
+            length
+        }
+    }
+
+    fn encode_length(&mut self, data_len: usize) -> io::Result<(u16, usize)> {
+        let data_len = u16::try_from(data_len).map_err(|_| invalid_datagram_length())?;
+        // Save the SHAKE position only when the next padding may push this chunk over the limit.
+        let saved = (self.options & OPT_GLOBAL_PADDING != 0
+            && data_len > u16::MAX - (PADDING_MODULUS - 1))
+            .then(|| self.shake.clone());
+        let padding = self.padding();
+        let Some(total) = data_len.checked_add(padding) else {
+            if let Some(saved) = saved {
+                self.shake = saved;
+            }
+            return Err(invalid_datagram_length());
+        };
+        Ok((self.mask(total), usize::from(padding)))
+    }
+}
+
+fn invalid_datagram_length() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "VMess datagram too large")
 }
 
 /// Async VMess AEAD stream (`AsyncRead + AsyncWrite`) usable for both client and server sides.
@@ -471,6 +564,7 @@ struct VmessReader {
     state: VmessReadState,
     resp_v: u8,
     cipher: ChunkCipher,
+    framing: ChunkFraming,
     iv: [u8; 16],
     key: [u8; 16],
     count: u16,
@@ -480,6 +574,7 @@ struct VmessReader {
 
 struct VmessWriter {
     cipher: ChunkCipher,
+    framing: ChunkFraming,
     iv: [u8; 16],
     count: u16,
     buffer: Vec<u8>,
@@ -495,6 +590,18 @@ impl<IO> VmessStream<IO> {
         command: u8,
         target: &SocksAddr,
     ) -> io::Result<Self> {
+        Self::client_with_options(io, uuid, security, command, target, VmessOptions::default())
+    }
+
+    /// Creates a VMess AEAD client stream with explicit chunk framing options.
+    pub fn client_with_options(
+        io: IO,
+        uuid: Uuid,
+        security: VmessSecurity,
+        command: u8,
+        target: &SocksAddr,
+        options: VmessOptions,
+    ) -> io::Result<Self> {
         let mut rng = rand::rng();
         let mut data_iv = [0u8; 16];
         let mut data_key = [0u8; 16];
@@ -502,13 +609,14 @@ impl<IO> VmessStream<IO> {
         rng.fill(&mut data_key);
         let resp_v: u8 = rng.random();
         let pad_len: u8 = rng.random::<u8>() % 16;
+        let flags = options.request_flags(security, command);
 
         let mut hdr = Vec::with_capacity(64);
         hdr.push(VERSION);
         hdr.extend_from_slice(&data_iv);
         hdr.extend_from_slice(&data_key);
         hdr.push(resp_v);
-        hdr.push(OPT_CHUNK_STREAM);
+        hdr.push(flags);
         hdr.push((pad_len << 4) | (security as u8));
         hdr.push(0x00); // reserved
         hdr.push(command);
@@ -560,6 +668,7 @@ impl<IO> VmessStream<IO> {
                 state: VmessReadState::RespHeaderLen,
                 resp_v,
                 cipher: ChunkCipher::new(security, &resp_key),
+                framing: ChunkFraming::new(flags, &resp_iv),
                 iv: resp_iv,
                 key: resp_key,
                 count: 0,
@@ -568,6 +677,7 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &data_key),
+                framing: ChunkFraming::new(flags, &data_iv),
                 iv: data_iv,
                 count: 0,
                 buffer: sealed_header,
@@ -580,12 +690,17 @@ impl<IO> VmessStream<IO> {
     /// Creates the server half of a VMess AEAD stream after the request header has been decrypted.
     pub fn server_from_parsed(
         io: IO,
-        data_iv: [u8; 16],
-        data_key: [u8; 16],
-        resp_v: u8,
-        security: VmessSecurity,
+        request: &VmessRequestHeader,
         leftover_bytes: Vec<u8>,
     ) -> Self {
+        let VmessRequestHeader {
+            data_iv,
+            data_key,
+            resp_v,
+            security,
+            options,
+            ..
+        } = *request;
         let resp_key: [u8; 16] = Sha256::digest(data_key)[..16].try_into().expect("16 bytes");
         let resp_iv: [u8; 16] = Sha256::digest(data_iv)[..16].try_into().expect("16 bytes");
         let sealed_resp = seal_aead_response_header(&resp_key, &resp_iv, resp_v);
@@ -596,6 +711,7 @@ impl<IO> VmessStream<IO> {
                 state: VmessReadState::ChunkLen,
                 resp_v,
                 cipher: ChunkCipher::new(security, &data_key),
+                framing: ChunkFraming::new(options, &data_iv),
                 iv: data_iv,
                 key: data_key,
                 count: 0,
@@ -604,6 +720,7 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &resp_key),
+                framing: ChunkFraming::new(options, &resp_iv),
                 iv: resp_iv,
                 count: 0,
                 buffer: sealed_resp,
@@ -669,23 +786,36 @@ impl VmessReader {
                     self.state = VmessReadState::ChunkLen;
                 }
                 VmessReadState::ChunkLen => {
+                    if !self.framing.chunked() {
+                        return Ok((!self.raw.is_empty()).then(|| std::mem::take(&mut self.raw)));
+                    }
                     if self.raw.len() < 2 {
                         return Ok(None);
                     }
-                    let chunk_len = usize::from(u16::from_be_bytes([self.raw[0], self.raw[1]]));
+                    let padding = self.framing.padding();
+                    let masked = u16::from_be_bytes([self.raw[0], self.raw[1]]);
+                    let length = self.framing.mask(masked);
+                    let chunk_len = usize::from(length.checked_sub(padding).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid VMess chunk padding")
+                    })?);
                     self.raw.drain(..2);
-                    if chunk_len == 0 && self.cipher.overhead() == 0 {
+                    if chunk_len == 0 {
                         self.eof = true;
                         return Ok(None);
                     }
-                    self.state = VmessReadState::ChunkBody { chunk_len };
+                    self.state = VmessReadState::ChunkBody {
+                        chunk_len,
+                        padding: usize::from(padding),
+                    };
                 }
-                VmessReadState::ChunkBody { chunk_len } => {
-                    if self.raw.len() < chunk_len {
+                VmessReadState::ChunkBody { chunk_len, padding } => {
+                    if self.raw.len() < chunk_len + padding {
                         return Ok(None);
                     }
-                    let ct: Vec<u8> = self.raw.drain(..chunk_len).collect();
-                    let plain = self.cipher.open(self.count, &self.iv, &ct)?;
+                    let plain = self
+                        .cipher
+                        .open(self.count, &self.iv, &self.raw[..chunk_len])?;
+                    self.raw.drain(..chunk_len + padding);
                     self.count = self.count.wrapping_add(1);
                     self.state = VmessReadState::ChunkLen;
                     return Ok(Some(plain));
@@ -731,12 +861,24 @@ impl VmessReader {
 }
 
 impl VmessWriter {
-    fn queue_chunk(&mut self, payload: &[u8]) {
+    fn queue_chunk(&mut self, payload: &[u8]) -> io::Result<()> {
+        if !self.framing.chunked() {
+            self.buffer.extend_from_slice(payload);
+            return Ok(());
+        }
+        let (length, padding) = self
+            .framing
+            .encode_length(payload.len() + self.cipher.overhead())?;
         let sealed = self.cipher.seal(self.count, &self.iv, payload);
         self.count = self.count.wrapping_add(1);
-        self.buffer
-            .extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+        self.buffer.extend_from_slice(&length.to_be_bytes());
         self.buffer.extend_from_slice(&sealed);
+        if padding != 0 {
+            let start = self.buffer.len();
+            self.buffer.resize(start + padding, 0);
+            rand::rng().fill(&mut self.buffer[start..]);
+        }
+        Ok(())
     }
 
     fn poll_drain(
@@ -807,7 +949,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for VmessStream<IO> {
         }
 
         let chunk_len = buf.len().min(CHUNK_SIZE - this.writer.cipher.overhead());
-        this.writer.queue_chunk(&buf[..chunk_len]);
+        this.writer.queue_chunk(&buf[..chunk_len])?;
         // The plaintext was accepted once the encrypted chunk was queued.
         let _ = this.writer.poll_drain(&mut this.io, cx)?;
         Poll::Ready(Ok(chunk_len))
@@ -865,17 +1007,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
         };
         let mut writer = self.writer.lock().await;
         let (io, cipher) = &mut *writer;
-        if data.len() > usize::from(u16::MAX) - cipher.cipher.overhead() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VMess datagram too large",
-            ));
-        }
         poll_fn(|cx| cipher.poll_drain(io, cx)).await?;
         // VMess's encrypted datagram writers skip an empty fixed-destination write.
         // A zero-length plaintext chunk, on the other hand, ends the association.
         if !data.is_empty() || cipher.cipher.overhead() == 0 {
-            cipher.queue_chunk(data);
+            cipher.queue_chunk(data)?;
             poll_fn(|cx| cipher.poll_drain(io, cx)).await?;
         }
         io.flush().await?;
@@ -974,14 +1110,7 @@ mod tests {
                 assert_eq!(parsed_hdr.target, expected_target);
 
                 let leftover = init[consumed..filled].to_vec();
-                let mut vs = VmessStream::server_from_parsed(
-                    s,
-                    parsed_hdr.data_iv,
-                    parsed_hdr.data_key,
-                    parsed_hdr.resp_v,
-                    parsed_hdr.security,
-                    leftover,
-                );
+                let mut vs = VmessStream::server_from_parsed(s, &parsed_hdr, leftover);
                 let mut payload = vec![0u8; 18_000];
                 vs.read_exact(&mut payload).await.unwrap();
                 vs.write_all(&payload).await.unwrap();

@@ -34,7 +34,7 @@ use mahoro_transport::vless::{
 };
 use mahoro_transport::vmess::{
     CMD_MUX as VMESS_CMD_MUX, CMD_TCP as VMESS_CMD_TCP, CMD_UDP as VMESS_CMD_UDP,
-    VmessDatagramMode, VmessDatagrams, VmessSecurity, VmessStream,
+    VmessDatagramMode, VmessDatagrams, VmessOptions, VmessSecurity, VmessStream,
 };
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
 use mahoro_transport::xudp::Xudp;
@@ -1471,6 +1471,7 @@ pub struct VmessAdapter {
     port: u16,
     uuid: Uuid,
     security: VmessSecurity,
+    options: VmessOptions,
     tls: Option<TlsClientOptions>,
     network: StreamNetwork,
     udp: bool,
@@ -1506,6 +1507,7 @@ impl VmessAdapter {
             port,
             uuid,
             security,
+            options: VmessOptions::default(),
             tls,
             network,
             udp,
@@ -1563,8 +1565,14 @@ impl ProxyAdapter for VmessAdapter {
             let target = metadata_to_socks_addr(metadata)?;
             let peer = stream.as_ref().remote_ip();
             let pending_handshake = stream.as_ref().needs_handshake();
-            let mut vmess =
-                VmessStream::client(stream, self.uuid, self.security, VMESS_CMD_TCP, &target)?;
+            let mut vmess = VmessStream::client_with_options(
+                stream,
+                self.uuid,
+                self.security,
+                VMESS_CMD_TCP,
+                &target,
+                self.options,
+            )?;
             if pending_handshake {
                 return Ok(with_pending_handshake(Box::new(vmess), peer));
             }
@@ -1587,12 +1595,13 @@ impl ProxyAdapter for VmessAdapter {
                 ),
                 VmessUdpMode::Xudp => (VMESS_CMD_MUX, SocksAddr::from_socket_addr(target)),
             };
-            let stream = VmessStream::client(
+            let stream = VmessStream::client_with_options(
                 self.connect_stream(ctx).await?,
                 self.uuid,
                 self.security,
                 command,
                 &destination,
+                self.options,
             )?;
             let socket: Box<dyn DatagramSocket> = match self.udp_mode {
                 VmessUdpMode::Fixed => Box::new(VmessDatagrams::new(
@@ -1988,6 +1997,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let network = parse_stream_network(map, &server);
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
+            adapter.options.global_padding = get_bool(map, "global-padding", false);
             let encoding = get_str(map, "packet-encoding");
             adapter.udp_mode =
                 if encoding.as_deref() == Some("xudp") || get_bool(map, "xudp", false) {
