@@ -578,7 +578,12 @@ impl Executor {
                 }
             }
         }
-        if !rebuild {
+        if rebuild {
+            live.running
+                .tunnel
+                .resolver()
+                .inherit_fakeip_leases(self.live.borrow().running.tunnel.resolver());
+        } else {
             live.running
                 .tunnel
                 .apply_runtime_settings(&live.running.raw);

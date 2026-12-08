@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
+use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_outbound::adapter::ProxyType;
 use mahoro_transport::socks5::SocksAddr;
@@ -23,6 +24,7 @@ pub struct UdpPacket<R> {
     pub target: SocksAddr,
     pub payload: Vec<u8>,
     pub reply: R,
+    pub resolver: Arc<DnsResolver>,
 }
 
 // Dropping the relay must also unregister its tracker.
@@ -47,7 +49,7 @@ impl Tunnel {
     }
 
     async fn udp_destination(
-        &self,
+        resolver: &DnsResolver,
         host: &str,
         ip: Option<IpAddr>,
         port: u16,
@@ -55,7 +57,7 @@ impl Tunnel {
         let ip = if let Some(ip) = ip {
             ip
         } else {
-            self.resolver()
+            resolver
                 .resolve_real_ip(host)
                 .await
                 .map_err(io::Error::other)?
@@ -67,18 +69,22 @@ impl Tunnel {
         Ok(SocketAddr::new(ip.to_canonical(), port))
     }
 
-    async fn resolve_udp_packet(&self, target: &SocksAddr) -> io::Result<SocketAddr> {
+    async fn resolve_udp_packet(
+        resolver: &DnsResolver,
+        target: &SocksAddr,
+    ) -> io::Result<SocketAddr> {
         match target {
-            SocksAddr::Domain(host, port) => self.udp_destination(host, None, *port).await,
+            SocksAddr::Domain(host, port) => {
+                Self::udp_destination(resolver, host, None, *port).await
+            }
             _ => {
                 let addr = target.to_socket_addr().expect("IP target");
                 let ip = addr.ip().to_canonical();
-                if self.resolver().is_fakeip(ip) {
-                    let host = self
-                        .resolver()
+                if resolver.is_fakeip(ip) {
+                    let host = resolver
                         .lookup_fakeip_host(ip)
                         .ok_or_else(|| io::Error::other("missing UDP FakeIP mapping"))?;
-                    self.udp_destination(&host, None, addr.port()).await
+                    Self::udp_destination(resolver, &host, None, addr.port()).await
                 } else {
                     Ok(SocketAddr::new(ip, addr.port()))
                 }
@@ -106,9 +112,13 @@ impl Tunnel {
         }
         let ctx = self.dial_context();
         let (destination, outbound) = timeout(DEFAULT_TCP_TIMEOUT, async {
-            let destination = self
-                .udp_destination(&metadata.host, metadata.dst_ip, metadata.dst_port)
-                .await?;
+            let destination = Self::udp_destination(
+                &first.resolver,
+                &metadata.host,
+                metadata.dst_ip,
+                metadata.dst_port,
+            )
+            .await?;
             let outbound = matched
                 .adapter
                 .dial_datagram(&metadata, destination, &ctx)
@@ -146,7 +156,9 @@ impl Tunnel {
                 *reply.lock().expect("UDP reply target") = packet.reply;
                 let addr = match destinations.get(&packet.target).copied() {
                     Some(addr) => Some(addr),
-                    None => self.resolve_udp_packet(&packet.target).await.ok(),
+                    None => Self::resolve_udp_packet(&packet.resolver, &packet.target)
+                        .await
+                        .ok(),
                 };
                 if let Some(addr) = addr {
                     destinations.insert(packet.target.clone(), addr);

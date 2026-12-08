@@ -150,6 +150,7 @@ impl SocksUdpSessions {
             let packet = UdpPacket {
                 target,
                 payload: data.to_vec(),
+                resolver: tunnel.resolver().clone(),
                 reply: SocksUdpReply {
                     peer,
                     listener: replies.clone(),

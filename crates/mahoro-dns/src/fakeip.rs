@@ -175,7 +175,7 @@ impl CidrBounds {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PoolState {
     offset: u128,
     cycle: bool,
@@ -250,6 +250,7 @@ impl FakeIpPool {
         // Evict existing owner of `ip` if the ring has wrapped.
         if let Some(old_host) = state.ip_to_host.remove(&ip) {
             state.host_to_ip.remove(&old_host);
+            state.lru_order.retain(|entry| *entry != ip);
         }
 
         // Enforce in-memory entry cap via FIFO/LRU eviction.
@@ -281,6 +282,23 @@ impl FakeIpPool {
     pub fn exist(&self, ip: IpAddr) -> bool {
         let state = self.state.lock().expect("fakeip pool lock poisoned");
         state.ip_to_host.contains_key(&ip)
+    }
+
+    /// Copies the old pool's leases and carries its cursor forward for the same range.
+    pub(crate) fn inherit_leases(&self, previous: &Self) {
+        let previous_state = previous
+            .state
+            .lock()
+            .expect("fakeip pool lock poisoned")
+            .clone();
+        let mut state = self.state.lock().expect("fakeip pool lock poisoned");
+        state.host_to_ip = previous_state.host_to_ip;
+        state.ip_to_host = previous_state.ip_to_host;
+        state.lru_order = previous_state.lru_order;
+        if self.bounds == previous.bounds {
+            state.offset = previous_state.offset;
+            state.cycle = previous_state.cycle;
+        }
     }
 
     /// Clears all leases and resets the allocation cursor (`POST /cache/fakeip/flush`).

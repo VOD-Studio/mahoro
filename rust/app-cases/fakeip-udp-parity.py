@@ -43,9 +43,8 @@ def lease(listen, host, kind):
     return str(ipaddress.ip_address(records[0][-1]))
 
 
-def verify(binary, upstream, echo, echo6):
-    ctl, plain, mixed, listen = socks["free_ports"](4)
-    config = f"""
+def config_for(upstream, plain, mixed, listen):
+    return f"""
 socks-port: {plain}
 mixed-port: {mixed}
 ipv6: true
@@ -64,8 +63,14 @@ dns:
 rules:
   - DOMAIN,echo.test,DIRECT
   - DOMAIN,echo6.test,DIRECT
+  - DOMAIN,echo6-new.test,DIRECT
   - MATCH,REJECT
 """
+
+
+def verify(binary, upstream, echo, echo6):
+    ctl, plain, mixed, listen = socks["free_ports"](4)
+    config = config_for(upstream, plain, mixed, listen)
     with socks["daemon"](binary, config, ctl, mixed), ExitStack() as stack:
         fake_ip = lease(listen, "echo.test", 1)
         client = socks["start_client"](stack, 0.25)
@@ -102,6 +107,47 @@ rules:
     print(f"{binary}: DNS-issued FakeIP UDP routing, writeback and invalid-lease parity passed")
 
 
+def verify_reload(binary, upstream, echo, echo6):
+    ctl, plain, mixed, listen = socks["free_ports"](4)
+    config = config_for(upstream, plain, mixed, listen)
+    request = socks["request"]
+    with socks["daemon"](binary, config, ctl, mixed), ExitStack() as stack:
+        first = lease(listen, "reserved.test", 1)
+        fake_ip = lease(listen, "echo.test", 1)
+        assert fake_ip != first
+        client = socks["start_client"](stack, 0.5)
+        dst = target(fake_ip, echo)
+        source = exchange(client, plain, dst, b"before reload")
+        entry = connection(ctl, client)
+        fake6 = lease(listen, "echo6.test", 28)
+
+        changed = config.replace("enhanced-mode: fake-ip", "enhanced-mode: fake-ip\n  fake-ip-ttl: 22")
+        assert request(ctl, "PUT", "/configs", {"payload": changed})[0] == 204
+        assert exchange(client, mixed, dst, b"existing lease") == source
+        assert connection(ctl, client)["id"] == entry["id"]
+        # A separate client verifies the reverse lease before any DNS query can populate it.
+        new_client = socks["start_client"](stack, 0.5)
+        exchange(new_client, mixed, dst, b"new session, old lease")
+        assert connection(ctl, new_client)["metadata"]["host"] == "echo.test"
+        assert lease(listen, "echo.test", 1) == fake_ip
+        assert lease(listen, "reserved.test", 1) == first
+        assert lease(listen, "echo6.test", 28) == fake6
+        next_ip = lease(listen, "new.test", 1)
+        assert int(ipaddress.ip_address(next_ip)) == int(ipaddress.ip_address(fake_ip)) + 1
+        if echo6 is not None:
+            new6 = lease(listen, "echo6-new.test", 28)
+            assert new6 != fake6
+            assert exchange(client, mixed, target(new6, echo6), b"new lease, old session") == source
+
+        # mihomo carries old host leases across a range change and allocates new ones in the new range.
+        changed = changed.replace("198.18.0.1/16", "198.19.0.1/16")
+        assert request(ctl, "PUT", "/configs", {"payload": changed})[0] == 204
+        assert exchange(client, mixed, dst, b"existing session, new range") == source
+        assert lease(listen, "echo.test", 1) == fake_ip
+        assert lease(listen, "changed.test", 1) == "198.19.0.4"
+    print(f"{binary}: FakeIP reload lease, allocation cursor and active UDP parity passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -118,6 +164,7 @@ def main():
         for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), upstream, echo, echo6)
+                verify_reload(str(Path(binary).resolve()), upstream, echo, echo6)
 
 
 if __name__ == "__main__":

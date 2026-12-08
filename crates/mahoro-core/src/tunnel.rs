@@ -214,7 +214,11 @@ impl Tunnel {
             .filter_map(|s| NameServer::parse(s).ok())
             .collect();
 
-        let dns_mode = raw.dns.enhanced_mode;
+        let dns_mode = if raw.dns.enable {
+            raw.dns.enhanced_mode
+        } else {
+            DnsMode::Normal
+        };
         let fakeip_v4 = if dns_mode == DnsMode::FakeIp {
             let cidr = if raw.dns.fake_ip_range.is_empty() {
                 DEFAULT_FAKEIP_RANGE_V4
@@ -245,11 +249,7 @@ impl Tunnel {
             .transpose()
             .map_err(|error| error.to_string())?;
         let mut dns = ResolverConfig {
-            mode: if raw.dns.enable {
-                dns_mode
-            } else {
-                DnsMode::Normal
-            },
+            mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
             nameservers,
             default_nameservers,

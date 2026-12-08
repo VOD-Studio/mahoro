@@ -617,6 +617,18 @@ impl DnsResolver {
         }
     }
 
+    /// Retains FakeIP leases when the DNS configuration is replaced.
+    pub fn inherit_fakeip_leases(&self, previous: &Self) {
+        for (current, old) in [
+            (&self.config.fakeip_v4, &previous.config.fakeip_v4),
+            (&self.config.fakeip_v6, &previous.config.fakeip_v6),
+        ] {
+            if let (Some(current), Some(old)) = (current, old) {
+                current.inherit_leases(old);
+            }
+        }
+    }
+
     fn select_nameservers(&self, domain: &str) -> Vec<NameServer> {
         if let Some(policy_servers) = self.config.policy.search(domain)
             && !policy_servers.is_empty()
