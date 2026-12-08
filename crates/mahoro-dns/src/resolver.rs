@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Header, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use lru::LruCache;
@@ -1249,23 +1249,41 @@ async fn exchange_udp(
 ) -> Result<Message, DnsError> {
     let addr = upstream.addr;
     let fut = async {
-        if let Some((router, name)) = upstream.route {
-            let response = router
+        let wire = if let Some((router, name)) = upstream.route {
+            router
                 .exchange_datagram(name, upstream.host, addr, query)
-                .await?;
-            return Message::from_bytes(&response).map_err(|e| DnsError::Proto(e.to_string()));
-        }
-        let bind_addr: SocketAddr = if addr.is_ipv6() {
-            "[::]:0".parse().expect("valid IPv6 unspecified")
+                .await?
         } else {
-            "0.0.0.0:0".parse().expect("valid IPv4 unspecified")
+            let bind_addr = SocketAddr::new(
+                if addr.is_ipv6() {
+                    std::net::Ipv6Addr::UNSPECIFIED.into()
+                } else {
+                    std::net::Ipv4Addr::UNSPECIFIED.into()
+                },
+                0,
+            );
+            let sock = UdpSocket::bind(bind_addr).await?;
+            sock.connect(addr).await?;
+            sock.send(query).await?;
+            let mut buf = vec![0u8; 4096];
+            let n = sock.recv(&mut buf).await?;
+            buf.truncate(n);
+            buf
         };
-        let sock = UdpSocket::bind(bind_addr).await?;
-        sock.connect(addr).await?;
-        sock.send(query).await?;
-        let mut buf = vec![0u8; 4096];
-        let n = sock.recv(&mut buf).await?;
-        Message::from_bytes(&buf[..n]).map_err(|e| DnsError::Proto(e.to_string()))
+        // A truncated response may end in the middle of a record. Inspect its header first.
+        let header =
+            Header::from_bytes(&wire).map_err(|error| DnsError::Proto(error.to_string()))?;
+        if header.metadata.truncation {
+            if header.metadata.message_type != MessageType::Response
+                || wire.get(..2) != query.get(..2)
+            {
+                return Err(DnsError::Proto(
+                    "unexpected truncated UDP DNS response".into(),
+                ));
+            }
+            return exchange_tcp_message(upstream, query).await;
+        }
+        Message::from_bytes(&wire).map_err(|e| DnsError::Proto(e.to_string()))
     };
     tokio::time::timeout(timeout, fut)
         .await
@@ -1277,24 +1295,28 @@ async fn exchange_tcp(
     query: &[u8],
     timeout: Duration,
 ) -> Result<Message, DnsError> {
+    tokio::time::timeout(timeout, exchange_tcp_message(upstream, query))
+        .await
+        .map_err(|_| {
+            DnsError::ResolveFailed(format!("TCP DNS query to {} timed out", upstream.addr))
+        })?
+}
+
+async fn exchange_tcp_message(
+    upstream: &UpstreamDial<'_>,
+    query: &[u8],
+) -> Result<Message, DnsError> {
     let len = u16::try_from(query.len())
         .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".to_string()))?;
-
-    let addr = upstream.addr;
-    let fut = async {
-        let mut stream = upstream.connect().await?;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(query).await?;
-        let mut hdr = [0u8; 2];
-        stream.read_exact(&mut hdr).await?;
-        let resp_len = usize::from(u16::from_be_bytes(hdr));
-        let mut buf = vec![0u8; resp_len];
-        stream.read_exact(&mut buf).await?;
-        Message::from_bytes(&buf).map_err(|e| DnsError::Proto(e.to_string()))
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| DnsError::ResolveFailed(format!("TCP DNS query to {addr} timed out")))?
+    let mut stream = upstream.connect().await?;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(query).await?;
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await?;
+    let resp_len = usize::from(u16::from_be_bytes(hdr));
+    let mut buf = vec![0u8; resp_len];
+    stream.read_exact(&mut buf).await?;
+    Message::from_bytes(&buf).map_err(|e| DnsError::Proto(e.to_string()))
 }
 
 fn build_query_message(domain: &str, record_type: RecordType) -> Result<Message, DnsError> {
