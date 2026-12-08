@@ -35,6 +35,7 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+mahoro-common = { path = "crates/mahoro-common" }
 mahoro-tls = { path = "crates/mahoro-tls" }
 mahoro-rules = { path = "crates/mahoro-rules" }
 mahoro-transport = { path = "crates/mahoro-transport" }

@@ -1,0 +1,156 @@
+//! Complete routing rule engine (21 rule types, logic rules `AND`/`OR`/`NOT`/`SUB-RULE`,
+//! `RuleWrapper` hit/miss stats & disable toggle, and Clash/mihomo rule parser).
+//!
+//! Ported from `reference/mihomo/rules/` (`common/`, `logic/`, `wrapper/`, `parser.go`).
+
+pub mod common;
+pub mod logic;
+pub mod parser;
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use mahoro_common::constant::RuleType;
+use mahoro_common::metadata::Metadata;
+
+/// Errors produced during rule parsing or compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleError {
+    /// Missing required payload parameter.
+    MissingPayload(String),
+    /// Unknown or unsupported rule type.
+    UnsupportedType(String),
+    /// Invalid rule payload format or value.
+    InvalidPayload(String),
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPayload(tp) => write!(f, "missing subsequent parameters: {tp}"),
+            Self::UnsupportedType(tp) => write!(f, "unsupported rule type: {tp}"),
+            Self::InvalidPayload(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for RuleError {}
+
+/// Optional callbacks invoked lazily by rules that need IP resolution, process lookup,
+/// or `PASS-RULE` inspection (mirroring `constant.RuleMatchHelper`).
+#[derive(Default)]
+pub struct RuleMatchHelper<'a> {
+    /// Resolves `metadata.dst_ip` lazily when an IP rule needs it.
+    pub resolve_ip: Option<&'a mut dyn FnMut(&mut Metadata)>,
+    /// Resolves `metadata.process` / `process_path` / `uid` lazily.
+    pub find_process: Option<&'a mut dyn FnMut(&mut Metadata)>,
+    /// Returns `true` if `adapter_name` is a `PASS` proxy adapter.
+    pub check_pass_rule: Option<&'a dyn Fn(&str) -> bool>,
+}
+
+/// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).
+pub trait Rule: Send + Sync + fmt::Debug {
+    /// Returns the rule kind enum.
+    fn rule_type(&self) -> RuleType;
+
+    /// Evaluates this rule against `metadata`, returning `(matched, adapter_name)`.
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String);
+
+    /// Returns the target adapter or sub-rule group name.
+    fn adapter(&self) -> &str;
+
+    /// Returns the rule payload string (for `/rules` REST API reporting).
+    fn payload(&self) -> &str;
+
+    /// Returns rule-provider names referenced by this rule (used by `RULE-SET` and logic rules).
+    fn provider_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Shared boxed rule handle.
+pub type RuleRef = Arc<dyn Rule>;
+
+/// Wraps any [`Rule`] with runtime disable toggle and atomic hit/miss counters
+/// (mirroring `reference/mihomo/rules/wrapper/`).
+#[derive(Debug)]
+pub struct RuleWrapper {
+    inner: RuleRef,
+    disabled: AtomicBool,
+    hit_count: AtomicU64,
+    miss_count: AtomicU64,
+}
+
+impl RuleWrapper {
+    /// Wraps `inner` with counters initialized to zero and enabled by default.
+    #[must_use]
+    pub fn new(inner: RuleRef) -> Self {
+        Self {
+            inner,
+            disabled: AtomicBool::new(false),
+            hit_count: AtomicU64::new(0),
+            miss_count: AtomicU64::new(0),
+        }
+    }
+
+    /// Enables or disables this rule at runtime (`/rules/disable` API).
+    pub fn set_disabled(&self, disabled: bool) {
+        self.disabled.store(disabled, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this rule is currently disabled.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Returns total match hits.
+    #[must_use]
+    pub fn hit_count(&self) -> u64 {
+        self.hit_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns total match misses.
+    #[must_use]
+    pub fn miss_count(&self) -> u64 {
+        self.miss_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns the wrapped [`RuleRef`].
+    #[must_use]
+    pub fn unwrap_inner(&self) -> &RuleRef {
+        &self.inner
+    }
+}
+
+impl Rule for RuleWrapper {
+    fn rule_type(&self) -> RuleType {
+        self.inner.rule_type()
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if self.is_disabled() {
+            return (false, String::new());
+        }
+        let (matched, adapter) = self.inner.matches(metadata, helper);
+        if matched {
+            self.hit_count.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.miss_count.fetch_add(1, Ordering::Relaxed);
+        }
+        (matched, adapter)
+    }
+
+    fn adapter(&self) -> &str {
+        self.inner.adapter()
+    }
+
+    fn payload(&self) -> &str {
+        self.inner.payload()
+    }
+
+    fn provider_names(&self) -> Vec<String> {
+        self.inner.provider_names()
+    }
+}

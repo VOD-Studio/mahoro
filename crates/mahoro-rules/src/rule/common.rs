@@ -1,0 +1,1140 @@
+//! Concrete implementations of all 21 Clash/mihomo routing rules.
+//!
+//! Ported from `reference/mihomo/rules/common/`.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::ops::RangeInclusive;
+
+use fancy_regex::Regex as FancyRegex;
+use mahoro_common::constant::RuleType;
+use mahoro_common::metadata::{InboundType, Metadata, Network};
+
+use crate::cidr::{IpPrefix, IpRange};
+use crate::rule::{Rule, RuleError, RuleMatchHelper};
+use crate::wildcard;
+
+/// Parses `no-resolve` and `src` rule parameters (`rules/common/base.go:27`).
+#[must_use]
+pub fn parse_params(params: &[String]) -> (bool, bool) {
+    let is_src = params.iter().any(|p| p == "src");
+    let no_resolve = if is_src {
+        true
+    } else {
+        params.iter().any(|p| p == "no-resolve")
+    };
+    (is_src, no_resolve)
+}
+
+/// Parses a Clash-style unsigned integer range list (`80/443/8000-8080`).
+pub fn parse_u64_ranges(raw: &str, max_val: u64) -> Result<Vec<RangeInclusive<u64>>, RuleError> {
+    if raw.is_empty() {
+        return Err(RuleError::InvalidPayload("empty range list".to_owned()));
+    }
+    let mut out = Vec::new();
+    for segment in raw.split('/') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            return Err(RuleError::InvalidPayload(format!("invalid range: {raw}")));
+        }
+        if let Some((lo_s, hi_s)) = seg.split_once('-') {
+            let lo: u64 = lo_s
+                .trim()
+                .parse()
+                .map_err(|_| RuleError::InvalidPayload(format!("invalid range start: {raw}")))?;
+            let hi: u64 = hi_s
+                .trim()
+                .parse()
+                .map_err(|_| RuleError::InvalidPayload(format!("invalid range end: {raw}")))?;
+            if lo > hi || hi > max_val {
+                return Err(RuleError::InvalidPayload(format!(
+                    "range out of bounds: {raw}"
+                )));
+            }
+            out.push(lo..=hi);
+        } else {
+            let v: u64 = seg
+                .parse()
+                .map_err(|_| RuleError::InvalidPayload(format!("invalid value: {raw}")))?;
+            if v > max_val {
+                return Err(RuleError::InvalidPayload(format!(
+                    "value out of bounds: {raw}"
+                )));
+            }
+            out.push(v..=v);
+        }
+    }
+    Ok(out)
+}
+
+/// `DOMAIN,<domain>,<adapter>`
+#[derive(Debug)]
+pub struct DomainRule {
+    domain: String,
+    adapter: String,
+}
+
+impl DomainRule {
+    #[must_use]
+    pub fn new(domain: &str, adapter: &str) -> Self {
+        Self {
+            domain: domain.to_ascii_lowercase(),
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for DomainRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::Domain
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let matched = metadata.rule_host().eq_ignore_ascii_case(&self.domain);
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.domain
+    }
+}
+
+/// `DOMAIN-SUFFIX,<suffix>,<adapter>`
+#[derive(Debug)]
+pub struct DomainSuffixRule {
+    suffix: String,
+    adapter: String,
+}
+
+impl DomainSuffixRule {
+    #[must_use]
+    pub fn new(suffix: &str, adapter: &str) -> Self {
+        Self {
+            suffix: suffix.to_ascii_lowercase(),
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for DomainSuffixRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::DomainSuffix
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let host = metadata.rule_host().to_ascii_lowercase();
+        let matched = host.ends_with(&self.suffix)
+            && (host.len() == self.suffix.len()
+                || host.as_bytes()[host.len() - self.suffix.len() - 1] == b'.');
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.suffix
+    }
+}
+
+/// `DOMAIN-KEYWORD,<keyword>,<adapter>`
+#[derive(Debug)]
+pub struct DomainKeywordRule {
+    keyword: String,
+    adapter: String,
+}
+
+impl DomainKeywordRule {
+    #[must_use]
+    pub fn new(keyword: &str, adapter: &str) -> Self {
+        Self {
+            keyword: keyword.to_ascii_lowercase(),
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for DomainKeywordRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::DomainKeyword
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let matched = metadata
+            .rule_host()
+            .to_ascii_lowercase()
+            .contains(&self.keyword);
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.keyword
+    }
+}
+
+/// `DOMAIN-REGEX,<regex>,<adapter>` (supports lookaround/backreferences via `fancy-regex`).
+pub struct DomainRegexRule {
+    raw: String,
+    regex: FancyRegex,
+    adapter: String,
+}
+
+impl fmt::Debug for DomainRegexRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainRegexRule")
+            .field("raw", &self.raw)
+            .field("adapter", &self.adapter)
+            .finish()
+    }
+}
+
+impl DomainRegexRule {
+    pub fn new(pattern: &str, adapter: &str) -> Result<Self, RuleError> {
+        let regex = FancyRegex::new(pattern)
+            .map_err(|e| RuleError::InvalidPayload(format!("invalid domain regex: {e}")))?;
+        Ok(Self {
+            raw: pattern.to_owned(),
+            regex,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for DomainRegexRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::DomainRegex
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let matched = self.regex.is_match(metadata.rule_host()).unwrap_or(false);
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `DOMAIN-WILDCARD,<pattern>,<adapter>`
+#[derive(Debug)]
+pub struct DomainWildcardRule {
+    pattern: String,
+    adapter: String,
+}
+
+impl DomainWildcardRule {
+    #[must_use]
+    pub fn new(pattern: &str, adapter: &str) -> Self {
+        Self {
+            pattern: pattern.to_ascii_lowercase(),
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for DomainWildcardRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::DomainWildcard
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let host = metadata.rule_host().to_ascii_lowercase();
+        (
+            wildcard::r#match(&self.pattern, &host),
+            self.adapter.clone(),
+        )
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.pattern
+    }
+}
+
+/// `IP-CIDR` / `IP-CIDR6` / `SRC-IP-CIDR`
+#[derive(Debug)]
+pub struct IpCidrRule {
+    raw: String,
+    range: IpRange,
+    adapter: String,
+    is_source_ip: bool,
+    no_resolve: bool,
+}
+
+impl IpCidrRule {
+    pub fn new(
+        payload: &str,
+        adapter: &str,
+        is_source_ip: bool,
+        no_resolve: bool,
+    ) -> Result<Self, RuleError> {
+        let prefix: IpPrefix = payload
+            .parse()
+            .map_err(|e| RuleError::InvalidPayload(format!("invalid ip-cidr {payload}: {e}")))?;
+        Ok(Self {
+            raw: payload.to_owned(),
+            range: prefix.to_range(),
+            adapter: adapter.to_owned(),
+            is_source_ip,
+            no_resolve,
+        })
+    }
+}
+
+impl Rule for IpCidrRule {
+    fn rule_type(&self) -> RuleType {
+        if self.is_source_ip {
+            RuleType::SrcIpCidr
+        } else {
+            RuleType::IpCidr
+        }
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if !self.no_resolve
+            && !self.is_source_ip
+            && let Some(resolve) = helper.resolve_ip.as_deref_mut()
+        {
+            resolve(metadata);
+        }
+        let ip = if self.is_source_ip {
+            metadata.src_ip
+        } else {
+            metadata.dst_ip
+        };
+        let matched = ip.is_some_and(|addr| self.range.contains(addr));
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `IP-SUFFIX` / `SRC-IP-SUFFIX` (matches trailing `bits` of IPv4/IPv6 address).
+#[derive(Debug)]
+pub struct IpSuffixRule {
+    raw: String,
+    ip_bytes: Vec<u8>,
+    bits: usize,
+    adapter: String,
+    is_source_ip: bool,
+    no_resolve: bool,
+}
+
+impl IpSuffixRule {
+    pub fn new(
+        payload: &str,
+        adapter: &str,
+        is_source_ip: bool,
+        no_resolve: bool,
+    ) -> Result<Self, RuleError> {
+        let prefix: IpPrefix = payload
+            .parse()
+            .map_err(|_| RuleError::InvalidPayload(format!("invalid ip-suffix: {payload}")))?;
+        let ip_bytes = match prefix.addr() {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        Ok(Self {
+            raw: payload.to_owned(),
+            ip_bytes,
+            bits: usize::from(prefix.bits()),
+            adapter: adapter.to_owned(),
+            is_source_ip,
+            no_resolve,
+        })
+    }
+}
+
+impl Rule for IpSuffixRule {
+    fn rule_type(&self) -> RuleType {
+        if self.is_source_ip {
+            RuleType::SrcIpSuffix
+        } else {
+            RuleType::IpSuffix
+        }
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if !self.no_resolve
+            && !self.is_source_ip
+            && let Some(resolve) = helper.resolve_ip.as_deref_mut()
+        {
+            resolve(metadata);
+        }
+        let ip = if self.is_source_ip {
+            metadata.src_ip
+        } else {
+            metadata.dst_ip
+        };
+        let Some(addr) = ip else {
+            return (false, String::new());
+        };
+        let m_bytes: Vec<u8> = match addr {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        if m_bytes.len() != self.ip_bytes.len() {
+            return (false, String::new());
+        }
+        let size = m_bytes.len();
+        let full_bytes = self.bits / 8;
+        let rem_bits = self.bits % 8;
+
+        for i in 1..=full_bytes {
+            if self.ip_bytes[size - i] != m_bytes[size - i] {
+                return (false, String::new());
+            }
+        }
+        if rem_bits != 0 {
+            let shift = 8 - rem_bits;
+            if (self.ip_bytes[size - full_bytes - 1] << shift)
+                != (m_bytes[size - full_bytes - 1] << shift)
+            {
+                return (false, String::new());
+            }
+        }
+        (true, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `GEOIP` / `SRC-GEOIP` (matches against `Metadata.dst_geo_ip` / `src_geo_ip`).
+#[derive(Debug)]
+pub struct GeoIpRule {
+    country: String,
+    adapter: String,
+    is_source_ip: bool,
+    no_resolve: bool,
+}
+
+impl GeoIpRule {
+    #[must_use]
+    pub fn new(country: &str, adapter: &str, is_source_ip: bool, no_resolve: bool) -> Self {
+        Self {
+            country: country.to_ascii_lowercase(),
+            adapter: adapter.to_owned(),
+            is_source_ip,
+            no_resolve,
+        }
+    }
+}
+
+impl Rule for GeoIpRule {
+    fn rule_type(&self) -> RuleType {
+        if self.is_source_ip {
+            RuleType::SrcGeoIp
+        } else {
+            RuleType::GeoIp
+        }
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if !self.no_resolve
+            && !self.is_source_ip
+            && let Some(resolve) = helper.resolve_ip.as_deref_mut()
+        {
+            resolve(metadata);
+        }
+        let codes = if self.is_source_ip {
+            metadata.src_geo_ip.as_deref()
+        } else {
+            metadata.dst_geo_ip.as_deref()
+        };
+        let matched =
+            codes.is_some_and(|list| list.iter().any(|c| c.eq_ignore_ascii_case(&self.country)));
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.country
+    }
+}
+
+/// `GEOSITE,<site-code>,<adapter>` (runtime matcher attached by config loader).
+#[derive(Debug)]
+pub struct GeoSiteRule {
+    country: String,
+    adapter: String,
+}
+
+impl GeoSiteRule {
+    pub fn new(country: &str, adapter: &str) -> Result<Self, RuleError> {
+        if country.is_empty() {
+            return Err(RuleError::InvalidPayload(
+                "geosite code cannot be empty".to_owned(),
+            ));
+        }
+        Ok(Self {
+            country: country.to_owned(),
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for GeoSiteRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::GeoSite
+    }
+
+    fn matches(
+        &self,
+        _metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        // Bound to loaded geodata::DomainMatcher during runtime config execution (Phase 2).
+        (false, String::new())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.country
+    }
+}
+
+/// `IP-ASN` / `SRC-IP-ASN`
+#[derive(Debug)]
+pub struct IpAsnRule {
+    asn: String,
+    adapter: String,
+    is_source_ip: bool,
+    no_resolve: bool,
+}
+
+impl IpAsnRule {
+    pub fn new(
+        asn: &str,
+        adapter: &str,
+        is_source_ip: bool,
+        no_resolve: bool,
+    ) -> Result<Self, RuleError> {
+        if asn.is_empty() || !asn.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RuleError::InvalidPayload(format!("invalid IP-ASN: {asn}")));
+        }
+        Ok(Self {
+            asn: asn.to_owned(),
+            adapter: adapter.to_owned(),
+            is_source_ip,
+            no_resolve,
+        })
+    }
+}
+
+impl Rule for IpAsnRule {
+    fn rule_type(&self) -> RuleType {
+        if self.is_source_ip {
+            RuleType::SrcIpAsn
+        } else {
+            RuleType::IpAsn
+        }
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if !self.no_resolve
+            && !self.is_source_ip
+            && let Some(resolve) = helper.resolve_ip.as_deref_mut()
+        {
+            resolve(metadata);
+        }
+        let field = if self.is_source_ip {
+            &metadata.src_ip_asn
+        } else {
+            &metadata.dst_ip_asn
+        };
+        let matched = field.split_whitespace().next() == Some(self.asn.as_str());
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.asn
+    }
+}
+
+/// `SRC-PORT` / `DST-PORT` / `IN-PORT`
+#[derive(Debug)]
+pub struct PortRule {
+    raw: String,
+    ranges: Vec<RangeInclusive<u64>>,
+    rule_type: RuleType,
+    adapter: String,
+}
+
+impl PortRule {
+    pub fn new(payload: &str, adapter: &str, rule_type: RuleType) -> Result<Self, RuleError> {
+        let ranges = parse_u64_ranges(payload, u64::from(u16::MAX))?;
+        Ok(Self {
+            raw: payload.to_owned(),
+            ranges,
+            rule_type,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for PortRule {
+    fn rule_type(&self) -> RuleType {
+        self.rule_type
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let port = match self.rule_type {
+            RuleType::InPort => metadata.in_port,
+            RuleType::SrcPort => metadata.src_port,
+            _ => metadata.dst_port,
+        };
+        let p = u64::from(port);
+        let matched = self.ranges.iter().any(|r| r.contains(&p));
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `DSCP,<0..63>,<adapter>`
+#[derive(Debug)]
+pub struct DscpRule {
+    raw: String,
+    dscp: u8,
+    adapter: String,
+}
+
+impl DscpRule {
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let dscp: u8 = payload
+            .parse()
+            .map_err(|_| RuleError::InvalidPayload(format!("invalid DSCP: {payload}")))?;
+        if dscp > 63 {
+            return Err(RuleError::InvalidPayload(format!(
+                "DSCP out of range (0..=63): {payload}"
+            )));
+        }
+        Ok(Self {
+            raw: payload.to_owned(),
+            dscp,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for DscpRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::Dscp
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        (metadata.dscp == self.dscp, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `IN-USER,<user1/user2>,<adapter>`
+#[derive(Debug)]
+pub struct InUserRule {
+    raw: String,
+    users: Vec<String>,
+    adapter: String,
+}
+
+impl InUserRule {
+    #[must_use]
+    pub fn new(payload: &str, adapter: &str) -> Self {
+        let users = payload.split('/').map(str::to_owned).collect();
+        Self {
+            raw: payload.to_owned(),
+            users,
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for InUserRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::InUser
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let matched = self.users.iter().any(|u| u == &metadata.in_user);
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `IN-NAME,<name1/name2>,<adapter>`
+#[derive(Debug)]
+pub struct InNameRule {
+    raw: String,
+    names: Vec<String>,
+    adapter: String,
+}
+
+impl InNameRule {
+    #[must_use]
+    pub fn new(payload: &str, adapter: &str) -> Self {
+        let names = payload.split('/').map(str::to_owned).collect();
+        Self {
+            raw: payload.to_owned(),
+            names,
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for InNameRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::InName
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let matched = self.names.iter().any(|n| n == &metadata.in_name);
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `IN-TYPE,<HTTP/SOCKS5/...>,<adapter>`
+#[derive(Debug)]
+pub struct InTypeRule {
+    raw: String,
+    types: Vec<InboundType>,
+    adapter: String,
+}
+
+impl InTypeRule {
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let mut types = Vec::new();
+        for part in payload.split('/') {
+            let parsed = InboundType::parse(part.trim()).map_err(RuleError::InvalidPayload)?;
+            types.push(parsed);
+        }
+        Ok(Self {
+            raw: payload.to_owned(),
+            types,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for InTypeRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::InType
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        let matched = self.types.contains(&metadata.inbound_type);
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `PROCESS-NAME*` / `PROCESS-PATH*` (exact, regex, wildcard).
+pub struct ProcessRule {
+    raw: String,
+    regex: Option<FancyRegex>,
+    rule_type: RuleType,
+    adapter: String,
+}
+
+impl fmt::Debug for ProcessRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessRule")
+            .field("raw", &self.raw)
+            .field("rule_type", &self.rule_type)
+            .field("adapter", &self.adapter)
+            .finish()
+    }
+}
+
+impl ProcessRule {
+    pub fn new(payload: &str, adapter: &str, rule_type: RuleType) -> Result<Self, RuleError> {
+        let regex = match rule_type {
+            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => {
+                Some(FancyRegex::new(payload).map_err(|e| {
+                    RuleError::InvalidPayload(format!("invalid process regex: {e}"))
+                })?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            raw: payload.to_owned(),
+            regex,
+            rule_type,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for ProcessRule {
+    fn rule_type(&self) -> RuleType {
+        self.rule_type
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if let Some(find_proc) = helper.find_process.as_deref_mut() {
+            find_proc(metadata);
+        }
+        let target = match self.rule_type {
+            RuleType::ProcessPath | RuleType::ProcessPathRegex | RuleType::ProcessPathWildcard => {
+                metadata.process_path.as_str()
+            }
+            _ => metadata.process.as_str(),
+        };
+        let matched = match self.rule_type {
+            RuleType::ProcessName | RuleType::ProcessPath => target.eq_ignore_ascii_case(&self.raw),
+            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => self
+                .regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(target).unwrap_or(false)),
+            RuleType::ProcessNameWildcard | RuleType::ProcessPathWildcard => {
+                wildcard::r#match(&self.raw.to_ascii_lowercase(), &target.to_ascii_lowercase())
+            }
+            _ => false,
+        };
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `NETWORK,<TCP|UDP>,<adapter>`
+#[derive(Debug)]
+pub struct NetworkTypeRule {
+    raw: String,
+    network: Network,
+    adapter: String,
+}
+
+impl NetworkTypeRule {
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let network = match payload.to_ascii_uppercase().as_str() {
+            "TCP" => Network::Tcp,
+            "UDP" => Network::Udp,
+            _ => {
+                return Err(RuleError::InvalidPayload(format!(
+                    "invalid network type: {payload}"
+                )));
+            }
+        };
+        Ok(Self {
+            raw: payload.to_ascii_uppercase(),
+            network,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for NetworkTypeRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::Network
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        (metadata.network == self.network, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `UID,<uid1/uid2-uid3>,<adapter>`
+#[derive(Debug)]
+pub struct UidRule {
+    raw: String,
+    ranges: Vec<RangeInclusive<u64>>,
+    adapter: String,
+}
+
+impl UidRule {
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let ranges = parse_u64_ranges(payload, u64::from(u32::MAX))?;
+        Ok(Self {
+            raw: payload.to_owned(),
+            ranges,
+            adapter: adapter.to_owned(),
+        })
+    }
+}
+
+impl Rule for UidRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::Uid
+    }
+
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        if let Some(find_proc) = helper.find_process.as_deref_mut() {
+            find_proc(metadata);
+        }
+        let u = u64::from(metadata.uid);
+        let matched = self.ranges.iter().any(|r| r.contains(&u));
+        (matched, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// `REMATCH-NAME,<name>,<adapter>`
+#[derive(Debug)]
+pub struct RematchNameRule {
+    name: String,
+    adapter: String,
+}
+
+impl RematchNameRule {
+    #[must_use]
+    pub fn new(name: &str, adapter: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for RematchNameRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::RematchName
+    }
+
+    fn matches(
+        &self,
+        metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        (metadata.rematch_name == self.name, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.name
+    }
+}
+
+/// `RULE-SET,<provider-name>,<adapter>[,no-resolve|src]`
+#[derive(Debug)]
+pub struct RuleSetRefRule {
+    provider_name: String,
+    adapter: String,
+    is_source_ip: bool,
+    no_resolve: bool,
+}
+
+impl RuleSetRefRule {
+    #[must_use]
+    pub fn new(provider_name: &str, adapter: &str, is_source_ip: bool, no_resolve: bool) -> Self {
+        Self {
+            provider_name: provider_name.to_owned(),
+            adapter: adapter.to_owned(),
+            is_source_ip,
+            no_resolve,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_source_ip(&self) -> bool {
+        self.is_source_ip
+    }
+
+    #[must_use]
+    pub const fn no_resolve(&self) -> bool {
+        self.no_resolve
+    }
+}
+
+impl Rule for RuleSetRefRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::RuleSet
+    }
+
+    fn matches(
+        &self,
+        _metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        // Bound to loaded RuleProvider instances during runtime execution (Phase 2).
+        (false, String::new())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        &self.provider_name
+    }
+
+    fn provider_names(&self) -> Vec<String> {
+        vec![self.provider_name.clone()]
+    }
+}
+
+/// `MATCH,<adapter>` (catch-all final rule).
+#[derive(Debug)]
+pub struct MatchRule {
+    adapter: String,
+}
+
+impl MatchRule {
+    #[must_use]
+    pub fn new(adapter: &str) -> Self {
+        Self {
+            adapter: adapter.to_owned(),
+        }
+    }
+}
+
+impl Rule for MatchRule {
+    fn rule_type(&self) -> RuleType {
+        RuleType::Match
+    }
+
+    fn matches(
+        &self,
+        _metadata: &mut Metadata,
+        _helper: &mut RuleMatchHelper<'_>,
+    ) -> (bool, String) {
+        (true, self.adapter.clone())
+    }
+
+    fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn payload(&self) -> &str {
+        ""
+    }
+}

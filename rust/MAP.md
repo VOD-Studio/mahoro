@@ -75,16 +75,16 @@
 | 6 | `constant/provider/` | 154 | 75 | 2 (0) | native-rust + app-replay | open |
 | 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | open |
 | 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
-| 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | open |
+| 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | done (RuleWrapper disable + atomic hit/miss) |
 | 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | done (uuid/ss/reality/wg wired, fallback 70%; ech/vless/sudoku deferred) |
 | 9 | `component/geodata/` | 448 | 26 | 27 (14) | cgo-unit + wire | done (attrs + negation + succinct/mph dispatcher) |
 | 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | done (streaming seek varint decoder) |
 | 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | done (standard protobuf loader) |
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | open |
-| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | open |
-| 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | open |
+| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (all 21 rule types incl. fancy-regex) |
+| 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
 | 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (MRSv1 codec + DumpMrs done & wired; dynamic HTTP fetcher in Phase 2) |
-| 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | open |
+| 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
 | 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | open |
 
 ### Phase 2：核心数据平面、DNS、控制面与 12 大主流协议（生产 MVP）（76 units, 55574 LOC）
