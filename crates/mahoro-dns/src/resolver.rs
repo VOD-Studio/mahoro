@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -265,6 +266,7 @@ impl ResolverConfig {
 #[derive(Debug)]
 pub struct DnsResolver {
     config: ResolverConfig,
+    ipv6: AtomicBool,
     cache: RwLock<HashMap<(String, RecordType), CacheEntry>>,
 }
 
@@ -273,9 +275,14 @@ impl DnsResolver {
     #[must_use]
     pub fn new(config: ResolverConfig) -> Self {
         Self {
+            ipv6: AtomicBool::new(config.ipv6),
             config,
             cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn set_ipv6(&self, enabled: bool) {
+        self.ipv6.store(enabled, Ordering::Relaxed);
     }
 
     /// Resolves `host` to one or more IP addresses (`A`, and `AAAA` when `ipv6` is enabled).
@@ -309,7 +316,7 @@ impl DnsResolver {
             for entry in entries {
                 match entry {
                     HostValue::Ip(ip) => {
-                        if ip.is_ipv4() || self.config.ipv6 {
+                        if ip.is_ipv4() || self.ipv6.load(Ordering::Relaxed) {
                             ips.push(ip);
                         }
                     }
@@ -339,7 +346,7 @@ impl DnsResolver {
             if let Some(pool4) = &self.config.fakeip_v4 {
                 ips.push(pool4.lookup(&lowered));
             }
-            if self.config.ipv6
+            if self.ipv6.load(Ordering::Relaxed)
                 && let Some(pool6) = &self.config.fakeip_v6
             {
                 ips.push(pool6.lookup(&lowered));
@@ -356,7 +363,7 @@ impl DnsResolver {
 
         // 3. Real upstream resolution (A, and optionally AAAA).
         let a_res = self.query_record(&lowered, RecordType::A).await;
-        if !self.config.ipv6 {
+        if !self.ipv6.load(Ordering::Relaxed) {
             return a_res;
         }
 

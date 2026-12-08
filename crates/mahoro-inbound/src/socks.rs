@@ -12,7 +12,7 @@ use mahoro_net::auth::AuthStore;
 use mahoro_transport::socks4;
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 /// Handles a single accepted SOCKS5 connection.
 pub async fn handle_socks5_conn<IO>(
@@ -135,35 +135,29 @@ impl SocksListener {
             let local_addr = self.local_addr;
             let name = self.name.clone();
             tokio::spawn(async move {
-                let mut first = [0u8; 1];
-                if stream.peek(&mut first).await.is_ok() {
-                    match first[0] {
-                        socks4::VERSION => {
-                            let _ = handle_socks4_conn(
-                                stream,
-                                peer,
-                                local_addr,
-                                &name,
-                                auth.as_deref(),
-                                tunnel,
-                            )
-                            .await;
-                        }
-                        socks5::VERSION => {
-                            let _ = handle_socks5_conn(
-                                stream,
-                                peer,
-                                local_addr,
-                                &name,
-                                auth.as_deref(),
-                                tunnel,
-                            )
-                            .await;
-                        }
-                        _ => {}
-                    }
-                }
+                let _ = handle_socks_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
+                    .await;
             });
         }
+    }
+}
+
+/// Handles a single SOCKS-port connection from an already bound listener.
+pub async fn handle_socks_conn(
+    stream: TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+    name: &str,
+    auth: Option<&AuthStore>,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()> {
+    let mut first = [0];
+    if stream.peek(&mut first).await? == 0 {
+        return Ok(());
+    }
+    match first[0] {
+        socks4::VERSION => handle_socks4_conn(stream, peer, local, name, auth, tunnel).await,
+        socks5::VERSION => handle_socks5_conn(stream, peer, local, name, auth, tunnel).await,
+        _ => Ok(()),
     }
 }

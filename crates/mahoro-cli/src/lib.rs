@@ -1,0 +1,469 @@
+//! Mahoro command-line interface and daemon startup.
+
+mod executor;
+mod flags;
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use mahoro_api::{ConfigChange, ConfigRuntime, Controller};
+use mahoro_common::constant::LogLevel;
+use mahoro_core::cache::{CacheStore, DEFAULT_CACHE_FILENAME};
+use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
+use mahoro_core::stats::ConnectionManager;
+use mahoro_core::tunnel::Tunnel;
+use mahoro_crypto::{age, generator};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::task::JoinSet;
+
+use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
+use crate::flags::Flags;
+
+pub fn run(args: &[String]) -> ExitCode {
+    match run_command(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, error)) => {
+            if !error.is_empty() {
+                eprintln!("{error}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn run_command(args: &[String]) -> Result<(), (u8, String)> {
+    if let Some((command, args)) = args.split_first() {
+        match command.as_str() {
+            "age" => return age::run_cli(args).map_err(|error| (2, error.to_string())),
+            "generate" => {
+                return match generator::run_cli(args) {
+                    Ok(generator::GenerateDispatch::Handled) => Ok(()),
+                    Ok(generator::GenerateDispatch::Deferred) => {
+                        Err((2, "generator is unavailable in this build".to_owned()))
+                    }
+                    Err(err) => Err((2, err.to_string())),
+                };
+            }
+            "convert-ruleset" => {
+                return mahoro_rules::mrs::run_cli(args).map_err(|error| (2, error.to_string()));
+            }
+            _ => {}
+        }
+    }
+    let flags = Flags::parse(args).map_err(|error| (2, error))?;
+    if flags.enabled("h") || flags.enabled("help") {
+        flags::usage();
+        return Ok(());
+    }
+    if flags.enabled("v") || flags.enabled("compat-version") {
+        print_version(flags.enabled("compat-version"));
+        return Ok(());
+    }
+
+    let test = flags.enabled("t");
+    let settings = Settings::new(flags, true).map_err(|error| (1, error))?;
+    if !test {
+        let config = settings
+            .load()
+            .map_err(|error| (1, format!("Parse config error: {error}")))?;
+        return start(settings, config).map_err(|error| (1, error));
+    }
+    let start = Instant::now();
+    info("Start initial configuration in progress");
+    let display = match &settings.source {
+        ConfigSource::File(path) => path.display().to_string(),
+        ConfigSource::Bytes(_) => "config.yaml".to_owned(),
+    };
+    match settings.load().and_then(|config| {
+        Tunnel::from_validated_config(&config, None, ConnectionManager::new())?;
+        Ok(config)
+    }) {
+        Ok(config) => {
+            info(&format!(
+                "Geodata Loader mode: {}",
+                config.raw.geodata_loader
+            ));
+            info(&format!(
+                "Geosite Matcher implementation: {}",
+                config.raw.geosite_matcher
+            ));
+            info(&format!(
+                "Initial configuration complete, total time: {}ms",
+                start.elapsed().as_millis()
+            ));
+            println!("configuration file {display} test is successful");
+            Ok(())
+        }
+        Err(error) => {
+            println!("{error}");
+            if matches!(settings.source, ConfigSource::Bytes(_)) {
+                println!("configuration test failed");
+            } else {
+                println!("configuration file {display} test failed");
+            }
+            Err((1, String::new()))
+        }
+    }
+}
+
+fn info(message: &str) {
+    let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    println!("time=\"{now}\" level=info msg={message:?}");
+}
+
+fn collect_feature_tags() -> Vec<&'static str> {
+    let mut tags = mahoro_core::feature_tags();
+    tags.extend(mahoro_tls::feature_tags());
+    tags.extend(mahoro_outbound::feature_tags());
+    tags
+}
+
+fn print_version(compatible: bool) {
+    let brand = if compatible { "Mihomo Meta" } else { "Mahoro" };
+    let build_time = env!("MAHORO_BUILD_EPOCH")
+        .parse::<i64>()
+        .ok()
+        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        arch => arch,
+    };
+    println!(
+        "{brand} {} {} {arch} with {} {build_time}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        option_env!("MAHORO_RUSTC").unwrap_or("rustc")
+    );
+    let tags = collect_feature_tags();
+    if !tags.is_empty() {
+        println!("Use tags: {}", tags.join(", "));
+    }
+}
+
+struct Settings {
+    flags: Flags,
+    home: PathBuf,
+    source: ConfigSource,
+}
+
+impl Settings {
+    fn new(flags: Flags, may_read_stdin: bool) -> Result<Self, String> {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let home = if flags.value("d").is_empty() {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cwd.clone())
+                .join(".config")
+                .join("mihomo")
+        } else {
+            cwd.join(flags.value("d"))
+        };
+        let source = if !flags.value("config").is_empty() {
+            let text = flags.value("config").replace(['\r', '\n'], "");
+            ConfigSource::Bytes(
+                STANDARD
+                    .decode(text)
+                    .map_err(|error| format!("Initial configuration error: {error}"))?,
+            )
+        } else {
+            match flags.value("f") {
+                "-" if may_read_stdin => {
+                    let mut bytes = Vec::new();
+                    io::stdin()
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| error.to_string())?;
+                    ConfigSource::Bytes(bytes)
+                }
+                "-" => return Err("stdin configuration".to_owned()),
+                "" => ConfigSource::File(home.join("config.yaml")),
+                path => ConfigSource::File(cwd.join(path)),
+            }
+        };
+        if !flags.value("age-secret-key").is_empty() {
+            let key = flags.value("age-secret-key");
+            if let Err(error) = age::verify_secret_keys(&[key]) {
+                eprintln!("Parse age-secret-key error: {error}");
+            }
+            age::set_global_secret_keys([key]);
+        }
+        Ok(Self {
+            flags,
+            home,
+            source,
+        })
+    }
+
+    fn load(&self) -> Result<ValidatedConfig, String> {
+        if let ConfigSource::File(path) = &self.source {
+            std::fs::create_dir_all(&self.home).map_err(|error| error.to_string())?;
+            if path == &self.home.join("config.yaml") && !path.exists() {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+        let bytes = self.source.read().map_err(|error| error.to_string())?;
+        let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
+        self.flags.overrides(&mut config.raw);
+        Ok(config)
+    }
+}
+
+/// Runs supported daemon invocations from the migration front door.
+pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
+    let flags = Flags::parse(args).ok()?;
+    if ["h", "help", "t", "v", "compat-version"]
+        .iter()
+        .any(|flag| flags.enabled(flag))
+    {
+        return None;
+    }
+    let settings = Settings::new(flags, false).ok()?;
+    let config = settings.load().ok()?;
+    ensure_supported_inbounds(&config.raw).ok()?;
+    check_controller(&config.raw).ok()?;
+    Some(match start(settings, config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+fn check_controller(raw: &RawConfig) -> Result<(), String> {
+    if !raw.external_controller_tls.is_empty() || !raw.external_controller_pipe.is_empty() {
+        Err("TLS and named pipe External Controller listeners are unavailable".to_owned())
+    } else if !cfg!(unix) && !raw.external_controller_unix.is_empty() {
+        Err("Unix sockets are unavailable on this platform".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn start(settings: Settings, config: ValidatedConfig) -> Result<(), String> {
+    ensure_supported_inbounds(&config.raw)?;
+    check_controller(&config.raw)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(serve(settings, config))
+}
+
+async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), String> {
+    std::fs::create_dir_all(&settings.home).map_err(|error| error.to_string())?;
+    let cache = Arc::new(
+        CacheStore::open(settings.home.join(DEFAULT_CACHE_FILENAME))
+            .map_err(|error| error.to_string())?,
+    );
+    let raw = &mut config.raw;
+    let addr = &raw.external_controller;
+    let tcp = if addr.is_empty() {
+        None
+    } else {
+        Some(
+            controller_tcp(addr, raw.external_controller_routing_mark)
+                .await
+                .map_err(|error| format!("external-controller {addr}: {error}"))?,
+        )
+    };
+    #[cfg(unix)]
+    let unix = if raw.external_controller_unix.is_empty() {
+        None
+    } else {
+        Some(bind_unix(
+            settings.home.join(&raw.external_controller_unix),
+        )?)
+    };
+    if !raw.external_ui.is_empty() {
+        let path = settings.home.join(&raw.external_ui);
+        raw.external_ui = path.display().to_string();
+    }
+    let executor = Arc::new(Executor::start(config, settings.source, settings.home, cache).await?);
+    let stats = executor.current().tunnel.stats().clone();
+    let controller = Controller::new(executor.clone());
+    let mut tasks = JoinSet::new();
+    if let Some(listener) = tcp {
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let controller = controller.clone();
+        if executor.current().raw.log_level != LogLevel::Silent {
+            info(&format!("RESTful API listening at: {address}"));
+        }
+        tasks.spawn(async move { controller.serve(listener).await });
+    }
+    #[cfg(unix)]
+    if let Some((listener, _cleanup)) = unix {
+        let controller = controller.clone();
+        tasks.spawn(async move {
+            let _cleanup = _cleanup;
+            controller.serve_unix(listener).await
+        });
+    }
+    let ticker_stats = stats.clone();
+    tasks.spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            ticker_stats.tick();
+        }
+    });
+    run_script(settings.flags.value("post-up")).await?;
+
+    tokio::select! {
+        result = shutdown_signals(&executor, &controller) => result?,
+        result = tasks.join_next() => {
+            if let Some(result) = result {
+                result.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    stats.close_all();
+    tasks.shutdown().await;
+    run_script(settings.flags.value("post-down")).await
+}
+
+async fn controller_tcp(address: &str, mark: i32) -> io::Result<TcpListener> {
+    let wildcard = address.starts_with(':');
+    let address = if wildcard {
+        format!("[::]{address}")
+    } else {
+        address.to_owned()
+    };
+    let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no controller addresses");
+    for address in tokio::net::lookup_host(address).await? {
+        let result = (|| {
+            let socket = Socket::new(
+                Domain::for_address(address),
+                Type::STREAM,
+                Some(Protocol::TCP),
+            )?;
+            #[cfg(not(windows))]
+            socket.set_reuse_address(true)?;
+            if wildcard {
+                socket.set_only_v6(false)?;
+            }
+            #[cfg(target_os = "linux")]
+            if mark != 0 {
+                socket.set_mark(mark as u32)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = mark;
+            socket.bind(&address.into())?;
+            socket.listen(1024)?;
+            socket.set_nonblocking(true)?;
+            TcpListener::from_std(socket.into())
+        })();
+        match result {
+            Ok(listener) => return Ok(listener),
+            Err(err) => error = err,
+        }
+    }
+    Err(error)
+}
+
+#[cfg(unix)]
+struct UnixSocket(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnixSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix(path: PathBuf) -> Result<(tokio::net::UnixListener, UnixSocket), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = tokio::net::UnixListener::bind(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let cleanup = UnixSocket(path);
+    std::fs::set_permissions(&cleanup.0, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
+    Ok((listener, cleanup))
+}
+
+async fn run_script(script: &str) -> Result<(), String> {
+    if script.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let mut shell = {
+        let mut shell = Command::new("cmd");
+        shell.arg("/C");
+        shell
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
+        let mut shell = Command::new("sh");
+        shell.arg("-c");
+        shell
+    };
+    let status = shell
+        .arg(script)
+        .status()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("script exited with {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn shutdown_signals(executor: &Executor, controller: &Controller) -> Result<(), String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    let mut reload = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => return Ok(()),
+            _ = terminate.recv() => return Ok(()),
+            _ = reload.recv() => {
+                match executor.apply(ConfigChange::Reload { path: String::new(), payload: String::new(), force: true }).await {
+                    Ok(()) => controller.log(LogLevel::Info, "Configuration reloaded"),
+                    Err(error) => {
+                        eprintln!("Parse config error: {error}");
+                        controller.log(LogLevel::Error, error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signals(_executor: &Executor, _controller: &Controller) -> Result<(), String> {
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "tun-userspace")]
+    #[test]
+    fn userspace_tun_feature_adds_version_tag() {
+        assert!(super::collect_feature_tags().contains(&"with_gvisor"));
+    }
+}

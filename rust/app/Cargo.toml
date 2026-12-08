@@ -13,6 +13,7 @@ path = "src/main.rs"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = "4"
+mahoro-cli = { path = "../../crates/mahoro-cli" }
 mahoro-core = { path = "../../crates/mahoro-core" }
 mahoro-crypto = { path = "../../crates/mahoro-crypto" }
 mahoro-rules = { path = "../../crates/mahoro-rules" }

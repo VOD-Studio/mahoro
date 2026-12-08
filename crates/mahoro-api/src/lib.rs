@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tower_http::services::ServeDir;
 
 pub use configs::{ConfigChange, ConfigPatch};
 
@@ -45,6 +46,7 @@ pub trait ConfigRuntime: Send + Sync {
 pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
     logs: broadcast::Sender<LogEvent>,
+    local_socket: bool,
 }
 
 #[derive(Clone)]
@@ -58,6 +60,7 @@ impl Controller {
         Self {
             runtime,
             logs: broadcast::channel(1024).0,
+            local_socket: false,
         }
     }
 
@@ -72,13 +75,19 @@ impl Controller {
         axum::serve(listener, self.router()).await
     }
 
+    #[cfg(unix)]
+    pub async fn serve_unix(mut self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
+        self.local_socket = true;
+        axum::serve(listener, self.router()).await
+    }
+
     pub fn router(self) -> Router {
         let configs = get(configs::get).patch(configs::patch).put(configs::put);
         let proxy = get(proxies::get)
             .put(proxies::select)
             .delete(proxies::unfix);
         let connections = get(streams::connections).delete(streams::close_all);
-        Router::new()
+        let mut router = Router::new()
             .route("/", get(|| async { Json(json!({"hello": "mihomo"})) }))
             .route("/version", get(version))
             .route("/configs", configs.clone())
@@ -109,7 +118,17 @@ impl Controller {
                 "/storage/{key}",
                 get(get_storage).put(put_storage).delete(delete_storage),
             )
-            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate))
+            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate));
+        let ui = &self.runtime.current().raw.external_ui;
+        if !ui.is_empty() {
+            router = router
+                .route(
+                    "/ui",
+                    get(|| async { axum::response::Redirect::temporary("/ui/") }),
+                )
+                .nest_service("/ui/", ServeDir::new(ui));
+        }
+        router
             .fallback(|| async { (StatusCode::NOT_FOUND, "404 page not found\n") })
             .layer(middleware::from_fn_with_state(self.clone(), cors))
             .with_state(self)
@@ -159,7 +178,7 @@ fn is_websocket(headers: &HeaderMap) -> bool {
 
 async fn authenticate(State(state): State<Controller>, request: Request, next: Next) -> Response {
     let cfg = state.runtime.current().raw;
-    if cfg.secret.is_empty() {
+    if state.local_socket || cfg.secret.is_empty() {
         return next.run(request).await;
     }
     let query_token = is_websocket(request.headers())

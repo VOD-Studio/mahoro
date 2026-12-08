@@ -22,13 +22,13 @@ use mahoro_outbound::adapter::{DialContext, ProxyAdapter, ProxyInfo, ProxyType};
 use mahoro_outbound::group::build_proxy_groups;
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
 use mahoro_rules::rule::parser::parse_rule_line;
-use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleWrapper};
+use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
 use crate::cache::CacheStore;
-use crate::config::{RawConfig, StringOrVec};
+use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
@@ -72,7 +72,7 @@ pub struct Tunnel {
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     resolver: Arc<DnsResolver>,
-    dialer: Arc<Dialer>,
+    dialer: RwLock<Arc<Dialer>>,
     stats: Arc<ConnectionManager>,
     cache: Option<Arc<CacheStore>>,
 }
@@ -110,7 +110,7 @@ impl Tunnel {
             rules: RwLock::new(Vec::new()),
             proxies: RwLock::new(proxies),
             resolver,
-            dialer,
+            dialer: RwLock::new(dialer),
             stats,
             cache,
         }
@@ -120,6 +120,29 @@ impl Tunnel {
     pub fn from_raw_config(
         raw: &RawConfig,
         cache: Option<Arc<CacheStore>>,
+    ) -> Result<Arc<Self>, String> {
+        let rules = raw
+            .rules
+            .iter()
+            .map(|line| parse_rule_line(line, None).map_err(|e| format!("rule `{line}`: {e}")))
+            .collect::<Result<_, _>>()?;
+        Self::build(raw, rules, cache, ConnectionManager::new())
+    }
+
+    /// Rebuilds the routing tables while preserving the daemon's active connections and counters.
+    pub fn from_validated_config(
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
+        stats: Arc<ConnectionManager>,
+    ) -> Result<Arc<Self>, String> {
+        Self::build(&config.raw, config.rules.clone(), cache, stats)
+    }
+
+    fn build(
+        raw: &RawConfig,
+        rules: Vec<RuleRef>,
+        cache: Option<Arc<CacheStore>>,
+        stats: Arc<ConnectionManager>,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
 
@@ -186,25 +209,46 @@ impl Tunnel {
             let _ = fakeip_filter.insert(pat);
         }
 
-        let resolver = Arc::new(DnsResolver::new(ResolverConfig {
-            mode: dns_mode,
-            ipv6: raw.ipv6 && raw.dns.ipv6,
+        let fakeip_v6 = (dns_mode == DnsMode::FakeIp && !raw.dns.fake_ip_range6.is_empty())
+            .then(|| FakeIpPool::new(&raw.dns.fake_ip_range6, 1000).map(Arc::new))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let mut dns = ResolverConfig {
+            mode: if raw.dns.enable {
+                dns_mode
+            } else {
+                DnsMode::Normal
+            },
+            ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
             nameservers,
             default_nameservers,
             hosts,
             fakeip_v4,
+            fakeip_v6,
             fakeip_filter,
             ..Default::default()
-        }));
-
-        let dialer = Arc::new(Dialer::new(DialOptions {
-            interface_name: (!raw.interface_name.is_empty()).then(|| raw.interface_name.clone()),
-            routing_mark: u32::try_from(raw.routing_mark).ok().filter(|&m| m != 0),
-            ..Default::default()
-        }));
-
-        let stats = ConnectionManager::new();
-        let tunnel = Self::new(mode, resolver, dialer, stats, cache.clone());
+        };
+        for (pattern, servers) in &raw.dns.nameserver_policy {
+            let servers: Vec<&str> = match servers {
+                StringOrVec::Single(server) => vec![server],
+                StringOrVec::List(servers) => servers
+                    .iter()
+                    .filter_map(|server| match server {
+                        mahoro_common::structure::DynValue::String(server) => Some(server.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            let servers = servers
+                .into_iter()
+                .map(NameServer::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            dns.add_policy(pattern, servers)
+                .map_err(|error| error.to_string())?;
+        }
+        let resolver = Arc::new(DnsResolver::new(dns));
+        let tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
 
         // Parse proxies and proxy-groups
@@ -224,15 +268,41 @@ impl Tunnel {
         build_proxy_groups(&raw.proxy_groups, &mut registry, &saved_selected)?;
         tunnel.update_proxies(registry);
 
-        // Compile rules
-        let mut compiled = Vec::with_capacity(raw.rules.len());
-        for line in &raw.rules {
-            let rule = parse_rule_line(line, None).map_err(|e| format!("rule `{line}`: {e}"))?;
-            compiled.push(Arc::new(RuleWrapper::new(rule)));
-        }
-        tunnel.update_rules(compiled);
-
+        tunnel.update_rules(
+            rules
+                .into_iter()
+                .map(|rule| Arc::new(RuleWrapper::new(rule)))
+                .collect(),
+        );
         Ok(Arc::new(tunnel))
+    }
+
+    fn dialer_for(raw: &RawConfig) -> Arc<Dialer> {
+        let mut options = DialOptions {
+            interface_name: (!raw.interface_name.is_empty()).then(|| raw.interface_name.clone()),
+            routing_mark: u32::try_from(raw.routing_mark).ok().filter(|&m| m != 0),
+            disable_keepalive: raw.disable_keep_alive,
+            ..Default::default()
+        };
+        if raw.keep_alive_idle > 0 {
+            options.keepalive_idle = Duration::from_secs(raw.keep_alive_idle as u64);
+        }
+        if raw.keep_alive_interval > 0 {
+            options.keepalive_interval = Duration::from_secs(raw.keep_alive_interval as u64);
+        }
+        Arc::new(Dialer::new(options).with_tcp_concurrent(raw.tcp_concurrent))
+    }
+
+    /// Applies hot settings without discarding the live rules, proxy selections, or DNS cache.
+    pub fn apply_runtime_settings(&self, raw: &RawConfig) {
+        self.set_mode(raw.mode);
+        self.set_sniffer_enabled(raw.sniffer.enable);
+        self.resolver
+            .set_ipv6(raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6));
+        *self
+            .dialer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Self::dialer_for(raw);
     }
 
     /// Returns the active [`TunnelMode`].
@@ -355,7 +425,12 @@ impl Tunnel {
     /// Builds a [`DialContext`] for outbound adapters and delay tests.
     #[must_use]
     pub fn dial_context(&self) -> DialContext {
-        DialContext::new(Arc::clone(&self.dialer), Arc::clone(&self.resolver))
+        let dialer = self
+            .dialer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        DialContext::new(dialer, Arc::clone(&self.resolver))
     }
 
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].

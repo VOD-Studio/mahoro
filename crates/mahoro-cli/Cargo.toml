@@ -34,3 +34,13 @@ proto-sudoku = ["mahoro-outbound/proto-sudoku"]
 mahoro-tls.workspace = true
 mahoro-core.workspace = true
 mahoro-outbound.workspace = true
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+mahoro-api = { path = "../mahoro-api" }
+mahoro-common.workspace = true
+mahoro-crypto.workspace = true
+mahoro-inbound = { path = "../mahoro-inbound" }
+mahoro-net.workspace = true
+mahoro-rules.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }

@@ -54,16 +54,31 @@ impl Default for DialOptions {
 }
 
 /// Async outbound TCP/UDP dialer.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Dialer {
     default_options: DialOptions,
+    tcp_concurrent: bool,
+}
+
+impl Default for Dialer {
+    fn default() -> Self {
+        Self::new(DialOptions::default())
+    }
 }
 
 impl Dialer {
     /// Creates a [`Dialer`] with custom default [`DialOptions`].
     #[must_use]
     pub fn new(default_options: DialOptions) -> Self {
-        Self { default_options }
+        Self {
+            default_options,
+            tcp_concurrent: true,
+        }
+    }
+
+    pub fn with_tcp_concurrent(mut self, enabled: bool) -> Self {
+        self.tcp_concurrent = enabled;
+        self
     }
 
     /// Returns the dialer's default options.
@@ -98,6 +113,17 @@ impl Dialer {
         }
         if addrs.len() == 1 {
             return dial_tcp_addr(addrs[0], opts).await;
+        }
+
+        if !self.tcp_concurrent {
+            let mut error = io::Error::new(io::ErrorKind::NotConnected, "all dial attempts failed");
+            for &addr in addrs {
+                match dial_tcp_addr(addr, opts).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(err) => error = err,
+                }
+            }
+            return Err(error);
         }
 
         let mut set: JoinSet<io::Result<TcpStream>> = JoinSet::new();
