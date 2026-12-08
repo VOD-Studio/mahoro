@@ -13,17 +13,17 @@ use mahoro_tls::client::TlsClientOptions;
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::io::AsyncReadExt;
 
-use crate::quic_socket::{QuicTarget, retry_connection};
+use crate::quic_socket::{TlsUpstream, retry_connection};
 use crate::resolver::DnsError;
 
 #[derive(Debug, Default)]
-pub(crate) struct DoqPool(Mutex<HashMap<QuicTarget, Arc<DoqClient>>>);
+pub(crate) struct DoqPool(Mutex<HashMap<TlsUpstream, Arc<DoqClient>>>);
 
 impl DoqPool {
     /// Opens a connection only on a cache miss, then multiplexes queries on distinct streams.
     pub async fn exchange<F>(
         &self,
-        target: QuicTarget,
+        target: TlsUpstream,
         tls: &TlsClientOptions,
         timeout: Duration,
         query: &[u8],
@@ -68,7 +68,7 @@ impl Drop for DoqSession {
 }
 
 impl DoqClient {
-    fn new(target: &QuicTarget, tls: &TlsClientOptions) -> Result<Self, DnsError> {
+    fn new(target: &TlsUpstream, tls: &TlsClientOptions) -> Result<Self, DnsError> {
         let mut transport = quinn::TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(0u8.into())

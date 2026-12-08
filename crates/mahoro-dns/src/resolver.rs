@@ -18,9 +18,6 @@ use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, Respo
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, StatusCode, body::Bytes, header};
-use hyper_util::rt::TokioIo;
 use ipnet::IpNet;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
@@ -32,13 +29,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
+use crate::doh::DohTcpPool;
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
-use crate::quic_socket::{QuicSecurity, QuicTarget, direct_endpoint, routed_endpoint};
+use crate::quic_socket::{QuicSecurity, TlsUpstream, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
 use crate::upstream::{DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use crate::wire_cache::WireCache;
@@ -468,6 +466,7 @@ impl DnsResolver {
             prefer_h3: config.prefer_h3,
             doq: DoqPool::default(),
             doh3: Doh3Pool::default(),
+            doh_tcp: DohTcpPool::default(),
             cache: Arc::new(WireCache::new(
                 config.cache_max_size,
                 config.cache_algorithm,
@@ -1359,6 +1358,7 @@ struct BootstrapResolver {
     cache: Arc<WireCache>,
     doq: DoqPool,
     doh3: Doh3Pool,
+    doh_tcp: DohTcpPool,
 }
 
 #[derive(Clone)]
@@ -1480,16 +1480,7 @@ async fn exchange_upstream_at(
             if options.bootstrap.prefer_h3 {
                 return exchange_preferred_doh(server, &upstream, options, query).await;
             }
-            let path = server.path.as_deref().unwrap_or("/dns-query");
-            exchange_doh(
-                &upstream,
-                path,
-                query,
-                timeout,
-                &options.tls,
-                &server.quic_security,
-            )
-            .await
+            exchange_doh(server, &upstream, options, query).await
         }
         NameServerProtocol::Quic | NameServerProtocol::Http3 => {
             exchange_quic_dns(server, query, options, || {
@@ -1512,7 +1503,7 @@ async fn exchange_quic_dns<F>(
 where
     F: Future<Output = Result<SocketAddr, DnsError>> + Send,
 {
-    let target = quic_target(server);
+    let target = tls_upstream(server);
     let open = || async { open_quic_dns(server, options, resolve().await?).await };
     if server.protocol == NameServerProtocol::Http3 {
         let path = server.path.as_deref().unwrap_or("/dns-query");
@@ -1530,8 +1521,8 @@ where
         .await
 }
 
-fn quic_target(server: &NameServer) -> QuicTarget {
-    QuicTarget {
+fn tls_upstream(server: &NameServer) -> TlsUpstream {
+    TlsUpstream {
         host: server.host.clone(),
         port: server.port,
         security: server.quic_security.clone(),
@@ -1572,22 +1563,14 @@ async fn exchange_preferred_doh(
     let client = options
         .bootstrap
         .doh3
-        .client(quic_target(server), &options.tls, true)?;
+        .client(tls_upstream(server), &options.tls, true)?;
     let open = || open_quic_dns(server, options, addr);
     let exchange = async {
         let probe = probe_doh_tls(upstream, &options.tls, &server.quic_security);
         if client.prefer_http3(&open, probe).await {
             client.exchange(timeout, path, query, open).await
         } else {
-            exchange_doh(
-                upstream,
-                path,
-                query,
-                timeout,
-                &options.tls,
-                &server.quic_security,
-            )
-            .await
+            exchange_doh(server, upstream, options, query).await
         }
     };
     let response = tokio::time::timeout(timeout, exchange)
@@ -1695,71 +1678,24 @@ async fn exchange_dot(
 }
 
 async fn exchange_doh(
+    server: &NameServer,
     upstream: &UpstreamDial<'_>,
-    path: &str,
+    options: &UpstreamOptions,
     query: &[u8],
-    timeout: Duration,
-    base_tls_opts: &TlsClientOptions,
-    security: &QuicSecurity,
 ) -> Result<Message, DnsError> {
-    let mut tls_opts = base_tls_opts.clone();
-    tls_opts.alpn = vec!["http/1.1".to_string()];
-    tls_opts.skip_cert_verify |= security.skip_cert_verify;
-    let config = TlsClient::rustls_config(&tls_opts, security.certificate_name.as_deref())
-        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
-    let tls_client = TlsClient::from_rustls_config(config, tls_opts.server_name);
-    let host = upstream.host;
-    let authority = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    let host_header = if upstream.port == 443 {
-        authority
-    } else {
-        format!("{authority}:{}", upstream.port)
-    };
-    let request = Request::post(path)
-        .header(header::HOST, host_header)
-        .header(header::CONTENT_TYPE, "application/dns-message")
-        .header(header::ACCEPT, "application/dns-message")
-        .header(header::CONNECTION, "close")
-        .body(Full::new(Bytes::copy_from_slice(query)))
-        .map_err(|error| DnsError::Proto(error.to_string()))?;
-
-    let fut = async {
-        let tcp = upstream.connect().await?;
-        let tls = tls_client
-            .connect(tcp, host)
-            .await
-            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .map_err(|error| DnsError::Proto(error.to_string()))?;
-        let mut connection_task = JoinSet::new();
-        connection_task.spawn(connection);
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|error| DnsError::Proto(error.to_string()))?;
-        if response.status() != StatusCode::OK {
-            return Err(DnsError::ResolveFailed(format!(
-                "DoH server returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-
-        let body = Limited::new(response.into_body(), usize::from(u16::MAX))
-            .collect()
-            .await
-            .map_err(|error| DnsError::Proto(error.to_string()))?
-            .to_bytes();
-        Message::from_bytes(&body).map_err(|e| DnsError::Proto(e.to_string()))
-    };
-
-    tokio::time::timeout(timeout, fut).await.map_err(|_| {
-        DnsError::ResolveFailed(format!("DoH DNS query to {} timed out", upstream.label()))
-    })?
+    let path = server.path.as_deref().unwrap_or("/dns-query");
+    options
+        .bootstrap
+        .doh_tcp
+        .exchange(
+            tls_upstream(server),
+            &options.tls,
+            options.timeout,
+            path,
+            query,
+            || upstream.connect(),
+        )
+        .await
 }
 
 async fn exchange_udp(
@@ -2155,7 +2091,7 @@ mod tests {
             }
         });
 
-        // 2. Mock DoH server (RFC 8484 POST /dns-query)
+        // 2. Mock DoH server (RFC 8484 GET /dns-query)
         let doh_cfg = mahoro_tls::ca::build_server_config(
             cert_pem.as_bytes(),
             key_pem.as_bytes(),
@@ -2181,23 +2117,16 @@ mod tests {
                             break pos;
                         }
                     };
-                    let head_str = std::str::from_utf8(&req_buf[..header_end]).unwrap();
-                    let content_len: usize = head_str
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())
-                                .flatten()
-                        })
-                        .unwrap();
-                    let body_start = header_end + 4;
-                    while total < body_start + content_len {
-                        let n = tls.read(&mut req_buf[total..]).await.unwrap();
-                        total += n;
-                    }
-                    let req = Message::from_bytes(&req_buf[body_start..body_start + content_len])
-                        .unwrap();
+                    let headers = std::str::from_utf8(&req_buf[..header_end]).unwrap();
+                    let target = headers.split_ascii_whitespace().nth(1).unwrap();
+                    let encoded = target.strip_prefix("/dns-query?dns=").unwrap();
+                    let wire = base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        encoded,
+                    )
+                    .unwrap();
+                    let req = Message::from_bytes(&wire).unwrap();
+                    assert_eq!(req.metadata.id, 0);
                     let q = req.queries[0].clone();
                     let mut resp = Message::response(req.metadata.id, OpCode::Query);
                     resp.metadata.message_type = MessageType::Response;

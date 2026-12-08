@@ -7,23 +7,22 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use h3::client::SendRequest;
 use h3::error::StreamError;
 use h3_quinn::OpenStreams;
 use hickory_proto::op::Message;
-use hickory_proto::serialize::binary::BinDecodable;
 use hyper::body::{Buf, Bytes};
 use hyper::{Request, StatusCode, Uri, Version, header};
 use mahoro_tls::client::TlsClientOptions;
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::task::JoinSet;
 
-use crate::quic_socket::{QuicTarget, retry_connection};
+use crate::doh::{DNS_MEDIA_TYPE, decode_doh_response, query_uri};
+use crate::quic_socket::{TlsUpstream, retry_connection};
 use crate::resolver::DnsError;
 
 #[derive(Default)]
-pub(crate) struct Doh3Pool(Mutex<HashMap<(QuicTarget, bool), Arc<Doh3Client>>>);
+pub(crate) struct Doh3Pool(Mutex<HashMap<(TlsUpstream, bool), Arc<Doh3Client>>>);
 
 impl fmt::Debug for Doh3Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,7 +33,7 @@ impl fmt::Debug for Doh3Pool {
 impl Doh3Pool {
     pub fn client(
         &self,
-        target: QuicTarget,
+        target: TlsUpstream,
         tls: &TlsClientOptions,
         prefer_h3: bool,
     ) -> Result<Arc<Doh3Client>, DnsError> {
@@ -49,34 +48,11 @@ impl Doh3Pool {
     }
 }
 
-fn query_uri(target: &QuicTarget, path: &str, query: &[u8]) -> Result<(Uri, u16), DnsError> {
-    if !(12..=usize::from(u16::MAX)).contains(&query.len()) {
-        return Err(doh3_error("invalid query size"));
-    }
-    let mut wire = query.to_vec();
-    let id = u16::from_be_bytes([wire[0], wire[1]]);
-    wire[..2].fill(0);
-    let encoded = URL_SAFE_NO_PAD.encode(wire);
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
-    let authority = if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(authority)
-        .path_and_query(format!("{path}?dns={encoded}"))
-        .build()
-        .map_err(doh3_error)?;
-    Ok((uri, id))
-}
-
 pub(crate) struct Doh3Client {
     config: ClientConfig,
     server_name: String,
     session: tokio::sync::Mutex<Option<Doh3Session>>,
-    target: QuicTarget,
+    target: TlsUpstream,
     prefer_h3: tokio::sync::Mutex<Option<bool>>,
 }
 
@@ -94,7 +70,7 @@ impl Drop for Doh3Session {
 }
 
 impl Doh3Client {
-    fn new(target: &QuicTarget, tls: &TlsClientOptions) -> Result<Self, DnsError> {
+    fn new(target: &TlsUpstream, tls: &TlsClientOptions) -> Result<Self, DnsError> {
         Ok(Self {
             config: target.client_config("h3", tls, quinn::TransportConfig::default())?,
             server_name: target.server_name(tls).to_owned(),
@@ -241,7 +217,7 @@ async fn send_request(
 ) -> Result<Message, ExchangeError> {
     let request = Request::get(uri)
         .version(Version::HTTP_3)
-        .header(header::ACCEPT, "application/dns-message")
+        .header(header::ACCEPT, DNS_MEDIA_TYPE)
         .body(())
         .map_err(doh3_error)?;
     let mut stream = sender
@@ -287,11 +263,7 @@ async fn send_request(
     if declared_size.is_some_and(|size| size != wire.len()) {
         return Err(doh3_error("response body does not match Content-Length").into());
     }
-    let answer = Message::from_bytes(&wire).map_err(doh3_error)?;
-    if answer.metadata.id != 0 {
-        return Err(doh3_error("unmatched DNS transaction ID").into());
-    }
-    Ok(answer)
+    Ok(decode_doh_response(&wire)?)
 }
 
 fn doh3_error(error: impl Display) -> DnsError {

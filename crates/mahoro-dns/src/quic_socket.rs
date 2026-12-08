@@ -37,7 +37,7 @@ pub(crate) fn retry_connection(error: ConnectionError) -> bool {
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub(crate) struct QuicTarget {
+pub(crate) struct TlsUpstream {
     pub host: String,
     pub port: u16,
     pub security: QuicSecurity,
@@ -50,7 +50,7 @@ pub(crate) struct QuicSecurity {
     pub certificate_name: Option<String>,
 }
 
-impl QuicTarget {
+impl TlsUpstream {
     pub fn client_config(
         &self,
         alpn: &str,

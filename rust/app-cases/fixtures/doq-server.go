@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"os"
 	"strings"
@@ -148,6 +149,24 @@ func serveHTTP3(cert tls.Certificate, listen string) {
 	panic(server.Serve(socket))
 }
 
+func serveHTTP2(cert tls.Certificate, listen string) {
+	socket, err := net.Listen("tcp", listen)
+	if err != nil {
+		panic(err)
+	}
+	defer socket.Close()
+	var protocols http.Protocols
+	protocols.SetHTTP2(true)
+	server := http.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		Handler:   http.HandlerFunc(answerHTTP),
+		Protocols: &protocols,
+		ErrorLog:  stdlog.New(io.Discard, "", 0),
+	}
+	emit(map[string]any{"event": "ready", "port": socket.Addr().(*net.TCPAddr).Port})
+	panic(server.ServeTLS(socket, "", ""))
+}
+
 func serve(conn *quic.Conn, connection int) {
 	tls := conn.ConnectionState().TLS
 	emit(map[string]any{"event": "connection", "connection": connection, "sni": tls.ServerName})
@@ -171,6 +190,10 @@ func main() {
 	}
 	if len(os.Args) == 5 && os.Args[4] == "h3" {
 		serveHTTP3(cert, os.Args[3])
+		return
+	}
+	if len(os.Args) == 5 && os.Args[4] == "h2" {
+		serveHTTP2(cert, os.Args[3])
 		return
 	}
 	tlsConfig := &tls.Config{
