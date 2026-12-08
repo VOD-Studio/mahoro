@@ -4,9 +4,9 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: Phase 0 done（Repo + 13-crate Workspace + `reference/mihomo` + 20/20 CLI replay + `rust/app` Front Door + 6/6 primary-source research reports）；0 / 187 units ported，下一步进入 **Phase 1 / Wave 1A**（`component/wildcard/`）。
+- **Status Summary**: Phase 0 done；Phase 1 Batch 1（Wave 1A–1B）完成 **6 / 187 units**（`wildcard`、`murmur3`、`cidr`、`trie`、`age`、`generator`），`rust/app` Front Door 回退率降至 **70.0% (14/20)**；下一步进入 **Phase 1 Batch 2（Wave 1C：`rules/provider` MRS 编解码 + `convert-ruleset` 接管、`component/mmdb`、`component/geodata`）**。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
-- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 100.0%）
+- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 70.0%）
 
 ## ADR Index
 
@@ -76,7 +76,7 @@
 | 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | open |
 | 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | open |
-| 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | open |
+| 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | done (uuid/ss/reality/wg wired, fallback 70%; ech/vless/sudoku deferred) |
 | 9 | `component/geodata/` | 448 | 26 | 27 (14) | cgo-unit + wire | open |
 | 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | open |
 | 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | open |
