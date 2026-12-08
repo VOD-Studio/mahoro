@@ -31,6 +31,8 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+mod service_ports;
+
 #[derive(Clone, Copy)]
 enum Inbound {
     Http,
@@ -323,8 +325,19 @@ impl TunnelBinding {
             split_tunnel_address(&self.address).ok_or(io::ErrorKind::InvalidInput)?;
         let port = if port.is_empty() {
             0
+        } else if let Ok(number) = port.parse::<i64>() {
+            u16::try_from(number).map_err(|_| io::ErrorKind::InvalidInput)?
         } else {
-            port.parse().map_err(|_| io::ErrorKind::InvalidInput)?
+            service_ports::lookup(self.transport, port).ok_or_else(|| {
+                let network = match self.transport {
+                    ListenerTransport::Tcp => "tcp",
+                    ListenerTransport::Udp => "udp",
+                };
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("listen {network}: lookup {network}/{port}: unknown port"),
+                )
+            })?
         };
         let address = match host {
             "" | "0.0.0.0" => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),

@@ -167,6 +167,88 @@ tunnels:
     print(f"{binary}: tunnel parsing, TCP/UDP routing, controller metadata, reload and bind recovery passed")
 
 
+def service_ports():
+    system = Path("/etc/services")
+    if not system.exists():
+        return []
+    entries = {}
+    for line in system.read_text(errors="replace").splitlines():
+        fields = line.partition("#")[0].split()
+        if len(fields) >= 2:
+            name, value, *aliases = fields
+            port, _, network = value.partition("/")
+            if network in ("tcp", "udp") and port.isdecimal():
+                for alias in (name, *aliases):
+                    entries[alias, network] = int(port)
+    available = {}
+    for name in ("http-alt", "sip", "x11", "memcache", "raid-am", "terminaldb", "whosockami"):
+        tcp, udp = (entries.get((name, network)) for network in ("tcp", "udp"))
+        if tcp is None or udp is None or (tcp == udp) in available:
+            continue
+        try:
+            with socket.create_server((LOOPBACK, tcp)):
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                    probe.bind((LOOPBACK, udp))
+        except OSError:
+            continue
+        available[tcp == udp] = (name, tcp, udp)
+    assert available, "no available TCP and UDP service port from /etc/services"
+    return list(available.values())
+
+
+def exercise_services(binary, service, tcp, udp, env=None):
+    name, tcp_port, udp_port = service
+    ctl, mixed, control = free_ports(3)
+    tcp_target = tcp[0].server_address[1]
+    udp_target = udp[0].server_address[1]
+    base = f"""
+mixed-port: {mixed}
+log-level: warning
+find-process-mode: off
+rules: ["MATCH,DIRECT"]
+tunnels:
+  - "tcp,{LOOPBACK}:{control},{LOOPBACK}:{tcp_target}"
+"""
+    config = base + f"""
+  - "tcp,localhost:{name.upper()},{LOOPBACK}:{tcp_target}"
+  - network: [udp]
+    address: "{LOOPBACK}:{name}"
+    target: "{LOOPBACK}:{udp_target}"
+"""
+    with daemon(binary, config, ctl, mixed, env=env) as home:
+        check_config(binary, home, config, env=env)
+        invalid = config + f"""
+listeners:
+  - {{name: Named, type: tunnel, listen: {LOOPBACK}, port: {name},
+      network: [tcp], target: "{LOOPBACK}:{tcp_target}"}}
+"""
+        check_config(binary, home, invalid, f"invalid range: {name}", env=env)
+        with socket.create_connection((LOOPBACK, tcp_port), timeout=3) as stream:
+            tcp_echo(stream, b"A", b"TCP service")
+            assert connection(ctl, stream, "tcp")["metadata"]["inboundPort"] == str(tcp_port)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(3)
+                udp_echo(datagram, udp_port, b"A", b"UDP service")
+                assert connection(ctl, datagram, "udp")["metadata"]["inboundPort"] == str(udp_port)
+
+            removed = request(ctl, "PUT", "/configs", {"payload": base})
+            assert removed[0] == 204, removed
+            closed(tcp_port)
+            tcp_echo(stream, b"A", b"established service connection")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind((LOOPBACK, udp_port))
+
+        changed = config.replace(
+            f"localhost:{name.upper()},{LOOPBACK}:{tcp_target}",
+            f"localhost:{name},{LOOPBACK}:{tcp[1].server_address[1]}",
+        )
+        reloaded = request(ctl, "PUT", "/configs", {"payload": changed})
+        assert reloaded[0] == 204, reloaded
+        with socket.create_connection((LOOPBACK, tcp_port), timeout=3) as stream:
+            tcp_echo(stream, b"B", b"reloaded TCP service")
+    print(f"{binary}: {name} TCP/{tcp_port} and UDP/{udp_port} service listeners and reload passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -180,12 +262,21 @@ def main():
             for peer, tag in zip(peers, (b"A", b"B")):
                 peer.tag = tag
                 stack.enter_context(serving(peer))
+        services = service_ports()
         exercise(args.original, tcp, udp)
+        for service in services:
+            exercise_services(args.original, service, tcp, udp)
         exercise(args.build, tcp, udp)
+        for service in services:
+            exercise_services(args.build, service, tcp, udp)
         if args.front_door:
             directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tunnel-"))
             fallback = Path(directory, "fallback.jsonl")
             exercise(args.front_door, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+            for service in services:
+                exercise_services(
+                    args.front_door, service, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+                )
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
