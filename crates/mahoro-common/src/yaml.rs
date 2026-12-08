@@ -10,6 +10,8 @@
 use serde::de::DeserializeOwned;
 use serde_saphyr::{DuplicateKeyPolicy, Error, MergeKeyPolicy, Options};
 
+pub use serde_saphyr::to_string;
+
 /// Builds the default mihomo-compatible [`serde_saphyr::Options`].
 #[must_use]
 pub fn mihomo_yaml_options() -> Options {

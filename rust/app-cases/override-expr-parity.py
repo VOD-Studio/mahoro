@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Exercise provider override expressions through live configuration, reloads and routing."""
+
+import argparse
+import json
+from pathlib import Path
+import runpy
+import socketserver
+
+subscriptions = runpy.run_path(str(Path(__file__).with_name("proxy-subscription-parity.py")))
+SocksRelay = subscriptions["SocksRelay"]
+compare = subscriptions["compare"]
+daemon = subscriptions["daemon"]
+free_ports = subscriptions["free_ports"]
+provider_state = subscriptions["provider_state"]
+request = subscriptions["request"]
+route_through = subscriptions["route_through"]
+serving = subscriptions["serving"]
+wait_until = subscriptions["wait_until"]
+LOOPBACK = subscriptions["LOOPBACK"]
+
+
+def overrides(binary):
+    ctl, mixed, destination = free_ports(3)
+    cases = {}
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks:
+        def feed(name, offset):
+            return json.dumps({
+                "proxies": [{
+                    "name": name,
+                    "type": "socks5",
+                    "server": LOOPBACK,
+                    "port": 1,
+                    "routes": [{"name": "next", "active": True, "port": socks},
+                               {"name": "old", "active": False, "port": 1}],
+                    "offset": offset,
+                }],
+            }).encode()
+
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  nodes:
+    type: file
+    path: providers/nodes.json
+    filter: "^base"
+    override:
+      udp: true
+      additional-prefix: "provider-"
+      additional-suffix: "-node"
+      proxy-name:
+        - {{pattern: "^base", target: "edge"}}
+      override-expr:
+        - '.name |= (upcase | sub("-", "_"))'
+        - '(.routes[] | select(.active) | .name) |= upcase'
+        - '.port = ((.routes[] | select(.active) | .port))'
+        - '.port += .offset'
+        - '.udp = false'
+        - 'del(.routes, .offset)'
+      # Overrides apply only to members selected by the original names.
+proxy-groups:
+  - {{name: choose, type: select, use: [nodes]}}
+rules: ["MATCH,choose"]
+"""
+        initial = "PROVIDER_EDGE_V1_NODE"
+        changed = "PROVIDER_EDGE_V2_NODE"
+        with daemon(binary, config, ctl, mixed, {"providers/nodes.json": feed("base-v1", 0)}) as home:
+            provider = "/providers/proxies/nodes"
+            path = home / "providers" / "nodes.json"
+            cases["structured override and expression order"] = provider_state(ctl, "nodes", [initial])
+            assert not cases["structured override and expression order"][2]["proxies"][0]["udp"]
+            cases["first overridden node dials the chosen port"] = route_through(ctl, mixed, destination, "choose", initial, "nodes")
+
+            path.write_bytes(feed("base-v2", 0))
+            cases["manual expression refresh"] = request(ctl, "PUT", provider)
+            assert cases["manual expression refresh"][0] == 204
+            cases["refreshed name and flags"] = provider_state(ctl, "nodes", [changed])
+            cases["updated node dials the chosen port"] = route_through(ctl, mixed, destination, "choose", changed, "nodes")
+
+            path.write_bytes(feed("base-invalid", [1]))
+            cases["evaluation error with index and expression"] = request(ctl, "PUT", provider)
+            assert cases["evaluation error with index and expression"][0] == 503
+            cases["last valid snapshot survives evaluation error"] = provider_state(ctl, "nodes", [changed])
+            path.write_bytes(feed("base-v2", 0))
+
+            invalid_syntax = config.replace("'.udp = false'", "'.udp ='")
+            cases["syntax error on reload"] = request(ctl, "PUT", "/configs", body={"payload": invalid_syntax})
+            assert cases["syntax error on reload"][0] == 400
+            cases["failed configuration reload preserves route"] = route_through(ctl, mixed, destination, "choose", changed, "nodes")
+    return cases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    args = parser.parse_args()
+    return bool(compare("provider expressions", overrides(args.original), overrides(args.build), "Overrides"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

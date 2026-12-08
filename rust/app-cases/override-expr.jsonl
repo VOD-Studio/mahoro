@@ -1,0 +1,112 @@
+{"expressions":[".udp = true",".skip-cert-verify = false",".plugin-opts.mode = \"tls\"",".ports[1] = 8443",".slots[2].enabled = true",".weights[] += 1",".\"quoted.field\" = \"quoted\"",".tags += [\"edge\"]",".missing = .missing // \"fallback\"",".existing = .existing // \"ignored\""],"input":{"existing":"keep","name":"node","ports":[80,443],"tags":["base"],"weights":{"a":1,"b":2}},"output":{"existing":"keep","missing":"fallback","name":"node","plugin-opts":{"mode":"tls"},"ports":[80,8443],"quoted.field":"quoted","skip-cert-verify":false,"slots":[null,null,{"enabled":true}],"tags":["base","edge"],"udp":true,"weights":{"a":2,"b":3}}}
+{"expressions":[".name |= sub(\"^HK-(.*)$\"; \"Hong Kong $1\")",".name = \"[Provider] \" + .name",".score *= 2",".labels[] |= upcase",".enabled = (.score \u003e= 6 and has(\"name\"))","(select(.score \u003e 5) | .tier) = \"fast\" | (select(.score \u003c= 5) | .tier) = \"slow\""],"input":{"labels":["edge","premium"],"name":"HK-01","score":3},"output":{"enabled":true,"labels":["EDGE","PREMIUM"],"name":"[Provider] Hong Kong 01","score":6,"tier":"fast"}}
+{"expressions":[".options *= {\"tls\": {\"enabled\": true}, \"retries\": 3}",".ports -= [80, 8080]","del(.password, .obsolete)","del(.servers[].secret)"],"input":{"obsolete":true,"options":{"tls":{"sni":"example.com"}},"password":"secret","ports":[80,443,8080],"servers":[{"host":"a","secret":"x"},{"host":"b","secret":"y"}]},"output":{"options":{"retries":3,"tls":{"enabled":true,"sni":"example.com"}},"ports":[443],"servers":[{"host":"a"},{"host":"b"}]}}
+{"expressions":["del(.values[0], .values[2])"],"input":{"values":[0,1,2,3]},"output":{"values":[1,3]}}
+{"expressions":[".udp = false"],"input":{"name":"node"},"output":{"name":"node","udp":false}}
+{"expressions":[".quoted = .[\"key.with.dot\"]",".quoted-again = .\"key.with.dot\"",".last = .items[-1]",".csv |= split(\",\") | .csv |= join(\"-\")",".number |= tonumber",".name-length = .name | .name-length |= length",".option-keys = .options | .option-keys |= keys",".fallback = false // \"default\"",".calculated = (5 + 3) * 2",". = . * {\"root-merged\": true}"],"input":{"csv":"a,b,c","items":["first","last"],"key.with.dot":"quoted","name":"edge-01","number":"42","options":{"a":1,"b":2}},"output":{"calculated":16,"csv":"a-b-c","fallback":"default","items":["first","last"],"key.with.dot":"quoted","last":"last","name":"edge-01","name-length":7,"number":42,"option-keys":["a","b"],"options":{"a":1,"b":2},"quoted":"quoted","quoted-again":"quoted","root-merged":true}}
+{"expressions":[".value = -4"],"input":{"value":4},"output":{"value":-4}}
+{"expressions":[".value |= not"],"input":{"value":true},"output":{"value":false}}
+{"expressions":[".value -= 2"],"input":{"value":5},"output":{"value":3}}
+{"expressions":[".value = .value / 2"],"input":{"value":5},"output":{"value":2.5}}
+{"expressions":[".value = .value / \",\""],"input":{"value":"a,b"},"output":{"value":["a","b"]}}
+{"expressions":[".value = .value / \",\""],"input":{"value":""},"output":{"value":[]}}
+{"expressions":[".value = (.value | split(\",\")) // \"fallback\""],"input":{"value":null},"output":{"value":"fallback"}}
+{"expressions":[".value = .value % 2"],"input":{"value":5},"output":{"value":1}}
+{"expressions":[".value = .value % 2"],"input":{"value":5.5},"output":{"value":1.5}}
+{"expressions":[".value *= 2"],"input":{"value":"ab"},"output":{"value":"abab"}}
+{"expressions":[".value = 2 * .value"],"input":{"value":"ab"},"output":{"value":"abab"}}
+{"expressions":[".value = .value * null"],"input":{"value":[1]},"output":{"value":[1]}}
+{"expressions":[".value = .value * [2]"],"input":{"value":[1]},"output":{"value":[2]}}
+{"expressions":[".value |= sub(\"-\", \"_\")"],"input":{"value":"a-b-c"},"output":{"value":"a_b_c"}}
+{"expressions":[".value |= test(\"^edge-\")"],"input":{"value":"edge-01"},"output":{"value":true}}
+{"expressions":[".value |= contains(\"ge-\")"],"input":{"value":"edge-01"},"output":{"value":true}}
+{"expressions":[".value |= contains([2])"],"input":{"value":[1,2]},"output":{"value":true}}
+{"expressions":[".value |= contains(2)"],"input":{"value":2},"output":{"value":true}}
+{"expressions":[".value = .value + 443"],"input":{"value":"port-"},"output":{"value":"port-443"}}
+{"expressions":[".value = .value + 2"],"input":{"value":[1]},"output":{"value":[1,2]}}
+{"expressions":[".value = .value - 2"],"input":{"value":null},"output":{"value":2}}
+{"expressions":[".value += {\"b\": 2, \"nested\": {\"right\": true}}"],"input":{"value":{"a":1,"nested":{"left":true}}},"output":{"value":{"a":1,"b":2,"nested":{"right":true}}}}
+{"expressions":[".value = .value != 1"],"input":{"value":2},"output":{"value":true}}
+{"expressions":[".value = .value == 1.0"],"input":{"value":1},"output":{"value":false}}
+{"expressions":[".value = .value == \"1\""],"input":{"value":1},"output":{"value":true}}
+{"expressions":[".value = .value == \"true\""],"input":{"value":true},"output":{"value":true}}
+{"expressions":[".value = .value \u003c 2"],"input":{"value":1},"output":{"value":true}}
+{"expressions":[".value = (.value or true)"],"input":{"value":false},"output":{"value":true}}
+{"expressions":[".value |= trim | .value |= downcase"],"input":{"value":"  EDGE  "},"output":{"value":"edge"}}
+{"expressions":[".value |= sub(\"-\", \"_\")"],"input":{"value":"a-b"},"output":{"value":"a_b"}}
+{"expressions":[".value |= tostring"],"input":{"value":[1,2]},"output":{"value":"- 1\n- 2"}}
+{"expressions":[".value |= tostring"],"input":{"value":{"a":1}},"output":{"value":"a: 1"}}
+{"expressions":[".value |= type"],"input":{"value":[1]},"output":{"value":"!!seq"}}
+{"expressions":[".value |= type"],"input":{"value":{"a":1}},"output":{"value":"!!map"}}
+{"expressions":[".value |= keys"],"input":{"value":["a","b"]},"output":{"value":[0,1]}}
+{"expressions":[".value |= has(0)"],"input":{"value":["a"]},"output":{"value":true}}
+{"expressions":[".value |= has(-1)"],"input":{"value":["a"]},"output":{"value":true}}
+{"expressions":[".value |= contains(1.0)"],"input":{"value":1},"output":{"value":false}}
+{"expressions":[".value |= test(\"edge\", \"g\")"],"input":{"value":"edge-edge"},"output":{"value":true}}
+{"expressions":[".value = ~ // \"fallback\""],"input":{"value":null},"output":{"value":"fallback"}}
+{"expressions":[".infinite = .one / .zero",".not-a-number = .zero / .zero",".float-modulo = .float % .zero"],"input":{"float":1.5,"one":1,"zero":0},"output":{"float":1.5,"float-modulo":{"$float":"NaN"},"infinite":{"$float":"+Inf"},"not-a-number":{"$float":"NaN"},"one":1,"zero":0}}
+{"expressions":[".name = (.name | trim | upcase)","(select(.score \u003e 5) | .tier) = \"fast\"","(select(.score \u003c 0) | .ignored) = true","(.servers[] | select(.enabled) | .name) |= upcase"],"input":{"name":" edge ","score":8,"servers":[{"enabled":true,"name":"first"},{"enabled":false,"name":"second"}]},"output":{"name":"EDGE","score":8,"servers":[{"enabled":true,"name":"FIRST"},{"enabled":false,"name":"second"}],"tier":"fast"}}
+{"expressions":["(select(.score \u003e 5) | .tier) = \"fast\" | (select(.score \u003c= 5) | .tier) = \"slow\""],"input":{"score":3},"output":{"score":3,"tier":"slow"}}
+{"expressions":[".result = .value.missing"],"input":{"value":"text"},"output":{"result":null,"value":"text"}}
+{"expressions":[".result = .value.missing // \"fallback\""],"input":{"value":"text"},"output":{"result":"fallback","value":"text"}}
+{"expressions":[".result = (.value | contains([{\"a\": 1}]))"],"input":{"value":[{"a":1,"b":2}]},"output":{"result":true,"value":[{"a":1,"b":2}]}}
+{"expressions":[".result = (.value | contains({\"a\": {\"b\": 1}}))"],"input":{"value":{"a":{"b":1,"c":2}}},"output":{"result":true,"value":{"a":{"b":1,"c":2}}}}
+{"expressions":[".result = (.value | type)"],"input":{"value":1.0},"output":{"result":"!!float","value":1.0}}
+{"expressions":[".result = (.value | length)"],"input":{"value":1234},"output":{"result":4,"value":1234}}
+{"expressions":[".result = (.value | length)"],"input":{"value":false},"output":{"result":5,"value":false}}
+{"expressions":[".result = (.value | length)"],"input":{"value":null},"output":{"result":0,"value":null}}
+{"expressions":[".result = (.value | length)"],"input":{"value":[1,2]},"output":{"result":2,"value":[1,2]}}
+{"expressions":[".result = (.value | length)"],"input":{"value":{"a":1,"b":2}},"output":{"result":2,"value":{"a":1,"b":2}}}
+{"expressions":[".result = (.value | length)"],"input":{"value":"a界"},"output":{"result":4,"value":"a界"}}
+{"expressions":[".result = (.value | join(\"-\"))"],"input":{"value":["a",null,[1],{"a":1},2]},"output":{"result":"a----2","value":["a",null,[1],{"a":1},2]}}
+{"expressions":[".result = (.value | has(0.5))"],"input":{"value":["a"]},"output":{"result":false,"value":["a"]}}
+{"expressions":[".result = (.value | tonumber)"],"input":{"value":"010"},"output":{"result":10,"value":"010"}}
+{"expressions":[".result = (.value | tonumber)"],"input":{"value":"0o10"},"output":{"result":8,"value":"0o10"}}
+{"expressions":[".result = (.value | tonumber)"],"input":{"value":"0x10"},"output":{"result":16,"value":"0x10"}}
+{"expressions":[".result = (.value | tonumber)"],"input":{"value":"1.5"},"output":{"result":1.5,"value":"1.5"}}
+{"expressions":[".result = \"a\\tb\\u754c\""],"input":{"value":null},"output":{"result":"a\\tb\\u754c","value":null}}
+{"expressions":[".result = (.value == [1, 2])"],"input":{"value":[1,2]},"output":{"result":false,"value":[1,2]}}
+{"expressions":[".result = (.value != {\"a\": 1})"],"input":{"value":{"a":1}},"output":{"result":true,"value":{"a":1}}}
+{"expressions":[".result = (.value \u003c false)"],"input":{"value":null},"output":{"result":false,"value":null}}
+{"expressions":[".result = (.value \u003c= null)"],"input":{"value":null},"output":{"result":true,"value":null}}
+{"expressions":[".label = \"[\\(.type)] \\(.name):\\(.port)\"",".fallback-label = \"\\(.missing // \\\"default\\\")-\\(.name)\"",".first-label = \"\\((.name, .type))\"",".options-text = \"\\(.options)\"",".hex = 0x10",".reversed = (.mixed | reverse)",".sorted = (.mixed | sort)",".deduplicated = (.duplicates | unique)",".flattened = (.nested | flatten)",".flattened-once = (.nested | flatten(1))",".has-truthy = (.truthy | any)",".all-truthy = (.all-true | all)"],"input":{"all-true":[1,"value",true],"duplicates":[1,1,"1","1"],"mixed":[3,null,false,2,true],"name":"node","nested":[1,[2,[3]]],"options":{"a":1,"b":2},"port":443,"truthy":[null,false,"value"],"type":"ss"},"output":{"all-true":[1,"value",true],"all-truthy":true,"deduplicated":[1],"duplicates":[1,1,"1","1"],"fallback-label":"default-node","first-label":"node","flattened":[1,2,3],"flattened-once":[1,2,[3]],"has-truthy":true,"hex":16,"label":"[ss] node:443","mixed":[3,null,false,2,true],"name":"node","nested":[1,[2,[3]]],"options":{"a":1,"b":2},"options-text":"a: 1\nb: 2","port":443,"reversed":[true,2,false,null,3],"sorted":[null,false,true,2,3],"truthy":[null,false,"value"],"type":"ss"}}
+{"expressions":[".names = [.items[].name]",".enabled-names = [.items[] | select(.enabled) | .name]",".name-ports = [.items[] | (.name, .port)]",".incremented-ports = [.items[].port + 1]",".mapped-names = (.items | map(.name))",".mapped-union = (.items | map(.name, .port))",".filtered = (.items | filter(.enabled))",".mapped-scores = (.scores | map_values(. + 1))",".selected-scores = (.scores | map_values(select(. \u003e 1)))",".entries = (.options | to_entries)",".roundtrip = (.options | to_entries | from_entries)",".upper-options = (.options | with_entries(.key |= upcase))",".has-large-port = ([.items[].port] | any_c(. \u003e 100))",".all-positive = ([.items[].port] | all_c(. \u003e 0))",".no-matches = [.items[] | select(false)]",".defaults = [.items[].missing // \"default\"]"],"input":{"items":[{"enabled":true,"name":"first","port":80},{"enabled":false,"name":"second","port":443}],"options":{"a":1,"b":2},"scores":{"a":1,"b":2}},"output":{"all-positive":true,"defaults":["default","default"],"enabled-names":["first"],"entries":[{"key":"a","value":1},{"key":"b","value":2}],"filtered":[{"enabled":true,"name":"first","port":80}],"has-large-port":true,"incremented-ports":[81,444],"items":[{"enabled":true,"name":"first","port":80},{"enabled":false,"name":"second","port":443}],"mapped-names":["first","second"],"mapped-scores":{"a":2,"b":3},"mapped-union":["first","second",80,443],"name-ports":["first","second",80,443],"names":["first","second"],"no-matches":[],"options":{"a":1,"b":2},"roundtrip":{"a":1,"b":2},"scores":{"a":1,"b":2},"selected-scores":{"a":1,"b":2},"upper-options":{"A":1,"B":2}}}
+{"expressions":[".result = {\"omitted\": select(false), \"last\": (.items[])}"],"input":{"items":[1,2]},"output":{"items":[1,2],"result":{"last":2}}}
+{"eval_error":"override-expr[0] \".result = (.items[])\": expression produced 2 results; collect them with [...]","expressions":[".result = (.items[])"],"input":{"items":[1,2]}}
+{"expressions":[". | with_entries(.key |= upcase)","{\"name\": .NAME, \"udp\": .UDP, \"type\": \"ss\"}"],"input":{"name":"node","udp":false},"output":{"name":"node","type":"ss","udp":false}}
+{"eval_error":"override-expr[0] \".port += [1]\": update .port: operator + cannot be used with !!int and !!seq","expressions":[".port += [1]"],"input":{"port":443}}
+{"eval_error":"override-expr[0] \".value = \\\"x\\\" * 10000001\": string multiplier cannot exceed 10 million","expressions":[".value = \"x\" * 10000001"],"input":{"value":"x"}}
+{"expressions":[""],"parse_error":"expression is empty"}
+{"expressions":["# empty"],"parse_error":"expression is empty"}
+{"expressions":[".udp ="],"parse_error":"column 7: expected value"}
+{"expressions":[".name |= \"incomplete"],"parse_error":"unterminated string at column 10"}
+{"expressions":[".value = 1 |"],"parse_error":"column 13: expected expression after pipe"}
+{"expressions":["del(.)"],"parse_error":"column 7: del(.) cannot be represented by a mapping override"}
+{"expressions":[".value[1.5] = 0"],"parse_error":"column 8: invalid array index \"1.5\""}
+{"expressions":[".value = unknown(1)"],"parse_error":"column 10: unknown function \"unknown\""}
+{"expressions":[".value = -(.value)"],"parse_error":"column 10: unary '-' is only supported for number literals"}
+{"expressions":[".value = 0x"],"parse_error":"column 10: invalid number \"0x\""}
+{"expressions":[".value = \"\\(.name\""],"parse_error":"column 10: unterminated interpolation"}
+{"expressions":["(select(true)) = 1"],"parse_error":"column 16: conditional assignment must select a path"}
+{"expressions":[".name = .name and true"],"parse_error":"column 15: unexpected \"and\""}
+{"expressions":[".word = (.value | test(\"^\\w+$\"))",".decimal = (.value | test(\"\\d\"))"],"input":{"value":"界١"},"output":{"decimal":false,"value":"界١","word":false}}
+{"expressions":[".posix = (.value | test(\"^[[:word:]]$\"))",".han = (.value | test(\"\\p{Han}\"))"],"input":{"value":"界"},"output":{"han":true,"posix":false,"value":"界"}}
+{"expressions":[".word = (.value | test(\"\\b\"))",".caps = (.value | test(\"^[\\W]$\"))"],"input":{"value":"é"},"output":{"caps":true,"value":"é","word":false}}
+{"expressions":[".space = (.value | test(\"\\s\"))"],"input":{"value":"\u000b"},"output":{"space":false,"value":"\u000b"}}
+{"expressions":[".literal = (.value | test(\"\\Qa.b\\E\"))"],"input":{"value":"a.b"},"output":{"literal":true,"value":"a.b"}}
+{"eval_error":"override-expr[0] \".value |= test(\\\"[\\\")\": update .value: invalid regular expression: error parsing regexp: missing closing ]: `[`","expressions":[".value |= test(\"[\")"],"input":{"value":"value"}}
+{"eval_error":"override-expr[0] \".value |= sub(\\\"(\\\", \\\"\\\")\": update .value: invalid regular expression: error parsing regexp: missing closing ): `(`","expressions":[".value |= sub(\"(\", \"\")"],"input":{"value":"value"}}
+{"eval_error":"override-expr[0] \".value |= test(\\\"a{1001}\\\")\": update .value: invalid regular expression: error parsing regexp: invalid repeat count: `{1001}`","expressions":[".value |= test(\"a{1001}\")"],"input":{"value":"value"}}
+{"eval_error":"override-expr[0] \".value |= test(\\\"(?x)value\\\")\": update .value: invalid regular expression: error parsing regexp: invalid or unsupported Perl syntax: `(?x`","expressions":[".value |= test(\"(?x)value\")"],"input":{"value":"value"}}
+{"expressions":[".value |= sub(\"(?P\u003cpart\u003efoo)\", \"$0/${part}/$$\")"],"input":{"value":"foo"},"output":{"value":"foo/foo/$"}}
+{"expressions":[".value |= tostring"],"input":{"value":{"a":{"node":"plain"},"z":[1,true]}},"output":{"value":"a:\n    node: plain\nz:\n    - 1\n    - true"}}
+{"expressions":[".value |= tostring"],"input":{"value":{"first":"yes","fourth":"x  y","second":"true","third":"a: b"}},"output":{"value":"first: \"yes\"\nfourth: x  y\nsecond: \"true\"\nthird: 'a: b'"}}
+{"expressions":[".value |= tostring"],"input":{"value":{"value":"first\nsecond\n"}},"output":{"value":"value: |\n    first\n    second"}}
+{"expressions":[".value |= tostring"],"input":{"value":["x",2.0,1.1e-07,"0x10","","é"]},"output":{"value":"- x\n- 2\n- 1.1e-07\n- \"0x10\"\n- \"\"\n- é"}}
+{"expressions":[".value[4] = 8",".absent = .value[-10]","del(.value[0], .value[-1])"],"input":{"value":[1,2]},"output":{"absent":null,"value":[2,null,null]}}
+{"eval_error":"override-expr[0] \".value[-4] = 0\": update .value[-4]: array index -4 is out of range","expressions":[".value[-4] = 0"],"input":{"value":[1,2]}}
+{"expressions":[".value[] += (.value | length)"],"input":{"value":[1,2]},"output":{"value":[3,4]}}
+{"expressions":[".result = [.value[] // 3]"],"input":{"value":[0,false,null]},"output":{"result":[0,3,3],"value":[0,false,null]}}
+{"expressions":[".output = [.value[] | (., . * 3)]"],"input":{"value":{"a":2,"z":1}},"output":{"output":[2,1,6,3],"value":{"a":2,"z":1}}}
+{"eval_error":"override-expr[0] \"select(false)\": filter expression produced no result; a mapping is required","expressions":["select(false)"],"input":{"value":1}}
+{"eval_error":"override-expr[0] \".value | .\": filter expression must produce a mapping, got !!int","expressions":[".value | ."],"input":{"value":1}}

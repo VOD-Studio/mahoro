@@ -1,5 +1,6 @@
 //! Configured outbound subscriptions and the proxy snapshots consumed by groups.
 
+mod override_expr;
 mod subscription;
 
 use std::ops::RangeInclusive;
@@ -29,6 +30,7 @@ use tokio::time::Instant;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
+use override_expr::OverrideExpr;
 
 type Definition = IndexMap<String, DynValue>;
 
@@ -705,6 +707,7 @@ struct ProviderOverrides {
     prefix: String,
     suffix: String,
     renames: Vec<(Regex, String)>,
+    expressions: Vec<OverrideExpr>,
 }
 
 impl ProviderOverrides {
@@ -749,10 +752,7 @@ impl ProviderOverrides {
         {
             options.insert("routing-mark".to_owned(), DynValue::Int(mark));
         }
-        if matches!(overrides.get("override-expr"), Some(value) if !matches!(value, DynValue::Null) && !matches!(value, DynValue::Seq(expressions) if expressions.is_empty()))
-        {
-            return Err("override-expr is not supported yet".to_owned());
-        }
+        let expressions = OverrideExpr::parse_list(overrides.get("override-expr"))?;
         let mut renames = Vec::new();
         for rule in proxy_maps(overrides.get("proxy-name"))?.unwrap_or_default() {
             let decoder = StructureDecoder::new_weak(&rule);
@@ -767,6 +767,7 @@ impl ProviderOverrides {
         Ok(Self {
             options,
             renames,
+            expressions,
             prefix: string(&overrides, "additional-prefix")?,
             suffix: string(&overrides, "additional-suffix")?,
         })
@@ -787,7 +788,7 @@ impl ProviderOverrides {
             "name".to_owned(),
             DynValue::String(format!("{}{name}{}", self.prefix, self.suffix)),
         );
-        Ok(())
+        OverrideExpr::apply_all(&self.expressions, definition)
     }
 }
 
