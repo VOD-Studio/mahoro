@@ -12,12 +12,13 @@ use h3::error::StreamError;
 use h3_quinn::OpenStreams;
 use hickory_proto::op::Message;
 use hyper::body::{Buf, Bytes};
+use hyper::http::uri::Authority;
 use hyper::{StatusCode, Version, header};
 use mahoro_tls::client::TlsClientOptions;
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::task::JoinSet;
 
-use crate::doh::{DohRequest, decode_doh_response};
+use crate::doh::{DohRequest, DohResponse, decode_doh_response, redirect_location};
 use crate::quic_socket::{TlsUpstream, retry_connection};
 use crate::resolver::DnsError;
 
@@ -51,7 +52,7 @@ impl Doh3Pool {
 pub(crate) struct Doh3Client {
     config: ClientConfig,
     server_name: String,
-    session: tokio::sync::Mutex<Option<Doh3Session>>,
+    sessions: tokio::sync::Mutex<HashMap<Authority, Doh3Session>>,
     prefer_h3: tokio::sync::Mutex<Option<bool>>,
 }
 
@@ -73,7 +74,7 @@ impl Doh3Client {
         Ok(Self {
             config: target.client_config("h3", tls, quinn::TransportConfig::default())?,
             server_name: target.server_name(tls).to_owned(),
-            session: tokio::sync::Mutex::new(None),
+            sessions: tokio::sync::Mutex::default(),
             prefer_h3: tokio::sync::Mutex::new(None),
         })
     }
@@ -81,20 +82,31 @@ impl Doh3Client {
     pub async fn exchange<F>(
         &self,
         timeout: Duration,
-        request: &DohRequest,
+        mut request: DohRequest,
         open: impl Fn() -> F,
     ) -> Result<Message, DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
-        let response = tokio::time::timeout(timeout, self.exchange_request(request, &open))
+        let exchange = async {
+            loop {
+                if !request.is_https() {
+                    return Err(doh3_error("redirect requires HTTPS"));
+                }
+                match self.exchange_request(&request, &open).await? {
+                    DohResponse::Answer(message) => return Ok(request.restore_id(message)),
+                    DohResponse::Redirect(location) => request = request.redirected(location)?,
+                }
+            }
+        };
+        tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| doh3_error("query timed out"))??;
-        Ok(request.restore_id(response))
+            .map_err(|_| doh3_error("query timed out"))?
     }
 
     pub async fn prefer_http3<F>(
         &self,
+        authority: &Authority,
         open: &impl Fn() -> F,
         tcp_probe: impl Future<Output = Result<(), DnsError>>,
     ) -> bool
@@ -106,7 +118,7 @@ impl Doh3Client {
             return preference;
         }
         let preference = tokio::select! {
-            quic = self.sender(open) => quic.is_ok(),
+            quic = self.sender(authority, open) => quic.is_ok(),
             tls = tcp_probe => tls.is_err(),
         };
         *preferred = Some(preference);
@@ -121,11 +133,12 @@ impl Doh3Client {
         &self,
         request: &DohRequest,
         open: &impl Fn() -> F,
-    ) -> Result<Message, DnsError>
+    ) -> Result<DohResponse, DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
-        let (mut sender, mut connection, reused) = self.sender(open).await?;
+        let authority = request.authority();
+        let (mut sender, mut connection, reused) = self.sender(authority, open).await?;
         let mut retries = if reused { 2 } else { 0 };
         loop {
             match send_request(&mut sender, request).await {
@@ -133,18 +146,18 @@ impl Doh3Client {
                 Err(error) => {
                     let retry =
                         error.retry || connection.close_reason().is_some_and(retry_connection);
-                    let mut session = self.session.lock().await;
-                    if session.as_ref().is_some_and(|current| {
+                    let mut sessions = self.sessions.lock().await;
+                    if sessions.get(authority).is_some_and(|current| {
                         current.connection.stable_id() == connection.stable_id()
                     }) {
-                        *session = None;
+                        sessions.remove(authority);
                     }
-                    drop(session);
+                    drop(sessions);
                     if retries == 0 || !retry {
                         return Err(error.cause);
                     }
                     retries -= 1;
-                    (sender, connection, _) = self.sender(open).await?;
+                    (sender, connection, _) = self.sender(authority, open).await?;
                 }
             }
         }
@@ -152,17 +165,21 @@ impl Doh3Client {
 
     async fn sender<F>(
         &self,
+        authority: &Authority,
         open: &impl Fn() -> F,
     ) -> Result<(SendRequest<OpenStreams, Bytes>, Connection, bool), DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
-        let mut session = self.session.lock().await;
-        if let Some(current) = session.as_ref()
+        let mut sessions = self.sessions.lock().await;
+        if let Some(current) = sessions.get(authority)
             && current.connection.close_reason().is_none()
         {
             return Ok((current.sender.clone(), current.connection.clone(), true));
         }
+        sessions.retain(|_, session| session.connection.close_reason().is_none());
+        // The reference dials the original endpoint and TLS name even when the
+        // redirect changes HTTP authority.
         let (endpoint, addr) = open().await?;
         let connection = endpoint
             .connect_with(self.config.clone(), addr, &self.server_name)
@@ -176,12 +193,15 @@ impl Doh3Client {
         tasks.spawn(async move {
             driver.wait_idle().await;
         });
-        *session = Some(Doh3Session {
-            connection: connection.clone(),
-            sender: sender.clone(),
-            _endpoint: endpoint,
-            _driver: tasks,
-        });
+        sessions.insert(
+            authority.clone(),
+            Doh3Session {
+                connection: connection.clone(),
+                sender: sender.clone(),
+                _endpoint: endpoint,
+                _driver: tasks,
+            },
+        );
         Ok((sender, connection, false))
     }
 }
@@ -213,7 +233,7 @@ impl From<DnsError> for ExchangeError {
 async fn send_request(
     sender: &mut SendRequest<OpenStreams, Bytes>,
     request: &DohRequest,
-) -> Result<Message, ExchangeError> {
+) -> Result<DohResponse, ExchangeError> {
     let mut request = request.to_http();
     *request.version_mut() = Version::HTTP_3;
     let mut stream = sender
@@ -230,6 +250,9 @@ async fn send_request(
             break response;
         }
     };
+    if let Some(redirect) = redirect_location(response.status(), response.headers()) {
+        return Ok(redirect);
+    }
     if response.status() != StatusCode::OK {
         return Err(doh3_error(format!(
             "server returned HTTP {}",
@@ -259,7 +282,7 @@ async fn send_request(
     if declared_size.is_some_and(|size| size != wire.len()) {
         return Err(doh3_error("response body does not match Content-Length").into());
     }
-    Ok(decode_doh_response(&wire)?)
+    Ok(DohResponse::Answer(decode_doh_response(&wire)?))
 }
 
 fn doh3_error(error: impl Display) -> DnsError {

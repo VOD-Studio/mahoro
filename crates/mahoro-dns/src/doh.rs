@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use base64::{
     Engine,
@@ -14,7 +13,8 @@ use hickory_proto::serialize::binary::BinDecodable;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::{http1, http2};
-use hyper::{Request, Response, StatusCode, Uri, header};
+use hyper::http::uri::Authority;
+use hyper::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
@@ -27,10 +27,17 @@ use crate::upstream::DnsStream;
 
 pub(crate) const DNS_MEDIA_TYPE: &str = "application/dns-message";
 
+pub(crate) enum DohResponse {
+    Answer(Message),
+    Redirect(header::HeaderValue),
+}
+
 pub(crate) struct DohRequest {
     uri: Uri,
     id: u16,
     authorization: Option<header::HeaderValue>,
+    referer: Option<header::HeaderValue>,
+    redirects_left: u8,
 }
 
 impl DohRequest {
@@ -64,6 +71,83 @@ impl DohRequest {
             uri,
             id,
             authorization,
+            referer: None,
+            redirects_left: 9,
+        })
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.uri.scheme_str() == Some("https")
+    }
+
+    pub fn authority(&self) -> &Authority {
+        self.uri.authority().expect("DoH URI has an authority")
+    }
+
+    pub fn endpoint(&self) -> (&str, u16) {
+        let host = self
+            .uri
+            .host()
+            .expect("DoH URI has a host")
+            .trim_matches(['[', ']']);
+        let port = self
+            .uri
+            .port_u16()
+            .unwrap_or(if self.is_https() { 443 } else { 80 });
+        (host, port)
+    }
+
+    pub fn redirected(self, location: header::HeaderValue) -> Result<Self, DnsError> {
+        if self.redirects_left == 0 {
+            return Err(DnsError::ResolveFailed(
+                "stopped after 10 DoH requests".into(),
+            ));
+        }
+        let location = location.to_str().map_err(hyper_error)?;
+        let previous_uri = self.uri.to_string();
+        let base = Url::parse(&previous_uri).map_err(hyper_error)?;
+        let mut url = base.join(location).map_err(hyper_error)?;
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            return Err(DnsError::ResolveFailed(
+                "unsupported DoH redirect URL".into(),
+            ));
+        }
+        // A relative reference inherits URL userinfo. An absolute URL
+        // without userinfo does not, even when it names the same server.
+        let inherits_authority = url.origin() == base.origin()
+            && !matches!(
+                location.trim_start().as_bytes(),
+                [b'/' | b'\\', b'/' | b'\\', ..]
+            )
+            && matches!(
+                Url::parse(location),
+                Err(url::ParseError::RelativeUrlWithoutBase)
+            );
+        let authorization = basic_authorization(&url).or_else(|| {
+            inherits_authority
+                .then(|| self.authorization.clone())
+                .flatten()
+        });
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_fragment(None);
+        let referer = if base.scheme() == "https" && url.scheme() == "http" {
+            None
+        } else {
+            Some(header::HeaderValue::from_str(&previous_uri).map_err(hyper_error)?)
+        };
+        let mut uri: Uri = url.as_str().parse().map_err(hyper_error)?;
+        if inherits_authority {
+            let mut parts = uri.into_parts();
+            parts.authority = Some(self.authority().clone());
+            uri = Uri::from_parts(parts).map_err(hyper_error)?;
+        }
+        Ok(Self {
+            uri,
+            id: self.id,
+            authorization,
+            referer,
+            redirects_left: self.redirects_left - 1,
         })
     }
 
@@ -78,6 +162,11 @@ impl DohRequest {
             request
                 .headers_mut()
                 .insert(header::AUTHORIZATION, authorization.clone());
+        }
+        if let Some(referer) = &self.referer {
+            request
+                .headers_mut()
+                .insert(header::REFERER, referer.clone());
         }
         request
     }
@@ -103,34 +192,33 @@ pub(crate) fn basic_authorization(url: &Url) -> Option<header::HeaderValue> {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct DohTcpPool(Mutex<HashMap<TlsUpstream, Arc<DohTcpClient>>>);
+pub(crate) struct DohTcpPool(Mutex<HashMap<(TlsUpstream, bool), Arc<DohTcpClient>>>);
 
 impl DohTcpPool {
     pub async fn exchange<F>(
         &self,
         target: TlsUpstream,
         tls: &TlsClientOptions,
-        timeout: Duration,
+        allow_http2: bool,
         request: &DohRequest,
         open: impl Fn() -> F,
-    ) -> Result<Message, DnsError>
+    ) -> Result<DohResponse, DnsError>
     where
         F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
     {
         let client = {
             let mut clients = self.0.lock().expect("DoH TCP client pool lock");
-            if let Some(client) = clients.get(&target) {
-                client.clone()
-            } else {
-                let client = Arc::new(DohTcpClient::new(&target, tls)?);
-                clients.insert(target, client.clone());
-                client
+            let key = (target, allow_http2);
+            match clients.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let client = Arc::new(DohTcpClient::new(&entry.key().0, tls, allow_http2)?);
+                    entry.insert(client.clone());
+                    client
+                }
             }
         };
-        let response = tokio::time::timeout(timeout, client.exchange(request, &open))
-            .await
-            .map_err(|_| DnsError::ResolveFailed("DoH DNS query timed out".into()))??;
-        Ok(request.restore_id(response))
+        client.exchange(request, &open).await
     }
 }
 
@@ -148,9 +236,16 @@ struct Http2Session {
 }
 
 impl DohTcpClient {
-    fn new(target: &TlsUpstream, tls: &TlsClientOptions) -> Result<Self, DnsError> {
+    fn new(
+        target: &TlsUpstream,
+        tls: &TlsClientOptions,
+        allow_http2: bool,
+    ) -> Result<Self, DnsError> {
         let mut tls = tls.clone();
-        tls.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
+        tls.alpn = vec!["http/1.1".to_owned()];
+        if allow_http2 {
+            tls.alpn.insert(0, "h2".to_owned());
+        }
         tls.skip_cert_verify |= target.security.skip_cert_verify;
         let config = TlsClient::rustls_config(&tls, target.security.certificate_name.as_deref())
             .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
@@ -165,7 +260,7 @@ impl DohTcpClient {
         &self,
         request: &DohRequest,
         open: &impl Fn() -> F,
-    ) -> Result<Message, DnsError>
+    ) -> Result<DohResponse, DnsError>
     where
         F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
     {
@@ -229,9 +324,9 @@ impl DohTcpClient {
 pub(crate) async fn exchange_http1(
     stream: impl DnsStream + 'static,
     request: &DohRequest,
-) -> Result<Message, DnsError> {
+) -> Result<DohResponse, DnsError> {
     let mut message = request.to_http().map(|()| Empty::<Bytes>::new());
-    let authority = request.uri.authority().expect("DoH URI has an authority");
+    let authority = request.authority();
     let path = request.uri.path_and_query().expect("DoH URI has a path");
     *message.uri_mut() = Uri::from(path.clone());
     message.headers_mut().insert(
@@ -251,7 +346,10 @@ pub(crate) async fn exchange_http1(
     read_response(response).await
 }
 
-async fn read_response(response: Response<Incoming>) -> Result<Message, DnsError> {
+async fn read_response(response: Response<Incoming>) -> Result<DohResponse, DnsError> {
+    if let Some(redirect) = redirect_location(response.status(), response.headers()) {
+        return Ok(redirect);
+    }
     if response.status() != StatusCode::OK {
         return Err(DnsError::ResolveFailed(format!(
             "DoH server returned HTTP {}",
@@ -263,7 +361,15 @@ async fn read_response(response: Response<Incoming>) -> Result<Message, DnsError
         .await
         .map_err(hyper_error)?
         .to_bytes();
-    decode_doh_response(&wire)
+    decode_doh_response(&wire).map(DohResponse::Answer)
+}
+
+pub(crate) fn redirect_location(status: StatusCode, headers: &HeaderMap) -> Option<DohResponse> {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+        .then(|| headers.get(header::LOCATION))
+        .flatten()
+        .filter(|location| !location.is_empty())
+        .map(|location| DohResponse::Redirect(location.clone()))
 }
 
 pub(crate) fn decode_doh_response(wire: &[u8]) -> Result<Message, DnsError> {

@@ -98,7 +98,7 @@ func dnsReply(request *dns.Msg, label string) *dns.Msg {
 }
 
 func answerHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet || r.URL.Path != "/custom/dns-query" || len(r.URL.Query()) != 1 || r.Header.Get("Accept") != "application/dns-message" {
+	if r.Method != http.MethodGet || (r.URL.Path != "/custom/dns-query" && r.URL.Path != "/redirect/dns-query") || len(r.URL.Query()) != 1 || r.Header.Get("Accept") != "application/dns-message" {
 		emit(map[string]any{"event": "error", "error": fmt.Sprintf("unexpected HTTP request %v %s %v", r.Method, r.URL, r.Header)})
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -111,7 +111,25 @@ func answerHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	label := strings.SplitN(request.Question[0].Name, ".", 2)[0]
-	emit(map[string]any{"event": "http", "label": label, "remote": r.RemoteAddr, "proto": r.ProtoMajor, "sni": r.TLS.ServerName})
+	emit(map[string]any{"event": "http", "label": label, "remote": r.RemoteAddr, "proto": r.ProtoMajor, "sni": r.TLS.ServerName, "path": r.URL.Path, "host": r.Host})
+	if r.URL.Path == "/custom/dns-query" {
+		redirect := "/redirect/dns-query?" + r.URL.RawQuery
+		switch label {
+		case "redirect-relative":
+			http.Redirect(w, r, redirect, http.StatusMovedPermanently)
+			return
+		case "redirect-cross":
+			_, port, err := net.SplitHostPort(r.Host)
+			if err != nil {
+				panic(err)
+			}
+			http.Redirect(w, r, "https://peer.test:"+port+redirect, http.StatusFound)
+			return
+		case "redirect-pinned":
+			http.Redirect(w, r, "https://unresolvable.test:1"+redirect, http.StatusTemporaryRedirect)
+			return
+		}
+	}
 	if label == "status" {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

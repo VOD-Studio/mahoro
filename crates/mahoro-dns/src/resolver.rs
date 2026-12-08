@@ -10,6 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -32,7 +33,7 @@ use tokio::task::JoinSet;
 use url::{Host, Url};
 
 use crate::dhcp::DhcpPool;
-use crate::doh::{DohRequest, DohTcpPool, basic_authorization, exchange_http1};
+use crate::doh::{DohRequest, DohResponse, DohTcpPool, basic_authorization, exchange_http1};
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
@@ -1118,6 +1119,7 @@ impl DnsResolver {
 
     fn upstream_options(&self) -> UpstreamOptions {
         UpstreamOptions {
+            bootstrap_query: false,
             timeout: self.config.timeout,
             dialer: Dialer::new(self.config.dial_options.clone())
                 .with_tcp_concurrent(self.tcp_concurrent.load(Ordering::Relaxed)),
@@ -1307,9 +1309,12 @@ async fn resolve_bootstrap_addrs(
         return Ok(static_addrs);
     }
 
-    if options.bootstrap.servers.is_empty() {
-        // A resolver constructed without bootstrap servers can still use OS resolution.
-        return Ok(tokio::net::lookup_host((host, port)).await?.collect());
+    if options.bootstrap_query || options.bootstrap.servers.is_empty() {
+        // Bootstrap redirects use system resolution to avoid querying the same upstream recursively.
+        return Ok(tokio::net::lookup_host((host, port))
+            .await?
+            .filter(|addr| !options.bootstrap_query || ipv6 || addr.is_ipv4())
+            .collect());
     }
 
     // Start the AAAA lookup alongside A and give it a bounded window to finish after A.
@@ -1348,7 +1353,8 @@ async fn bootstrap_lookup(
         .bootstrap
         .cache
         .exchange(query, || {
-            let options = options.clone();
+            let mut options = options.clone();
+            options.bootstrap_query = true;
             async move {
                 let mut set = JoinSet::new();
                 for server in &options.bootstrap.servers {
@@ -1394,6 +1400,7 @@ struct BootstrapResolver {
 
 #[derive(Clone)]
 struct UpstreamOptions {
+    bootstrap_query: bool,
     timeout: Duration,
     dialer: Dialer,
     tls: TlsClientOptions,
@@ -1532,14 +1539,7 @@ async fn exchange_upstream_at(
         NameServerProtocol::Udp => exchange_udp(&upstream, query, timeout).await,
         NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
         NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, &options.tls).await,
-        NameServerProtocol::Http => {
-            let request = doh_request(server, query)?;
-            let exchange = async { exchange_http1(upstream.connect().await?, &request).await };
-            let response = tokio::time::timeout(timeout, exchange)
-                .await
-                .map_err(|_| DnsError::ResolveFailed("HTTP DNS query timed out".into()))??;
-            Ok(request.restore_id(response))
-        }
+        NameServerProtocol::Http => exchange_doh(server, &upstream, options, query).await,
         NameServerProtocol::Https => {
             if options.bootstrap.prefer_h3 {
                 return exchange_preferred_doh(server, &upstream, options, query).await;
@@ -1575,7 +1575,7 @@ where
             .bootstrap
             .doh3
             .client(target, &options.tls, false)?
-            .exchange(options.timeout, &request, open)
+            .exchange(options.timeout, request, open)
             .await;
     }
     options
@@ -1650,9 +1650,9 @@ async fn exchange_preferred_doh(
     let open = || open_quic_dns(server, options, addr);
     let exchange = async {
         let probe = probe_doh_tls(upstream, &options.tls, &server.quic_security);
-        if client.prefer_http3(&open, probe).await {
-            let request = doh_request(server, query)?;
-            client.exchange(timeout, &request, open).await
+        let request = doh_request(server, query)?;
+        if client.prefer_http3(request.authority(), &open, probe).await {
+            client.exchange(timeout, request, open).await
         } else {
             exchange_doh(server, upstream, options, query).await
         }
@@ -1781,17 +1781,78 @@ async fn exchange_doh(
     options: &UpstreamOptions,
     query: &[u8],
 ) -> Result<Message, DnsError> {
-    let request = doh_request(server, query)?;
+    let mut request = doh_request(server, query)?;
+    let allow_http2 = request.is_https();
+    let exchange = async {
+        loop {
+            let (host, port) = request.endpoint();
+            let resolved;
+            let addrs = if (host, port) == (upstream.host, upstream.port) {
+                upstream.addrs
+            } else if !options.bootstrap_query
+                && upstream
+                    .route
+                    .is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
+            {
+                resolved = host
+                    .parse()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .into_iter()
+                    .collect();
+                &resolved
+            } else {
+                // A redirected origin uses the same DNS dialer, including its bootstrap resolver.
+                resolved = resolve_doh_redirect(host, port, options).await?;
+                &resolved
+            };
+            let dial = UpstreamDial {
+                addrs,
+                host,
+                port,
+                ..*upstream
+            };
+            match exchange_doh_request(server, options, allow_http2, &request, dial).await? {
+                DohResponse::Answer(message) => return Ok(request.restore_id(message)),
+                DohResponse::Redirect(location) => request = request.redirected(location)?,
+            }
+        }
+    };
+    tokio::time::timeout(options.timeout, exchange)
+        .await
+        .map_err(|_| DnsError::ResolveFailed("DoH DNS query timed out".into()))?
+}
+
+fn resolve_doh_redirect<'a>(
+    host: &'a str,
+    port: u16,
+    options: &'a UpstreamOptions,
+) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DnsError>> + Send + 'a>> {
+    // Bootstrap DNS may itself use DoH and follow redirects.
+    Box::pin(resolve_bootstrap_addrs(host, port, options))
+}
+
+async fn exchange_doh_request(
+    server: &NameServer,
+    options: &UpstreamOptions,
+    allow_http2: bool,
+    request: &DohRequest,
+    dial: UpstreamDial<'_>,
+) -> Result<DohResponse, DnsError> {
+    if !request.is_https() {
+        return exchange_http1(dial.connect().await?, request).await;
+    }
+    let target = TlsUpstream {
+        host: dial.host.to_owned(),
+        port: dial.port,
+        security: server.quic_security.clone(),
+        route: server.tag.clone(),
+    };
     options
         .bootstrap
         .doh_tcp
-        .exchange(
-            tls_upstream(server),
-            &options.tls,
-            options.timeout,
-            &request,
-            || upstream.connect(),
-        )
+        .exchange(target, &options.tls, allow_http2, request, || {
+            dial.connect()
+        })
         .await
 }
 
