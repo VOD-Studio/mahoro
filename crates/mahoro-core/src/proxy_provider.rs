@@ -1,0 +1,428 @@
+//! Configured outbound subscriptions and the proxy snapshots consumed by groups.
+
+use std::ops::RangeInclusive;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, FixedOffset, Local};
+use fancy_regex::Regex;
+use indexmap::IndexMap;
+use mahoro_common::metadata::Metadata;
+use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_outbound::adapter::{
+    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
+    url_test_delay_expected,
+};
+use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
+use mahoro_outbound::outbound::parse_proxy;
+use mahoro_outbound::provider::{NameFilters, ProxySnapshot, ProxySource, parse_expected_status};
+
+type Definition = IndexMap<String, DynValue>;
+
+pub type ProxyProviders = IndexMap<String, Arc<ProxyProvider>>;
+
+pub struct ProxyProvider {
+    name: String,
+    source: Source,
+    state: RwLock<ProxyProviderSnapshot>,
+    health: HealthSettings,
+}
+
+enum Source {
+    Inline,
+    Compatible,
+}
+
+#[derive(Clone)]
+pub struct ProxyProviderSnapshot {
+    pub proxies: ProxySnapshot,
+    pub updated_at: DateTime<FixedOffset>,
+}
+
+struct HealthSettings {
+    url: String,
+    timeout: Duration,
+    expected: Vec<RangeInclusive<u16>>,
+}
+
+impl HealthSettings {
+    fn parse(definition: Option<&DynValue>) -> Result<Self, String> {
+        let empty = Definition::new();
+        let decoder = StructureDecoder::new_weak(match definition {
+            None | Some(DynValue::Null) => &empty,
+            Some(DynValue::Map(value)) => value,
+            _ => return Err("health-check must be a mapping".to_owned()),
+        });
+        let url = string(&decoder, "url")?;
+        let mut expected = parse_expected_status(&string(&decoder, "expected-status")?)?;
+        let timeout = decoder
+            .get_u64_opt("timeout")
+            .map_err(|error| error.to_string())?;
+        if url.is_empty() {
+            expected.clear();
+        }
+        Ok(Self {
+            url,
+            timeout: timeout
+                .filter(|&timeout| timeout > 0)
+                .map_or(DEFAULT_TEST_TIMEOUT, Duration::from_millis),
+            expected,
+        })
+    }
+}
+
+impl ProxyProvider {
+    pub(crate) fn from_config(name: &str, definition: &Definition) -> Result<Self, String> {
+        let decoder = StructureDecoder::new_weak(definition);
+        let vehicle = string(&decoder, "type")?;
+        if vehicle != "inline" {
+            return Err(format!("unsupport vehicle type: {vehicle}"));
+        }
+        let parser = ProxyParser::parse(&decoder)?;
+        let payload = proxy_maps(decoder.get("payload"))?.unwrap_or_default();
+        let proxies = parser.nodes(name, &payload)?;
+        Ok(Self {
+            name: name.to_owned(),
+            source: Source::Inline,
+            state: RwLock::new(ProxyProviderSnapshot {
+                proxies,
+                updated_at: Local::now().fixed_offset(),
+            }),
+            health: HealthSettings::parse(decoder.get("health-check"))?,
+        })
+    }
+
+    pub(crate) fn compatible(name: String, group: CompatibleGroup) -> Result<Self, String> {
+        let expected = parse_expected_status(&group.expected_status)?;
+        Ok(Self {
+            name,
+            source: Source::Compatible,
+            state: RwLock::new(ProxyProviderSnapshot {
+                proxies: group.proxies,
+                updated_at: DateTime::from_timestamp(-62_135_596_800, 0)
+                    .unwrap_or_default()
+                    .fixed_offset(),
+            }),
+            health: HealthSettings {
+                url: group.test_url,
+                timeout: DEFAULT_TEST_TIMEOUT,
+                expected,
+            },
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn vehicle_type(&self) -> &'static str {
+        match self.source {
+            Source::Inline => "Inline",
+            Source::Compatible => "Compatible",
+        }
+    }
+
+    pub fn snapshot(&self) -> ProxyProviderSnapshot {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn expected_status(&self) -> String {
+        if self.health.expected.is_empty() {
+            return "*".to_owned();
+        }
+        self.health
+            .expected
+            .iter()
+            .map(|range| {
+                if range.start() == range.end() {
+                    range.start().to_string()
+                } else {
+                    format!("{}-{}", range.start(), range.end())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    pub fn test_url(&self) -> &str {
+        &self.health.url
+    }
+
+    pub(crate) fn mark_updated(&self) {
+        if matches!(self.source, Source::Inline) {
+            self.state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .updated_at = Local::now().fixed_offset();
+        }
+    }
+
+    pub async fn health_check(&self, context: &DialContext) {
+        if self.health.url.is_empty() {
+            return;
+        }
+        let members = self.proxies();
+        let mut pending = tokio::task::JoinSet::new();
+        for proxy in members.iter().cloned() {
+            if pending.len() >= 10 {
+                let _ = pending.join_next().await;
+            }
+            let context = context.clone();
+            let url = self.health.url.clone();
+            let expected = self.health.expected.clone();
+            let timeout = self.health.timeout;
+            pending.spawn(async move {
+                let _ = url_test_delay_expected(&*proxy, &context, &url, timeout, &expected).await;
+            });
+        }
+        while pending.join_next().await.is_some() {}
+    }
+}
+
+impl ProxySource for ProxyProvider {
+    fn proxies(&self) -> ProxySnapshot {
+        self.snapshot().proxies
+    }
+
+    fn health_url(&self) -> &str {
+        &self.health.url
+    }
+}
+
+struct ProxyParser {
+    include: NameFilters,
+    exclude: NameFilters,
+    exclude_types: Vec<String>,
+    overrides: ProviderOverrides,
+}
+
+impl ProxyParser {
+    fn parse(decoder: &StructureDecoder<'_>) -> Result<Self, String> {
+        let include = NameFilters::parse(&string(decoder, "filter")?)
+            .map_err(|error| format!("invalid filter regex: {error}"))?;
+        let exclude = NameFilters::parse(&string(decoder, "exclude-filter")?)
+            .map_err(|error| format!("invalid excludeFilter regex: {error}"))?;
+        let exclude_types = string(decoder, "exclude-type")?
+            .split('|')
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            include,
+            exclude,
+            exclude_types,
+            overrides: ProviderOverrides::parse(decoder)?,
+        })
+    }
+
+    fn nodes(&self, name: &str, definitions: &[Definition]) -> Result<ProxySnapshot, String> {
+        let candidates: Vec<_> = definitions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, definition)| {
+                let DynValue::String(name) = definition.get("name")? else {
+                    return None;
+                };
+                if !self.exclude_types.is_empty() {
+                    let Some(DynValue::String(kind)) = definition.get("type") else {
+                        return None;
+                    };
+                    if self
+                        .exclude_types
+                        .iter()
+                        .any(|excluded| excluded.eq_ignore_ascii_case(kind))
+                    {
+                        return None;
+                    }
+                }
+                (!self.exclude.matches(name)).then_some((index, name.as_str()))
+            })
+            .collect();
+        let names: Vec<_> = candidates.iter().map(|&(_, name)| name).collect();
+        let ordered = self.include.ordered_indices(&names);
+        if ordered.is_empty() {
+            return Err(if self.include.is_empty() {
+                "file doesn't have any proxy"
+            } else {
+                "doesn't match any proxy, please check your filter"
+            }
+            .to_owned());
+        }
+        ordered
+            .into_iter()
+            .map(|index| {
+                let (index, original) = candidates[index];
+                let mut definition = definitions[index].clone();
+                self.overrides
+                    .apply(&mut definition, original)
+                    .map_err(|error| format!("proxy {index} override error: {error}"))?;
+                let adapter = parse_proxy(&definition)
+                    .map_err(|error| format!("proxy {index} error: {error}"))?;
+                Ok(Arc::new(ProviderProxy {
+                    provider_name: name.to_owned(),
+                    adapter,
+                    definition,
+                }) as Arc<dyn ProxyAdapter>)
+            })
+            .collect()
+    }
+}
+
+struct ProviderOverrides {
+    options: Definition,
+    prefix: String,
+    suffix: String,
+    renames: Vec<(Regex, String)>,
+}
+
+impl ProviderOverrides {
+    fn parse(provider: &StructureDecoder<'_>) -> Result<Self, String> {
+        let mut options = Definition::new();
+        let dialer_proxy = string(provider, "dialer-proxy")?;
+        if !dialer_proxy.is_empty() {
+            options.insert("dialer-proxy".to_owned(), DynValue::String(dialer_proxy));
+        }
+        let empty = Definition::new();
+        let overrides = StructureDecoder::new_weak(match provider.get("override") {
+            None | Some(DynValue::Null) => &empty,
+            Some(DynValue::Map(map)) => map,
+            _ => return Err("override must be a mapping".to_owned()),
+        });
+        for key in ["tfo", "mptcp", "udp", "udp-over-tcp", "skip-cert-verify"] {
+            if let Some(value) = overrides
+                .get_bool_opt(key)
+                .map_err(|error| error.to_string())?
+            {
+                options.insert(key.to_owned(), DynValue::Bool(value));
+            }
+        }
+        for key in [
+            "up",
+            "down",
+            "dialer-proxy",
+            "name-cert-verify",
+            "interface-name",
+            "ip-version",
+        ] {
+            if let Some(value) = overrides
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())?
+            {
+                options.insert(key.to_owned(), DynValue::String(value));
+            }
+        }
+        if let Some(mark) = overrides
+            .get_i64_opt("routing-mark")
+            .map_err(|error| error.to_string())?
+        {
+            options.insert("routing-mark".to_owned(), DynValue::Int(mark));
+        }
+        if !string(&StructureDecoder::new_weak(&options), "dialer-proxy")?.is_empty() {
+            return Err("provider dialer-proxy is not supported yet".to_owned());
+        }
+        if matches!(overrides.get("override-expr"), Some(value) if !matches!(value, DynValue::Null) && !matches!(value, DynValue::Seq(expressions) if expressions.is_empty()))
+        {
+            return Err("override-expr is not supported yet".to_owned());
+        }
+        let mut renames = Vec::new();
+        for rule in proxy_maps(overrides.get("proxy-name"))?.unwrap_or_default() {
+            let decoder = StructureDecoder::new_weak(&rule);
+            let pattern = decoder
+                .get_string("pattern")
+                .map_err(|error| error.to_string())?;
+            renames.push((
+                Regex::new(&pattern).map_err(|error| error.to_string())?,
+                string(&decoder, "target")?,
+            ));
+        }
+        Ok(Self {
+            options,
+            renames,
+            prefix: string(&overrides, "additional-prefix")?,
+            suffix: string(&overrides, "additional-suffix")?,
+        })
+    }
+
+    fn apply(&self, definition: &mut Definition, original: &str) -> Result<(), String> {
+        for (key, value) in &self.options {
+            definition.insert(key.clone(), value.clone());
+        }
+        let mut name = original.to_owned();
+        for (pattern, replacement) in &self.renames {
+            name = pattern
+                .try_replacen(&name, 0, replacement.as_str())
+                .map_err(|error| error.to_string())?
+                .into_owned();
+        }
+        definition.insert(
+            "name".to_owned(),
+            DynValue::String(format!("{}{name}{}", self.prefix, self.suffix)),
+        );
+        Ok(())
+    }
+}
+
+fn proxy_maps(value: Option<&DynValue>) -> Result<Option<Vec<Definition>>, String> {
+    match value {
+        None | Some(DynValue::Null) => Ok(None),
+        Some(DynValue::Seq(entries)) => entries
+            .iter()
+            .map(|entry| match entry {
+                DynValue::Map(map) => Ok(map.clone()),
+                _ => Err("proxy list must contain mappings".to_owned()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        _ => Err("proxy list must be a sequence".to_owned()),
+    }
+}
+
+fn string(decoder: &StructureDecoder<'_>, key: &str) -> Result<String, String> {
+    decoder
+        .get_string_opt(key)
+        .map(|value| value.unwrap_or_default())
+        .map_err(|error| error.to_string())
+}
+
+struct ProviderProxy {
+    provider_name: String,
+    adapter: Arc<dyn ProxyAdapter>,
+    definition: Definition,
+}
+
+impl ProxyAdapter for ProviderProxy {
+    fn name(&self) -> &str {
+        self.adapter.name()
+    }
+    fn proxy_type(&self) -> ProxyType {
+        self.adapter.proxy_type()
+    }
+    fn support_udp(&self) -> bool {
+        self.adapter.support_udp()
+    }
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, std::io::Result<BoxedStream>> {
+        self.adapter.dial_tcp(metadata, context)
+    }
+    fn record_delay(&self, delay_ms: u16) {
+        self.adapter.record_delay(delay_ms);
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.adapter.delay_history()
+    }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        self.adapter.delay_store()
+    }
+    fn provider_name(&self) -> &str {
+        &self.provider_name
+    }
+    fn definition(&self) -> Option<&Definition> {
+        Some(&self.definition)
+    }
+}

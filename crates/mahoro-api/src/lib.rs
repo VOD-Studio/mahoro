@@ -3,6 +3,7 @@
 mod configs;
 mod dns;
 mod proxies;
+mod proxy_providers;
 mod rule_providers;
 mod streams;
 
@@ -106,6 +107,32 @@ impl Controller {
             .route("/group/{name}", get(proxies::group))
             .route("/group/{name}/", get(proxies::group))
             .route("/group/{name}/delay", get(proxies::group_delay))
+            .route("/providers/proxies", get(proxy_providers::list))
+            .route("/providers/proxies/", get(proxy_providers::list))
+            .route(
+                "/providers/proxies/{name}",
+                get(proxy_providers::get).put(proxy_providers::update),
+            )
+            .route(
+                "/providers/proxies/{name}/",
+                get(proxy_providers::get).put(proxy_providers::update),
+            )
+            .route(
+                "/providers/proxies/{name}/healthcheck",
+                get(proxy_providers::check),
+            )
+            .route(
+                "/providers/proxies/{name}/{node}",
+                get(proxy_providers::node),
+            )
+            .route(
+                "/providers/proxies/{name}/{node}/",
+                get(proxy_providers::node),
+            )
+            .route(
+                "/providers/proxies/{name}/{node}/healthcheck",
+                get(proxy_providers::node_check),
+            )
             .route("/providers/rules", get(rule_providers::list))
             .route("/providers/rules/", get(rule_providers::list))
             .route("/providers/rules/{name}", rule_providers::detail())

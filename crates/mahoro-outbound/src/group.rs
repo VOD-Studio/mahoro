@@ -2,6 +2,7 @@
 //!
 //! Ported from `reference/mihomo/adapter/outboundgroup/`.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -15,11 +16,122 @@ use tokio::task::JoinSet;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyInfo,
-    ProxyType, url_test_delay,
+    ProxyType, TrackedStream, url_test_delay,
 };
 
-/// Default health-check URL matching mihomo (`http://www.gstatic.com/generate_204`).
-pub const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
+use crate::provider::{NameFilters, ProxySnapshot, ProxySource};
+
+#[derive(Default)]
+struct GroupSnapshot {
+    inputs: Vec<ProxySnapshot>,
+    members: ProxySnapshot,
+}
+
+struct GroupMembers {
+    configured: ProxySnapshot,
+    sources: Vec<Arc<dyn ProxySource>>,
+    include: NameFilters,
+    exclude: NameFilters,
+    exclude_types: Vec<String>,
+    fallback: ProxySnapshot,
+    test_url: String,
+    cache: RwLock<Option<GroupSnapshot>>,
+}
+
+impl GroupMembers {
+    fn fixed(proxies: Vec<Arc<dyn ProxyAdapter>>) -> Self {
+        Self {
+            configured: proxies.into(),
+            sources: Vec::new(),
+            include: NameFilters::default(),
+            exclude: NameFilters::default(),
+            exclude_types: Vec::new(),
+            fallback: ProxySnapshot::default(),
+            test_url: String::new(),
+            cache: RwLock::new(None),
+        }
+    }
+
+    fn touch(&self) {
+        for source in &self.sources {
+            source.touch();
+        }
+    }
+
+    fn members(&self) -> ProxySnapshot {
+        if self.sources.is_empty() && self.exclude.is_empty() && self.exclude_types.is_empty() {
+            return if self.configured.is_empty() {
+                self.fallback.clone()
+            } else {
+                self.configured.clone()
+            };
+        }
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inputs: Vec<_> = self.sources.iter().map(|source| source.proxies()).collect();
+        if let Some(snapshot) = cache.as_ref()
+            && snapshot
+                .inputs
+                .iter()
+                .zip(&inputs)
+                .all(|(old, new)| Arc::ptr_eq(old, new))
+        {
+            return snapshot.members.clone();
+        }
+        let mut members = self.configured.to_vec();
+        for source in &inputs {
+            if self.include.is_empty() {
+                members.extend(source.iter().cloned());
+            } else {
+                let names: Vec<_> = source.iter().map(|proxy| proxy.name()).collect();
+                members.extend(
+                    self.include
+                        .ordered_indices(&names)
+                        .into_iter()
+                        .map(|idx| source[idx].clone()),
+                );
+            }
+        }
+        if self.include.len() > 1 && inputs.len() + usize::from(!self.configured.is_empty()) > 1 {
+            let names: Vec<_> = members.iter().map(|proxy| proxy.name()).collect();
+            let mut ordered = self.include.ordered_indices(&names);
+            let mut seen: std::collections::HashSet<_> =
+                ordered.iter().map(|&idx| names[idx]).collect();
+            ordered.extend(
+                names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, name)| seen.insert(*name).then_some(idx)),
+            );
+            members = ordered
+                .into_iter()
+                .map(|idx| members[idx].clone())
+                .collect();
+        }
+        members.retain(|proxy| {
+            !self.exclude.matches(proxy.name())
+                && !self
+                    .exclude_types
+                    .iter()
+                    .any(|kind| kind.eq_ignore_ascii_case(proxy.proxy_type().as_str()))
+        });
+        let members: ProxySnapshot = if members.is_empty() {
+            self.fallback.clone()
+        } else {
+            members.into()
+        };
+        *cache = Some(GroupSnapshot {
+            inputs,
+            members: members.clone(),
+        });
+        members
+    }
+}
+
+/// Default health-check URL matching mihomo (`https://www.gstatic.com/generate_204`).
+pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 /// Default health-check timeout (5s).
 pub const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default URLTest tolerance (150ms).
@@ -39,8 +151,8 @@ pub struct GroupMeta {
 /// Manual selection proxy group (`select`), supporting `PUT /proxies/:name` and `GLOBAL`.
 pub struct SelectorGroup {
     name: String,
-    proxies: Vec<Arc<dyn ProxyAdapter>>,
-    selected: RwLock<usize>,
+    proxies: GroupMembers,
+    selected: RwLock<String>,
     delays: DelayStore,
     meta: GroupMeta,
 }
@@ -56,25 +168,40 @@ impl SelectorGroup {
         if proxies.is_empty() {
             return Err(format!("selector group `{name}` has no proxies"));
         }
-        let idx = initial
-            .and_then(|sel| proxies.iter().position(|p| p.name() == sel))
-            .unwrap_or(0);
-        Ok(Self {
+        Ok(Self::with_members(
+            name,
+            GroupMembers::fixed(proxies),
+            initial,
+            meta,
+        ))
+    }
+
+    fn with_members(
+        name: String,
+        proxies: GroupMembers,
+        initial: Option<&str>,
+        meta: GroupMeta,
+    ) -> Self {
+        Self {
             name,
             proxies,
-            selected: RwLock::new(idx),
+            selected: RwLock::new(initial.unwrap_or_default().to_owned()),
             delays: DelayStore::new(),
             meta,
-        })
+        }
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
-        let idx = self
+        let members = self.proxies.members();
+        let selected = self
             .selected
             .read()
-            .map(|g| (*g).min(self.proxies.len() - 1))
-            .unwrap_or(0);
-        Arc::clone(&self.proxies[idx])
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        members
+            .iter()
+            .find(|proxy| proxy.name() == *selected)
+            .unwrap_or(&members[0])
+            .clone()
     }
 }
 
@@ -94,9 +221,29 @@ impl ProxyAdapter for SelectorGroup {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            self.proxies.touch();
             let proxy = self.current();
             proxy.dial_tcp(metadata, ctx).await
         })
+    }
+    fn dial_tracked<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
+        Box::pin(async move {
+            self.proxies.touch();
+            let proxy = self.current();
+            let mut dial = proxy.dial_tracked(metadata, ctx).await?;
+            dial.append(self);
+            Ok(dial)
+        })
+    }
+    fn members(&self) -> Option<ProxySnapshot> {
+        Some(self.proxies.members())
+    }
+    fn test_url(&self) -> Option<&str> {
+        Some(&self.proxies.test_url)
     }
     fn chain(&self, metadata: &Metadata) -> Vec<String> {
         let mut c = self.current().chain(metadata);
@@ -119,18 +266,30 @@ impl ProxyAdapter for SelectorGroup {
         Some(self.current().name().to_string())
     }
     fn all(&self) -> Option<Vec<String>> {
-        Some(self.proxies.iter().map(|p| p.name().to_string()).collect())
+        Some(
+            self.proxies
+                .members()
+                .iter()
+                .map(|p| p.name().to_string())
+                .collect(),
+        )
     }
     fn select(&self, target: &str) -> Result<(), String> {
-        let Some(idx) = self.proxies.iter().position(|p| p.name() == target) else {
+        if !self
+            .proxies
+            .members()
+            .iter()
+            .any(|proxy| proxy.name() == target)
+        {
             return Err(format!(
                 "proxy `{target}` not found in selector group `{}`",
                 self.name
             ));
-        };
-        if let Ok(mut guard) = self.selected.write() {
-            *guard = idx;
         }
+        *self
+            .selected
+            .write()
+            .map_err(|_| "selection lock poisoned")? = target.to_owned();
         Ok(())
     }
     fn info(&self) -> ProxyInfo {
@@ -162,14 +321,14 @@ impl ProxyAdapter for SelectorGroup {
 /// Latency-based auto-selecting group (`url-test`) with tolerance hysteresis.
 pub struct UrlTestGroup {
     name: String,
-    proxies: Vec<Arc<dyn ProxyAdapter>>,
+    proxies: GroupMembers,
     test_url: String,
     tolerance: u16,
     timeout: Duration,
-    fast_idx: RwLock<usize>,
+    fast_selected: RwLock<String>,
     delays: DelayStore,
     meta: GroupMeta,
-    fixed: RwLock<Option<usize>>,
+    fixed: RwLock<Option<String>>,
 }
 
 impl UrlTestGroup {
@@ -184,7 +343,25 @@ impl UrlTestGroup {
         if proxies.is_empty() {
             return Err(format!("url-test group `{name}` has no proxies"));
         }
-        Ok(Self {
+        Ok(Self::with_members(
+            name,
+            GroupMembers::fixed(proxies),
+            test_url,
+            tolerance,
+            timeout,
+            meta,
+        ))
+    }
+
+    fn with_members(
+        name: String,
+        proxies: GroupMembers,
+        test_url: String,
+        tolerance: u16,
+        timeout: Duration,
+        meta: GroupMeta,
+    ) -> Self {
+        Self {
             name,
             proxies,
             test_url: if test_url.is_empty() {
@@ -194,17 +371,18 @@ impl UrlTestGroup {
             },
             tolerance,
             timeout,
-            fast_idx: RwLock::new(0),
+            fast_selected: RwLock::new(String::new()),
             delays: DelayStore::new(),
             fixed: RwLock::new(None),
             meta,
-        })
+        }
     }
 
     /// Concurrently tests all members and updates the fastest member respecting `tolerance`.
     pub async fn refresh(&self, ctx: &DialContext) -> Vec<(String, Option<u16>)> {
+        let members = self.proxies.members();
         let mut set = JoinSet::new();
-        for (idx, proxy) in self.proxies.iter().enumerate() {
+        for (idx, proxy) in members.iter().enumerate() {
             let p = Arc::clone(proxy);
             let c = ctx.clone();
             let url = self.test_url.clone();
@@ -215,50 +393,61 @@ impl UrlTestGroup {
             });
         }
 
-        let mut results = vec![None; self.proxies.len()];
+        let mut results = vec![None; members.len()];
         while let Some(Ok((idx, delay))) = set.join_next().await {
             results[idx] = delay;
         }
 
-        let prev_idx = self.fast_idx.read().map(|g| *g).unwrap_or(0);
-        let prev_delay = results.get(prev_idx).copied().flatten();
-
-        if let Some((best_idx, best_delay)) = results
+        let mut selected = self
+            .fast_selected
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_delay = members
+            .iter()
+            .position(|proxy| proxy.name() == *selected)
+            .and_then(|idx| results[idx]);
+        if let Some((idx, delay)) = results
             .iter()
             .enumerate()
-            .filter_map(|(i, d)| d.map(|ms| (i, ms)))
-            .min_by_key(|&(_, ms)| ms)
+            .filter_map(|(idx, delay)| delay.map(|delay| (idx, delay)))
+            .min_by_key(|&(_, delay)| delay)
+            && prev_delay.is_none_or(|previous| delay.saturating_add(self.tolerance) < previous)
         {
-            let switch = match prev_delay {
-                Some(cur_ms) => best_delay.saturating_add(self.tolerance) < cur_ms,
-                None => true,
-            };
-            if switch && let Ok(mut guard) = self.fast_idx.write() {
-                *guard = best_idx;
-            }
+            *selected = members[idx].name().to_owned();
         }
-
-        self.proxies
+        members
             .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name().to_string(), results[i]))
+            .zip(results)
+            .map(|(proxy, delay)| (proxy.name().to_owned(), delay))
             .collect()
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
-        if let Ok(fixed) = self.fixed.read()
-            && let Some(index) = *fixed
-            && self.proxies[index].alive()
-        {
-            return Arc::clone(&self.proxies[index]);
+        let snapshot = self.proxies.members();
+        if let Some(proxy) = self.fixed.read().ok().and_then(|fixed| {
+            let name = fixed.as_deref()?;
+            snapshot
+                .iter()
+                .find(|proxy| proxy.name() == name && proxy.alive())
+                .cloned()
+        }) {
+            return proxy;
         }
-
-        let idx = self
-            .fast_idx
+        let selected = self
+            .fast_selected
             .read()
-            .map(|g| (*g).min(self.proxies.len() - 1))
-            .unwrap_or(0);
-        Arc::clone(&self.proxies[idx])
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(proxy) = snapshot
+            .iter()
+            .find(|proxy| proxy.name() == *selected && proxy.alive())
+        {
+            return proxy.clone();
+        }
+        snapshot
+            .iter()
+            .find(|proxy| proxy.alive())
+            .unwrap_or(&snapshot[0])
+            .clone()
     }
 }
 
@@ -278,9 +467,29 @@ impl ProxyAdapter for UrlTestGroup {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            self.proxies.touch();
             let proxy = self.current();
             proxy.dial_tcp(metadata, ctx).await
         })
+    }
+    fn dial_tracked<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
+        Box::pin(async move {
+            self.proxies.touch();
+            let proxy = self.current();
+            let mut dial = proxy.dial_tracked(metadata, ctx).await?;
+            dial.append(self);
+            Ok(dial)
+        })
+    }
+    fn members(&self) -> Option<ProxySnapshot> {
+        Some(self.proxies.members())
+    }
+    fn test_url(&self) -> Option<&str> {
+        Some(&self.proxies.test_url)
     }
     fn chain(&self, metadata: &Metadata) -> Vec<String> {
         let mut c = self.current().chain(metadata);
@@ -297,26 +506,32 @@ impl ProxyAdapter for UrlTestGroup {
         Some(&self.delays)
     }
     fn alive(&self) -> bool {
-        self.proxies.iter().any(|p| p.alive())
+        self.proxies.members().iter().any(|p| p.alive())
     }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
     }
     fn all(&self) -> Option<Vec<String>> {
-        Some(self.proxies.iter().map(|p| p.name().to_string()).collect())
+        Some(
+            self.proxies
+                .members()
+                .iter()
+                .map(|p| p.name().to_string())
+                .collect(),
+        )
     }
     fn select(&self, target: &str) -> Result<(), String> {
-        let index = if target.is_empty() {
-            None
-        } else {
-            Some(
-                self.proxies
-                    .iter()
-                    .position(|p| p.name() == target)
-                    .ok_or("proxy not exist")?,
-            )
-        };
-        *self.fixed.write().map_err(|_| "selection lock poisoned")? = index;
+        if !target.is_empty()
+            && !self
+                .proxies
+                .members()
+                .iter()
+                .any(|proxy| proxy.name() == target)
+        {
+            return Err("proxy not exist".to_owned());
+        }
+        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
+            (!target.is_empty()).then(|| target.to_owned());
         Ok(())
     }
 
@@ -325,8 +540,7 @@ impl ProxyAdapter for UrlTestGroup {
             self.fixed
                 .read()
                 .ok()
-                .and_then(|index| *index)
-                .map(|index| self.proxies[index].name().to_owned())
+                .and_then(|name| name.clone())
                 .unwrap_or_default(),
         )
     }
@@ -356,10 +570,10 @@ impl ProxyAdapter for UrlTestGroup {
 /// Priority-ordered failover group (`fallback`): selects the first alive member in order.
 pub struct FallbackGroup {
     name: String,
-    proxies: Vec<Arc<dyn ProxyAdapter>>,
+    proxies: GroupMembers,
     delays: DelayStore,
     meta: GroupMeta,
-    fixed: RwLock<Option<usize>>,
+    fixed: RwLock<Option<String>>,
 }
 
 impl FallbackGroup {
@@ -371,28 +585,35 @@ impl FallbackGroup {
         if proxies.is_empty() {
             return Err(format!("fallback group `{name}` has no proxies"));
         }
-        Ok(Self {
+        Ok(Self::with_members(name, GroupMembers::fixed(proxies), meta))
+    }
+
+    fn with_members(name: String, proxies: GroupMembers, meta: GroupMeta) -> Self {
+        Self {
             name,
             proxies,
             delays: DelayStore::new(),
             fixed: RwLock::new(None),
             meta,
-        })
+        }
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
-        if let Ok(fixed) = self.fixed.read()
-            && let Some(index) = *fixed
-            && self.proxies[index].alive()
-        {
-            return Arc::clone(&self.proxies[index]);
+        let snapshot = self.proxies.members();
+        if let Some(proxy) = self.fixed.read().ok().and_then(|fixed| {
+            let name = fixed.as_deref()?;
+            snapshot
+                .iter()
+                .find(|proxy| proxy.name() == name && proxy.alive())
+                .cloned()
+        }) {
+            return proxy;
         }
-
-        self.proxies
+        snapshot
             .iter()
-            .find(|p| p.alive())
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(&self.proxies[0]))
+            .find(|proxy| proxy.alive())
+            .unwrap_or(&snapshot[0])
+            .clone()
     }
 }
 
@@ -412,9 +633,29 @@ impl ProxyAdapter for FallbackGroup {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            self.proxies.touch();
             let proxy = self.current();
             proxy.dial_tcp(metadata, ctx).await
         })
+    }
+    fn dial_tracked<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
+        Box::pin(async move {
+            self.proxies.touch();
+            let proxy = self.current();
+            let mut dial = proxy.dial_tracked(metadata, ctx).await?;
+            dial.append(self);
+            Ok(dial)
+        })
+    }
+    fn members(&self) -> Option<ProxySnapshot> {
+        Some(self.proxies.members())
+    }
+    fn test_url(&self) -> Option<&str> {
+        Some(&self.proxies.test_url)
     }
     fn chain(&self, metadata: &Metadata) -> Vec<String> {
         let mut c = self.current().chain(metadata);
@@ -431,26 +672,32 @@ impl ProxyAdapter for FallbackGroup {
         Some(&self.delays)
     }
     fn alive(&self) -> bool {
-        self.proxies.iter().any(|p| p.alive())
+        self.proxies.members().iter().any(|p| p.alive())
     }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
     }
     fn all(&self) -> Option<Vec<String>> {
-        Some(self.proxies.iter().map(|p| p.name().to_string()).collect())
+        Some(
+            self.proxies
+                .members()
+                .iter()
+                .map(|p| p.name().to_string())
+                .collect(),
+        )
     }
     fn select(&self, target: &str) -> Result<(), String> {
-        let index = if target.is_empty() {
-            None
-        } else {
-            Some(
-                self.proxies
-                    .iter()
-                    .position(|p| p.name() == target)
-                    .ok_or("proxy not exist")?,
-            )
-        };
-        *self.fixed.write().map_err(|_| "selection lock poisoned")? = index;
+        if !target.is_empty()
+            && !self
+                .proxies
+                .members()
+                .iter()
+                .any(|proxy| proxy.name() == target)
+        {
+            return Err("proxy not exist".to_owned());
+        }
+        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
+            (!target.is_empty()).then(|| target.to_owned());
         Ok(())
     }
 
@@ -459,8 +706,7 @@ impl ProxyAdapter for FallbackGroup {
             self.fixed
                 .read()
                 .ok()
-                .and_then(|index| *index)
-                .map(|index| self.proxies[index].name().to_owned())
+                .and_then(|name| name.clone())
                 .unwrap_or_default(),
         )
     }
@@ -510,7 +756,7 @@ impl BalanceStrategy {
 /// Multi-node load-balancing proxy group (`load-balance`).
 pub struct LoadBalanceGroup {
     name: String,
-    proxies: Vec<Arc<dyn ProxyAdapter>>,
+    proxies: GroupMembers,
     strategy: BalanceStrategy,
     rr_counter: AtomicUsize,
     delays: DelayStore,
@@ -527,21 +773,35 @@ impl LoadBalanceGroup {
         if proxies.is_empty() {
             return Err(format!("load-balance group `{name}` has no proxies"));
         }
-        Ok(Self {
+        Ok(Self::with_members(
+            name,
+            GroupMembers::fixed(proxies),
+            strategy,
+            meta,
+        ))
+    }
+
+    fn with_members(
+        name: String,
+        proxies: GroupMembers,
+        strategy: BalanceStrategy,
+        meta: GroupMeta,
+    ) -> Self {
+        Self {
             name,
             proxies,
             strategy,
             rr_counter: AtomicUsize::new(0),
             delays: DelayStore::new(),
             meta,
-        })
+        }
     }
 
     fn pick(&self, metadata: &Metadata) -> Arc<dyn ProxyAdapter> {
-        let alive_list: Vec<&Arc<dyn ProxyAdapter>> =
-            self.proxies.iter().filter(|p| p.alive()).collect();
+        let members = self.proxies.members();
+        let alive_list: Vec<_> = members.iter().filter(|p| p.alive()).collect();
         let candidates: Vec<&Arc<dyn ProxyAdapter>> = if alive_list.is_empty() {
-            self.proxies.iter().collect()
+            members.iter().collect()
         } else {
             alive_list
         };
@@ -579,7 +839,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         ProxyType::LoadBalance
     }
     fn support_udp(&self) -> bool {
-        self.proxies.iter().any(|p| p.support_udp())
+        self.proxies.members().iter().any(|p| p.support_udp())
     }
     fn dial_tcp<'a>(
         &'a self,
@@ -587,9 +847,29 @@ impl ProxyAdapter for LoadBalanceGroup {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            self.proxies.touch();
             let proxy = self.pick(metadata);
             proxy.dial_tcp(metadata, ctx).await
         })
+    }
+    fn dial_tracked<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
+        Box::pin(async move {
+            self.proxies.touch();
+            let proxy = self.pick(metadata);
+            let mut dial = proxy.dial_tracked(metadata, ctx).await?;
+            dial.append(self);
+            Ok(dial)
+        })
+    }
+    fn members(&self) -> Option<ProxySnapshot> {
+        Some(self.proxies.members())
+    }
+    fn test_url(&self) -> Option<&str> {
+        Some(&self.proxies.test_url)
     }
     fn chain(&self, metadata: &Metadata) -> Vec<String> {
         let mut c = self.pick(metadata).chain(metadata);
@@ -606,10 +886,16 @@ impl ProxyAdapter for LoadBalanceGroup {
         Some(&self.delays)
     }
     fn alive(&self) -> bool {
-        self.proxies.iter().any(|p| p.alive())
+        self.proxies.members().iter().any(|p| p.alive())
     }
     fn all(&self) -> Option<Vec<String>> {
-        Some(self.proxies.iter().map(|p| p.name().to_string()).collect())
+        Some(
+            self.proxies
+                .members()
+                .iter()
+                .map(|p| p.name().to_string())
+                .collect(),
+        )
     }
     fn info(&self) -> ProxyInfo {
         ProxyInfo {
@@ -668,117 +954,241 @@ fn get_str_list(map: &IndexMap<String, DynValue>, key: &str) -> Vec<String> {
     }
 }
 
-/// Builds all configured `proxy-groups:` into `registry` (resolving nested group references
-/// iteratively) and ensures the synthetic `GLOBAL` selector group exists.
+/// Static members exposed by mihomo's generated Compatible providers.
+pub struct CompatibleGroup {
+    pub proxies: ProxySnapshot,
+    pub test_url: String,
+    pub expected_status: String,
+}
+
 pub fn build_proxy_groups(
     group_defs: &[IndexMap<String, DynValue>],
     registry: &mut IndexMap<String, Arc<dyn ProxyAdapter>>,
-    saved_selected: &std::collections::HashMap<String, String>,
+    saved_selected: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let mut pending: Vec<&IndexMap<String, DynValue>> = group_defs.iter().collect();
-    let max_passes = pending.len().saturating_add(1);
+    build_proxy_groups_with_providers(group_defs, registry, saved_selected, &IndexMap::new())
+        .map(|_| ())
+}
 
-    for _ in 0..max_passes {
-        if pending.is_empty() {
-            break;
-        }
+/// Builds configured groups and returns their Compatible provider views.
+pub fn build_proxy_groups_with_providers(
+    group_defs: &[IndexMap<String, DynValue>],
+    registry: &mut IndexMap<String, Arc<dyn ProxyAdapter>>,
+    saved_selected: &HashMap<String, String>,
+    providers: &IndexMap<String, Arc<dyn ProxySource>>,
+) -> Result<IndexMap<String, CompatibleGroup>, String> {
+    let mut compatible = IndexMap::new();
+    let default_nodes: Vec<_> = registry
+        .keys()
+        .filter(|name| {
+            !matches!(
+                name.as_str(),
+                "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
+            )
+        })
+        .cloned()
+        .collect();
+    let mut all_nodes: Vec<_> = default_nodes
+        .iter()
+        .filter(|name| !matches!(name.as_str(), "DIRECT" | "REJECT"))
+        .cloned()
+        .collect();
+    all_nodes.sort();
+    let mut all_providers: Vec<_> = providers.keys().cloned().collect();
+    all_providers.sort();
+
+    let mut pending: Vec<_> = group_defs.iter().collect();
+    while !pending.is_empty() {
         let mut next_pending = Vec::new();
         let mut progressed = false;
-
         for def in pending {
             let name = get_str(def, "name").ok_or("proxy-group missing `name`")?;
-            let gtype = get_str(def, "type")
-                .ok_or_else(|| format!("proxy-group `{name}` missing `type`"))?
-                .to_ascii_lowercase();
-            let members = get_str_list(def, "proxies");
-
-            if !members.iter().all(|m| registry.contains_key(m)) {
+            if registry.contains_key(&name) {
+                return Err(format!("proxy group {name}: the duplicate name"));
+            }
+            let kind = get_str(def, "type")
+                .ok_or_else(|| format!("proxy-group `{name}` missing `type`"))?;
+            let include_all = get_bool(def, "include-all", false);
+            let mut static_names = get_str_list(def, "proxies");
+            let mut source_names = get_str_list(def, "use");
+            let include = NameFilters::parse(&get_str(def, "filter").unwrap_or_default())?;
+            if include_all || get_bool(def, "include-all-providers", false) {
+                source_names.clone_from(&all_providers);
+            }
+            let fallback = get_str(def, "empty-fallback")
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "COMPATIBLE".to_owned());
+            if include_all || get_bool(def, "include-all-proxies", false) {
+                static_names.extend(
+                    all_nodes
+                        .iter()
+                        .filter(|name| include.is_empty() || include.matches(name))
+                        .cloned(),
+                );
+                if static_names.is_empty() && source_names.is_empty() {
+                    static_names.push(fallback.clone());
+                }
+            }
+            if !static_names
+                .iter()
+                .all(|member| registry.contains_key(member))
+            {
                 next_pending.push(def);
                 continue;
             }
-
-            let resolved: Vec<Arc<dyn ProxyAdapter>> = members
+            if static_names.is_empty() && source_names.is_empty() {
+                return Err(format!("{name}: missing proxies or use"));
+            }
+            let fallback_proxy = registry
+                .get(&fallback)
+                .or_else(|| {
+                    // Standalone adapter registries used by library consumers may have only DIRECT.
+                    (fallback == "COMPATIBLE")
+                        .then(|| registry.get("DIRECT"))
+                        .flatten()
+                })
+                .filter(|proxy| proxy.members().is_none())
+                .ok_or_else(|| format!("{name}: empty fallback proxy '{fallback}' not found"))?;
+            let sources = source_names
                 .iter()
-                .filter_map(|m| registry.get(m).cloned())
+                .map(|source| {
+                    providers
+                        .get(source)
+                        .cloned()
+                        .ok_or_else(|| format!("{name}: proxy provider {source} not found"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let configured: ProxySnapshot = static_names
+                .iter()
+                .filter_map(|member| registry.get(member).cloned())
                 .collect();
+            let url = get_str(def, "url")
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| {
+                    sources
+                        .iter()
+                        .map(|source| source.health_url())
+                        .find(|url| !url.is_empty())
+                        .unwrap_or(DEFAULT_TEST_URL)
+                        .to_owned()
+                });
+            if !configured.is_empty() {
+                if providers.contains_key(&name) {
+                    return Err(format!("{name}: duplicate provider"));
+                }
+                compatible.insert(
+                    name.clone(),
+                    CompatibleGroup {
+                        proxies: configured.clone(),
+                        test_url: url.clone(),
+                        expected_status: get_str(def, "expected-status")
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| "*".to_owned()),
+                    },
+                );
+            }
+            let members = GroupMembers {
+                configured,
+                sources,
+                include,
+                exclude: NameFilters::parse(&get_str(def, "exclude-filter").unwrap_or_default())?,
+                exclude_types: get_str(def, "exclude-type")
+                    .into_iter()
+                    .flat_map(|types| types.split('|').map(str::to_owned).collect::<Vec<_>>())
+                    .collect(),
+                fallback: Arc::from([fallback_proxy.clone()]),
+                test_url: url.clone(),
+                cache: RwLock::new(None),
+            };
             let meta = GroupMeta {
                 hidden: get_bool(def, "hidden", false),
                 icon: get_str(def, "icon").unwrap_or_default(),
             };
-
-            let group: Arc<dyn ProxyAdapter> = match gtype.as_str() {
-                "select" => Arc::new(SelectorGroup::new(
+            let selected = saved_selected.get(&name).map(String::as_str);
+            let group: Arc<dyn ProxyAdapter> = match kind.to_ascii_lowercase().as_str() {
+                "select" => Arc::new(SelectorGroup::with_members(
                     name.clone(),
-                    resolved,
-                    saved_selected.get(&name).map(String::as_str),
+                    members,
+                    selected,
                     meta,
-                )?),
-                "url-test" => Arc::new(UrlTestGroup::new(
-                    name.clone(),
-                    resolved,
-                    get_str(def, "url").unwrap_or_else(|| DEFAULT_TEST_URL.to_string()),
-                    get_u16(def, "tolerance").unwrap_or(DEFAULT_TOLERANCE_MS),
-                    DEFAULT_TEST_TIMEOUT,
-                    meta,
-                )?),
-                "fallback" => Arc::new(FallbackGroup::new(name.clone(), resolved, meta)?),
-                "load-balance" => {
-                    let strat = get_str(def, "strategy")
-                        .map(|s| BalanceStrategy::parse(&s))
-                        .unwrap_or_default();
-                    Arc::new(LoadBalanceGroup::new(name.clone(), resolved, strat, meta)?)
+                )),
+                "url-test" => {
+                    let mut group = UrlTestGroup::with_members(
+                        name.clone(),
+                        members,
+                        url,
+                        get_u16(def, "tolerance").unwrap_or(DEFAULT_TOLERANCE_MS),
+                        get_u16(def, "timeout")
+                            .filter(|timeout| *timeout != 0)
+                            .map_or(DEFAULT_TEST_TIMEOUT, |timeout| {
+                                Duration::from_millis(u64::from(timeout))
+                            }),
+                        meta,
+                    );
+                    group.fixed = RwLock::new(selected.map(str::to_owned));
+                    Arc::new(group)
                 }
+                "fallback" => {
+                    let mut group = FallbackGroup::with_members(name.clone(), members, meta);
+                    group.fixed = RwLock::new(selected.map(str::to_owned));
+                    Arc::new(group)
+                }
+                "load-balance" => Arc::new(LoadBalanceGroup::with_members(
+                    name.clone(),
+                    members,
+                    get_str(def, "strategy")
+                        .map(|strategy| BalanceStrategy::parse(&strategy))
+                        .unwrap_or_default(),
+                    meta,
+                )),
                 other => {
                     return Err(format!(
                         "unsupported proxy-group type `{other}` for `{name}`"
                     ));
                 }
             };
-
-            if matches!(group.proxy_type(), ProxyType::Fallback | ProxyType::UrlTest)
-                && let Some(selected) = saved_selected.get(&name)
-            {
-                let _ = group.select(selected);
-            }
             registry.insert(name, group);
             progressed = true;
         }
-
-        pending = next_pending;
-        if !progressed && !pending.is_empty() {
-            let unresolved: Vec<String> =
-                pending.iter().filter_map(|d| get_str(d, "name")).collect();
+        if !progressed && !next_pending.is_empty() {
+            let unresolved: Vec<_> = next_pending
+                .iter()
+                .filter_map(|def| get_str(def, "name"))
+                .collect();
             return Err(format!(
                 "unresolved or cyclic proxy-group references: {}",
                 unresolved.join(", ")
             ));
         }
+        pending = next_pending;
     }
 
-    // Ensure `GLOBAL` selector exists (matching mihomo's synthetic GLOBAL group).
-    if !registry.contains_key("GLOBAL") {
-        let all_members: Vec<Arc<dyn ProxyAdapter>> = registry
-            .values()
-            .filter(|proxy| {
-                !matches!(
-                    proxy.name(),
-                    "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
-                )
-            })
-            .cloned()
-            .collect();
-        if !all_members.is_empty() {
+    let default_proxies: Vec<_> = default_nodes
+        .iter()
+        .cloned()
+        .chain(group_defs.iter().filter_map(|def| get_str(def, "name")))
+        .filter_map(|name| registry.get(&name).cloned())
+        .collect();
+    if !default_proxies.is_empty() {
+        compatible.insert(
+            "default".to_owned(),
+            CompatibleGroup {
+                proxies: Arc::from(default_proxies.clone()),
+                test_url: String::new(),
+                expected_status: "*".to_owned(),
+            },
+        );
+        if !registry.contains_key("GLOBAL") {
             let global = SelectorGroup::new(
-                "GLOBAL".to_string(),
-                all_members,
+                "GLOBAL".to_owned(),
+                default_proxies,
                 saved_selected.get("GLOBAL").map(String::as_str),
                 GroupMeta::default(),
             )?;
-            registry.insert("GLOBAL".to_string(), Arc::new(global));
+            registry.insert("GLOBAL".to_owned(), Arc::new(global));
         }
     }
-
-    Ok(())
+    Ok(compatible)
 }
 
 #[cfg(test)]

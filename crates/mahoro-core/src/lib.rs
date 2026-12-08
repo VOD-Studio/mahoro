@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod proxy_provider;
 mod resource;
 pub mod rule_provider;
 pub mod stats;

@@ -20,6 +20,7 @@ android-cmfa = ["mahoro-tun/android-cmfa"]
 [dependencies]
 base64 = "0.22"
 flate2 = "1"
+fancy-regex = "0.21"
 hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

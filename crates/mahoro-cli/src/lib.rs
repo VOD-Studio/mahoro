@@ -285,9 +285,6 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     let config = settings.load().ok()?;
     ensure_supported_inbounds(&config.raw).ok()?;
     check_controller(&config.raw).ok()?;
-    if !config.raw.proxy_providers.is_empty() {
-        return None;
-    }
     Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)
         .ok()?;
     Some(match start(settings, config) {

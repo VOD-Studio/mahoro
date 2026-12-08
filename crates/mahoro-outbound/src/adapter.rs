@@ -14,7 +14,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
 use mahoro_common::metadata::{Metadata, Network};
+use mahoro_common::structure::DynValue;
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::Dialer;
 use serde::Serialize;
@@ -286,6 +288,20 @@ impl DialContext {
     }
 }
 
+/// A dial and its routing trace, taken from the same selected member generation.
+pub struct TrackedStream {
+    pub stream: BoxedStream,
+    pub chain: Vec<String>,
+    pub provider_chain: Vec<String>,
+}
+
+impl TrackedStream {
+    pub fn append(&mut self, adapter: &(impl ProxyAdapter + ?Sized)) {
+        self.chain.push(adapter.name().to_owned());
+        self.provider_chain.push(adapter.provider_name().to_owned());
+    }
+}
+
 /// Unified async outbound proxy interface mirroring mihomo's `constant.ProxyAdapter`.
 pub trait ProxyAdapter: Send + Sync {
     /// Unique proxy or group name.
@@ -303,6 +319,37 @@ pub trait ProxyAdapter: Send + Sync {
         metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>>;
+
+    fn dial_tracked<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
+        Box::pin(async move {
+            let stream = self.dial_tcp(metadata, ctx).await?;
+            Ok(TrackedStream {
+                stream,
+                chain: vec![self.name().to_owned()],
+                provider_chain: vec![self.provider_name().to_owned()],
+            })
+        })
+    }
+
+    fn provider_name(&self) -> &str {
+        ""
+    }
+
+    fn definition(&self) -> Option<&IndexMap<String, DynValue>> {
+        None
+    }
+
+    fn members(&self) -> Option<crate::provider::ProxySnapshot> {
+        None
+    }
+
+    fn test_url(&self) -> Option<&str> {
+        None
+    }
 
     /// Resolves the ordered proxy chain (leaf proxy first, outer group last) for `metadata`.
     fn chain(&self, _metadata: &Metadata) -> Vec<String> {

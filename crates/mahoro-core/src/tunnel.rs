@@ -21,8 +21,9 @@ use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
 use mahoro_outbound::adapter::{DialContext, ProxyAdapter, ProxyInfo, ProxyType};
-use mahoro_outbound::group::build_proxy_groups;
+use mahoro_outbound::group::build_proxy_groups_with_providers;
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
+use mahoro_outbound::provider::ProxySource;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
 use serde::Serialize;
@@ -31,6 +32,7 @@ use tokio::sync::Notify;
 
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
+use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::http::HttpSettings;
 use crate::rule_provider::{RuleFileWatcher, RuleProvider, RuleProviders};
 use crate::stats::{ConnectionManager, NewTrackerParams};
@@ -78,6 +80,7 @@ pub struct Tunnel {
     rule_file_watcher: Mutex<Option<RuleFileWatcher>>,
     rule_provider_tasks: Mutex<tokio::task::JoinSet<()>>,
     rule_provider_http: HttpSettings,
+    proxy_providers: ProxyProviders,
     proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
@@ -120,6 +123,7 @@ impl Tunnel {
             rule_file_watcher: Mutex::new(None),
             rule_provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
             rule_provider_http: HttpSettings::default(),
+            proxy_providers: ProxyProviders::new(),
             proxies: RwLock::new(proxies),
             resolver,
             dialer: RwLock::new(dialer),
@@ -289,13 +293,42 @@ impl Tunnel {
             .clone();
         for pmap in &raw.proxies {
             let adapter = parse_proxy(pmap)?;
-            registry.insert(adapter.name().to_string(), adapter);
+            if registry.contains_key(adapter.name()) {
+                return Err(format!("proxy {} is the duplicate name", adapter.name()));
+            }
+            registry.insert(adapter.name().to_owned(), adapter);
         }
         let saved_selected = cache
             .as_deref()
             .and_then(|c| c.selected_map().ok())
             .unwrap_or_default();
-        build_proxy_groups(&raw.proxy_groups, &mut registry, &saved_selected)?;
+        for (name, definition) in &raw.proxy_providers {
+            if name == "default" {
+                return Err("can not defined a provider called `default`".to_owned());
+            }
+            let provider = ProxyProvider::from_config(name, definition)
+                .map_err(|error| format!("parse proxy provider {name} error: {error}"))?;
+            tunnel
+                .proxy_providers
+                .insert(name.clone(), Arc::new(provider));
+        }
+        let sources = tunnel
+            .proxy_providers
+            .iter()
+            .map(|(name, provider)| (name.clone(), provider.clone() as Arc<dyn ProxySource>))
+            .collect();
+        let compatible = build_proxy_groups_with_providers(
+            &raw.proxy_groups,
+            &mut registry,
+            &saved_selected,
+            &sources,
+        )?;
+        for (name, group) in compatible {
+            tunnel.proxy_providers.insert(
+                name.clone(),
+                Arc::new(ProxyProvider::compatible(name, group)?),
+            );
+        }
         tunnel.update_proxies(registry);
 
         tunnel.update_rules(
@@ -333,6 +366,16 @@ impl Tunnel {
             .dialer
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Self::dialer_for(raw);
+    }
+
+    #[must_use]
+    pub fn proxy_providers(&self) -> &ProxyProviders {
+        &self.proxy_providers
+    }
+
+    pub async fn refresh_proxy_provider(&self, provider: &ProxyProvider) -> Result<(), String> {
+        provider.mark_updated();
+        Ok(())
     }
 
     #[must_use]
@@ -685,18 +728,17 @@ impl Tunnel {
         }
 
         let matched = self.match_proxy(&mut metadata).await;
-        let chains = matched.adapter.chain(&metadata);
         let ctx = self.dial_context();
-        let mut outbound = matched.adapter.dial_tcp(&metadata, &ctx).await?;
+        let dial = matched.adapter.dial_tracked(&metadata, &ctx).await?;
+        let mut outbound = dial.stream;
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();
         }
-        let provider_chains = vec![String::new(); chains.len()];
 
         let tracker = self.stats.track(NewTrackerParams {
             metadata,
-            chains,
-            provider_chains,
+            chains: dial.chain,
+            provider_chains: dial.provider_chain,
             rule: matched.rule_name,
             rule_payload: matched.rule_payload,
             initial_upload: 0,

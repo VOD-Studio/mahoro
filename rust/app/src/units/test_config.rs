@@ -141,7 +141,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
 
     let start = Instant::now();
     let validated = parse_and_validate(&config_bytes).ok().filter(|config| {
-        if config.raw.rule_providers.is_empty() {
+        if config.raw.rule_providers.is_empty() && config.raw.proxy_providers.is_empty() {
             return true;
         }
         let Ok(cwd) = std::env::current_dir() else {

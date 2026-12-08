@@ -24,6 +24,7 @@ proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+fancy-regex = "0.21"
 indexmap = "2"
 mahoro-common.workspace = true
 mahoro-dns.workspace = true

@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod group;
 pub mod outbound;
+pub mod provider;
 
 /// Returns enabled outbound compile-time feature tags (aligned with mihomo build tags).
 #[must_use]

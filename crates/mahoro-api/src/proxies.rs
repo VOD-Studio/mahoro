@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use mahoro_common::structure::DynValue;
 use mahoro_core::config::RawConfig;
 use mahoro_outbound::adapter::{ProxyAdapter, ProxyType, url_test_delay_expected};
+use mahoro_outbound::provider::parse_expected_status;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,7 +33,7 @@ pub async fn reject_method(
     Ok(StatusCode::METHOD_NOT_ALLOWED)
 }
 
-fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
+pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
     let info = proxy.info();
     let group = info.all.is_some();
     let definition = if group {
@@ -40,9 +41,11 @@ fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
     } else {
         &config.proxies
     };
-    let definition = definition
-        .iter()
-        .find(|def| matches!(def.get("name"), Some(DynValue::String(name)) if name == &info.name));
+    let definition = proxy.definition().or_else(|| {
+        definition.iter().find(
+            |def| matches!(def.get("name"), Some(DynValue::String(name)) if name == &info.name),
+        )
+    });
     let string = |key: &str| -> &str {
         match definition.and_then(|d| d.get(key)) {
             Some(DynValue::String(value)) => value,
@@ -63,8 +66,13 @@ fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
     let mut result = json!({
         "type": info.proxy_type, "name": info.name, "udp": info.udp && !flag("disable-udp"),
         "uot": flag("udp-over-tcp"), "xudp": info.xudp, "tfo": flag("tfo"), "mptcp": flag("mptcp"),
-        "smux": false, "interface": string("interface-name"), "routing-mark": 0,
-        "provider-name": "", "dialer-proxy": string("dialer-proxy"), "alive": alive,
+        "smux": false, "interface": string("interface-name"),
+        "routing-mark": match definition.and_then(|def| def.get("routing-mark")) {
+            Some(DynValue::Int(value)) => *value,
+            Some(DynValue::Uint(value)) => *value as i64,
+            _ => 0,
+        },
+        "provider-name": proxy.provider_name(), "dialer-proxy": string("dialer-proxy"), "alive": alive,
         "history": proxy.delay_history(), "extra": extra,
     });
     if let Some(all) = info.all {
@@ -72,7 +80,10 @@ fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
         if info.proxy_type != ProxyType::LoadBalance {
             result["now"] = json!(info.now);
         }
-        let url = string("url");
+        let url = proxy
+            .test_url()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| string("url"));
         result["testUrl"] = json!(if info.proxy_type == ProxyType::Selector {
             if url == DEFAULT_TEST_URL { "" } else { url }
         } else if url.is_empty() {
@@ -219,34 +230,7 @@ fn delay_params(params: &[(String, String)], group: bool) -> Result<DelayParams<
         .filter(|ms| group || i16::try_from(*ms).is_ok())
         .ok_or_else(ApiError::bad_request)?;
     let expected = param("expected").trim();
-    let mut ranges = Vec::new();
-    if !matches!(expected, "" | "*") {
-        let parts: Vec<_> = expected.split(['/', ',']).collect();
-        if parts.len() > 28 {
-            return Err(ApiError::bad_request());
-        }
-        for item in parts.into_iter().filter(|part| !part.is_empty()) {
-            let item = item.trim();
-            let (start, end) = if item.is_empty() {
-                ("0", "0")
-            } else {
-                item.split_once('-').unwrap_or((item, item))
-            };
-            let parse_number = |number: &str| -> Result<u16, ApiError> {
-                let number = number.trim_matches(['[', ']', ' ']);
-                if number.starts_with('+') {
-                    return Err(ApiError::bad_request());
-                }
-                number
-                    .parse::<u64>()
-                    .map(|n| n as u16)
-                    .map_err(|_| ApiError::bad_request())
-            };
-            let start = parse_number(start)?;
-            let end = parse_number(end)?;
-            ranges.push(start.min(end)..=end.max(start));
-        }
-    }
+    let ranges = parse_expected_status(expected).map_err(|_| ApiError::bad_request())?;
     Ok(DelayParams {
         url: param("url"),
         timeout: Duration::from_millis(timeout.max(0) as u64),
@@ -261,9 +245,17 @@ pub async fn delay(
 ) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
     let proxy = find(&config, &name)?;
-    let p = delay_params(&query, false)?;
+    proxy_delay(&config, &*proxy, &query).await
+}
+
+pub(crate) async fn proxy_delay(
+    config: &RunningConfig,
+    proxy: &dyn ProxyAdapter,
+    query: &[(String, String)],
+) -> Result<Json<Value>, ApiError> {
+    let p = delay_params(query, false)?;
     let delay = url_test_delay_expected(
-        &*proxy,
+        proxy,
         &config.tunnel.dial_context(),
         p.url,
         p.timeout,
@@ -290,7 +282,7 @@ pub async fn group_delay(
 ) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
     let proxy = find(&config, &name)?;
-    let members = proxy.all().ok_or_else(ApiError::not_found)?;
+    let members = proxy.members().ok_or_else(ApiError::not_found)?;
     if matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Fallback) {
         let _ = config.tunnel.select_proxy(&name, "");
     }
@@ -305,10 +297,7 @@ pub async fn group_delay(
     let url: Arc<str> = Arc::from(url);
     let expected = Arc::new(p.expected);
     let mut tasks = tokio::task::JoinSet::new();
-    for member in members
-        .into_iter()
-        .filter_map(|name| config.tunnel.get_proxy(&name))
-    {
+    for member in members.iter().cloned() {
         let context = context.clone();
         let url = Arc::clone(&url);
         let expected = Arc::clone(&expected);
