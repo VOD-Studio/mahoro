@@ -378,9 +378,9 @@ async fn route_datagrams(
     tunnel: Arc<Tunnel>,
     replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
-    let buffer_len = match &reader {
-        DatagramReader::Trojan(_) => MAX_PACKET_LEN,
-        DatagramReader::Framed(_) => usize::from(u16::MAX),
+    let (buffer_len, can_reply) = match &reader {
+        DatagramReader::Trojan(_) => (MAX_PACKET_LEN, true),
+        DatagramReader::Framed(reader) => (usize::from(u16::MAX), reader.can_reply()),
     };
     let mut buffer = vec![0; buffer_len];
     let mut receive = async || {
@@ -426,6 +426,12 @@ async fn route_datagrams(
                         |(), source, payload| {
                             let replies = &replies;
                             async move {
+                                if !can_reply {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "packetaddr has no outer reply address",
+                                    ));
+                                }
                                 replies
                                     .send((source, payload))
                                     .await

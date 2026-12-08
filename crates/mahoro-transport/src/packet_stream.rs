@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::packetaddr;
 use crate::socks5::{ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, SocksAddr};
 
 pub(crate) enum PacketFrame<'a, Address = SocketAddr> {
@@ -70,13 +71,50 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
 }
 
 /// Address encoding for datagrams with a two-byte payload length.
-pub enum PacketMode {
+pub struct PacketMode {
+    address: AddressMode,
+    packetaddr: bool,
+}
+
+enum AddressMode {
     Fixed(SocksAddr),
     Socks5,
     Uot,
 }
 
 impl PacketMode {
+    pub(crate) const UOT: Self = Self {
+        address: AddressMode::Uot,
+        packetaddr: false,
+    };
+
+    pub(crate) fn fixed(dst: SocksAddr) -> Self {
+        let packetaddr = is_packetaddr(&dst);
+        Self {
+            address: AddressMode::Fixed(dst),
+            packetaddr,
+        }
+    }
+
+    pub(crate) fn socks5(dst: &SocksAddr) -> Self {
+        Self {
+            address: AddressMode::Socks5,
+            packetaddr: is_packetaddr(dst),
+        }
+    }
+
+    pub(crate) fn uot(dst: &SocksAddr) -> Self {
+        Self {
+            packetaddr: is_packetaddr(dst),
+            ..Self::UOT
+        }
+    }
+
+    /// V2Fly's empty reply destination can only be sent on a connected carrier.
+    fn can_reply(&self) -> bool {
+        !self.packetaddr || matches!(self.address, AddressMode::Fixed(_))
+    }
+
     pub fn reader<IO: AsyncRead + Unpin>(&self, io: IO) -> UdpReader<'_, IO> {
         UdpReader {
             mode: self,
@@ -85,6 +123,18 @@ impl PacketMode {
     }
 
     pub(crate) fn encode(&self, address: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
+        if self.packetaddr {
+            if !self.can_reply() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "packetaddr has no outer reply address",
+                ));
+            }
+            let target = address.to_socket_addr().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "packetaddr: fqdn unsupported")
+            })?;
+            return packetaddr::encode_frame(target, payload);
+        }
         let length = u16::try_from(payload.len()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,10 +142,10 @@ impl PacketMode {
             )
         })?;
         let mut frame = Vec::with_capacity(payload.len() + 21);
-        match self {
-            Self::Fixed(_) => {}
-            Self::Socks5 => address.encode(&mut frame)?,
-            Self::Uot => {
+        match &self.address {
+            AddressMode::Fixed(_) => {}
+            AddressMode::Socks5 => address.encode(&mut frame)?,
+            AddressMode::Uot => {
                 address.encode(&mut frame)?;
                 frame[0] = match address {
                     SocksAddr::Ipv4(..) => 0,
@@ -119,10 +169,10 @@ impl PacketMode {
     }
 
     fn decode_address(&self, data: &[u8]) -> io::Result<(SocksAddr, usize)> {
-        match self {
-            Self::Fixed(address) => Ok((address.clone(), 0)),
-            Self::Socks5 => SocksAddr::decode_slice(data),
-            Self::Uot => {
+        match &self.address {
+            AddressMode::Fixed(address) => Ok((address.clone(), 0)),
+            AddressMode::Socks5 => SocksAddr::decode_slice(data),
+            AddressMode::Uot => {
                 let family = match data.first() {
                     Some(0) => ATYP_IPV4,
                     Some(1) => ATYP_IPV6,
@@ -154,14 +204,25 @@ impl PacketMode {
             return Ok(None);
         };
         let frame_len = header_len + usize::from(u16::from_be_bytes([length[0], length[1]]));
-        Ok(data
-            .get(header_len..frame_len)
-            .map(|payload| PacketFrame::Datagram {
-                source: target,
-                payload,
-                frame_len,
-            }))
+        let Some(payload) = data.get(header_len..frame_len) else {
+            return Ok(None);
+        };
+        let (target, payload) = if self.packetaddr {
+            let (address, payload) = packetaddr::decode_packet(payload)?;
+            (SocksAddr::from_socket_addr(address), payload)
+        } else {
+            (target, payload)
+        };
+        Ok(Some(PacketFrame::Datagram {
+            source: target,
+            payload,
+            frame_len,
+        }))
     }
+}
+
+fn is_packetaddr(address: &SocksAddr) -> bool {
+    matches!(address, SocksAddr::Domain(host, _) if host == packetaddr::MAGIC_ADDRESS)
 }
 
 pub struct UdpReader<'a, IO> {
@@ -170,6 +231,10 @@ pub struct UdpReader<'a, IO> {
 }
 
 impl<IO: AsyncRead + Unpin> UdpReader<'_, IO> {
+    pub fn can_reply(&self) -> bool {
+        self.mode.can_reply()
+    }
+
     pub async fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocksAddr)> {
         self.reader
             .receive(buffer, |data| self.mode.decode(data))

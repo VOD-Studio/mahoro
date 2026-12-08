@@ -80,6 +80,7 @@
 - sing-mux 入站支持 H2Mux。参考 mihomo 客户端在 TLS 和带填充的 WebSocket 上验证了同一会话并发转发、TCP 大流量、UDP、TCP 半关闭和控制面元数据。[Trojan sing-mux 客户端实机对照](app-cases/trojan-sing-mux-client-parity.py)
 - sing-mux 入站支持 YAMux。上述客户端用例同时覆盖 YAMux，并验证第 1,001 条子流被单独重置后原有子流仍可用。Rust 库的 RTT 探测与参考版的 30 秒空闲保活存在差异。[YAMux 依赖研究](research/sing-yamux.md)
 - Trojan 入站接受 sing UDP-over-TCP v1 和 v2 的特殊目的地。实机对照覆盖 v2 固定目的地、逐包寻址、IPv4、IPv6、域名、空数据报、关闭控制面会话后继续转发，以及 WebSocket、原生 smux 和 sing-mux 子流。[Trojan UDP-over-TCP 实机对照](app-cases/trojan-uot-inbound-parity.py)
+- UDP-over-TCP v2 和 sing-mux 的固定目的地数据报可承载 V2Fly packetaddr。实机使用同一子流访问多个 IPv4 和 IPv6 目标，并验证逐包寻址外层缺少回包地址时，上行仍能到达 packetaddr 指定的目标。[Trojan packetaddr 实机对照](app-cases/trojan-uot-inbound-parity.py)
 - Trojan WebSocket 在认证失败或 sing-mux 填充要求未满足时，发送状态码为 1000 的 Close 帧后关闭连接。参考 mihomo、独立 Mahoro 和 Front Door 均通过帧级对照。[WebSocket 拒绝实机对照](app-cases/trojan-sing-mux-parity.py)
 - Trojan-SS 的入站 `ss-option` 和出站 `ss-opts` 支持参考 mihomo 的 10 种 AEAD、10 种旧版流加密及 `DUMMY`。独立 Mahoro、Front Door 与参考 mihomo 的各方向均通过 23 项 TCP/UDP 用例，另外验证了无证书入站、错误凭据及不支持的算法。Front Door 回退日志为空。[Trojan-SS 实机对照](app-cases/trojan-ss-parity.py)
 - Trojan 传输断开后，空闲 UDP 会话保留到 60 秒超时，控制面可以提前关闭该会话。实机脚本的 `--verify-expiry` 会等待会话自然过期。[Trojan UDP 生命周期实机对照](app-cases/trojan-inbound-parity.py)

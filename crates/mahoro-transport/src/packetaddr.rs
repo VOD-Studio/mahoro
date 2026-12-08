@@ -26,23 +26,28 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> PacketAddr<IO> {
     }
 
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
-        let addr_len = if target.is_ipv4() { 7 } else { 19 };
-        let size = u16::try_from(addr_len + payload.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "packetaddr datagram too large")
-        })?;
-        let mut frame = Vec::with_capacity(2 + usize::from(size));
-        frame.extend_from_slice(&size.to_be_bytes());
-        encode_address(target, &mut frame)?;
-        frame.extend_from_slice(payload);
+        let frame = encode_frame(target, payload)?;
         let mut writer = self.writer.lock().await;
         writer.write_all(&frame).await?;
         writer.flush().await?;
-        Ok(usize::from(size))
+        Ok(frame.len() - 2)
     }
 
     pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.reader.lock().await.receive(output, decode).await
     }
+}
+
+pub(crate) fn encode_frame(target: SocketAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let addr_len = if target.is_ipv4() { 7 } else { 19 };
+    let size = u16::try_from(addr_len + payload.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "packetaddr datagram too large")
+    })?;
+    let mut frame = Vec::with_capacity(2 + usize::from(size));
+    frame.extend_from_slice(&size.to_be_bytes());
+    encode_address(target, &mut frame)?;
+    frame.extend_from_slice(payload);
+    Ok(frame)
 }
 
 pub(crate) fn encode_address(target: SocketAddr, out: &mut Vec<u8>) -> io::Result<()> {

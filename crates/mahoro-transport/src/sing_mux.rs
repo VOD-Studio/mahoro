@@ -181,9 +181,9 @@ impl StreamRequest {
         Ok(if flags & 1 == 0 {
             Self::Tcp(destination)
         } else if flags & 2 == 0 {
-            Self::Udp(PacketMode::Fixed(destination))
+            Self::Udp(PacketMode::fixed(destination))
         } else {
-            Self::Udp(PacketMode::Socks5)
+            Self::Udp(PacketMode::socks5(&destination))
         })
     }
 }

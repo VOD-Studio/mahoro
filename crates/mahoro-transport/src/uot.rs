@@ -40,14 +40,14 @@ impl UotVersion {
 
     pub async fn accept(self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<PacketMode> {
         if matches!(self, Self::Legacy) {
-            return Ok(PacketMode::Uot);
+            return Ok(PacketMode::UOT);
         }
         let connected = io.read_u8().await? != 0;
         let address = SocksAddr::read_async(io).await?;
         Ok(if connected {
-            PacketMode::Fixed(address)
+            PacketMode::fixed(address)
         } else {
-            PacketMode::Uot
+            PacketMode::uot(&address)
         })
     }
 }
@@ -85,7 +85,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
                 "UDP-over-TCP payload too large",
             ));
         }
-        let frame = PacketMode::Uot.encode(&SocksAddr::from_socket_addr(target), payload)?;
+        let frame = PacketMode::UOT.encode(&SocksAddr::from_socket_addr(target), payload)?;
 
         let mut writer = self.writer.lock().await;
         writer.write_all(&frame).await?;
@@ -116,7 +116,7 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
         source,
         payload,
         frame_len,
-    }) = PacketMode::Uot.decode(buffer)?
+    }) = PacketMode::UOT.decode(buffer)?
     else {
         return Ok(None);
     };

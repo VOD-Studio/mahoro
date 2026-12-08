@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
+from queue import Queue
 import runpy
 import socket
 import socketserver
@@ -22,10 +23,17 @@ LOOPBACK, daemon, free_ports, read, request, serving, target = (
 LEGACY = "sp.udp-over-tcp.arpa"
 V2 = "sp.v2.udp-over-tcp.arpa"
 LOCAL_DOMAIN = "uot-fixture.test"
+PACKETADDR = "sp.packet-addr.v2fly.arpa"
 
 
 class Udp6Server(socketserver.UDPServer):
     address_family = socket.AF_INET6
+
+
+class ObservedUdpEcho(trojan["tunnel"]["UdpEcho"]):
+    def handle(self):
+        self.server.received.put(self.request[0])
+        super().handle()
 
 
 class Child:
@@ -74,7 +82,7 @@ def route(ctl, source_port, name, inbound_port, destination_port):
     return row["id"]
 
 
-def exercise(binary, udp, second, ipv6):
+def exercise(binary, udp, second, ipv6, observed):
     ctl, mixed, plain, framed = free_ports(4)
     common = {"type": "trojan", "listen": LOOPBACK, "allow-insecure": True,
               "users": [{"username": "uot", "password": "local"}]}
@@ -151,8 +159,58 @@ listeners: {json.dumps(listeners)}
                 assert read(child, 1) == b"\x00"
                 reply(child, b"", b"A", b"nested")
                 route(ctl, stream.getsockname()[1], "Raw", plain, udp)
+
+            for mux in (False, True):
+                with trojan["connect"](plain) as stream:
+                    address = target(PACKETADDR, 0)
+                    if mux:
+                        trojan["handshake"](stream, "local", sing["MUX_ADDRESS"])
+                        stream.sendall(b"\x00\x00")
+                        session = smux["Session"](stream)
+                        sing["open_stream"](session, 3, 1, address)
+                        wire = Child(session, 3)
+                    else:
+                        trojan["handshake"](stream, "local", target(V2, 0))
+                        stream.sendall(b"\x01" + address)
+                        wire = stream
+                    for index, (destination, tag, port) in enumerate((
+                        (first_target, b"A", udp),
+                        (target(LOOPBACK, second), b"B", second),
+                        (b"\x02" + v6_target[1:], b"V", ipv6),
+                    )):
+                        payload = tag * (index + 1)
+                        wire.sendall(packet(b"", destination + payload))
+                        if mux and index == 0:
+                            assert read(wire, 1) == b"\x00"
+                        length = struct.unpack("!H", read(wire, 2))[0]
+                        assert length == len(destination) + 3 + len(payload), length
+                        assert read(wire, len(destination)) == destination
+                        assert read(wire, 1) == tag
+                        read(wire, 2)  # UDP source port reported by the echo.
+                        assert read(wire, len(payload)) == payload
+                    route(ctl, stream.getsockname()[1], "Raw", plain, udp)
+
+            with trojan["connect"](plain) as stream:
+                trojan["handshake"](stream, "local", target(V2, 0))
+                payload = b"addressed packetaddr upload"
+                inner = target(LOOPBACK, second) + payload
+                stream.sendall(b"\x00" + target(PACKETADDR, 0) + packet(first_address, inner))
+                for _ in range(16):
+                    if observed.get(timeout=3) == payload:
+                        break
+                else:
+                    raise AssertionError("the inner packetaddr destination received no datagram")
+                # An addressed carrier cannot encode the empty packetaddr reply destination.
+                stream.settimeout(0.2)
+                try:
+                    result = stream.recv(1)
+                except TimeoutError:
+                    pass
+                else:
+                    raise AssertionError(f"expected the carrier to stay open without a reply, received {result!r}")
         assert not fallback.exists() or not fallback.read_bytes(), binary
-    print(f"{binary}: Trojan UDP-over-TCP legacy, v2, routing, renewal, WebSocket and mux passed", flush=True)
+    print(f"{binary}: Trojan UDP-over-TCP legacy, v2, routing, renewal, WebSocket, mux and packetaddr passed",
+          flush=True)
 
 
 def main():
@@ -163,17 +221,20 @@ def main():
     args = parser.parse_args()
     with ExitStack() as stack:
         ports = []
+        observed = Queue()
         for server_type, host, tag in (
             (socketserver.UDPServer, LOOPBACK, b"A"),
             (socketserver.UDPServer, LOOPBACK, b"B"),
             (Udp6Server, "::1", b"V"),
         ):
-            server = server_type((host, 0), trojan["tunnel"]["UdpEcho"])
+            handler = ObservedUdpEcho if tag == b"B" else trojan["tunnel"]["UdpEcho"]
+            server = server_type((host, 0), handler)
             server.tag = tag
+            server.received = observed
             ports.append(stack.enter_context(serving(server)))
         for binary in (args.original, args.build, args.front_door):
             if binary:
-                exercise(str(Path(binary).resolve()), *ports)
+                exercise(str(Path(binary).resolve()), *ports, observed)
 
 
 if __name__ == "__main__":
