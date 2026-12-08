@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UdpPacket;
+use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
 use mahoro_net::transparent;
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
@@ -159,7 +159,7 @@ impl UdpSessions {
         metadata.dscp = dscp;
         metadata.special_proxy = ingress.proxy;
         metadata.special_rules = ingress.rule;
-        let (sender, packets) = mpsc::channel(128);
+        let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let write_back = WriteBack {
             peer: source,
             packets: sender.downgrade(),

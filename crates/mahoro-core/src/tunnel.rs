@@ -31,7 +31,7 @@ use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
@@ -45,6 +45,7 @@ use crate::resource::http::HttpSettings;
 use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, NewTrackerParams};
+use crate::udp::UdpPacket;
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
     chrono::DateTime::from_timestamp(timestamp as i64, 0)
@@ -735,9 +736,24 @@ impl Tunnel {
         self.mode.store(mode_to_u8(mode), Ordering::Release);
     }
 
-    /// Enables or disables protocol SNI sniffing on inbound TCP streams.
+    /// Enables or disables protocol sniffing on inbound sessions.
     pub fn set_sniffer_enabled(&self, enabled: bool) {
         self.sniffer_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) async fn sniff_udp<R>(
+        &self,
+        metadata: &mut Metadata,
+        payload: &[u8],
+        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+    ) -> Vec<UdpPacket<R>> {
+        if self.sniffer_enabled.load(Ordering::Acquire) {
+            self.sniffer
+                .sniff_udp(metadata, payload, packets, self.geo.as_deref())
+                .await
+        } else {
+            Vec::new()
+        }
     }
 
     /// Replaces the active rule table atomically.

@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **51 / 187**。TCP 嗅探已支持 HTTP/1.1、明文 HTTP/2 和 TLS，嗅探单元尚需接入 QUIC UDP。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **52 / 187**。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -43,10 +43,11 @@
 - FakeIP 黑白名单也支持 `geosite:` 和 `rule-set:`，包括一个条目中的多个列表、GeoSite 属性及动态 provider。实机覆盖切换黑白名单、空白名单、无效域名或 provider 的错误响应、GeoSite 下载与热更新。
 - `profile.store-fake-ip: true` 将 IPv4/IPv6 租约的双向记录和分配位置在同一事务中写入 `mahoro-cache.redb`。实机验证重启后的反查转发、关闭存储时使用内存池、并发分配、网段更换、地址回绕及清空后重启。切换配置时，缓存拒绝旧网段的迟到写入。
 
-## TCP 协议嗅探
+## 协议嗅探
 
 - [TCP 嗅探实机对照](app-cases/sniffer-tcp-parity.py) **22/22**，覆盖 HTTP/1.1 和 TLS 拆包、规则与实际拨号地址、端口与协议限制、源和目的地址过滤、GeoSite、GeoIP、规则 provider、redir-host、服务端先发、失败缓存和控制面开关。分段读取最多缓冲 64 KiB，已读字节交给原转发路径。独立二进制和 Front Door 均通过，Front Door 回退日志为空。
 - [HTTP/2 嗅探实机对照](app-cases/sniffer-http2-parity.py) **17/17**，覆盖连接前言拆分、HEADERS 和 CONTINUATION、HPACK 索引与 Huffman 编码、填充和优先级字段、`:authority` 和 `host` 的选择，以及错误帧序列。完整的目标域名到达即可选路，已读字节原样转发。
+- [QUIC 嗅探实机对照](app-cases/sniffer-quic-parity.py) **18/18**，覆盖 v1、v2、draft-29、合并数据报、乱序与重传的 CRYPTO 分片、Retry 前后的包号重建、无法认证的数据报、嗅探超时和规则匹配。UDP 出站在嗅探得出结果后建立，排队数据报按顺序转发，回包保留客户端的原始目标地址。独立二进制和 Front Door 均通过，Front Door 回退日志为空。
 
 ## Geo 数据选路
 
@@ -239,6 +240,7 @@ python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mih
 python3 rust/app-cases/hosts-routing-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sniffer-tcp-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sniffer-http2-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/sniffer-quic-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围

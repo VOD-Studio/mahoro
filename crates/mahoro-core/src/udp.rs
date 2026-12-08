@@ -20,6 +20,9 @@ use crate::tunnel::Tunnel;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Number of datagrams an inbound UDP session queues while establishing its outbound.
+pub const UDP_QUEUE_CAPACITY: usize = 128;
+
 pub struct UdpPacket<R> {
     pub target: SocksAddr,
     pub payload: Vec<u8>,
@@ -93,6 +96,9 @@ impl Tunnel {
         if !self.accepts_udp_target(&first.target) {
             return Err(io::Error::other("invalid UDP destination"));
         }
+        let buffered = self
+            .sniff_udp(&mut metadata, &first.payload, &mut packets)
+            .await;
         Self::apply_dns_mapping(self.resolver(), &mut metadata);
         let matched = self.match_inbound(&mut metadata).await?;
         let mut ctx = self.dial_context();
@@ -129,8 +135,14 @@ impl Tunnel {
         let reply = Mutex::new(first.reply.clone());
         let upload = async {
             let mut destinations = HashMap::from([(first.target.clone(), destination)]);
-            let mut next = Some(first);
-            while let Some(packet) = next.take() {
+            let mut buffered = std::iter::once(first).chain(buffered);
+            loop {
+                let Some(packet) = (match buffered.next() {
+                    Some(packet) => Some(packet),
+                    None => packets.recv().await,
+                }) else {
+                    break;
+                };
                 // A reused session sends replies through the last processed ingress.
                 *reply.lock().expect("UDP reply target") = packet.reply;
                 let addr = match destinations.get(&packet.target).copied() {
@@ -157,7 +169,6 @@ impl Tunnel {
                         activity.notify_one();
                     }
                 }
-                next = packets.recv().await;
             }
             Ok(())
         };

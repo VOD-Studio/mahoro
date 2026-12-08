@@ -7,20 +7,25 @@ use std::time::Duration;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_common::metadata::Metadata;
-use mahoro_net::sniffer::{HttpSniffer, SniffError, SniffProtocol, TCP_SNIFF_LIMIT, sniff_tls};
+use mahoro_net::sniffer::{
+    HttpSniffer, QuicSniffer, SniffError, SniffProtocol, TCP_SNIFF_LIMIT, sniff_tls,
+};
 use mahoro_rules::cidr::{IpCidrSet, is_lan};
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::trie::{DomainSet, DomainSetBuilder};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::RawSniffer;
 use crate::geo_runtime::GeoRuntime;
 use crate::rule_provider::{RuleProvider, RuleProviders};
+use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
 
 const READ_WINDOW: Duration = Duration::from_secs(1);
+const QUIC_READ_WINDOW: Duration = Duration::from_secs(3);
 const READ_CHUNK: usize = 4096;
 const FAILURE_LIMIT: u8 = 6;
 const FAILURE_TTL: Duration = Duration::from_secs(600);
@@ -117,13 +122,7 @@ impl Sniffer {
         geo: Option<&GeoRuntime>,
     ) -> (Vec<u8>, bool) {
         let force = self.force_domain.matches(&metadata.host);
-        let eligible = force
-            || (self.parse_pure_ip && metadata.host.is_empty())
-            || (self.force_dns_mapping && metadata.dns_mode == DnsMode::Mapping);
-        if !eligible
-            || self.skip_dst.matches(metadata.dst_ip, geo)
-            || self.skip_src.matches(metadata.src_ip, geo)
-        {
+        if !self.should_sniff(metadata, force, geo) {
             return (Vec::new(), false);
         }
         let mut candidates: Vec<_> = self
@@ -150,18 +149,15 @@ impl Sniffer {
             None
         };
         let applied = match result {
-            Some((domain, protocol)) if !self.skip_domain.matches(&domain) => {
-                self.failures
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .pop(&target);
-                if protocol.override_destination {
-                    metadata.host.clone_from(&domain);
-                    metadata.dst_ip = None;
+            Some((domain, protocol)) => {
+                let applied = self.apply_domain(metadata, domain, protocol.override_destination);
+                if applied {
+                    self.failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pop(&target);
                 }
-                metadata.sniff_host = domain;
-                metadata.dns_mode = DnsMode::Normal;
-                true
+                applied
             }
             None if !force => {
                 self.record_failure(target);
@@ -170,6 +166,70 @@ impl Sniffer {
             _ => false,
         };
         (prefix, applied)
+    }
+
+    /// Waits for the initial QUIC flight and returns packets read ahead for ordered relay.
+    pub(crate) async fn sniff_udp<R>(
+        &self,
+        metadata: &mut Metadata,
+        first: &[u8],
+        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        geo: Option<&GeoRuntime>,
+    ) -> Vec<UdpPacket<R>> {
+        let Some(protocol) = self.protocols.iter().find(|protocol| {
+            protocol.kind == SniffProtocol::Quic && protocol.supports(metadata.dst_port)
+        }) else {
+            return Vec::new();
+        };
+        let force = self.force_domain.matches(&metadata.host);
+        if !self.should_sniff(metadata, force, geo) {
+            return Vec::new();
+        }
+
+        let deadline = Instant::now() + QUIC_READ_WINDOW;
+        let mut sniffer = QuicSniffer::default();
+        let mut buffered = Vec::new();
+        let mut result = sniffer.receive(first);
+        while matches!(result, Ok(None)) && Instant::now() < deadline {
+            let Ok(Some(packet)) = timeout_at(deadline, packets.recv()).await else {
+                break;
+            };
+            result = sniffer.receive(&packet.payload);
+            // The first packet already occupies one slot in the session's pre-dial queue.
+            if buffered.len() < UDP_QUEUE_CAPACITY - 1 {
+                buffered.push(packet);
+            }
+        }
+        if let Ok(Some(domain)) = result {
+            self.apply_domain(metadata, domain, protocol.override_destination);
+        }
+        buffered
+    }
+
+    fn should_sniff(&self, metadata: &Metadata, force: bool, geo: Option<&GeoRuntime>) -> bool {
+        (force
+            || (self.parse_pure_ip && metadata.host.is_empty())
+            || (self.force_dns_mapping && metadata.dns_mode == DnsMode::Mapping))
+            && !self.skip_dst.matches(metadata.dst_ip, geo)
+            && !self.skip_src.matches(metadata.src_ip, geo)
+    }
+
+    fn apply_domain(
+        &self,
+        metadata: &mut Metadata,
+        domain: String,
+        override_destination: bool,
+    ) -> bool {
+        if self.skip_domain.matches(&domain) {
+            return false;
+        }
+        if override_destination {
+            metadata.host.clone_from(&domain);
+            metadata.dst_ip = None;
+        }
+        metadata.sniff_host = domain;
+        metadata.dns_mode = DnsMode::Normal;
+        true
     }
 
     fn too_many_failures(&self, target: (Option<IpAddr>, u16)) -> bool {

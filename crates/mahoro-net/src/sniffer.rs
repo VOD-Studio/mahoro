@@ -4,17 +4,13 @@
 //! `quic_sniffer.go`, `dispatcher.go`).
 
 mod http2;
+mod quic;
+
+pub use quic::{QuicSniffer, sniff_quic};
 
 use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
-
-use aes::Aes128;
-use aes::cipher::{BlockCipherEncrypt, KeyInit};
-use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::{Aead, Payload};
-use hkdf::Hkdf;
-use sha2::Sha256;
 
 const TLS_RECORD_HEADER_LEN: usize = 5;
 const TLS_MAX_PLAINTEXT: usize = 1 << 14;
@@ -26,18 +22,6 @@ const TLS_SNI_HOST_NAME: u8 = 0x00;
 
 /// Maximum number of wire bytes inspected per TCP stream.
 pub const TCP_SNIFF_LIMIT: usize = 64 * 1024;
-
-const QUIC_VERSION_1: u32 = 0x0000_0001;
-const QUIC_VERSION_2: u32 = 0x6b33_43cf;
-
-const QUIC_V1_INITIAL_SALT: [u8; 20] = [
-    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
-    0xcc, 0xbb, 0x7f, 0x0a,
-];
-const QUIC_V2_INITIAL_SALT: [u8; 20] = [
-    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
-    0xf9, 0xbd, 0x2e, 0xd9,
-];
 
 const HTTP_METHODS: &[&[u8]] = &[
     b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"CONNECT", b"PATCH", b"TRACE",
@@ -353,219 +337,6 @@ fn sniff_http1(data: &[u8]) -> Result<String, SniffError> {
     Err(SniffError::NeedMoreData(data.len() + 1))
 }
 
-/// Extracts SNI from a QUIC v1 (RFC 9000/9001) or QUIC v2 (RFC 9369) Initial UDP packet.
-pub fn sniff_quic(packet: &[u8]) -> Result<String, SniffError> {
-    if packet.len() < 12 {
-        return Err(SniffError::NotMatched("short QUIC packet"));
-    }
-    let first = packet[0];
-    // Long header form bit (0x80) and fixed bit (0x40) must be set.
-    if (first & 0xc0) != 0xc0 {
-        return Err(SniffError::NotMatched("not QUIC long header"));
-    }
-
-    let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
-    let (salt, is_v2) = match version {
-        QUIC_VERSION_1 => (&QUIC_V1_INITIAL_SALT, false),
-        QUIC_VERSION_2 => (&QUIC_V2_INITIAL_SALT, true),
-        _ => return Err(SniffError::NotMatched("unsupported QUIC version")),
-    };
-
-    // Long packet type bits: v1 Initial = 0b00, v2 Initial = 0b01.
-    let pkt_type = (first & 0x30) >> 4;
-    let expected_type = u8::from(is_v2);
-    if pkt_type != expected_type {
-        return Err(SniffError::NotMatched("not QUIC Initial packet"));
-    }
-
-    let mut pos = 5;
-    let dcid_len = usize::from(
-        *packet
-            .get(pos)
-            .ok_or(SniffError::NotMatched("short dcid"))?,
-    );
-    pos += 1;
-    if pos + dcid_len > packet.len() {
-        return Err(SniffError::NotMatched("truncated dcid"));
-    }
-    let dcid = &packet[pos..pos + dcid_len];
-    pos += dcid_len;
-
-    let scid_len = usize::from(
-        *packet
-            .get(pos)
-            .ok_or(SniffError::NotMatched("short scid"))?,
-    );
-    pos += 1 + scid_len;
-    if pos > packet.len() {
-        return Err(SniffError::NotMatched("truncated scid"));
-    }
-
-    let (token_len, n) = read_quic_varint(&packet[pos..])?;
-    pos += n;
-    let token_len_usize =
-        usize::try_from(token_len).map_err(|_| SniffError::NotMatched("token length overflow"))?;
-    pos = pos
-        .checked_add(token_len_usize)
-        .ok_or(SniffError::NotMatched("token overflow"))?;
-    if pos > packet.len() {
-        return Err(SniffError::NotMatched("truncated token"));
-    }
-
-    let (payload_len, n) = read_quic_varint(&packet[pos..])?;
-    pos += n;
-    let pn_offset = pos;
-    let payload_len_usize = usize::try_from(payload_len)
-        .map_err(|_| SniffError::NotMatched("payload length overflow"))?;
-    if pn_offset + payload_len_usize > packet.len() {
-        return Err(SniffError::NotMatched("truncated QUIC payload"));
-    }
-
-    // Header protection sample starts 4 bytes after packet number offset (RFC 9001 §5.4.2).
-    let sample_offset = pn_offset + 4;
-    if sample_offset + 16 > packet.len() {
-        return Err(SniffError::NotMatched("packet too short for HP sample"));
-    }
-
-    let (key, iv, hp_key) = derive_quic_initial_keys(dcid, salt, is_v2);
-
-    // Unmask first byte and packet number with AES-128-ECB(hp_key, sample).
-    let mut mask_block = [0u8; 16];
-    mask_block.copy_from_slice(&packet[sample_offset..sample_offset + 16]);
-    let hp_cipher = Aes128::new(&hp_key.into());
-    hp_cipher.encrypt_block((&mut mask_block).into());
-
-    let unprotected_first = first ^ (mask_block[0] & 0x0f);
-    let pn_len = usize::from((unprotected_first & 0x03) + 1);
-    if pn_len > payload_len_usize || payload_len_usize < pn_len + 16 {
-        return Err(SniffError::NotMatched("invalid QUIC packet number length"));
-    }
-
-    let mut header = packet[..pn_offset + pn_len].to_vec();
-    header[0] = unprotected_first;
-    let mut pn: u32 = 0;
-    for i in 0..pn_len {
-        header[pn_offset + i] ^= mask_block[1 + i];
-        pn = (pn << 8) | u32::from(header[pn_offset + i]);
-    }
-
-    // Construct 12-byte AEAD nonce = iv XOR big-endian packet number.
-    let mut nonce_bytes = iv;
-    let pn_be = (u64::from(pn)).to_be_bytes();
-    for i in 0..8 {
-        nonce_bytes[4 + i] ^= pn_be[i];
-    }
-
-    let ciphertext = &packet[pn_offset + pn_len..pn_offset + payload_len_usize];
-    let aead = Aes128Gcm::new(&key.into());
-    let plaintext = aead
-        .decrypt(
-            &nonce_bytes.into(),
-            Payload {
-                msg: ciphertext,
-                aad: &header,
-            },
-        )
-        .map_err(|_| SniffError::NotMatched("QUIC Initial AEAD decrypt failed"))?;
-
-    // Extract CRYPTO frame(s) (frame type 0x06) at offset 0.
-    let crypto_data = extract_quic_crypto_stream(&plaintext)?;
-    sniff_client_hello(&crypto_data)
-}
-
-fn derive_quic_initial_keys(
-    dcid: &[u8],
-    salt: &[u8],
-    is_v2: bool,
-) -> ([u8; 16], [u8; 12], [u8; 16]) {
-    let initial_hkdf = Hkdf::<Sha256>::new(Some(salt), dcid);
-    let mut client_secret = [0u8; 32];
-    hkdf_expand_label(&initial_hkdf, b"client in", &mut client_secret);
-
-    let secret_hkdf = Hkdf::<Sha256>::from_prk(&client_secret).expect("32-byte SHA-256 PRK");
-    let (key_lbl, iv_lbl, hp_lbl): (&[u8], &[u8], &[u8]) = if is_v2 {
-        (b"quicv2 key", b"quicv2 iv", b"quicv2 hp")
-    } else {
-        (b"quic key", b"quic iv", b"quic hp")
-    };
-
-    let mut key = [0u8; 16];
-    let mut iv = [0u8; 12];
-    let mut hp = [0u8; 16];
-    hkdf_expand_label(&secret_hkdf, key_lbl, &mut key);
-    hkdf_expand_label(&secret_hkdf, iv_lbl, &mut iv);
-    hkdf_expand_label(&secret_hkdf, hp_lbl, &mut hp);
-    (key, iv, hp)
-}
-
-fn hkdf_expand_label(hkdf: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) {
-    let full_label_len = 6 + label.len(); // "tls13 " + label
-    let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1);
-    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
-    info.push(full_label_len as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(0); // empty context
-    let _ = hkdf.expand(&info, out);
-}
-
-fn extract_quic_crypto_stream(frames: &[u8]) -> Result<Vec<u8>, SniffError> {
-    let mut pos = 0;
-    let mut segments: Vec<(usize, &[u8])> = Vec::new();
-    while pos < frames.len() {
-        let frame_type = frames[pos];
-        pos += 1;
-        match frame_type {
-            0x00 | 0x01 => {} // PADDING / PING
-            0x06 => {
-                // CRYPTO frame: offset (varint), length (varint), data
-                let (offset, n1) = read_quic_varint(&frames[pos..])?;
-                pos += n1;
-                let (len, n2) = read_quic_varint(&frames[pos..])?;
-                pos += n2;
-                let off_usize = usize::try_from(offset)
-                    .map_err(|_| SniffError::NotMatched("crypto offset overflow"))?;
-                let len_usize = usize::try_from(len)
-                    .map_err(|_| SniffError::NotMatched("crypto len overflow"))?;
-                if pos + len_usize > frames.len() {
-                    return Err(SniffError::NotMatched("truncated CRYPTO frame"));
-                }
-                segments.push((off_usize, &frames[pos..pos + len_usize]));
-                pos += len_usize;
-            }
-            _ => break,
-        }
-    }
-    if segments.is_empty() {
-        return Err(SniffError::NotMatched("no CRYPTO frame in QUIC Initial"));
-    }
-    segments.sort_by_key(|&(off, _)| off);
-    let mut out = Vec::new();
-    for (off, data) in segments {
-        if off <= out.len() {
-            let skip = out.len() - off;
-            if skip < data.len() {
-                out.extend_from_slice(&data[skip..]);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn read_quic_varint(buf: &[u8]) -> Result<(u64, usize), SniffError> {
-    let first = *buf.first().ok_or(SniffError::NotMatched("empty varint"))?;
-    let prefix = first >> 6;
-    let len = 1usize << prefix;
-    if buf.len() < len {
-        return Err(SniffError::NotMatched("truncated varint"));
-    }
-    let mut val = u64::from(first & 0x3f);
-    for &b in &buf[1..len] {
-        val = (val << 8) | u64::from(b);
-    }
-    Ok((val, len))
-}
-
 fn validate_domain_host(host: &str) -> Result<String, SniffError> {
     let unbracketed = host
         .strip_prefix('[')
@@ -627,10 +398,11 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT, QUIC_VERSION_1, QUIC_VERSION_2, SniffError,
-        SniffProtocol, derive_quic_initial_keys, sniff_http, sniff_quic, sniff_tcp, sniff_tls,
+    use super::quic::{
+        QUIC_V1_INITIAL_SALT, QUIC_V2_INITIAL_SALT, QUIC_VERSION_1, QUIC_VERSION_2,
+        derive_quic_initial_keys,
     };
+    use super::{SniffError, SniffProtocol, sniff_http, sniff_quic, sniff_tcp, sniff_tls};
     use aes::Aes128;
     use aes::cipher::{BlockCipherEncrypt, KeyInit};
     use aes_gcm::Aes128Gcm;
