@@ -73,7 +73,7 @@
 | 6 | `common/callback/` | 93 | 69 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/mmdb/` | 159 | 59 | 6 (1) | cgo-unit + wire | done (GeoIP2 + sing-geoip + Meta-geoip0 + ASN multi-schema) |
 | 6 | `constant/provider/` | 154 | 75 | 2 (0) | native-rust + app-replay | open |
-| 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | open |
+| 6 | `constant/sniffer/` | 33 | 97 | 0 (0) | native-rust + app-replay | done (SnifferType in mahoro-net::sniffer) |
 | 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | done (RuleWrapper disable + atomic hit/miss) |
 | 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | done (uuid/ss/reality/wg wired, fallback 70%; ech/vless/sudoku deferred) |
@@ -137,7 +137,7 @@
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | open |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | open |
-| 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | open |
+| 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
 | 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | open |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
