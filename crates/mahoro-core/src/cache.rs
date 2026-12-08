@@ -1,0 +1,803 @@
+//! Persistent local KV cache backed by pure-Rust `redb` (ADR-009).
+//!
+//! Replaces `reference/mihomo/component/profile/` and `component/profile/cachefile/`
+//! (`bbolt` → `mahoro-cache.redb`) with full semantic parity across all 6 tables:
+//! `selected`, `fakeip`, `fakeip6`, `storage`, `etag`, and `subscriptioninfo`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+
+/// Default cache filename in the Mahoro home directory (ADR-009).
+pub const DEFAULT_CACHE_FILENAME: &str = "mahoro-cache.redb";
+
+/// Maximum total byte budget across all entries in the `/storage` table (1 MiB, matches mihomo).
+pub const STORAGE_SIZE_LIMIT: usize = 1024 * 1024;
+/// Maximum byte length of a `/storage/{key}` key (64 bytes, matches mihomo).
+pub const STORAGE_KEY_SIZE_LIMIT: usize = 64;
+/// Maximum number of entries in the `/storage` table (matches mihomo).
+pub const MAX_STORAGE_ENTRIES: usize = STORAGE_SIZE_LIMIT / STORAGE_KEY_SIZE_LIMIT;
+
+const TABLE_SELECTED: TableDefinition<&str, &str> = TableDefinition::new("selected");
+const TABLE_FAKEIP_HOST: TableDefinition<&str, &[u8]> = TableDefinition::new("fakeip_host");
+const TABLE_FAKEIP_IP: TableDefinition<&[u8], &str> = TableDefinition::new("fakeip_ip");
+const TABLE_FAKEIP6_HOST: TableDefinition<&str, &[u8]> = TableDefinition::new("fakeip6_host");
+const TABLE_FAKEIP6_IP: TableDefinition<&[u8], &str> = TableDefinition::new("fakeip6_ip");
+const TABLE_STORAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("storage");
+const TABLE_ETAG: TableDefinition<&str, &[u8]> = TableDefinition::new("etag");
+const TABLE_SUBSCRIPTION_INFO: TableDefinition<&str, &str> =
+    TableDefinition::new("subscriptioninfo");
+
+/// Error returned by [`CacheStore`] operations.
+#[derive(Debug)]
+pub enum CacheError {
+    /// Underlying `redb` database error.
+    Db(String),
+    /// Filesystem I/O error while preparing or recovering the database file.
+    Io(std::io::Error),
+    /// Key or payload exceeded mihomo `/storage` size constraints.
+    LimitExceeded(&'static str),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(msg) => write!(f, "cache database error: {msg}"),
+            Self::Io(err) => write!(f, "cache I/O error: {err}"),
+            Self::LimitExceeded(msg) => write!(f, "cache limit exceeded: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
+impl From<std::io::Error> for CacheError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Cached ETag + SHA-256 content hash + last-updated UNIX timestamp (seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EtagWithHash {
+    pub hash: [u8; 32],
+    pub etag: String,
+    pub updated_unix_secs: u64,
+}
+
+impl EtagWithHash {
+    fn encode(&self) -> Vec<u8> {
+        let etag_bytes = self.etag.as_bytes();
+        let mut out = Vec::with_capacity(32 + 8 + 4 + etag_bytes.len());
+        out.extend_from_slice(&self.hash);
+        out.extend_from_slice(&self.updated_unix_secs.to_be_bytes());
+        out.extend_from_slice(&(etag_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(etag_bytes);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 44 {
+            return None;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&bytes[0..32]);
+        let updated_unix_secs = u64::from_be_bytes(bytes[32..40].try_into().ok()?);
+        let etag_len = u32::from_be_bytes(bytes[40..44].try_into().ok()?) as usize;
+        if bytes.len() != 44 + etag_len {
+            return None;
+        }
+        let etag = std::str::from_utf8(&bytes[44..]).ok()?.to_string();
+        Some(Self {
+            hash,
+            etag,
+            updated_unix_secs,
+        })
+    }
+}
+
+/// Persistent local KV cache store (`mahoro-cache.redb`).
+pub struct CacheStore {
+    db: Database,
+    path: PathBuf,
+    store_selected: AtomicBool,
+}
+
+impl fmt::Debug for CacheStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CacheStore")
+            .field("path", &self.path)
+            .field(
+                "store_selected",
+                &self.store_selected.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl CacheStore {
+    /// Opens or creates a `redb` cache file at `path`.
+    ///
+    /// Matches mihomo's `initCache()` recovery behavior: if an existing file is corrupt
+    /// or has an incompatible format/version, it is removed and recreated cleanly.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let db = match Database::create(&path) {
+            Ok(db) => db,
+            Err(first_err) => {
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                    Database::create(&path)
+                        .map_err(|err| CacheError::Db(format!("{first_err}; recreate: {err}")))?
+                } else {
+                    return Err(CacheError::Db(first_err.to_string()));
+                }
+            }
+        };
+
+        // Ensure all tables exist upfront so read transactions never fail with TableDoesNotExist.
+        let write_txn = db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let _ = write_txn
+                .open_table(TABLE_SELECTED)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_FAKEIP_HOST)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_FAKEIP_IP)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_FAKEIP6_HOST)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_FAKEIP6_IP)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_STORAGE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_ETAG)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_SUBSCRIPTION_INFO)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+
+        Ok(Self {
+            db,
+            path,
+            store_selected: AtomicBool::new(true),
+        })
+    }
+
+    /// Returns the filesystem path of the cache database.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Mirrors `component/profile.StoreSelected` toggle (`profile.store-selected`).
+    pub fn set_store_selected(&self, enabled: bool) {
+        self.store_selected.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether `profile.store-selected` is currently enabled.
+    pub fn store_selected(&self) -> bool {
+        self.store_selected.load(Ordering::Relaxed)
+    }
+
+    // -------------------------------------------------------------------------
+    // `selected` table (proxy group -> selected proxy name)
+    // -------------------------------------------------------------------------
+
+    /// Persists the selected proxy for `group` when `store_selected` is enabled.
+    pub fn set_selected(&self, group: &str, selected: &str) -> Result<(), CacheError> {
+        if !self.store_selected() {
+            return Ok(());
+        }
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(TABLE_SELECTED)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            table
+                .insert(group, selected)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Loads all persisted `group -> selected` entries (empty if `store_selected` is disabled).
+    pub fn selected_map(&self) -> Result<HashMap<String, String>, CacheError> {
+        if !self.store_selected() {
+            return Ok(HashMap::new());
+        }
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_SELECTED)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let mut out = HashMap::new();
+        for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+            let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+            out.insert(k.value().to_string(), v.value().to_string());
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // `fakeip` / `fakeip6` bidirectional lease tables
+    // -------------------------------------------------------------------------
+
+    /// Returns a view over the IPv4 FakeIP lease tables.
+    pub fn fakeip_v4(&self) -> FakeIpStore<'_> {
+        FakeIpStore {
+            db: &self.db,
+            host_table: TABLE_FAKEIP_HOST,
+            ip_table: TABLE_FAKEIP_IP,
+        }
+    }
+
+    /// Returns a view over the IPv6 FakeIP lease tables.
+    pub fn fakeip_v6(&self) -> FakeIpStore<'_> {
+        FakeIpStore {
+            db: &self.db,
+            host_table: TABLE_FAKEIP6_HOST,
+            ip_table: TABLE_FAKEIP6_IP,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // `storage` table (External Controller `/storage/{key}` with 1 MiB LRU cap)
+    // -------------------------------------------------------------------------
+
+    /// Reads the raw bytes stored under `key` in the `/storage` table.
+    pub fn get_storage(&self, key: &str) -> Result<Option<Vec<u8>>, CacheError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_STORAGE)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let Some(guard) = table.get(key).map_err(|e| CacheError::Db(e.to_string()))? else {
+            return Ok(None);
+        };
+        let raw = guard.value();
+        let Some((_ts, payload)) = decode_storage_value(raw) else {
+            drop(guard);
+            drop(table);
+            drop(read_txn);
+            let _ = self.delete_storage(key);
+            return Ok(None);
+        };
+        Ok(Some(payload.to_vec()))
+    }
+
+    /// Stores `data` under `key`, evicting oldest entries to stay within mihomo's
+    /// 1 MiB byte budget and `MAX_STORAGE_ENTRIES` cap.
+    pub fn set_storage(&self, key: &str, data: &[u8]) -> Result<(), CacheError> {
+        if key.len() > STORAGE_KEY_SIZE_LIMIT {
+            return Err(CacheError::LimitExceeded(
+                "storage key exceeds 64-byte limit",
+            ));
+        }
+        if data.len() > STORAGE_SIZE_LIMIT {
+            return Err(CacheError::LimitExceeded(
+                "storage payload exceeds 1 MiB limit",
+            ));
+        }
+        let now_nanos = current_unix_nanos();
+        let encoded = encode_storage_value(now_nanos, data);
+
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(TABLE_STORAGE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+
+            let mut existing: Vec<(String, u128, usize)> = Vec::new();
+            let mut corrupted: Vec<String> = Vec::new();
+            let mut used_size: usize = 0;
+            let mut entry_count: usize = 0;
+
+            for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                let k_str = k.value().to_string();
+                match decode_storage_value(v.value()) {
+                    Some((ts, payload)) => {
+                        if k_str != key {
+                            used_size += payload.len();
+                            entry_count += 1;
+                            existing.push((k_str, ts, payload.len()));
+                        }
+                    }
+                    None => corrupted.push(k_str),
+                }
+            }
+
+            for bad in corrupted {
+                let _ = table
+                    .remove(bad.as_str())
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+            }
+
+            existing.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            for (old_key, _ts, old_len) in existing {
+                if used_size + data.len() <= STORAGE_SIZE_LIMIT && entry_count < MAX_STORAGE_ENTRIES
+                {
+                    break;
+                }
+                let _ = table
+                    .remove(old_key.as_str())
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+                used_size = used_size.saturating_sub(old_len);
+                entry_count = entry_count.saturating_sub(1);
+            }
+
+            table
+                .insert(key, encoded.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes `key` from the `/storage` table if present.
+    pub fn delete_storage(&self, key: &str) -> Result<(), CacheError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(TABLE_STORAGE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = table
+                .remove(key)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // `etag` table (resource provider ETag + SHA-256 hash)
+    // -------------------------------------------------------------------------
+
+    /// Persists the ETag + content hash metadata for a provider URL.
+    pub fn set_etag_with_hash(&self, url: &str, value: &EtagWithHash) -> Result<(), CacheError> {
+        let encoded = value.encode();
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(TABLE_ETAG)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            table
+                .insert(url, encoded.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Looks up cached ETag + content hash metadata for a provider URL.
+    pub fn get_etag_with_hash(&self, url: &str) -> Result<Option<EtagWithHash>, CacheError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_ETAG)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let Some(guard) = table.get(url).map_err(|e| CacheError::Db(e.to_string()))? else {
+            return Ok(None);
+        };
+        Ok(EtagWithHash::decode(guard.value()))
+    }
+
+    // -------------------------------------------------------------------------
+    // `subscriptioninfo` table (provider `Subscription-Userinfo` header)
+    // -------------------------------------------------------------------------
+
+    /// Persists a proxy provider's `Subscription-Userinfo` header value.
+    pub fn set_subscription_info(&self, name: &str, user_info: &str) -> Result<(), CacheError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(TABLE_SUBSCRIPTION_INFO)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            table
+                .insert(name, user_info)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Retrieves a proxy provider's cached `Subscription-Userinfo` header value.
+    pub fn get_subscription_info(&self, name: &str) -> Result<Option<String>, CacheError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_SUBSCRIPTION_INFO)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(table
+            .get(name)
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .map(|g| g.value().to_string()))
+    }
+}
+
+/// Bidirectional host ↔ IP lease table view (IPv4 or IPv6) inside [`CacheStore`].
+pub struct FakeIpStore<'a> {
+    db: &'a Database,
+    host_table: TableDefinition<'static, &'static str, &'static [u8]>,
+    ip_table: TableDefinition<'static, &'static [u8], &'static str>,
+}
+
+impl FakeIpStore<'_> {
+    /// Looks up the FakeIP previously assigned to `host`.
+    pub fn get_by_host(&self, host: &str) -> Result<Option<IpAddr>, CacheError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(self.host_table)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let Some(guard) = table.get(host).map_err(|e| CacheError::Db(e.to_string()))? else {
+            return Ok(None);
+        };
+        Ok(bytes_to_ip(guard.value()))
+    }
+
+    /// Looks up the hostname currently leased to `ip`.
+    pub fn get_by_ip(&self, ip: IpAddr) -> Result<Option<String>, CacheError> {
+        let key = ip_to_bytes(ip);
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(self.ip_table)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(table
+            .get(key.as_slice())
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .map(|g| g.value().to_string()))
+    }
+
+    /// Atomically persists the bidirectional mapping `host <-> ip`.
+    pub fn put_lease(&self, host: &str, ip: IpAddr) -> Result<(), CacheError> {
+        let ip_bytes = ip_to_bytes(ip);
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut htable = write_txn
+                .open_table(self.host_table)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let mut itable = write_txn
+                .open_table(self.ip_table)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+
+            // If this IP previously belonged to another host, clear the stale forward mapping.
+            let prev_host = itable
+                .get(ip_bytes.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?
+                .map(|g| g.value().to_string());
+            if let Some(old_host) = prev_host
+                && old_host != host
+            {
+                let _ = htable
+                    .remove(old_host.as_str())
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+            }
+
+            htable
+                .insert(host, ip_bytes.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            itable
+                .insert(ip_bytes.as_slice(), host)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Deletes the lease associated with `ip` (and its forward `host -> ip` entry).
+    pub fn del_by_ip(&self, ip: IpAddr) -> Result<(), CacheError> {
+        let ip_bytes = ip_to_bytes(ip);
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut htable = write_txn
+                .open_table(self.host_table)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let mut itable = write_txn
+                .open_table(self.ip_table)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+
+            let old_host = itable
+                .remove(ip_bytes.as_slice())
+                .map_err(|e| CacheError::Db(e.to_string()))?
+                .map(|g| g.value().to_string());
+            if let Some(host) = old_host {
+                let _ = htable
+                    .remove(host.as_str())
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes all FakeIP leases in this address family (used by `POST /cache/fakeip/flush`).
+    pub fn flush(&self) -> Result<(), CacheError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut htable = write_txn
+                .open_table(self.host_table)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let mut itable = write_txn
+                .open_table(self.ip_table)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            htable
+                .retain(|_, _| false)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            itable
+                .retain(|_, _| false)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn ip_to_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+fn bytes_to_ip(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes.len() {
+        4 => Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).ok()?))),
+        16 => Some(IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(bytes).ok()?,
+        ))),
+        _ => None,
+    }
+}
+
+fn current_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn encode_storage_value(ts_nanos: u128, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&ts_nanos.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_storage_value(raw: &[u8]) -> Option<(u128, &[u8])> {
+    if raw.len() < 16 {
+        return None;
+    }
+    let ts = u128::from_be_bytes(raw[0..16].try_into().ok()?);
+    Some((ts, &raw[16..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
+
+    fn unique_temp_db(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mahoro-cache-test-{label}-{}-{id}.redb",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn selected_fakeip_storage_etag_and_subscription_roundtrip() {
+        let path = unique_temp_db("roundtrip");
+        let _ = std::fs::remove_file(&path);
+
+        let store = CacheStore::open(&path).expect("open cache");
+
+        // selected table + store-selected toggle
+        store.set_selected("PROXY", "HK-01").unwrap();
+        store.set_selected("Auto", "JP-02").unwrap();
+        let selected = store.selected_map().unwrap();
+        assert_eq!(selected.get("PROXY").map(String::as_str), Some("HK-01"));
+        assert_eq!(selected.get("Auto").map(String::as_str), Some("JP-02"));
+
+        store.set_store_selected(false);
+        assert!(store.selected_map().unwrap().is_empty());
+        store.set_selected("PROXY", "SHOULD-NOT-WRITE").unwrap();
+        store.set_store_selected(true);
+        assert_eq!(
+            store
+                .selected_map()
+                .unwrap()
+                .get("PROXY")
+                .map(String::as_str),
+            Some("HK-01")
+        );
+
+        // fakeip v4 & v6 bidirectional + flush
+        let ip4 = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10));
+        store.fakeip_v4().put_lease("example.com", ip4).unwrap();
+        assert_eq!(
+            store.fakeip_v4().get_by_host("example.com").unwrap(),
+            Some(ip4)
+        );
+        assert_eq!(
+            store.fakeip_v4().get_by_ip(ip4).unwrap().as_deref(),
+            Some("example.com")
+        );
+        store.fakeip_v4().del_by_ip(ip4).unwrap();
+        assert_eq!(store.fakeip_v4().get_by_host("example.com").unwrap(), None);
+
+        let ip6 = IpAddr::V6("fc00::10".parse::<Ipv6Addr>().unwrap());
+        store.fakeip_v6().put_lease("ipv6.example", ip6).unwrap();
+        assert_eq!(
+            store.fakeip_v6().get_by_host("ipv6.example").unwrap(),
+            Some(ip6)
+        );
+        store.fakeip_v6().flush().unwrap();
+        assert_eq!(store.fakeip_v6().get_by_host("ipv6.example").unwrap(), None);
+
+        // storage table + eviction + limit checks
+        store.set_storage("ui-theme", b"dark").unwrap();
+        assert_eq!(
+            store.get_storage("ui-theme").unwrap().as_deref(),
+            Some(b"dark".as_slice())
+        );
+        let too_long_key = "k".repeat(STORAGE_KEY_SIZE_LIMIT + 1);
+        assert!(store.set_storage(&too_long_key, b"x").is_err());
+        let big_a = vec![b'a'; 600 * 1024];
+        let big_b = vec![b'b'; 600 * 1024];
+        store.set_storage("big-a", &big_a).unwrap();
+        // Writing big_b (600 KiB) exceeds 1 MiB with big_a + ui-theme, so oldest entries evict.
+        store.set_storage("big-b", &big_b).unwrap();
+        assert_eq!(
+            store.get_storage("big-b").unwrap().as_deref(),
+            Some(big_b.as_slice())
+        );
+        assert!(store.get_storage("big-a").unwrap().is_none());
+        assert!(
+            store
+                .set_storage("huge", &vec![0u8; STORAGE_SIZE_LIMIT + 1])
+                .is_err()
+        );
+        store.delete_storage("big-b").unwrap();
+        assert!(store.get_storage("big-b").unwrap().is_none());
+
+        // etag & subscriptioninfo
+        let etag = EtagWithHash {
+            hash: [0xAB; 32],
+            etag: "\"v1-etag\"".to_string(),
+            updated_unix_secs: 1_700_000_000,
+        };
+        store
+            .set_etag_with_hash("https://example.com/rules.mrs", &etag)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_etag_with_hash("https://example.com/rules.mrs")
+                .unwrap(),
+            Some(etag)
+        );
+        store
+            .set_subscription_info("airport-a", "upload=1; download=2; total=100")
+            .unwrap();
+        assert_eq!(
+            store.get_subscription_info("airport-a").unwrap().as_deref(),
+            Some("upload=1; download=2; total=100")
+        );
+
+        drop(store);
+
+        // Reopen existing DB and verify persistence
+        let reopened = CacheStore::open(&path).expect("reopen cache");
+        assert_eq!(
+            reopened
+                .selected_map()
+                .unwrap()
+                .get("PROXY")
+                .map(String::as_str),
+            Some("HK-01")
+        );
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovers_from_corrupted_cache_file() {
+        let path = unique_temp_db("corrupt");
+        std::fs::write(&path, b"not a valid redb file at all").unwrap();
+
+        let store = CacheStore::open(&path).expect("should recreate corrupt cache file");
+        store.set_selected("GLOBAL", "DIRECT").unwrap();
+        assert_eq!(
+            store
+                .selected_map()
+                .unwrap()
+                .get("GLOBAL")
+                .map(String::as_str),
+            Some("DIRECT")
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+}

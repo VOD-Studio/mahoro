@@ -1,5 +1,6 @@
 //! Central tunnel engine, connection/traffic statistics, config lifecycle, cache, and geo updater.
 
+pub mod cache;
 pub mod config;
 
 /// Aggregates compile-time feature tags from core subsystems.

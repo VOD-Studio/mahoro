@@ -23,4 +23,5 @@ mahoro-common.workspace = true
 mahoro-crypto.workspace = true
 mahoro-rules.workspace = true
 mahoro-tun.workspace = true
+redb = "5.0"
 serde = { version = "1", features = ["derive"] }

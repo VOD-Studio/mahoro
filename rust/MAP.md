@@ -106,7 +106,7 @@
 | 1 | `common/net/packet/` | 428 | 0 | 3 (0) | native-rust + app-replay | open |
 | 1 | `component/iface/` | 158 | 49 | 5 (0) | native-rust + app-replay | open |
 | 1 | `component/keepalive/` | 174 | 59 | 15 (7) | cgo-eligible | done (socket2 TcpKeepalive in mahoro-net::dialer) |
-| 1 | `component/profile/` | 5 | 100 | 0 (0) | native-rust + app-replay | open |
+| 1 | `component/profile/` | 5 | 100 | 0 (0) | native-rust + app-replay | done (store_selected toggle in mahoro-core::cache) |
 | 1 | `listener/auth/` | 23 | 81 | 1 (0) | native-rust + app-replay | done (mahoro-net::auth) |
 | 1 | `transport/simple-obfs/` | 466 | 22 | 4 (0) | native-rust + app-replay | open |
 | 1 | `transport/socks4/` | 160 | 63 | 2 (0) | native-rust + app-replay | open |
@@ -131,7 +131,7 @@
 | 6 | `component/ech/` | 194 | 35 | 3 (1) | cgo-eligible | open |
 | 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
-| 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | open |
+| 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo) |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
 | 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | open |
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | open |
