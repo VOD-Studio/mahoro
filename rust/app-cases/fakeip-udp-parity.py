@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Check SOCKS5 UDP routing and source restoration for DNS-issued FakeIP leases."""
+
+import argparse
+from contextlib import ExitStack
+import ipaddress
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import struct
+
+
+dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
+socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
+LOOPBACK = socks["LOOPBACK"]
+connection = socks["connection"]
+exchange = socks["exchange"]
+target = socks["target"]
+
+
+class Upstream(socketserver.BaseRequestHandler):
+    def handle(self):
+        wire, server = self.request
+        end = dns["name_end"](wire, 12)
+        qtype, _ = struct.unpack_from("!2H", wire, end)
+        v6 = wire[13:18].lower() == b"echo6"
+        answer = b""
+        if v6 and qtype == 28:
+            answer = socket.inet_pton(socket.AF_INET6, "::1")
+        elif not v6 and qtype == 1:
+            answer = socket.inet_aton(LOOPBACK)
+        header = wire[:2] + struct.pack("!5H", 0x8180, 1, bool(answer), 0, 0)
+        if answer:
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, 60, len(answer)) + answer
+        server.sendto(header + wire[12:end + 4] + answer, self.client_address)
+
+
+def lease(listen, host, kind):
+    query = dns["question"](host, kind)
+    flags, records, _ = dns["decode"](dns["wait_for_dns"](listen, query), query)
+    assert flags == 0x8580 and len(records) == 1 and records[0][0] == kind, records
+    return str(ipaddress.ip_address(records[0][-1]))
+
+
+def verify(binary, upstream, echo, echo6):
+    ctl, plain, mixed, listen = socks["free_ports"](4)
+    config = f"""
+socks-port: {plain}
+mixed-port: {mixed}
+ipv6: true
+mode: rule
+log-level: warning
+dns:
+  enable: true
+  listen: {LOOPBACK}:{listen}
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: fd00:198:18::1/96
+  use-system-hosts: false
+  nameserver: [{LOOPBACK}:{upstream}]
+  default-nameserver: [{LOOPBACK}:{upstream}]
+rules:
+  - DOMAIN,echo.test,DIRECT
+  - DOMAIN,echo6.test,DIRECT
+  - MATCH,REJECT
+"""
+    with socks["daemon"](binary, config, ctl, mixed), ExitStack() as stack:
+        fake_ip = lease(listen, "echo.test", 1)
+        client = socks["start_client"](stack, 0.25)
+        dst = target(fake_ip, echo)
+        source = exchange(client, plain, dst, b"first fake-ip")
+        entry = connection(ctl, client)
+        assert (entry["rule"], entry["rulePayload"], entry["chains"]) == (
+            "Domain", "echo.test", ["DIRECT"],
+        ), entry
+        metadata = entry["metadata"]
+        assert metadata["host"] == "echo.test" and metadata["dnsMode"] == "fake-ip", metadata
+
+        if echo6 is not None:
+            ip6 = lease(listen, "echo6.test", 28)
+            assert exchange(client, plain, target(ip6, echo6), b"fake-ip6") == source
+            assert connection(ctl, client)["id"] == entry["id"]
+
+        delayed = socks["start_client"](stack)
+        delayed_dst = target(fake_ip, delayed.getsockname()[1])
+        client.sendto(b"\0\0\0" + delayed_dst + b"delayed", (LOOPBACK, plain))
+        data, relay = delayed.recvfrom(65535)
+        assert data == b"delayed" and relay == (LOOPBACK, source)
+        unknown = target("198.18.240.12", echo)
+        socks["no_reply"](client, mixed, b"\0\0\0" + unknown + b"unallocated")
+        delayed.sendto(data, relay)
+        assert client.recvfrom(65535) == (b"\0\0\0" + delayed_dst + data, (LOOPBACK, plain))
+
+        assert socks["request"](ctl, "POST", "/cache/fakeip/flush")[0] == 204
+        socks["no_reply"](client, mixed, b"\0\0\0" + dst + b"flushed")
+        assert connection(ctl, client)["id"] == entry["id"]
+        fresh = socks["start_client"](stack, 0.25)
+        socks["no_reply"](fresh, mixed, b"\0\0\0" + dst + b"no session")
+        connection(ctl, fresh, wanted=False)
+    print(f"{binary}: DNS-issued FakeIP UDP routing, writeback and invalid-lease parity passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    args = parser.parse_args()
+    with ExitStack() as stack:
+        serving = socks["serving"]
+        upstream = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), Upstream)))
+        echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
+        try:
+            echo6 = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
+        except OSError:
+            echo6 = None
+        for binary in (args.original, args.build):
+            if binary:
+                verify(str(Path(binary).resolve()), upstream, echo, echo6)
+
+
+if __name__ == "__main__":
+    main()

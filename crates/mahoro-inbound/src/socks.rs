@@ -140,7 +140,7 @@ impl SocksUdpSessions {
             let Ok((target, data)) = socks5::decode_udp_packet(&buffer[..size]) else {
                 continue;
             };
-            if target.port() == 0 {
+            if !tunnel.accepts_udp_target(&target) {
                 continue;
             }
             let source = match peer.ip().to_canonical() {

@@ -35,6 +35,17 @@ impl Drop for UdpTracker {
 }
 
 impl Tunnel {
+    /// Checks that an ingress datagram has a destination and any required FakeIP lease.
+    #[must_use]
+    pub fn accepts_udp_target(&self, target: &SocksAddr) -> bool {
+        target.port() != 0
+            && target.to_socket_addr().is_none_or(|address| {
+                !self
+                    .resolver()
+                    .is_unleased_fakeip(address.ip().to_canonical())
+            })
+    }
+
     async fn udp_destination(
         &self,
         host: &str,
@@ -83,10 +94,8 @@ impl Tunnel {
         mut packets: mpsc::Receiver<UdpPacket<R>>,
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
-        if metadata.dst_ip.is_some_and(|ip| {
-            self.resolver().is_fakeip(ip) && self.resolver().lookup_fakeip_host(ip).is_none()
-        }) {
-            return Err(io::Error::other("missing UDP FakeIP mapping"));
+        if !self.accepts_udp_target(&first.target) {
+            return Err(io::Error::other("invalid UDP destination"));
         }
         let matched = self.match_proxy(&mut metadata).await;
         if matches!(

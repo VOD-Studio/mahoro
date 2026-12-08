@@ -147,7 +147,7 @@
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (AEAD TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305 and none; legacy alterId and HTTP/2 pending) |
-| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, direct and proxied UDP and cross-listener SOCKS/Mixed session reuse verified; FakeIP reply parity pending) |
+| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, direct and proxied UDP, cross-listener SOCKS/Mixed sessions and FakeIP UDP writeback verified) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache and refresh verified; bundle support pending) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, DNS reload, EDNS, Hosts and FakeIP wire replies verified; upstream UDP/TCP/DoT/DoH, policy, IP cache and bootstrap available; raw answer cache and DoQ/DoH3 pending) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |

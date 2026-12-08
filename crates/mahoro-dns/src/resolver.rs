@@ -578,26 +578,25 @@ impl DnsResolver {
     /// Reverse-looks up a FakeIP address in either the IPv4 or IPv6 pool.
     #[must_use]
     pub fn lookup_fakeip_host(&self, ip: IpAddr) -> Option<String> {
-        match ip {
-            IpAddr::V4(_) => self.config.fakeip_v4.as_ref()?.look_back(ip),
-            IpAddr::V6(_) => self.config.fakeip_v6.as_ref()?.look_back(ip),
-        }
+        self.fakeip_pool(ip)?.look_back(ip)
     }
 
     /// Returns `true` if `ip` belongs to the configured FakeIP v4 or v6 pool.
     #[must_use]
     pub fn is_fakeip(&self, ip: IpAddr) -> bool {
+        self.fakeip_pool(ip).is_some_and(|pool| pool.contains(ip))
+    }
+
+    #[must_use]
+    pub fn is_unleased_fakeip(&self, ip: IpAddr) -> bool {
+        self.fakeip_pool(ip)
+            .is_some_and(|pool| pool.contains(ip) && !pool.exist(ip))
+    }
+
+    fn fakeip_pool(&self, ip: IpAddr) -> Option<&FakeIpPool> {
         match ip {
-            IpAddr::V4(_) => self
-                .config
-                .fakeip_v4
-                .as_ref()
-                .is_some_and(|p| p.contains(ip)),
-            IpAddr::V6(_) => self
-                .config
-                .fakeip_v6
-                .as_ref()
-                .is_some_and(|p| p.contains(ip)),
+            IpAddr::V4(_) => self.config.fakeip_v4.as_deref(),
+            IpAddr::V6(_) => self.config.fakeip_v6.as_deref(),
         }
     }
 
