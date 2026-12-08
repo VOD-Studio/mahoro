@@ -5,6 +5,7 @@ import argparse
 from hashlib import sha256
 from ipaddress import IPv4Address
 import os
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -102,6 +103,68 @@ def compare_frame_boundaries(root, binaries):
     return len(sizes) + 1
 
 
+def compare_frame_reader(root, binaries, go_mrs):
+    raw = decode(go_mrs)
+    rule_text = b"example.test\n+.sub.test\n"
+    wire_magic = bytes.fromhex("28b52ffd")
+
+    def frame(payload, *flags):
+        return subprocess.check_output(["zstd", "-qc", "--check", *flags], input=payload)
+
+    def raw_frame(payload, descriptor, fields):
+        block = struct.pack("<I", (len(payload) << 3) | 1)[:3]
+        return wire_magic + bytes([descriptor]) + fields + block + payload
+
+    def skippable(payload):
+        return struct.pack("<II", 0x184D2A5F, len(payload)) + payload
+
+    def wrong_checksum(compressed):
+        return compressed[:-1] + bytes([compressed[-1] ^ 1])
+
+    lead, tail = frame(raw[:13]), frame(raw[13:])
+    original = go_mrs.read_bytes()
+    extra = b"m" * 260
+    with_extra = raw[:13] + struct.pack(">q", len(extra)) + extra + raw[21:]
+    cases = (
+        (frame(raw, "-19"), None),
+        (frame(raw, "--no-check"), None),
+        (frame(b"") + frame(raw), None),
+        (frame(raw[:2]) + frame(raw[2:13]) + tail, None),
+        (skippable(b"metadata") + lead + skippable(b"") + tail, None),
+        (raw_frame(raw, 0, bytes([0x90])), None),  # 256 MiB window accepted by mihomo
+        (raw_frame(raw, 0x20, bytes([len(raw)])), None),
+        (raw_frame(raw, 0x60, struct.pack("<H", len(with_extra) - 256)), None),
+        (raw_frame(raw, 0x21, bytes([0, len(raw)])), None),
+        (raw_frame(raw, 0x21, bytes([37, len(raw)])), "unknown dictionary"),
+        (raw_frame(raw, 0x20, bytes([len(raw) - 1])), None),
+        (raw_frame(raw, 0x20, bytes([len(raw) + 1])), None),
+        (original + b"unused trailing bytes", None),
+        (wrong_checksum(original), None),
+        (lead + wrong_checksum(tail), None),
+        (wrong_checksum(lead) + tail, "CRC check failed"),
+        (original[:-4], "unexpected EOF"),
+        (original[:-7], "unexpected EOF"),
+        (frame(raw[:-1]), "unexpected EOF"),
+        (skippable(b"metadata")[:-1], "unexpected EOF"),
+        (raw_frame(raw, 0x08, b"\0"), "reserved bit set on frame header"),
+        (b"bad frame", "invalid input: magic number mismatch"),
+    )
+    source = root / "decode.mrs"
+    for i, (compressed, diagnostic) in enumerate(cases):
+        source.write_bytes(compressed)
+        for j, binary in enumerate(binaries):
+            target = root / f"decode-{i}-{j}.txt"
+            result = convert(binary, "domain", "mrs", source, target, expect_native=True)
+            if diagnostic is None:
+                assert result.returncode == 0, (binary, i, result.stderr)
+                assert sorted(target.read_bytes().splitlines()) == sorted(rule_text.splitlines()), (
+                    binary, i, target.read_bytes(),
+                )
+            else:
+                assert_rejected(result, target, diagnostic, binary)
+    return len(cases)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -138,9 +201,11 @@ def main():
             result = convert(binary, "domain", "mrs", source, target)
             assert_rejected(result, target, "empty rule", binary)
         frames = compare_frame_boundaries(root, binaries)
+        decode_cases = compare_frame_reader(root, binaries, root / "0-0.mrs")
     total = len(CASES) + 1
     print(f"MRS single-block encoding, rule payload and export parity {total}/{total}")
     print(f"MRS frame, compressed blocks, and checksum parity {frames}/{frames}")
+    print(f"MRS decoder parity {decode_cases}/{decode_cases}")
 
 
 if __name__ == "__main__":

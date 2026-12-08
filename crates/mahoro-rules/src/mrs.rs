@@ -4,15 +4,17 @@
 //! `domain_strategy.go`, `ipcidr_strategy.go`, `provider.go`).
 
 mod frame;
+mod frame_reader;
 mod zstd_block;
 
 use std::fmt;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
 use serde::Deserialize;
 
 use self::frame::FrameWriter;
+use self::frame_reader::FrameReader;
 use crate::cidr::{CidrError, IpCidrSet};
 use crate::trie::{DomainError, DomainSet, DomainSetBuilder};
 
@@ -114,6 +116,13 @@ impl fmt::Display for MrsError {
                 write!(f, "invalid behavior: expected {expected}, got {actual}")
             }
             Self::InvalidLength(n) => write!(f, "length is invalid: {n}"),
+            Self::Domain(DomainError::Io(error))
+            | Self::Cidr(CidrError::Io(error))
+            | Self::Io(error)
+                if error.kind() == io::ErrorKind::UnexpectedEof =>
+            {
+                f.write_str("unexpected EOF")
+            }
             Self::Domain(e) => write!(f, "{e}"),
             Self::Cidr(e) => write!(f, "{e}"),
             Self::Usage(msg) => f.write_str(msg),
@@ -260,7 +269,7 @@ impl MrsRuleset {
             ));
         }
 
-        let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(buf))?;
+        let mut decoder = FrameReader::new(buf);
 
         let mut magic = [0u8; 4];
         decoder.read_exact(&mut magic)?;

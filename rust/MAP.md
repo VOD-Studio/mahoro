@@ -83,7 +83,7 @@
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | done (BundleMRS.7z lookup, archive entries, cache materialization and file/HTTP provider parity) |
 | 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite, GeoIP, ASN and REMATCH-NAME routing verified) |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
-| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (inline/file/HTTP providers, bundle resources, geodata rules and exact MRS stream encoding verified; MRS decoding still uses libzstd) |
+| 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (inline/file/HTTP providers, bundle resources, geodata rules and native MRS encoding and decoding verified; some conversion errors still defer to the original executable) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
 | 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | done (65-key RawConfig + DefaultRawConfig + age + rules validator) |
 
