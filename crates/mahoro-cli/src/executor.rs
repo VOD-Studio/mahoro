@@ -40,6 +40,7 @@ enum Inbound {
     Http,
     Socks,
     Mixed,
+    Redir,
     TProxy,
 }
 
@@ -49,16 +50,18 @@ impl Inbound {
             Self::Http => "DEFAULT-HTTP",
             Self::Socks => "DEFAULT-SOCKS",
             Self::Mixed => "DEFAULT-MIXED",
+            Self::Redir => "DEFAULT-REDIR",
             Self::TProxy => "DEFAULT-TPROXY",
         }
     }
 
     fn serves_udp(self) -> bool {
-        matches!(self, Self::Socks | Self::Mixed | Self::TProxy)
+        !matches!(self, Self::Http)
     }
 
     fn socket_mode(self) -> ListenerSocket {
         match self {
+            Self::Redir => ListenerSocket::Redir,
             Self::TProxy => ListenerSocket::TProxy,
             _ => ListenerSocket::Regular,
         }
@@ -152,6 +155,7 @@ async fn inbound_addresses(raw: &RawConfig) -> Result<BTreeMap<SocketAddr, Inbou
         (raw.port, Inbound::Http),
         (raw.socks_port, Inbound::Socks),
         (raw.mixed_port, Inbound::Mixed),
+        (raw.redir_port, Inbound::Redir),
         (raw.tproxy_port, Inbound::TProxy),
     ] {
         if port == 0 {
@@ -270,11 +274,19 @@ impl BoundListener {
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) -> JoinHandle<()> {
-        let target = match key.mode {
-            ListenerSocket::TProxy => Some(ForwardTarget::transparent(TunnelRoute {
-                name: Some(Inbound::TProxy.name().to_owned()),
-                ..TunnelRoute::default()
-            })),
+        let target = match (key.mode, key.transport) {
+            (ListenerSocket::Redir, ListenerTransport::Tcp) => {
+                Some(ForwardTarget::redirected(TunnelRoute {
+                    name: Some(Inbound::Redir.name().to_owned()),
+                    ..TunnelRoute::default()
+                }))
+            }
+            (ListenerSocket::Redir | ListenerSocket::TProxy, _) => {
+                Some(ForwardTarget::transparent(TunnelRoute {
+                    name: Some(Inbound::TProxy.name().to_owned()),
+                    ..TunnelRoute::default()
+                }))
+            }
             _ => None,
         };
         if let Some(target) = target {
@@ -380,7 +392,7 @@ fn listener_task(
                     Inbound::Mixed => {
                         handle_mixed_conn(stream, peer, local, kind.name(), auth, tunnel).await
                     }
-                    Inbound::TProxy => Ok(()),
+                    Inbound::Redir | Inbound::TProxy => Ok(()),
                 };
                 if let Err(error) = result
                     && live.running.raw.log_level == mahoro_common::constant::LogLevel::Debug
@@ -879,9 +891,11 @@ impl Executor {
                 {
                     return Err("Body invalid".to_owned());
                 }
-                if patch.redir_port.is_some_and(|port| port != 0)
-                    || (!cfg!(any(target_os = "linux", target_os = "android"))
-                        && patch.tproxy_port.is_some_and(|port| port != 0))
+                if (!cfg!(any(target_os = "linux", target_os = "android"))
+                    && [patch.redir_port, patch.tproxy_port]
+                        .into_iter()
+                        .flatten()
+                        .any(|port| port != 0))
                     || patch.ss_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.vmess_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.tun.as_ref().is_some_and(|v| v["enable"] == true)
@@ -1278,12 +1292,11 @@ pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, Stri
 pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
     let raw = &config.raw;
     if !cfg!(any(target_os = "linux", target_os = "android"))
-        && (raw.tproxy_port != 0 || !config.named_transparent.is_empty())
+        && (raw.redir_port != 0 || raw.tproxy_port != 0 || !config.named_transparent.is_empty())
     {
         return Err("transparent listeners are unavailable on this platform".to_owned());
     }
-    if raw.redir_port != 0
-        || raw.tun.enable
+    if raw.tun.enable
         || raw.tuic_server.enable
         || !raw.ss_config.is_empty()
         || !raw.vmess_config.is_empty()

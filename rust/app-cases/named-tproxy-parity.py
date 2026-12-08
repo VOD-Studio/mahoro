@@ -86,7 +86,8 @@ def isolated_origins():
             command([flag, "route", "add", "local", origin, "dev", "lo", "table", TABLE])
         redir["nft"]("add table inet mahoro_tproxy\n"
                      "add chain inet mahoro_tproxy output { type route hook output priority mangle; }\n"
-                     "add chain inet mahoro_tproxy input_hook { type filter hook prerouting priority mangle; }")
+                     "add chain inet mahoro_tproxy input_hook { type filter hook prerouting priority mangle; }\n"
+                     "add chain inet mahoro_tproxy nat_hook { type nat hook output priority dstnat; }")
         with subprocess.Popen(
             python_entry("echo_origins", peer),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -95,7 +96,7 @@ def isolated_origins():
 
 
 @contextmanager
-def intercepted(protocol, version, destination, listener_port, tos=0):
+def intercepted(protocol, version, destination, listener_port, tos=0, *, redirect_tcp=False):
     family = socket.AF_INET if version == 4 else socket.AF_INET6
     with socket.socket(family, socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM) as client:
         client.settimeout(3)
@@ -108,23 +109,28 @@ def intercepted(protocol, version, destination, listener_port, tos=0):
         source_port = client.getsockname()[1]
         host, port = destination
         family_match = "ip6" if version == 6 else "ip"
-        redir["nft"](
-            f"add rule inet mahoro_tproxy output {family_match} daddr {host} "
-            f"{protocol} sport {source_port} {protocol} dport {port} meta mark set {MARK}\n"
-            f"add rule inet mahoro_tproxy input_hook iifname \"lo\" meta mark {MARK} {family_match} daddr {host} "
-            f"{protocol} sport {source_port} {protocol} dport {port} tproxy {family_match} to :{listener_port} accept"
-        )
+        match = f"{family_match} daddr {host} {protocol} sport {source_port} {protocol} dport {port}"
+        if redirect_tcp:
+            assert protocol == "tcp"
+            redir["nft"](f"add rule inet mahoro_tproxy nat_hook {match} redirect to :{listener_port}")
+        else:
+            redir["nft"](
+                f"add rule inet mahoro_tproxy output {match} meta mark set {MARK}\n"
+                f"add rule inet mahoro_tproxy input_hook iifname \"lo\" meta mark {MARK} "
+                f"{match} tproxy {family_match} to :{listener_port} accept"
+            )
         client.connect(destination)
         yield client
 
 
-def check_route(ctl, client, target, port, network, name, chain, rule, dscp=0):
-    entry = connection(ctl, client, network, "TProxy")
+def check_route(ctl, client, target, port, network, name, chain, rule, dscp=0, *,
+                inbound_type="TProxy", inbound_ip=None):
+    entry = connection(ctl, client, network, inbound_type)
     metadata = entry["metadata"]
     assert (metadata["destinationIP"], metadata["destinationPort"]) == (target[0], str(target[1])), entry
     assert metadata["sourceIP"] == client.getsockname()[0], entry
     assert metadata["inboundName"] == name and metadata["inboundPort"] == str(port), entry
-    assert metadata["inboundIP"] == ("::1" if name == "V6" else "::"), entry
+    assert metadata["inboundIP"] == (inbound_ip or ("::1" if name == "V6" else "::")), entry
     assert metadata["inboundUser"] == "" and metadata["dscp"] == dscp, entry
     assert entry["chains"] == [chain] and entry["rule"] == rule, entry
 
@@ -212,8 +218,11 @@ sub-rules:
     print(f"{binary}: TPROXY TCP, UDP source addresses, DSCP, session reuse and reload passed", flush=True)
 
 
-def exercise_default(binary, ports, env):
+def exercise_default(binary, ports, env, kind):
     ctl, mixed, port, occupied, replacement = free_ports(5)
+    port_key = kind + "-port"
+    is_redir = kind == "redir"
+    inbound_name = "DEFAULT-REDIR" if is_redir else "DEFAULT-TPROXY"
     base = f"""mixed-port: {mixed}
 allow-lan: true
 bind-address: "*"
@@ -221,46 +230,53 @@ mode: rule
 log-level: warning
 find-process-mode: off
 ipv6: true
-rules: ["IN-NAME,DEFAULT-TPROXY,DIRECT", "MATCH,REJECT"]
+rules: ["IN-NAME,DEFAULT-REDIR,DIRECT", "IN-NAME,DEFAULT-TPROXY,DIRECT", "MATCH,REJECT"]
 """
 
     def target(protocol, version):
         return ORIGIN_ADDRS[version == 6], ports[f"{protocol}{version}"]
 
-    config = base + f"tproxy-port: {port}\n"
+    def connect_tcp(version, listen_port):
+        return intercepted("tcp", version, target("tcp", version), listen_port, redirect_tcp=is_redir)
+
+    config = base + f"{port_key}: {port}\n"
     with daemon(str(binary), config, ctl, mixed, env=env) as home, ExitStack() as clients:
         tunnel["check_config"](str(binary), home, config, env=env)
-        assert request(ctl, "GET", "/configs")[2]["tproxy-port"] == port
+        assert request(ctl, "GET", "/configs")[2][port_key] == port
         for version in (4, 6):
-            tcp = clients.enter_context(intercepted("tcp", version, target("tcp", version), port))
+            tcp = clients.enter_context(connect_tcp(version, port))
             tcp_echo(tcp, bytes([version]), b"default transparent TCP")
-            check_route(ctl, tcp, target("tcp", version), port, "tcp", "DEFAULT-TPROXY", "DIRECT", "InName")
+            check_route(
+                ctl, tcp, target("tcp", version), port, "tcp", inbound_name, "DIRECT", "InName",
+                inbound_type="Redir" if is_redir else "TProxy",
+                inbound_ip=("::1" if version == 6 else LOOPBACK) if is_redir else "::",
+            )
             udp = clients.enter_context(intercepted("udp", version, target("udp", version), port))
             udp_echo(udp, target("udp", version), version, b"default transparent UDP")
             check_route(ctl, udp, target("udp", version), port, "udp", "DEFAULT-TPROXY", "DIRECT", "InName")
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
             holder.bind((LOOPBACK, occupied))
-            patch = request(ctl, "PATCH", "/configs", {"tproxy-port": occupied})
+            patch = request(ctl, "PATCH", "/configs", {port_key: occupied})
             assert patch[0] == 204, patch
             closed(port)
-            with intercepted("tcp", 4, target("tcp", 4), occupied) as client:
+            with connect_tcp(4, occupied) as client:
                 tcp_echo(client, b"\x04", b"optional UDP bind failure leaves TCP working")
 
-        assert request(ctl, "PATCH", "/configs", {"tproxy-port": replacement})[0] == 204
+        assert request(ctl, "PATCH", "/configs", {port_key: replacement})[0] == 204
         closed(occupied)
         tcp_echo(tcp, b"\x06", b"old TCP survives PATCH")
         udp_echo(udp, target("udp", 6), 6, b"old UDP survives PATCH")
         with intercepted("udp", 4, target("udp", 4), replacement) as client:
             udp_echo(client, target("udp", 4), 4, b"replacement default UDP")
             check_route(ctl, client, target("udp", 4), replacement, "udp", "DEFAULT-TPROXY", "DIRECT", "InName")
-        reload = request(ctl, "PUT", "/configs", {"payload": base + "tproxy-port: 0\n"})
-        assert reload[0] == 204 and request(ctl, "GET", "/configs")[2]["tproxy-port"] == replacement, reload
-        assert request(ctl, "PATCH", "/configs", {"tproxy-port": 0})[0] == 204
+        reload = request(ctl, "PUT", "/configs", {"payload": base + f"{port_key}: 0\n"})
+        assert reload[0] == 204 and request(ctl, "GET", "/configs")[2][port_key] == replacement, reload
+        assert request(ctl, "PATCH", "/configs", {port_key: 0})[0] == 204
         closed(replacement)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
             available.bind((LOOPBACK, replacement))
-    print(f"{binary}: top-level tproxy-port TCP/UDP, optional UDP bind and PATCH passed", flush=True)
+    print(f"{binary}: top-level {port_key} TCP/UDP, optional UDP bind and PATCH passed", flush=True)
 
 
 def main():
@@ -268,7 +284,8 @@ def main():
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
     parser.add_argument("--front-door", type=Path)
-    parser.add_argument("--top-level", action="store_true", help="exercise tproxy-port instead of named listeners")
+    parser.add_argument("--top-level", nargs="?", const="tproxy", choices=("tproxy", "redir"),
+                        help="exercise tproxy-port or redir-port instead of named listeners")
     args = parser.parse_args()
     binaries = [args.original, args.build]
     if args.front_door:
@@ -277,10 +294,14 @@ def main():
         fallback = Path(directory) / "fallback.jsonl"
         for binary in binaries:
             env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
-            verify = exercise_default if args.top_level else exercise
-            verify(binary.resolve(), ports, env)
+            if args.top_level:
+                exercise_default(binary.resolve(), ports, env, args.top_level)
+            else:
+                exercise(binary.resolve(), ports, env)
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
-            redir["nft"]("flush chain inet mahoro_tproxy output\nflush chain inet mahoro_tproxy input_hook")
+            redir["nft"]("flush chain inet mahoro_tproxy output\n"
+                         "flush chain inet mahoro_tproxy input_hook\n"
+                         "flush chain inet mahoro_tproxy nat_hook")
 
 
 if __name__ == "__main__":
