@@ -341,6 +341,18 @@ fn relay_tcp<'a>(
     })
 }
 
+pub(crate) async fn relay_sing_tcp(
+    stream: &mut dyn MuxStream,
+    metadata: Metadata,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()> {
+    let mux = MuxContext {
+        options: MuxOptions::default(),
+        carrier: Carrier::Disabled,
+    };
+    relay_tcp(stream, metadata, mux, tunnel).await
+}
+
 async fn relay_mux_child<IO>(
     mut stream: IO,
     mut metadata: Metadata,

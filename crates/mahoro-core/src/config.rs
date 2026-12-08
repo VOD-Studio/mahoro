@@ -26,8 +26,8 @@ mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use named_proxy::{
-    NamedProxyConfig, NamedProxyProtocol, ShadowTls, ShadowTlsHandshake, ShadowTlsUser,
-    ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard,
+    NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, ShadowTls, ShadowTlsHandshake,
+    ShadowTlsUser, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard,
 };
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
@@ -784,7 +784,10 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     .name
             }
             Some(DynValue::String(kind))
-                if matches!(kind.as_str(), "http" | "socks" | "mixed" | "trojan") =>
+                if matches!(
+                    kind.as_str(),
+                    "http" | "socks" | "mixed" | "trojan" | "shadowsocks"
+                ) =>
             {
                 named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
                 &named_proxy

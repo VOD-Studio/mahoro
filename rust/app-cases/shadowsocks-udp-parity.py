@@ -27,6 +27,7 @@ LEGACY = (
     ("aes-128-gcm", "loopback-aead-128"),
     ("aes-256-gcm", "loopback-aead-256"),
     ("chacha20-ietf-poly1305", "loopback-aead-chacha"),
+    ("xchacha8-ietf-poly1305", "loopback-aead-xchacha8"),
 )
 
 PSK16 = base64.b64encode(bytes(range(16))).decode()

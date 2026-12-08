@@ -1,5 +1,6 @@
 //! UDP source NAT shared by the daemon's ingress listeners.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -9,6 +10,7 @@ use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_net::transparent;
+use mahoro_transport::shadowsocks::{SsCipherKind, encrypt_udp_packet};
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -17,17 +19,19 @@ use tokio::task::JoinSet;
 use crate::socks::socks_addr_to_metadata;
 use crate::tunnel::TunnelRoute;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum UdpReplyFormat {
     Raw,
     Socks5,
+    Shadowsocks(Option<(SsCipherKind, Arc<[u8]>)>),
 }
 
 pub(crate) struct UdpIngress<'a> {
     pub target: SocksAddr,
-    pub payload: &'a [u8],
+    pub payload: Cow<'a, [u8]>,
     pub inbound_type: InboundType,
     pub name: String,
+    pub user: String,
     pub proxy: String,
     pub rule: String,
     pub tunnel: Arc<Tunnel>,
@@ -59,6 +63,17 @@ impl UdpSessions {
         format: UdpReplyFormat,
         inbound: impl for<'a> Fn(SocketAddr, &'a [u8]) -> Option<UdpIngress<'a>>,
     ) -> io::Result<()> {
+        self.serve_decoded_datagrams(socket, |peer, data| {
+            Some((inbound(peer, data)?, format.clone()))
+        })
+        .await
+    }
+
+    pub(crate) async fn serve_decoded_datagrams(
+        self,
+        socket: UdpSocket,
+        inbound: impl for<'a> Fn(SocketAddr, &'a [u8]) -> Option<(UdpIngress<'a>, UdpReplyFormat)>,
+    ) -> io::Result<()> {
         let local = socket.local_addr()?;
         let mut buffer = vec![0; u16::MAX as usize];
         let (replies, mut outgoing) = mpsc::channel::<UdpResponse>(128);
@@ -71,7 +86,7 @@ impl UdpSessions {
                     continue;
                 }
             };
-            if let Some(ingress) = inbound(peer, &buffer[..size]) {
+            if let Some((ingress, format)) = inbound(peer, &buffer[..size]) {
                 self.forward(
                     peer,
                     local,
@@ -103,9 +118,10 @@ impl UdpSessions {
                     local,
                     UdpIngress {
                         target: SocksAddr::from_socket_addr(packet.target),
-                        payload: &buffer[..packet.size],
+                        payload: Cow::Borrowed(&buffer[..packet.size]),
                         inbound_type: InboundType::TProxy,
                         name: route.name.clone().unwrap_or_default(),
+                        user: String::new(),
                         proxy: route.proxy.clone(),
                         rule: route.rule.clone(),
                         tunnel: current_tunnel(),
@@ -134,7 +150,7 @@ impl UdpSessions {
         };
         let packet = UdpPacket {
             target: ingress.target,
-            payload: ingress.payload.to_vec(),
+            payload: ingress.payload.into_owned(),
             resolver: ingress.tunnel.resolver().clone(),
             reply,
         };
@@ -153,7 +169,7 @@ impl UdpSessions {
             source,
             local,
             &ingress.name,
-            String::new(),
+            ingress.user,
         );
         metadata.network = Network::Udp;
         metadata.dscp = dscp;
@@ -171,6 +187,16 @@ impl UdpSessions {
 
         let sessions = Arc::downgrade(&self.senders);
         tokio::spawn(async move {
+            // The Shadowsocks NAT session replies through the key and socket
+            // selected by its first authenticated packet.
+            let pinned_reply = matches!(
+                &packet.reply,
+                Reply::Listener {
+                    format: UdpReplyFormat::Shadowsocks(_),
+                    ..
+                }
+            )
+            .then(|| packet.reply.clone());
             let _ = ingress
                 .tunnel
                 .handle_udp(
@@ -178,7 +204,9 @@ impl UdpSessions {
                     packet,
                     packets,
                     UdpSessionLifetime::Ingress,
-                    |reply, origin, payload| write_back.send(reply, origin, payload),
+                    |reply, origin, payload| {
+                        write_back.send(pinned_reply.clone().unwrap_or(reply), origin, payload)
+                    },
                 )
                 .await;
             if let Some(sessions) = sessions.upgrade() {
@@ -216,6 +244,17 @@ impl WriteBack {
                     UdpReplyFormat::Raw => payload,
                     UdpReplyFormat::Socks5 => {
                         socks5::encode_udp_packet(&SocksAddr::from_socket_addr(origin), &payload)?
+                    }
+                    UdpReplyFormat::Shadowsocks(Some((cipher, key))) => encrypt_udp_packet(
+                        cipher,
+                        &key,
+                        &SocksAddr::from_socket_addr(origin),
+                        &payload,
+                    )?,
+                    UdpReplyFormat::Shadowsocks(None) => {
+                        let mut packet = SocksAddr::from_socket_addr(origin).to_bytes()?;
+                        packet.extend_from_slice(&payload);
+                        packet
                     }
                 };
                 let (result, sent) = oneshot::channel();

@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
+use mahoro_transport::shadowsocks::SsCipherKind;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 
 use super::named_tunnel::{
@@ -23,6 +24,15 @@ pub struct NamedProxyConfig {
     pub trojan_ss: Option<TrojanSsOptions>,
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
+    pub shadowsocks: Option<NamedShadowsocks>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedShadowsocks {
+    pub method: String,
+    pub cipher: Option<SsCipherKind>,
+    pub password: String,
+    pub users: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,6 +122,10 @@ pub enum NamedProxyProtocol {
         allow_insecure: bool,
         extra_transport: bool,
     },
+    Shadowsocks {
+        udp: bool,
+        extra_transport: bool,
+    },
 }
 
 impl NamedProxyConfig {
@@ -122,7 +136,11 @@ impl NamedProxyConfig {
     ) -> Result<Self, ConfigError> {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
         let trojan = kind == "trojan";
-        if !trojan && !matches!(fields.get("reality-config"), None | Some(DynValue::Null)) {
+        let is_shadowsocks = kind == "shadowsocks";
+        if !trojan
+            && !is_shadowsocks
+            && !matches!(fields.get("reality-config"), None | Some(DynValue::Null))
+        {
             return Err(ConfigError::Validation(format!(
                 "listener {index}: REALITY is unavailable for named {kind} listeners"
             )));
@@ -133,12 +151,17 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let users = collect_error(&mut errors, decode_users(fields.get("users"), user_fields));
+        let users = if is_shadowsocks {
+            None
+        } else {
+            collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
+        };
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
+        let mut shadowsocks = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -164,24 +187,70 @@ impl NamedProxyConfig {
                 allow_insecure,
                 extra_transport: trojan_needs_extra_transport(&fields, shadow_tls.is_some()),
             }
+        } else if is_shadowsocks {
+            let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
+            let password = collect_error(&mut errors, decode_text(&fields, "password", "password"));
+            let users = collect_error(&mut errors, decode_shadowsocks_users(&fields));
+            let udp = collect_error(&mut errors, decode_udp(&fields));
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            let cipher = match method.as_str() {
+                "aes-128-gcm"
+                | "aes-192-gcm"
+                | "aes-256-gcm"
+                | "aes-128-ccm"
+                | "aes-192-ccm"
+                | "aes-256-ccm"
+                | "chacha8-ietf-poly1305"
+                | "chacha20-ietf-poly1305"
+                | "xchacha8-ietf-poly1305"
+                | "xchacha20-ietf-poly1305" => SsCipherKind::parse(&method).ok(),
+                _ => None,
+            };
+            let extra_transport = (cipher.is_none() && method != "none")
+                || mux != MuxOptions::default()
+                || shadowsocks_needs_extra_transport(&fields);
+            shadowsocks = Some(NamedShadowsocks {
+                method,
+                cipher,
+                password,
+                users,
+            });
+            NamedProxyProtocol::Shadowsocks {
+                udp,
+                extra_transport,
+            }
         } else {
             NamedProxyProtocol::Http
         };
         let mut text = |key| collect_error(&mut errors, decode_text(&fields, key, key));
-        let tls = RawTls {
-            certificate: text("certificate"),
-            private_key: text("private-key"),
-            client_auth_type: text("client-auth-type"),
-            client_auth_cert: text("client-auth-cert"),
-            ech_key: text("ech-key"),
-            ..RawTls::default()
+        let tls = if is_shadowsocks {
+            RawTls::default()
+        } else {
+            RawTls {
+                certificate: text("certificate"),
+                private_key: text("private-key"),
+                client_auth_type: text("client-auth-type"),
+                client_auth_cert: text("client-auth-cert"),
+                ech_key: text("ech-key"),
+                ..RawTls::default()
+            }
         };
         let required: &[&str] = if trojan {
             &["name", "users"]
+        } else if is_shadowsocks {
+            &["cipher", "name"]
         } else {
             &["name"]
         };
         let listener = NamedListenerConfig::decode(index, &fields, errors, required)?;
+        if shadowsocks
+            .as_ref()
+            .is_some_and(|options| options.password.is_empty() && options.users.is_empty())
+        {
+            return Err(ConfigError::ReferenceDiagnostic(format!(
+                "listener {index}: shadowsocks: missing password"
+            )));
+        }
         Ok(Self {
             listener,
             protocol,
@@ -192,8 +261,79 @@ impl NamedProxyConfig {
             trojan_ss,
             mux,
             shadow_tls,
+            shadowsocks,
         })
     }
+}
+
+fn decode_shadowsocks_users(
+    fields: &StructureDecoder<'_>,
+) -> Result<Vec<(String, String)>, String> {
+    let users = match fields.get("users") {
+        None | Some(DynValue::Null) => return Ok(Vec::new()),
+        Some(DynValue::Map(users)) => users,
+        value => {
+            let kind = if matches!(value, Some(DynValue::Seq(_))) {
+                "slice"
+            } else {
+                go_kind(value)
+            };
+            return Err(format!("'users' expected a map, got '{kind}'"));
+        }
+    };
+    let entries = StructureDecoder::new_weak(users);
+    users
+        .iter()
+        .map(|(name, value)| {
+            let path = format!("users[{name}]");
+            if matches!(value, DynValue::Null) {
+                return Err(format!("filed {path} invalid"));
+            }
+            Ok((name.clone(), decode_text(&entries, name, &path)?))
+        })
+        .collect()
+}
+
+fn shadowsocks_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
+    !valid_optional_map(fields.get("shadow-tls"), |shadow| {
+        disabled(shadow) && valid_shadow_tls(shadow)
+    }) || !valid_optional_map(fields.get("res-tls"), inactive_res_tls)
+        || !valid_optional_map(fields.get("jls-config"), inactive_jls)
+        || !valid_optional_map(fields.get("kcp-tun"), |layer| {
+            disabled(layer)
+                && valid_text(layer, &["key", "crypt", "mode"])
+                && ["nocomp", "acknodelay"]
+                    .iter()
+                    .all(|field| layer.get_bool_opt(field).is_ok())
+                && [
+                    "conn",
+                    "autoexpire",
+                    "scavengettl",
+                    "mtu",
+                    "ratelimit",
+                    "sndwnd",
+                    "rcvwnd",
+                    "datashard",
+                    "parityshard",
+                    "dscp",
+                    "nodelay",
+                    "interval",
+                    "resend",
+                    "nc",
+                    "sockbuf",
+                    "smuxver",
+                    "smuxbuf",
+                    "framesize",
+                    "streambuf",
+                    "keepalive",
+                ]
+                .iter()
+                .all(|field| layer.get_i64_opt(field).is_ok())
+        })
+        || !valid_optional_map(fields.get("simple-obfs"), |layer| {
+            matches!(layer.get_bool_opt("enable"), Ok(None | Some(false)))
+                && valid_text(layer, &["mode"])
+        })
 }
 
 fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {

@@ -145,9 +145,10 @@ pub async fn serve_udp(
         .serve_datagrams(socket, UdpReplyFormat::Raw, |_, payload| {
             Some(UdpIngress {
                 target: address.clone(),
-                payload,
+                payload: payload.into(),
                 inbound_type: InboundType::Tunnel,
                 name: target.route.name.clone().unwrap_or_default(),
+                user: String::new(),
                 proxy: target.route.proxy.clone(),
                 rule: target.route.rule.clone(),
                 tunnel: current_tunnel(),

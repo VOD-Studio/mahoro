@@ -145,9 +145,10 @@ impl SocksUdpSessions {
             let (target, payload) = socks5::decode_udp_packet(data).ok()?;
             Some(UdpIngress {
                 target,
-                payload,
+                payload: payload.into(),
                 inbound_type: InboundType::Socks5,
                 name,
+                user: String::new(),
                 proxy: proxy.to_owned(),
                 rule: rule.to_owned(),
                 tunnel,

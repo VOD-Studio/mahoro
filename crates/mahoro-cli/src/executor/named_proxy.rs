@@ -12,6 +12,7 @@ use mahoro_core::config::{NamedProxyConfig, NamedProxyProtocol, ShadowTls};
 use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
+use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
@@ -44,11 +45,18 @@ enum Authentication {
     Global,
     Local(Arc<AuthStore>),
     Trojan(Arc<TrojanUsers>),
+    Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
 }
 
 impl Authentication {
     fn from_config(config: &NamedProxyConfig) -> Result<Self, String> {
-        if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
+        if let Some(options) = &config.shadowsocks {
+            let service = ShadowsocksService::new(options)?;
+            Ok(Self::Shadowsocks(
+                Arc::new(service),
+                SocksUdpSessions::default(),
+            ))
+        } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
             if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
                 return Err("TCP Brutal is only supported on Linux".to_owned());
             }
@@ -128,7 +136,8 @@ impl ProxyListeners {
             let auth = active.auth.clone();
             let transports: &'static [ListenerTransport] = match active.config.protocol {
                 NamedProxyProtocol::Socks { udp: true }
-                | NamedProxyProtocol::Mixed { udp: true } => {
+                | NamedProxyProtocol::Mixed { udp: true }
+                | NamedProxyProtocol::Shadowsocks { udp: true, .. } => {
                     &[ListenerTransport::Tcp, ListenerTransport::Udp]
                 }
                 _ => &[ListenerTransport::Tcp],
@@ -164,11 +173,16 @@ impl ProxyListeners {
                         let config = active.config.clone();
                         let udp_sessions = udp_sessions.clone();
                         let live = live.clone();
+                        let auth = auth.clone();
                         tokio::spawn(async move {
                             let route = route(&config);
-                            let result = udp_sessions
-                                .serve_named(socket, route, || live.borrow().running.tunnel.clone())
-                                .await;
+                            let tunnel = || live.borrow().running.tunnel.clone();
+                            let result = match auth {
+                                Authentication::Shadowsocks(service, sessions) => {
+                                    service.serve_udp(socket, route, sessions, tunnel).await
+                                }
+                                _ => udp_sessions.serve_named(socket, route, tunnel).await,
+                            };
                             if let Err(error) = result {
                                 eprintln!("Listener {} receive err: {error}", route.name);
                             }
@@ -335,6 +349,9 @@ where
     let route = route(config);
     let tunnel = current.running.tunnel.clone();
     let auth = match auth {
+        Authentication::Shadowsocks(service, _) => {
+            return service.handle_tcp(stream, peer, local, route, tunnel).await;
+        }
         Authentication::Trojan(users) => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return handle_trojan_http(
@@ -371,6 +388,8 @@ where
         NamedProxyProtocol::Mixed { .. } => {
             handle_mixed_route(stream, peer, local, route, auth, tunnel).await
         }
-        NamedProxyProtocol::Trojan { .. } => unreachable!(),
+        NamedProxyProtocol::Trojan { .. } | NamedProxyProtocol::Shadowsocks { .. } => {
+            unreachable!()
+        }
     }
 }

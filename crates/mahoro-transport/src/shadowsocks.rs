@@ -16,9 +16,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ccm::Ccm;
 use ccm::consts::{U12, U16};
+use chacha20::{R20, hchacha};
 use chacha20poly1305::{ChaCha8Poly1305, ChaCha20Poly1305, XChaCha20Poly1305};
 use rand::RngExt;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::socks5::SocksAddr;
 
@@ -45,6 +46,7 @@ pub enum SsCipherKind {
     Aes192Ccm,
     Aes256Ccm,
     Chacha8IetfPoly1305,
+    Xchacha8IetfPoly1305,
     Chacha20IetfPoly1305,
     Xchacha20IetfPoly1305,
     Blake3Aes128Gcm,
@@ -64,11 +66,10 @@ impl SsCipherKind {
             "aes-256-ccm" | "aead_aes_256_ccm" => Ok(Self::Aes256Ccm),
             "chacha8-ietf-poly1305" | "aead_chacha8_poly1305" => Ok(Self::Chacha8IetfPoly1305),
             "chacha20-ietf-poly1305" | "aead_chacha20_poly1305" => Ok(Self::Chacha20IetfPoly1305),
-            // mihomo's XChaCha8 constructor selects the 20-round extended-nonce implementation.
-            "xchacha20-ietf-poly1305"
-            | "aead_xchacha20_poly1305"
-            | "xchacha8-ietf-poly1305"
-            | "aead_xchacha8_poly1305" => Ok(Self::Xchacha20IetfPoly1305),
+            "xchacha8-ietf-poly1305" | "aead_xchacha8_poly1305" => Ok(Self::Xchacha8IetfPoly1305),
+            "xchacha20-ietf-poly1305" | "aead_xchacha20_poly1305" => {
+                Ok(Self::Xchacha20IetfPoly1305)
+            }
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Blake3Aes256Gcm),
             "2022-blake3-chacha20-poly1305" => Ok(Self::Blake3Chacha20Poly1305),
@@ -85,6 +86,7 @@ impl SsCipherKind {
             Self::Aes256Gcm
             | Self::Aes256Ccm
             | Self::Chacha8IetfPoly1305
+            | Self::Xchacha8IetfPoly1305
             | Self::Chacha20IetfPoly1305
             | Self::Xchacha20IetfPoly1305
             | Self::Blake3Aes256Gcm
@@ -220,6 +222,36 @@ impl<C: Aead + Send + Sync> Cipher for C {
     }
 }
 
+struct Xchacha8([u8; 32]);
+
+impl Xchacha8 {
+    fn for_nonce(&self, nonce: &[u8]) -> (ChaCha8Poly1305, [u8; 12]) {
+        // mihomo derives the extended-nonce key with HChaCha20, then runs ChaCha8.
+        let key = hchacha::<R20>(
+            &self.0.into(),
+            nonce[..16].try_into().expect("HChaCha20 nonce"),
+        );
+        let mut iv = [0; 12];
+        iv[4..].copy_from_slice(&nonce[16..24]);
+        (
+            ChaCha8Poly1305::new_from_slice(&key).expect("HChaCha20 key"),
+            iv,
+        )
+    }
+}
+
+impl Cipher for Xchacha8 {
+    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let (cipher, iv) = self.for_nonce(nonce);
+        cipher.seal(&iv, plaintext)
+    }
+
+    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
+        let (cipher, iv) = self.for_nonce(nonce);
+        cipher.open(&iv, ciphertext)
+    }
+}
+
 impl AeadInstance {
     fn new(kind: SsCipherKind, subkey: &[u8]) -> Self {
         fn create<C: Aead + KeyInit + Send + Sync + 'static>(key: &[u8]) -> AeadInstance {
@@ -235,6 +267,9 @@ impl AeadInstance {
             SsCipherKind::Aes192Ccm => create::<Ccm<aes::Aes192, U16, U12>>(subkey),
             SsCipherKind::Aes256Ccm => create::<Ccm<aes::Aes256, U16, U12>>(subkey),
             SsCipherKind::Chacha8IetfPoly1305 => create::<ChaCha8Poly1305>(subkey),
+            SsCipherKind::Xchacha8IetfPoly1305 => Self(Box::new(Xchacha8(
+                subkey.try_into().expect("derived XChaCha8 key size"),
+            ))),
             SsCipherKind::Chacha20IetfPoly1305 | SsCipherKind::Blake3Chacha20Poly1305 => {
                 create::<ChaCha20Poly1305>(subkey)
             }
@@ -471,6 +506,57 @@ impl<IO> SsStream<IO> {
                 }
             }
         }
+    }
+}
+
+impl<IO: AsyncRead + Unpin> SsStream<IO> {
+    /// Accepts a legacy AEAD request and returns the target and matching master key's index.
+    pub async fn accept_aead(
+        mut io: IO,
+        kind: SsCipherKind,
+        keys: &[impl AsRef<[u8]>],
+    ) -> io::Result<(Self, SocksAddr, usize)> {
+        let salt_len = kind.key_len();
+        if kind.is_ss2022()
+            || keys.is_empty()
+            || keys.iter().any(|key| key.as_ref().len() != salt_len)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid legacy Shadowsocks stream cipher or keys",
+            ));
+        }
+
+        let mut header = vec![0; salt_len + 2 + TAG_SIZE];
+        io.read_exact(&mut header).await?;
+        let (salt, encrypted_length) = header.split_at(salt_len);
+        let mut nonce = [0; MAX_NONCE_SIZE];
+        let (index, aead, length) = keys
+            .iter()
+            .enumerate()
+            .find_map(|(index, key)| {
+                let aead = AeadInstance::new(kind, &kind.derive_subkey(key.as_ref(), salt));
+                let length = aead.open(&nonce, encrypted_length).ok()?;
+                Some((index, aead, length))
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, SsError::DecryptFailed))?;
+
+        let payload_len = usize::from(u16::from_be_bytes([length[0], length[1]]));
+        if payload_len > MAX_CHUNK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Shadowsocks request chunk length",
+            ));
+        }
+        increment_nonce_le(&mut nonce);
+        let mut stream = Self::new(io, kind, keys[index].as_ref().to_vec());
+        stream.read_state = ReadState::ChunkBody {
+            aead,
+            nonce,
+            payload_len,
+        };
+        let target = SocksAddr::read_async(&mut stream).await?;
+        Ok((stream, target, index))
     }
 }
 
@@ -1007,6 +1093,41 @@ mod tests {
             assert_eq!(back, msg);
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_aead_accept_selects_the_key_and_preserves_the_first_payload() {
+        let kind = SsCipherKind::Chacha20IetfPoly1305;
+        let keys = [
+            kind.derive_master_key("first").unwrap(),
+            kind.derive_master_key("second").unwrap(),
+        ];
+        let target = SocksAddr::parse_host_port("localhost", 8080);
+        let address = target.to_bytes().unwrap();
+        let (client, server) = tokio::io::duplex(7);
+        let mut client = SsStream::new(client, kind, keys[1].clone());
+
+        let server = tokio::spawn(async move {
+            let (mut server, received_target, key_index) =
+                SsStream::accept_aead(server, kind, &keys).await.unwrap();
+            assert_eq!(key_index, 1);
+            assert_eq!(received_target, target);
+            let mut payload = [0; 9];
+            server.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"firstnext");
+            server.write_all(b"reply").await.unwrap();
+            server.flush().await.unwrap();
+        });
+        client.write_all(&address[..5]).await.unwrap();
+        let mut rest = address[5..].to_vec();
+        rest.extend_from_slice(b"first");
+        client.write_all(&rest).await.unwrap();
+        client.write_all(b"next").await.unwrap();
+        client.flush().await.unwrap();
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+        server.await.unwrap();
     }
 
     #[tokio::test]
