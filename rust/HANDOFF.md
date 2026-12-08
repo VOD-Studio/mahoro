@@ -136,6 +136,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**74/74**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
+- [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
 - [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **20.0% (4/20)**。独立二进制为 **16/20**。四个差异均为 MRS 压缩帧字节。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
 - `rust-anything obligations . --check` 报告 **22 blockers**，包括 16 个 CLI flag 与 6 个未 attested 的检测族。waived、attested、bound 各为 **0**。
 
@@ -149,11 +150,12 @@ python3 rust/app-cases/controller-restart-parity.py
 python3 rust/app-cases/controller-ui-parity.py
 python3 rust/app-cases/controller-geo-parity.py
 python3 rust/app-cases/geo-auto-update-parity.py
+python3 rust/app-cases/controller-mtls-parity.py
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级路由、透明代理和其他入站类型仍待迁移。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
-- Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
+- Windows named pipe、控制面服务端 ECH、自动生成或热换服务端证书，以及 SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

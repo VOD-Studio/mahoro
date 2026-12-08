@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum_server::{Control, Handle, Server, tls_rustls::RustlsConfig};
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use axum_server::{Control, Handle, Server};
 use base64::DecodeError;
 use base64::Engine;
 use base64::alphabet;
@@ -22,6 +23,7 @@ use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::{age, generator};
+use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -357,15 +359,8 @@ fn check_controller(raw: &RawConfig) -> Result<(), String> {
         Err("External Controller named pipes are unavailable".to_owned())
     } else if !cfg!(unix) && !raw.external_controller_unix.is_empty() {
         Err("Unix sockets are unavailable on this platform".to_owned())
-    } else if !raw.external_controller_tls.is_empty()
-        && (!raw.tls.ech_key.is_empty()
-            || !raw.tls.client_auth_cert.is_empty()
-            || !matches!(
-                raw.tls.client_auth_type.as_str(),
-                "" | "no" | "NoClientCert"
-            ))
-    {
-        Err("External Controller TLS client authentication and ECH are unavailable".to_owned())
+    } else if !raw.external_controller_tls.is_empty() && !raw.tls.ech_key.is_empty() {
+        Err("External Controller TLS ECH is unavailable".to_owned())
     } else {
         Ok(())
     }
@@ -432,23 +427,13 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
     let tls = if raw.external_controller_tls.is_empty() {
         None
     } else {
-        let address = &raw.external_controller_tls;
-        let cert = read_pem(&settings.home, &raw.tls.certificate, "certificate")?;
-        let key = read_pem(&settings.home, &raw.tls.private_key, "private key")?;
-        let config = mahoro_tls::ca::build_server_config(
-            &cert,
-            &key,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        )
-        .map_err(|error| format!("external-controller-tls: {error}"))?;
-        let listener = controller_tcp(address, raw.external_controller_routing_mark)
-            .await
-            .and_then(TcpListener::into_std)
-            .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
-        Some(
-            axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(config))
-                .map_err(|error| format!("external-controller-tls {address}: {error}"))?,
-        )
+        match controller_tls(&settings.home, raw).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                eprintln!("External controller tls listen error: {error}");
+                None
+            }
+        }
     };
     #[cfg(unix)]
     let unix = if raw.external_controller_unix.is_empty() {
@@ -543,8 +528,43 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
     Ok(restart)
 }
 
+async fn controller_tls(
+    home: &Path,
+    raw: &RawConfig,
+) -> Result<Server<SocketAddr, RustlsAcceptor>, String> {
+    let cert = read_pem(home, &raw.tls.certificate, "certificate")?;
+    let key = read_pem(home, &raw.tls.private_key, "private key")?;
+    let mode = ClientAuthMode::from_config(
+        &raw.tls.client_auth_type,
+        !raw.tls.client_auth_cert.is_empty(),
+    );
+    let client_ca = if mode.verifies_chain() {
+        read_pem(home, &raw.tls.client_auth_cert, "client CA certificates")?
+    } else {
+        Vec::new()
+    };
+    let config = build_server_config_with_auth(
+        &cert,
+        &key,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        mode,
+        &client_ca,
+    )
+    .map_err(|error| format!("external-controller-tls: {error}"))?;
+    let address = &raw.external_controller_tls;
+    let listener = controller_tcp(address, raw.external_controller_routing_mark)
+        .await
+        .and_then(TcpListener::into_std)
+        .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
+    axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(config))
+        .map_err(|error| format!("external-controller-tls {address}: {error}"))
+}
+
 fn read_pem(home: &Path, value: &str, label: &str) -> Result<Vec<u8>, String> {
-    if value.trim_start().starts_with("-----BEGIN ") {
+    if value
+        .lines()
+        .any(|line| line.trim_start().starts_with("-----BEGIN "))
+    {
         return Ok(value.as_bytes().to_vec());
     }
     if value.is_empty() {

@@ -9,9 +9,12 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
-    DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig, SignatureScheme,
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError, RootCertStore,
+    ServerConfig, SignatureScheme,
     client::WebPkiServerVerifier,
+    server::{ParsedCertificate, WebPkiClientVerifier},
 };
 use sha2::{Digest, Sha256};
 
@@ -214,16 +217,155 @@ pub fn build_server_config(
     key_pem: &[u8],
     alpn: Vec<Vec<u8>>,
 ) -> Result<Arc<ServerConfig>, CaError> {
+    build_server_config_with_auth(cert_pem, key_pem, alpn, ClientAuthMode::None, &[])
+}
+
+/// TLS client-certificate policy used by the External Controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientAuthMode {
+    None,
+    Request,
+    RequireAny,
+    VerifyIfGiven,
+    RequireAndVerify,
+}
+
+impl ClientAuthMode {
+    /// Maps the controller's named mode and implicit policy when a CA is configured.
+    pub fn from_config(name: &str, has_ca: bool) -> Self {
+        match name {
+            "request" => Self::Request,
+            "require-any" => Self::RequireAny,
+            "verify-if-given" => Self::VerifyIfGiven,
+            "require-and-verify" => Self::RequireAndVerify,
+            _ if has_ca => Self::RequireAndVerify,
+            _ => Self::None,
+        }
+    }
+
+    /// Whether the presented certificate must chain to a configured root.
+    pub fn verifies_chain(self) -> bool {
+        matches!(self, Self::VerifyIfGiven | Self::RequireAndVerify)
+    }
+
+    fn requires_certificate(self) -> bool {
+        matches!(self, Self::RequireAny | Self::RequireAndVerify)
+    }
+
+    fn verifier(
+        self,
+        pem: &[u8],
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Arc<dyn ClientCertVerifier>, CaError> {
+        if self == Self::None {
+            return Ok(WebPkiClientVerifier::no_client_auth());
+        }
+        let mut roots = RootCertStore::empty();
+        if self.verifies_chain() {
+            roots.add_parsable_certificates(rustls_pemfile::certs(&mut Cursor::new(pem)).flatten());
+        }
+        if roots.is_empty() {
+            return Ok(Arc::new(OfferedClientCertificate {
+                mode: self,
+                provider,
+            }));
+        }
+        let mut builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        if !self.requires_certificate() {
+            builder = builder.allow_unauthenticated();
+        }
+        builder
+            .build()
+            .map_err(|error| CaError::Tls(error.to_string()))
+    }
+}
+
+/// Builds the server TLS configuration and its client-certificate verifier.
+pub fn build_server_config_with_auth(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn: Vec<Vec<u8>>,
+    mode: ClientAuthMode,
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, CaError> {
     let (certs, key) = parse_pem_keypair(cert_pem, key_pem)?;
     let provider = default_crypto_provider();
+    let verifier = mode.verifier(client_ca_pem, provider.clone())?;
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| CaError::Tls(e.to_string()))?
-        .with_no_client_auth()
+        .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| CaError::Tls(e.to_string()))?;
     cfg.alpn_protocols = alpn;
     Ok(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct OfferedClientCertificate {
+    mode: ClientAuthMode,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ClientCertVerifier for OfferedClientCertificate {
+    fn client_auth_mandatory(&self) -> bool {
+        self.mode.requires_certificate()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        if self.mode.verifies_chain() {
+            return Err(TlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        }
+        for certificate in std::iter::once(certificate).chain(chain) {
+            ParsedCertificate::try_from(certificate)?;
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// Custom `rustls` certificate verifier supporting SHA-256 certificate pinning
