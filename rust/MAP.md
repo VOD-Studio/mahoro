@@ -85,7 +85,7 @@
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
 | 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (MRSv1 codec + DumpMrs done & wired; dynamic HTTP fetcher in Phase 2) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
-| 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | open |
+| 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | done (65-key RawConfig + DefaultRawConfig + age + rules validator) |
 
 ### Phase 2：核心数据平面、DNS、控制面与 12 大主流协议（生产 MVP）（76 units, 55574 LOC）
 

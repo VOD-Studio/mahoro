@@ -1,5 +1,7 @@
 //! Central tunnel engine, connection/traffic statistics, config lifecycle, cache, and geo updater.
 
+pub mod config;
+
 /// Aggregates compile-time feature tags from core subsystems.
 pub fn feature_tags() -> Vec<&'static str> {
     let mut tags = mahoro_tun::feature_tags();
