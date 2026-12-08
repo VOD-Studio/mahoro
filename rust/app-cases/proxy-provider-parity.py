@@ -31,13 +31,18 @@ class SocksRelay(socketserver.StreamRequestHandler):
     health_delay = 0
     health_status = b"204 No Content"
 
-    def handle(self):
+    def read_greeting(self):
         greeting = self.rfile.read(2)
         if not greeting:
-            return
+            return False
         assert greeting[0] == 5
-        self.rfile.read(greeting[1])
+        assert self.rfile.read(greeting[1]) == b"\x00"
         self.wfile.write(b"\x05\x00")
+        return True
+
+    def handle(self):
+        if not self.read_greeting():
+            return
         connect = self.rfile.read(4)
         assert connect[:3] == b"\x05\x01\x00"
         if connect[3] == 3:

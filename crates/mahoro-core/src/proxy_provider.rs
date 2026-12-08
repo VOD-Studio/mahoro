@@ -1,5 +1,7 @@
 //! Configured outbound subscriptions and the proxy snapshots consumed by groups.
 
+mod subscription;
+
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -635,8 +637,13 @@ impl ProxyParser {
         }
         let data = age::decrypt_bytes(bytes, &[&self.age_secret_key])
             .map_err(|error| format!("decrypt config error: {error}"))?;
-        let document: Subscription = mahoro_common::yaml::from_slice(&data)?;
-        let proxies = document.proxies.ok_or("file must have a `proxies` field")?;
+        let proxies = match mahoro_common::yaml::from_slice::<Option<Subscription>>(&data) {
+            Ok(document) => document
+                .and_then(|value| value.proxies)
+                .ok_or("file must have a `proxies` field")?,
+            Err(error) => subscription::convert(&data)
+                .map_err(|conversion| format!("{error}, {conversion}"))?,
+        };
         self.nodes(name, &proxies)
     }
 

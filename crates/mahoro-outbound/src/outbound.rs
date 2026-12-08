@@ -343,7 +343,10 @@ impl ProxyAdapter for HttpAdapter {
                  Host: {authority}\r\n\
                  Proxy-Connection: Keep-Alive\r\n"
             );
-            if let (Some(u), Some(p)) = (&self.username, &self.password) {
+            if let (Some(u), Some(p)) = (&self.username, &self.password)
+                && !u.is_empty()
+                && !p.is_empty()
+            {
                 let cred = BASE64_STD.encode(format!("{u}:{p}"));
                 req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
             }
@@ -942,10 +945,12 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             )))
         }
         "socks5" => {
-            let user = match (get_str(map, "username"), get_str(map, "password")) {
-                (Some(username), Some(password)) => Some(Socks5User { username, password }),
-                _ => None,
-            };
+            let user = get_str(map, "username")
+                .filter(|username| !username.is_empty())
+                .map(|username| Socks5User {
+                    username,
+                    password: get_str(map, "password").unwrap_or_default(),
+                });
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             Ok(Arc::new(Socks5Adapter::new(
                 name, server, port, user, tls, udp,
