@@ -422,6 +422,9 @@ impl Tunnel {
             }
         }
         for (name, provider) in &self.proxy_providers {
+            if let Some(interval) = provider.health_interval() {
+                self.schedule_proxy_health_check(provider, interval);
+            }
             if let Some(schedule) = provider.refresh_schedule() {
                 self.schedule_provider_refresh(
                     provider,
@@ -480,6 +483,45 @@ impl Tunnel {
                 );
             }
         }
+    }
+
+    fn schedule_proxy_health_check(
+        self: &Arc<Self>,
+        provider: &Arc<ProxyProvider>,
+        interval: Duration,
+    ) {
+        let tunnel = Arc::downgrade(self);
+        let mut updates = provider.health_updates();
+        let provider = Arc::downgrade(provider);
+        self.provider_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawn(async move {
+                let start = tokio::time::Instant::now() + interval;
+                let mut ticker = tokio::time::interval_at(start, interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut changed = true;
+                loop {
+                    {
+                        let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
+                        else {
+                            break;
+                        };
+                        if changed || provider.recently_used(interval) {
+                            provider.health_check(&tunnel.dial_context()).await;
+                        }
+                    }
+                    tokio::select! {
+                        _ = ticker.tick() => changed = false,
+                        result = updates.changed() => {
+                            if result.is_err() {
+                                break;
+                            }
+                            changed = true;
+                        },
+                    }
+                }
+            });
     }
 
     fn schedule_provider_refresh<P: Send + Sync + 'static>(

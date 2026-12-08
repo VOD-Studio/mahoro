@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -21,6 +21,8 @@ use mahoro_outbound::provider::{NameFilters, ProxySnapshot, ProxySource, parse_e
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
@@ -36,6 +38,9 @@ pub struct ProxyProvider {
     state: RwLock<ProxyProviderSnapshot>,
     resource_lock: tokio::sync::Mutex<()>,
     health: HealthSettings,
+    last_touch: Mutex<Option<Instant>>,
+    last_health_check: tokio::sync::Mutex<Option<Instant>>,
+    health_updates: watch::Sender<()>,
 }
 
 enum Source {
@@ -95,6 +100,8 @@ struct HealthSettings {
     url: String,
     timeout: Duration,
     expected: Vec<RangeInclusive<u16>>,
+    interval: Option<Duration>,
+    lazy: bool,
 }
 
 impl HealthSettings {
@@ -110,10 +117,25 @@ impl HealthSettings {
         let timeout = decoder
             .get_u64_opt("timeout")
             .map_err(|error| error.to_string())?;
+        let enabled = decoder
+            .get_bool_opt("enable")
+            .map_err(|error| error.to_string())?
+            .unwrap_or(false);
+        let interval = decoder
+            .get_u64_opt("interval")
+            .map_err(|error| error.to_string())?
+            .filter(|&seconds| seconds != 0)
+            .unwrap_or(300);
+        let lazy = decoder
+            .get_bool_opt("lazy")
+            .map_err(|error| error.to_string())?
+            .unwrap_or(true);
         if url.is_empty() {
             expected.clear();
         }
         Ok(Self {
+            interval: (enabled && !url.is_empty()).then(|| Duration::from_secs(interval)),
+            lazy,
             url,
             timeout: timeout
                 .filter(|&timeout| timeout > 0)
@@ -172,6 +194,9 @@ impl ProxyProvider {
             }),
             resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings::parse(decoder.get("health-check"))?,
+            last_touch: Mutex::new(None),
+            last_health_check: tokio::sync::Mutex::new(None),
+            health_updates: watch::Sender::new(()),
         })
     }
 
@@ -191,7 +216,12 @@ impl ProxyProvider {
                 url: group.test_url,
                 timeout: DEFAULT_TEST_TIMEOUT,
                 expected,
+                interval: None,
+                lazy: true,
             },
+            last_touch: Mutex::new(None),
+            last_health_check: tokio::sync::Mutex::new(None),
+            health_updates: watch::Sender::new(()),
         })
     }
 
@@ -400,13 +430,38 @@ impl ProxyProvider {
         state.proxies = proxies;
         state.hash = Some(hash);
         state.updated_at = updated_at;
+        self.health_updates.send_replace(());
+    }
+
+    pub(crate) fn health_interval(&self) -> Option<Duration> {
+        self.health.interval
+    }
+
+    pub(crate) fn health_updates(&self) -> watch::Receiver<()> {
+        self.health_updates.subscribe()
+    }
+
+    pub(crate) fn recently_used(&self, interval: Duration) -> bool {
+        !self.health.lazy
+            || self
+                .last_touch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some_and(|last_touch| last_touch.elapsed() < interval)
     }
 
     pub async fn health_check(&self, context: &DialContext) {
         if self.health.url.is_empty() {
             return;
         }
+        let mut last_check = self.last_health_check.lock().await;
+        if last_check.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
         let members = self.proxies();
+        if members.is_empty() {
+            return;
+        }
         let mut pending = tokio::task::JoinSet::new();
         for proxy in members.iter().cloned() {
             if pending.len() >= 10 {
@@ -421,6 +476,7 @@ impl ProxyProvider {
             });
         }
         while pending.join_next().await.is_some() {}
+        *last_check = Some(Instant::now());
     }
 }
 
@@ -454,6 +510,15 @@ impl ProxySource for ProxyProvider {
 
     fn health_url(&self) -> &str {
         &self.health.url
+    }
+
+    fn touch(&self) {
+        if self.health.lazy && self.health.interval.is_some() {
+            *self
+                .last_touch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        }
     }
 }
 

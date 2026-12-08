@@ -411,13 +411,85 @@ rules: ["MATCH,remote-group"]
     return cases
 
 
+def health_checks(binary):
+    ctl, mixed, destination = free_ports(3)
+    cases = {}
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks:
+        url = f"http://{LOOPBACK}:80/health"
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  eager:
+    type: file
+    path: nodes/eager.yaml
+    health-check: {{enable: true, url: "{url}", interval: 1, lazy: false, expected-status: 204}}
+  lazy:
+    type: inline
+    payload:
+      - {{name: lazy-node, type: socks5, server: "{LOOPBACK}", port: {socks}}}
+    health-check: {{enable: true, url: "{url}", interval: 1, expected-status: 204}}
+  manual:
+    type: inline
+    payload:
+      - {{name: manual-node, type: socks5, server: "{LOOPBACK}", port: {socks}}}
+    health-check: {{enable: false, url: "{url}", interval: 1, expected-status: 200}}
+proxy-groups:
+  - {{name: lazy-group, type: select, use: [lazy]}}
+rules: ["MATCH,lazy-group"]
+"""
+        with daemon(binary, config, ctl, mixed, {"nodes/eager.yaml": nodes_yaml(socks, "eager-node")}) as home:
+            def test_state(provider):
+                status, _, value = request(ctl, "GET", f"/providers/proxies/{provider}")
+                assert status == 200
+                return value["proxies"][0]["extra"].get(url, {}) if value["proxies"] else {}
+
+            def history(provider, count):
+                return wait_until(
+                    lambda: test_state(provider),
+                    lambda state: len(state.get("history", ())) >= count,
+                    f"{provider} did not record {count} checks",
+                )
+
+            def record(label, state):
+                delay = state["history"][-1]["delay"]
+                cases[label] = {"alive": state["alive"], "measured": delay > 0}
+
+            record("non-lazy initial probe", history("eager", 1))
+            record("lazy initial probe", history("lazy", 1))
+            record("non-lazy repeated probe", history("eager", 2))
+            before = test_state("lazy")
+            cases["unused lazy provider skipped"] = len(before["history"])
+            assert len(before["history"]) == 1
+            assert not test_state("manual")
+            with proxy_client(mixed, destination, "http") as stream:
+                stream.sendall(b"ping")
+                assert stream.recv(4) == b"pong"
+            record("lazy repeats after real traffic", history("lazy", 2))
+
+            cases["manual check on disabled schedule"] = request(ctl, "GET", "/providers/proxies/manual/healthcheck")
+            mismatch = history("manual", 1)
+            assert not mismatch["alive"]
+            record("unexpected status recorded", mismatch)
+
+            (home / "nodes" / "eager.yaml").write_bytes(nodes_yaml(socks, "replacement"))
+            result = wait_until(
+                lambda: request(ctl, "GET", "/providers/proxies/eager")[2],
+                lambda value: value["proxies"][0]["name"] == "replacement" and
+                value["proxies"][0]["extra"].get(url, {}).get("alive"),
+                "the new provider member was not tested",
+            )
+            record("new file member probed", result["proxies"][0]["extra"][url])
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file", "http"))
+    parser.add_argument("--case", choices=("inline", "file", "http", "health"))
     args = parser.parse_args()
-    cases = {"inline": inline, "file": file_providers, "http": http_providers}
+    cases = {"inline": inline, "file": file_providers, "http": http_providers, "health": health_checks}
     selected = (args.case,) if args.case else cases
     return bool(sum(compare(name, cases[name](args.original), cases[name](args.build), "Proxy providers") for name in selected))
 
