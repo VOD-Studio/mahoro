@@ -5,6 +5,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -1005,10 +1006,11 @@ impl ShadowsocksAdapter {
                     "v2ray-plugin outbound ECH is unavailable",
                 ));
             }
+            let tls = plugin.tls_for_connection().await?;
             dial_server_stream(
                 &self.server,
                 self.port,
-                plugin.tls.as_ref(),
+                tls.as_deref(),
                 &plugin.network,
                 ctx,
             )
@@ -1998,6 +2000,14 @@ impl ProxyAdapter for ConfiguredProxy {
 
 /// Parses a mihomo YAML `proxies:` mapping entry into a live [`ProxyAdapter`].
 pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdapter>, String> {
+    parse_proxy_at(map, Path::new("."))
+}
+
+/// Parses a proxy whose relative file references use the configuration home.
+pub fn parse_proxy_at(
+    map: &IndexMap<String, DynValue>,
+    home: &Path,
+) -> Result<Arc<dyn ProxyAdapter>, String> {
     let name = get_str(map, "name").ok_or("proxy entry missing `name`")?;
     let proxy_type = get_str(map, "type")
         .ok_or_else(|| format!("proxy `{name}` missing `type`"))?
@@ -2083,6 +2093,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                     map.get("plugin-opts"),
                     &adapter.server,
                     port,
+                    home,
                 )?);
             }
             let version = StructureDecoder::new_weak(map)

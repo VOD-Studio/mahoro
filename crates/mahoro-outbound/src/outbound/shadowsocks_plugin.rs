@@ -1,4 +1,9 @@
+use std::borrow::Cow;
+use std::io;
+use std::path::{Path, PathBuf};
+
 use indexmap::IndexMap;
+use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::ws::WsOptions;
@@ -8,9 +13,35 @@ use super::StreamNetwork;
 #[derive(Debug)]
 pub(super) struct V2rayPlugin {
     pub(super) network: StreamNetwork,
-    pub(super) tls: Option<TlsClientOptions>,
+    tls: Option<TlsClientOptions>,
+    client_key_files: Option<ClientKeyFiles>,
     pub(super) mux: bool,
     pub(super) ech_enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ClientKeyFiles {
+    home: PathBuf,
+    certificate: PathBuf,
+    private_key: PathBuf,
+}
+
+impl ClientKeyFiles {
+    fn read(self) -> io::Result<(String, String)> {
+        let resolve = |path: &Path| {
+            SafePath::new(&self.home, path)
+                .and_then(|file| file.checked_path())
+                .map_err(io::Error::other)
+        };
+        let certificate = resolve(&self.certificate)?;
+        let key = resolve(&self.private_key)?;
+        let pem = |path: &Path| {
+            std::fs::read_to_string(path).map_err(|error| {
+                io::Error::new(error.kind(), format!("read {}: {error}", path.display()))
+            })
+        };
+        Ok((pem(&certificate)?, pem(&key)?))
+    }
 }
 
 impl V2rayPlugin {
@@ -18,6 +49,7 @@ impl V2rayPlugin {
         options: Option<&DynValue>,
         server: &str,
         port: u16,
+        home: &Path,
     ) -> Result<Self, String> {
         let empty = IndexMap::new();
         let options = match options {
@@ -84,6 +116,7 @@ impl V2rayPlugin {
         ws.apply_early_data_query();
 
         let mut ech_enabled = false;
+        let mut client_key_files = None;
         let tls = if flag("tls", false)? {
             match options.get("ech-opts") {
                 None | Some(DynValue::Null) => {}
@@ -97,17 +130,34 @@ impl V2rayPlugin {
             }
             let certificate = text("certificate")?.filter(|value| !value.is_empty());
             let private_key = text("private-key")?.filter(|value| !value.is_empty());
-            if certificate.is_some() != private_key.is_some() {
-                return Err("v2ray-plugin certificate and private-key must both be set".to_owned());
-            }
+            let (client_cert_pem, client_key_pem) = match (certificate, private_key) {
+                (Some(certificate), Some(private_key)) => {
+                    if certificate.contains("-----BEGIN ") || private_key.contains("-----BEGIN ") {
+                        (Some(certificate), Some(private_key))
+                    } else {
+                        client_key_files = Some(ClientKeyFiles {
+                            home: home.to_owned(),
+                            certificate: PathBuf::from(certificate),
+                            private_key: PathBuf::from(private_key),
+                        });
+                        (None, None)
+                    }
+                }
+                (None, None) => (None, None),
+                _ => {
+                    return Err(
+                        "v2ray-plugin certificate and private-key must both be set".to_owned()
+                    );
+                }
+            };
             Some(TlsClientOptions {
                 server_name: Some(ws.host.clone()),
                 certificate_name: text("name-cert-verify")?.filter(|value| !value.is_empty()),
                 alpn: vec!["http/1.1".to_owned()],
                 skip_cert_verify: flag("skip-cert-verify", false)?,
                 fingerprint: text("fingerprint")?,
-                client_cert_pem: certificate,
-                client_key_pem: private_key,
+                client_cert_pem,
+                client_key_pem,
                 ..TlsClientOptions::default()
             })
         } else {
@@ -125,8 +175,25 @@ impl V2rayPlugin {
         Ok(Self {
             network,
             tls,
+            client_key_files,
             mux: flag("mux", true)?,
             ech_enabled,
         })
+    }
+
+    pub(super) async fn tls_for_connection(&self) -> io::Result<Option<Cow<'_, TlsClientOptions>>> {
+        let Some(tls) = &self.tls else {
+            return Ok(None);
+        };
+        let Some(files) = self.client_key_files.clone() else {
+            return Ok(Some(Cow::Borrowed(tls)));
+        };
+        let (certificate, key) = tokio::task::spawn_blocking(move || files.read())
+            .await
+            .map_err(io::Error::other)??;
+        let mut tls = tls.clone();
+        tls.client_cert_pem = Some(certificate);
+        tls.client_key_pem = Some(key);
+        Ok(Some(Cow::Owned(tls)))
     }
 }

@@ -4,6 +4,7 @@ pub mod arc;
 pub mod constant;
 pub mod metadata;
 pub mod murmur3;
+pub mod safe_path;
 pub mod structure;
 pub mod yaml;
 

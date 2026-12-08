@@ -4,7 +4,7 @@ mod override_expr;
 mod subscription;
 
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use mahoro_outbound::adapter::{
     RematchTarget, TrackedDatagram, url_test_delay_expected,
 };
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
-use mahoro_outbound::outbound::parse_proxy;
+use mahoro_outbound::outbound::parse_proxy_at;
 use mahoro_outbound::provider::{
     NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
 };
@@ -178,7 +178,7 @@ impl ProxyProvider {
     ) -> Result<Self, String> {
         let decoder = StructureDecoder::new_weak(definition);
         let vehicle = string(&decoder, "type")?;
-        let parser = ProxyParser::parse(&decoder)?;
+        let parser = ProxyParser::parse(&decoder, home)?;
         let payload = proxy_maps(decoder.get("payload"))?.unwrap_or_default();
         let (source, proxies, updated_at) = match vehicle.as_str() {
             "inline" => (
@@ -593,6 +593,7 @@ impl ProxySource for ProxyProvider {
 }
 
 struct ProxyParser {
+    home: PathBuf,
     include: NameFilters,
     exclude: NameFilters,
     exclude_types: Vec<String>,
@@ -601,7 +602,7 @@ struct ProxyParser {
 }
 
 impl ProxyParser {
-    fn parse(decoder: &StructureDecoder<'_>) -> Result<Self, String> {
+    fn parse(decoder: &StructureDecoder<'_>, home: &Path) -> Result<Self, String> {
         let include = NameFilters::parse(&string(decoder, "filter")?)
             .map_err(|error| format!("invalid filter regex: {error}"))?;
         let exclude = NameFilters::parse(&string(decoder, "exclude-filter")?)
@@ -617,6 +618,7 @@ impl ProxyParser {
                 .map_err(|error| format!("invalid age-secret-key: {error}"))?;
         }
         Ok(Self {
+            home: home.to_owned(),
             include,
             exclude,
             exclude_types,
@@ -683,7 +685,7 @@ impl ProxyParser {
                 self.overrides
                     .apply(&mut definition, original)
                     .map_err(|error| format!("proxy {index} override error: {error}"))?;
-                let adapter = parse_proxy(&definition)
+                let adapter = parse_proxy_at(&definition, &self.home)
                     .map_err(|error| format!("proxy {index} error: {error}"))?;
                 Ok(Arc::new(ProviderProxy {
                     provider_name: name.to_owned(),

@@ -82,9 +82,11 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 first_byte = await reader.read(1)
                 assert first_byte, "peer closed before sending any bytes before 101"
             tls = client.get_extra_info("ssl_object")
+            certificate = tls.getpeercert(binary_form=True) if tls else None
             self.server.requests.put((method, path, version, headers, bool(key),
                                       getattr(tls, "fixture_sni", None),
-                                      tls.selected_alpn_protocol() if tls else None, first_byte))
+                                      tls.selected_alpn_protocol() if tls else None, first_byte,
+                                      hashlib.sha256(certificate).hexdigest() if certificate else None))
             rejected = {
                 "/fast-bad-status": b"HTTP/1.1 403 Forbidden\r\nConnection: Upgrade\r\nUpgrade: websocket",
                 "/fast-bad-connection": b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\nUpgrade: websocket",
@@ -167,7 +169,7 @@ class RelayHandler(socketserver.BaseRequestHandler):
 
 
 def check_request(relay, protocol, secure, framed, path, query, field, count):
-    method, target, version, headers, got_framed, sni, alpn, first_byte = relay.requests.get(timeout=5)
+    method, target, version, headers, got_framed, sni, alpn, first_byte, _ = relay.requests.get(timeout=5)
     assert (method, version, got_framed) == ("GET", "HTTP/1.1", framed), (method, target, version, headers)
     assert target.query == query and not target.fragment, target
     assert headers["upgrade"].lower() == "websocket" and headers["connection"].lower() == "upgrade", headers

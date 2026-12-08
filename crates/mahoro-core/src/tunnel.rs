@@ -24,7 +24,7 @@ use mahoro_outbound::adapter::{
     BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
 };
 use mahoro_outbound::group::build_proxy_groups_with_providers;
-use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
+use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy_at};
 use mahoro_outbound::provider::ProxySource;
 use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::parse_rule_line;
@@ -386,7 +386,7 @@ impl Tunnel {
             .map_err(|_| "proxies lock poisoned")?
             .clone();
         for pmap in &raw.proxies {
-            let adapter = parse_proxy(pmap)?;
+            let adapter = parse_proxy_at(pmap, home)?;
             if registry.contains_key(adapter.name()) {
                 return Err(format!("proxy {} is the duplicate name", adapter.name()));
             }
