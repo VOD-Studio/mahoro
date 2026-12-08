@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
-use mahoro_transport::shadowsocks::{SsCipherKind, SsStream};
+use mahoro_transport::shadowsocks::{self, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
     encode_udp_packet,
@@ -196,6 +196,44 @@ impl DatagramSocket for DirectDatagram {
                 SocketAddr::new(source.ip().to_canonical(), source.port()),
             ))
         })
+    }
+}
+
+struct DatagramRelay {
+    socket: Box<dyn DatagramSocket>,
+    address: SocketAddr,
+}
+
+impl DatagramRelay {
+    async fn bind(address: SocketAddr, ctx: &DialContext) -> io::Result<Self> {
+        let socket = match ctx.dial_datagram_via_proxy(address).await? {
+            Some(socket) => socket,
+            None => {
+                let local = match address {
+                    SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                };
+                Box::new(DirectDatagram {
+                    socket: ctx.dialer.bind_udp(local, None)?,
+                    dual_stack: false,
+                })
+            }
+        };
+        Ok(Self { socket, address })
+    }
+
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        self.socket.send_to(packet, self.address).await?;
+        Ok(())
+    }
+
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let (size, peer) = self.socket.recv_from(buffer).await?;
+            if peer == self.address {
+                return Ok(size);
+            }
+        }
     }
 }
 
@@ -536,8 +574,7 @@ impl Socks5Adapter {
 
 struct Socks5Datagram {
     control: Mutex<BoxedStream>,
-    socket: Box<dyn DatagramSocket>,
-    relay: SocketAddr,
+    relay: DatagramRelay,
 }
 
 impl DatagramSocket for Socks5Datagram {
@@ -548,7 +585,7 @@ impl DatagramSocket for Socks5Datagram {
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             let packet = encode_udp_packet(&SocksAddr::from_socket_addr(target), payload)?;
-            self.socket.send_to(&packet, self.relay).await?;
+            self.relay.send(&packet).await?;
             Ok(payload.len())
         })
     }
@@ -566,18 +603,10 @@ impl DatagramSocket for Socks5Datagram {
                     "SOCKS5 UDP control stream closed",
                 ))
             };
-            let receive = async {
-                loop {
-                    let (size, peer) = self.socket.recv_from(buffer).await?;
-                    if peer == self.relay {
-                        return Ok::<_, io::Error>(size);
-                    }
-                }
-            };
             let size = tokio::select! {
                 biased;
                 closed = control_closed => return closed,
-                datagram = receive => datagram?,
+                datagram = self.relay.recv(buffer) => datagram?,
             };
             let (source, payload) = decode_udp_packet(&buffer[..size])?;
             let source = source.to_socket_addr().ok_or_else(|| {
@@ -634,24 +663,11 @@ impl ProxyAdapter for Socks5Adapter {
                 self.user.as_ref(),
             )
             .await?;
-            let relay = self.relay_address(bind, ctx).await?;
-            let socket = match ctx.dial_datagram_via_proxy(relay).await? {
-                Some(socket) => socket,
-                None => {
-                    let local = match relay {
-                        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-                    };
-                    Box::new(DirectDatagram {
-                        socket: ctx.dialer.bind_udp(local, None)?,
-                        dual_stack: false,
-                    })
-                }
-            };
+            let address = self.relay_address(bind, ctx).await?;
+            let relay = DatagramRelay::bind(address, ctx).await?;
             Ok(TrackedDatagram {
                 socket: Box::new(Socks5Datagram {
                     control: Mutex::new(control),
-                    socket,
                     relay,
                 }),
                 chain: vec![self.name.clone()],
@@ -686,6 +702,7 @@ pub struct ShadowsocksAdapter {
     cipher: SsCipherKind,
     master_key: Vec<u8>,
     udp: bool,
+    udp_over_tcp: bool,
     delays: DelayStore,
 }
 
@@ -709,7 +726,52 @@ impl ShadowsocksAdapter {
             cipher,
             master_key,
             udp,
+            udp_over_tcp: false,
             delays: DelayStore::new(),
+        })
+    }
+}
+
+struct ShadowsocksDatagram {
+    relay: DatagramRelay,
+    cipher: SsCipherKind,
+    master_key: Vec<u8>,
+}
+
+impl DatagramSocket for ShadowsocksDatagram {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            let packet = shadowsocks::encrypt_udp_packet(
+                self.cipher,
+                &self.master_key,
+                &SocksAddr::from_socket_addr(target),
+                payload,
+            )?;
+            self.relay.send(&packet).await?;
+            Ok(payload.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            let size = self.relay.recv(buffer).await?;
+            let (source, payload) =
+                shadowsocks::decrypt_udp_packet(self.cipher, &self.master_key, &buffer[..size])?;
+            let source = source.to_socket_addr().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
+            })?;
+            buffer[..payload.len()].copy_from_slice(&payload);
+            Ok((
+                payload.len(),
+                SocketAddr::new(source.ip().to_canonical(), source.port()),
+            ))
         })
     }
 }
@@ -738,6 +800,42 @@ impl ProxyAdapter for ShadowsocksAdapter {
             let addr_bytes = target.to_bytes()?;
             ss.write_all(&addr_bytes).await?;
             Ok(with_remote_ip(Box::new(ss), peer))
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        _metadata: &'a Metadata,
+        _target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            if self.udp_over_tcp || self.cipher.is_ss2022() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Shadowsocks UDP transport is unavailable for this configuration",
+                ));
+            }
+            let ip = ctx
+                .resolver
+                .resolve_real_ip(&self.server)
+                .await
+                .map_err(io::Error::other)?
+                .ips
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("Shadowsocks UDP relay server did not resolve"))?;
+            let relay =
+                DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx).await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(ShadowsocksDatagram {
+                    relay,
+                    cipher: self.cipher,
+                    master_key: self.master_key.clone(),
+                }),
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: self.server.clone(),
+            })
         })
     }
     fn record_delay(&self, delay_ms: u16) {
@@ -1223,9 +1321,10 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 .ok_or_else(|| format!("ss proxy `{name}` missing `cipher`"))?;
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
-            Arc::new(ShadowsocksAdapter::new(
-                name, server, port, &cipher, &password, udp,
-            )?)
+            let mut adapter = ShadowsocksAdapter::new(name, server, port, &cipher, &password, udp)?;
+            adapter.udp_over_tcp = get_bool(map, "udp-over-tcp", false)
+                || get_str(map, "plugin").as_deref() == Some("kcptun");
+            Arc::new(adapter)
         }
         "trojan" => {
             let password = get_str(map, "password")

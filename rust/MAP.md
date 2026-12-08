@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **48 / 187**。SOCKS5 UDP 直连、静态节点、代理组、provider 和链式拨号已通过实机校验。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **67/67**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **46 / 187**。SOCKS5 UDP 和三种 Shadowsocks AEAD UDP 出站已通过实机校验。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **67/67**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -117,12 +117,12 @@
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (DnsResolver async API + TTL cache + nameserver-policy) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
-| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | done (AES-128/256-GCM, ChaCha20-IETF-Poly1305 & SS-2022 BLAKE3 stream+UDP in mahoro-transport::shadowsocks) |
+| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | in_progress (AES-128/256-GCM and ChaCha20-IETF-Poly1305 interoperable, others pending) |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |
 | 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | done (SHA-224 hex header + TCP/UDP packet codec in mahoro-transport::trojan) |
 | 4 | `transport/vless/vision/` | 554 | 11 | 2 (0) | native-rust + app-replay | open |
 | 5 | `component/dhcp/` | 100 | 71 | 2 (0) | native-rust + app-replay | open |
-| 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | done (SsCipherKind + EVP_BytesToKey + BLAKE3 KDF in mahoro-transport::shadowsocks) |
+| 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | in_progress (cipher selection and key derivation for supported methods, further AEAD and stream methods pending) |
 | 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | open |
 | 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | done (VLESS v0 1-RTT stream, protobuf Addons, UDP framing in mahoro-transport::vless) |
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
@@ -153,7 +153,7 @@
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
-| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS/Trojan/VLESS/VMess and UDP DIRECT/SOCKS5 with dialer-proxy verified) |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS/Trojan/VLESS/VMess and UDP DIRECT/SOCKS5/legacy SS with dialer-proxy verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS4/4a and SOCKS5 TCP, UDP association and direct forwarding verified; custom listeners pending) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |

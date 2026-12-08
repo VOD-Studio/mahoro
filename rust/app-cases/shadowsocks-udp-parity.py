@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Compare Shadowsocks UDP egress against mihomo using real local relays."""
+
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import runpy
+import socketserver
+
+
+socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
+LOOPBACK = socks["LOOPBACK"]
+Echo = socks["Echo"]
+EchoV6 = socks["EchoV6"]
+connection = socks["connection"]
+daemon = socks["daemon"]
+exchange = socks["exchange"]
+free_ports = socks["free_ports"]
+request = socks["request"]
+serving = socks["serving"]
+snapshot = socks["snapshot"]
+start_client = socks["start_client"]
+target = socks["target"]
+
+LEGACY = (
+    ("aes-128-gcm", "loopback-aead-128"),
+    ("aes-256-gcm", "loopback-aead-256"),
+    ("chacha20-ietf-poly1305", "loopback-aead-chacha"),
+)
+
+
+def listener(name, cipher, password, port):
+    return f"""
+  - name: {name}
+    type: shadowsocks
+    listen: {LOOPBACK}
+    port: {port}
+    udp: true
+    cipher: {cipher}
+    password: "{password}"
+"""
+
+
+def proxy(name, cipher, password, port, dialer=None):
+    node = f"""
+  - name: {name}
+    type: ss
+    server: {LOOPBACK}
+    port: {port}
+    udp: true
+    cipher: {cipher}
+    password: "{password}"
+"""
+    if dialer is not None:
+        node += f"    dialer-proxy: {dialer}\n"
+    return node
+
+
+def verify(binary, original, methods, primary, alternate, ipv6, via_socks):
+    ctl, mixed, relay_ctl, relay_mixed, *relay_ports = free_ports(4 + len(methods))
+    cases = [
+        (f"ss-{index}", cipher, password, port)
+        for index, ((cipher, password), port) in enumerate(zip(methods, relay_ports, strict=True))
+    ]
+    relay_config = f"mixed-port: {relay_mixed}\nmode: direct\nlog-level: warning\nlisteners:"
+    relay_config += "".join(listener(*case) for case in cases)
+    selectors = ", ".join(name for name, *_ in cases)
+    candidate_config = f"""
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+hosts:
+  udp-target.test: {LOOPBACK}
+proxies:
+"""
+    candidate_config += "".join(proxy(*case) for case in cases)
+    if via_socks:
+        hop_ctl, hop_port = free_ports(2)
+        candidate_config += f"""
+  - {{name: hop, type: socks5, server: {LOOPBACK}, port: {hop_port}, udp: true}}
+"""
+        candidate_config += proxy("ss-chained", *cases[0][1:], dialer="hop")
+        selectors += ", ss-chained"
+    candidate_config += f"""
+proxy-groups:
+  - {{name: Choose, type: select, proxies: [{selectors}]}}
+rules: ["MATCH,Choose"]
+"""
+    with ExitStack() as stack:
+        stack.enter_context(daemon(original, relay_config, relay_ctl, relay_mixed))
+        if via_socks:
+            hop_config = f"mixed-port: {hop_port}\nmode: direct\nlog-level: warning\n"
+            stack.enter_context(daemon(original, hop_config, hop_ctl, hop_port))
+        stack.enter_context(daemon(binary, candidate_config, ctl, mixed))
+        tests = cases + ([("ss-chained", *cases[0][1:])] if via_socks else [])
+        for name, cipher, _, port in tests:
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            client = start_client(stack)
+            first, other = target(LOOPBACK, primary), target(LOOPBACK, alternate)
+            source = exchange(client, mixed, first, b"ping")
+            assert exchange(client, mixed, other, b"") == source
+            assert exchange(
+                client, mixed, target("udp-target.test", primary), b"hosts", origin=first,
+            ) == source
+            payload_count, uploaded = 3, 9
+            if ipv6 is not None:
+                assert exchange(client, mixed, target("::1", ipv6), b"v6") == source
+                payload_count += 1
+                uploaded += 2
+            entry = connection(ctl, client)
+            assert entry["chains"] == [name, "Choose"], entry
+            assert entry["providerChains"] == ["", ""], entry
+            assert entry["metadata"]["remoteDestination"] == LOOPBACK, entry
+            assert entry["rule"] == "Match", entry
+            assert (entry["upload"], entry["download"]) == (
+                uploaded, uploaded + 2 * payload_count,
+            ), entry
+            if name == "ss-chained":
+                inner = [
+                    row for row in snapshot(ctl)["connections"]
+                    if row["metadata"]["type"] == "Inner"
+                ]
+                assert len(inner) == 1, inner
+                assert inner[0]["metadata"]["network"] == "udp", inner
+                assert inner[0]["metadata"]["destinationPort"] == str(port), inner
+                assert inner[0]["chains"] == ["hop"], inner
+                assert inner[0]["upload"] > uploaded, inner
+            assert request(ctl, "DELETE", "/connections/" + entry["id"])[0] == 204
+            connection(ctl, client, wanted=False)
+            print(f"{binary}: {cipher} ({name}) UDP parity assertions passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--reference-only", action="store_true")
+    args = parser.parse_args()
+    original = str(Path(args.original).resolve())
+    binaries = [original]
+    if not args.reference_only:
+        binaries.append(str(Path(args.build).resolve()))
+    with ExitStack() as stack:
+        primary = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), Echo)))
+        alternate = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), Echo)))
+        try:
+            ipv6 = stack.enter_context(serving(EchoV6(("::1", 0), Echo)))
+        except OSError:
+            ipv6 = None
+        for binary in binaries:
+            verify(binary, original, LEGACY, primary, alternate, ipv6, via_socks=True)
+
+
+if __name__ == "__main__":
+    main()
