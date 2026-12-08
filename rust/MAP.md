@@ -149,7 +149,7 @@
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (AEAD TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305 and none; legacy alterId and HTTP/2 pending) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, direct and proxied UDP, cross-listener SOCKS/Mixed sessions, FakeIP UDP writeback and redir-host routing verified) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache and refresh verified; bundle support pending) |
-| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, Hosts, FakeIP, redir-host, LRU/ARC, fallback, outbound DNS, respect-rules, UDP truncation retry, remote TCP resolution, DoT, DoH over HTTP/1.1, HTTP/2, and HTTP/3, bootstrap cache, multi-address TCP dialing, per-upstream record type filtering and ECS, direct and routed DoQ, and system upstream verified; cleartext HTTP and DHCP pending) |
+| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, Hosts, FakeIP, redir-host, LRU/ARC, fallback, outbound DNS, respect-rules, UDP truncation retry, remote TCP resolution, DoT, cleartext HTTP and DoH over HTTP/1.1, HTTP/2, and HTTP/3, bootstrap cache, multi-address TCP dialing, per-upstream record type filtering and ECS, direct and routed DoQ, and system upstream verified; DHCP and DoH redirects pending) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |

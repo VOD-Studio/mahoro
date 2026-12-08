@@ -5,7 +5,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
 use http_body_util::{BodyExt, Empty, Limited};
@@ -14,13 +17,90 @@ use hyper::client::conn::{http1, http2};
 use hyper::{Request, Response, StatusCode, Uri, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use percent_encoding::percent_decode_str;
 use tokio::task::JoinSet;
+use url::Url;
 
 use crate::quic_socket::TlsUpstream;
 use crate::resolver::DnsError;
 use crate::upstream::DnsStream;
 
 pub(crate) const DNS_MEDIA_TYPE: &str = "application/dns-message";
+
+pub(crate) struct DohRequest {
+    uri: Uri,
+    id: u16,
+    authorization: Option<header::HeaderValue>,
+}
+
+impl DohRequest {
+    pub fn new(
+        target: &TlsUpstream,
+        scheme: &str,
+        path: &str,
+        query: &[u8],
+        authorization: Option<header::HeaderValue>,
+    ) -> Result<Self, DnsError> {
+        if !(12..=usize::from(u16::MAX)).contains(&query.len()) {
+            return Err(DnsError::Proto("invalid DoH query size".into()));
+        }
+        let mut wire = query.to_vec();
+        let id = u16::from_be_bytes([wire[0], wire[1]]);
+        wire[..2].fill(0);
+        let encoded = URL_SAFE_NO_PAD.encode(wire);
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let authority = if target.host.contains(':') {
+            format!("[{}]:{}", target.host, target.port)
+        } else {
+            format!("{}:{}", target.host, target.port)
+        };
+        let uri = Uri::builder()
+            .scheme(scheme)
+            .authority(authority)
+            .path_and_query(format!("{path}?dns={encoded}"))
+            .build()
+            .map_err(hyper_error)?;
+        Ok(Self {
+            uri,
+            id,
+            authorization,
+        })
+    }
+
+    pub fn to_http(&self) -> Request<()> {
+        let mut request = Request::new(());
+        *request.uri_mut() = self.uri.clone();
+        request.headers_mut().insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static(DNS_MEDIA_TYPE),
+        );
+        if let Some(authorization) = &self.authorization {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, authorization.clone());
+        }
+        request
+    }
+
+    pub fn restore_id(&self, mut response: Message) -> Message {
+        response.metadata.id = self.id;
+        response
+    }
+}
+
+pub(crate) fn basic_authorization(url: &Url) -> Option<header::HeaderValue> {
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let mut credentials: Vec<u8> = percent_decode_str(url.username()).collect();
+    credentials.push(b':');
+    credentials.extend(percent_decode_str(url.password().unwrap_or_default()));
+    let mut value =
+        header::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(credentials)))
+            .expect("base64 credentials are a valid HTTP header");
+    value.set_sensitive(true);
+    Some(value)
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct DohTcpPool(Mutex<HashMap<TlsUpstream, Arc<DohTcpClient>>>);
@@ -31,14 +111,12 @@ impl DohTcpPool {
         target: TlsUpstream,
         tls: &TlsClientOptions,
         timeout: Duration,
-        path: &str,
-        query: &[u8],
+        request: &DohRequest,
         open: impl Fn() -> F,
     ) -> Result<Message, DnsError>
     where
         F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
     {
-        let (uri, id) = query_uri(&target, path, query)?;
         let client = {
             let mut clients = self.0.lock().expect("DoH TCP client pool lock");
             if let Some(client) = clients.get(&target) {
@@ -49,11 +127,10 @@ impl DohTcpPool {
                 client
             }
         };
-        let mut response = tokio::time::timeout(timeout, client.exchange(uri, &open))
+        let response = tokio::time::timeout(timeout, client.exchange(request, &open))
             .await
             .map_err(|_| DnsError::ResolveFailed("DoH DNS query timed out".into()))??;
-        response.metadata.id = id;
-        Ok(response)
+        Ok(request.restore_id(response))
     }
 }
 
@@ -84,7 +161,11 @@ impl DohTcpClient {
         })
     }
 
-    async fn exchange<F>(&self, uri: Uri, open: &impl Fn() -> F) -> Result<Message, DnsError>
+    async fn exchange<F>(
+        &self,
+        request: &DohRequest,
+        open: &impl Fn() -> F,
+    ) -> Result<Message, DnsError>
     where
         F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
     {
@@ -102,7 +183,7 @@ impl DohTcpClient {
                 .await
                 .map_err(|error| DnsError::ResolveFailed(error.to_string()))?;
             if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
-                return exchange_http1(tls, uri).await;
+                return exchange_http1(tls, request).await;
             }
             state = self.http2.lock().await;
             if let Some(session) = state.as_ref().filter(|session| !session.sender.is_closed()) {
@@ -126,10 +207,7 @@ impl DohTcpClient {
         };
         drop(state);
 
-        let request = Request::get(uri)
-            .header(header::ACCEPT, DNS_MEDIA_TYPE)
-            .body(Empty::new())
-            .map_err(hyper_error)?;
+        let request = request.to_http().map(|()| Empty::new());
         let response = session.sender.clone().send_request(request).await;
         let result = match response {
             Ok(response) => read_response(response).await,
@@ -148,22 +226,28 @@ impl DohTcpClient {
     }
 }
 
-async fn exchange_http1(tls: impl DnsStream + 'static, uri: Uri) -> Result<Message, DnsError> {
-    let request = Request::get(uri.path_and_query().expect("DoH URI has a path").as_str())
-        .header(
-            header::HOST,
-            uri.authority().expect("DoH URI has an authority").as_str(),
-        )
-        .header(header::ACCEPT, DNS_MEDIA_TYPE)
-        .header(header::CONNECTION, "close")
-        .body(Empty::<Bytes>::new())
-        .map_err(hyper_error)?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(tls))
+pub(crate) async fn exchange_http1(
+    stream: impl DnsStream + 'static,
+    request: &DohRequest,
+) -> Result<Message, DnsError> {
+    let mut message = request.to_http().map(|()| Empty::<Bytes>::new());
+    let authority = request.uri.authority().expect("DoH URI has an authority");
+    let path = request.uri.path_and_query().expect("DoH URI has a path");
+    *message.uri_mut() = Uri::from(path.clone());
+    message.headers_mut().insert(
+        header::HOST,
+        header::HeaderValue::from_str(authority.as_str()).map_err(hyper_error)?,
+    );
+    message.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(hyper_error)?;
     let mut tasks = JoinSet::new();
     tasks.spawn(connection);
-    let response = sender.send_request(request).await.map_err(hyper_error)?;
+    let response = sender.send_request(message).await.map_err(hyper_error)?;
     read_response(response).await
 }
 
@@ -180,33 +264,6 @@ async fn read_response(response: Response<Incoming>) -> Result<Message, DnsError
         .map_err(hyper_error)?
         .to_bytes();
     decode_doh_response(&wire)
-}
-
-pub(crate) fn query_uri(
-    target: &TlsUpstream,
-    path: &str,
-    query: &[u8],
-) -> Result<(Uri, u16), DnsError> {
-    if !(12..=usize::from(u16::MAX)).contains(&query.len()) {
-        return Err(DnsError::Proto("invalid DoH query size".into()));
-    }
-    let mut wire = query.to_vec();
-    let id = u16::from_be_bytes([wire[0], wire[1]]);
-    wire[..2].fill(0);
-    let encoded = URL_SAFE_NO_PAD.encode(wire);
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
-    let authority = if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    let uri = Uri::builder()
-        .scheme("https")
-        .authority(authority)
-        .path_and_query(format!("{path}?dns={encoded}"))
-        .build()
-        .map_err(hyper_error)?;
-    Ok((uri, id))
 }
 
 pub(crate) fn decode_doh_response(wire: &[u8]) -> Result<Message, DnsError> {

@@ -12,12 +12,12 @@ use h3::error::StreamError;
 use h3_quinn::OpenStreams;
 use hickory_proto::op::Message;
 use hyper::body::{Buf, Bytes};
-use hyper::{Request, StatusCode, Uri, Version, header};
+use hyper::{StatusCode, Version, header};
 use mahoro_tls::client::TlsClientOptions;
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::task::JoinSet;
 
-use crate::doh::{DNS_MEDIA_TYPE, decode_doh_response, query_uri};
+use crate::doh::{DohRequest, decode_doh_response};
 use crate::quic_socket::{TlsUpstream, retry_connection};
 use crate::resolver::DnsError;
 
@@ -52,7 +52,6 @@ pub(crate) struct Doh3Client {
     config: ClientConfig,
     server_name: String,
     session: tokio::sync::Mutex<Option<Doh3Session>>,
-    target: TlsUpstream,
     prefer_h3: tokio::sync::Mutex<Option<bool>>,
 }
 
@@ -75,7 +74,6 @@ impl Doh3Client {
             config: target.client_config("h3", tls, quinn::TransportConfig::default())?,
             server_name: target.server_name(tls).to_owned(),
             session: tokio::sync::Mutex::new(None),
-            target: target.clone(),
             prefer_h3: tokio::sync::Mutex::new(None),
         })
     }
@@ -83,19 +81,16 @@ impl Doh3Client {
     pub async fn exchange<F>(
         &self,
         timeout: Duration,
-        path: &str,
-        query: &[u8],
+        request: &DohRequest,
         open: impl Fn() -> F,
     ) -> Result<Message, DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
-        let (uri, id) = query_uri(&self.target, path, query)?;
-        let mut response = tokio::time::timeout(timeout, self.exchange_uri(uri, &open))
+        let response = tokio::time::timeout(timeout, self.exchange_request(request, &open))
             .await
             .map_err(|_| doh3_error("query timed out"))??;
-        response.metadata.id = id;
-        Ok(response)
+        Ok(request.restore_id(response))
     }
 
     pub async fn prefer_http3<F>(
@@ -122,14 +117,18 @@ impl Doh3Client {
         *self.prefer_h3.lock().await = None;
     }
 
-    async fn exchange_uri<F>(&self, uri: Uri, open: &impl Fn() -> F) -> Result<Message, DnsError>
+    async fn exchange_request<F>(
+        &self,
+        request: &DohRequest,
+        open: &impl Fn() -> F,
+    ) -> Result<Message, DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
         let (mut sender, mut connection, reused) = self.sender(open).await?;
         let mut retries = if reused { 2 } else { 0 };
         loop {
-            match send_request(&mut sender, uri.clone()).await {
+            match send_request(&mut sender, request).await {
                 Ok(response) => return Ok(response),
                 Err(error) => {
                     let retry =
@@ -213,13 +212,10 @@ impl From<DnsError> for ExchangeError {
 
 async fn send_request(
     sender: &mut SendRequest<OpenStreams, Bytes>,
-    uri: Uri,
+    request: &DohRequest,
 ) -> Result<Message, ExchangeError> {
-    let request = Request::get(uri)
-        .version(Version::HTTP_3)
-        .header(header::ACCEPT, DNS_MEDIA_TYPE)
-        .body(())
-        .map_err(doh3_error)?;
+    let mut request = request.to_http();
+    *request.version_mut() = Version::HTTP_3;
     let mut stream = sender
         .send_request(request)
         .await

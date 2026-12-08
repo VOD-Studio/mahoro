@@ -18,6 +18,7 @@ use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, Respo
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+use hyper::header::HeaderValue;
 use ipnet::IpNet;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
@@ -28,8 +29,9 @@ use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
+use url::{Host, Url};
 
-use crate::doh::DohTcpPool;
+use crate::doh::{DohRequest, DohTcpPool, basic_authorization, exchange_http1};
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
@@ -105,6 +107,7 @@ pub enum NameServerProtocol {
     Udp,
     Tcp,
     Tls,
+    Http,
     Https,
     Quic,
     Http3,
@@ -125,6 +128,7 @@ pub struct NameServer {
     disabled_types: Vec<RecordType>,
     ecs: Option<EcsOptions>,
     quic_security: QuicSecurity,
+    http_authorization: Option<HeaderValue>,
 }
 
 impl NameServer {
@@ -190,6 +194,7 @@ impl NameServer {
                 disabled_types,
                 ecs,
                 quic_security: QuicSecurity::default(),
+                http_authorization: None,
             });
         }
 
@@ -199,6 +204,8 @@ impl NameServer {
             (NameServerProtocol::Tcp, r, 53)
         } else if let Some(r) = base.strip_prefix("tls://") {
             (NameServerProtocol::Tls, r, 853)
+        } else if let Some(r) = base.strip_prefix("http://") {
+            (NameServerProtocol::Http, r, 80)
         } else if let Some(r) = base.strip_prefix("https://") {
             let protocol = if h3_only {
                 NameServerProtocol::Http3
@@ -220,18 +227,37 @@ impl NameServer {
                 disabled_types,
                 ecs,
                 quic_security: QuicSecurity::default(),
+                http_authorization: None,
             });
         } else {
             (NameServerProtocol::Udp, base, 53)
         };
 
-        let (authority, path) = match rest.split_once('/') {
-            Some((a, p)) => (a, Some(format!("/{p}"))),
-            None => (rest, None),
+        let (host, port, path, http_authorization) = if matches!(
+            protocol,
+            NameServerProtocol::Http | NameServerProtocol::Https | NameServerProtocol::Http3
+        ) {
+            let url = Url::parse(base).map_err(|_| DnsError::InvalidNameServer(raw.to_owned()))?;
+            let host = match url.host() {
+                Some(Host::Ipv6(ip)) => ip.to_string(),
+                Some(host) => host.to_string(),
+                None => return Err(DnsError::InvalidNameServer(raw.to_owned())),
+            };
+            (
+                host,
+                url.port().unwrap_or(default_port),
+                Some(url.path().to_owned()),
+                basic_authorization(&url),
+            )
+        } else {
+            let (authority, path) = match rest.split_once('/') {
+                Some((a, p)) => (a, Some(format!("/{p}"))),
+                None => (rest, None),
+            };
+            let (host, port) = parse_host_port(authority, default_port)
+                .ok_or_else(|| DnsError::InvalidNameServer(raw.to_string()))?;
+            (host, port, path, None)
         };
-
-        let (host, port) = parse_host_port(authority, default_port)
-            .ok_or_else(|| DnsError::InvalidNameServer(raw.to_string()))?;
 
         Ok(Self {
             protocol,
@@ -242,6 +268,7 @@ impl NameServer {
             disabled_types,
             ecs,
             quic_security,
+            http_authorization,
         })
     }
 
@@ -255,6 +282,7 @@ impl NameServer {
             disabled_types: Vec::new(),
             ecs: None,
             quic_security: QuicSecurity::default(),
+            http_authorization: None,
         }
     }
 
@@ -1443,7 +1471,10 @@ async fn exchange_upstream(
     let defer_hostname = route.is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
         && matches!(
             server.protocol,
-            NameServerProtocol::Tcp | NameServerProtocol::Tls | NameServerProtocol::Https
+            NameServerProtocol::Tcp
+                | NameServerProtocol::Tls
+                | NameServerProtocol::Http
+                | NameServerProtocol::Https
         )
         && !(server.protocol == NameServerProtocol::Https && options.bootstrap.prefer_h3);
     if defer_hostname {
@@ -1476,6 +1507,14 @@ async fn exchange_upstream_at(
         NameServerProtocol::Udp => exchange_udp(&upstream, query, timeout).await,
         NameServerProtocol::Tcp => exchange_tcp(&upstream, query, timeout).await,
         NameServerProtocol::Tls => exchange_dot(&upstream, query, timeout, &options.tls).await,
+        NameServerProtocol::Http => {
+            let request = doh_request(server, query)?;
+            let exchange = async { exchange_http1(upstream.connect().await?, &request).await };
+            let response = tokio::time::timeout(timeout, exchange)
+                .await
+                .map_err(|_| DnsError::ResolveFailed("HTTP DNS query timed out".into()))??;
+            Ok(request.restore_id(response))
+        }
         NameServerProtocol::Https => {
             if options.bootstrap.prefer_h3 {
                 return exchange_preferred_doh(server, &upstream, options, query).await;
@@ -1506,12 +1545,12 @@ where
     let target = tls_upstream(server);
     let open = || async { open_quic_dns(server, options, resolve().await?).await };
     if server.protocol == NameServerProtocol::Http3 {
-        let path = server.path.as_deref().unwrap_or("/dns-query");
+        let request = doh_request(server, query)?;
         return options
             .bootstrap
             .doh3
             .client(target, &options.tls, false)?
-            .exchange(options.timeout, path, query, open)
+            .exchange(options.timeout, &request, open)
             .await;
     }
     options
@@ -1528,6 +1567,26 @@ fn tls_upstream(server: &NameServer) -> TlsUpstream {
         security: server.quic_security.clone(),
         route: server.tag.clone(),
     }
+}
+
+fn doh_request(server: &NameServer, query: &[u8]) -> Result<DohRequest, DnsError> {
+    let scheme = if server.protocol == NameServerProtocol::Http {
+        "http"
+    } else {
+        "https"
+    };
+    let path = server
+        .path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .unwrap_or("/");
+    DohRequest::new(
+        &tls_upstream(server),
+        scheme,
+        path,
+        query,
+        server.http_authorization.clone(),
+    )
 }
 
 async fn open_quic_dns(
@@ -1558,7 +1617,6 @@ async fn exchange_preferred_doh(
     query: &[u8],
 ) -> Result<Message, DnsError> {
     let addr = upstream.resolved_addr()?;
-    let path = server.path.as_deref().unwrap_or("/dns-query");
     let timeout = options.timeout;
     let client = options
         .bootstrap
@@ -1568,7 +1626,8 @@ async fn exchange_preferred_doh(
     let exchange = async {
         let probe = probe_doh_tls(upstream, &options.tls, &server.quic_security);
         if client.prefer_http3(&open, probe).await {
-            client.exchange(timeout, path, query, open).await
+            let request = doh_request(server, query)?;
+            client.exchange(timeout, &request, open).await
         } else {
             exchange_doh(server, upstream, options, query).await
         }
@@ -1683,7 +1742,7 @@ async fn exchange_doh(
     options: &UpstreamOptions,
     query: &[u8],
 ) -> Result<Message, DnsError> {
-    let path = server.path.as_deref().unwrap_or("/dns-query");
+    let request = doh_request(server, query)?;
     options
         .bootstrap
         .doh_tcp
@@ -1691,8 +1750,7 @@ async fn exchange_doh(
             tls_upstream(server),
             &options.tls,
             options.timeout,
-            path,
-            query,
+            &request,
             || upstream.connect(),
         )
         .await
