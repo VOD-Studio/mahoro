@@ -144,8 +144,11 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     if let Some(config) = &mut validated {
         config.raw.geodata_mode |= flags.geodata_mode;
     }
+    let validate_dns = validated.as_ref().is_some_and(|config| {
+        Tunnel::needs_dns_geodata(&config.raw) || !config.raw.dns.nameserver_policy.is_empty()
+    });
     if let Some(config) = &validated
-        && Tunnel::needs_dns_geodata(&config.raw)
+        && validate_dns
     {
         let cwd = std::env::current_dir().ok()?;
         let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
@@ -157,7 +160,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         }
     }
     let validated = validated.filter(|config| {
-        if Tunnel::needs_dns_geodata(&config.raw)
+        if validate_dns
             || (config.raw.rule_providers.is_empty()
                 && config.raw.proxy_providers.is_empty()
                 && !config

@@ -8,6 +8,7 @@ use chrono::{DateTime, FixedOffset, Local};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::mrs::{RuleBehavior, RuleFormat};
 use mahoro_rules::provider::ProviderRules;
 use mahoro_rules::rule::RuleMatchHelper;
@@ -284,6 +285,10 @@ impl RuleProvider {
         Ok(())
     }
 
+    pub(crate) fn behavior(&self) -> RuleBehavior {
+        self.behavior
+    }
+
     pub fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> bool {
         let rules = self
             .state
@@ -292,6 +297,24 @@ impl RuleProvider {
             .rules
             .clone();
         rules.matches(metadata, helper)
+    }
+}
+
+impl DomainMatcher for RuleProvider {
+    fn apply_domain(&self, domain: &str) -> bool {
+        let mut metadata = Metadata {
+            host: domain.into(),
+            ..Default::default()
+        };
+        self.matches(&mut metadata, &mut RuleMatchHelper::default())
+    }
+
+    fn count(&self) -> usize {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rules
+            .count()
     }
 }
 

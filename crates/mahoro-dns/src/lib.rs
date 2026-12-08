@@ -3,6 +3,7 @@
 pub mod fakeip;
 pub mod fallback;
 pub mod hosts;
+pub mod policy;
 pub mod resolver;
 pub mod server;
 mod wire_cache;

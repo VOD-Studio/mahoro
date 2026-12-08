@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Replay ordered DNS policy selection and rule-provider updates against mihomo."""
+
+import argparse
+from collections import Counter
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import runpy
+import subprocess
+
+
+dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
+fallback = runpy.run_path(str(Path(__file__).with_name("dns-fallback-parity.py")))
+proto_bytes = fallback["proto_bytes"]
+daemon, free_ports, request = (dns[name] for name in ("daemon", "free_ports", "request"))
+LOOPBACK = dns["LOOPBACK"]
+
+
+def geosite(code, names, tagged=()):
+    attribute = proto_bytes(1, b"policy") + b"\x10\x01"
+    entries = proto_bytes(1, code.encode())
+    for name in names:
+        domain = b"\x08\x03" + proto_bytes(2, name.encode())
+        if name in tagged:
+            domain += proto_bytes(3, attribute)
+        entries += proto_bytes(2, domain)
+    return proto_bytes(1, entries)
+
+
+def expect_dns(port, name, code, *, ready=False):
+    wire = dns["question"](name, 16)
+    query = dns["wait_for_dns"] if ready else dns["udp_query"]
+    assert dns["decode"](query(port, wire), wire) == (0x8500 | code, [], []), name
+
+
+def check_config(binary, home, config, error=None):
+    path = home / "validate.yaml"
+    path.write_text(config)
+    result = subprocess.run(
+        [binary, "-d", str(home), "-f", str(path), "-t"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == (1 if error else 0), result
+    diagnostic = result.stdout + result.stderr
+    assert (error or "test is successful") in diagnostic, diagnostic
+
+
+def exercise(binary):
+    ctl, mixed, listen = free_ports(3)
+    config = f"""
+mixed-port: {mixed}
+log-level: warning
+rule-providers:
+  Dynamic:
+    type: file
+    path: ./dynamic.txt
+    format: text
+    behavior: domain
+  Classic:
+    type: inline
+    behavior: classical
+    payload: ['DOMAIN,classic.test', 'DOMAIN,overlap.test', 'IP-CIDR,192.0.2.0/24']
+  IpOnly:
+    type: inline
+    behavior: ipcidr
+    payload: [192.0.2.0/24]
+dns:
+  enable: true
+  listen: {LOOPBACK}:{listen}
+  enhanced-mode: redir-host
+  default-nameserver: [{LOOPBACK}]
+  nameserver: [rcode://success]
+  nameserver-policy:
+    'alpha.test,beta.test': [rcode://format_error]
+    '+.group.test': rcode://format_error
+    'exact.group.test': rcode://not_implemented
+    'GeoSite:cn@policy,other': rcode://server_failure
+    'Rule-Set:Dynamic,Classic': rcode://refused
+    'after.group.test,overlap.test,rule-first.test': rcode://name_error
+"""
+    sites = geosite("CN", ("overlap.test", "untagged.test"), tagged=("overlap.test",))
+    sites += geosite("OTHER", ("other.test", "after.group.test"))
+    fixtures = {"GeoSite.dat": sites, "dynamic.txt": b"old.test\nrule-first.test\n"}
+    with daemon(binary, config, ctl, mixed, fixtures) as home:
+        expect_dns(listen, "default.test", 0, ready=True)
+        for name, code in {
+            "ALPHA.test": 1,
+            "beta.test": 1,
+            "nested.group.test": 1,
+            "exact.group.test": 4,
+            "after.group.test": 1,
+            "overlap.test": 2,
+            "other.test": 2,
+            "untagged.test": 0,
+            "rule-first.test": 5,
+            "classic.test": 5,
+            "old.test": 5,
+            "new.test": 0,
+        }.items():
+            expect_dns(listen, name, code)
+
+        (home / "pending.txt").write_text("new.test\nextra.test\n")
+        (home / "pending.txt").replace(home / "dynamic.txt")
+        assert request(ctl, "PUT", "/providers/rules/Dynamic")[0] == 204
+        assert request(ctl, "POST", "/cache/dns/flush")[0] == 204
+        expect_dns(listen, "old.test", 0)
+        expect_dns(listen, "new.test", 5)
+        expect_dns(listen, "rule-first.test", 3)
+
+        check_config(binary, home, config)
+        for invalid, diagnostic in (
+            ("rule-set:missing", "not found rule-set: missing"),
+            ("rule-set:IpOnly", "rule provider type error, expect domain,actual IPCIDR"),
+            ("valid.test,bad..test", "dns.nameserver-policy[1]"),
+        ):
+            rejected = config[:config.index("  nameserver-policy:")] + (
+                f"  nameserver-policy:\n    '{invalid}': rcode://success\n"
+            )
+            status, _, response = request(ctl, "PUT", "/configs", {"payload": rejected})
+            assert status == 400 and diagnostic in response["message"], (status, response)
+            check_config(binary, home, rejected, diagnostic)
+        expect_dns(listen, "extra.test", 5)
+    print(f"{binary}: DNS policy ordering, provider refresh and config validation passed")
+
+
+def exercise_download(binary):
+    ctl, mixed, listen = free_ports(3)
+    sites = geosite("CN", ("downloaded.test",))
+    assets = ThreadingHTTPServer((LOOPBACK, 0), fallback["GeodataSource"])
+    assets.files = {"/sites.dat": sites}
+    assets.downloads = Counter()
+    with dns["serving"](assets) as source:
+        config = f"""
+mixed-port: {mixed}
+log-level: warning
+geox-url:
+  geosite: http://{LOOPBACK}:{source}/sites.dat
+dns:
+  enable: true
+  listen: {LOOPBACK}:{listen}
+  nameserver: [rcode://success]
+  nameserver-policy:
+    'geosite:cn': rcode://name_error
+"""
+        with daemon(binary, config, ctl, mixed) as home:
+            expect_dns(listen, "downloaded.test", 3, ready=True)
+            data_file = home / "GeoSite.dat"
+            assert data_file.read_bytes() == sites
+            assert assets.downloads["/sites.dat"] == 1
+
+            data_file.unlink()
+            check_config(binary, home, config)
+            assert data_file.read_bytes() == sites
+            assert assets.downloads["/sites.dat"] == 2
+
+            data_file.unlink()
+            assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
+            expect_dns(listen, "downloaded.test", 3, ready=True)
+            assert data_file.read_bytes() == sites
+            assert assets.downloads["/sites.dat"] == 3
+    print(f"{binary}: GeoSite policy downloads at startup, -t and reload passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    args = parser.parse_args()
+    for binary in (args.original, args.build):
+        if binary:
+            binary = str(Path(binary).resolve())
+            exercise(binary)
+            exercise_download(binary)
+
+
+if __name__ == "__main__":
+    main()

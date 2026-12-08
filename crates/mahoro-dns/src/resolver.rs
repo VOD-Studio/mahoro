@@ -19,7 +19,7 @@ use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
-use mahoro_rules::trie::{DomainError, DomainTrie};
+use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -28,6 +28,7 @@ use tokio::task::JoinSet;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
+use crate::policy::DnsPolicy;
 use crate::wire_cache::WireCache;
 
 /// Default per-upstream DNS query timeout.
@@ -257,7 +258,7 @@ pub struct ResolverConfig {
     pub nameservers: Vec<NameServer>,
     pub fallback: Arc<DnsFallback>,
     pub default_nameservers: Vec<NameServer>,
-    pub policy: DomainTrie<Vec<NameServer>>,
+    pub policy: DnsPolicy,
     pub hosts: HostsTable,
     pub use_hosts: bool,
     pub fakeip_v4: Option<Arc<FakeIpPool>>,
@@ -279,7 +280,7 @@ impl Default for ResolverConfig {
             nameservers: Vec::new(),
             fallback: Arc::default(),
             default_nameservers: Vec::new(),
-            policy: DomainTrie::new(),
+            policy: DnsPolicy::default(),
             hosts: HostsTable::default(),
             use_hosts: true,
             fakeip_v4: None,
@@ -302,7 +303,8 @@ impl ResolverConfig {
         pattern: &str,
         servers: Vec<NameServer>,
     ) -> Result<(), DomainError> {
-        self.policy.insert(pattern.trim_end_matches('.'), servers)
+        self.policy
+            .add_domain(pattern.trim_end_matches('.'), servers.into())
     }
 }
 
@@ -640,11 +642,7 @@ impl DnsResolver {
             .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
         let name = question.name().to_utf8();
         let domain = name.trim_end_matches('.');
-        let policy = self
-            .config
-            .policy
-            .search(domain)
-            .filter(|servers| !servers.is_empty());
+        let policy = self.config.policy.servers_for(domain);
         let fallback = &self.config.fallback;
         let may_fallback = policy.is_none()
             && !fallback.nameservers.is_empty()

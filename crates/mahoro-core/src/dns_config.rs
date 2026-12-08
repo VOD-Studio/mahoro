@@ -1,18 +1,23 @@
-//! Compiles daemon DNS fallback filters using its configured geodata files.
+//! Compiles DNS upstream policies and fallback filters from daemon configuration.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use mahoro_common::structure::DynValue;
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
+use mahoro_dns::policy::DnsPolicy;
 use mahoro_dns::resolver::NameServer;
 use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
     load_ip_from_path, load_site_from_path,
 };
 use mahoro_rules::mmdb::{self, IpReader};
+use mahoro_rules::mrs::RuleBehavior;
 
-use crate::config::RawConfig;
+use crate::config::{RawConfig, StringOrVec};
 use crate::resource::ResourceFile;
 use crate::resource::http::{HttpResource, HttpSettings};
+use crate::rule_provider::{RuleProvider, RuleProviders};
 
 #[derive(Clone, Copy)]
 enum Geodata {
@@ -67,9 +72,32 @@ impl Geodata {
     }
 }
 
-fn fallback_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
+enum PolicySelector {
+    Domain,
+    GeoSite,
+    RuleSet,
+}
+
+fn policy_selector(key: &str) -> (PolicySelector, &str) {
+    match key.split_once(':') {
+        Some((prefix, list)) if prefix.eq_ignore_ascii_case("geosite") => {
+            (PolicySelector::GeoSite, list)
+        }
+        Some((prefix, list)) if prefix.eq_ignore_ascii_case("rule-set") => {
+            (PolicySelector::RuleSet, list)
+        }
+        _ => (PolicySelector::Domain, key),
+    }
+}
+
+fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
     let filters = &raw.dns.fallback_filter;
     let has_fallback = !raw.dns.fallback.is_empty();
+    let has_geosite_policy = raw
+        .dns
+        .nameserver_policy
+        .keys()
+        .any(|key| matches!(policy_selector(key).0, PolicySelector::GeoSite));
     [
         (has_fallback && filters.geoip && !filters.geoip_code.eq_ignore_ascii_case("lan"))
             .then_some(if raw.geodata_mode {
@@ -77,21 +105,22 @@ fn fallback_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
             } else {
                 Geodata::Mmdb
             }),
-        (has_fallback && !filters.geosite.is_empty()).then_some(Geodata::GeoSite),
+        (has_geosite_policy || (has_fallback && !filters.geosite.is_empty()))
+            .then_some(Geodata::GeoSite),
     ]
     .into_iter()
     .flatten()
 }
 
 pub(crate) fn needs_geodata(raw: &RawConfig) -> bool {
-    fallback_geodata(raw).next().is_some()
+    required_geodata(raw).next().is_some()
 }
 
 pub(crate) async fn prepare_geodata(raw: &RawConfig, home: &Path) -> Result<(), String> {
     let loader = LoaderKind::parse(&raw.geodata_loader);
     let matcher = SiteMatcherKind::parse(&raw.geosite_matcher);
     let settings = HttpSettings::from(raw);
-    for kind in fallback_geodata(raw) {
+    for kind in required_geodata(raw) {
         let path = kind.path(home);
         let existing = path.clone();
         let available = tokio::task::spawn_blocking(move || kind.available(&existing, loader))
@@ -115,6 +144,80 @@ pub(crate) async fn prepare_geodata(raw: &RawConfig, home: &Path) -> Result<(), 
             .map_err(|error| format!("can't download {}: {error}", path.display()))?;
     }
     Ok(())
+}
+
+pub(crate) fn nameserver_policy(
+    raw: &RawConfig,
+    home: &Path,
+    providers: &RuleProviders,
+) -> Result<DnsPolicy, String> {
+    let mut policy = DnsPolicy::default();
+    let mut geosite = None;
+    let loader = LoaderKind::parse(&raw.geodata_loader);
+    let matcher = SiteMatcherKind::parse(&raw.geosite_matcher);
+    let mut index = 0;
+    for (key, servers) in &raw.dns.nameserver_policy {
+        let servers = match servers {
+            StringOrVec::Single(server) => vec![server.as_str()],
+            StringOrVec::List(servers) => servers
+                .iter()
+                .filter_map(|server| match server {
+                    DynValue::String(server) => Some(server.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        };
+        let servers: Arc<[NameServer]> = servers
+            .into_iter()
+            .enumerate()
+            .map(|(index, server)| {
+                NameServer::parse(server)
+                    .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into();
+        let (selector, list) = policy_selector(key);
+        let list = if !matches!(selector, PolicySelector::Domain) && key.contains(',') {
+            list.split_once(':').map_or(list, |(list, _)| list)
+        } else {
+            list
+        };
+        for entry in list.split(',') {
+            match selector {
+                PolicySelector::Domain => policy
+                    .add_domain(entry, servers.clone())
+                    .map_err(|error| format!("dns.nameserver-policy[{index}]: {error}"))?,
+                PolicySelector::GeoSite => {
+                    let bytes = match geosite {
+                        Some(ref bytes) => bytes,
+                        None => geosite.insert(read_data(&Geodata::GeoSite.path(home))?),
+                    };
+                    let domain_matcher =
+                        build_geosite_matcher_from_bytes(bytes, entry, loader, matcher)
+                            .map_err(|error| format!("load GeoSite data error, {error}"))?;
+                    policy.add_matcher(Arc::from(domain_matcher), servers.clone());
+                }
+                PolicySelector::RuleSet => {
+                    policy.add_matcher(domain_rule_provider(providers, entry)?, servers.clone());
+                }
+            }
+            index += 1;
+        }
+    }
+    Ok(policy)
+}
+
+fn domain_rule_provider(
+    providers: &RuleProviders,
+    name: &str,
+) -> Result<Arc<RuleProvider>, String> {
+    let provider = providers
+        .get(name)
+        .ok_or_else(|| format!("not found rule-set: {name}"))?;
+    if provider.behavior() == RuleBehavior::IpCidr {
+        return Err("rule provider type error, expect domain,actual IPCIDR".into());
+    }
+    Ok(provider.clone())
 }
 
 pub(crate) fn fallback(raw: &RawConfig, home: &Path) -> Result<DnsFallback, String> {

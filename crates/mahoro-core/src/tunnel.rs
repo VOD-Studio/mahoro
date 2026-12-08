@@ -284,12 +284,19 @@ impl Tunnel {
         } else {
             Arc::default()
         };
-        let mut dns = ResolverConfig {
+        let mut rule_providers = RuleProviders::new();
+        for (name, definition) in &raw.rule_providers {
+            let provider = RuleProvider::from_config(name, definition, home)
+                .map_err(|error| format!("rule provider {name}: {error}"))?;
+            rule_providers.insert(name.clone(), Arc::new(provider));
+        }
+        let dns = ResolverConfig {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
             nameservers,
             fallback,
             default_nameservers,
+            policy: crate::dns_config::nameserver_policy(raw, home, &rule_providers)?,
             hosts,
             use_hosts: raw.dns.use_hosts,
             fakeip_v4,
@@ -303,35 +310,10 @@ impl Tunnel {
             },
             ..Default::default()
         };
-        for (pattern, servers) in &raw.dns.nameserver_policy {
-            let servers: Vec<&str> = match servers {
-                StringOrVec::Single(server) => vec![server],
-                StringOrVec::List(servers) => servers
-                    .iter()
-                    .filter_map(|server| match server {
-                        mahoro_common::structure::DynValue::String(server) => Some(server.as_str()),
-                        _ => None,
-                    })
-                    .collect(),
-            };
-            let servers = servers
-                .into_iter()
-                .map(NameServer::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            dns.add_policy(pattern, servers)
-                .map_err(|error| error.to_string())?;
-        }
         let resolver = Arc::new(DnsResolver::new(dns));
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.provider_http = HttpSettings::from(raw);
-        for (name, definition) in &raw.rule_providers {
-            let provider = RuleProvider::from_config(name, definition, home)
-                .map_err(|error| format!("rule provider {name}: {error}"))?;
-            tunnel
-                .rule_providers
-                .insert(name.clone(), Arc::new(provider));
-        }
+        tunnel.rule_providers = rule_providers;
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
 
         // Parse proxies and proxy-groups
