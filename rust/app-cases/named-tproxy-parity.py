@@ -272,11 +272,25 @@ rules: ["IN-NAME,DEFAULT-REDIR,DIRECT", "IN-NAME,DEFAULT-TPROXY,DIRECT", "MATCH,
             check_route(ctl, client, target("udp", 4), replacement, "udp", "DEFAULT-TPROXY", "DIRECT", "InName")
         reload = request(ctl, "PUT", "/configs", {"payload": base + f"{port_key}: 0\n"})
         assert reload[0] == 204 and request(ctl, "GET", "/configs")[2][port_key] == replacement, reload
+        with socket.create_server((LOOPBACK, occupied)), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
+            rejected = request(ctl, "PATCH", "/configs", {port_key: occupied})
+            assert rejected[0] == 204, rejected
+            assert request(ctl, "GET", "/configs")[2][port_key] == 0
+            closed(replacement)
+            available.bind((LOOPBACK, occupied))
+        assert request(ctl, "PATCH", "/configs", {port_key: replacement})[0] == 204
         assert request(ctl, "PATCH", "/configs", {port_key: 0})[0] == 204
         closed(replacement)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
             available.bind((LOOPBACK, replacement))
-    print(f"{binary}: top-level {port_key} TCP/UDP, optional UDP bind and PATCH passed", flush=True)
+
+    ctl, new_mixed, occupied = free_ports(3)
+    startup = base.replace(f"mixed-port: {mixed}\n", f"mixed-port: {new_mixed}\n", 1) + f"{port_key}: {occupied}\n"
+    with socket.create_server((LOOPBACK, occupied)), daemon(str(binary), startup, ctl, new_mixed, env=env):
+        assert request(ctl, "GET", "/configs")[2][port_key] == 0
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as available:
+            available.bind((LOOPBACK, occupied))
+    print(f"{binary}: top-level {port_key} TCP/UDP, bind conflicts, and PATCH passed", flush=True)
 
 
 def main():

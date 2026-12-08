@@ -135,6 +135,20 @@ impl Live {
             std::iter::once(tcp).chain(kind.serves_udp().then_some(udp))
         })
     }
+
+    fn clear_failed_transparent_tcp(&mut self, key: ListenerKey) -> bool {
+        if key.transport != ListenerTransport::Tcp || key.mode == ListenerSocket::Regular {
+            return false;
+        }
+        self.addresses.remove(&key.address);
+        let raw = Arc::make_mut(&mut self.running.raw);
+        if key.mode == ListenerSocket::Redir {
+            raw.redir_port = 0;
+        } else {
+            raw.tproxy_port = 0;
+        }
+        true
+    }
 }
 
 fn prefixes(values: &[String]) -> Result<Vec<IpRange>, String> {
@@ -820,17 +834,24 @@ impl Executor {
         cache.set_store_selected(config.raw.profile.store_selected);
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
         tunnel.initialize_providers().await;
-        let live = Live::new(config.raw, tunnel).await?;
+        let mut live = Live::new(config.raw, tunnel).await?;
         let options = live.running.raw.tcp_listen_options();
-        let (sender, rx) = watch::channel(Arc::new(live));
         let mut pending = Vec::new();
-        for key in sender.borrow().listener_keys() {
+        let keys: Vec<_> = live.listener_keys().collect();
+        for key in keys {
+            if !live.addresses.contains_key(&key.address) {
+                continue;
+            }
             match BoundListener::bind(key, 0, options) {
                 Ok(listener) => pending.push((key, listener)),
                 Err(error) if key.optional_udp() => eprintln!("listen {key}: {error}"),
+                Err(error) if live.clear_failed_transparent_tcp(key) => {
+                    eprintln!("listen {key}: {error}")
+                }
                 Err(error) => return Err(format!("listen {key}: {error}")),
             }
         }
+        let (sender, rx) = watch::channel(Arc::new(live));
         cache.set_fakeip_ranges(
             sender
                 .borrow()
@@ -985,7 +1006,6 @@ impl Executor {
         tunnel.inherit_geodata_usage(&old.tunnel);
         tunnel.initialize_providers().await;
         let live = Live::new(config.raw, tunnel).await?;
-        let raw = live.running.raw.clone();
         self.replace_listeners(listeners, live, true).await?;
         self.dns.lock().await.update(self.live.subscribe()).await;
         self.named_proxy
@@ -1011,7 +1031,7 @@ impl Executor {
             .await;
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
-        Ok(raw)
+        Ok(self.current().raw)
     }
 
     async fn auto_update_ui(&self) {
@@ -1092,19 +1112,22 @@ impl Executor {
     async fn replace_listeners(
         &self,
         tasks: &mut ListenerTasks,
-        live: Live,
+        mut live: Live,
         rebuild: bool,
     ) -> Result<(), String> {
         let mut pending = Vec::new();
         let mut stopped = Vec::new();
         let options = live.running.raw.tcp_listen_options();
-        let keys: std::collections::BTreeSet<_> = live.listener_keys().collect();
-        for key in keys
+        let mut keys: std::collections::BTreeSet<_> = live.listener_keys().collect();
+        let added = keys
             .iter()
             .copied()
             .filter(|key| !tasks.contains_key(key))
-            .collect::<Vec<_>>()
-        {
+            .collect::<Vec<_>>();
+        for key in added {
+            if !keys.contains(&key) {
+                continue;
+            }
             let overlapping: Vec<_> = tasks
                 .keys()
                 .filter(|old| {
@@ -1127,6 +1150,10 @@ impl Executor {
             match BoundListener::bind(key, 0, options) {
                 Ok(listener) => pending.push((key, listener)),
                 Err(error) if key.optional_udp() => eprintln!("listen {key}: {error}"),
+                Err(error) if live.clear_failed_transparent_tcp(key) => {
+                    keys.retain(|desired| desired.address != key.address);
+                    eprintln!("listen {key}: {error}");
+                }
                 Err(error) => {
                     drop(pending);
                     for (old, options) in stopped {
