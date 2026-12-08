@@ -44,6 +44,7 @@ mahoro-dns.workspace = true
 mahoro-inbound = { path = "../mahoro-inbound" }
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
+notify = "8.2"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
 

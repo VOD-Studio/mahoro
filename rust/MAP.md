@@ -164,7 +164,7 @@
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
-| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, rule-provider, proxy-provider, external DoH, restart, UI and geodata update routes verified; core upgrade and server ECH pending) |
+| 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication and certificate rotation, rule-provider, proxy-provider, external DoH, restart, UI and geodata update routes verified; core upgrade and server ECH pending) |
 | 18 | `hub/` | 88 | 75 | 9 (0) | native-rust + app-replay | in_progress (standalone startup and CLI overrides verified; full service lifecycle pending) |
 | 19 | `main.go` | 226 | 42 | 0 (0) | native-rust + app-replay | in_progress (Rust daemon and subcommands wired; legacy CLI replay and named-pipe differences remain) |
 

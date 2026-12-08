@@ -1,5 +1,6 @@
 //! Mahoro command-line interface and daemon startup.
 
+mod controller_tls;
 mod executor;
 mod flags;
 
@@ -10,7 +11,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::{Control, Handle, Server};
 use base64::DecodeError;
 use base64::Engine;
@@ -23,7 +23,6 @@ use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::{age, generator};
-use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -427,7 +426,7 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
     let tls = if raw.external_controller_tls.is_empty() {
         None
     } else {
-        match controller_tls(&settings.home, raw).await {
+        match controller_tls::bind(&settings.home, raw).await {
             Ok(listener) => Some(listener),
             Err(error) => {
                 eprintln!("External controller tls listen error: {error}");
@@ -463,10 +462,13 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
         }
         tasks.spawn(server.serve(router));
     }
-    if let Some(server) = tls {
+    if let Some((server, cert_reload)) = tls {
         let router = controller.clone().router();
         let server = server.handle(Handle::with_control(server_control.clone()));
-        tasks.spawn(server.serve(router.into_make_service()));
+        tasks.spawn(async move {
+            let _cert_reload = cert_reload;
+            server.serve(router.into_make_service()).await
+        });
     }
     #[cfg(unix)]
     if let Some((listener, cleanup)) = unix {
@@ -526,52 +528,6 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option
         run_script(settings.flags.value("post-down")).await?;
     }
     Ok(restart)
-}
-
-async fn controller_tls(
-    home: &Path,
-    raw: &RawConfig,
-) -> Result<Server<SocketAddr, RustlsAcceptor>, String> {
-    let cert = read_pem(home, &raw.tls.certificate, "certificate")?;
-    let key = read_pem(home, &raw.tls.private_key, "private key")?;
-    let mode = ClientAuthMode::from_config(
-        &raw.tls.client_auth_type,
-        !raw.tls.client_auth_cert.is_empty(),
-    );
-    let client_ca = if mode.verifies_chain() {
-        read_pem(home, &raw.tls.client_auth_cert, "client CA certificates")?
-    } else {
-        Vec::new()
-    };
-    let config = build_server_config_with_auth(
-        &cert,
-        &key,
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        mode,
-        &client_ca,
-    )
-    .map_err(|error| format!("external-controller-tls: {error}"))?;
-    let address = &raw.external_controller_tls;
-    let listener = controller_tcp(address, raw.external_controller_routing_mark)
-        .await
-        .and_then(TcpListener::into_std)
-        .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
-    axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(config))
-        .map_err(|error| format!("external-controller-tls {address}: {error}"))
-}
-
-fn read_pem(home: &Path, value: &str, label: &str) -> Result<Vec<u8>, String> {
-    if value
-        .lines()
-        .any(|line| line.trim_start().starts_with("-----BEGIN "))
-    {
-        return Ok(value.as_bytes().to_vec());
-    }
-    if value.is_empty() {
-        return Err(format!("external-controller-tls: missing {label}"));
-    }
-    std::fs::read(home.join(value))
-        .map_err(|error| format!("external-controller-tls {label}: {error}"))
 }
 
 async fn controller_tcp(address: &str, mark: i32) -> io::Result<TcpListener> {
