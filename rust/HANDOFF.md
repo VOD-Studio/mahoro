@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **47 / 187**。规则 provider 已接入 `BundleMRS.7z`，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **49 / 187**。规则 provider 已接入 `BundleMRS.7z`，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -131,6 +131,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - `listeners:` 下的 `type: tunnel` 支持端口列表和区间、入站名称、指定代理、指定规则链及嵌套 `SUB-RULE`。监听器可指定 Linux `routing-mark`。控制面热重载会应用监听器配置，已建立的 TCP 连接继续转发。[命名隧道实机对照](app-cases/named-tunnel-parity.py) 验证 TCP、UDP、`IN-NAME`、连接元数据、配置诊断、端口冲突和重载，Front Door 回退日志为空。
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
+- 出站 `tfo` 已接入 Linux TCP 拨号与控制面。内核允许时随 SYN 发送首包，服务端先发数据时等待客户端首包最多 200 毫秒，随后发起普通握手。内核关闭客户端 Fast Open 时，显式启用 `tfo` 的拨号会失败。[出站 Fast Open 实机对照](app-cases/outbound-tfo-parity.py) 核对 SYN 数据、普通 TCP 对端、`dialer-proxy`、provider 覆盖热更新和 Linux 内核禁用行为。Front Door 回退日志为空。
 - `DIRECT` 和 `COMPATIBLE` 按适配器登记 TCP 源地址及本地 UDP 源端口，连接关闭后清理登记。TCP 接收早于套接字登记时会等待对应目的地址的拨号完成，再核对实际源地址。保留 `DISABLE_LOOPBACK_DETECTOR` 和 CMFA 的禁用行为。[直连回环实机对照](app-cases/direct-loopback-parity.py) 验证普通转发、TCP/UDP 回环判定和环境开关。Front Door 回退日志为空。
 - 命名 `type: direct` 支持 TCP/UDP、直连 DNS、`ip-version`、Linux `interface-name`、`routing-mark` 和 `mptcp`，并沿用每个适配器自己的回环检测。和参考实现一致，直连节点直接拨号，配置中的 `dialer-proxy` 不生效。[命名直连实机对照](app-cases/named-direct-parity.py) 验证各地址族、回退、UDP 会话后续目的地和 provider 覆盖热更，Front Door 回退日志为空。也在隔离网络内核对了非零路由标记、接口绑定和 MPTCP 协商。
 - SIGHUP 重新读取启动配置并应用 CLI 覆盖，重绑 TCP、TLS 和 Unix 控制面监听器。新监听器使用新的 Bearer、CORS 和 DoH 设置。旧的 HTTP 持久连接关闭，已升级的 WebSocket 继续收发。无效配置保留正在运行的监听器，单个监听器绑定失败时其他监听器继续服务。`PUT /configs` 只重新加载代理内核。[SIGHUP 实机对照](app-cases/controller-sighup-parity.py)
@@ -174,6 +175,9 @@ python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/deb
 unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.ipv4.tcp_fastopen=519 net.mptcp.enabled=0 && python3 rust/app-cases/inbound-socket-parity.py --mptcp-fallback --fast-open-data --front-door rust/app/target/debug/mihomo'
 python3 rust/app-cases/outbound-mptcp-parity.py --front-door rust/app/target/debug/mihomo
 unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w net.mptcp.enabled=0 && python3 rust/app-cases/outbound-mptcp-parity.py --mptcp-fallback --front-door rust/app/target/debug/mihomo'
+for fast_open in 519 1 0; do
+  unshare --user --map-root-user --net sh -c 'ip link set lo up && sysctl -w "net.ipv4.tcp_fastopen=$1" && python3 rust/app-cases/outbound-tfo-parity.py --front-door rust/app/target/debug/mihomo' sh "$fast_open"
+done
 python3 rust/app-cases/direct-loopback-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-direct-parity.py --front-door rust/app/target/debug/mihomo
 cargo build -p mahoro-cli --features controller-ech
@@ -183,7 +187,7 @@ python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/deb
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。出站 TFO 和非 Linux 平台的出站接口绑定仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - 透明代理及 HTTP、SOCKS 等其他自定义入站仍待迁移。固定目标转发目前支持数字监听端口，系统服务名及部分配置错误文案仍待对齐。其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

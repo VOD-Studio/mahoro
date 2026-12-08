@@ -116,7 +116,7 @@
 | 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | done (rustls TlsClient + ALPN/SNI/mTLS in mahoro-tls::client) |
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (async DnsResolver, TTL cache, ordered nameserver policy and implicit system resolver) |
-| 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
+| 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP, tcp-concurrent race, Linux MPTCP and outbound Fast Open) |
 | 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | in_progress (AES-128/256-GCM and ChaCha20-IETF-Poly1305 interoperable, others pending) |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |
 | 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | done (SHA-224 hex header + TCP/UDP packet codec in mahoro-transport::trojan) |
@@ -153,7 +153,7 @@
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
-| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess including SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy and named direct verified) |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess including SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, named direct and Linux outbound Fast Open verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS4/4a and SOCKS5 TCP, UDP association, forwarding and shared sessions with Mixed verified; custom listeners pending) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |

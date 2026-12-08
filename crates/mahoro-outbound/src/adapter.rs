@@ -18,7 +18,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
-use mahoro_net::dialer::Dialer;
+use mahoro_net::dialer::{Dialer, TcpConnection};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -33,6 +33,9 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
     fn remote_ip(&self) -> Option<IpAddr> {
         let stream = self as &dyn Any;
+        if let Some(tcp) = stream.downcast_ref::<TcpConnection>() {
+            return Some(tcp.peer_addr().ip().to_canonical());
+        }
         if let Some(tcp) = stream.downcast_ref::<tokio::net::TcpStream>() {
             return tcp.peer_addr().ok().map(|peer| peer.ip().to_canonical());
         }

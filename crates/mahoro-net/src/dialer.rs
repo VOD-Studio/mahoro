@@ -1,17 +1,19 @@
 //! Cross-platform async TCP/UDP dialer and socket options (`component/dialer`, `common/sockopt`,
 //! `component/keepalive`).
 //!
-//! Uses safe `socket2` APIs (zero `unsafe` code) for TCP keepalive, `SO_REUSEADDR`, Linux
-//! `SO_MARK` / `SO_BINDTODEVICE`, and concurrent happy-eyeballs dialing (`tcp-concurrent`).
+//! Applies TCP keepalive, Fast Open, `SO_REUSEADDR`, Linux `SO_MARK` / `SO_BINDTODEVICE`,
+//! and concurrent happy-eyeballs dialing (`tcp-concurrent`).
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
+
+pub use crate::tcp::TcpConnection;
 
 /// Default TCP connect timeout (5 seconds, matching mihomo's `DefaultTCPTimeout`).
 pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +40,8 @@ pub struct DialOptions {
     pub connect_timeout: Duration,
     /// Prefer Multipath TCP for TCP sockets when supported.
     pub multipath: bool,
+    /// Allow the first write to travel in the TCP SYN when supported.
+    pub fast_open: bool,
     /// Enable `SO_REUSEADDR` on bound sockets.
     pub reuse_addr: bool,
 }
@@ -52,6 +56,7 @@ impl Default for DialOptions {
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             connect_timeout: DEFAULT_TCP_TIMEOUT,
             multipath: false,
+            fast_open: false,
             reuse_addr: true,
         }
     }
@@ -86,8 +91,9 @@ impl Dialer {
     }
 
     #[must_use]
-    pub fn with_multipath(mut self) -> Self {
-        self.default_options.multipath = true;
+    pub fn with_tcp_options(mut self, multipath: bool, fast_open: bool) -> Self {
+        self.default_options.multipath |= multipath;
+        self.default_options.fast_open |= fast_open;
         self
     }
 
@@ -102,7 +108,7 @@ impl Dialer {
         &self,
         addr: SocketAddr,
         opts: Option<&DialOptions>,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<TcpConnection> {
         let opts = opts.unwrap_or(&self.default_options);
         dial_tcp_addr(addr, opts).await
     }
@@ -113,7 +119,7 @@ impl Dialer {
         &self,
         addrs: &[SocketAddr],
         opts: Option<&DialOptions>,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<TcpConnection> {
         let opts = opts.unwrap_or(&self.default_options);
         if addrs.is_empty() {
             return Err(io::Error::new(
@@ -136,7 +142,7 @@ impl Dialer {
             return Err(error);
         }
 
-        let mut set: JoinSet<io::Result<TcpStream>> = JoinSet::new();
+        let mut set: JoinSet<io::Result<TcpConnection>> = JoinSet::new();
         for &addr in addrs {
             let owned_opts = opts.clone();
             set.spawn(async move { dial_tcp_addr(addr, &owned_opts).await });
@@ -164,7 +170,7 @@ impl Dialer {
         &self,
         addrs: &[SocketAddr],
         opts: Option<&DialOptions>,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<TcpConnection> {
         if self.tcp_concurrent {
             return self.dial_tcp_concurrent(addrs, opts).await;
         }
@@ -194,7 +200,7 @@ impl Dialer {
         addrs: &[SocketAddr],
         prefer_v6: bool,
         opts: Option<&DialOptions>,
-    ) -> io::Result<TcpStream> {
+    ) -> io::Result<TcpConnection> {
         let (preferred, alternate): (Vec<_>, Vec<_>) = addrs
             .iter()
             .copied()
@@ -249,7 +255,7 @@ impl Dialer {
     }
 }
 
-async fn dial_tcp_addr(addr: SocketAddr, opts: &DialOptions) -> io::Result<TcpStream> {
+async fn dial_tcp_addr(addr: SocketAddr, opts: &DialOptions) -> io::Result<TcpConnection> {
     let connect = async {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if opts.multipath
@@ -272,7 +278,7 @@ async fn connect_tcp(
     addr: SocketAddr,
     opts: &DialOptions,
     protocol: Protocol,
-) -> io::Result<TcpStream> {
+) -> io::Result<TcpConnection> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -288,9 +294,22 @@ async fn connect_tcp(
     }
     apply_platform_options(&sock, opts, Some(addr.ip()))?;
 
+    let fast_open = opts.fast_open
+        && cfg!(all(
+            any(target_os = "linux", target_os = "android"),
+            not(feature = "android-cmfa")
+        ));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if fast_open {
+        crate::sockopt::set_tcp_option(&sock, libc::TCP_FASTOPEN_CONNECT, 1)?;
+    }
     let std_stream: std::net::TcpStream = sock.into();
     let tcp_sock = TcpSocket::from_std_stream(std_stream);
-    tcp_sock.connect(addr).await
+    Ok(TcpConnection::new(
+        tcp_sock.connect(addr).await?,
+        addr,
+        fast_open,
+    ))
 }
 
 #[allow(unused_variables)]

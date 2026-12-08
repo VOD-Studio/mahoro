@@ -6,6 +6,14 @@ use std::net::SocketAddr;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd"
+))]
+use crate::sockopt::set_tcp_option;
+
 const LISTEN_BACKLOG: i32 = 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -97,35 +105,6 @@ fn before_listen_fast_open(socket: &Socket) -> io::Result<()> {
 #[cfg(target_os = "freebsd")]
 fn before_listen_fast_open(socket: &Socket) -> io::Result<()> {
     set_tcp_option(socket, libc::TCP_FASTOPEN, 1)
-}
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "freebsd"
-))]
-#[expect(
-    unsafe_code,
-    reason = "socket2 has no typed TCP_FASTOPEN socket option"
-)]
-fn set_tcp_option(socket: &Socket, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    // SAFETY: setsockopt borrows the live descriptor and reads one initialized c_int.
-    let result = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            option,
-            (&raw const value).cast(),
-            size_of_val(&value) as libc::socklen_t,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(windows)]

@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
-use mahoro_net::dialer::DialOptions;
+use mahoro_net::dialer::{DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::packetaddr::{self, PacketAddr};
@@ -39,7 +39,7 @@ use mahoro_transport::vmess::{
 use mahoro_transport::ws::{WsOptions, connect_httpupgrade, connect_ws};
 use mahoro_transport::xudp::Xudp;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -348,7 +348,7 @@ impl DatagramRelay {
 }
 
 struct DirectStream {
-    stream: TcpStream,
+    stream: TcpConnection,
     _registration: LoopbackRegistration<SocketAddr>,
 }
 
@@ -435,13 +435,13 @@ impl ProxyAdapter for DirectAdapter {
                     .await?
             };
             if let (Some(detector), Ok(addr)) = (&self.loopback, tcp.local_addr()) {
-                let peer = tcp.peer_addr().ok().map(|addr| addr.ip().to_canonical());
+                let peer = tcp.peer_addr().ip().to_canonical();
                 let tracked = DirectStream {
                     stream: tcp,
                     _registration: detector.register_tcp(addr),
                 };
                 drop(pending);
-                return Ok(with_remote_ip(Box::new(tracked), peer));
+                return Ok(with_remote_ip(Box::new(tracked), Some(peer)));
             }
             Ok(Box::new(tcp) as BoxedStream)
         })
@@ -1730,6 +1730,7 @@ struct ConfiguredProxy {
     adapter: Arc<dyn ProxyAdapter>,
     upstream: Option<Arc<str>>,
     multipath: bool,
+    fast_open: bool,
 }
 
 impl ConfiguredProxy {
@@ -1737,12 +1738,14 @@ impl ConfiguredProxy {
         adapter: Arc<dyn ProxyAdapter>,
         upstream: Option<String>,
         multipath: bool,
+        fast_open: bool,
     ) -> Arc<dyn ProxyAdapter> {
-        if multipath || upstream.is_some() {
+        if multipath || fast_open || upstream.is_some() {
             Arc::new(Self {
                 adapter,
                 upstream: upstream.map(Arc::from),
                 multipath,
+                fast_open,
             })
         } else {
             adapter
@@ -1756,8 +1759,14 @@ impl ConfiguredProxy {
         // This adapter opens the transport itself. Named upstreams use their
         // own socket options when they dial the transport.
         let mut context = context.clone();
-        if self.multipath {
-            context.dialer = Arc::new(context.dialer.as_ref().clone().with_multipath());
+        if self.multipath || self.fast_open {
+            context.dialer = Arc::new(
+                context
+                    .dialer
+                    .as_ref()
+                    .clone()
+                    .with_tcp_options(self.multipath, self.fast_open),
+            );
         }
         context
     }
@@ -1818,6 +1827,7 @@ impl ProxyAdapter for ConfiguredProxy {
     fn info(&self) -> crate::adapter::ProxyInfo {
         let mut info = self.adapter.info();
         info.mptcp = self.multipath;
+        info.tfo = self.fast_open;
         info
     }
 }
@@ -1831,6 +1841,10 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
     let decoder = StructureDecoder::new_proxy_or_inbound(map);
     let multipath = decoder
         .get_bool_opt("mptcp")
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    let fast_open = decoder
+        .get_bool_opt("tfo")
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
     if proxy_type == "direct" {
@@ -1851,7 +1865,12 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             ),
         };
         let adapter = DirectAdapter::with_config(name, ProxyType::Direct, config);
-        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), None, multipath));
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            None,
+            multipath,
+            fast_open,
+        ));
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
@@ -1970,7 +1989,9 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };
     let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-    Ok(ConfiguredProxy::wrap(adapter, upstream, multipath))
+    Ok(ConfiguredProxy::wrap(
+        adapter, upstream, multipath, fast_open,
+    ))
 }
 
 #[cfg(test)]
