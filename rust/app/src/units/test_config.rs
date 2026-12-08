@@ -135,7 +135,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
                 return Some(report_failure(
                     &error.to_string(),
-                    &cfg_path.display().to_string(),
+                    Some(&cfg_path.to_string_lossy()),
                 ));
             }
             Err(_) => return None,
@@ -144,7 +144,17 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     };
 
     let start = Instant::now();
-    let mut validated = parse_and_validate(&config_bytes).ok();
+    let failure_path = (flags.config_string.is_empty() && flags.config_file != "-")
+        .then_some(display_path.as_str());
+    let mut validated = match parse_and_validate(&config_bytes) {
+        Ok(config) => Some(config),
+        Err(error) => {
+            if let Some(message) = error.yaml_syntax_diagnostic() {
+                return Some(report_failure(message, failure_path));
+            }
+            None
+        }
+    };
     if let Some(config) = &mut validated {
         config.raw.geodata_mode |= flags.geodata_mode;
     }
@@ -166,7 +176,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
             config.raw.dns.validate_nameservers()
         };
         if let Err(error) = dns_result {
-            return Some(report_failure(&error, &display_path));
+            return Some(report_failure(&error, failure_path));
         }
     }
     let validated = validated.filter(|config| {
@@ -218,10 +228,14 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
-fn report_failure(error: &str, display_path: &str) -> ExitCode {
+fn report_failure(error: &str, display_path: Option<&str>) -> ExitCode {
     let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     println!("time=\"{now}\" level=error msg={error:?}");
-    println!("configuration file {display_path} test failed");
+    if let Some(display_path) = display_path {
+        println!("configuration file {display_path} test failed");
+    } else {
+        println!("configuration test failed");
+    }
     ExitCode::FAILURE
 }
 fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {

@@ -26,7 +26,7 @@ pub enum ConfigError {
     /// Age decryption failed.
     Decrypt(String),
     /// YAML syntax or schema error.
-    Yaml(String),
+    Yaml(yaml::ReadError),
     /// Semantic rule/adapter/CIDR validation error.
     Validation(String),
 }
@@ -35,12 +35,23 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Decrypt(e) => write!(f, "decrypt config error: {e}"),
-            Self::Yaml(e) | Self::Validation(e) => f.write_str(e),
+            Self::Yaml(e) => e.fmt(f),
+            Self::Validation(e) => f.write_str(e),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
+
+impl ConfigError {
+    /// Returns a syntax diagnostic ready for a reference-compatible entry point.
+    pub fn yaml_syntax_diagnostic(&self) -> Option<&str> {
+        match self {
+            Self::Yaml(yaml::ReadError::Syntax(message)) => Some(message),
+            _ => None,
+        }
+    }
+}
 
 /// Polymorphic string or list-of-strings YAML field (`hosts`, `nameserver-policy`).
 #[derive(Debug, Clone, Deserialize)]

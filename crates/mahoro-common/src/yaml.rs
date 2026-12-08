@@ -8,12 +8,34 @@
 //! - Unknown struct fields silently ignored so top-level anchor holders (`p: &p`) work.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use granit_parser::{Event, Parser};
 use serde::de::DeserializeOwned;
 use serde_saphyr::{DuplicateKeyPolicy, Error, MergeKeyPolicy, Options};
 
 pub use serde_saphyr::to_string;
+
+mod diagnostic;
+
+/// Failure to read YAML from a byte stream.
+#[derive(Debug)]
+pub enum ReadError {
+    /// Syntax error with the reference diagnostic wording and line number.
+    Syntax(String),
+    /// Other decoding or deserialization error.
+    Other(String),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
 
 /// Builds the default mihomo-compatible [`serde_saphyr::Options`].
 #[must_use]
@@ -56,26 +78,31 @@ fn first_document(input: &str) -> Option<&str> {
 }
 
 /// Deserializes YAML bytes encoded as UTF-8 or UTF-16 with a byte order mark.
-pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ReadError> {
     let input = match bytes {
         [0xff, 0xfe, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_le_bytes)?),
         [0xfe, 0xff, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_be_bytes)?),
         _ => Cow::Borrowed(
             std::str::from_utf8(bytes)
-                .map_err(|error| format!("invalid UTF-8 in YAML: {error}"))?,
+                .map_err(|error| ReadError::Other(format!("invalid UTF-8 in YAML: {error}")))?,
         ),
     };
-    from_str(&input).map_err(|error| error.to_string())
+    from_str(&input).map_err(|error| {
+        diagnostic::syntax_error(&input)
+            .map_or_else(|| ReadError::Other(error.to_string()), ReadError::Syntax)
+    })
 }
 
-fn decode_utf16(bytes: &[u8], decode_unit: fn([u8; 2]) -> u16) -> Result<String, String> {
+fn decode_utf16(bytes: &[u8], decode_unit: fn([u8; 2]) -> u16) -> Result<String, ReadError> {
     let (units, remainder) = bytes.as_chunks::<2>();
     if !remainder.is_empty() {
-        return Err("invalid UTF-16 in YAML: incomplete code unit".into());
+        return Err(ReadError::Other(
+            "invalid UTF-16 in YAML: incomplete code unit".into(),
+        ));
     }
     char::decode_utf16(units.iter().copied().map(decode_unit))
         .collect::<Result<String, _>>()
-        .map_err(|error| format!("invalid UTF-16 in YAML: {error}"))
+        .map_err(|error| ReadError::Other(format!("invalid UTF-16 in YAML: {error}")))
 }
 
 #[cfg(test)]
