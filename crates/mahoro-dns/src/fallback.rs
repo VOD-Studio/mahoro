@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use hickory_proto::op::Message;
 use hickory_proto::rr::RData;
-use mahoro_rules::cidr::IpCidrSet;
+use mahoro_rules::cidr::{IpCidrSet, is_lan};
 use mahoro_rules::geodata::router::{DomainMatcher, IpMatcher};
 use mahoro_rules::mmdb::IpReader;
 use mahoro_rules::trie::DomainTrie;
@@ -23,7 +23,7 @@ pub enum GeoIpFilter {
 
 impl GeoIpFilter {
     fn requires_fallback(&self, ip: IpAddr) -> bool {
-        if local_address(ip) {
+        if is_lan(ip) {
             return false;
         }
         match self {
@@ -85,14 +85,4 @@ impl DnsFallback {
         };
         ips.next().is_some_and(accept) && ips.all(accept)
     }
-}
-
-fn local_address(ip: IpAddr) -> bool {
-    ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || match ip {
-            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
-        }
 }

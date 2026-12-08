@@ -364,6 +364,29 @@ pub fn build_geoip_matcher_from_bytes(
     query: &str,
     loader: LoaderKind,
 ) -> Result<Box<dyn IpMatcher>, GeodataError> {
+    build_geoip_matcher(query, |country| match loader {
+        LoaderKind::Standard => load_ip_standard(geoip_bytes, country),
+        LoaderKind::MemConservative => {
+            let mut cursor = Cursor::new(geoip_bytes);
+            let raw = emit_entry_bytes(&mut cursor, country)?;
+            Ok(GeoIp::decode(raw.as_slice())?.cidr)
+        }
+    })
+}
+
+/// Loads a GeoIP matcher using the configured database loader.
+pub fn build_geoip_matcher_from_path(
+    path: &Path,
+    query: &str,
+    loader: LoaderKind,
+) -> Result<Box<dyn IpMatcher>, GeodataError> {
+    build_geoip_matcher(query, |country| load_ip_from_path(path, country, loader))
+}
+
+fn build_geoip_matcher(
+    query: &str,
+    load: impl FnOnce(&str) -> Result<Vec<Cidr>, GeodataError>,
+) -> Result<Box<dyn IpMatcher>, GeodataError> {
     if query.is_empty() {
         return Err(GeodataError::EmptyCode);
     }
@@ -375,16 +398,7 @@ pub fn build_geoip_matcher_from_bytes(
         return Err(GeodataError::EmptyCode);
     }
 
-    let cidrs = match loader {
-        LoaderKind::Standard => load_ip_standard(geoip_bytes, rest)?,
-        LoaderKind::MemConservative => {
-            let mut cursor = Cursor::new(geoip_bytes);
-            let raw = emit_entry_bytes(&mut cursor, rest)?;
-            GeoIp::decode(raw.as_slice())?.cidr
-        }
-    };
-
-    let m = GeoIpMatcher::from_cidrs(&cidrs)?;
+    let m = GeoIpMatcher::from_cidrs(&load(rest)?)?;
     if negated {
         Ok(Box::new(NotIpMatcher(m)))
     } else {

@@ -10,6 +10,18 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+/// Tests Mihomo's LAN pseudo-country for a GeoIP rule or DNS fallback filter.
+pub fn is_lan(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || match ip {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        }
+}
+
 /// Error returned by [`IpCidrSet`] parsing or binary serialization/deserialization.
 #[derive(Debug)]
 pub enum CidrError {

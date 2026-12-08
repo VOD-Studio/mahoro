@@ -44,7 +44,8 @@
 ## Geo 数据选路
 
 - `GEOSITE` 已接入真实流量选路，覆盖顶层规则、逻辑规则和 `sub-rules`。启动和 `-t` 会补齐所需数据库。控制面报告列表记录数，无法加载列表的配置热重载保留当前路由及禁用状态。[GeoSite 选路实机对照](app-cases/geosite-routing-parity.py) 验证了 `succinct` 和 `mph` 两种匹配器。
-- GEOIP 和 ASN 的路由数据库接线、仅由动态 classical provider 引入列表时的下载，以及 Geo 数据更新路由仍待覆盖。
+- [GeoIP 选路实机对照](app-cases/geoip-routing-parity.py) 验证 `GEOIP` 和 `SRC-GEOIP` 使用 `GeoIP.dat` 或 MMDB，覆盖数据下载、源地址匹配、`no-resolve`、反向 CIDR 匹配、热重载及控制面的记录数。伪国家 `lan` 和 DNS 回退共用地址分类。
+- ASN 的路由数据库接线、仅由动态 classical provider 引入列表时的下载，以及 Geo 数据更新路由仍待覆盖。
 
 ## VMess UDP
 

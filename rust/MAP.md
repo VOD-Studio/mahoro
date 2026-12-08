@@ -81,7 +81,7 @@
 | 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | done (streaming seek varint decoder) |
 | 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | done (standard protobuf loader) |
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | done (BundleMRS.7z lookup, archive entries, cache materialization and file/HTTP provider parity) |
-| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite routing verified, GeoIP and ASN runtime databases pending) |
+| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite and GeoIP routing verified, ASN runtime database pending) |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
 | 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | in_progress (inline/file/HTTP runtime, bundle resources, RULE-SET routing and controller verified; MRS frame parity pending) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |

@@ -24,6 +24,7 @@ use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use mahoro_tls::{ca::build_root_store, client::TlsClientOptions};
 
 use crate::config::{RawConfig, RawDns, StringOrVec};
+use crate::geo_rules::GeoRuleLists;
 use crate::resource::ResourceFile;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::rule_provider::{RuleProvider, RuleProviders};
@@ -99,7 +100,7 @@ fn policy_selector(key: &str) -> (PolicySelector, &str) {
     }
 }
 
-fn required_geodata(raw: &RawConfig, routing_geosite: bool) -> impl Iterator<Item = Geodata> {
+fn required_geodata(raw: &RawConfig, routing: &GeoRuleLists<'_>) -> impl Iterator<Item = Geodata> {
     let filters = &raw.dns.fallback_filter;
     let has_fallback = !raw.dns.fallback.is_empty();
     let has_geosite_policy = raw
@@ -120,13 +121,14 @@ fn required_geodata(raw: &RawConfig, routing_geosite: bool) -> impl Iterator<Ite
                     || action.eq_ignore_ascii_case("fake-ip"))
         });
     [
-        (has_fallback && filters.geoip && !filters.geoip_code.eq_ignore_ascii_case("lan"))
-            .then_some(if raw.geodata_mode {
-                Geodata::GeoIp
-            } else {
-                Geodata::Mmdb
-            }),
-        (routing_geosite
+        (!routing.countries.is_empty()
+            || (has_fallback && filters.geoip && !filters.geoip_code.eq_ignore_ascii_case("lan")))
+        .then_some(if raw.geodata_mode {
+            Geodata::GeoIp
+        } else {
+            Geodata::Mmdb
+        }),
+        (!routing.sites.is_empty()
             || has_geosite_policy
             || has_fakeip_geosite
             || (has_fallback && !filters.geosite.is_empty()))
@@ -136,19 +138,19 @@ fn required_geodata(raw: &RawConfig, routing_geosite: bool) -> impl Iterator<Ite
     .flatten()
 }
 
-pub(crate) fn needs_geodata(raw: &RawConfig, routing_geosite: bool) -> bool {
-    required_geodata(raw, routing_geosite).next().is_some()
+pub(crate) fn needs_geodata(raw: &RawConfig, routing: &GeoRuleLists<'_>) -> bool {
+    required_geodata(raw, routing).next().is_some()
 }
 
 pub(crate) async fn prepare_geodata(
     raw: &RawConfig,
     home: &Path,
-    routing_geosite: bool,
+    routing: &GeoRuleLists<'_>,
 ) -> Result<(), String> {
     let loader = LoaderKind::parse(&raw.geodata_loader);
     let matcher = SiteMatcherKind::parse(&raw.geosite_matcher);
     let settings = HttpSettings::from(raw);
-    for kind in required_geodata(raw, routing_geosite) {
+    for kind in required_geodata(raw, routing) {
         let path = kind.path(home);
         let existing = path.clone();
         let available = tokio::task::spawn_blocking(move || kind.available(&existing, loader))

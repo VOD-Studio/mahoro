@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
-use crate::geosite::{self, GeoSiteRules};
+use crate::geo_rules::{GeoIpRules, GeoRuleLists, GeoSiteRules};
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
@@ -84,6 +84,7 @@ pub struct Tunnel {
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     geosite_rules: Option<GeoSiteRules>,
+    geoip_rules: Option<GeoIpRules>,
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
@@ -128,6 +129,7 @@ impl Tunnel {
             sniffer_enabled: AtomicBool::new(false),
             rules: RwLock::new(Vec::new()),
             geosite_rules: None,
+            geoip_rules: None,
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
@@ -192,10 +194,7 @@ impl Tunnel {
     /// Checks whether configured rules or DNS filters need external geodata.
     #[must_use]
     pub fn needs_geodata(config: &ValidatedConfig) -> bool {
-        crate::dns_config::needs_geodata(
-            &config.raw,
-            !geosite::lists(config.all_rules()).is_empty(),
-        )
+        crate::dns_config::needs_geodata(&config.raw, &GeoRuleLists::from_rules(config.all_rules()))
     }
 
     /// Prepares geodata before activating the configured tunnel.
@@ -203,7 +202,7 @@ impl Tunnel {
         crate::dns_config::prepare_geodata(
             &config.raw,
             home,
-            !geosite::lists(config.all_rules()).is_empty(),
+            &GeoRuleLists::from_rules(config.all_rules()),
         )
         .await
     }
@@ -218,11 +217,14 @@ impl Tunnel {
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
         let sites = GeoSiteRules::new(raw, home);
-        sites.preload(geosite::lists(
+        let ips = GeoIpRules::new(raw, home);
+        let geo = GeoRuleLists::from_rules(
             rules
                 .iter()
                 .chain(sub_rules.into_iter().flat_map(|map| map.values().flatten())),
-        ))?;
+        );
+        sites.preload(&geo.sites)?;
+        ips.preload(&geo.countries)?;
         let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
 
         // Build DNS resolver from RawConfig
@@ -351,6 +353,7 @@ impl Tunnel {
         let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel.geosite_rules = Some(sites);
+        tunnel.geoip_rules = Some(ips);
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.rule_providers = rule_providers;
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
@@ -738,6 +741,11 @@ impl Tunnel {
                         .as_ref()
                         .map_or(0, |sites| sites.count(rw.payload()))
                         as i64,
+                    RuleType::GeoIp | RuleType::SrcGeoIp => {
+                        self.geoip_rules
+                            .as_ref()
+                            .map_or(0, |ips| ips.count(rw.payload())) as i64
+                    }
                     _ => -1,
                 },
                 hit_at: rule_time(rw.hit_at()),
@@ -915,6 +923,11 @@ impl Tunnel {
                 self.geosite_rules
                     .as_ref()
                     .is_some_and(|geo| geo.matches(site, domain))
+            }),
+            match_geoip: Some(&|country, metadata, source| {
+                self.geoip_rules
+                    .as_ref()
+                    .is_some_and(|geo| geo.matches(country, metadata, source))
             }),
             ..Default::default()
         };

@@ -4,7 +4,7 @@ pub mod cache;
 pub mod config;
 mod dial_proxy;
 mod dns_config;
-mod geosite;
+mod geo_rules;
 pub mod proxy_provider;
 mod resource;
 pub mod rule_provider;

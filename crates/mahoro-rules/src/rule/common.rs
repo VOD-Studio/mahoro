@@ -10,7 +10,7 @@ use fancy_regex::Regex as FancyRegex;
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 
-use crate::cidr::{IpPrefix, IpRange};
+use crate::cidr::{IpPrefix, IpRange, is_lan};
 use crate::rule::{Rule, RuleError, RuleMatchHelper};
 use crate::wildcard;
 
@@ -483,6 +483,20 @@ impl Rule for GeoIpRule {
             && let Some(resolve) = helper.resolve_ip.as_deref_mut()
         {
             resolve(metadata);
+        }
+        if self.country == "lan" {
+            let address = if self.is_source_ip {
+                metadata.src_ip
+            } else {
+                metadata.dst_ip
+            };
+            return (address.is_some_and(is_lan), self.adapter.clone());
+        }
+        if let Some(matches) = helper.match_geoip {
+            return (
+                matches(&self.country, metadata, self.is_source_ip),
+                self.adapter.clone(),
+            );
         }
         let codes = if self.is_source_ip {
             metadata.src_geo_ip.as_deref()
