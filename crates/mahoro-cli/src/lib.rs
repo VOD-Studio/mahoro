@@ -12,6 +12,7 @@ mod flags;
 mod tls_ech;
 mod tls_files;
 
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,6 +40,11 @@ use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> ExitCode {
+    if let Some((command, rest)) = args.split_first()
+        && command == "convert-ruleset"
+    {
+        return run_convert_ruleset(rest);
+    }
     match run_command(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, error)) => {
@@ -48,6 +54,49 @@ pub fn run(args: &[String]) -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+/// Runs the offline rule converter with the original argument and diagnostic conventions.
+pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    use mahoro_rules::{
+        cidr::CidrError,
+        mrs::{MrsError, RuleWarning},
+        trie::DomainError,
+    };
+
+    let result = mahoro_rules::mrs::run_cli_with_warnings(args, |line| {
+        let warning = match line {
+            RuleWarning::Domain { rule, reason } => format!(
+                "skip invalid domain from rule provider: invalid domain {}: {reason}",
+                mahoro_core::config::quote_diagnostic(rule)
+            ),
+            RuleWarning::IpCidr(rule) => format!("invalid Ipcidr:[{rule}]"),
+            RuleWarning::Classical { rule, kind } => format!(
+                "parse classical rule [{rule}] error: unsupported rule type on classical rule-set: {kind}"
+            ),
+        };
+        log_line("warning", &warning);
+    });
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    // The original prints these diagnostics from a Go panic.
+    let diagnostic = match error {
+        MrsError::InvalidBehavior(behavior) => format!("unsupported behavior type: {behavior}"),
+        MrsError::InvalidFormat(_) if args.get(1).is_some_and(|value| value.as_ref() == "mrs") => {
+            "invalid format".to_owned()
+        }
+        MrsError::InvalidFormat(format) => format!("unsupported format type: {format}"),
+        MrsError::BehaviorMismatch { .. } => "invalid behavior".to_owned(),
+        MrsError::Domain(DomainError::InvalidVersion(_))
+        | MrsError::Cidr(CidrError::InvalidVersion(_)) => "version is invalid".to_owned(),
+        MrsError::InvalidLength(_)
+        | MrsError::Domain(DomainError::InvalidLength(_))
+        | MrsError::Cidr(CidrError::InvalidLength(_)) => "length is invalid".to_owned(),
+        error => error.to_string(),
+    };
+    eprintln!("panic: {diagnostic}");
+    ExitCode::from(2)
 }
 
 fn run_command(args: &[String]) -> Result<(), (u8, String)> {
@@ -62,9 +111,6 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
                     }
                     Err(err) => Err((2, err.to_string())),
                 };
-            }
-            "convert-ruleset" => {
-                return mahoro_rules::mrs::run_cli(args).map_err(|error| (2, error.to_string()));
             }
             _ => {}
         }

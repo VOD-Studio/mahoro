@@ -31,16 +31,20 @@ CASES = (
 )
 
 
-def convert(binary, behavior, form, source, target, *, expect_native=False):
-    log = target.with_suffix(".fallback")
-    env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(log)} if expect_native else None
+def run_conversion(binary, args, log, *, stdin=None):
     result = subprocess.run(
-        [binary, "convert-ruleset", behavior, form, source, target],
-        capture_output=True, timeout=6, env=env,
+        [binary, "convert-ruleset", *args],
+        input=stdin,
+        capture_output=True,
+        timeout=6,
+        env={**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(log)},
     )
-    if expect_native and log.exists():
-        assert not log.read_bytes(), (binary, source, log.read_text())
+    assert not log.exists() or not log.read_bytes(), (binary, args, log.read_bytes())
     return result
+
+
+def convert(binary, behavior, form, source, target):
+    return run_conversion(binary, [behavior, form, source, target], target.with_suffix(".fallback"))
 
 
 def decode(path):
@@ -83,7 +87,7 @@ def compare_frame_boundaries(root, binaries):
         frames = []
         for i, binary in enumerate(binaries):
             target = root / f"stream-{i}.mrs"
-            result = convert(binary, behavior, "text", source, target, expect_native=True)
+            result = convert(binary, behavior, "text", source, target)
             assert result.returncode == 0, (binary, result.stderr)
             frames.append((target.read_bytes(), decode(target), frame_envelope(target)))
         assert len(frames) < 2 or frames[0] == frames[1], (behavior, source.stat().st_size)
@@ -154,7 +158,7 @@ def compare_frame_reader(root, binaries, go_mrs):
         source.write_bytes(compressed)
         for j, binary in enumerate(binaries):
             target = root / f"decode-{i}-{j}.txt"
-            result = convert(binary, "domain", "mrs", source, target, expect_native=True)
+            result = convert(binary, "domain", "mrs", source, target)
             if diagnostic is None:
                 assert result.returncode == 0, (binary, i, result.stderr)
                 assert sorted(target.read_bytes().splitlines()) == sorted(rule_text.splitlines()), (
@@ -162,6 +166,89 @@ def compare_frame_reader(root, binaries, go_mrs):
                 )
             else:
                 assert_rejected(result, target, diagnostic, binary)
+    return len(cases)
+
+
+def compare_command(root, binaries, go_mrs):
+    source = root / "warnings.txt"
+    source.write_text("example.test.\ninvalid/domain\nok.test\n")
+    cidrs = root / "cidrs.txt"
+    cidrs.write_text("invalid\n192.0.2.3/33\n192.0.2.1/32\n")
+    yaml = root / "default.yaml"
+    yaml.write_text("payload:\n  - ' leading-space.test'\n  - example.test\n")
+    classical = root / "classical.txt"
+    classical.write_text("MATCH,DIRECT\nRULE-SET,example,REJECT\nDOMAIN,example.test\n")
+    forbidden = root / "classical-forbidden.txt"
+    forbidden.write_text("MATCH,DIRECT\nRULE-SET,example,REJECT\nSUB-RULE,(NETWORK,tcp),sub\n")
+    empty = root / "empty.txt"
+    empty.touch()
+    missing = root / "missing.txt"
+    target = root / "command-target"
+    original_target = b"keep existing target"
+    usage = "Usage: convert-ruleset <behavior> <format> <source file> <target file>"
+    bad_version = root / "wrong-version.mrs"
+    raw = decode(go_mrs)
+    bad_version.write_bytes(subprocess.check_output(["zstd", "-qc"], input=raw[:21] + b"\0" + raw[22:]))
+    bad_length = root / "wrong-length.mrs"
+    bad_length.write_bytes(subprocess.check_output(
+        ["zstd", "-qc"], input=raw[:13] + struct.pack(">q", -1) + raw[21:],
+    ))
+    cases = [
+        ([], usage, original_target, None),
+        (["domain", "text", source], usage, original_target, None),
+        (["--", "domain", "text", source, target], "unsupported behavior type: --", original_target, None),
+        (["DOMAIN", "text", source, target], "unsupported behavior type: DOMAIN", original_target, None),
+        (["domain", "--", source, target], "unsupported format type: --", original_target, None),
+        (["domain", "json", source, target], "unsupported format type: json", original_target, None),
+        (["domain", "", yaml, target], None, None, None),
+        (["domain", "text", missing, target], f"open {missing}: no such file or directory", original_target, None),
+        (["domain", "text", root, target], f"read {root}: is a directory", original_target, None),
+        (["domain", "text", source, root], f"open {root}: is a directory", original_target, None),
+        (["domain", "text", source, missing / "child"], f"open {missing / 'child'}: no such file or directory", original_target, None),
+        (["domain", "text", empty, target], "empty rule", b"", None),
+        (["domain", "yaml", empty, target], "empty rule", b"", None),
+        (["domain", "mrs", empty, target], "EOF", b"", None),
+        (["classical", "text", classical, target], "runtime error: invalid memory address or nil pointer dereference", b"", None),
+        (["classical", "text", forbidden, target], "empty rule", b"", None),
+        (["classical", "text", empty, target], "empty rule", b"", None),
+        (["classical", "mrs", go_mrs, target], "invalid format", b"", None),
+        (["ipcidr", "mrs", go_mrs, target], "invalid behavior", b"", None),
+        (["domain", "mrs", bad_version, target], "version is invalid", b"", None),
+        (["domain", "mrs", bad_length, target], "length is invalid", b"", None),
+        (["domain", "text", source, target, "--ignored"], None, None, None),
+        (["ipcidr", "text", cidrs, target], None, None, None),
+    ]
+    if os.name == "posix":
+        non_utf = os.fsencode(root) + b"/rules-\xff.txt"
+        with open(non_utf, "wb") as rules:
+            rules.write(b"example.test\n")
+        non_utf_target = os.fsencode(root) + b"/converted-\xfe.mrs"
+        cases.append((["domain", "text", non_utf, target], None, None, None))
+        cases.append((["domain", "text", non_utf, non_utf_target], None, None, None))
+    if Path("/dev/stdin").exists():
+        cases.append((["domain", "text", "/dev/stdin", target], None, None, b"example.test\n"))
+    if Path("/dev/full").exists():
+        cases.append((["domain", "text", source, "/dev/full"], "write /dev/full: no space left on device", original_target, None))
+        cases.append((["domain", "mrs", go_mrs, "/dev/full"], None, original_target, None))
+
+    for i, (args, diagnostic, expected_target, stdin) in enumerate(cases):
+        actual = []
+        for j, binary in enumerate(binaries):
+            output_path = args[3] if len(args) > 3 and isinstance(args[3], bytes) else target
+            with open(output_path, "wb") as output:
+                output.write(original_target)
+            result = run_conversion(binary, args, root / f"cli-{i}-{j}.fallback", stdin=stdin)
+            stderr = result.stderr.splitlines()[:1]
+            expected_stderr = [f"panic: {diagnostic}".encode()] if diagnostic is not None else []
+            assert stderr == expected_stderr, (binary, args, stderr, expected_stderr)
+            assert result.returncode == (0 if diagnostic is None else 2), (binary, args, result.returncode)
+            warnings = [line.split(b" level=", 1)[-1] for line in result.stdout.splitlines()]
+            with open(output_path, "rb") as output:
+                data = output.read()
+            if expected_target is not None:
+                assert data == expected_target, (binary, args, data)
+            actual.append((warnings, data))
+        assert all(value == actual[0] for value in actual), (args, actual)
     return len(cases)
 
 
@@ -179,13 +266,13 @@ def main():
             results = []
             for index, binary in enumerate(binaries):
                 target = root / f"{i}-{index}.mrs"
-                result = convert(binary, behavior, form, source, target, expect_native=verdict is True)
+                result = convert(binary, behavior, form, source, target)
                 if verdict is not True:
                     assert_rejected(result, target, verdict, binary)
                     continue
                 assert result.returncode == 0, (binary, i, text, result.stderr)
                 exported = root / f"{i}-{index}.txt"
-                result = convert(binary, behavior, "mrs", target, exported, expect_native=True)
+                result = convert(binary, behavior, "mrs", target, exported)
                 assert result.returncode == 0, (binary, i, result.stderr)
                 results.append((target.read_bytes(), decode(target), exported.read_bytes()))
             if len(results) == 2:
@@ -202,10 +289,12 @@ def main():
             assert_rejected(result, target, "empty rule", binary)
         frames = compare_frame_boundaries(root, binaries)
         decode_cases = compare_frame_reader(root, binaries, root / "0-0.mrs")
+        cli_cases = compare_command(root, binaries, root / "0-0.mrs")
     total = len(CASES) + 1
     print(f"MRS single-block encoding, rule payload and export parity {total}/{total}")
     print(f"MRS frame, compressed blocks, and checksum parity {frames}/{frames}")
     print(f"MRS decoder parity {decode_cases}/{decode_cases}")
+    print(f"MRS CLI argument, diagnostic, and filesystem parity {cli_cases}/{cli_cases}")
 
 
 if __name__ == "__main__":

@@ -22,10 +22,5 @@ pub fn command() -> Command {
         .args_conflicts_with_subcommands(true)
         .arg(rest())
         .subcommand(Command::new("age").disable_help_flag(true).arg(rest()))
-        .subcommand(
-            Command::new("convert-ruleset")
-                .disable_help_flag(true)
-                .arg(rest()),
-        )
         .subcommand(Command::new("generate").disable_help_flag(true).arg(rest()))
 }

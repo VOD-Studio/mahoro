@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **51 / 187**。代理组和固定目标隧道单元已完成，规则 provider 已接入 `BundleMRS.7z`，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **52 / 187**。代理组和固定目标隧道单元已完成，规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -120,6 +120,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。
 - [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。实机覆盖 LZMA2 和 Zstandard 两种归档。7z 的 Zstandard 解压与 MRS 共用 Rust 解码器，独立二进制和 Front Door 的依赖中均已移除 libzstd。
 - Domain 与 IPCIDR 的文本、YAML 规则均由 Rust 流式编码为 MRS，Front Door 的正常转换走同一实现。与 mihomo 逐字节对照通过单块转换和导出 **17/17**、完整帧及分块边界 **11/11**。另有 **211/211** 组压缩载荷通过，包括跨块匹配、历史窗口淘汰、FSE 表复用和 Huffman 表复用。MRS 解码改用纯 Rust 的 `ruzstd`。解码实机 **22/22**，涵盖历史文件、串接帧、可跳过帧、256 MiB 声明窗口、校验和、截断与未知字典。另有 50 组由不同压缩级别和分帧方式生成的 Domain 与 IPCIDR 文件通过导出对照。[MRS 转换实机对照](app-cases/mrs-wire-parity.py)
+- `convert-ruleset` CLI 对照 **28/28**，独立二进制与 Front Door 共用 Rust 入口，参数与文件路径保留原始 OS 值。用例校验退出码、首行诊断、规则警告、目标文件保留或截断、非 UTF-8 路径和流式输入。Front Door 在这些用例中零回退，仍可通过 `RUST_ANYTHING_UNIT_CONVERT_RULESET=original` 显式切换到参考程序。
 
 复现实机对照
 
@@ -233,7 +234,7 @@ python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mih
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。Front Door 仍将部分规则转换错误交给 mihomo。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

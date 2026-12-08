@@ -6,9 +6,12 @@
 mod frame;
 mod zstd_block;
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 use mahoro_zstd::Decoder;
 use serde::Deserialize;
@@ -68,7 +71,7 @@ impl RuleFormat {
     /// Parses a format string (`yaml`, `text`, `mrs`).
     pub fn parse(s: &str) -> Result<Self, MrsError> {
         match s {
-            "yaml" => Ok(Self::Yaml),
+            "" | "yaml" => Ok(Self::Yaml),
             "text" => Ok(Self::Text),
             "mrs" => Ok(Self::Mrs),
             other => Err(MrsError::InvalidFormat(other.to_owned())),
@@ -87,6 +90,8 @@ pub enum MrsError {
     NoPayload,
     /// Ruleset has zero valid rules.
     EmptyRule,
+    /// The MRS header ended before the next field began.
+    EndOfFile,
     /// Invalid MRS magic header.
     InvalidMagic,
     /// MRS behavior byte did not match expected behavior.
@@ -101,6 +106,14 @@ pub enum MrsError {
     Usage(&'static str),
     /// Underlying I/O or Zstd error.
     Io(io::Error),
+    /// File operation error from rule conversion.
+    File {
+        operation: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// The reference's offline classical rule parser callback is unavailable.
+    ClassicalConversion,
 }
 
 impl fmt::Display for MrsError {
@@ -110,6 +123,7 @@ impl fmt::Display for MrsError {
             Self::InvalidFormat(s) => write!(f, "invalid format: {s}"),
             Self::NoPayload => f.write_str("file must have a `payload` field"),
             Self::EmptyRule => f.write_str("empty rule"),
+            Self::EndOfFile => f.write_str("EOF"),
             Self::InvalidMagic => f.write_str("invalid MrsMagic bytes"),
             Self::BehaviorMismatch { expected, actual } => {
                 write!(f, "invalid behavior: expected {expected}, got {actual}")
@@ -126,6 +140,26 @@ impl fmt::Display for MrsError {
             Self::Cidr(e) => write!(f, "{e}"),
             Self::Usage(msg) => f.write_str(msg),
             Self::Io(e) => write!(f, "{e}"),
+            Self::File {
+                operation,
+                path,
+                source,
+            } => {
+                let message = source.to_string();
+                let message = if source.raw_os_error().is_some() {
+                    message
+                        .rsplit_once(" (os error ")
+                        .map_or(message.as_str(), |(reason, _)| reason)
+                } else {
+                    &message
+                };
+                #[cfg(unix)]
+                let message = message.to_ascii_lowercase();
+                write!(f, "{operation} {}: {message}", path.display())
+            }
+            Self::ClassicalConversion => {
+                f.write_str("runtime error: invalid memory address or nil pointer dereference")
+            }
         }
     }
 }
@@ -136,6 +170,7 @@ impl std::error::Error for MrsError {
             Self::Domain(e) => Some(e),
             Self::Cidr(e) => Some(e),
             Self::Io(e) => Some(e),
+            Self::File { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -224,16 +259,35 @@ impl MrsRuleset {
         lines: impl IntoIterator<Item = &'a str>,
         behavior: RuleBehavior,
     ) -> Result<Self, MrsError> {
+        Self::from_lines_with_warnings(lines, behavior, &mut |_| {})
+    }
+
+    fn from_lines_with_warnings<'a>(
+        lines: impl IntoIterator<Item = &'a str>,
+        behavior: RuleBehavior,
+        warn: &mut dyn FnMut(RuleWarning<'_>),
+    ) -> Result<Self, MrsError> {
         match behavior {
             RuleBehavior::Domain => {
                 let mut builder = DomainSetBuilder::new();
                 let mut count = 0usize;
                 for rule in lines {
                     if rule.contains('/') {
+                        warn(RuleWarning::Domain {
+                            rule,
+                            reason: "slash is not allowed",
+                        });
                         continue;
                     }
-                    if builder.insert(rule).is_ok() {
-                        count += 1;
+                    match builder.insert(rule) {
+                        Ok(()) => count += 1,
+                        Err(DomainError::InvalidDomain { reason, .. }) => {
+                            warn(RuleWarning::Domain {
+                                rule,
+                                reason: &reason,
+                            });
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 if count == 0 {
@@ -248,6 +302,8 @@ impl MrsRuleset {
                 for rule in lines {
                     if set.add_ip_cidr_str(rule).is_ok() {
                         count += 1;
+                    } else {
+                        warn(RuleWarning::IpCidr(rule));
                     }
                 }
                 if count == 0 {
@@ -270,32 +326,24 @@ impl MrsRuleset {
 
         let mut decoder = Decoder::for_mrs(buf);
 
-        let mut magic = [0u8; 4];
-        decoder.read_exact(&mut magic)?;
-        if magic != MRS_MAGIC {
+        if read_header_field(&mut decoder)? != MRS_MAGIC {
             return Err(MrsError::InvalidMagic);
         }
 
-        let mut behavior_byte = [0u8; 1];
-        decoder.read_exact(&mut behavior_byte)?;
-        if behavior_byte[0] != expected_behavior.wire_byte() {
+        let [actual] = read_header_field(&mut decoder)?;
+        if actual != expected_behavior.wire_byte() {
             return Err(MrsError::BehaviorMismatch {
                 expected: expected_behavior.wire_byte(),
-                actual: behavior_byte[0],
+                actual,
             });
         }
 
-        let mut count_buf = [0u8; 8];
-        decoder.read_exact(&mut count_buf)?;
-        let count_i64 = i64::from_be_bytes(count_buf);
+        let count_i64 = i64::from_be_bytes(read_header_field(&mut decoder)?);
         if count_i64 < 0 {
             return Err(MrsError::InvalidLength(count_i64));
         }
         let count = usize::try_from(count_i64).map_err(|_| MrsError::InvalidLength(count_i64))?;
-
-        let mut extra_buf = [0u8; 8];
-        decoder.read_exact(&mut extra_buf)?;
-        let extra_len = i64::from_be_bytes(extra_buf);
+        let extra_len = i64::from_be_bytes(read_header_field(&mut decoder)?);
         if extra_len < 0 {
             return Err(MrsError::InvalidLength(extra_len));
         }
@@ -390,6 +438,15 @@ impl MrsRuleset {
     }
 }
 
+fn read_header_field<const N: usize>(reader: &mut impl Read) -> Result<[u8; N], MrsError> {
+    let mut field = [0; N];
+    if reader.read(&mut field[..1])? == 0 {
+        return Err(MrsError::EndOfFile);
+    }
+    reader.read_exact(&mut field[1..])?;
+    Ok(field)
+}
+
 /// Converts a ruleset buffer (`text`/`yaml` → `.mrs`, or `mrs` → compacted text) matching
 /// `rules/provider.ConvertToMrs`.
 pub fn convert_to_mrs<W: Write>(
@@ -409,48 +466,98 @@ pub fn convert_to_mrs<W: Write>(
     }
 }
 
-/// Executes the `convert-ruleset <behavior> <format> <source> <target>` CLI subcommand.
+/// A rejected line encountered while compiling a ruleset.
+pub enum RuleWarning<'a> {
+    Domain { rule: &'a str, reason: &'a str },
+    IpCidr(&'a str),
+    Classical { rule: &'a str, kind: &'a str },
+}
+
+/// Executes `convert-ruleset` for callers that only need its result.
 pub fn run_cli(args: &[String]) -> Result<(), MrsError> {
-    if args.len() < 4 {
+    run_cli_with_warnings(args, |_| {})
+}
+
+/// Executes `convert-ruleset`, preserving OS paths and reporting rejected rule lines.
+pub fn run_cli_with_warnings(
+    args: &[impl AsRef<OsStr>],
+    mut warn: impl FnMut(RuleWarning<'_>),
+) -> Result<(), MrsError> {
+    let [behavior, format, source, target, ..] = args else {
         return Err(MrsError::Usage(
             "Usage: convert-ruleset <behavior> <format> <source file> <target file>",
         ));
+    };
+    let behavior = RuleBehavior::parse(&behavior.as_ref().to_string_lossy())?;
+    let format = RuleFormat::parse(&format.as_ref().to_string_lossy())?;
+    let source = Path::new(source.as_ref());
+    let target = Path::new(target.as_ref());
+
+    let mut input = File::open(source).map_err(|error| file_error("open", source, error))?;
+    let mut bytes = Vec::new();
+    input
+        .read_to_end(&mut bytes)
+        .map_err(|error| file_error("read", source, error))?;
+    let mut output = create_target(target).map_err(|error| file_error("open", target, error))?;
+
+    let ruleset = if format == RuleFormat::Mrs {
+        MrsRuleset::decode_mrs(&bytes, behavior)?
+    } else {
+        let lines = parse_rule_lines(&bytes, format)?;
+        if behavior == RuleBehavior::Classical {
+            return reject_classical_conversion(lines, warn);
+        }
+        MrsRuleset::from_lines_with_warnings(lines.iter().map(String::as_str), behavior, &mut warn)?
+    };
+    if ruleset.count() == 0 {
+        return Err(MrsError::EmptyRule);
     }
-    let behavior = RuleBehavior::parse(&args[0])?;
-    let format = RuleFormat::parse(&args[1])?;
-    let source = std::fs::read(&args[2])?;
-    let mut target = create_target(&args[3])?;
-    convert_to_mrs(&source, behavior, format, &mut target)?;
-    target.flush()?;
+
+    if format == RuleFormat::Mrs {
+        // The reference stops exporting on the first failed line write and
+        // returns success from its conversion callback.
+        let _ = ruleset.dump_text(&mut output);
+    } else {
+        ruleset
+            .encode_mrs(&mut output)
+            .map_err(|error| match error {
+                MrsError::Io(error)
+                | MrsError::Domain(DomainError::Io(error))
+                | MrsError::Cidr(CidrError::Io(error)) => file_error("write", target, error),
+                error => error,
+            })?;
+    }
     Ok(())
 }
 
-/// Encodes a ruleset natively when its source parses successfully.
-/// Returns `None` before opening the target if the caller should use mihomo
-/// to preserve its source and parsing diagnostics.
-pub fn try_run_encoding(args: &[String]) -> Option<Result<(), MrsError>> {
-    let [behavior, format, source, target, ..] = args else {
-        return None;
-    };
-    let behavior = RuleBehavior::parse(behavior).ok()?;
-    let format = RuleFormat::parse(format).ok()?;
-    if format == RuleFormat::Mrs || !std::fs::metadata(source).ok()?.is_file() {
-        return None;
+fn reject_classical_conversion(
+    lines: Vec<String>,
+    mut warn: impl FnMut(RuleWarning<'_>),
+) -> Result<(), MrsError> {
+    // The reference supplies no parser callback for offline conversion.
+    // These types are rejected before it reaches the callback.
+    for rule in lines {
+        let (kind, _, _, _) = crate::rule::parser::parse_rule_payload(&rule, false);
+        if !matches!(kind.as_str(), "MATCH" | "RULE-SET" | "SUB-RULE") {
+            return Err(MrsError::ClassicalConversion);
+        }
+        warn(RuleWarning::Classical {
+            rule: &rule,
+            kind: &kind,
+        });
     }
-    let source = std::fs::read(source).ok()?;
-    let ruleset = MrsRuleset::parse(&source, behavior, format).ok()?;
-    if ruleset.count() == 0 {
-        return None;
-    }
-    Some((|| {
-        let mut output = create_target(target)?;
-        ruleset.encode_mrs(&mut output)?;
-        output.flush()?;
-        Ok(())
-    })())
+    Err(MrsError::EmptyRule)
 }
 
-fn create_target(path: &str) -> io::Result<std::fs::File> {
+fn file_error(operation: &'static str, path: &Path, source: io::Error) -> MrsError {
+    MrsError::File {
+        operation,
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn create_target(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
