@@ -37,6 +37,7 @@ use tokio::sync::Notify;
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
+use crate::dns_config::{Geodata, required_geodata};
 use crate::geo_rules::{AsnRules, GeoIpRules, GeoRuleLists, GeoSiteRules};
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
@@ -83,9 +84,10 @@ pub struct Tunnel {
     mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
-    geosite_rules: Option<GeoSiteRules>,
-    geoip_rules: Option<GeoIpRules>,
+    geosite_rules: Option<Arc<GeoSiteRules>>,
+    geoip_rules: Option<Arc<GeoIpRules>>,
     asn_rules: Option<AsnRules>,
+    geodata_usage: AtomicU8,
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
@@ -132,6 +134,7 @@ impl Tunnel {
             geosite_rules: None,
             geoip_rules: None,
             asn_rules: None,
+            geodata_usage: AtomicU8::new(0),
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
@@ -218,8 +221,8 @@ impl Tunnel {
         home: &Path,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
-        let sites = GeoSiteRules::new(raw, home);
-        let ips = GeoIpRules::new(raw, home);
+        let sites = Arc::new(GeoSiteRules::new(raw, home));
+        let ips = Arc::new(GeoIpRules::new(raw, home));
         let asns = AsnRules::new(home);
         let geo = GeoRuleLists::from_rules(
             rules
@@ -291,7 +294,7 @@ impl Tunnel {
             .then(|| fakeip_pool(&raw.dns.fake_ip_range6, true))
             .transpose()
             .map_err(|error| error.to_string())?;
-        let fallback = crate::dns_config::fallback(raw, home)?;
+        let fallback = crate::dns_config::fallback(raw, &sites, &ips)?;
         let fallback = if raw.dns.enable {
             Arc::new(fallback)
         } else {
@@ -308,8 +311,7 @@ impl Tunnel {
             false,
         )?;
         let proxy_policy = crate::dns_config::nameserver_policy(
-            raw,
-            home,
+            &sites,
             &rule_providers,
             &raw.dns.proxy_server_nameserver_policy,
             "dns.proxy-server-nameserver-policy",
@@ -328,8 +330,7 @@ impl Tunnel {
             fallback,
             default_nameservers,
             policy: Arc::new(crate::dns_config::nameserver_policy(
-                raw,
-                home,
+                &sites,
                 &rule_providers,
                 &raw.dns.nameserver_policy,
                 "dns.nameserver-policy",
@@ -339,7 +340,7 @@ impl Tunnel {
             use_hosts: raw.dns.use_hosts,
             fakeip_v4,
             fakeip_v6,
-            fakeip_filter: crate::dns_config::fakeip_filter(raw, home, &rule_providers)?,
+            fakeip_filter: crate::dns_config::fakeip_filter(raw, &sites, &rule_providers)?,
             fakeip_ttl: raw.dns.fake_ip_ttl,
             cache_max_size: raw.dns.cache_max_size,
             cache_algorithm: match raw.dns.cache_algorithm.as_str() {
@@ -361,6 +362,11 @@ impl Tunnel {
         tunnel.geosite_rules = Some(sites);
         tunnel.geoip_rules = Some(ips);
         tunnel.asn_rules = Some(asns);
+        for kind in required_geodata(raw, &geo) {
+            tunnel
+                .geodata_usage
+                .fetch_or(kind.usage_flag(), Ordering::Relaxed);
+        }
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.rule_providers = rule_providers;
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
@@ -426,6 +432,66 @@ impl Tunnel {
                 .set_upstream_router(Arc::new(DnsRoute(Arc::downgrade(&tunnel))));
         }
         Ok(tunnel)
+    }
+
+    /// Retains databases activated by prior configurations of the same daemon.
+    pub fn inherit_geodata_usage(&self, previous: &Self) {
+        let previous = previous.geodata_usage.load(Ordering::Relaxed);
+        self.geodata_usage.fetch_or(previous, Ordering::Relaxed);
+    }
+
+    /// Refreshes the active databases and makes each successful replacement visible to matchers.
+    pub async fn update_geodata(
+        self: &Arc<Self>,
+        raw: &Arc<RawConfig>,
+        home: &Path,
+    ) -> Result<(), String> {
+        let usage = self.geodata_usage.load(Ordering::Relaxed);
+        let mut updates = tokio::task::JoinSet::new();
+        for kind in [Geodata::for_ip(raw), Geodata::Asn, Geodata::GeoSite] {
+            if usage & kind.usage_flag() == 0 {
+                continue;
+            }
+            let tunnel = self.clone();
+            let raw = raw.clone();
+            let home = home.to_owned();
+            updates.spawn(async move {
+                if kind.update(&raw, &home, &tunnel).await? {
+                    tunnel.invalidate_geodata(kind);
+                }
+                Ok::<(), String>(())
+            });
+        }
+        let mut first_error = None;
+        while let Some(result) = updates.join_next().await {
+            if let Err(error) = result
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn invalidate_geodata(&self, kind: Geodata) {
+        match kind {
+            Geodata::GeoIp | Geodata::Mmdb => {
+                if let Some(ips) = &self.geoip_rules {
+                    ips.invalidate();
+                }
+            }
+            Geodata::GeoSite => {
+                if let Some(sites) = &self.geosite_rules {
+                    sites.invalidate();
+                }
+            }
+            Geodata::Asn => {
+                if let Some(asns) = &self.asn_rules {
+                    asns.invalidate();
+                }
+            }
+        }
     }
 
     fn dialer_for(raw: &RawConfig) -> Arc<Dialer> {
@@ -927,19 +993,25 @@ impl Tunnel {
             }),
             match_rule_set: Some(&match_rule_set),
             match_geosite: Some(&|site, domain| {
-                self.geosite_rules
-                    .as_ref()
-                    .is_some_and(|geo| geo.matches(site, domain))
+                self.geosite_rules.as_ref().is_some_and(|geo| {
+                    self.geodata_usage
+                        .fetch_or(Geodata::GeoSite.usage_flag(), Ordering::Relaxed);
+                    geo.matches(site, domain)
+                })
             }),
             match_geoip: Some(&|country, metadata, source| {
-                self.geoip_rules
-                    .as_ref()
-                    .is_some_and(|geo| geo.matches(country, metadata, source))
+                self.geoip_rules.as_ref().is_some_and(|geo| {
+                    self.geodata_usage
+                        .fetch_or(Geodata::GeoIp.usage_flag(), Ordering::Relaxed);
+                    geo.matches(country, metadata, source)
+                })
             }),
             match_asn: Some(&|asn, metadata, source| {
-                self.asn_rules
-                    .as_ref()
-                    .is_some_and(|geo| geo.matches(asn, metadata, source))
+                self.asn_rules.as_ref().is_some_and(|geo| {
+                    self.geodata_usage
+                        .fetch_or(Geodata::Asn.usage_flag(), Ordering::Relaxed);
+                    geo.matches(asn, metadata, source)
+                })
             }),
             find_process: None,
         };

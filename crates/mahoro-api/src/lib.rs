@@ -48,6 +48,9 @@ pub trait ConfigRuntime: Send + Sync {
     fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("External UI updating is unavailable".to_owned()) })
     }
+    fn update_geodata(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("Geo database updating is unavailable".to_owned()) })
+    }
 }
 
 #[derive(Clone)]
@@ -174,6 +177,7 @@ impl Controller {
             );
         if self.restart.is_some() {
             router = router
+                .route("/upgrade/geo", post(update_geodata))
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
         }
@@ -227,6 +231,17 @@ async fn update_ui(State(state): State<Controller>) -> Result<Json<Value>, ApiEr
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
     })?;
     Ok(Json(json!({"status": "ok"})))
+}
+
+async fn update_geodata(State(state): State<Controller>) -> Result<StatusCode, ApiError> {
+    state.runtime.update_geodata().await.map_err(|error| {
+        state.log(
+            LogLevel::Error,
+            format!("[GEO] update GEO databases failed: {error}"),
+        );
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug)]

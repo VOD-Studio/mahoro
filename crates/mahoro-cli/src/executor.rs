@@ -403,6 +403,7 @@ pub struct Executor {
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
     ui_updates: Arc<Mutex<()>>,
+    geo_updates: Arc<Mutex<()>>,
 }
 
 impl Executor {
@@ -449,6 +450,7 @@ impl Executor {
             home: Arc::new(home),
             cache,
             ui_updates: Arc::new(Mutex::new(())),
+            geo_updates: Arc::new(Mutex::new(())),
         };
         executor.auto_update_ui().await;
         Ok(executor)
@@ -529,6 +531,7 @@ impl Executor {
                     old.tunnel.stats().clone(),
                     &self.home,
                 )?;
+                tunnel.inherit_geodata_usage(&old.tunnel);
                 tunnel.initialize_providers().await;
                 Live::new(config.raw, tunnel).await?
             }
@@ -553,6 +556,19 @@ impl Executor {
         let _update = self.ui_updates.lock().await;
         let current = self.current();
         mahoro_core::ui::update(&current.raw, &current.tunnel, &self.home, automatic).await
+    }
+
+    async fn sync_geodata(&self) -> Result<(), String> {
+        let _update = self
+            .geo_updates
+            .try_lock()
+            .map_err(|_| "GEO database is updating, skip".to_owned())?;
+        let _config = self.listeners.lock().await;
+        let current = self.current();
+        current
+            .tunnel
+            .update_geodata(&current.raw, &self.home)
+            .await
     }
 
     async fn replace_listeners(
@@ -659,6 +675,15 @@ impl ConfigRuntime for Executor {
         let executor = self.clone();
         Box::pin(async move {
             tokio::spawn(async move { executor.sync_ui(false).await })
+                .await
+                .map_err(|error| error.to_string())?
+        })
+    }
+
+    fn update_geodata(&self) -> BoxFuture<'_, Result<(), String>> {
+        let executor = self.clone();
+        Box::pin(async move {
+            tokio::spawn(async move { executor.sync_geodata().await })
                 .await
                 .map_err(|error| error.to_string())?
         })

@@ -61,12 +61,33 @@ struct HttpRequest {
     proxy: String,
     headers: HeaderMap,
     limit: Option<u64>,
-    updater: bool,
+    kind: RequestKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Resource,
+    Archive,
+    GeoUpdate,
 }
 
 enum Fetch {
     Unchanged,
     Content { bytes: Vec<u8>, etag: String },
+}
+
+enum RefreshError {
+    Download(String),
+    Invalid(String),
+    Save(String),
+}
+
+impl RefreshError {
+    fn message(self) -> String {
+        match self {
+            Self::Download(error) | Self::Invalid(error) | Self::Save(error) => error,
+        }
+    }
 }
 
 impl HttpResource {
@@ -81,12 +102,18 @@ impl HttpResource {
                 proxy: String::new(),
                 headers: HeaderMap::new(),
                 limit: None,
-                updater: false,
+                kind: RequestKind::Resource,
             },
             source_url: source_url.to_owned(),
             file,
             interval: Duration::ZERO,
         })
+    }
+
+    pub(crate) fn for_geo_update(source_url: &str, file: ResourceFile) -> Result<Self, String> {
+        let mut resource = Self::for_geodata(source_url, file)?;
+        resource.request.kind = RequestKind::GeoUpdate;
+        Ok(resource)
     }
 
     pub(crate) fn from_config(
@@ -149,7 +176,7 @@ impl HttpResource {
                 proxy: get("proxy")?,
                 headers: header,
                 limit: u64::try_from(limit).ok().filter(|&limit| limit != 0),
-                updater: false,
+                kind: RequestKind::Resource,
             },
             source_url,
             file: ResourceFile::new(home, &path)?,
@@ -182,6 +209,46 @@ impl HttpResource {
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
     ) -> Result<Option<(T, [u8; 32])>, String> {
+        self.refresh_file(tunnel, settings, hash, parse, on_response)
+            .await
+            .map_err(RefreshError::message)
+    }
+
+    pub(crate) async fn update_geodata(
+        &self,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+        label: &str,
+        validate: impl FnOnce(&[u8]) -> Result<(), String> + Send + 'static,
+    ) -> Result<bool, String> {
+        let file = self.file.clone();
+        let hash = tokio::task::spawn_blocking(move || {
+            file.read()
+                .ok()
+                .map(|(bytes, _)| Sha256::digest(&bytes).into())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        self.refresh_file(Some(tunnel), settings, hash, validate, |_| {})
+            .await
+            .map(|updated| updated.is_some())
+            .map_err(|error| match error {
+                RefreshError::Download(error) => {
+                    format!("can't download {label} database file: {error}")
+                }
+                RefreshError::Invalid(error) => format!("invalid {label} database file: {error}"),
+                RefreshError::Save(error) => format!("can't save {label} database file: {error}"),
+            })
+    }
+
+    async fn refresh_file<T: Send + 'static>(
+        &self,
+        tunnel: Option<&Tunnel>,
+        settings: &HttpSettings,
+        hash: Option<[u8; 32]>,
+        parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
+        on_response: impl Fn(&HeaderMap) + Send + Sync,
+    ) -> Result<Option<(T, [u8; 32])>, RefreshError> {
         let cache = tunnel.and_then(Tunnel::cache).filter(|_| settings.use_etag);
         let stored =
             cache.and_then(|cache| cache.get_etag_with_hash(&self.source_url).ok().flatten());
@@ -189,7 +256,8 @@ impl HttpResource {
             .as_ref()
             .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
             .map(|stored| stored.etag.as_str());
-        let timeout = if tunnel.is_some() {
+        let geo_update = self.request.kind == RequestKind::GeoUpdate;
+        let timeout = if tunnel.is_some() && !geo_update {
             HTTP_TIMEOUT
         } else {
             GEODATA_TIMEOUT
@@ -200,26 +268,34 @@ impl HttpResource {
                 .fetch(tunnel, &settings.agent, &settings.tls, etag, &on_response),
         )
         .await
-        .map_err(|_| "context deadline exceeded".to_owned())??;
+        .map_err(|_| RefreshError::Download("context deadline exceeded".to_owned()))?
+        .map_err(RefreshError::Download)?;
         let file = self.file.clone();
         let Fetch::Content { bytes, etag } = output else {
-            tokio::task::spawn_blocking(move || file.touch())
-                .await
-                .map_err(|error| error.to_string())?;
+            if !geo_update {
+                tokio::task::spawn_blocking(move || file.touch())
+                    .await
+                    .map_err(|error| RefreshError::Save(error.to_string()))?;
+            }
             return Ok(None);
         };
         let (content, new_hash) = tokio::task::spawn_blocking(move || {
             let new_hash = Sha256::digest(&bytes).into();
             if Some(new_hash) == hash {
-                file.touch();
+                if !geo_update {
+                    file.touch();
+                }
                 return Ok((None, new_hash));
             }
-            let content = parse(&bytes)?;
-            file.write(&bytes)?;
-            Ok::<_, String>((Some(content), new_hash))
+            if geo_update && bytes.is_empty() {
+                return Err(RefreshError::Download("no data".to_owned()));
+            }
+            let content = parse(&bytes).map_err(RefreshError::Invalid)?;
+            file.write(&bytes).map_err(RefreshError::Save)?;
+            Ok((Some(content), new_hash))
         })
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| RefreshError::Save(error.to_string()))??;
         if let Some(cache) = cache {
             let value = EtagWithHash {
                 hash: new_hash,
@@ -259,7 +335,7 @@ pub(crate) async fn download_for_updater(
         proxy: String::new(),
         headers: HeaderMap::new(),
         limit: None,
-        updater: true,
+        kind: RequestKind::Archive,
     };
     let result = tokio::time::timeout(
         GEODATA_TIMEOUT,
@@ -353,7 +429,7 @@ impl HttpRequest {
             if status == StatusCode::NOT_MODIFIED && conditional.is_some() {
                 return Ok(Fetch::Unchanged);
             }
-            if !self.updater && !status.is_success() {
+            if self.kind != RequestKind::Archive && !status.is_success() {
                 return Err(format!(
                     "{} {}",
                     status.as_u16(),
@@ -433,7 +509,7 @@ impl HttpRequest {
             };
             match adapter.dial_tcp(&metadata, &tunnel.dial_context()).await {
                 Ok(stream) => stream,
-                Err(_) if self.updater => direct().await?,
+                Err(_) if self.kind != RequestKind::Resource => direct().await?,
                 Err(error) => return Err(error.to_string()),
             }
         } else {

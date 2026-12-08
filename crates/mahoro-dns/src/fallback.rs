@@ -19,6 +19,7 @@ pub enum GeoIpFilter {
         reader: Box<IpReader>,
         country: String,
     },
+    Country(Box<dyn Fn(IpAddr) -> Option<bool> + Send + Sync>),
 }
 
 impl GeoIpFilter {
@@ -30,6 +31,7 @@ impl GeoIpFilter {
             Self::Lan => true,
             Self::Dat(matcher) => !matcher.match_ip(ip),
             Self::Mmdb { reader, country } => !reader.lookup_code(ip).contains(country),
+            Self::Country(matches) => matches(ip) == Some(false),
         }
     }
 }

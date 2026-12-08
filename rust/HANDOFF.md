@@ -46,7 +46,8 @@
 - `GEOSITE` 已接入真实流量选路，覆盖顶层规则、逻辑规则和 `sub-rules`。启动和 `-t` 会补齐所需数据库。控制面报告列表记录数，无法加载列表的配置热重载保留当前路由及禁用状态。[GeoSite 选路实机对照](app-cases/geosite-routing-parity.py) 验证了 `succinct` 和 `mph` 两种匹配器。
 - [GeoIP 选路实机对照](app-cases/geoip-routing-parity.py) 验证 `GEOIP` 和 `SRC-GEOIP` 使用 `GeoIP.dat` 或 MMDB，覆盖数据下载、源地址匹配、`no-resolve`、反向 CIDR 匹配、热重载及控制面的记录数。伪国家 `lan` 和 DNS 回退共用地址分类。
 - [ASN 选路实机对照](app-cases/asn-routing-parity.py) 验证 `IP-ASN` 和 `SRC-IP-ASN` 从 `geox-url.asn` 补齐数据库。用例覆盖 GeoLite2-ASN、ipinfo MMDB、`no-resolve`、精确规则值、热重载和 `/connections` 的 ASN 编号及组织名。
-- 仅由动态 classical provider 引入列表时的下载，以及 Geo 数据更新路由仍待覆盖。
+- [Geo 更新实机对照](app-cases/controller-geo-parity.py) 验证 `POST /upgrade/geo` 按已经启用的类别下载 GeoSite、GeoIP.dat 或 MMDB，以及 ASN。用例覆盖并发请求、ETag、保留未变化文件的修改时间、单个数据库校验失败时保留原文件，以及新数据立即用于选路、DNS 策略和回退。
+- 仅由动态 classical provider 引入列表时的下载和 Geo 数据定时更新仍待覆盖。
 
 ## VMess UDP
 
@@ -145,11 +146,12 @@ python3 rust/app-cases/controller-parity.py
 python3 rust/app-cases/controller-doh-parity.py
 python3 rust/app-cases/controller-restart-parity.py
 python3 rust/app-cases/controller-ui-parity.py
+python3 rust/app-cases/controller-geo-parity.py
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
-- 内核升级和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件、面板更新错误与存储错误。
+- 内核升级路由、Geo 数据定时更新，以及透明代理和其他入站类型仍待迁移。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

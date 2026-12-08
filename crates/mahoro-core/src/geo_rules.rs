@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;
@@ -15,6 +16,7 @@ use crate::config::RawConfig;
 use crate::dns_config::Geodata;
 
 type Matchers<T> = RwLock<HashMap<String, Arc<T>>>;
+type Reader<T> = RwLock<Option<Arc<T>>>;
 
 pub(crate) struct GeoSiteRules {
     path: PathBuf,
@@ -49,11 +51,41 @@ impl GeoSiteRules {
         self.matcher(site).map_or(0, |matcher| matcher.count())
     }
 
+    pub(crate) fn list(self: &Arc<Self>, name: &str) -> Result<GeoSiteList, String> {
+        self.matcher(name)?;
+        Ok(GeoSiteList {
+            rules: self.clone(),
+            name: name.to_owned(),
+        })
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.matchers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn matcher(&self, site: &str) -> Result<Arc<dyn DomainMatcher>, String> {
         get_matcher(&self.matchers, site, || {
             build_geosite_matcher_from_path(&self.path, site, self.loader, self.kind)
                 .map_err(|error| format!("load GeoSite data error, {site}: {error}"))
         })
+    }
+}
+
+pub(crate) struct GeoSiteList {
+    rules: Arc<GeoSiteRules>,
+    name: String,
+}
+
+impl DomainMatcher for GeoSiteList {
+    fn apply_domain(&self, domain: &str) -> bool {
+        self.rules.matches(&self.name, domain)
+    }
+
+    fn count(&self) -> usize {
+        self.rules.count(&self.name)
     }
 }
 
@@ -65,7 +97,7 @@ pub(crate) enum GeoIpRules {
     },
     Mmdb {
         path: PathBuf,
-        reader: OnceLock<IpReader>,
+        reader: Reader<IpReader>,
     },
 }
 
@@ -80,24 +112,26 @@ impl GeoIpRules {
         } else {
             Self::Mmdb {
                 path: Geodata::Mmdb.path(home),
-                reader: OnceLock::new(),
+                reader: RwLock::default(),
             }
         }
     }
 
     pub(crate) fn preload(&self, countries: &BTreeSet<&str>) -> Result<(), String> {
-        if countries.is_empty() {
-            return Ok(());
+        for country in countries {
+            self.prepare(country)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(&self, country: &str) -> Result<(), String> {
         match self {
             Self::Dat {
                 path,
                 loader,
                 matchers,
             } => {
-                for country in countries {
-                    dat_matcher(path, *loader, matchers, country)?;
-                }
+                dat_matcher(path, *loader, matchers, country)?;
             }
             Self::Mmdb { path, reader } => {
                 open_reader(path, reader, |path| IpReader::open(path))?;
@@ -116,19 +150,14 @@ impl GeoIpRules {
             return false;
         };
         match self {
-            Self::Dat {
-                path,
-                loader,
-                matchers,
-            } => {
+            Self::Dat { .. } => {
                 if slot
                     .as_ref()
                     .is_some_and(|codes| codes.iter().any(|code| code == country))
                 {
                     return true;
                 }
-                let matched = dat_matcher(path, *loader, matchers, country)
-                    .is_ok_and(|matcher| matcher.match_ip(ip));
+                let matched = self.match_address(country, ip).unwrap_or(false);
                 if matched {
                     slot.get_or_insert_with(Vec::new).push(country.to_owned());
                 }
@@ -141,6 +170,37 @@ impl GeoIpRules {
                 slot.get_or_insert_with(|| reader.lookup_code(ip))
                     .iter()
                     .any(|code| code == country)
+            }
+        }
+    }
+
+    pub(crate) fn match_address(&self, country: &str, ip: IpAddr) -> Option<bool> {
+        match self {
+            Self::Dat {
+                path,
+                loader,
+                matchers,
+            } => dat_matcher(path, *loader, matchers, country)
+                .ok()
+                .map(|matcher| matcher.match_ip(ip)),
+            Self::Mmdb { path, reader } => open_reader(path, reader, |path| IpReader::open(path))
+                .ok()
+                .map(|reader| reader.lookup_code(ip).iter().any(|code| code == country)),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        match self {
+            Self::Dat { matchers, .. } => {
+                matchers
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
+            Self::Mmdb { reader, .. } => {
+                *reader
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
     }
@@ -161,14 +221,14 @@ impl GeoIpRules {
 
 pub(crate) struct AsnRules {
     path: PathBuf,
-    reader: OnceLock<AsnReader>,
+    reader: Reader<AsnReader>,
 }
 
 impl AsnRules {
     pub(crate) fn new(home: &Path) -> Self {
         Self {
             path: Geodata::Asn.path(home),
-            reader: OnceLock::new(),
+            reader: RwLock::default(),
         }
     }
 
@@ -193,7 +253,14 @@ impl AsnRules {
         asn == expected
     }
 
-    fn reader(&self) -> Result<&AsnReader, String> {
+    pub(crate) fn invalidate(&self) {
+        *self
+            .reader
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn reader(&self) -> Result<Arc<AsnReader>, String> {
         open_reader(&self.path, &self.reader, |path| AsnReader::open(path))
     }
 }
@@ -210,16 +277,27 @@ fn dat_matcher(
     })
 }
 
-fn open_reader<'a, T, E: std::fmt::Display>(
+fn open_reader<T, E: std::fmt::Display>(
     path: &Path,
-    reader: &'a OnceLock<T>,
+    reader: &Reader<T>,
     open: impl FnOnce(&Path) -> Result<T, E>,
-) -> Result<&'a T, String> {
-    if let Some(loaded) = reader.get() {
-        return Ok(loaded);
+) -> Result<Arc<T>, String> {
+    if let Some(loaded) = reader
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        return Ok(loaded.clone());
     }
-    let loaded = open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(reader.get_or_init(|| loaded))
+    let mut reader = reader
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(loaded) = reader.as_ref() {
+        return Ok(loaded.clone());
+    }
+    let loaded = Arc::new(open(path).map_err(|error| format!("{}: {error}", path.display()))?);
+    *reader = Some(loaded.clone());
+    Ok(loaded)
 }
 
 fn get_matcher<T: ?Sized>(
