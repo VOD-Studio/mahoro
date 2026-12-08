@@ -12,6 +12,7 @@ SocksRelay = providers["SocksRelay"]
 compare = providers["compare"]
 daemon = providers["daemon"]
 free_ports = providers["free_ports"]
+loopback_certificate = providers["loopback_certificate"]
 normalize_provider = providers["normalize_provider"]
 proxy_client = providers["proxy_client"]
 request = providers["request"]
@@ -193,15 +194,69 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def trojan(original, binary):
+    upstream_ctl, upstream_mixed, plain, websocket, ctl, mixed = free_ports(6)
+    upstream = f"""
+mixed-port: {upstream_mixed}
+log-level: silent
+listeners:
+  - name: trojan-tls
+    type: trojan
+    listen: "{LOOPBACK}"
+    port: {plain}
+    certificate: cert.pem
+    private-key: key.pem
+    users: [{{username: fixture, password: "fixture:secret"}}]
+  - name: trojan-websocket
+    type: trojan
+    listen: "{LOOPBACK}"
+    port: {websocket}
+    certificate: cert.pem
+    private-key: key.pem
+    ws-path: /bridge
+    users: [{{username: fixture, password: "fixture:secret"}}]
+rules: ["MATCH,DIRECT"]
+"""
+    feed = f"""trojan://fixture%3Asecret@{LOOPBACK}:{plain}?allowInsecure=true&sni=localhost#TLS
+trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=1&type=ws&path=%2Fbridge&alpn=http%2F1.1#WebSocket
+trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=True&type=httpupgrade&path=%2Fbridge&alpn=http%2F1.1#HTTPUpgrade
+"""
+    config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  nodes:
+    type: file
+    path: trojan.txt
+proxy-groups:
+  - {{name: choose, type: select, use: [nodes]}}
+rules: ["MATCH,choose"]
+"""
+    cases = {}
+    with (
+        loopback_certificate() as (cert, key),
+        daemon(original, upstream, upstream_ctl, upstream_mixed,
+               {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}),
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
+        daemon(binary, config, ctl, mixed, {"trojan.txt": feed.encode()}),
+    ):
+        names = ["TLS", "WebSocket", "HTTPUpgrade"]
+        cases["Trojan share links"] = provider_state(ctl, "nodes", names)
+        for name in names:
+            cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss"))
+    parser.add_argument("--case", choices=("basic", "ss", "trojan"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
         "ss": lambda binary: shadowsocks(args.original, binary),
+        "trojan": lambda binary: trojan(args.original, binary),
     }
     selected = [args.case] if args.case else suites
     return bool(sum(compare(name, suites[name](args.original), suites[name](args.build), "Subscription")

@@ -912,7 +912,12 @@ fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> Strea
         opts
     };
 
+    let v2ray_upgrade = match map.get("ws-opts") {
+        Some(DynValue::Map(options)) => get_bool(options, "v2ray-http-upgrade", false),
+        _ => false,
+    };
     match net.as_str() {
+        "ws" if v2ray_upgrade => StreamNetwork::HttpUpgrade(parse_ws_opts()),
         "ws" => StreamNetwork::Ws(parse_ws_opts()),
         "httpupgrade" => StreamNetwork::HttpUpgrade(parse_ws_opts()),
         _ => StreamNetwork::Tcp,

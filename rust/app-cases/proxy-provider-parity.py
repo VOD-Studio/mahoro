@@ -285,7 +285,7 @@ class SubscriptionFeed(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def https_feed():
+def loopback_certificate():
     with tempfile.TemporaryDirectory(prefix="mahoro-subscription-tls-") as temp:
         key = Path(temp, "key.pem")
         cert = Path(temp, "cert.pem")
@@ -296,6 +296,12 @@ def https_feed():
              "-keyout", str(key), "-out", str(cert)],
             check=True, capture_output=True,
         )
+        yield cert, key
+
+
+@contextmanager
+def https_feed():
+    with loopback_certificate() as (cert, key):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)

@@ -47,6 +47,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                     basic_proxy(&scheme, body, &mut names)
                 }
                 "ss" => shadowsocks(body, &mut names),
+                "trojan" => trojan(body, &mut names),
                 _ => None,
             }
         })
@@ -218,6 +219,95 @@ fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definit
         definition.insert("plugin-opts".to_owned(), DynValue::Map(fields));
     }
     Some(definition)
+}
+
+fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let link = parse_uri(body)?;
+    let name = unique_name(
+        names,
+        unescape(link.fragment().unwrap_or_default()).into_owned(),
+    );
+    let mut definition = proxy_definition("trojan", name, hostname(&link)?, link.port()?);
+    let query = query_values(&link);
+    let get = |key| query_text(&query, key);
+    definition.extend([
+        ("password".to_owned(), text(&unescape(link.username()))),
+        ("udp".to_owned(), DynValue::Bool(true)),
+        (
+            "skip-cert-verify".to_owned(),
+            DynValue::Bool(go_bool(get("allowInsecure")).unwrap_or(false)),
+        ),
+        (
+            "client-fingerprint".to_owned(),
+            text(nonempty(get("fp"), "chrome")),
+        ),
+    ]);
+    insert_text(&mut definition, "sni", get("sni"));
+    insert_text(&mut definition, "fingerprint", get("pcs"));
+    insert_alpn(&mut definition, get("alpn"));
+
+    let network = get("type").to_ascii_lowercase();
+    insert_text(&mut definition, "network", &network);
+    match network.as_str() {
+        "ws" | "httpupgrade" => {
+            let options = websocket_options(&mut definition, &network, get("path"), "");
+            definition.insert("ws-opts".to_owned(), DynValue::Map(options));
+        }
+        "grpc" => {
+            definition.insert("grpc-opts".to_owned(), grpc_options(get("serviceName")));
+        }
+        _ => {}
+    }
+    Some(definition)
+}
+
+fn websocket_options(
+    definition: &mut Definition,
+    network: &str,
+    path: &str,
+    host: &str,
+) -> Definition {
+    let mut headers = Definition::new();
+    insert_text(&mut headers, "Host", host);
+    let mut options = Definition::from([
+        ("path".to_owned(), text(path)),
+        ("headers".to_owned(), DynValue::Map(headers)),
+    ]);
+    if network == "httpupgrade" {
+        definition.insert("network".to_owned(), text("ws"));
+        options.insert("v2ray-http-upgrade".to_owned(), DynValue::Bool(true));
+    }
+    options
+}
+
+fn grpc_options(service_name: &str) -> DynValue {
+    DynValue::Map(Definition::from([(
+        "grpc-service-name".to_owned(),
+        text(service_name),
+    )]))
+}
+
+fn insert_text(definition: &mut Definition, key: &str, value: &str) {
+    if !value.is_empty() {
+        definition.insert(key.to_owned(), text(value));
+    }
+}
+
+fn insert_alpn(definition: &mut Definition, value: &str) {
+    if !value.is_empty() {
+        definition.insert(
+            "alpn".to_owned(),
+            DynValue::Seq(value.split(',').map(text).collect()),
+        );
+    }
+}
+
+fn go_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
 }
 
 fn hostname(link: &Url) -> Option<&str> {
