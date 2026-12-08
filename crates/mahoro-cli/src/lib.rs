@@ -4,12 +4,13 @@ mod executor;
 mod flags;
 
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::{Control, Handle, Server, tls_rustls::RustlsConfig};
 use base64::DecodeError;
 use base64::Engine;
 use base64::alphabet;
@@ -24,6 +25,7 @@ use mahoro_crypto::{age, generator};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
@@ -337,7 +339,7 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     }
     Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)
         .ok()?;
-    Some(match runtime.block_on(serve(settings, config)) {
+    Some(match run_daemon(runtime, settings, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -368,10 +370,9 @@ fn check_controller(raw: &RawConfig) -> Result<(), String> {
 fn start(settings: Settings, config: ValidatedConfig) -> Result<(), String> {
     ensure_supported_inbounds(&config.raw)?;
     check_controller(&config.raw)?;
-    runtime()?.block_on(async {
-        Tunnel::prepare_dns_geodata(&config.raw, &settings.home).await?;
-        serve(settings, config).await
-    })
+    let runtime = runtime()?;
+    runtime.block_on(Tunnel::prepare_dns_geodata(&config.raw, &settings.home))?;
+    run_daemon(runtime, settings, config)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -381,7 +382,33 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|error| error.to_string())
 }
 
-async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), String> {
+fn run_daemon(
+    runtime: tokio::runtime::Runtime,
+    settings: Settings,
+    config: ValidatedConfig,
+) -> Result<(), String> {
+    let restart = runtime.block_on(serve(settings, config))?;
+    drop(runtime);
+    if let Some(executable) = restart {
+        let mut command = std::process::Command::new(executable);
+        command.args(std::env::args_os().skip(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if let Some(arg0) = std::env::args_os().next() {
+                command.arg0(arg0);
+            }
+            return Err(format!("restarting: {}", command.exec()));
+        }
+        #[cfg(not(unix))]
+        command
+            .spawn()
+            .map_err(|error| format!("restarting: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<Option<PathBuf>, String> {
     std::fs::create_dir_all(&settings.home).map_err(|error| error.to_string())?;
     let cache = Arc::new(
         CacheStore::open(settings.home.join(DEFAULT_CACHE_FILENAME))
@@ -433,30 +460,37 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), St
     }
     let executor = Arc::new(Executor::start(config, settings.source, settings.home, cache).await?);
     let stats = executor.current().tunnel.stats().clone();
-    let controller = Controller::new(executor.clone());
+    let (restart, mut restart_requests) = mpsc::channel(1);
+    let controller = Controller::new(executor.clone()).with_restart(restart);
+    let server_control = Control::new();
     let mut tasks = JoinSet::new();
     if let Some(listener) = tcp {
         let address = listener.local_addr().map_err(|error| error.to_string())?;
-        let controller = controller.clone();
+        let server = Server::<SocketAddr>::from_listener(listener)
+            .handle(Handle::with_control(server_control.clone()));
+        let router = controller.clone().router().into_make_service();
         if executor.current().raw.log_level != LogLevel::Silent {
             info(&format!("RESTful API listening at: {address}"));
         }
-        tasks.spawn(async move { controller.serve(listener).await });
+        tasks.spawn(server.serve(router));
     }
     if let Some(server) = tls {
         let router = controller.clone().router();
-        tasks.spawn(async move { server.serve(router.into_make_service()).await });
+        let server = server.handle(Handle::with_control(server_control.clone()));
+        tasks.spawn(server.serve(router.into_make_service()));
     }
     #[cfg(unix)]
-    if let Some((listener, _cleanup)) = unix {
-        let controller = controller.clone();
+    if let Some((listener, cleanup)) = unix {
+        let server = Server::<std::os::unix::net::SocketAddr>::from_listener(listener)
+            .handle(Handle::with_control(server_control.clone()));
+        let router = controller.clone().unix_router();
         tasks.spawn(async move {
-            let _cleanup = _cleanup;
-            controller.serve_unix(listener).await
+            let _cleanup = cleanup;
+            server.serve(router.into_make_service()).await
         });
     }
     let ticker_stats = stats.clone();
-    tasks.spawn(async move {
+    let ticker = tasks.spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -467,17 +501,35 @@ async fn serve(settings: Settings, mut config: ValidatedConfig) -> Result<(), St
     });
     run_script(settings.flags.value("post-up")).await?;
 
-    tokio::select! {
-        result = shutdown_signals(&executor, &controller) => result?,
+    let restart = tokio::select! {
+        Some(executable) = restart_requests.recv() => Some(executable),
+        result = shutdown_signals(&executor, &controller) => {
+            result?;
+            None
+        },
         result = tasks.join_next() => {
             if let Some(result) = result {
                 result.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
             }
+            None
         }
-    }
+    };
     stats.close_all();
+    if restart.is_some() {
+        // Drain HTTP replies before releasing the listeners and replacing the process.
+        let deadline = Duration::from_secs(2);
+        ticker.abort();
+        server_control.graceful_shutdown(Some(deadline));
+        let _ = tokio::time::timeout(deadline, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
     tasks.shutdown().await;
-    run_script(settings.flags.value("post-down")).await
+    if restart.is_none() {
+        run_script(settings.flags.value("post-down")).await?;
+    }
+    Ok(restart)
 }
 
 fn read_pem(home: &Path, value: &str, label: &str) -> Result<Vec<u8>, String> {

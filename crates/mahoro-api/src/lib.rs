@@ -9,6 +9,7 @@ mod rule_providers;
 mod streams;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -28,7 +29,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tower_http::services::ServeDir;
 
 pub use configs::{ConfigChange, ConfigPatch};
@@ -51,6 +52,7 @@ pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
     logs: broadcast::Sender<LogEvent>,
     local_socket: bool,
+    restart: Option<mpsc::Sender<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -65,7 +67,14 @@ impl Controller {
             runtime,
             logs: broadcast::channel(1024).0,
             local_socket: false,
+            restart: None,
         }
+    }
+
+    /// Enables the standalone daemon's restart route.
+    pub fn with_restart(mut self, restart: mpsc::Sender<PathBuf>) -> Self {
+        self.restart = Some(restart);
+        self
     }
 
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
@@ -80,9 +89,14 @@ impl Controller {
     }
 
     #[cfg(unix)]
-    pub async fn serve_unix(mut self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
+    pub async fn serve_unix(self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
+        axum::serve(listener, self.unix_router()).await
+    }
+
+    #[cfg(unix)]
+    pub fn unix_router(mut self) -> Router {
         self.local_socket = true;
-        axum::serve(listener, self.router()).await
+        self.router()
     }
 
     pub fn router(self) -> Router {
@@ -153,8 +167,13 @@ impl Controller {
             .route(
                 "/storage/{key}",
                 get(get_storage).put(put_storage).delete(delete_storage),
-            )
-            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate));
+            );
+        if self.restart.is_some() {
+            router = router
+                .route("/restart", post(restart))
+                .route("/restart/", post(restart));
+        }
+        router = router.route_layer(middleware::from_fn_with_state(self.clone(), authenticate));
         let raw = self.runtime.current().raw;
         let ui = &raw.external_ui;
         if !ui.is_empty() {
@@ -179,6 +198,23 @@ impl Controller {
 
 async fn version() -> Json<Value> {
     Json(json!({"meta": true, "version": concat!("mahoro-", env!("CARGO_PKG_VERSION"))}))
+}
+
+async fn restart(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
+    let sender = state.restart.ok_or_else(ApiError::not_found)?;
+    let path = std::env::current_exe().map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("getting path: {error}"),
+        )
+    })?;
+    if let Err(mpsc::error::TrySendError::Closed(_)) = sender.try_send(path) {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "restart is unavailable",
+        ));
+    }
+    Ok(Json(json!({"status": "ok"})))
 }
 
 #[derive(Debug)]
