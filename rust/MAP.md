@@ -117,12 +117,12 @@
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (DnsResolver async API + TTL cache + nameserver-policy) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP + tcp-concurrent race) |
-| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | open |
+| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | done (AES-128/256-GCM, ChaCha20-IETF-Poly1305 & SS-2022 BLAKE3 stream+UDP in mahoro-transport::shadowsocks) |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | open |
-| 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | open |
+| 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | done (SHA-224 hex header + TCP/UDP packet codec in mahoro-transport::trojan) |
 | 4 | `transport/vless/vision/` | 554 | 11 | 2 (0) | native-rust + app-replay | open |
 | 5 | `component/dhcp/` | 100 | 71 | 2 (0) | native-rust + app-replay | open |
-| 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | open |
+| 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo-eligible | done (SsCipherKind + EVP_BytesToKey + BLAKE3 KDF in mahoro-transport::shadowsocks) |
 | 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | open |
 | 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | open |
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | open |
