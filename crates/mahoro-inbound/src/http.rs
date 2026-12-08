@@ -29,26 +29,9 @@ pub async fn handle_http_conn<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut header_buf = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    let mut found = false;
-    while header_buf.len() < 16 * 1024 {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        header_buf.push(byte[0]);
-        if header_buf.ends_with(b"\r\n\r\n") {
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-            .await;
+    let Some((header_buf, user)) = authenticate_http_head(&mut stream, auth).await? else {
         return Ok(());
-    }
+    };
 
     let head_str = String::from_utf8_lossy(&header_buf);
     let mut lines = head_str.split("\r\n");
@@ -58,7 +41,6 @@ where
     let target_uri = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("HTTP/1.1");
 
-    let mut proxy_auth_header: Option<&str> = None;
     let mut host_header: Option<&str> = None;
     let mut forward_headers: Vec<&str> = Vec::new();
     for line in lines {
@@ -67,7 +49,6 @@ where
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("proxy-authorization") {
-                proxy_auth_header = Some(v.trim());
                 continue;
             }
             if k.eq_ignore_ascii_case("proxy-connection") {
@@ -80,37 +61,13 @@ where
         }
     }
 
-    // Verify optional Basic Proxy-Authorization
-    let mut authed_user = String::new();
-    if let Some(store) = auth
-        && !store.is_empty()
-    {
-        let verified = proxy_auth_header
-            .and_then(parse_basic_auth)
-            .and_then(|(u, p)| store.verify(&u, &p).then_some(u));
-        match verified {
-            Some(u) => authed_user = u,
-            None => {
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                          Proxy-Authenticate: Basic realm=\"mahoro\"\r\n\
-                          Connection: close\r\n\r\n",
-                    )
-                    .await;
-                return Ok(());
-            }
-        }
-    }
-
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_authority(target_uri, 443)?;
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
+        let response = format!("{version} 200 Connection established\r\n\r\n");
+        stream.write_all(response.as_bytes()).await?;
         stream.flush().await?;
 
-        let mut meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, authed_user);
+        let mut meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, user);
         meta.inbound_type = InboundType::Https;
         tunnel.handle_tcp(stream, meta).await
     } else {
@@ -126,10 +83,90 @@ where
         }
         rewritten.push_str("\r\n");
 
-        let meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, authed_user);
+        let meta = build_metadata(host, port, peer_addr, local_addr, inbound_name, user);
         let prefixed = PrefixedStream::new(rewritten.into_bytes(), stream);
         tunnel.handle_tcp(prefixed, meta).await
     }
+}
+
+async fn read_http_head(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    while head.len() < 16 * 1024 {
+        if stream.read(&mut byte).await? == 0 {
+            return Ok(None);
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(Some(head));
+        }
+    }
+    stream
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+        .await?;
+    Ok(None)
+}
+
+async fn authenticate_http_head(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    auth: Option<&AuthStore>,
+) -> io::Result<Option<(Vec<u8>, String)>> {
+    let auth = auth.filter(|store| !store.is_empty());
+    while let Some(head) = read_http_head(stream).await? {
+        let text = String::from_utf8_lossy(&head);
+        let mut lines = text.split("\r\n");
+        let version = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(2))
+            .unwrap_or("HTTP/1.1");
+        let header = |name: &str| {
+            lines
+                .clone()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.trim()))
+        };
+        let encoded = header("proxy-authorization").and_then(basic_credentials);
+        let credentials = encoded.and_then(decode_basic_credentials);
+        if auth.is_none_or(|store| {
+            credentials
+                .as_ref()
+                .is_some_and(|(user, password)| store.verify(user, password))
+        }) {
+            return Ok(Some((
+                head,
+                credentials.map(|(user, _)| user).unwrap_or_default(),
+            )));
+        }
+
+        let challenge = encoded.is_none_or(str::is_empty);
+        let status = if challenge {
+            "407 Proxy Authentication Required"
+        } else {
+            "403 Forbidden"
+        };
+        let keep_alive = header("proxy-connection")
+            .is_some_and(|value| value.eq_ignore_ascii_case("keep-alive"));
+        let mut response = format!("{version} {status}\r\n");
+        if keep_alive {
+            response.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=4\r\n");
+        } else {
+            response.push_str("Connection: close\r\n");
+        }
+        if challenge {
+            response.push_str("Proxy-Authenticate: Basic\r\n");
+        }
+        if keep_alive {
+            response.push_str("Proxy-Connection: keep-alive\r\n");
+        }
+        response.push_str("Content-Length: 0\r\n\r\n");
+        stream.write_all(response.as_bytes()).await?;
+        if !keep_alive {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 fn build_metadata(
@@ -160,11 +197,13 @@ fn build_metadata(
     }
 }
 
-fn parse_basic_auth(header: &str) -> Option<(String, String)> {
-    let encoded = header
-        .strip_prefix("Basic ")
-        .or_else(|| header.strip_prefix("basic "))?;
-    let bytes = BASE64_STD.decode(encoded.trim()).ok()?;
+fn basic_credentials(header: &str) -> Option<&str> {
+    let (prefix, encoded) = header.split_at_checked(6)?;
+    prefix.eq_ignore_ascii_case("Basic ").then_some(encoded)
+}
+
+fn decode_basic_credentials(encoded: &str) -> Option<(String, String)> {
+    let bytes = BASE64_STD.decode(encoded).ok()?;
     let decoded = String::from_utf8(bytes).ok()?;
     let (user, pass) = decoded.split_once(':')?;
     Some((user.to_string(), pass.to_string()))
