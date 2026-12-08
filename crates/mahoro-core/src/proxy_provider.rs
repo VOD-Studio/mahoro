@@ -858,4 +858,7 @@ impl ProxyAdapter for ProviderProxy {
     fn definition(&self) -> Option<&Definition> {
         Some(&self.definition)
     }
+    fn info(&self) -> mahoro_outbound::adapter::ProxyInfo {
+        self.adapter.info()
+    }
 }

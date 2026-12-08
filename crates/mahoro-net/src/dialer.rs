@@ -35,6 +35,8 @@ pub struct DialOptions {
     pub keepalive_interval: Duration,
     /// Connect timeout per dial attempt.
     pub connect_timeout: Duration,
+    /// Prefer Multipath TCP for TCP sockets when supported.
+    pub multipath: bool,
     /// Enable `SO_REUSEADDR` on bound sockets.
     pub reuse_addr: bool,
 }
@@ -48,6 +50,7 @@ impl Default for DialOptions {
             keepalive_idle: DEFAULT_KEEPALIVE_IDLE,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             connect_timeout: DEFAULT_TCP_TIMEOUT,
+            multipath: false,
             reuse_addr: true,
         }
     }
@@ -78,6 +81,12 @@ impl Dialer {
 
     pub fn with_tcp_concurrent(mut self, enabled: bool) -> Self {
         self.tcp_concurrent = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_multipath(mut self) -> Self {
+        self.default_options.multipath = true;
         self
     }
 
@@ -205,11 +214,34 @@ impl Dialer {
 }
 
 async fn dial_tcp_addr(addr: SocketAddr, opts: &DialOptions) -> io::Result<TcpStream> {
+    let connect = async {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if opts.multipath
+            && let Ok(stream) = connect_tcp(addr, opts, Protocol::from(libc::IPPROTO_MPTCP)).await
+        {
+            return Ok(stream);
+        }
+        connect_tcp(addr, opts, Protocol::TCP).await
+    };
+    match timeout(opts.connect_timeout, connect).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("tcp connect timeout to {addr}"),
+        )),
+    }
+}
+
+async fn connect_tcp(
+    addr: SocketAddr,
+    opts: &DialOptions,
+    protocol: Protocol,
+) -> io::Result<TcpStream> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
     };
-    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    let sock = Socket::new(domain, Type::STREAM, Some(protocol))?;
     sock.set_nonblocking(true)?;
     sock.set_tcp_nodelay(true)?;
     if !opts.disable_keepalive {
@@ -222,13 +254,7 @@ async fn dial_tcp_addr(addr: SocketAddr, opts: &DialOptions) -> io::Result<TcpSt
 
     let std_stream: std::net::TcpStream = sock.into();
     let tcp_sock = TcpSocket::from_std_stream(std_stream);
-    match timeout(opts.connect_timeout, tcp_sock.connect(addr)).await {
-        Ok(res) => res,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("tcp connect timeout to {addr}"),
-        )),
-    }
+    tcp_sock.connect(addr).await
 }
 
 #[allow(unused_variables)]

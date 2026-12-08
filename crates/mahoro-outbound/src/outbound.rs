@@ -1553,12 +1553,28 @@ fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> Strea
     }
 }
 
-struct ChainedProxy {
+struct ConfiguredProxy {
     adapter: Arc<dyn ProxyAdapter>,
-    upstream: Arc<str>,
+    upstream: Option<Arc<str>>,
+    multipath: bool,
 }
 
-impl ProxyAdapter for ChainedProxy {
+impl ConfiguredProxy {
+    fn dial_context(&self, context: &DialContext) -> DialContext {
+        if let Some(upstream) = &self.upstream {
+            return context.via_proxy(upstream);
+        }
+        // This adapter opens the transport itself. Named upstreams use their
+        // own socket options when they dial the transport.
+        let mut context = context.clone();
+        if self.multipath {
+            context.dialer = Arc::new(context.dialer.as_ref().clone().with_multipath());
+        }
+        context
+    }
+}
+
+impl ProxyAdapter for ConfiguredProxy {
     fn name(&self) -> &str {
         self.adapter.name()
     }
@@ -1572,7 +1588,7 @@ impl ProxyAdapter for ChainedProxy {
     }
 
     fn dialer_proxy(&self) -> Option<&str> {
-        Some(&self.upstream)
+        self.upstream.as_deref()
     }
 
     fn dial_tcp<'a>(
@@ -1582,7 +1598,7 @@ impl ProxyAdapter for ChainedProxy {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             self.adapter
-                .dial_tcp(metadata, &ctx.via_proxy(&self.upstream))
+                .dial_tcp(metadata, &self.dial_context(ctx))
                 .await
         })
     }
@@ -1593,7 +1609,7 @@ impl ProxyAdapter for ChainedProxy {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             self.adapter
-                .dial_datagram(metadata, &ctx.via_proxy(&self.upstream))
+                .dial_datagram(metadata, &self.dial_context(ctx))
                 .await
         })
     }
@@ -1609,6 +1625,12 @@ impl ProxyAdapter for ChainedProxy {
     fn delay_store(&self) -> Option<&DelayStore> {
         self.adapter.delay_store()
     }
+
+    fn info(&self) -> crate::adapter::ProxyInfo {
+        let mut info = self.adapter.info();
+        info.mptcp = self.multipath;
+        info
+    }
 }
 
 /// Parses a mihomo YAML `proxies:` mapping entry into a live [`ProxyAdapter`].
@@ -1622,6 +1644,10 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
     let port =
         get_u16(map, "port").ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
+    let multipath = StructureDecoder::new_proxy_or_inbound(map)
+        .get_bool_opt("mptcp")
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "http" => {
@@ -1733,10 +1759,12 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
         }
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };
-    if let Some(upstream) = get_str(map, "dialer-proxy").filter(|name| !name.is_empty()) {
-        return Ok(Arc::new(ChainedProxy {
+    let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
+    if multipath || upstream.is_some() {
+        return Ok(Arc::new(ConfiguredProxy {
             adapter,
-            upstream: upstream.into(),
+            upstream: upstream.map(Arc::from),
+            multipath,
         }));
     }
     Ok(adapter)

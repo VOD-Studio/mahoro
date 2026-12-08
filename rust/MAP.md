@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **47 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **74/74**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **20.0% (4/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **48 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 实机 **6/6**，Shadowsocks UDP 实机 **14/14**（含 UDP-over-TCP）。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **74/74**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **20.0% (4/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 20.0%）
 
@@ -96,7 +96,7 @@
 | 0 | `component/auth/` | 40 | 73 | 1 (0) | native-rust + app-replay | done (AuthStore constant-time verify) |
 | 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | done (ParseECHConfig/ParseECHConfigList in mahoro-tls::ech) |
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
-| 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | in_progress (Linux inbound MPTCP negotiation and fallback verified; outbound dialers pending) |
+| 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | done (Linux listener and outbound dialer negotiation, plain-peer and disabled-kernel fallback, provider overrides and named upstream transport verified) |
 | 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | open |
 | 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | done (HostsTable trie + /etc/hosts mtime cache in mahoro-dns::hosts) |
 | 0 | `component/slowdown/` | 114 | 61 | 2 (0) | native-rust + app-replay | open |

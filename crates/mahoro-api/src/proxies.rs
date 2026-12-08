@@ -78,7 +78,7 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
     };
     let mut result = json!({
         "type": info.proxy_type, "name": info.name, "udp": info.udp && !flag("disable-udp"),
-        "uot": uot, "xudp": xudp, "tfo": flag("tfo"), "mptcp": flag("mptcp"),
+        "uot": uot, "xudp": xudp, "tfo": flag("tfo"), "mptcp": info.mptcp,
         "smux": false, "interface": string("interface-name"),
         "routing-mark": match definition.and_then(|def| def.get("routing-mark")) {
             Some(DynValue::Int(value)) => *value,
