@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "controller-ech")]
+use axum_server::accept::Accept;
 use mahoro_core::config::NamedHttpConfig;
 use mahoro_inbound::http::{HttpRoute, handle_http_route};
 use mahoro_net::auth::AuthStore;
@@ -105,7 +107,7 @@ impl HttpListeners {
                         active.config.clone(),
                         auth.clone(),
                         live.clone(),
-                        active.tls.as_ref().map(|tls| tls.config.clone()),
+                        active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                     )),
                 );
             }
@@ -128,7 +130,7 @@ async fn serve(
     config: Arc<NamedHttpConfig>,
     users: Option<Arc<AuthStore>>,
     live: watch::Receiver<Arc<Live>>,
-    tls: Option<axum_server::tls_rustls::RustlsConfig>,
+    tls: Option<tls::Acceptor>,
 ) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -164,13 +166,22 @@ async fn serve(
                 proxy: &base.proxy,
             };
             let tunnel = current.running.tunnel.clone();
-            if let Some(tls) = tls {
-                let acceptor = tokio_rustls::TlsAcceptor::from(tls.get_inner());
-                if let Ok(stream) = acceptor.accept(stream).await {
+            match tls {
+                Some(tls::Acceptor::Rustls(config)) => {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config.get_inner());
+                    if let Ok(stream) = acceptor.accept(stream).await {
+                        let _ = handle_http_route(stream, peer, local, route, auth, tunnel).await;
+                    }
+                }
+                #[cfg(feature = "controller-ech")]
+                Some(tls::Acceptor::Ech(acceptor)) => {
+                    if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
+                        let _ = handle_http_route(stream, peer, local, route, auth, tunnel).await;
+                    }
+                }
+                None => {
                     let _ = handle_http_route(stream, peer, local, route, auth, tunnel).await;
                 }
-            } else {
-                let _ = handle_http_route(stream, peer, local, route, auth, tunnel).await;
             }
         });
     }

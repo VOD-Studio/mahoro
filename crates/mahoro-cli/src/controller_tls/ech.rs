@@ -1,54 +1,18 @@
-use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum_server::accept::Accept;
 use axum_server::{Control, Handle, Server};
 use mahoro_api::Controller;
 use mahoro_core::config::RawConfig;
 use mahoro_tls::openssl_ech::{ServerEchKeys, ServerIdentity as OpenSslIdentity, server_context};
-use openssl::ssl::{Ssl, SslContext};
-use tokio::net::TcpStream;
+use openssl::ssl::SslContext;
 use tokio::task::JoinSet;
-use tokio_openssl::SslStream;
 
 use super::{CertificateReload, Pem, ServerIdentity, bind_tcp};
-
-#[derive(Clone)]
-struct EchAcceptor(Arc<RwLock<SslContext>>);
-
-impl EchAcceptor {
-    fn replace_context(&self, context: SslContext) {
-        *self.0.write().unwrap_or_else(|error| error.into_inner()) = context;
-    }
-}
-
-impl<S: Send + 'static> Accept<TcpStream, S> for EchAcceptor {
-    type Stream = SslStream<TcpStream>;
-    type Service = S;
-    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, S)>> + Send>>;
-
-    fn accept(&self, tcp: TcpStream, service: S) -> Self::Future {
-        let context = self
-            .0
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        Box::pin(async move {
-            let ssl = Ssl::new(&context).map_err(io::Error::other)?;
-            let mut stream = SslStream::new(ssl, tcp).map_err(io::Error::other)?;
-            tokio::time::timeout(Duration::from_secs(10), Pin::new(&mut stream).accept())
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?
-                .map_err(io::Error::other)?;
-            Ok((stream, service))
-        })
-    }
-}
+use crate::tls_ech::EchAcceptor;
 
 struct Source {
     home: PathBuf,
@@ -118,7 +82,7 @@ pub(super) async fn serve(
         .map_err(|error| error.to_string())??
     };
     let listener = bind_tcp(raw, options).await?;
-    let acceptor = EchAcceptor(Arc::new(RwLock::new(context)));
+    let acceptor = EchAcceptor::new(context, Some(Duration::from_secs(10)));
     let mut paths = source.pair.watched_paths();
     paths.extend(source.keys.watched_path());
     let active = Mutex::new(active);

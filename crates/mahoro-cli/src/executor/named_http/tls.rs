@@ -1,3 +1,8 @@
+#[cfg(feature = "controller-ech")]
+mod ech;
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use axum_server::tls_rustls::RustlsConfig;
@@ -7,8 +12,15 @@ use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 use crate::executor::read_reload_path;
 use crate::tls_files::{CertificateReload, watched_path};
 
+#[derive(Clone)]
+pub(super) enum Acceptor {
+    Rustls(RustlsConfig),
+    #[cfg(feature = "controller-ech")]
+    Ech(crate::tls_ech::EchAcceptor),
+}
+
 pub(super) struct HttpTls {
-    pub(super) config: RustlsConfig,
+    pub(super) acceptor: Acceptor,
     _reload: Option<CertificateReload>,
 }
 
@@ -19,102 +31,124 @@ impl HttpTls {
             !options.client_auth_cert.is_empty(),
         );
         let client_ca = if mode.verifies_chain() {
-            if is_inline(&options.client_auth_cert) {
-                options.client_auth_cert.as_bytes().to_vec()
-            } else {
-                read_pem(home, &absolute_path(home, &options.client_auth_cert)?)?
-            }
+            Pem::from_config(home, &options.client_auth_cert)?
+                .read(home)?
+                .into_owned()
         } else {
             Vec::new()
         };
-        let certificate = &options.certificate;
-        let private_key = &options.private_key;
-        if certificate.is_empty() || private_key.is_empty() {
+        if options.certificate.is_empty() || options.private_key.is_empty() {
             return Ok(None);
         }
-        match (is_inline(certificate), is_inline(private_key)) {
-            (true, true) => Ok(Some(Self {
-                config: server_config(
-                    certificate.as_bytes(),
-                    private_key.as_bytes(),
-                    mode,
-                    &client_ca,
-                )?,
-                _reload: None,
-            })),
-            (false, false) => {
-                let pair = KeyFiles {
-                    home: home.to_owned(),
-                    certificate: absolute_path(home, certificate)?,
-                    private_key: absolute_path(home, private_key)?,
-                    client_ca,
-                    mode,
-                };
-                let config = pair.load()?;
-                let paths = [&pair.certificate, &pair.private_key]
-                    .into_iter()
-                    .filter_map(|path| watched_path(path))
-                    .collect();
-                let current = config.clone();
-                let reload = match CertificateReload::watch(paths, move || {
-                    if let Ok(replacement) = pair.load() {
-                        current.reload_from_config(replacement.get_inner());
-                    }
-                }) {
-                    Ok(reload) => reload,
-                    Err(error) => {
-                        eprintln!("watch named HTTP certificate and key: {error}");
-                        None
-                    }
-                };
-                Ok(Some(Self {
-                    config,
-                    _reload: reload,
-                }))
+        let certificate = Pem::from_config(home, &options.certificate)?;
+        let private_key = Pem::from_config(home, &options.private_key)?;
+        if matches!(certificate, Pem::File(_)) != matches!(private_key, Pem::File(_)) {
+            return Err(
+                "certificate and private key must both be PEM data or file paths".to_owned(),
+            );
+        }
+        let source = IdentitySource {
+            home: home.to_owned(),
+            certificate,
+            private_key,
+            client_ca,
+            mode,
+        };
+        #[cfg(feature = "controller-ech")]
+        if !options.ech_key.is_empty() {
+            return ech::load(source, &options.ech_key).map(Some);
+        }
+
+        let config = source.rustls_config()?;
+        let current = config.clone();
+        let reload = watch(source.paths().collect(), move || {
+            if let Ok(replacement) = source.rustls_config() {
+                current.reload_from_config(replacement.get_inner());
             }
-            _ => Err("certificate and private key must both be PEM data or file paths".to_owned()),
+        });
+        Ok(Some(Self {
+            acceptor: Acceptor::Rustls(config),
+            _reload: reload,
+        }))
+    }
+}
+
+enum Pem {
+    Inline(Vec<u8>),
+    File(PathBuf),
+}
+
+impl Pem {
+    fn from_config(home: &Path, value: &str) -> Result<Self, String> {
+        if value
+            .lines()
+            .any(|line| line.trim_start().starts_with("-----BEGIN "))
+        {
+            Ok(Self::Inline(value.as_bytes().to_vec()))
+        } else {
+            std::path::absolute(home.join(value))
+                .map(Self::File)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn read(&self, home: &Path) -> Result<Cow<'_, [u8]>, String> {
+        match self {
+            Self::Inline(bytes) => Ok(Cow::Borrowed(bytes)),
+            Self::File(path) => read_pem(home, path).map(Cow::Owned),
+        }
+    }
+
+    fn watched_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Inline(_) => None,
+            Self::File(path) => watched_path(path),
         }
     }
 }
 
-struct KeyFiles {
+struct IdentitySource {
     home: PathBuf,
-    certificate: PathBuf,
-    private_key: PathBuf,
+    certificate: Pem,
+    private_key: Pem,
     client_ca: Vec<u8>,
     mode: ClientAuthMode,
 }
 
-impl KeyFiles {
-    fn load(&self) -> Result<RustlsConfig, String> {
-        server_config(
-            &read_pem(&self.home, &self.certificate)?,
-            &read_pem(&self.home, &self.private_key)?,
+impl IdentitySource {
+    fn paths(&self) -> impl Iterator<Item = PathBuf> {
+        [
+            self.certificate.watched_path(),
+            self.private_key.watched_path(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn rustls_config(&self) -> Result<RustlsConfig, String> {
+        build_server_config_with_auth(
+            &self.certificate.read(&self.home)?,
+            &self.private_key.read(&self.home)?,
+            Vec::new(),
             self.mode,
             &self.client_ca,
         )
+        .map(RustlsConfig::from_config)
+        .map_err(|error| error.to_string())
     }
 }
 
-fn server_config(
-    certificate: &[u8],
-    private_key: &[u8],
-    mode: ClientAuthMode,
-    client_ca: &[u8],
-) -> Result<RustlsConfig, String> {
-    build_server_config_with_auth(certificate, private_key, Vec::new(), mode, client_ca)
-        .map(RustlsConfig::from_config)
-        .map_err(|error| error.to_string())
-}
-
-fn is_inline(value: &str) -> bool {
-    value
-        .lines()
-        .any(|line| line.trim_start().starts_with("-----BEGIN "))
-}
-
-fn absolute_path(home: &Path, value: &str) -> Result<PathBuf, String> {
-    std::path::absolute(home.join(value)).map_err(|error| error.to_string())
+fn watch(
+    paths: BTreeSet<PathBuf>,
+    reload: impl Fn() + Send + Sync + 'static,
+) -> Option<CertificateReload> {
+    match CertificateReload::watch(paths, reload) {
+        Ok(reload) => reload,
+        Err(error) => {
+            eprintln!("watch named HTTP TLS files: {error}");
+            None
+        }
+    }
 }
 
 fn read_pem(home: &Path, path: &Path) -> Result<Vec<u8>, String> {

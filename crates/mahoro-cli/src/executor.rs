@@ -1118,10 +1118,12 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     {
         return Err("requested inbound type is unavailable".to_owned());
     }
-    if config.named_http.iter().any(|http| {
-        let tls = &http.tls;
-        !tls.certificate.is_empty() && !tls.private_key.is_empty() && !tls.ech_key.is_empty()
-    }) {
+    if !cfg!(feature = "controller-ech")
+        && config.named_http.iter().any(|http| {
+            let tls = &http.tls;
+            !tls.certificate.is_empty() && !tls.private_key.is_empty() && !tls.ech_key.is_empty()
+        })
+    {
         return Err("ECH is unavailable for named HTTP listeners".to_owned());
     }
     Ok(())

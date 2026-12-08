@@ -6,6 +6,8 @@ mod controller_pipe;
 mod controller_tls;
 mod executor;
 mod flags;
+#[cfg(feature = "controller-ech")]
+mod tls_ech;
 mod tls_files;
 
 use std::io::{self, Read, Write};

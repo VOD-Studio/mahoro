@@ -145,7 +145,8 @@ python3 rust/app-cases/rule-provider-parity.py
 - HTTP 和 Mixed 入站对齐 Basic 鉴权的响应头及状态码。缺少凭据返回 407，错误凭据返回 403。客户端可用 `Proxy-Connection: keep-alive` 在同一连接上重试，CONNECT 应答沿用请求的 HTTP 版本。实机核对了 HTTP/1.0、大小写混合的 Basic 前缀、实际流量和 `IN-USER` 规则命中。[HTTP 入站实机对照](app-cases/http-inbound-parity.py)
 - 普通 HTTP 代理按消息边界转发，同一客户端连接可访问多个源站。相同用户和目标可复用已选路的上游连接，用户变化后按新身份选路。实机覆盖流水线请求、定长和分块传输、HEAD、重定向、HTTPS 源站、502 后继续请求，以及 Upgrade 后双向透传。已鉴权连接若显式提交错误凭据，Rust 返回 403。[HTTP 转发实机对照](app-cases/http-forwarding-parity.py)
 - `listeners:` 下的 `type: http` 支持端口列表、独立用户、入站名称和 `rule`、`proxy` 路由覆盖。省略用户表时继承全局鉴权、来源限制和跳过鉴权前缀。显式空用户表允许该监听器关闭鉴权。实机核对 CONNECT、普通 HTTP 转发、重复名称、认证表热更新和旧连接保留。[HTTP 入站实机对照](app-cases/http-inbound-parity.py)
-- 命名 HTTP 入站支持 TLS 1.2 和 1.3、内联或文件证书，以及客户端证书请求和校验模式。文件证书可热换，证书和私钥不匹配时继续使用最后一组有效凭据。实机核对轮换前连接、Basic 鉴权和 Front Door 零回退。命名 HTTP 的 ECH、REALITY 仍待迁移。[命名 HTTP TLS 实机对照](app-cases/named-http-tls-parity.py)
+- 命名 HTTP 入站支持 TLS 1.2 和 1.3、内联或文件证书，以及客户端证书请求和校验模式。文件证书可热换，证书和私钥不匹配时继续使用最后一组有效凭据。实机核对轮换前连接、Basic 鉴权和 Front Door 零回退。[命名 HTTP TLS 实机对照](app-cases/named-http-tls-parity.py)
+- Linux 的 `controller-ech` 构建支持命名 HTTP 入站的 `ech-key`。实机对照覆盖内联和多密钥文件、密钥与证书独立热换、ECH 接受和空重试列表、Basic 鉴权、mTLS 及实际转发。Front Door 在这些用例中零回退。命名 HTTP 的 REALITY 仍待迁移。[命名 HTTP ECH 实机对照](app-cases/named-http-ech-parity.py)
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
 - 出站 `tfo` 已接入 Linux TCP 拨号与控制面。内核允许时随 SYN 发送首包，服务端先发数据时等待客户端首包最多 200 毫秒，随后发起普通握手。内核关闭客户端 Fast Open 时，显式启用 `tfo` 的拨号会失败。[出站 Fast Open 实机对照](app-cases/outbound-tfo-parity.py) 核对 SYN 数据、普通 TCP 对端、`dialer-proxy`、provider 覆盖热更新和 Linux 内核禁用行为。Front Door 回退日志为空。
@@ -211,6 +212,7 @@ python3 rust/app-cases/fallback-selection-parity.py --front-door rust/app/target
 cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/named-http-ech-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围

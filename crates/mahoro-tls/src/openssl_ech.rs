@@ -134,13 +134,35 @@ pub fn server_context(
     mode: ClientAuthMode,
     client_ca: &[u8],
 ) -> Result<SslContext, CaError> {
+    build_context(identity, ech, mode, client_ca, Some(b"\x02h2\x08http/1.1"))
+}
+
+/// Builds ECH for the HTTP proxy, whose listener does not advertise ALPN.
+pub fn proxy_server_context(
+    identity: &ServerIdentity,
+    ech: &ServerEchKeys,
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+) -> Result<SslContext, CaError> {
+    build_context(identity, ech, mode, client_ca, None)
+}
+
+fn build_context(
+    identity: &ServerIdentity,
+    ech: &ServerEchKeys,
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+    alpn: Option<&'static [u8]>,
+) -> Result<SslContext, CaError> {
     let mut ctx = SslContextBuilder::new(SslMethod::tls_server())?;
     ctx.set_min_proto_version(Some(SslVersion::TLS1_2))?;
     // SSL_OP_ECH_TRIALDECRYPT. mihomo's generator gives every published key config ID 0.
     ctx.set_options(SslOptions::from_bits_retain(1 << 38));
-    ctx.set_alpn_select_callback(|_, client_protocols| {
-        select_next_proto(b"\x02h2\x08http/1.1", client_protocols).ok_or(AlpnError::NOACK)
-    });
+    if let Some(alpn) = alpn {
+        ctx.set_alpn_select_callback(move |_, client_protocols| {
+            select_next_proto(alpn, client_protocols).ok_or(AlpnError::NOACK)
+        });
+    }
     let (leaf, intermediates) = identity
         .chain
         .split_first()
