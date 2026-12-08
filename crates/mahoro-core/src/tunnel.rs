@@ -31,6 +31,7 @@ use tokio::sync::Notify;
 
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
+use crate::resource::http::HttpSettings;
 use crate::rule_provider::{RuleFileWatcher, RuleProvider, RuleProviders};
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
@@ -75,6 +76,8 @@ pub struct Tunnel {
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<RuleFileWatcher>>,
+    rule_provider_tasks: Mutex<tokio::task::JoinSet<()>>,
+    rule_provider_http: HttpSettings,
     proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
@@ -115,6 +118,8 @@ impl Tunnel {
             rules: RwLock::new(Vec::new()),
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
+            rule_provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            rule_provider_http: HttpSettings::default(),
             proxies: RwLock::new(proxies),
             resolver,
             dialer: RwLock::new(dialer),
@@ -266,6 +271,7 @@ impl Tunnel {
         }
         let resolver = Arc::new(DnsResolver::new(dns));
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
+        tunnel.rule_provider_http = HttpSettings::from(raw);
         for (name, definition) in &raw.rule_providers {
             let provider = RuleProvider::from_config(name, definition, home)
                 .map_err(|error| format!("rule provider {name}: {error}"))?;
@@ -334,7 +340,11 @@ impl Tunnel {
         &self.rule_providers
     }
 
-    pub async fn initialize_rule_providers(&self) {
+    pub async fn refresh_rule_provider(&self, provider: &RuleProvider) -> Result<(), String> {
+        provider.update(self, &self.rule_provider_http).await
+    }
+
+    pub async fn initialize_rule_providers(self: &Arc<Self>) {
         match RuleFileWatcher::start(&self.rule_providers) {
             Ok(watcher) => {
                 *self
@@ -348,13 +358,57 @@ impl Tunnel {
         for (name, provider) in &self.rule_providers {
             let provider = provider.clone();
             let name = name.clone();
+            let tunnel = self.clone();
             loading.spawn(async move {
-                if let Err(error) = provider.initialize().await {
+                if let Err(error) = provider
+                    .initialize(&tunnel, &tunnel.rule_provider_http)
+                    .await
+                {
                     eprintln!("initialize rule provider {name}: {error}");
                 }
             });
         }
-        while loading.join_next().await.is_some() {}
+        while let Some(result) = loading.join_next().await {
+            if let Err(error) = result {
+                eprintln!("initialize rule provider task: {error}");
+            }
+        }
+
+        let mut tasks = self
+            .rule_provider_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, provider) in &self.rule_providers {
+            let Some(interval) = provider.refresh_interval() else {
+                continue;
+            };
+            let mut delay = provider.initial_refresh_delay(interval);
+            let provider = Arc::downgrade(provider);
+            let tunnel = Arc::downgrade(self);
+            let name = name.clone();
+            tasks.spawn(async move {
+                let min_backoff = interval.min(Duration::from_secs(10));
+                let mut backoff = min_backoff;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
+                    else {
+                        break;
+                    };
+                    match tunnel.refresh_rule_provider(&provider).await {
+                        Ok(()) => {
+                            delay = interval;
+                            backoff = min_backoff;
+                        }
+                        Err(error) => {
+                            eprintln!("update rule provider {name}: {error}");
+                            delay = backoff;
+                            backoff = backoff.saturating_mul(2).min(interval);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     pub fn stop_rule_provider_updates(&self) {
@@ -362,6 +416,10 @@ impl Tunnel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.rule_provider_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_all();
     }
 
     /// Returns the active [`TunnelMode`].

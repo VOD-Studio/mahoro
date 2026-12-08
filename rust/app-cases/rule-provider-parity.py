@@ -2,12 +2,16 @@
 """Replay provider API and routing cases against two local daemon builds."""
 
 import argparse
+import gzip
+import hashlib
+import http.server
 import datetime
 import difflib
 import json
 from pathlib import Path
 import runpy
 import socket
+import socketserver
 import time
 
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
@@ -15,6 +19,8 @@ daemon = controller["daemon"]
 free_ports = controller["free_ports"]
 proxy_client = controller["proxy_client"]
 request = controller["request"]
+serving = controller["serving"]
+DnsTarget = controller["DnsTarget"]
 LOOPBACK = controller["LOOPBACK"]
 
 
@@ -104,12 +110,40 @@ rules:
                 client.sendall(f"CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\n".encode())
                 cases["source routing"] = wait_for_hits(control, 2)
 
+    cases.update(inline_dns_rules(binary))
     # These records contain the same rule but each process used a separately allocated backend port.
     for name in ("list", "list after refresh"):
         payload = cases[name][2]["providers"]["classical"]["payload"]
         index = payload.index(f"DST-PORT,{target}")
         payload[index] = "DST-PORT,<target port>"
     return cases
+
+
+def inline_dns_rules(binary):
+    control, mixed = free_ports(2)
+    with serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), DnsTarget)) as dns_port:
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  nameserver: ["udp://{LOOPBACK}:{dns_port}"]
+rule-providers:
+  ips:
+    type: inline
+    behavior: ipcidr
+    payload: ["192.0.2.0/24"]
+rules:
+  - RULE-SET,ips,REJECT,no-resolve
+  - RULE-SET,ips,REJECT
+  - MATCH,DIRECT
+"""
+        with daemon(binary, config, control, mixed):
+            hits = connect_for_hit(control, mixed, "lookup.example.test", 1)
+            assert hits == [0, 1, 0], hits
+            return {"IP matching uses real DNS only when requested": hits}
 
 
 def wait_for_provider(port, name, count):
@@ -188,6 +222,143 @@ def connect_for_hit(control, mixed, host, index, hits=1):
         return wait_for_hits(control, index, hits)
 
 
+class Feed(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requests.append((self.path, self.headers.get("If-None-Match"),
+                                     self.headers.get("User-Agent"), self.headers.get_all("X-Feed")))
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/rules")
+            self.end_headers()
+            return
+        status, etag, body, compressed = self.server.responses[self.path]
+        if etag and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
+        self.send_response(status)
+        if compressed and self.headers.get("Accept-Encoding") == "gzip":
+            self.send_header("Content-Encoding", "gzip")
+            body = gzip.compress(body)
+        if etag:
+            self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class ProxyFeed(Feed):
+    protocol_version = "HTTP/1.1"
+
+    def do_CONNECT(self):
+        self.server.connects.append(self.path)
+        self.send_response_only(200, "Connection established")
+        self.end_headers()
+        self.close_connection = False
+
+
+def http_providers(binary):
+    control, mixed = free_ports(2)
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), Feed)
+    server.requests = []
+    first = b"payload:\n  - '+.cold.example.test'\n"
+    second = b"payload:\n  - '+.fresh.example.test'\n  - 'second.example.test'\n"
+    limit = len(b"# comment\nallowed.example.test\n")
+    server.responses = {
+        "/rules": (200, '"one"', first, True),
+        "/periodic": (200, None, b"before-periodic.example.test\n", False),
+        "/limited": (200, None, b"# comment\nallowed.example.test\nblocked.example.test\n", False),
+        "/warm": (503, None, b"", False),
+    }
+    proxy = http.server.ThreadingHTTPServer((LOOPBACK, 0), ProxyFeed)
+    proxy.requests = []
+    proxy.connects = []
+    proxy.responses = {"/via-proxy": (200, None, b"proxied.example.test\n", False)}
+    cases = {}
+    with serving(server) as upstream, serving(proxy) as proxy_port:
+        base = f"http://{LOOPBACK}:{upstream}"
+        url = base + "/redirect"
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+global-ua: provider-parity/1
+etag-support: true
+proxies:
+  - {{name: feed-proxy, type: http, server: "{LOOPBACK}", port: {proxy_port}}}
+rule-providers:
+  main:
+    type: http
+    url: "{url}"
+    proxy: DIRECT
+    behavior: domain
+    header:
+      X-Feed: ["first", "second"]
+  periodic:
+    type: http
+    url: "{base}/periodic"
+    behavior: domain
+    format: text
+    interval: 1
+  limited:
+    type: http
+    url: "{base}/limited"
+    behavior: domain
+    format: text
+    size-limit: {limit}
+  proxied:
+    type: http
+    url: "{base}/via-proxy"
+    proxy: feed-proxy
+    behavior: domain
+    format: text
+  warm:
+    type: http
+    url: "{base}/warm"
+    path: rules/warm.txt
+    behavior: domain
+    format: text
+rules:
+  - RULE-SET,main,REJECT
+  - MATCH,DIRECT
+"""
+        with daemon(binary, config, control, mixed, {"rules/warm.txt": b"warm.example.test\n"}) as home:
+            for provider in ("main", "limited", "periodic", "warm", "proxied"):
+                cases["initial"] = wait_for_provider(control, provider, 1)
+            assert not any(path == "/warm" for path, *_ in server.requests)
+            assert proxy.connects == [f"{LOOPBACK}:{upstream}"], proxy.connects
+            assert proxy.requests[0][0] == "/via-proxy"
+            cache = home / "rules" / hashlib.md5(url.encode(), usedforsecurity=False).hexdigest()
+            assert cache.read_bytes() == first
+            assert ("/rules", None, "provider-parity/1", ["first", "second"]) in server.requests
+            cases["cold route"] = connect_for_hit(control, mixed, "a.cold.example.test", 0)
+            cases["conditional 304"] = request(control, "PUT", "/providers/rules/main")
+            assert ("/rules", '"one"', "provider-parity/1", ["first", "second"]) in server.requests
+            assert cache.read_bytes() == first
+
+            server.responses["/rules"] = (200, '"two"', second, True)
+            cases["refresh changed response"] = request(control, "PUT", "/providers/rules/main")
+            cases["updated"] = wait_for_provider(control, "main", 2)
+            assert cache.read_bytes() == second
+            cases["fresh route"] = connect_for_hit(control, mixed, "a.fresh.example.test", 0, hits=2)
+
+            server.responses["/rules"] = (503, None, b"", False)
+            cases["failed HTTP update"] = request(control, "PUT", "/providers/rules/main")
+            assert cache.read_bytes() == second
+            cases["retained after HTTP failure"] = wait_for_provider(control, "main", 2)
+            server.responses["/rules"] = (200, '"broken"', b"missing-payload", False)
+            cases["failed payload update"] = request(control, "PUT", "/providers/rules/main")
+            assert cache.read_bytes() == second
+            cases["retained after payload failure"] = wait_for_provider(control, "main", 2)
+
+            server.responses["/periodic"] = (200, None, b"refresh-one.example.test\nrefresh-two.example.test\n", False)
+            cases["interval refresh"] = wait_for_provider(control, "periodic", 2)
+    return cases
+
+
 def compare(name, expected, actual):
     failed = 0
     assert expected.keys() == actual.keys()
@@ -207,9 +378,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file"))
+    parser.add_argument("--case", choices=("inline", "file", "http"))
     args = parser.parse_args()
-    cases = {"inline": inline, "file": file_providers}
+    cases = {"inline": inline, "file": file_providers, "http": http_providers}
     selected = (args.case,) if args.case else cases
     return bool(sum(compare(name, cases[name](args.original), cases[name](args.build)) for name in selected))
 

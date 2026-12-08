@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, Local};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -14,10 +14,14 @@ use mahoro_rules::provider::ProviderRules;
 use mahoro_rules::rule::RuleMatchHelper;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::cache::EtagWithHash;
 use crate::resource::ResourceFile;
+use crate::resource::http::{Fetch, HttpResource, HttpSettings};
+use crate::tunnel::Tunnel;
 
 pub type RuleProviders = IndexMap<String, Arc<RuleProvider>>;
 
@@ -34,10 +38,12 @@ pub struct RuleProvider {
 enum Source {
     Inline,
     File(ResourceFile),
+    Http(Box<HttpResource>),
 }
 
 struct ProviderState {
     rules: Arc<ProviderRules>,
+    hash: Option<[u8; 32]>,
     updated_at: DateTime<FixedOffset>,
 }
 
@@ -77,6 +83,9 @@ impl RuleProvider {
         let source = match get("type")?.as_str() {
             "inline" => Source::Inline,
             "file" => Source::File(ResourceFile::new(home, Path::new(&get("path")?))?),
+            "http" => Source::Http(Box::new(HttpResource::from_config(
+                &decoder, home, "rules",
+            )?)),
             vehicle => return Err(format!("unsupported vehicle type: {vehicle}")),
         };
         let payload = decoder
@@ -101,6 +110,7 @@ impl RuleProvider {
             update_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ProviderState {
                 rules: Arc::new(rules),
+                hash: None,
                 updated_at,
             }),
         })
@@ -129,6 +139,7 @@ impl RuleProvider {
             vehicle_type: match self.source {
                 Source::Inline => "Inline",
                 Source::File(_) => "File",
+                Source::Http(_) => "HTTP",
             },
             updated_at: state.updated_at,
             payload: if matches!(self.source, Source::Inline) {
@@ -139,24 +150,144 @@ impl RuleProvider {
         }
     }
 
-    pub async fn update(&self) -> Result<(), String> {
-        let _update = self.update_lock.lock().await;
+    pub(crate) async fn update(
+        &self,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+    ) -> Result<(), String> {
         match &self.source {
-            Source::Inline => {
-                self.state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .updated_at = Local::now().fixed_offset();
-                Ok(())
+            Source::Http(http) => {
+                let _update = self.update_lock.lock().await;
+                self.fetch(http, tunnel, settings).await
             }
-            Source::File(file) => self.read_file(file, false).await,
+            _ => self.update_local().await,
         }
     }
 
-    pub(crate) async fn initialize(&self) -> Result<(), String> {
-        if let Source::File(file) = &self.source {
-            let _update = self.update_lock.lock().await;
-            self.read_file(file, true).await?;
+    async fn update_local(&self) -> Result<(), String> {
+        let _update = self.update_lock.lock().await;
+        match &self.source {
+            Source::Inline => self.mark_updated(),
+            Source::File(file) => self.read_file(file, false).await?,
+            Source::Http(_) => return Err("HTTP providers require the runtime tunnel".to_owned()),
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn initialize(
+        &self,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+    ) -> Result<(), String> {
+        let _update = self.update_lock.lock().await;
+        match &self.source {
+            Source::Inline => Ok(()),
+            Source::File(file) => self.read_file(file, true).await,
+            Source::Http(http) => {
+                if self.read_file(&http.file, true).await.is_ok() {
+                    return Ok(());
+                }
+                self.fetch(http, tunnel, settings).await
+            }
+        }
+    }
+
+    pub(crate) fn refresh_interval(&self) -> Option<Duration> {
+        match &self.source {
+            Source::Http(http) if !http.interval.is_zero() => Some(http.interval),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn initial_refresh_delay(&self, interval: Duration) -> Duration {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.hash.is_none() {
+            return interval.min(Duration::from_secs(10));
+        }
+        let elapsed = Local::now()
+            .signed_duration_since(state.updated_at)
+            .to_std()
+            .unwrap_or_default();
+        interval.saturating_sub(elapsed)
+    }
+
+    fn mark_updated(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .updated_at = Local::now().fixed_offset();
+    }
+
+    async fn fetch(
+        &self,
+        http: &HttpResource,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+    ) -> Result<(), String> {
+        let hash = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hash;
+        let stored = tunnel
+            .cache()
+            .filter(|_| settings.use_etag)
+            .and_then(|cache| cache.get_etag_with_hash(http.url()).ok().flatten());
+        let etag = stored
+            .as_ref()
+            .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
+            .map(|stored| stored.etag.as_str());
+
+        let output = http.fetch(tunnel, settings, etag).await?;
+        let Fetch::Content { bytes, etag } = output else {
+            let file = http.file.clone();
+            tokio::task::spawn_blocking(move || file.touch())
+                .await
+                .map_err(|error| error.to_string())?;
+            self.mark_updated();
+            return Ok(());
+        };
+        let file = http.file.clone();
+        let behavior = self.behavior;
+        let format = self.format;
+        let (rules, new_hash) = tokio::task::spawn_blocking(move || {
+            let new_hash = Sha256::digest(&bytes).into();
+            if Some(new_hash) == hash {
+                file.touch();
+                return Ok((None, new_hash));
+            }
+            let rules = ProviderRules::parse(&bytes, behavior, format)
+                .map_err(|error| error.to_string())?;
+            file.write(&bytes)?;
+            Ok::<_, String>((Some(rules), new_hash))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+
+        if let Some(rules) = rules {
+            *self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
+                rules: Arc::new(rules),
+                hash: Some(new_hash),
+                updated_at: Local::now().fixed_offset(),
+            };
+        } else {
+            self.mark_updated();
+        }
+        if let Some(cache) = tunnel.cache().filter(|_| settings.use_etag) {
+            let value = EtagWithHash {
+                hash: new_hash,
+                etag,
+                updated_unix_secs: Utc::now().timestamp().max(0) as u64,
+            };
+            if let Err(error) = cache.set_etag_with_hash(http.url(), &value) {
+                eprintln!("cache validator for rule provider {}: {error}", self.name);
+            }
         }
         Ok(())
     }
@@ -164,7 +295,7 @@ impl RuleProvider {
     fn file_path(&self) -> Option<&Path> {
         match &self.source {
             Source::File(file) => Some(file.path()),
-            Source::Inline => None,
+            Source::Inline | Source::Http(_) => None,
         }
     }
 
@@ -172,7 +303,7 @@ impl RuleProvider {
         let file = file.clone();
         let behavior = self.behavior;
         let format = self.format;
-        let (rules, modified) = tokio::task::spawn_blocking(move || {
+        let (rules, hash, modified) = tokio::task::spawn_blocking(move || {
             let path = file.checked_path()?;
             let bytes = std::fs::read(&path).map_err(|error| {
                 format!("open {}: {}", file.path().display(), file_error(&error))
@@ -183,7 +314,7 @@ impl RuleProvider {
                 .ok();
             let rules = ProviderRules::parse(&bytes, behavior, format)
                 .map_err(|error| error.to_string())?;
-            Ok::<_, String>((rules, modified))
+            Ok::<_, String>((rules, Sha256::digest(&bytes).into(), modified))
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -200,6 +331,7 @@ impl RuleProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
             rules: Arc::new(rules),
+            hash: Some(hash),
             updated_at,
         };
         Ok(())
@@ -302,7 +434,7 @@ impl RuleFileWatcher {
                         .flatten()
                         .filter_map(std::sync::Weak::upgrade)
                     {
-                        if let Err(error) = provider.update().await {
+                        if let Err(error) = provider.update_local().await {
                             eprintln!("update rule provider {}: {error}", provider.name);
                         }
                     }

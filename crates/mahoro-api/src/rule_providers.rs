@@ -37,9 +37,13 @@ async fn update(
     State(state): State<Controller>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let provider = find(&state, &name)?;
-    provider
-        .update()
+    let tunnel = state.tunnel();
+    let provider = tunnel
+        .rule_providers()
+        .get(&name)
+        .ok_or_else(ApiError::not_found)?;
+    tunnel
+        .refresh_rule_provider(provider)
         .await
         .map_err(|error| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
     Ok(StatusCode::NO_CONTENT)

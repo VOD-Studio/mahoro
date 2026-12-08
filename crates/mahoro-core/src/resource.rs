@@ -1,6 +1,8 @@
 //! Files used by configured providers and their local caches.
 
-use std::io;
+pub(crate) mod http;
+
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -23,6 +25,32 @@ impl ResourceFile {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        let path = self.checked_path()?;
+        let parent = path
+            .parent()
+            .ok_or("provider path has no parent directory")?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(bytes)
+            .and_then(|()| temporary.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn touch(&self) {
+        if let Ok(path) = self.checked_path()
+            && let Ok(file) = std::fs::File::open(path)
+        {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
     }
 
     pub(crate) fn checked_path(&self) -> Result<PathBuf, String> {

@@ -1,0 +1,339 @@
+//! HTTP vehicle for provider resources, using the kernel's active outbound adapters.
+
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::{Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use mahoro_common::metadata::{InboundType, Metadata};
+use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_outbound::adapter::BoxedStream;
+use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use md5::{Digest, Md5};
+use percent_encoding::percent_decode_str;
+use url::Url;
+
+use super::ResourceFile;
+use crate::config::RawConfig;
+use crate::tunnel::Tunnel;
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+pub(crate) struct HttpSettings {
+    pub(crate) use_etag: bool,
+    pub(crate) agent: String,
+    pub(crate) tls: TlsClientOptions,
+}
+
+impl From<&RawConfig> for HttpSettings {
+    fn from(config: &RawConfig) -> Self {
+        Self {
+            use_etag: config.etag_support,
+            agent: config.global_ua.clone(),
+            tls: TlsClientOptions {
+                custom_ca_pems: config.tls.custom_certificates.clone(),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+pub(crate) struct HttpResource {
+    url: Url,
+    source_url: String,
+    proxy: String,
+    headers: HeaderMap,
+    pub(crate) file: ResourceFile,
+    pub(crate) interval: Duration,
+    limit: Option<u64>,
+}
+
+pub(crate) enum Fetch {
+    Unchanged,
+    Content { bytes: Vec<u8>, etag: String },
+}
+
+impl HttpResource {
+    pub(crate) fn from_config(
+        decoder: &StructureDecoder<'_>,
+        home: &Path,
+        category: &str,
+    ) -> Result<Self, String> {
+        let get = |key| {
+            decoder
+                .get_string_opt(key)
+                .map(|v| v.unwrap_or_default())
+                .map_err(|error| error.to_string())
+        };
+        let source_url = get("url")?;
+        let url = Url::parse(&source_url).map_err(|error| error.to_string())?;
+        if !supported(&url) {
+            return Err("provider URL must use http or https".to_owned());
+        }
+        let path = get("path")?;
+        let path = if path.is_empty() {
+            let key = hex::encode(Md5::digest(source_url.as_bytes()));
+            PathBuf::from(category).join(key)
+        } else {
+            PathBuf::from(path)
+        };
+        let header = match decoder.get("header") {
+            None | Some(DynValue::Null) => HeaderMap::new(),
+            Some(DynValue::Map(headers)) => {
+                let mut result = HeaderMap::new();
+                let map = StructureDecoder::new_weak(headers);
+                for name in headers.keys() {
+                    let code = HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|error| error.to_string())?;
+                    let values = map
+                        .get_string_slice_opt(name)
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or_default();
+                    for value in values {
+                        result.append(
+                            code.clone(),
+                            HeaderValue::from_str(&value).map_err(|error| error.to_string())?,
+                        );
+                    }
+                }
+                result
+            }
+            _ => return Err("provider header must be a mapping".to_owned()),
+        };
+        let interval = decoder
+            .get_i64_opt("interval")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let limit = decoder
+            .get_i64_opt("size-limit")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        Ok(Self {
+            url,
+            source_url,
+            proxy: get("proxy")?,
+            headers: header,
+            file: ResourceFile::new(home, &path)?,
+            interval: Duration::from_secs(u64::try_from(interval).unwrap_or(0)),
+            limit: u64::try_from(limit).ok().filter(|&limit| limit != 0),
+        })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.source_url
+    }
+
+    pub(crate) async fn fetch(
+        &self,
+        tunnel: &Tunnel,
+        settings: &HttpSettings,
+        etag: Option<&str>,
+    ) -> Result<Fetch, String> {
+        tokio::time::timeout(
+            HTTP_TIMEOUT,
+            self.request(tunnel, &settings.agent, &settings.tls, etag),
+        )
+        .await
+        .map_err(|_| "context deadline exceeded".to_owned())?
+    }
+
+    async fn request(
+        &self,
+        tunnel: &Tunnel,
+        agent: &str,
+        tls: &TlsClientOptions,
+        etag: Option<&str>,
+    ) -> Result<Fetch, String> {
+        let mut url = self.url.clone();
+        let mut headers = self.headers.clone();
+        if !headers.contains_key(header::USER_AGENT) && !agent.is_empty() {
+            headers.insert(
+                header::USER_AGENT,
+                HeaderValue::from_str(agent).map_err(|error| error.to_string())?,
+            );
+        }
+        let conditional = etag.and_then(|value| HeaderValue::from_str(value).ok());
+        if let Some(value) = &conditional {
+            headers.insert(header::IF_NONE_MATCH, value.clone());
+        }
+        let decompress =
+            !headers.contains_key(header::ACCEPT_ENCODING) && !headers.contains_key(header::RANGE);
+        if decompress {
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        for _ in 0..10 {
+            let mut request =
+                Request::get(&url[url::Position::BeforePath..url::Position::AfterQuery])
+                    .body(Empty::<Bytes>::new())
+                    .map_err(|error| error.to_string())?;
+            request.headers_mut().clone_from(&headers);
+            let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
+            request.headers_mut().insert(
+                header::HOST,
+                HeaderValue::from_str(authority).map_err(|error| error.to_string())?,
+            );
+            if !url.username().is_empty() || url.password().is_some() {
+                let user = percent_decode_str(url.username()).decode_utf8_lossy();
+                let password =
+                    percent_decode_str(url.password().unwrap_or_default()).decode_utf8_lossy();
+                let credentials = STANDARD.encode(format!("{user}:{password}"));
+                request.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Basic {credentials}"))
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            let stream = self.connect(&url, tunnel, tls).await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let task = ConnectionTask(tokio::spawn(connection));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = response.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(location) = response.headers().get(header::LOCATION)
+            {
+                let location = location.to_str().map_err(|error| error.to_string())?;
+                let next = url.join(location).map_err(|error| error.to_string())?;
+                if !supported(&next) {
+                    return Err("provider redirect must use http or https".to_owned());
+                }
+                if next.origin() != url.origin() {
+                    headers.remove(header::AUTHORIZATION);
+                    headers.remove(header::COOKIE);
+                    headers.remove("proxy-authorization");
+                }
+                url = next;
+                continue;
+            }
+            if status == StatusCode::NOT_MODIFIED && conditional.is_some() {
+                return Ok(Fetch::Unchanged);
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "{} {}",
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("")
+                ));
+            }
+            let etag = response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let gzip = decompress
+                && response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+            let mut bytes =
+                read_body(response.into_body(), if gzip { None } else { self.limit }).await?;
+            drop(task);
+            if gzip {
+                let bound = self.limit.unwrap_or(u64::MAX);
+                bytes = tokio::task::spawn_blocking(move || {
+                    let mut decoded = Vec::new();
+                    flate2::read::MultiGzDecoder::new(&bytes[..])
+                        .take(bound)
+                        .read_to_end(&mut decoded)?;
+                    Ok::<_, std::io::Error>(decoded)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            }
+            return Ok(Fetch::Content { bytes, etag });
+        }
+        Err("stopped after 10 redirects".to_owned())
+    }
+
+    async fn connect(
+        &self,
+        url: &Url,
+        tunnel: &Tunnel,
+        tls: &TlsClientOptions,
+    ) -> Result<BoxedStream, String> {
+        let host = url
+            .host_str()
+            .ok_or("provider URL has no host")?
+            .trim_matches(['[', ']']);
+        let port = url
+            .port_or_known_default()
+            .ok_or("provider URL has no port")?;
+        let dst_ip = host.parse::<IpAddr>().ok();
+        let mut metadata = Metadata {
+            inbound_type: InboundType::Inner,
+            dst_ip,
+            dst_port: port,
+            host: if dst_ip.is_none() {
+                host.to_owned()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        let adapter = if self.proxy.is_empty() {
+            tunnel.match_proxy(&mut metadata).await.adapter
+        } else {
+            tunnel
+                .get_proxy(&self.proxy)
+                .ok_or_else(|| format!("proxy [{}] not found", self.proxy))?
+        };
+        let outbound = adapter
+            .dial_tcp(&metadata, &tunnel.dial_context())
+            .await
+            .map_err(|error| error.to_string())?;
+        if url.scheme() == "https" {
+            let client = TlsClient::new(tls).map_err(|error| error.to_string())?;
+            let stream = client
+                .connect(outbound, host)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(Box::new(stream))
+        } else {
+            Ok(outbound)
+        }
+    }
+}
+
+fn supported(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.has_host()
+}
+
+async fn read_body(mut body: hyper::body::Incoming, limit: Option<u64>) -> Result<Vec<u8>, String> {
+    let mut remaining = limit.unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    while remaining > 0 {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|error| error.to_string())?;
+        if let Ok(data) = frame.into_data() {
+            let len = (data.len() as u64).min(remaining);
+            bytes.extend_from_slice(&data[..len as usize]);
+            remaining -= len;
+        }
+    }
+    Ok(bytes)
+}
+
+struct ConnectionTask(tokio::task::JoinHandle<Result<(), hyper::Error>>);
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

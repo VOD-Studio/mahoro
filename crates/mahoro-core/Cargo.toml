@@ -18,6 +18,13 @@ low-memory = ["mahoro-rules/low-memory"]
 android-cmfa = ["mahoro-tun/android-cmfa"]
 
 [dependencies]
+base64 = "0.22"
+flate2 = "1"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+md-5 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 indexmap = { version = "2", features = ["serde"] }
 mahoro-common.workspace = true
@@ -26,12 +33,17 @@ mahoro-dns.workspace = true
 mahoro-net.workspace = true
 mahoro-outbound.workspace = true
 mahoro-rules.workspace = true
+mahoro-tls.workspace = true
 mahoro-tun.workspace = true
 notify = "8.2"
+percent-encoding = "2"
 redb = "5.0"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
+url = "2"
 
 [dev-dependencies]
 serde_json = "1"
