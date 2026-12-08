@@ -750,25 +750,57 @@ impl Tunnel {
         self.proxy_dialer.proxies.read().ok()?.get(name).cloned()
     }
 
-    /// Returns snapshots of all registered proxies (`GET /proxies`).
+    /// Returns the current state of all registered proxies.
     #[must_use]
     pub fn proxies_info(&self) -> IndexMap<String, ProxyInfo> {
-        let Ok(guard) = self.proxy_dialer.proxies.read() else {
-            return IndexMap::new();
-        };
-        guard.iter().map(|(k, v)| (k.clone(), v.info())).collect()
+        self.proxies_snapshot()
+            .into_iter()
+            .map(|(name, proxy)| (name, proxy.info()))
+            .collect()
     }
 
-    /// Switches a `Selector` group's active proxy and persists it to [`CacheStore`] (`PUT /proxies/:name`).
+    /// Clones the registered adapter handles without evaluating group selections.
+    #[must_use]
+    pub fn proxies_snapshot(&self) -> IndexMap<String, Arc<dyn ProxyAdapter>> {
+        self.proxy_dialer
+            .proxies
+            .read()
+            .map(|proxies| proxies.clone())
+            .unwrap_or_default()
+    }
+
+    /// Applies and persists a selection without rechecking the member.
     pub fn select_proxy(&self, group_name: &str, proxy_name: &str) -> Result<(), String> {
         let group = self
             .get_proxy(group_name)
             .ok_or_else(|| format!("proxy group `{group_name}` not found"))?;
         group.select(proxy_name)?;
+        self.persist_selection(group_name, proxy_name);
+        Ok(())
+    }
+
+    /// Applies a controller selection and waits for any required health probe.
+    pub async fn select_proxy_manually(
+        &self,
+        group_name: &str,
+        proxy_name: &str,
+    ) -> Result<(), String> {
+        let group = self
+            .get_proxy(group_name)
+            .ok_or_else(|| format!("proxy group `{group_name}` not found"))?;
+        let probe = group.select_with_probe(proxy_name, &self.dial_context())?;
+        self.persist_selection(group_name, proxy_name);
+        if let Some(probe) = probe {
+            // The check belongs to the daemon even if the control request disconnects.
+            let _ = tokio::spawn(probe).await;
+        }
+        Ok(())
+    }
+
+    fn persist_selection(&self, group_name: &str, proxy_name: &str) {
         if let Some(cache) = &self.cache {
             let _ = cache.set_selected(group_name, proxy_name);
         }
-        Ok(())
     }
 
     /// Returns snapshots of all compiled rules (`GET /rules`).

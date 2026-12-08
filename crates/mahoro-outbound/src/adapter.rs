@@ -716,6 +716,16 @@ pub trait ProxyAdapter: Send + Sync {
         ))
     }
 
+    /// Applies a manual selection and returns a probe when the selected member needs one.
+    fn select_with_probe(
+        &self,
+        name: &str,
+        _ctx: &DialContext,
+    ) -> Result<Option<BoxFuture<'static, ()>>, String> {
+        self.select(name)?;
+        Ok(None)
+    }
+
     /// Builds the `/proxies` API JSON snapshot for this adapter.
     fn info(&self) -> ProxyInfo {
         ProxyInfo {

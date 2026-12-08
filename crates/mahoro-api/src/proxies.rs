@@ -141,14 +141,9 @@ pub async fn list(State(state): State<Controller>) -> Json<Value> {
     let config = state.runtime.current();
     let proxies: BTreeMap<_, _> = config
         .tunnel
-        .proxies_info()
-        .into_keys()
-        .filter_map(|name| {
-            config
-                .tunnel
-                .get_proxy(&name)
-                .map(|proxy| (name, proxy_json(&config.raw, &*proxy)))
-        })
+        .proxies_snapshot()
+        .into_iter()
+        .map(|(name, proxy)| (name, proxy_json(&config.raw, &*proxy)))
         .collect();
     Json(json!({"proxies": proxies}))
 }
@@ -157,10 +152,9 @@ pub async fn groups(State(state): State<Controller>) -> Json<Value> {
     let config = state.runtime.current();
     let groups: Vec<_> = config
         .tunnel
-        .proxies_info()
-        .into_iter()
-        .filter(|(_, info)| info.all.is_some())
-        .filter_map(|(name, _)| config.tunnel.get_proxy(&name))
+        .proxies_snapshot()
+        .into_values()
+        .filter(|proxy| proxy.members().is_some())
         .map(|proxy| proxy_json(&config.raw, &*proxy))
         .collect();
     Json(json!({"proxies": (!groups.is_empty()).then_some(groups)}))
@@ -206,7 +200,13 @@ pub async fn select(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Must be a Selector"));
     }
     let selection = request.and_then(|r| r.name).unwrap_or_default();
-    if selection.is_empty() || config.tunnel.select_proxy(&name, &selection).is_err() {
+    if selection.is_empty()
+        || config
+            .tunnel
+            .select_proxy_manually(&name, &selection)
+            .await
+            .is_err()
+    {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Selector update error: proxy not exist",

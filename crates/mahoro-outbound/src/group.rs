@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyInfo,
-    ProxyType, TrackedDatagram, TrackedStream, url_test_delay,
+    ProxyType, TrackedDatagram, TrackedStream, url_test_delay, url_test_delay_expected,
 };
 
 use crate::provider::{
@@ -726,6 +726,7 @@ pub struct FallbackGroup {
     delays: DelayStore,
     meta: GroupMeta,
     fixed: RwLock<Option<String>>,
+    expected_status: Vec<RangeInclusive<u16>>,
 }
 
 impl FallbackGroup {
@@ -737,35 +738,68 @@ impl FallbackGroup {
         if proxies.is_empty() {
             return Err(format!("fallback group `{name}` has no proxies"));
         }
-        Ok(Self::with_members(name, GroupMembers::fixed(proxies), meta))
+        Ok(Self::with_members(
+            name,
+            GroupMembers::fixed(proxies),
+            Vec::new(),
+            None,
+            meta,
+        ))
     }
 
-    fn with_members(name: String, proxies: GroupMembers, meta: GroupMeta) -> Self {
+    fn with_members(
+        name: String,
+        proxies: GroupMembers,
+        expected_status: Vec<RangeInclusive<u16>>,
+        selected: Option<&str>,
+        meta: GroupMeta,
+    ) -> Self {
         Self {
             name,
             proxies,
             delays: DelayStore::new(),
-            fixed: RwLock::new(None),
+            fixed: RwLock::new(selected.map(str::to_owned)),
+            expected_status,
             meta,
         }
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
-        let snapshot = self.proxies.members();
-        if let Some(proxy) = self.fixed.read().ok().and_then(|fixed| {
-            let name = fixed.as_deref()?;
-            snapshot
-                .iter()
-                .find(|proxy| proxy.name() == name && proxy.alive_for_url(&self.proxies.test_url))
-                .cloned()
-        }) {
-            return proxy;
+        let members = self.proxies.members();
+        let mut fixed = self
+            .fixed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for proxy in members.iter() {
+            if fixed.as_deref().is_some_and(|name| proxy.name() != name) {
+                continue;
+            }
+            if proxy.alive_for_url(&self.proxies.test_url) {
+                return proxy.clone();
+            }
+            // A dead fixed node clears the selection, and this pass continues
+            // from its position. The next lookup starts from the first member.
+            *fixed = None;
         }
-        snapshot
-            .iter()
-            .find(|proxy| proxy.alive_for_url(&self.proxies.test_url))
-            .unwrap_or(&snapshot[0])
-            .clone()
+        members[0].clone()
+    }
+
+    fn set_selection(&self, target: &str) -> Result<Option<Arc<dyn ProxyAdapter>>, String> {
+        let selected = if target.is_empty() {
+            None
+        } else {
+            Some(
+                self.proxies
+                    .members()
+                    .iter()
+                    .find(|proxy| proxy.name() == target)
+                    .cloned()
+                    .ok_or_else(|| "proxy not exist".to_owned())?,
+            )
+        };
+        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
+            selected.as_ref().map(|proxy| proxy.name().to_owned());
+        Ok(selected)
     }
 }
 
@@ -845,18 +879,33 @@ impl ProxyAdapter for FallbackGroup {
         )
     }
     fn select(&self, target: &str) -> Result<(), String> {
-        if !target.is_empty()
-            && !self
-                .proxies
-                .members()
-                .iter()
-                .any(|proxy| proxy.name() == target)
-        {
-            return Err("proxy not exist".to_owned());
-        }
-        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
-            (!target.is_empty()).then(|| target.to_owned());
-        Ok(())
+        self.set_selection(target).map(|_| ())
+    }
+
+    fn select_with_probe(
+        &self,
+        name: &str,
+        ctx: &DialContext,
+    ) -> Result<Option<BoxFuture<'static, ()>>, String> {
+        let Some(proxy) = self
+            .set_selection(name)?
+            .filter(|proxy| !proxy.alive_for_url(&self.proxies.test_url))
+        else {
+            return Ok(None);
+        };
+        let context = ctx.clone();
+        let url = self.proxies.test_url.clone();
+        let expected = self.expected_status.clone();
+        Ok(Some(Box::pin(async move {
+            let _ = url_test_delay_expected(
+                proxy.as_ref(),
+                &context,
+                &url,
+                DEFAULT_TEST_TIMEOUT,
+                &expected,
+            )
+            .await;
+        })))
     }
 
     fn fixed(&self) -> Option<String> {
@@ -870,6 +919,7 @@ impl ProxyAdapter for FallbackGroup {
     }
 
     fn info(&self) -> ProxyInfo {
+        let now = self.now();
         ProxyInfo {
             name: self.name.clone(),
             proxy_type: ProxyType::Fallback,
@@ -879,7 +929,7 @@ impl ProxyAdapter for FallbackGroup {
             xudp: false,
             alive: self.alive(),
             history: self.delay_history(),
-            now: self.now(),
+            now,
             all: self.all(),
             hidden: self.meta.hidden,
             icon: self.meta.icon.clone(),
@@ -1245,7 +1295,7 @@ pub fn build_proxy_groups_with_providers(
                     CompatibleGroup {
                         proxies: configured.clone(),
                         test_url: url.clone(),
-                        expected_status: expected,
+                        expected_status: expected.clone(),
                         interval,
                         timeout,
                         lazy,
@@ -1311,11 +1361,13 @@ pub fn build_proxy_groups_with_providers(
                         meta,
                     ))
                 }
-                "fallback" => {
-                    let mut group = FallbackGroup::with_members(name.clone(), members, meta);
-                    group.fixed = RwLock::new(selected.map(str::to_owned));
-                    Arc::new(group)
-                }
+                "fallback" => Arc::new(FallbackGroup::with_members(
+                    name.clone(),
+                    members,
+                    expected,
+                    selected,
+                    meta,
+                )),
                 "load-balance" => {
                     let balance = Balance::from_config(
                         &string("strategy")?.unwrap_or_default(),
