@@ -490,15 +490,6 @@ impl Tunnel {
     }
 
     async fn initialize_rule_providers(self: &Arc<Self>) {
-        match ProviderFileWatcher::start(self.rule_providers.values()) {
-            Ok(watcher) => {
-                *self
-                    .rule_file_watcher
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = watcher;
-            }
-            Err(error) => eprintln!("watch rule providers: {error}"),
-        }
         let mut loading = tokio::task::JoinSet::new();
         for (name, provider) in &self.rule_providers {
             let provider = provider.clone();
@@ -514,6 +505,16 @@ impl Tunnel {
             if let Err(error) = result {
                 eprintln!("initialize rule provider task: {error}");
             }
+        }
+        // Bundle extraction can create provider files and their parent directories.
+        match ProviderFileWatcher::start(self.rule_providers.values()) {
+            Ok(watcher) => {
+                *self
+                    .rule_file_watcher
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = watcher;
+            }
+            Err(error) => eprintln!("watch rule providers: {error}"),
         }
 
         for (name, provider) in &self.rule_providers {

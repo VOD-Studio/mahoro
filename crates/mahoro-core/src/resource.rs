@@ -1,5 +1,6 @@
 //! Files used by configured providers and their local caches.
 
+pub(crate) mod bundle;
 pub(crate) mod http;
 
 use mahoro_outbound::adapter::BoxFuture;

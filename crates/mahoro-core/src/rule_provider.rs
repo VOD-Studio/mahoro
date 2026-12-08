@@ -15,6 +15,7 @@ use mahoro_rules::rule::RuleMatchHelper;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::resource::bundle::BundleEntry;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
@@ -27,6 +28,7 @@ pub struct RuleProvider {
     behavior: RuleBehavior,
     format: RuleFormat,
     source: Source,
+    bundle: Option<BundleEntry>,
     update_lock: tokio::sync::Mutex<()>,
     payload: Vec<String>,
     state: RwLock<ProviderState>,
@@ -89,6 +91,11 @@ impl RuleProvider {
             .get_string_slice_opt("payload")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
+        let bundle = if matches!(source, Source::Inline) {
+            None
+        } else {
+            BundleEntry::new(home, get("path-in-bundle")?)
+        };
         let rules =
             ProviderRules::from_payload(&payload, behavior).map_err(|error| error.to_string())?;
         let updated_at = if matches!(source, Source::Inline) {
@@ -103,6 +110,7 @@ impl RuleProvider {
             behavior,
             format,
             source,
+            bundle,
             payload,
             update_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ProviderState {
@@ -256,13 +264,34 @@ impl RuleProvider {
 
     async fn read_file(&self, file: &ResourceFile, initial: bool) -> Result<(), String> {
         let file = file.clone();
+        let bundle = self.bundle.as_ref().filter(|_| initial).cloned();
         let behavior = self.behavior;
         let format = self.format;
         let (rules, hash, modified) = tokio::task::spawn_blocking(move || {
-            let (bytes, modified) = file.read()?;
-            let rules = ProviderRules::parse(&bytes, behavior, format)
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((rules, Sha256::digest(&bytes).into(), modified))
+            let parse = |bytes: &[u8], modified| {
+                let rules = ProviderRules::parse(bytes, behavior, format)
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>((rules, Sha256::digest(bytes).into(), modified))
+            };
+            let local = file
+                .read()
+                .and_then(|(bytes, modified)| parse(&bytes, modified));
+            let Some(bundle) = bundle.filter(|_| local.is_err()) else {
+                return local;
+            };
+            let extract = || {
+                let (bytes, modified) = bundle.read()?;
+                let parsed = parse(&bytes, modified)?;
+                file.write(&bytes)?;
+                Ok::<_, String>(parsed)
+            };
+            match extract() {
+                Ok(parsed) => Ok(parsed),
+                Err(error) => {
+                    eprintln!("read rule bundle for {}: {error}", file.path().display());
+                    local
+                }
+            }
         })
         .await
         .map_err(|error| error.to_string())??;

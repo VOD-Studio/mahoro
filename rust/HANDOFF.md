@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。DoH 已接通 HTTP/1.1、HTTP/2 和 HTTP/3，并支持强制 HTTP/3 与 `prefer-h3` 自动选路。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **47 / 187**。规则 provider 已接入 `BundleMRS.7z`，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -100,6 +100,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 - `rule-providers` 支持 Domain、IPCIDR 和 Classical 规则，文件及 HTTP 源可读取 YAML、文本和 MRS。转发路径支持 `RULE-SET`、`src` 和 `no-resolve`，控制面支持 `GET /providers/rules` 和 `PUT /providers/rules/{name}`。
 - 文件保存或原子替换后自动刷新。HTTP 源支持自定义请求头、命名代理、ETag、本地缓存、大小限制和周期刷新。失败时继续使用最后一次成功加载的规则。Front Door 的 `-t` 校验 provider 配置，既有 Go 回退保留错误文案与标准输入。
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。
+- [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。
 
 复现实机对照
 
@@ -131,7 +132,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。规则 provider 的 bundle 文件源和 MRS 压缩字节对齐仍待完成。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。自定义 `type: direct` 出站的解析与选项仍待迁移。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
