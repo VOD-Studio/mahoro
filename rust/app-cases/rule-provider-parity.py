@@ -359,7 +359,7 @@ rules:
     return cases
 
 
-def compare(name, expected, actual):
+def compare(name, expected, actual, category="Rule providers"):
     failed = 0
     assert expected.keys() == actual.keys()
     for case, value in expected.items():
@@ -370,7 +370,7 @@ def compare(name, expected, actual):
         right = json.dumps(actual[case], indent=2, sort_keys=True).splitlines()
         print(f"FAIL {name}: {case}")
         print("\n".join(difflib.unified_diff(left, right, fromfile="mihomo", tofile="mahoro", lineterm="")))
-    print(f"Rule providers {name} parity {len(expected) - failed}/{len(expected)}")
+    print(f"{category} {name} parity {len(expected) - failed}/{len(expected)}")
     return failed
 
 

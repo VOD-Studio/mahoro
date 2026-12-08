@@ -1,6 +1,7 @@
 //! Configured outbound subscriptions and the proxy snapshots consumed by groups.
 
 use std::ops::RangeInclusive;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use fancy_regex::Regex;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_crypto::age;
 use mahoro_outbound::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
     url_test_delay_expected,
@@ -16,6 +18,11 @@ use mahoro_outbound::adapter::{
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
 use mahoro_outbound::outbound::parse_proxy;
 use mahoro_outbound::provider::{NameFilters, ProxySnapshot, ProxySource, parse_expected_status};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::resource::{ResourceFile, WatchedProvider};
 
 type Definition = IndexMap<String, DynValue>;
 
@@ -25,18 +32,24 @@ pub struct ProxyProvider {
     name: String,
     source: Source,
     state: RwLock<ProxyProviderSnapshot>,
+    resource_lock: tokio::sync::Mutex<()>,
     health: HealthSettings,
 }
 
 enum Source {
     Inline,
     Compatible,
+    File {
+        file: ResourceFile,
+        parser: Arc<ProxyParser>,
+    },
 }
 
 #[derive(Clone)]
 pub struct ProxyProviderSnapshot {
     pub proxies: ProxySnapshot,
     pub updated_at: DateTime<FixedOffset>,
+    hash: Option<[u8; 32]>,
 }
 
 struct HealthSettings {
@@ -72,22 +85,47 @@ impl HealthSettings {
 }
 
 impl ProxyProvider {
-    pub(crate) fn from_config(name: &str, definition: &Definition) -> Result<Self, String> {
+    pub(crate) fn from_config(
+        name: &str,
+        definition: &Definition,
+        home: &Path,
+    ) -> Result<Self, String> {
         let decoder = StructureDecoder::new_weak(definition);
         let vehicle = string(&decoder, "type")?;
-        if vehicle != "inline" {
-            return Err(format!("unsupport vehicle type: {vehicle}"));
-        }
         let parser = ProxyParser::parse(&decoder)?;
         let payload = proxy_maps(decoder.get("payload"))?.unwrap_or_default();
-        let proxies = parser.nodes(name, &payload)?;
+        let (source, proxies, updated_at) = match vehicle.as_str() {
+            "inline" => (
+                Source::Inline,
+                parser.nodes(name, &payload)?,
+                Local::now().fixed_offset(),
+            ),
+            "file" => {
+                let proxies = if payload.is_empty() {
+                    ProxySnapshot::default()
+                } else {
+                    parser.nodes(name, &payload)?
+                };
+                (
+                    Source::File {
+                        file: ResourceFile::new(home, Path::new(&string(&decoder, "path")?))?,
+                        parser: Arc::new(parser),
+                    },
+                    proxies,
+                    zero_time(),
+                )
+            }
+            _ => return Err(format!("unsupport vehicle type: {vehicle}")),
+        };
         Ok(Self {
             name: name.to_owned(),
-            source: Source::Inline,
+            source,
             state: RwLock::new(ProxyProviderSnapshot {
                 proxies,
-                updated_at: Local::now().fixed_offset(),
+                updated_at,
+                hash: None,
             }),
+            resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings::parse(decoder.get("health-check"))?,
         })
     }
@@ -99,10 +137,10 @@ impl ProxyProvider {
             source: Source::Compatible,
             state: RwLock::new(ProxyProviderSnapshot {
                 proxies: group.proxies,
-                updated_at: DateTime::from_timestamp(-62_135_596_800, 0)
-                    .unwrap_or_default()
-                    .fixed_offset(),
+                updated_at: zero_time(),
+                hash: None,
             }),
+            resource_lock: tokio::sync::Mutex::new(()),
             health: HealthSettings {
                 url: group.test_url,
                 timeout: DEFAULT_TEST_TIMEOUT,
@@ -119,6 +157,7 @@ impl ProxyProvider {
         match self.source {
             Source::Inline => "Inline",
             Source::Compatible => "Compatible",
+            Source::File { .. } => "File",
         }
     }
 
@@ -151,13 +190,75 @@ impl ProxyProvider {
         &self.health.url
     }
 
-    pub(crate) fn mark_updated(&self) {
-        if matches!(self.source, Source::Inline) {
-            self.state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .updated_at = Local::now().fixed_offset();
+    pub(crate) async fn refresh(&self) -> Result<(), String> {
+        match &self.source {
+            Source::Inline => self.set_updated_at(Local::now().fixed_offset()),
+            Source::Compatible => {}
+            Source::File { file, parser } => self.load_file(file, parser, false).await?,
         }
+        Ok(())
+    }
+
+    pub(crate) async fn initialize(&self) -> Result<(), String> {
+        if let Source::File { file, parser } = &self.source {
+            self.load_file(file, parser, true).await?;
+        }
+        Ok(())
+    }
+
+    fn set_updated_at(&self, stamp: DateTime<FixedOffset>) {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .updated_at = stamp;
+    }
+
+    async fn load_file(
+        &self,
+        file: &ResourceFile,
+        parser: &Arc<ProxyParser>,
+        initial: bool,
+    ) -> Result<(), String> {
+        let _update = self.resource_lock.lock().await;
+        let previous = self.snapshot().hash;
+        let name = self.name.clone();
+        let file = file.clone();
+        let parser = parser.clone();
+        let (proxies, hash, modified) = tokio::task::spawn_blocking(move || {
+            let (bytes, modified) = file.read()?;
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
+            let proxies = (Some(hash) != previous)
+                .then(|| parser.decode(&name, &bytes))
+                .transpose()?;
+            Ok::<_, String>((proxies, hash, modified))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let updated_at = if initial {
+            modified
+                .map(DateTime::<Local>::from)
+                .unwrap_or_else(Local::now)
+        } else {
+            Local::now()
+        }
+        .fixed_offset();
+        if let Some(proxies) = proxies {
+            self.replace(proxies, hash, updated_at);
+        } else {
+            self.set_updated_at(updated_at);
+        }
+        Ok(())
+    }
+
+    fn replace(&self, proxies: ProxySnapshot, hash: [u8; 32], updated_at: DateTime<FixedOffset>) {
+        *self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ProxyProviderSnapshot {
+            proxies,
+            updated_at,
+            hash: Some(hash),
+        };
     }
 
     pub async fn health_check(&self, context: &DialContext) {
@@ -182,6 +283,29 @@ impl ProxyProvider {
     }
 }
 
+fn zero_time() -> DateTime<FixedOffset> {
+    DateTime::from_timestamp(-62_135_596_800, 0)
+        .unwrap_or_default()
+        .fixed_offset()
+}
+
+impl WatchedProvider for ProxyProvider {
+    fn label(&self) -> &str {
+        &self.name
+    }
+
+    fn file_path(&self) -> Option<&Path> {
+        match &self.source {
+            Source::File { file, .. } => Some(file.path()),
+            _ => None,
+        }
+    }
+
+    fn update_file(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.refresh())
+    }
+}
+
 impl ProxySource for ProxyProvider {
     fn proxies(&self) -> ProxySnapshot {
         self.snapshot().proxies
@@ -197,6 +321,7 @@ struct ProxyParser {
     exclude: NameFilters,
     exclude_types: Vec<String>,
     overrides: ProviderOverrides,
+    age_secret_key: String,
 }
 
 impl ProxyParser {
@@ -210,12 +335,30 @@ impl ProxyParser {
             .filter(|kind| !kind.is_empty())
             .map(str::to_owned)
             .collect();
+        let age_secret_key = string(decoder, "age-secret-key")?;
+        if !age_secret_key.is_empty() {
+            age::verify_secret_keys(&[&age_secret_key])
+                .map_err(|error| format!("invalid age-secret-key: {error}"))?;
+        }
         Ok(Self {
             include,
             exclude,
             exclude_types,
             overrides: ProviderOverrides::parse(decoder)?,
+            age_secret_key,
         })
+    }
+
+    fn decode(&self, name: &str, bytes: &[u8]) -> Result<ProxySnapshot, String> {
+        #[derive(Deserialize)]
+        struct Subscription {
+            proxies: Option<Vec<Definition>>,
+        }
+        let data = age::decrypt_bytes(bytes, &[&self.age_secret_key])
+            .map_err(|error| format!("decrypt config error: {error}"))?;
+        let document: Subscription = mahoro_common::yaml::from_slice(&data)?;
+        let proxies = document.proxies.ok_or("file must have a `proxies` field")?;
+        self.nodes(name, &proxies)
     }
 
     fn nodes(&self, name: &str, definitions: &[Definition]) -> Result<ProxySnapshot, String> {

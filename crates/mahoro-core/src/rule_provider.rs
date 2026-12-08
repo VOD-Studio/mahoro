@@ -1,8 +1,7 @@
 //! Loaded rule providers shared by the tunnel and the controller.
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Local, Utc};
@@ -12,16 +11,14 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_rules::mrs::{RuleBehavior, RuleFormat};
 use mahoro_rules::provider::ProviderRules;
 use mahoro_rules::rule::RuleMatchHelper;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use crate::cache::EtagWithHash;
-use crate::resource::ResourceFile;
 use crate::resource::http::{Fetch, HttpResource, HttpSettings};
+use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
+use mahoro_outbound::adapter::BoxFuture;
 
 pub type RuleProviders = IndexMap<String, Arc<RuleProvider>>;
 
@@ -304,14 +301,7 @@ impl RuleProvider {
         let behavior = self.behavior;
         let format = self.format;
         let (rules, hash, modified) = tokio::task::spawn_blocking(move || {
-            let path = file.checked_path()?;
-            let bytes = std::fs::read(&path).map_err(|error| {
-                format!("open {}: {}", file.path().display(), file_error(&error))
-            })?;
-            let modified = path
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok();
+            let (bytes, modified) = file.read()?;
             let rules = ProviderRules::parse(&bytes, behavior, format)
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>((rules, Sha256::digest(&bytes).into(), modified))
@@ -348,102 +338,16 @@ impl RuleProvider {
     }
 }
 
-fn file_error(error: &std::io::Error) -> String {
-    use std::io::ErrorKind;
-    match error.kind() {
-        ErrorKind::NotFound => "no such file or directory".to_owned(),
-        ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        _ => error.to_string(),
+impl WatchedProvider for RuleProvider {
+    fn label(&self) -> &str {
+        &self.name
     }
-}
 
-pub(crate) struct RuleFileWatcher {
-    _watcher: RecommendedWatcher,
-    task: JoinHandle<()>,
-}
-
-impl Drop for RuleFileWatcher {
-    fn drop(&mut self) {
-        self.task.abort();
+    fn file_path(&self) -> Option<&Path> {
+        self.file_path()
     }
-}
 
-impl RuleFileWatcher {
-    pub(crate) fn start(providers: &RuleProviders) -> Result<Option<Self>, notify::Error> {
-        let mut files: HashMap<PathBuf, Vec<_>> = HashMap::new();
-        for provider in providers.values() {
-            if let Some(path) = provider.file_path() {
-                files
-                    .entry(path.to_owned())
-                    .or_default()
-                    .push(Arc::downgrade(provider));
-            }
-        }
-        if files.is_empty() {
-            return Ok(None);
-        }
-        let parents: HashSet<_> = files
-            .keys()
-            .filter_map(|path| path.parent().map(Path::to_owned))
-            .collect();
-        let files = Arc::new(files);
-        let pending = Arc::new(Mutex::new(HashSet::new()));
-        let (wake, mut events) = mpsc::channel(1);
-        let queue = pending.clone();
-        let watched_files = files.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else { return };
-                if event.kind.is_access() {
-                    return;
-                }
-                let mut changed = queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                changed.extend(
-                    event
-                        .paths
-                        .into_iter()
-                        .filter(|path| watched_files.contains_key(path)),
-                );
-                if !changed.is_empty() {
-                    let _ = wake.try_send(());
-                }
-            })?;
-        for parent in parents {
-            if let Err(error) = watcher.watch(&parent, RecursiveMode::NonRecursive) {
-                eprintln!(
-                    "watch rule provider directory {}: {error}",
-                    parent.display()
-                );
-            }
-        }
-        let task = tokio::spawn(async move {
-            while events.recv().await.is_some() {
-                // Coalesce the create/write/rename events emitted by a single file save.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let paths = std::mem::take(
-                    &mut *pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                for path in paths {
-                    for provider in files
-                        .get(&path)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(std::sync::Weak::upgrade)
-                    {
-                        if let Err(error) = provider.update_local().await {
-                            eprintln!("update rule provider {}: {error}", provider.name);
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Some(Self {
-            _watcher: watcher,
-            task,
-        }))
+    fn update_file(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.update_local())
     }
 }

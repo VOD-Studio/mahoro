@@ -221,7 +221,7 @@ impl Executor {
         let stats = ConnectionManager::new();
         cache.set_store_selected(config.raw.profile.store_selected);
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
-        tunnel.initialize_rule_providers().await;
+        tunnel.initialize_providers().await;
         let live = Live::new(config.raw, tunnel).await?;
         let (sender, rx) = watch::channel(Arc::new(live));
         let mut pending = Vec::new();
@@ -317,14 +317,14 @@ impl Executor {
                     old.tunnel.stats().clone(),
                     &self.home,
                 )?;
-                tunnel.initialize_rule_providers().await;
+                tunnel.initialize_providers().await;
                 Live::new(config.raw, tunnel).await?
             }
         };
         self.replace_listeners(&mut listeners, live, rebuild)
             .await?;
         if rebuild {
-            old.tunnel.stop_rule_provider_updates();
+            old.tunnel.stop_provider_updates();
         }
         Ok(())
     }

@@ -6,6 +6,7 @@ import datetime
 from pathlib import Path
 import runpy
 import socketserver
+import time
 import urllib.parse
 import uuid
 
@@ -135,12 +136,118 @@ rules: ["MATCH,mixed"]
         return cases
 
 
+def wait_until(read, ready, message):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        value = read()
+        if ready(value):
+            return value
+        time.sleep(0.025)
+    raise AssertionError(message)
+
+
+def nodes_yaml(port, *names):
+    proxies = [f'  - {{name: "{name}", type: socks5, server: "{LOOPBACK}", port: {port}}}' for name in names]
+    return ("proxies:\n" + "\n".join(proxies) + "\n").encode()
+
+
+def file_providers(binary):
+    ctl, mixed, destination = free_ports(3)
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks:
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  disk:
+    type: file
+    path: nodes/active.yaml
+  standby:
+    type: file
+    path: nodes/standby.yaml
+    payload:
+      - {{name: fallback, type: socks5, server: "{LOOPBACK}", port: {socks}}}
+proxy-groups:
+  - {{name: picked, type: select, use: [disk]}}
+rules: ["MATCH,picked"]
+"""
+        cases = {}
+        provider = "/providers/proxies/disk"
+        group = "/proxies/picked"
+        with daemon(binary, config, ctl, mixed, {"nodes/active.yaml": nodes_yaml(socks, "alpha", "beta")}) as home:
+            path = home / "nodes" / "active.yaml"
+
+            def get(label, endpoint):
+                result = request(ctl, "GET", endpoint)
+                cases[label] = result
+                assert result[0] == 200
+                return result[2]
+
+            def wait_for_members(names):
+                wait_until(
+                    lambda: request(ctl, "GET", group)[2]["all"],
+                    lambda members: members == names,
+                    f"provider group did not load {names}",
+                )
+
+            wait_for_members(["alpha", "beta"])
+            first = normalize_provider(get("disk snapshot", provider))
+            assert abs(first.timestamp() - path.stat().st_mtime) < 0.001
+            standby = get("missing file with payload", "/providers/proxies/standby")
+            normalize_provider(standby)
+            assert [proxy["name"] for proxy in standby["proxies"]] == ["fallback"]
+            cases["missing file update"] = request(ctl, "PUT", "/providers/proxies/standby")
+            assert cases["missing file update"][0] == 503
+            error = cases["missing file update"][2]
+            error["message"] = error["message"].replace(str(home), "<home>")
+
+            cases["select beta"] = request(ctl, "PUT", group, body={"name": "beta"})
+            assert cases["select beta"][0] == 204
+            with proxy_client(mixed, destination, "http") as stream:
+                stream.sendall(b"ping")
+                assert stream.recv(4) == b"pong"
+                cases["unchanged update"] = request(ctl, "PUT", provider)
+                assert cases["unchanged update"][0] == 204
+                tracked = request(ctl, "GET", "/connections")[2]["connections"]
+                assert len(tracked) == 1
+                cases["connection retained after unchanged update"] = tracked[0]["chains"]
+
+                path.write_bytes(b"other: true\n")
+                cases["invalid file update"] = request(ctl, "PUT", provider)
+                assert cases["invalid file update"][0] == 503
+                current = get("invalid file retains members", group)
+                normalize_proxy(current)
+                assert current["all"] == ["alpha", "beta"] and current["now"] == "beta"
+
+                replacement = path.with_suffix(".new")
+                replacement.write_bytes(nodes_yaml(socks, "beta", "gamma"))
+                replacement.replace(path)
+                wait_for_members(["beta", "gamma"])
+                tracked = request(ctl, "GET", "/connections")[2]["connections"]
+                assert len(tracked) == 1
+                cases["connection retained after replacement"] = tracked[0]["chains"]
+            current = get("group after rename", group)
+            normalize_proxy(current)
+            assert current["now"] == "beta"
+            later = normalize_provider(get("file snapshot after rename", provider))
+            assert later > first
+
+            path.write_bytes(nodes_yaml(socks, "gamma"))
+            wait_for_members(["gamma"])
+            current = get("selection after removal", group)
+            normalize_proxy(current)
+            assert current["now"] == "gamma"
+        return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--case", choices=("inline", "file"))
     args = parser.parse_args()
-    return bool(compare("proxy inline", inline(args.original), inline(args.build)))
+    cases = {"inline": inline, "file": file_providers}
+    selected = (args.case,) if args.case else cases
+    return bool(sum(compare(name, cases[name](args.original), cases[name](args.build), "Proxy providers") for name in selected))
 
 
 if __name__ == "__main__":

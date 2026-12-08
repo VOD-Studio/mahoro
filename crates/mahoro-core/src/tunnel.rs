@@ -33,8 +33,9 @@ use tokio::sync::Notify;
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
+use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
-use crate::rule_provider::{RuleFileWatcher, RuleProvider, RuleProviders};
+use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::stats::{ConnectionManager, NewTrackerParams};
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
@@ -77,7 +78,8 @@ pub struct Tunnel {
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
     rule_providers: RuleProviders,
-    rule_file_watcher: Mutex<Option<RuleFileWatcher>>,
+    rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
+    proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     rule_provider_tasks: Mutex<tokio::task::JoinSet<()>>,
     rule_provider_http: HttpSettings,
     proxy_providers: ProxyProviders,
@@ -121,6 +123,7 @@ impl Tunnel {
             rules: RwLock::new(Vec::new()),
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
+            proxy_file_watcher: Mutex::new(None),
             rule_provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
             rule_provider_http: HttpSettings::default(),
             proxy_providers: ProxyProviders::new(),
@@ -306,7 +309,7 @@ impl Tunnel {
             if name == "default" {
                 return Err("can not defined a provider called `default`".to_owned());
             }
-            let provider = ProxyProvider::from_config(name, definition)
+            let provider = ProxyProvider::from_config(name, definition, home)
                 .map_err(|error| format!("parse proxy provider {name} error: {error}"))?;
             tunnel
                 .proxy_providers
@@ -374,8 +377,34 @@ impl Tunnel {
     }
 
     pub async fn refresh_proxy_provider(&self, provider: &ProxyProvider) -> Result<(), String> {
-        provider.mark_updated();
-        Ok(())
+        provider.refresh().await
+    }
+
+    pub async fn initialize_providers(self: &Arc<Self>) {
+        match ProviderFileWatcher::start(self.proxy_providers.values()) {
+            Ok(watcher) => {
+                *self
+                    .proxy_file_watcher
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = watcher;
+            }
+            Err(error) => eprintln!("watch proxy providers: {error}"),
+        }
+        let mut loading = tokio::task::JoinSet::new();
+        for provider in self.proxy_providers.values() {
+            let provider = provider.clone();
+            loading.spawn(async move {
+                if let Err(error) = provider.initialize().await {
+                    eprintln!("initialize proxy provider {}: {error}", provider.name());
+                }
+            });
+        }
+        while let Some(result) = loading.join_next().await {
+            if let Err(error) = result {
+                eprintln!("initialize proxy provider task: {error}");
+            }
+        }
+        self.initialize_rule_providers().await;
     }
 
     #[must_use]
@@ -387,8 +416,8 @@ impl Tunnel {
         provider.update(self, &self.rule_provider_http).await
     }
 
-    pub async fn initialize_rule_providers(self: &Arc<Self>) {
-        match RuleFileWatcher::start(&self.rule_providers) {
+    async fn initialize_rule_providers(self: &Arc<Self>) {
+        match ProviderFileWatcher::start(self.rule_providers.values()) {
             Ok(watcher) => {
                 *self
                     .rule_file_watcher
@@ -454,7 +483,11 @@ impl Tunnel {
         }
     }
 
-    pub fn stop_rule_provider_updates(&self) {
+    pub fn stop_provider_updates(&self) {
+        self.proxy_file_watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.rule_file_watcher
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
