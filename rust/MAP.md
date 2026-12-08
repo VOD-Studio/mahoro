@@ -68,7 +68,7 @@
 | 1 | `log/` | 192 | 60 | 9 (0) | native-rust + app-replay | open |
 | 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | open |
 | 2 | `component/trie/` | 1103 | 0 | 6 (1) | cgo-unit + wire | done (byte-exact MRSv1 verified) |
-| 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | open |
+| 3 | `component/geodata/router/` | 765 | 14 | 5 (0) | native-rust + app-replay | done (prost protobuf + Succinct/Mph/GeoIP matchers) |
 | 5 | `constant/` | 1196 | 0 | 4 (0) | native-rust + app-replay | open |
 | 6 | `common/callback/` | 93 | 69 | 3 (0) | native-rust + app-replay | open |
 | 6 | `component/mmdb/` | 159 | 59 | 6 (1) | cgo-unit + wire | open |
@@ -77,9 +77,9 @@
 | 6 | `context/` | 90 | 75 | 3 (0) | native-rust + app-replay | open |
 | 6 | `rules/wrapper/` | 84 | 76 | 1 (0) | native-rust + app-replay | open |
 | 9 | `component/generator/` | 134 | 76 | 3 (2) | cgo-unit + wire | done (uuid/ss/reality/wg wired, fallback 70%; ech/vless/sudoku deferred) |
-| 9 | `component/geodata/` | 448 | 26 | 27 (14) | cgo-unit + wire | open |
-| 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | open |
-| 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | open |
+| 9 | `component/geodata/` | 448 | 26 | 27 (14) | cgo-unit + wire | done (attrs + negation + succinct/mph dispatcher) |
+| 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | done (streaming seek varint decoder) |
+| 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | done (standard protobuf loader) |
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | open |
 | 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | open |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | open |
