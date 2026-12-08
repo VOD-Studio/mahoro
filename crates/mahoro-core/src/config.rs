@@ -613,6 +613,12 @@ pub struct ValidatedConfig {
     pub sub_rules: Arc<HashMap<String, Vec<RuleRef>>>,
 }
 
+impl ValidatedConfig {
+    pub(crate) fn all_rules(&self) -> impl Iterator<Item = &RuleRef> {
+        self.rules.iter().chain(self.sub_rules.values().flatten())
+    }
+}
+
 /// Decrypts (if age-armored) and unmarshals `RawConfig` over `DefaultRawConfig`.
 pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
     let decrypted =

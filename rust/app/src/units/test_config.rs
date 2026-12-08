@@ -160,7 +160,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         config.raw.geodata_mode |= flags.geodata_mode;
     }
     let validate_dns = validated.as_ref().is_some_and(|config| {
-        Tunnel::needs_dns_geodata(&config.raw)
+        Tunnel::needs_geodata(config)
             || !config.raw.dns.nameserver_policy.is_empty()
             || !config.raw.dns.direct_nameserver.is_empty()
             || !config.raw.dns.proxy_server_nameserver.is_empty()

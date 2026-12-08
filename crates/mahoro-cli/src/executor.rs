@@ -522,7 +522,7 @@ impl Executor {
                         .clone_from(&old.raw.lan_disallowed_ips);
                 }
                 ensure_supported_inbounds(raw)?;
-                Tunnel::prepare_dns_geodata(raw, &self.home).await?;
+                Tunnel::prepare_geodata(&config, &self.home).await?;
                 let tunnel = Tunnel::from_validated_config_at(
                     &config,
                     Some(self.cache.clone()),

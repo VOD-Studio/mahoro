@@ -29,14 +29,14 @@ use crate::resource::http::{HttpResource, HttpSettings};
 use crate::rule_provider::{RuleProvider, RuleProviders};
 
 #[derive(Clone, Copy)]
-enum Geodata {
+pub(crate) enum Geodata {
     GeoIp,
     GeoSite,
     Mmdb,
 }
 
 impl Geodata {
-    fn path(self, home: &Path) -> PathBuf {
+    pub(crate) fn path(self, home: &Path) -> PathBuf {
         let names: &[&str] = match self {
             Self::GeoIp => &["GeoIP.dat"],
             Self::GeoSite => &["GeoSite.dat"],
@@ -99,7 +99,7 @@ fn policy_selector(key: &str) -> (PolicySelector, &str) {
     }
 }
 
-fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
+fn required_geodata(raw: &RawConfig, routing_geosite: bool) -> impl Iterator<Item = Geodata> {
     let filters = &raw.dns.fallback_filter;
     let has_fallback = !raw.dns.fallback.is_empty();
     let has_geosite_policy = raw
@@ -126,22 +126,29 @@ fn required_geodata(raw: &RawConfig) -> impl Iterator<Item = Geodata> {
             } else {
                 Geodata::Mmdb
             }),
-        (has_geosite_policy || has_fakeip_geosite || (has_fallback && !filters.geosite.is_empty()))
-            .then_some(Geodata::GeoSite),
+        (routing_geosite
+            || has_geosite_policy
+            || has_fakeip_geosite
+            || (has_fallback && !filters.geosite.is_empty()))
+        .then_some(Geodata::GeoSite),
     ]
     .into_iter()
     .flatten()
 }
 
-pub(crate) fn needs_geodata(raw: &RawConfig) -> bool {
-    required_geodata(raw).next().is_some()
+pub(crate) fn needs_geodata(raw: &RawConfig, routing_geosite: bool) -> bool {
+    required_geodata(raw, routing_geosite).next().is_some()
 }
 
-pub(crate) async fn prepare_geodata(raw: &RawConfig, home: &Path) -> Result<(), String> {
+pub(crate) async fn prepare_geodata(
+    raw: &RawConfig,
+    home: &Path,
+    routing_geosite: bool,
+) -> Result<(), String> {
     let loader = LoaderKind::parse(&raw.geodata_loader);
     let matcher = SiteMatcherKind::parse(&raw.geosite_matcher);
     let settings = HttpSettings::from(raw);
-    for kind in required_geodata(raw) {
+    for kind in required_geodata(raw, routing_geosite) {
         let path = kind.path(home);
         let existing = path.clone();
         let available = tokio::task::spawn_blocking(move || kind.available(&existing, loader))

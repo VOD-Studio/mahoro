@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use mahoro_common::constant::{DnsMode, TunnelMode};
+use mahoro_common::constant::{DnsMode, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
@@ -27,6 +27,7 @@ use mahoro_outbound::adapter::{
 use mahoro_outbound::group::build_proxy_groups_with_providers;
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
 use mahoro_outbound::provider::ProxySource;
+use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
 use serde::Serialize;
@@ -36,6 +37,7 @@ use tokio::sync::Notify;
 use crate::cache::CacheStore;
 use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
+use crate::geosite::{self, GeoSiteRules};
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
@@ -81,6 +83,7 @@ pub struct Tunnel {
     mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
+    geosite_rules: Option<GeoSiteRules>,
     rule_providers: RuleProviders,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
@@ -124,6 +127,7 @@ impl Tunnel {
             mode: AtomicU8::new(mode_to_u8(mode)),
             sniffer_enabled: AtomicBool::new(false),
             rules: RwLock::new(Vec::new()),
+            geosite_rules: None,
             rule_providers: RuleProviders::new(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
@@ -150,7 +154,14 @@ impl Tunnel {
             .iter()
             .map(|line| parse_rule_line(line, None).map_err(|e| format!("rule `{line}`: {e}")))
             .collect::<Result<_, _>>()?;
-        Self::build(raw, rules, cache, ConnectionManager::new(), Path::new("."))
+        Self::build(
+            raw,
+            rules,
+            None,
+            cache,
+            ConnectionManager::new(),
+            Path::new("."),
+        )
     }
 
     /// Rebuilds the routing tables while preserving the daemon's active connections and counters.
@@ -168,28 +179,50 @@ impl Tunnel {
         stats: Arc<ConnectionManager>,
         home: &Path,
     ) -> Result<Arc<Self>, String> {
-        Self::build(&config.raw, config.rules.clone(), cache, stats, home)
+        Self::build(
+            &config.raw,
+            config.rules.clone(),
+            Some(&config.sub_rules),
+            cache,
+            stats,
+            home,
+        )
     }
 
-    /// Checks whether DNS needs to load external geodata filters.
+    /// Checks whether configured rules or DNS filters need external geodata.
     #[must_use]
-    pub fn needs_dns_geodata(raw: &RawConfig) -> bool {
-        crate::dns_config::needs_geodata(raw)
+    pub fn needs_geodata(config: &ValidatedConfig) -> bool {
+        crate::dns_config::needs_geodata(
+            &config.raw,
+            !geosite::lists(config.all_rules()).is_empty(),
+        )
     }
 
-    /// Prepares geodata before activating fallback DNS filters.
-    pub async fn prepare_dns_geodata(raw: &RawConfig, home: &Path) -> Result<(), String> {
-        crate::dns_config::prepare_geodata(raw, home).await
+    /// Prepares geodata before activating the configured tunnel.
+    pub async fn prepare_geodata(config: &ValidatedConfig, home: &Path) -> Result<(), String> {
+        crate::dns_config::prepare_geodata(
+            &config.raw,
+            home,
+            !geosite::lists(config.all_rules()).is_empty(),
+        )
+        .await
     }
 
     fn build(
         raw: &RawConfig,
         rules: Vec<RuleRef>,
+        sub_rules: Option<&SubRulesMap>,
         cache: Option<Arc<CacheStore>>,
         stats: Arc<ConnectionManager>,
         home: &Path,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
+        let sites = GeoSiteRules::new(raw, home);
+        sites.preload(geosite::lists(
+            rules
+                .iter()
+                .chain(sub_rules.into_iter().flat_map(|map| map.values().flatten())),
+        ))?;
         let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
 
         // Build DNS resolver from RawConfig
@@ -317,6 +350,7 @@ impl Tunnel {
         };
         let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
+        tunnel.geosite_rules = Some(sites);
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.rule_providers = rule_providers;
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
@@ -698,7 +732,14 @@ impl Tunnel {
                 proxy: rw.adapter().to_string(),
                 index,
                 disabled: rw.is_disabled(),
-                size: -1,
+                size: match rw.rule_type() {
+                    RuleType::GeoSite => self
+                        .geosite_rules
+                        .as_ref()
+                        .map_or(0, |sites| sites.count(rw.payload()))
+                        as i64,
+                    _ => -1,
+                },
                 hit_at: rule_time(rw.hit_at()),
                 miss_at: rule_time(rw.miss_at()),
                 hit_count: rw.hit_count(),
@@ -870,6 +911,11 @@ impl Tunnel {
                     .is_some_and(|proxy| proxy.proxy_type() == ProxyType::Pass)
             }),
             match_rule_set: Some(&match_rule_set),
+            match_geosite: Some(&|site, domain| {
+                self.geosite_rules
+                    .as_ref()
+                    .is_some_and(|geo| geo.matches(site, domain))
+            }),
             ..Default::default()
         };
         let (matched, adapter) = rule.matches(metadata, &mut helper);

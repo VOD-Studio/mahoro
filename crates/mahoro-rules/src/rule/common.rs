@@ -503,7 +503,7 @@ impl Rule for GeoIpRule {
     }
 }
 
-/// `GEOSITE,<site-code>,<adapter>` (runtime matcher attached by config loader).
+/// `GEOSITE,<site-code>,<adapter>`.
 #[derive(Debug)]
 pub struct GeoSiteRule {
     country: String,
@@ -529,13 +529,13 @@ impl Rule for GeoSiteRule {
         RuleType::GeoSite
     }
 
-    fn matches(
-        &self,
-        _metadata: &mut Metadata,
-        _helper: &mut RuleMatchHelper<'_>,
-    ) -> (bool, String) {
-        // Bound to loaded geodata::DomainMatcher during runtime config execution (Phase 2).
-        (false, String::new())
+    fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
+        let host = metadata.rule_host();
+        let matched = !host.is_empty()
+            && helper
+                .match_geosite
+                .is_some_and(|matches| matches(&self.country, host));
+        (matched, self.adapter.clone())
     }
 
     fn adapter(&self) -> &str {

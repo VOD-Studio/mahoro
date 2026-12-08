@@ -38,6 +38,7 @@ impl fmt::Display for RuleError {
 impl std::error::Error for RuleError {}
 
 pub type RuleSetMatcher<'a> = dyn Fn(&str, &mut Metadata, &mut RuleMatchHelper<'_>) -> bool + 'a;
+pub type GeoSiteMatcher<'a> = dyn Fn(&str, &str) -> bool + 'a;
 
 /// Optional callbacks invoked lazily by rules that need IP resolution, process lookup,
 /// or `PASS-RULE` inspection (mirroring `constant.RuleMatchHelper`).
@@ -50,6 +51,8 @@ pub struct RuleMatchHelper<'a> {
     /// Returns `true` if `adapter_name` is a `PASS` proxy adapter.
     pub check_pass_rule: Option<&'a dyn Fn(&str) -> bool>,
     pub match_rule_set: Option<&'a RuleSetMatcher<'a>>,
+    /// Matches a domain against a named GeoSite list.
+    pub match_geosite: Option<&'a GeoSiteMatcher<'a>>,
 }
 
 /// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).
@@ -69,6 +72,11 @@ pub trait Rule: Send + Sync + fmt::Debug {
     /// Returns rule-provider names referenced by this rule (used by `RULE-SET` and logic rules).
     fn provider_names(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Returns the component rules of a logic rule.
+    fn children(&self) -> &[RuleRef] {
+        &[]
     }
 }
 

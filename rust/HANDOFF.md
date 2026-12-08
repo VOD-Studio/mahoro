@@ -41,6 +41,11 @@
 - FakeIP 黑白名单也支持 `geosite:` 和 `rule-set:`，包括一个条目中的多个列表、GeoSite 属性及动态 provider。实机覆盖切换黑白名单、空白名单、无效域名或 provider 的错误响应、GeoSite 下载与热更新。
 - `profile.store-fake-ip: true` 将 IPv4/IPv6 租约的双向记录和分配位置在同一事务中写入 `mahoro-cache.redb`。实机验证重启后的反查转发、关闭存储时使用内存池、并发分配、网段更换、地址回绕及清空后重启。切换配置时，缓存拒绝旧网段的迟到写入。
 
+## Geo 数据选路
+
+- `GEOSITE` 已接入真实流量选路，覆盖顶层规则、逻辑规则和 `sub-rules`。启动和 `-t` 会补齐所需数据库。控制面报告列表记录数，无法加载列表的配置热重载保留当前路由及禁用状态。[GeoSite 选路实机对照](app-cases/geosite-routing-parity.py) 验证了 `succinct` 和 `mph` 两种匹配器。
+- GEOIP 和 ASN 的路由数据库接线、仅由动态 classical provider 引入列表时的下载，以及 Geo 数据更新路由仍待覆盖。
+
 ## VMess UDP
 
 - [实机对照](app-cases/vmess-udp-parity.py) **7/7**，覆盖 AES-GCM、ChaCha20-Poly1305、`none`、WebSocket、SOCKS5 `dialer-proxy` 和 `packet` 别名。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。

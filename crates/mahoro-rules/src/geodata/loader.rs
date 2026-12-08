@@ -285,6 +285,33 @@ pub fn build_geosite_matcher_from_bytes(
     loader: LoaderKind,
     matcher_kind: SiteMatcherKind,
 ) -> Result<Box<dyn DomainMatcher>, GeodataError> {
+    build_geosite_matcher(query, matcher_kind, |list_name| match loader {
+        LoaderKind::Standard => load_site_standard(geosite_bytes, list_name),
+        LoaderKind::MemConservative => {
+            let mut cursor = Cursor::new(geosite_bytes);
+            let raw = emit_entry_bytes(&mut cursor, list_name)?;
+            Ok(GeoSite::decode(raw.as_slice())?.domain)
+        }
+    })
+}
+
+/// Loads and compiles a GeoSite list using the configured file loader.
+pub fn build_geosite_matcher_from_path(
+    path: &Path,
+    query: &str,
+    loader: LoaderKind,
+    matcher_kind: SiteMatcherKind,
+) -> Result<Box<dyn DomainMatcher>, GeodataError> {
+    build_geosite_matcher(query, matcher_kind, |list_name| {
+        load_site_from_path(path, list_name, loader)
+    })
+}
+
+fn build_geosite_matcher(
+    query: &str,
+    matcher_kind: SiteMatcherKind,
+    load: impl FnOnce(&str) -> Result<Vec<Domain>, GeodataError>,
+) -> Result<Box<dyn DomainMatcher>, GeodataError> {
     if query.is_empty() {
         return Err(GeodataError::EmptyCode);
     }
@@ -304,14 +331,7 @@ pub fn build_geosite_matcher_from_bytes(
     }
     let attrs = AttributeList::parse(parts);
 
-    let mut domains = match loader {
-        LoaderKind::Standard => load_site_standard(geosite_bytes, list_name)?,
-        LoaderKind::MemConservative => {
-            let mut cursor = Cursor::new(geosite_bytes);
-            let raw = emit_entry_bytes(&mut cursor, list_name)?;
-            GeoSite::decode(raw.as_slice())?.domain
-        }
-    };
+    let mut domains = load(list_name)?;
 
     if !attrs.is_empty() {
         domains.retain(|d| attrs.matches(d));

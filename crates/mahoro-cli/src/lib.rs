@@ -120,8 +120,8 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
 
 /// Validates a parsed configuration and installs any required DNS geodata.
 pub fn validate_config_at(config: &ValidatedConfig, home: &Path) -> Result<(), String> {
-    if Tunnel::needs_dns_geodata(&config.raw) {
-        runtime()?.block_on(Tunnel::prepare_dns_geodata(&config.raw, home))?;
+    if Tunnel::needs_geodata(config) {
+        runtime()?.block_on(Tunnel::prepare_geodata(config, home))?;
     }
     Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), home)?;
     Ok(())
@@ -333,7 +333,7 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     ensure_supported_inbounds(&config.raw).ok()?;
     check_controller(&config.raw).ok()?;
     let runtime = runtime().ok()?;
-    if let Err(error) = runtime.block_on(Tunnel::prepare_dns_geodata(&config.raw, &settings.home)) {
+    if let Err(error) = runtime.block_on(Tunnel::prepare_geodata(&config, &settings.home)) {
         eprintln!("{error}");
         return Some(ExitCode::FAILURE);
     }
@@ -371,7 +371,7 @@ fn start(settings: Settings, config: ValidatedConfig) -> Result<(), String> {
     ensure_supported_inbounds(&config.raw)?;
     check_controller(&config.raw)?;
     let runtime = runtime()?;
-    runtime.block_on(Tunnel::prepare_dns_geodata(&config.raw, &settings.home))?;
+    runtime.block_on(Tunnel::prepare_geodata(&config, &settings.home))?;
     run_daemon(runtime, settings, config)
 }
 

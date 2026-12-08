@@ -149,6 +149,10 @@ impl Rule for LogicRule {
         }
         names
     }
+
+    fn children(&self) -> &[RuleRef] {
+        &self.rules
+    }
 }
 
 fn match_sub_rules(
