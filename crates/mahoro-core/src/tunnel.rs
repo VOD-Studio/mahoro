@@ -299,6 +299,7 @@ impl Tunnel {
                 "arc" => CacheAlgorithm::Arc,
                 _ => CacheAlgorithm::Lru,
             },
+            tls_options: crate::dns_config::tls_options(raw),
             ..Default::default()
         };
         let resolver = if raw.dns.enable {

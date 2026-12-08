@@ -17,6 +17,7 @@
 - [上游截断实机对照](app-cases/dns-truncated-upstream-parity.py) 验证收到带 TC 标记的 UDP 应答后，对同一上游发起 TCP 查询。TCP 拨号重新按网络类型选路，完整答复进入缓存。覆盖引导解析、记录中途截断和 TCP 不可用时的控制面错误响应。
 - [TCP 上游远端解析实机对照](app-cases/dns-remote-bootstrap-parity.py) 验证显式选择远端代理时保留原始 DNS 上游域名，由代理解析。选择组切换到 `DIRECT` 后使用 `default-nameserver` 引导。DoT 和 DoH 回环用例也验证了连接时保留域名及 TLS 校验。
 - [DNS 上游配置实机对照](app-cases/dns-nameserver-config-parity.py) 核对 `-t` 与重载对空 `nameserver`、空 `default-nameserver`、非 IP 引导地址、IPv4/IPv6 和系统 DNS 别名的处理。
+- [DNS TLS 实机对照](app-cases/dns-tls-parity.py) 验证 DoT、DoH 待配置 `tls.custom-certifactes` 后信任本地证书，无效条目和有效条目并存时仍能完成握手，重载移除证书后重新拒绝连接。
 - [系统 DNS 实机对照](app-cases/dns-system-parity.py) 在独立网络及挂载命名空间验证 `system`、`system://`、`dhcp://system`、引导解析、A/TXT/NXDOMAIN、TCP 重试和系统上游列表重载。POSIX 读取 `/etc/resolv.conf`，Windows 通过 `ipconfig` 读取启用且有网关的网卡。清空应答缓存保留当前系统上游列表，配置重载重新发现上游。
 - 设置 `dns.enable: false` 后，出站通过进程共享的系统解析器查询。隔离实机用例覆盖配置重载期间的系统服务器地址复用，以及无可用系统地址时采用 mihomo 的备用服务器。Windows 系统上游发现模块通过了 Windows GNU 目标的编译检查，完整 Windows 构建仍需 MinGW C 工具链，运行时实机验证待完成。
 - [DNS 回退实机对照](app-cases/dns-fallback-parity.py) 验证策略优先级、按域名直接使用回退上游、CIDR/LAN/GeoIP/GeoSite 过滤、主上游出错与空应答，以及按需和并行查询。GeoIP 和 GeoSite 可读取数据目录中已有的 `.dat` 和 MMDB 文件。

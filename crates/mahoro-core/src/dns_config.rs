@@ -21,6 +21,7 @@ use mahoro_rules::mmdb::{self, IpReader};
 use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
+use mahoro_tls::{ca::build_root_store, client::TlsClientOptions};
 
 use crate::config::{RawConfig, RawDns, StringOrVec};
 use crate::resource::ResourceFile;
@@ -257,6 +258,17 @@ pub(crate) fn primary_nameservers(
         return Err("default nameserver should be pure IP".into());
     }
     Ok((primary, bootstrap))
+}
+
+pub(crate) fn tls_options(raw: &RawConfig) -> TlsClientOptions {
+    let mut options = TlsClientOptions::default();
+    for certificate in &raw.tls.custom_certificates {
+        match build_root_store(false, std::slice::from_ref(certificate)) {
+            Ok(_) => options.custom_ca_pems.push(certificate.clone()),
+            Err(error) => eprintln!("DNS custom certificate: {error}"),
+        }
+    }
+    options
 }
 
 fn geosite_matcher(
