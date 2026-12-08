@@ -421,8 +421,14 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
     let (restart, mut restart_requests) = mpsc::channel(1);
     let controller = Controller::new(executor.clone()).with_restart(restart);
     let mut servers = ControllerListeners::default();
+    // The reference starts the initial controller before applying global inbound options.
     servers
-        .replace(&settings.home, executor.current().raw, &controller)
+        .replace(
+            &settings.home,
+            executor.current().raw,
+            &controller,
+            Default::default(),
+        )
         .await;
 
     let mut background_tasks = JoinSet::new();
@@ -451,7 +457,8 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
                 #[cfg(unix)]
                 DaemonSignal::Reload => match executor.reload_from_source(&settings.flags).await {
                     Ok(raw) => {
-                        servers.replace(&settings.home, raw, &controller).await;
+                        let options = raw.tcp_listen_options();
+                        servers.replace(&settings.home, raw, &controller, options).await;
                         controller.log(LogLevel::Info, "Configuration reloaded");
                     }
                     Err(error) => {

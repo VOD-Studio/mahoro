@@ -14,6 +14,7 @@ use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, TunnelMode};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::yaml;
 use mahoro_crypto::age;
+use mahoro_net::listener::TcpListenOptions;
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::RuleRef;
 use mahoro_rules::rule::parser::parse_rule_line;
@@ -211,6 +212,14 @@ impl Default for RawConfig {
             sniffer: RawSniffer::default(),
             tls: RawTls::default(),
             clash_for_android: RawClashForAndroid::default(),
+        }
+    }
+}
+
+impl RawConfig {
+    pub fn tcp_listen_options(&self) -> TcpListenOptions {
+        TcpListenOptions {
+            fast_open: self.inbound_tfo,
         }
     }
 }

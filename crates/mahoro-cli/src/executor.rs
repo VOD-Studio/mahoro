@@ -22,6 +22,7 @@ use mahoro_inbound::mixed::handle_mixed_conn;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_conn};
 use mahoro_inbound::tunnel::{self as tunnel_inbound, ForwardTarget, TunnelRoute};
 use mahoro_net::auth::AuthStore;
+use mahoro_net::listener::{TcpListenOptions, bind_tcp_listener};
 use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -191,22 +192,18 @@ enum BoundListener {
 }
 
 impl BoundListener {
-    fn bind(key: ListenerKey) -> io::Result<Self> {
-        Self::bind_with_mark(key, 0)
-    }
-
-    fn bind_with_mark(key: ListenerKey, mark: i32) -> io::Result<Self> {
+    fn bind(key: ListenerKey, mark: i32, options: TcpListenOptions) -> io::Result<Self> {
         let address = key.address;
-        let (kind, protocol) = match key.transport {
-            ListenerTransport::Tcp => (Type::STREAM, Protocol::TCP),
-            ListenerTransport::Udp => (Type::DGRAM, Protocol::UDP),
-        };
-        let socket = Socket::new(Domain::for_address(address), kind, Some(protocol))?;
-        #[cfg(not(windows))]
+        let dual_stack = address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
         if key.transport == ListenerTransport::Tcp {
-            socket.set_reuse_address(true)?;
+            return bind_tcp_listener(address, dual_stack, mark, options).map(Self::Tcp);
         }
-        if address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) {
+        let socket = Socket::new(
+            Domain::for_address(address),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        if dual_stack {
             socket.set_only_v6(false)?;
         }
         #[cfg(target_os = "linux")]
@@ -217,13 +214,7 @@ impl BoundListener {
         let _ = mark;
         socket.bind(&address.into())?;
         socket.set_nonblocking(true)?;
-        match key.transport {
-            ListenerTransport::Tcp => {
-                socket.listen(1024)?;
-                TcpListener::from_std(socket.into()).map(Self::Tcp)
-            }
-            ListenerTransport::Udp => UdpSocket::from_std(socket.into()).map(Self::Udp),
-        }
+        UdpSocket::from_std(socket.into()).map(Self::Udp)
     }
 
     fn spawn(
@@ -310,7 +301,12 @@ fn listener_task(
     })
 }
 
-type ListenerTasks = BTreeMap<ListenerKey, JoinHandle<()>>;
+struct ListenerTask {
+    task: JoinHandle<()>,
+    options: TcpListenOptions,
+}
+
+type ListenerTasks = BTreeMap<ListenerKey, ListenerTask>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TunnelBinding {
@@ -322,7 +318,7 @@ struct TunnelBinding {
 }
 
 impl TunnelBinding {
-    async fn bind(&self) -> io::Result<BoundListener> {
+    async fn bind(&self, options: TcpListenOptions) -> io::Result<BoundListener> {
         let (host, port) =
             split_tunnel_address(&self.address).ok_or(io::ErrorKind::InvalidInput)?;
         let port = if port.is_empty() {
@@ -357,7 +353,7 @@ impl TunnelBinding {
             address,
             transport: self.transport,
         };
-        BoundListener::bind_with_mark(key, self.routing_mark)
+        BoundListener::bind(key, self.routing_mark, options)
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
@@ -417,6 +413,7 @@ impl TunnelListeners {
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) {
+        let options = live.borrow().running.raw.tcp_listen_options();
         let mut desired = HashSet::new();
         let mut ordered = Vec::new();
         for binding in named.into_iter().flat_map(named_tunnel_bindings) {
@@ -472,7 +469,7 @@ impl TunnelListeners {
                         format!("invalid target address {}", binding.target),
                     )
                 })?;
-                Ok::<_, io::Error>((binding.bind().await?, target))
+                Ok::<_, io::Error>((binding.bind(options).await?, target))
             }
             .await;
             let (listener, target) = match opened {
@@ -550,8 +547,11 @@ impl DnsListeners {
         };
         for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
             let key = ListenerKey { address, transport };
-            let listener = match BoundListener::bind_with_mark(key, config.dns.listen_routing_mark)
-            {
+            let listener = match BoundListener::bind(
+                key,
+                config.dns.listen_routing_mark,
+                config.tcp_listen_options(),
+            ) {
                 Ok(listener) => listener,
                 Err(error) => {
                     eprintln!("DNS listener {key}: {error}");
@@ -633,11 +633,12 @@ impl Executor {
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
         tunnel.initialize_providers().await;
         let live = Live::new(config.raw, tunnel).await?;
+        let options = live.running.raw.tcp_listen_options();
         let (sender, rx) = watch::channel(Arc::new(live));
         let mut pending = Vec::new();
         for key in sender.borrow().listener_keys() {
-            let listener =
-                BoundListener::bind(key).map_err(|err| format!("listen {key}: {err}"))?;
+            let listener = BoundListener::bind(key, 0, options)
+                .map_err(|err| format!("listen {key}: {err}"))?;
             pending.push((key, listener));
         }
         cache.set_fakeip_ranges(
@@ -651,7 +652,10 @@ impl Executor {
         let udp_sessions = SocksUdpSessions::default();
         let listeners = pending
             .into_iter()
-            .map(|(key, listener)| (key, listener.spawn(key, rx.clone(), &udp_sessions)))
+            .map(|(key, listener)| {
+                let task = listener.spawn(key, rx.clone(), &udp_sessions);
+                (key, ListenerTask { task, options })
+            })
             .collect();
         let mut dns = DnsListeners::default();
         dns.update(rx.clone()).await;
@@ -878,6 +882,7 @@ impl Executor {
     ) -> Result<(), String> {
         let mut pending = Vec::new();
         let mut stopped = Vec::new();
+        let options = live.running.raw.tcp_listen_options();
         let keys: std::collections::BTreeSet<_> = live.listener_keys().collect();
         for key in keys
             .iter()
@@ -897,23 +902,22 @@ impl Executor {
                 .collect();
             for old in overlapping {
                 if let Some(task) = tasks.remove(&old) {
-                    task.abort();
-                    let _ = task.await;
-                    stopped.push(old);
+                    task.task.abort();
+                    let _ = task.task.await;
+                    stopped.push((old, task.options));
                 }
             }
-            match BoundListener::bind(key) {
+            match BoundListener::bind(key, 0, options) {
                 Ok(listener) => pending.push((key, listener)),
                 Err(error) => {
                     drop(pending);
-                    for old in stopped {
-                        let listener = BoundListener::bind(old).map_err(|rollback| {
-                            format!("listen {key}: {error}; restore {old}: {rollback}")
-                        })?;
-                        tasks.insert(
-                            old,
-                            listener.spawn(old, self.live.subscribe(), &self.udp_sessions),
-                        );
+                    for (old, options) in stopped {
+                        let listener =
+                            BoundListener::bind(old, 0, options).map_err(|rollback| {
+                                format!("listen {key}: {error}; restore {old}: {rollback}")
+                            })?;
+                        let task = listener.spawn(old, self.live.subscribe(), &self.udp_sessions);
+                        tasks.insert(old, ListenerTask { task, options });
                     }
                     return Err(format!("listen {key}: {error}"));
                 }
@@ -942,15 +946,13 @@ impl Executor {
             .collect();
         for address in retired {
             if let Some(task) = tasks.remove(&address) {
-                task.abort();
-                let _ = task.await;
+                task.task.abort();
+                let _ = task.task.await;
             }
         }
         for (key, listener) in pending {
-            tasks.insert(
-                key,
-                listener.spawn(key, self.live.subscribe(), &self.udp_sessions),
-            );
+            let task = listener.spawn(key, self.live.subscribe(), &self.udp_sessions);
+            tasks.insert(key, ListenerTask { task, options });
         }
         Ok(())
     }

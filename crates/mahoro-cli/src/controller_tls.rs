@@ -25,15 +25,16 @@ type TlsServer = Server<SocketAddr, RustlsAcceptor>;
 pub(crate) async fn serve(
     home: &Path,
     raw: &RawConfig,
+    options: mahoro_net::listener::TcpListenOptions,
     controller: &Controller,
     control: Control,
     tasks: &mut JoinSet<io::Result<()>>,
 ) -> Result<(), String> {
     #[cfg(feature = "controller-ech")]
     if !raw.tls.ech_key.is_empty() {
-        return ech::serve(home, raw, controller, control, tasks).await;
+        return ech::serve(home, raw, options, controller, control, tasks).await;
     }
-    let (server, reload) = bind(home, raw).await?;
+    let (server, reload) = bind(home, raw, options).await?;
     let server = server.handle(Handle::with_control(control));
     let router = controller.clone().router_with_config(raw);
     tasks.spawn(async move {
@@ -46,6 +47,7 @@ pub(crate) async fn serve(
 async fn bind(
     home: &Path,
     raw: &RawConfig,
+    options: mahoro_net::listener::TcpListenOptions,
 ) -> Result<(TlsServer, Option<CertificateReload>), String> {
     let identity = Arc::new(ServerIdentity::from_config(home, raw)?);
     let config = {
@@ -55,7 +57,7 @@ async fn bind(
             .map_err(|error| error.to_string())??
     };
     let address = &raw.external_controller_tls;
-    let listener = bind_tcp(raw)
+    let listener = bind_tcp(raw, options)
         .await?
         .into_std()
         .map_err(|error| format!("external-controller-tls {address}: {error}"))?;
@@ -75,9 +77,12 @@ async fn bind(
     Ok((server, rotation))
 }
 
-async fn bind_tcp(raw: &RawConfig) -> Result<TcpListener, String> {
+async fn bind_tcp(
+    raw: &RawConfig,
+    options: mahoro_net::listener::TcpListenOptions,
+) -> Result<TcpListener, String> {
     let address = &raw.external_controller_tls;
-    crate::controller_listeners::bind_tcp(address, raw.external_controller_routing_mark)
+    crate::controller_listeners::bind_tcp(address, raw.external_controller_routing_mark, options)
         .await
         .map_err(|error| format!("external-controller-tls {address}: {error}"))
 }

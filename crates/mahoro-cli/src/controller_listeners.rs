@@ -10,7 +10,7 @@ use axum_server::{Control, Handle, Server};
 use mahoro_api::Controller;
 use mahoro_common::constant::LogLevel;
 use mahoro_core::config::RawConfig;
-use socket2::{Domain, Protocol, Socket, Type};
+use mahoro_net::listener::{TcpListenOptions, bind_tcp_listener};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -29,6 +29,7 @@ impl ControllerListeners {
         home: &Path,
         mut raw: Arc<RawConfig>,
         controller: &Controller,
+        options: TcpListenOptions,
     ) {
         // Release the old listeners before rebinding, including when a port stays the same.
         self.stop().await;
@@ -44,7 +45,7 @@ impl ControllerListeners {
 
         let addr = &raw.external_controller;
         if !addr.is_empty() {
-            match bind_tcp(addr, raw.external_controller_routing_mark).await {
+            match bind_tcp(addr, raw.external_controller_routing_mark, options).await {
                 Ok(listener) => {
                     if raw.log_level != LogLevel::Silent
                         && let Ok(address) = listener.local_addr()
@@ -66,6 +67,7 @@ impl ControllerListeners {
             && let Err(error) = controller_tls::serve(
                 home,
                 &raw,
+                options,
                 controller,
                 self.control.clone(),
                 &mut self.tasks,
@@ -152,7 +154,11 @@ fn log_error(controller: &Controller, message: String) {
     controller.log(LogLevel::Error, message);
 }
 
-pub(crate) async fn bind_tcp(address: &str, mark: i32) -> io::Result<TcpListener> {
+pub(crate) async fn bind_tcp(
+    address: &str,
+    mark: i32,
+    options: TcpListenOptions,
+) -> io::Result<TcpListener> {
     let wildcard = address.starts_with(':');
     let address = if wildcard {
         format!("[::]{address}")
@@ -161,29 +167,7 @@ pub(crate) async fn bind_tcp(address: &str, mark: i32) -> io::Result<TcpListener
     };
     let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no controller addresses");
     for address in tokio::net::lookup_host(address).await? {
-        let result = (|| {
-            let socket = Socket::new(
-                Domain::for_address(address),
-                Type::STREAM,
-                Some(Protocol::TCP),
-            )?;
-            #[cfg(not(windows))]
-            socket.set_reuse_address(true)?;
-            if wildcard {
-                socket.set_only_v6(false)?;
-            }
-            #[cfg(target_os = "linux")]
-            if mark != 0 {
-                socket.set_mark(mark as u32)?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = mark;
-            socket.bind(&address.into())?;
-            socket.listen(1024)?;
-            socket.set_nonblocking(true)?;
-            TcpListener::from_std(socket.into())
-        })();
-        match result {
+        match bind_tcp_listener(address, wildcard, mark, options) {
             Ok(listener) => return Ok(listener),
             Err(err) => error = err,
         }

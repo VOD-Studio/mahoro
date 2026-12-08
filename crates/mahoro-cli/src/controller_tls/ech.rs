@@ -96,6 +96,7 @@ struct Active {
 pub(super) async fn serve(
     home: &Path,
     raw: &RawConfig,
+    options: mahoro_net::listener::TcpListenOptions,
     controller: &Controller,
     control: Control,
     tasks: &mut JoinSet<io::Result<()>>,
@@ -116,7 +117,7 @@ pub(super) async fn serve(
         .await
         .map_err(|error| error.to_string())??
     };
-    let listener = bind_tcp(raw).await?;
+    let listener = bind_tcp(raw, options).await?;
     let acceptor = EchAcceptor(Arc::new(RwLock::new(context)));
     let mut paths = source.pair.watched_paths();
     paths.extend(source.keys.watched_path());
