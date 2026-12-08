@@ -1,0 +1,634 @@
+//! RFC 6455 WebSocket byte-stream transport (with V2Ray/mihomo `max-early-data` header support)
+//! and HTTPUpgrade (`Upgrade: websocket` raw byte-stream) transport.
+//!
+//! Ported from `reference/mihomo/transport/vmess/websocket.go` and `transport/v2ray-plugin/`.
+
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use rand::RngExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const OP_CONT: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
+
+/// Configuration for WebSocket and HTTPUpgrade client handshakes.
+#[derive(Debug, Clone)]
+pub struct WsOptions {
+    pub path: String,
+    pub host: String,
+    pub headers: Vec<(String, String)>,
+    /// Optional V2Ray early-data header name (e.g. `Sec-WebSocket-Protocol`).
+    pub early_data_header: Option<String>,
+    /// Optional initial payload to carry in early-data header (when enabled).
+    pub early_data: Vec<u8>,
+}
+
+impl Default for WsOptions {
+    fn default() -> Self {
+        Self {
+            path: "/".to_string(),
+            host: "localhost".to_string(),
+            headers: Vec::new(),
+            early_data_header: None,
+            early_data: Vec::new(),
+        }
+    }
+}
+
+/// Performs an HTTPUpgrade (`Upgrade: websocket`) client handshake and returns the raw stream.
+pub async fn connect_httpupgrade<IO: AsyncRead + AsyncWrite + Unpin>(
+    mut io: IO,
+    opts: &WsOptions,
+) -> io::Result<IO> {
+    let path = if opts.path.is_empty() {
+        "/"
+    } else {
+        opts.path.as_str()
+    };
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n",
+        opts.host
+    );
+    for (k, v) in &opts.headers {
+        if !k.eq_ignore_ascii_case("host")
+            && !k.eq_ignore_ascii_case("connection")
+            && !k.eq_ignore_ascii_case("upgrade")
+        {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+
+    io.write_all(req.as_bytes()).await?;
+    io.flush().await?;
+
+    let head = read_http_header_block(&mut io).await?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 101 ") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HTTPUpgrade rejected: {status_line}"),
+        ));
+    }
+    Ok(io)
+}
+
+/// Accepts an incoming HTTPUpgrade request on a server stream and replies `101 Switching Protocols`.
+pub async fn accept_httpupgrade<IO: AsyncRead + AsyncWrite + Unpin>(mut io: IO) -> io::Result<IO> {
+    let head = read_http_header_block(&mut io).await?;
+    let has_upgrade = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("upgrade:"));
+    if !has_upgrade {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Upgrade header in HTTPUpgrade request",
+        ));
+    }
+    io.write_all(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .await?;
+    io.flush().await?;
+    Ok(io)
+}
+
+/// Performs an RFC 6455 WebSocket client handshake over `io` and returns a framed [`WsStream`].
+pub async fn connect_ws<IO: AsyncRead + AsyncWrite + Unpin>(
+    mut io: IO,
+    opts: &WsOptions,
+) -> io::Result<WsStream<IO>> {
+    let mut nonce = [0u8; 16];
+    rand::rng().fill(&mut nonce);
+    let key = BASE64_STD.encode(nonce);
+    let expected_accept = compute_ws_accept(&key);
+
+    let path = if opts.path.is_empty() {
+        "/"
+    } else {
+        opts.path.as_str()
+    };
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\n\
+         Sec-WebSocket-Version: 13\r\n",
+        opts.host
+    );
+    if let Some(ed_hdr) = &opts.early_data_header
+        && !opts.early_data.is_empty()
+    {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&opts.early_data);
+        req.push_str(&format!("{ed_hdr}: {encoded}\r\n"));
+    }
+    for (k, v) in &opts.headers {
+        if !k.eq_ignore_ascii_case("host")
+            && !k.eq_ignore_ascii_case("upgrade")
+            && !k.eq_ignore_ascii_case("connection")
+            && !k.eq_ignore_ascii_case("sec-websocket-key")
+            && !k.eq_ignore_ascii_case("sec-websocket-version")
+        {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+
+    io.write_all(req.as_bytes()).await?;
+    io.flush().await?;
+
+    let head = read_http_header_block(&mut io).await?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 101 ") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("WebSocket upgrade failed: {status_line}"),
+        ));
+    }
+
+    let got_accept = head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("sec-websocket-accept")
+            .then(|| v.trim().to_string())
+    });
+    if got_accept.as_deref() != Some(expected_accept.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Sec-WebSocket-Accept mismatch",
+        ));
+    }
+
+    Ok(WsStream::new(io, true))
+}
+
+/// Accepts an RFC 6455 WebSocket upgrade on a server stream and returns a framed [`WsStream`].
+pub async fn accept_ws<IO: AsyncRead + AsyncWrite + Unpin>(mut io: IO) -> io::Result<WsStream<IO>> {
+    let head = read_http_header_block(&mut io).await?;
+    let key = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| v.trim().to_string())
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Sec-WebSocket-Key"))?;
+    let accept = compute_ws_accept(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    io.write_all(resp.as_bytes()).await?;
+    io.flush().await?;
+    Ok(WsStream::new(io, false))
+}
+
+async fn read_http_header_block<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while buf.len() < 16 * 1024 {
+        r.read_exact(&mut byte).await?;
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            return String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP headers"));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "HTTP upgrade header exceeds 16 KiB",
+    ))
+}
+
+/// RFC 6455 framed WebSocket stream exposed as a continuous `AsyncRead + AsyncWrite` byte stream.
+pub struct WsStream<IO> {
+    io: IO,
+    is_client: bool,
+    read_raw: Vec<u8>,
+    read_payload: VecDeque<u8>,
+    eof: bool,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+}
+
+impl<IO> WsStream<IO> {
+    /// Wraps an already-upgraded transport in a WebSocket frame codec.
+    pub fn new(io: IO, is_client: bool) -> Self {
+        Self {
+            io,
+            is_client,
+            read_raw: Vec::with_capacity(4096),
+            read_payload: VecDeque::new(),
+            eof: false,
+            write_buf: Vec::new(),
+            write_pos: 0,
+        }
+    }
+
+    fn drain_frames(&mut self) -> io::Result<()> {
+        loop {
+            if self.read_raw.len() < 2 {
+                return Ok(());
+            }
+            let b0 = self.read_raw[0];
+            let b1 = self.read_raw[1];
+            let opcode = b0 & 0x0f;
+            let masked = (b1 & 0x80) != 0;
+            let mut idx = 2usize;
+
+            let payload_len = match b1 & 0x7f {
+                126 => {
+                    if self.read_raw.len() < idx + 2 {
+                        return Ok(());
+                    }
+                    let n = u16::from_be_bytes([self.read_raw[idx], self.read_raw[idx + 1]]);
+                    idx += 2;
+                    usize::from(n)
+                }
+                127 => {
+                    if self.read_raw.len() < idx + 8 {
+                        return Ok(());
+                    }
+                    let n = u64::from_be_bytes(
+                        self.read_raw[idx..idx + 8].try_into().expect("8 bytes"),
+                    );
+                    idx += 8;
+                    usize::try_from(n).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "WS frame too large")
+                    })?
+                }
+                n => usize::from(n),
+            };
+
+            let mask_key = if masked {
+                if self.read_raw.len() < idx + 4 {
+                    return Ok(());
+                }
+                let k = [
+                    self.read_raw[idx],
+                    self.read_raw[idx + 1],
+                    self.read_raw[idx + 2],
+                    self.read_raw[idx + 3],
+                ];
+                idx += 4;
+                Some(k)
+            } else {
+                None
+            };
+
+            if self.read_raw.len() < idx + payload_len {
+                return Ok(());
+            }
+
+            let mut payload = self.read_raw[idx..idx + payload_len].to_vec();
+            self.read_raw.drain(..idx + payload_len);
+
+            if let Some(mask) = mask_key {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[i & 3];
+                }
+            }
+
+            match opcode {
+                OP_CONT | OP_TEXT | OP_BINARY => {
+                    self.read_payload.extend(payload);
+                }
+                OP_CLOSE => {
+                    self.eof = true;
+                    return Ok(());
+                }
+                OP_PING => {
+                    // Queue a Pong frame in write_buf if idle; otherwise ignore safely.
+                    if self.write_pos == self.write_buf.len() {
+                        self.write_buf.clear();
+                        self.write_pos = 0;
+                        encode_ws_frame(OP_PONG, self.is_client, &payload, &mut self.write_buf);
+                    }
+                }
+                OP_PONG => {}
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown WebSocket opcode {other:#x}"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn encode_ws_frame(opcode: u8, mask: bool, payload: &[u8], out: &mut Vec<u8>) {
+    out.push(0x80 | (opcode & 0x0f));
+    let mask_bit = if mask { 0x80u8 } else { 0x00u8 };
+    let len = payload.len();
+    if len < 126 {
+        out.push(mask_bit | (len as u8));
+    } else if len <= usize::from(u16::MAX) {
+        out.push(mask_bit | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    if mask {
+        let mut key = [0u8; 4];
+        rand::rng().fill(&mut key);
+        out.extend_from_slice(&key);
+        let start = out.len();
+        out.extend_from_slice(payload);
+        for (i, byte) in out[start..].iter_mut().enumerate() {
+            *byte ^= key[i & 3];
+        }
+    } else {
+        out.extend_from_slice(payload);
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for WsStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.read_payload.is_empty() {
+                let to_copy = buf.remaining().min(this.read_payload.len());
+                for _ in 0..to_copy {
+                    if let Some(b) = this.read_payload.pop_front() {
+                        buf.put_slice(&[b]);
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            let mut tmp = [0u8; 4096];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        this.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.read_raw.extend_from_slice(filled);
+                    if let Err(e) = this.drain_frames() {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_pos < this.write_buf.len() {
+            while this.write_pos < this.write_buf.len() {
+                match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "underlying WS stream closed",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.write_pos += n,
+                }
+            }
+            this.write_buf.clear();
+            this.write_pos = 0;
+        }
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let chunk_len = buf.len().min(32 * 1024);
+        encode_ws_frame(
+            OP_BINARY,
+            this.is_client,
+            &buf[..chunk_len],
+            &mut this.write_buf,
+        );
+        this.write_pos = 0;
+
+        while this.write_pos < this.write_buf.len() {
+            match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                Poll::Pending => {
+                    // Frame is already buffered in write_buf; report chunk accepted.
+                    return Poll::Ready(Ok(chunk_len));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_buf.clear();
+                    this.write_pos = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "underlying WS stream closed",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.write_pos += n,
+            }
+        }
+        this.write_buf.clear();
+        this.write_pos = 0;
+        Poll::Ready(Ok(chunk_len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while this.write_pos < this.write_buf.len() {
+            match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "underlying WS stream closed",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.write_pos += n,
+            }
+        }
+        this.write_buf.clear();
+        this.write_pos = 0;
+        Pin::new(&mut this.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.write_pos < this.write_buf.len()
+            && let Poll::Pending = Pin::new(&mut *this).poll_flush(cx)?
+        {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept = base64(SHA-1(key || GUID))` (pure-Rust RFC 3174).
+fn compute_ws_accept(key: &str) -> String {
+    let mut input = Vec::with_capacity(key.len() + WS_MAGIC_GUID.len());
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(WS_MAGIC_GUID.as_bytes());
+    BASE64_STD.encode(sha1_rfc3174(&input))
+}
+
+fn sha1_rfc3174(msg: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    let mut padded = msg.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{
+        WsOptions, accept_httpupgrade, accept_ws, compute_ws_accept, connect_httpupgrade,
+        connect_ws,
+    };
+
+    #[test]
+    fn rfc6455_accept_key_vector_matches_spec() {
+        // RFC 6455 Section 1.3 official test vector
+        assert_eq!(
+            compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_and_httpupgrade_streams_roundtrip() {
+        // 1. WebSocket binary framing roundtrip (multi-KiB payload)
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let mut ws = accept_ws(s).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            ws.read_exact(&mut buf).await.unwrap();
+            ws.write_all(&buf).await.unwrap();
+            ws.flush().await.unwrap();
+        });
+
+        let opts = WsOptions {
+            path: "/ws".to_string(),
+            host: "example.com".to_string(),
+            ..Default::default()
+        };
+        let mut ws = connect_ws(c, &opts).await.unwrap();
+        let payload = vec![0x5Au8; 4096];
+        ws.write_all(&payload).await.unwrap();
+        ws.flush().await.unwrap();
+        let mut echoed = vec![0u8; 4096];
+        ws.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        srv.await.unwrap();
+
+        // 2. HTTPUpgrade raw stream roundtrip
+        let (c2, s2) = tokio::io::duplex(4096);
+        let srv2 = tokio::spawn(async move {
+            let mut st = accept_httpupgrade(s2).await.unwrap();
+            let mut buf = [0u8; 11];
+            st.read_exact(&mut buf).await.unwrap();
+            st.write_all(&buf).await.unwrap();
+            st.flush().await.unwrap();
+        });
+
+        let mut st = connect_httpupgrade(c2, &opts).await.unwrap();
+        st.write_all(b"httpupgrade").await.unwrap();
+        st.flush().await.unwrap();
+        let mut back = [0u8; 11];
+        st.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"httpupgrade");
+        srv2.await.unwrap();
+    }
+}

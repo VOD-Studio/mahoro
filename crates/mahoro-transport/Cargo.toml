@@ -16,4 +16,8 @@ default = ["proto-faketcp"]
 proto-faketcp = []
 proto-sudoku = []
 [dependencies]
+base64 = "0.22"
+mahoro-net.workspace = true
+rand = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
 

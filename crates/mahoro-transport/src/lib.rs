@@ -1,6 +1,11 @@
 //! Stream/packet transports, multiplexers, QUIC/congestion control, and obfuscation layers.
 
+pub mod socks4;
+pub mod socks5;
+pub mod ws;
+
 /// Returns enabled transport compile-time feature tags (aligned with mihomo build tags).
+#[must_use]
 pub fn feature_tags() -> Vec<&'static str> {
     let mut tags = Vec::new();
     if !cfg!(feature = "proto-faketcp") {

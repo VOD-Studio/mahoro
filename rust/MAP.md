@@ -109,8 +109,8 @@
 | 1 | `component/profile/` | 5 | 100 | 0 (0) | native-rust + app-replay | done (store_selected toggle in mahoro-core::cache) |
 | 1 | `listener/auth/` | 23 | 81 | 1 (0) | native-rust + app-replay | done (mahoro-net::auth) |
 | 1 | `transport/simple-obfs/` | 466 | 22 | 4 (0) | native-rust + app-replay | open |
-| 1 | `transport/socks4/` | 160 | 63 | 2 (0) | native-rust + app-replay | open |
-| 1 | `transport/socks5/` | 396 | 24 | 11 (0) | native-rust + app-replay | open |
+| 1 | `transport/socks4/` | 160 | 63 | 2 (0) | native-rust + app-replay | done (SOCKS4/4a async client & server handshake in mahoro-transport::socks4) |
+| 1 | `transport/socks5/` | 396 | 24 | 11 (0) | native-rust + app-replay | done (SocksAddr codec, RFC 1928/1929 handshake, UDP packet codec in mahoro-transport::socks5) |
 | 1 | `transport/vless/encryption/` | 1045 | 0 | 15 (7) | cgo-eligible | open |
 | 2 | `common/net/deadline/` | 741 | 0 | 9 (1) | cgo-eligible | open |
 | 2 | `component/tls/` | 436 | 0 | 12 (0) | native-rust + app-replay | done (rustls TlsClient + ALPN/SNI/mTLS in mahoro-tls::client) |
@@ -152,7 +152,7 @@
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
-| 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | open |
+| 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
 | 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | open |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | open |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | open |
