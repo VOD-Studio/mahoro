@@ -17,7 +17,7 @@ use mahoro_common::constant::{DnsMode, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
-use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, ResolverConfig};
+use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
@@ -916,6 +916,11 @@ impl Tunnel {
     }
 
     async fn match_proxy_for_destination(&self, metadata: &mut Metadata) -> MatchOutcome {
+        if !metadata.host.is_empty()
+            && let Some(HostValue::Ip(ip)) = self.resolver.host_override(&metadata.host)
+        {
+            metadata.dst_ip = Some(ip.to_canonical());
+        }
         let direct = self
             .get_proxy("DIRECT")
             .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
@@ -994,7 +999,7 @@ impl Tunnel {
                     .resolve_real_ip(&metadata.host)
                     .await
                     .ok()
-                    .and_then(|result| result.ips.first().copied());
+                    .and_then(|result| result.choose_ip(IpFamily::V4));
                 resolution = Some(ip);
                 (matched, adapter_name, _) = self.evaluate_rule(rule, metadata, resolution);
             }
@@ -1023,8 +1028,13 @@ impl Tunnel {
     }
 
     pub(crate) fn apply_dns_mapping(resolver: &DnsResolver, metadata: &mut Metadata) {
-        if metadata.host.is_empty()
-            && let Some(dst_ip) = metadata.dst_ip
+        if !metadata.host.is_empty() {
+            if let Some(alias) = resolver.host_alias(&metadata.host) {
+                metadata.host = alias;
+            }
+            return;
+        }
+        if let Some(dst_ip) = metadata.dst_ip
             && let Some(host) = resolver.mapped_host(dst_ip)
         {
             metadata.host = host;
@@ -1120,7 +1130,7 @@ impl Tunnel {
         let first_payload_deadline = tokio::time::Instant::now() + FIRST_PAYLOAD_TIMEOUT;
         let matched = self.match_inbound(&mut metadata).await?;
         let ctx = self.dial_context();
-        let hosts_target = if metadata.dns_mode == DnsMode::Mapping
+        let hosts_target = if !metadata.host.is_empty()
             && let Some(HostValue::Ip(ip)) = self.resolver.host_override(&metadata.host)
             && !self.resolver.is_fakeip(ip)
         {

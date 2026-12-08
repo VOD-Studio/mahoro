@@ -427,6 +427,19 @@ pub struct ResolveResult {
     pub from_cache: bool,
 }
 
+impl ResolveResult {
+    /// Selects one address at random in the preferred family, falling back to the other family.
+    #[must_use]
+    pub fn choose_ip(&self, preferred: IpFamily) -> Option<IpAddr> {
+        let ips = self.ips.iter().map(IpAddr::to_canonical);
+        let mut rng = rand::rng();
+        ips.clone()
+            .filter(|ip| preferred.matches(*ip))
+            .choose(&mut rng)
+            .or_else(|| ips.choose(&mut rng))
+    }
+}
+
 /// Eviction policy for cached DNS responses.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum CacheAlgorithm {
@@ -735,10 +748,8 @@ impl DnsResolver {
             for entry in entries {
                 match entry {
                     HostValue::Ip(ip) => {
-                        if family.is_none_or(|family| family.matches(ip))
-                            && (ip.is_ipv4() || self.ipv6.load(Ordering::Relaxed))
-                        {
-                            ips.push(ip);
+                        if family.is_none_or(|family| family.matches(ip)) {
+                            ips.push(ip.to_canonical());
                         }
                     }
                     HostValue::Domain(target) => {
@@ -1124,7 +1135,7 @@ impl DnsResolver {
         })
     }
 
-    /// Finds a configured Hosts address or alias for routing a learned domain.
+    /// Chooses one literal Hosts address, or returns the alias when no literal is registered.
     #[must_use]
     pub fn host_override(&self, host: &str) -> Option<HostValue> {
         dns_hosts(
@@ -1135,7 +1146,16 @@ impl DnsResolver {
         .ok()
         .flatten()?
         .into_iter()
-        .next()
+        .choose(&mut rand::rng())
+    }
+
+    /// Looks up the configured alias before the destination is matched against domain rules.
+    #[must_use]
+    pub fn host_alias(&self, host: &str) -> Option<String> {
+        match self.config.hosts.lookup_configured(host)?.as_slice() {
+            [HostValue::Domain(alias)] => Some(alias.clone()),
+            _ => None,
+        }
     }
 
     /// Returns the active persistent allocation range for IPv4 and IPv6, respectively.

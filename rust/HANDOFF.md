@@ -6,6 +6,7 @@
 
 - `dns.listen` 同时提供 UDP 和带长度帧的 TCP DNS。重载支持原地址换解析器、换端口和停用监听。
 - [实机对照](app-cases/dns-listener-parity.py) 覆盖 Hosts 本地地址及域名别名、NXDOMAIN、UDP 截断、EDNS、同一 TCP 连接的连续查询、IPv4/IPv6 FakeIP 和自定义 TTL。
+- [Hosts 选址实机对照](app-cases/hosts-routing-parity.py) 验证配置的域名别名在规则匹配前生效，TCP 和 UDP 会从多地址条目随机选择目标。DNS A 应答保留完整地址列表及其顺序，TCP 控制面记录实际选中的地址及 `hosts` 模式。
 - `dns.listen`、`/dns/query` 和内部域名解析共享完整的上游应答缓存。[实机对照](app-cases/dns-cache-parity.py) 验证 `cache-max-size`、LRU 淘汰、TTL 递减、NXDOMAIN、ACME TXT 绕过缓存、并发查询合并、过期应答后台刷新和控制面清空。缓存命中时按本次请求生成 EDNS 应答。
 - `cache-algorithm: arc` 按近期访问与重复访问动态调整缓存分配。实机对照核对了 41 步访问序列、清空缓存和过期应答后台刷新。
 - [反查选路实机对照](app-cases/redir-host-parity.py) 验证 DNS 答复中的 IPv4/IPv6 地址参与后续 TCP/UDP 域名规则匹配。控制面查询与上游返回的回环地址保持参考行为。配置重载和清空应答缓存时保留反查映射，Hosts 覆盖可将报文送到实际目标并恢复原始 UDP 回包地址。
@@ -230,11 +231,12 @@ python3 rust/app-cases/named-tproxy-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/named-tproxy-parity.py --top-level --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tproxy-parity.py --top-level redir --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/hosts-routing-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

@@ -553,9 +553,7 @@ pub async fn resolve_udp_target(
             .resolve_real_ip(&metadata.host)
             .await
             .map_err(io::Error::other)?
-            .ips
-            .into_iter()
-            .next()
+            .choose_ip(IpFamily::V4)
             .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?
     };
     Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
@@ -608,30 +606,18 @@ pub async fn resolve_direct_udp_target(
     if metadata.dst_ip.is_some() {
         return resolve_udp_target(resolver, metadata).await;
     }
-    let address = if let Some(family) = preference.only() {
-        resolver
-            .resolve_real_ip_family(&metadata.host, family)
-            .await
-    } else if matches!(preference, DirectIpPreference::PreferIpv6) {
-        match resolver
-            .resolve_real_ip_family(&metadata.host, IpFamily::V6)
-            .await
-        {
-            Ok(ipv6) => Ok(ipv6),
-            Err(_) => {
-                resolver
-                    .resolve_real_ip_family(&metadata.host, IpFamily::V4)
-                    .await
-            }
+    let address = match preference.only() {
+        Some(family) => {
+            resolver
+                .resolve_real_ip_family(&metadata.host, family)
+                .await
         }
-    } else {
-        resolver.resolve_real_ip(&metadata.host).await
+        None => resolver.resolve_real_ip(&metadata.host).await,
     };
-    let ips = address.map_err(io::Error::other)?.ips;
-    let ip = ips
-        .iter()
-        .find(|ip| ip.to_canonical().is_ipv4())
-        .or_else(|| ips.first())
+    let preferred = preference.preferred().unwrap_or(IpFamily::V4);
+    let ip = address
+        .map_err(io::Error::other)?
+        .choose_ip(preferred)
         .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?;
     Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
 }

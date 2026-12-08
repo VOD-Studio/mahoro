@@ -773,9 +773,7 @@ impl Socks5Adapter {
                     .resolve_real_ip(&self.server)
                     .await
                     .map_err(io::Error::other)?
-                    .ips
-                    .into_iter()
-                    .min_by_key(|ip| ip.is_ipv6())
+                    .choose_ip(IpFamily::V4)
                     .ok_or_else(|| io::Error::other("SOCKS5 UDP relay server did not resolve"))?,
             };
         }
@@ -1106,9 +1104,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                         .resolve_real_ip(&self.server)
                         .await
                         .map_err(io::Error::other)?
-                        .ips
-                        .into_iter()
-                        .next()
+                        .choose_ip(IpFamily::V4)
                         .ok_or_else(|| {
                             io::Error::other("Shadowsocks UDP relay server did not resolve")
                         })?;
