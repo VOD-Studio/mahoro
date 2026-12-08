@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- **Status Summary**: 整单元进度 **52 / 187**。代理 provider 实机 **60/60**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **66/66**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **49 / 187**。复核将缺少 UDP 路径的 `listener/socks/`、`tunnel/` 和 `tunnel/statistic/` 改回进行中。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **67/67**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **30.0% (6/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 30.0%）
 
@@ -133,10 +133,10 @@
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | open |
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo) |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
-| 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | done (ConnectionManager, ConnectionTracker, Snapshot/TrafficBlip/MemoryUsage JSON) |
+| 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | in_progress (TCP connection tracking and Snapshot/TrafficBlip/MemoryUsage JSON verified; UDP tracking pending) |
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (FakeIpPool v4/v6 CIDR + LRU + FakeIpFilter blacklist/whitelist) |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | open |
-| 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | open |
+| 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and inner connection tracking verified; UDP pending) |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
 | 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | open |
@@ -147,7 +147,7 @@
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | done (VMess AEAD KDF, AuthID, sealed headers, AES-128-GCM/ChaCha20/None stream in mahoro-transport::vmess) |
-| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | done (Tunnel mode/rule/FakeIP/SNI router + cancellable bidirectional relay + RawConfig builder in mahoro-core::tunnel) |
+| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, relay and RawConfig builder verified; UDP packet dispatch and sessions pending) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache and refresh verified; bundle support pending) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
@@ -155,11 +155,11 @@
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (RFC 6455 WsStream + early-data + HTTPUpgrade in mahoro-transport::ws) |
 | 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (DIRECT/REJECT/REJECT-DROP/PASS/HTTP/SOCKS5/SS/Trojan/VLESS/VMess + parse_proxy done; QUIC/Hysteria2/TUIC/AnyTLS next) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (HTTP CONNECT & plain proxy + Basic auth in mahoro-inbound::http) |
-| 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | done (SOCKS4/4a + SOCKS5 auto-detect listener in mahoro-inbound::socks) |
+| 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS4/4a and SOCKS5 TCP listener verified; UDP association and relay pending) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (Mixed HTTP/SOCKS4/SOCKS5 same-port peek dispatcher in mahoro-inbound::mixed) |
-| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (inline, file and HTTP sources, common share links, health checks, group selection, provider API and TCP dialer-proxy verified; remaining schemes, overrides and outbound transports pending) |
+| 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API and TCP dialer-proxy; remaining schemes and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
