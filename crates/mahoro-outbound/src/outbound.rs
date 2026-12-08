@@ -1999,6 +1999,12 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             adapter.options.global_padding = get_bool(map, "global-padding", false);
             adapter.options.authenticated_length = get_bool(map, "authenticated-length", false);
+            if let Some(raw) = get_str(map, "alterId") {
+                adapter.options.alter_id = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid VMess alterId `{raw}`"))?;
+            }
             let encoding = get_str(map, "packet-encoding");
             adapter.udp_mode =
                 if encoding.as_deref() == Some("xudp") || get_bool(map, "xudp", false) {

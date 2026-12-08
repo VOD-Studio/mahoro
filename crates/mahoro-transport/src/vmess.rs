@@ -1,5 +1,4 @@
-//! VMess AEAD protocol codec (nested HMAC-SHA256 KDF, AuthID, sealed request/response headers,
-//! and AES-128-GCM / ChaCha20-Poly1305 / None data framing).
+//! VMess request and response headers, including legacy alterId, and stream and datagram framing.
 //!
 //! Ported from `reference/mihomo/transport/vmess/{header.go,aead.go,conn.go,user.go}`.
 
@@ -12,10 +11,13 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, KeyIvInit};
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::{Aead, Payload};
+use cfb_mode::{BufDecryptor, BufEncryptor, Encryptor};
 use chacha20poly1305::ChaCha20Poly1305;
+use hmac::{Hmac, Mac};
+use md5::Md5;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
@@ -27,6 +29,8 @@ use crate::socks5::SocksAddr;
 use crate::{packetaddr, shadowsocks::md5_rfc1321};
 
 const VMESS_UUID_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
+const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
+const ALTER_ID_RETRY_SALT: &[u8] = b"533eff8a-4113-4b10-b5ce-0f5d76b98cd2";
 
 const KDF_SALT_VMESS_AEAD_KDF: &[u8] = b"VMess AEAD KDF";
 const KDF_SALT_AUTH_ID_KEY: &[u8] = b"AES Auth ID Encryption";
@@ -57,22 +61,25 @@ pub const ATYP_IPV6: u8 = 3;
 /// Maximum VMess AEAD data chunk size (matches `chunkSize = 1 << 14`).
 const CHUNK_SIZE: usize = 1 << 14;
 const TAG_SIZE: usize = 16;
+const LEGACY_CHECKSUM_SIZE: usize = 4;
 const PADDING_MODULUS: u16 = 64;
 
 /// VMess payload encryption mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VmessSecurity {
+    Aes128Cfb = 1,
     Aes128Gcm = 3,
     Chacha20Poly1305 = 4,
     None = 5,
 }
 
 impl VmessSecurity {
-    /// Parses a mihomo `cipher:` string (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`).
+    /// Parses a mihomo `cipher:` string.
     pub fn parse(s: &str) -> io::Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "aes-128-gcm" => Ok(Self::Aes128Gcm),
+            "aes-128-cfb" => Ok(Self::Aes128Cfb),
             "chacha20-poly1305" => Ok(Self::Chacha20Poly1305),
             "none" | "zero" => Ok(Self::None),
             other => Err(io::Error::new(
@@ -90,6 +97,46 @@ pub fn command_key(uuid: Uuid) -> [u8; 16] {
     input.extend_from_slice(uuid.as_bytes());
     input.extend_from_slice(VMESS_UUID_SALT);
     md5_rfc1321(&input)
+}
+
+fn first_alter_id(uuid: Uuid) -> [u8; 16] {
+    let mut input = Vec::with_capacity(16 + ALTER_ID_SALT.len());
+    input.extend_from_slice(uuid.as_bytes());
+    input.extend_from_slice(ALTER_ID_SALT);
+    loop {
+        let derived = md5_rfc1321(&input);
+        if derived != *uuid.as_bytes() {
+            return derived;
+        }
+        input.extend_from_slice(ALTER_ID_RETRY_SALT);
+    }
+}
+
+fn seal_legacy_request_header(
+    uuid: Uuid,
+    cmd_key: &[u8; 16],
+    mut header: Vec<u8>,
+    unix_secs: i64,
+) -> Vec<u8> {
+    let timestamp = unix_secs.to_be_bytes();
+    let alter_id = first_alter_id(uuid);
+    // INFALLIBLE: HMAC accepts this fixed-length key.
+    let mut mac =
+        <Hmac<Md5> as hmac::KeyInit>::new_from_slice(&alter_id).expect("valid HMAC-MD5 key length");
+    Mac::update(&mut mac, &timestamp);
+    let mut wire = mac.finalize().into_bytes().to_vec();
+    let iv = md5_rfc1321([timestamp; 4].as_flattened());
+    Encryptor::<Aes128>::new(&(*cmd_key).into(), &iv.into()).encrypt(&mut header);
+    wire.extend_from_slice(&header);
+    wire
+}
+
+fn response_secret(input: &[u8; 16], legacy: bool) -> [u8; 16] {
+    if legacy {
+        md5_rfc1321(input)
+    } else {
+        Sha256::digest(input)[..16].try_into().expect("16 bytes")
+    }
 }
 
 /// Recursive nested HMAC-SHA256 KDF matching `reference/mihomo/transport/vmess/header.go:kdf`.
@@ -348,6 +395,7 @@ pub fn parse_request_header_body(body: &[u8]) -> io::Result<VmessRequestHeader> 
     let resp_v = fixed[33];
     let sec_byte = fixed[35] & 0x0f;
     let security = match sec_byte {
+        1 => VmessSecurity::Aes128Cfb,
         3 => VmessSecurity::Aes128Gcm,
         4 => VmessSecurity::Chacha20Poly1305,
         5 => VmessSecurity::None,
@@ -422,7 +470,7 @@ impl ChunkCipher {
                 key32[16..32].copy_from_slice(&k2);
                 Self::Chacha20(Box::new(ChaCha20Poly1305::new(&key32.into())))
             }
-            VmessSecurity::None => Self::None,
+            VmessSecurity::Aes128Cfb | VmessSecurity::None => Self::None,
         }
     }
 
@@ -463,6 +511,8 @@ impl ChunkCipher {
 enum VmessReadState {
     RespHeaderLen,
     RespHeaderBody { body_len: usize },
+    LegacyRespHeader,
+    LegacyRespCommand { len: usize },
     ChunkLen,
     ChunkBody { chunk_len: usize, padding: usize },
 }
@@ -472,6 +522,7 @@ enum VmessReadState {
 pub struct VmessOptions {
     pub global_padding: bool,
     pub authenticated_length: bool,
+    pub alter_id: i64,
 }
 
 impl VmessOptions {
@@ -482,6 +533,9 @@ impl VmessOptions {
             } else {
                 0
             };
+        }
+        if security == VmessSecurity::Aes128Cfb {
+            return OPT_CHUNK_STREAM;
         }
         let mut options = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
         if self.global_padding {
@@ -513,20 +567,25 @@ impl ChunkFraming {
         request_key: &[u8; 16],
         request_iv: &[u8; 16],
     ) -> Self {
-        let length_auth = (options & OPT_AUTHENTICATED_LENGTH != 0).then(|| {
-            // Both length streams use the request credentials, while body encryption
-            // and SHAKE padding keep their direction-specific IVs.
-            let derived = vmess_kdf(request_key, &[KDF_SALT_AUTH_LENGTH]);
-            let security = match security {
-                VmessSecurity::Chacha20Poly1305 => VmessSecurity::Chacha20Poly1305,
-                VmessSecurity::Aes128Gcm | VmessSecurity::None => VmessSecurity::Aes128Gcm,
-            };
-            LengthAuthentication {
-                // INFALLIBLE: the KDF output is 32 bytes.
-                cipher: ChunkCipher::new(security, derived.first_chunk::<16>().expect("16 bytes")),
-                iv: *request_iv,
-            }
-        });
+        let length_auth = (options & OPT_AUTHENTICATED_LENGTH != 0
+            && security != VmessSecurity::Aes128Cfb)
+            .then(|| {
+                // Both length streams use the request credentials, while body encryption
+                // and SHAKE padding keep their direction-specific IVs.
+                let derived = vmess_kdf(request_key, &[KDF_SALT_AUTH_LENGTH]);
+                let security = match security {
+                    VmessSecurity::Chacha20Poly1305 => VmessSecurity::Chacha20Poly1305,
+                    _ => VmessSecurity::Aes128Gcm,
+                };
+                LengthAuthentication {
+                    // INFALLIBLE: the KDF output is 32 bytes.
+                    cipher: ChunkCipher::new(
+                        security,
+                        derived.first_chunk::<16>().expect("16 bytes"),
+                    ),
+                    iv: *request_iv,
+                }
+            });
         let needs_shake = options & OPT_GLOBAL_PADDING != 0
             || length_auth.is_none() && options & OPT_CHUNK_MASKING != 0;
         let shake = needs_shake.then(|| {
@@ -629,7 +688,7 @@ fn invalid_datagram_length() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "VMess datagram too large")
 }
 
-/// Async VMess AEAD stream (`AsyncRead + AsyncWrite`) usable for both client and server sides.
+/// Async VMess stream with AEAD or legacy request framing.
 pub struct VmessStream<IO> {
     io: IO,
     reader: VmessReader,
@@ -641,6 +700,7 @@ struct VmessReader {
     state: VmessReadState,
     resp_v: u8,
     cipher: ChunkCipher,
+    cfb: Option<Box<BufDecryptor<Aes128>>>,
     framing: ChunkFraming,
     iv: [u8; 16],
     key: [u8; 16],
@@ -651,6 +711,7 @@ struct VmessReader {
 
 struct VmessWriter {
     cipher: ChunkCipher,
+    cfb: Option<Box<BufEncryptor<Aes128>>>,
     framing: ChunkFraming,
     iv: [u8; 16],
     count: u16,
@@ -670,7 +731,7 @@ impl<IO> VmessStream<IO> {
         Self::client_with_options(io, uuid, security, command, target, VmessOptions::default())
     }
 
-    /// Creates a VMess AEAD client stream with explicit chunk framing options.
+    /// Creates a VMess client stream with explicit handshake and chunk framing options.
     pub fn client_with_options(
         io: IO,
         uuid: Uuid,
@@ -733,18 +794,28 @@ impl<IO> VmessStream<IO> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let sealed_header = seal_aead_request_header(&cmd_key, &hdr, now_secs);
+        let legacy = options.alter_id > 0;
+        let sealed_header = if legacy {
+            seal_legacy_request_header(uuid, &cmd_key, hdr, now_secs)
+        } else {
+            seal_aead_request_header(&cmd_key, &hdr, now_secs)
+        };
 
-        // Response keys in VMess AEAD are SHA-256(req_key)[..16] and SHA-256(req_iv)[..16].
-        let resp_key: [u8; 16] = Sha256::digest(data_key)[..16].try_into().expect("16 bytes");
-        let resp_iv: [u8; 16] = Sha256::digest(data_iv)[..16].try_into().expect("16 bytes");
+        let resp_key = response_secret(&data_key, legacy);
+        let resp_iv = response_secret(&data_iv, legacy);
+        let cfb = security == VmessSecurity::Aes128Cfb;
 
         Ok(Self {
             io,
             reader: VmessReader {
-                state: VmessReadState::RespHeaderLen,
+                state: if legacy {
+                    VmessReadState::LegacyRespHeader
+                } else {
+                    VmessReadState::RespHeaderLen
+                },
                 resp_v,
                 cipher: ChunkCipher::new(security, &resp_key),
+                cfb: cfb.then(|| Box::new(BufDecryptor::new(&resp_key.into(), &resp_iv.into()))),
                 framing: ChunkFraming::new(flags, security, &resp_iv, &data_key, &data_iv),
                 iv: resp_iv,
                 key: resp_key,
@@ -754,6 +825,7 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &data_key),
+                cfb: cfb.then(|| Box::new(BufEncryptor::new(&data_key.into(), &data_iv.into()))),
                 framing: ChunkFraming::new(flags, security, &data_iv, &data_key, &data_iv),
                 iv: data_iv,
                 count: 0,
@@ -778,16 +850,18 @@ impl<IO> VmessStream<IO> {
             options,
             ..
         } = *request;
-        let resp_key: [u8; 16] = Sha256::digest(data_key)[..16].try_into().expect("16 bytes");
-        let resp_iv: [u8; 16] = Sha256::digest(data_iv)[..16].try_into().expect("16 bytes");
+        let resp_key = response_secret(&data_key, false);
+        let resp_iv = response_secret(&data_iv, false);
         let sealed_resp = seal_aead_response_header(&resp_key, &resp_iv, resp_v);
 
-        Self {
+        let mut stream = Self {
             io,
             reader: VmessReader {
                 state: VmessReadState::ChunkLen,
                 resp_v,
                 cipher: ChunkCipher::new(security, &data_key),
+                cfb: (security == VmessSecurity::Aes128Cfb)
+                    .then(|| Box::new(BufDecryptor::new(&data_key.into(), &data_iv.into()))),
                 framing: ChunkFraming::new(options, security, &data_iv, &data_key, &data_iv),
                 iv: data_iv,
                 key: data_key,
@@ -797,6 +871,8 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &resp_key),
+                cfb: (security == VmessSecurity::Aes128Cfb)
+                    .then(|| Box::new(BufEncryptor::new(&resp_key.into(), &resp_iv.into()))),
                 framing: ChunkFraming::new(options, security, &resp_iv, &data_key, &data_iv),
                 iv: resp_iv,
                 count: 0,
@@ -804,14 +880,53 @@ impl<IO> VmessStream<IO> {
                 position: 0,
             },
             read_plain: VecDeque::new(),
-        }
+        };
+        stream.reader.start_body();
+        stream
     }
 }
 
 impl VmessReader {
+    fn start_body(&mut self) {
+        self.state = VmessReadState::ChunkLen;
+        if let Some(cfb) = &mut self.cfb {
+            cfb.decrypt(&mut self.raw);
+        }
+    }
+
     fn decode_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             match self.state {
+                VmessReadState::LegacyRespHeader => {
+                    let Some(header) = self.raw.first_chunk::<4>() else {
+                        return Ok(None);
+                    };
+                    let mut header = *header;
+                    if let Some(cfb) = &mut self.cfb {
+                        // The legacy CFB payload continues the response header's stream.
+                        cfb.decrypt(&mut header);
+                    } else {
+                        BufDecryptor::<Aes128>::new(&self.key.into(), &self.iv.into())
+                            .decrypt(&mut header);
+                    }
+                    if header[0] != self.resp_v {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "VMess response header V mismatch",
+                        ));
+                    }
+                    self.raw.drain(..4);
+                    self.state = VmessReadState::LegacyRespCommand {
+                        len: usize::from(header[3]),
+                    };
+                }
+                VmessReadState::LegacyRespCommand { len } => {
+                    if self.raw.len() < len {
+                        return Ok(None);
+                    }
+                    self.raw.drain(..len);
+                    self.start_body();
+                }
                 VmessReadState::RespHeaderLen => {
                     if self.raw.len() < 2 + TAG_SIZE {
                         return Ok(None);
@@ -860,7 +975,7 @@ impl VmessReader {
                             "VMess response header V mismatch",
                         ));
                     }
-                    self.state = VmessReadState::ChunkLen;
+                    self.start_body();
                 }
                 VmessReadState::ChunkLen => {
                     if !self.framing.chunked() {
@@ -883,9 +998,26 @@ impl VmessReader {
                     if self.raw.len() < chunk_len + padding {
                         return Ok(None);
                     }
-                    let plain = self
-                        .cipher
-                        .open(self.count, &self.iv, &self.raw[..chunk_len])?;
+                    let data = &self.raw[..chunk_len];
+                    let plain = if self.cfb.is_some() {
+                        let Some((checksum, payload)) =
+                            data.split_first_chunk::<LEGACY_CHECKSUM_SIZE>()
+                        else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "short VMess CFB chunk",
+                            ));
+                        };
+                        if fnv1a_32(payload) != u32::from_be_bytes(*checksum) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "VMess CFB chunk checksum mismatch",
+                            ));
+                        }
+                        payload.to_vec()
+                    } else {
+                        self.cipher.open(self.count, &self.iv, data)?
+                    };
                     self.raw.drain(..chunk_len + padding);
                     self.count = self.count.wrapping_add(1);
                     self.state = VmessReadState::ChunkLen;
@@ -918,7 +1050,12 @@ impl VmessReader {
             std::task::ready!(Pin::new(&mut *io).poll_read(cx, &mut read))?;
             if read.filled().is_empty() {
                 self.eof = true;
-                if !self.raw.is_empty() || matches!(self.state, VmessReadState::ChunkBody { .. }) {
+                if !self.raw.is_empty()
+                    || matches!(
+                        self.state,
+                        VmessReadState::ChunkBody { .. } | VmessReadState::LegacyRespCommand { .. }
+                    )
+                {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "truncated VMess chunk",
@@ -926,29 +1063,56 @@ impl VmessReader {
                 }
                 return Poll::Ready(Ok(None));
             }
+            if matches!(
+                self.state,
+                VmessReadState::ChunkLen | VmessReadState::ChunkBody { .. }
+            ) && let Some(cfb) = &mut self.cfb
+            {
+                cfb.decrypt(read.filled_mut());
+            }
             self.raw.extend_from_slice(read.filled());
         }
     }
 }
 
 impl VmessWriter {
+    fn chunk_overhead(&self) -> usize {
+        if self.cfb.is_some() {
+            LEGACY_CHECKSUM_SIZE
+        } else {
+            self.cipher.overhead()
+        }
+    }
+
     fn queue_chunk(&mut self, payload: &[u8]) -> io::Result<()> {
+        let start = self.buffer.len();
         if !self.framing.chunked() {
             self.buffer.extend_from_slice(payload);
+            if let Some(cfb) = &mut self.cfb {
+                cfb.encrypt(&mut self.buffer[start..]);
+            }
             return Ok(());
         }
-        let padding = self.framing.write_length(
-            payload.len() + self.cipher.overhead(),
-            self.count,
-            &mut self.buffer,
-        )?;
-        let sealed = self.cipher.seal(self.count, &self.iv, payload);
+        let overhead = self.chunk_overhead();
+        let padding =
+            self.framing
+                .write_length(payload.len() + overhead, self.count, &mut self.buffer)?;
+        if self.cfb.is_some() {
+            self.buffer
+                .extend_from_slice(&fnv1a_32(payload).to_be_bytes());
+            self.buffer.extend_from_slice(payload);
+        } else {
+            let sealed = self.cipher.seal(self.count, &self.iv, payload);
+            self.buffer.extend_from_slice(&sealed);
+        }
         self.count = self.count.wrapping_add(1);
-        self.buffer.extend_from_slice(&sealed);
         if padding != 0 {
             let start = self.buffer.len();
             self.buffer.resize(start + padding, 0);
             rand::rng().fill(&mut self.buffer[start..]);
+        }
+        if let Some(cfb) = &mut self.cfb {
+            cfb.encrypt(&mut self.buffer[start..]);
         }
         Ok(())
     }
@@ -1020,7 +1184,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for VmessStream<IO> {
             return Poll::Ready(Ok(0));
         }
 
-        let chunk_len = buf.len().min(CHUNK_SIZE - this.writer.cipher.overhead());
+        let chunk_len = buf.len().min(CHUNK_SIZE - this.writer.chunk_overhead());
         this.writer.queue_chunk(&buf[..chunk_len])?;
         // The plaintext was accepted once the encrypted chunk was queued.
         let _ = this.writer.poll_drain(&mut this.io, cx)?;
@@ -1082,7 +1246,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
         poll_fn(|cx| cipher.poll_drain(io, cx)).await?;
         // VMess's encrypted datagram writers skip an empty fixed-destination write.
         // A zero-length plaintext chunk, on the other hand, ends the association.
-        if !data.is_empty() || cipher.cipher.overhead() == 0 {
+        if !data.is_empty() || cipher.chunk_overhead() == 0 {
             cipher.queue_chunk(data)?;
             poll_fn(|cx| cipher.poll_drain(io, cx)).await?;
         }
@@ -1160,11 +1324,13 @@ mod tests {
         let combined = VmessOptions {
             global_padding: true,
             authenticated_length: true,
+            ..Default::default()
         };
         for (sec, options) in [
             (VmessSecurity::Aes128Gcm, VmessOptions::default()),
             (VmessSecurity::Chacha20Poly1305, VmessOptions::default()),
             (VmessSecurity::None, VmessOptions::default()),
+            (VmessSecurity::Aes128Cfb, VmessOptions::default()),
             (VmessSecurity::Aes128Gcm, combined),
             (VmessSecurity::Chacha20Poly1305, combined),
         ] {

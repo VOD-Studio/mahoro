@@ -32,7 +32,7 @@ def read_probe(probe):
         raise AssertionError("VMess framing probe received no header")
     line = probe.stdout.readline()
     assert line, f"VMess framing probe exited with {probe.poll()}"
-    return tuple(int(value) for value in line.split())
+    return tuple((value == "true") if value in ("true", "false") else int(value) for value in line.split())
 
 
 @contextmanager
@@ -75,19 +75,24 @@ def verify(binary, probe, probe_port, tcp_port, udp_port):
     pad = "    global-padding: true\n"
     auth = "    authenticated-length: true\n"
     cases = [
-        ("aes-masked", "aes-128-gcm", "", 5, 3),
-        ("aes-padded", "aes-128-gcm", pad, 13, 3),
-        ("aes-authenticated", "aes-128-gcm", auth, 21, 3),
-        ("aes-padded-authenticated", "aes-128-gcm", pad + auth, 29, 3),
-        ("chacha-masked", "chacha20-poly1305", "", 5, 4),
-        ("chacha-padded", "chacha20-poly1305", pad, 13, 4),
-        ("chacha-authenticated", "chacha20-poly1305", auth, 21, 4),
-        ("chacha-padded-authenticated", "chacha20-poly1305", pad + auth, 29, 4),
-        ("plaintext", "none", pad + auth, 0, 5),
+        ("aes-masked", "aes-128-gcm", "", 5, 3, 0),
+        ("aes-padded", "aes-128-gcm", pad, 13, 3, 0),
+        ("aes-authenticated", "aes-128-gcm", auth, 21, 3, 0),
+        ("aes-padded-authenticated", "aes-128-gcm", pad + auth, 29, 3, 0),
+        ("chacha-masked", "chacha20-poly1305", "", 5, 4, 0),
+        ("chacha-padded", "chacha20-poly1305", pad, 13, 4, 0),
+        ("chacha-authenticated", "chacha20-poly1305", auth, 21, 4, 0),
+        ("chacha-padded-authenticated", "chacha20-poly1305", pad + auth, 29, 4, 0),
+        ("plaintext", "none", pad + auth, 0, 5, 0),
+        ("legacy-aes", "aes-128-gcm", pad + auth, 29, 3, 1),
+        ("legacy-chacha", "chacha20-poly1305", "", 5, 4, 16),
+        ("legacy-plaintext", "none", "", 0, 5, 16),
+        ("legacy-cfb", "aes-128-cfb", pad + auth, 1, 1, 16),
+        ("aead-header-cfb", "aes-128-cfb", "", 1, 1, 0),
     ]
     ctl, mixed = udp["free_ports"](2)
-    nodes = "".join(udp["node"](name, probe_port, cipher, options)
-                    for name, cipher, options, _, _ in cases)
+    nodes = "".join(udp["node"](name, probe_port, cipher, options, alter_id=alter_id)
+                    for name, cipher, options, _, _, alter_id in cases)
     config = f"""
 mixed-port: {mixed}
 mode: rule
@@ -101,14 +106,14 @@ rules: ["MATCH,Choose"]
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-framing-") as directory:
         fallback = Path(directory, "fallback.log")
         with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            for name, _, _, flags, security in cases:
+            for name, _, _, flags, security, alter_id in cases:
                 assert udp["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 tcp_roundtrip(mixed, tcp_port)
                 wire = read_probe(probe)
-                assert wire == (flags, security, 1), (binary, name, "TCP", wire, flags)
+                assert wire == (flags, security, 1, alter_id > 0), (binary, name, "TCP", wire, flags)
                 udp_roundtrip(ctl, mixed, udp_port)
                 wire = read_probe(probe)
-                assert wire == (flags or 1, security, 2), (binary, name, "UDP", wire, flags)
+                assert wire == (flags or 1, security, 2, alter_id > 0), (binary, name, "UDP", wire, flags)
         assert not fallback.exists() or not fallback.read_bytes(), binary
     print(f"{binary}: {len(cases) * 2} VMess framing cases passed")
 
@@ -131,7 +136,7 @@ def main():
         udp_port = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         ctl, mixed, relay = udp["free_ports"](3)
         relay_config = f"mixed-port: {mixed}\nmode: direct\nlog-level: warning\nlisteners:"
-        relay_config += udp["listener"]("vmess", relay)
+        relay_config += udp["listener"]("vmess", relay, alter_id=16)
         stack.enter_context(daemon(original, relay_config, ctl, mixed))
         probe, probe_port = stack.enter_context(wire_probe(executable, relay))
         for binary in (original, args.build, args.front_door):

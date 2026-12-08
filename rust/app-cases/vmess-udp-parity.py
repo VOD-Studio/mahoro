@@ -27,24 +27,24 @@ EchoV6 = socks["EchoV6"]
 UUID = helpers["UUID"]
 
 
-def listener(name, port, options=""):
+def listener(name, port, options="", *, alter_id=0):
     return f"""
   - name: {name}
     type: vmess
     listen: {LOOPBACK}
     port: {port}
-    users: [{{username: fixture, uuid: "{UUID}", alterId: 0}}]
+    users: [{{username: fixture, uuid: "{UUID}", alterId: {alter_id}}}]
 {options}"""
 
 
-def node(name, port, cipher, options=""):
+def node(name, port, cipher, options="", *, alter_id=0):
     return f"""
   - name: {name}
     type: vmess
     server: {LOOPBACK}
     port: {port}
     uuid: "{UUID}"
-    alterId: 0
+    alterId: {alter_id}
     cipher: {cipher}
     udp: true
 {options}"""

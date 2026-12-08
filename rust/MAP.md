@@ -146,7 +146,7 @@
 | 8 | `component/http/` | 96 | 62 | 6 (1) | cgo-eligible | open |
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
-| 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305 and none, including default length masking, global padding and authenticated length; legacy alterId and HTTP/2 pending) |
+| 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305, AES-128-CFB and none, including length masking, global padding, authenticated length and legacy alterId; HTTP/2 transport pending) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, nested PASS and PASS-RULE, REMATCH, direct and proxied UDP, cross-listener SOCKS/Mixed sessions, FakeIP UDP writeback and redir-host routing verified) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache, rule bundle fallback and refresh verified) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, Hosts alias routing and multi-address selection, FakeIP, redir-host, LRU/ARC, fallback, outbound DNS, respect-rules, UDP truncation retry, remote TCP resolution, DoT security and connection reuse, DoH with redirects over HTTP/1.1, HTTP/2 and HTTP/3, bootstrap cache, multi-address TCP dialing, per-upstream record type filtering and ECS, direct and routed DoQ, system upstream, and Linux DHCP verified; Tailscale and EasyTier upstreams pending) |

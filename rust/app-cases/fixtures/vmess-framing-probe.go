@@ -1,9 +1,12 @@
-// Observes the framing option byte on a loopback VMess AEAD relay.
+// Observes the handshake type and framing options on a loopback VMess relay.
 package main
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/md5"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -29,10 +32,11 @@ func open(key []byte, aad, nonce, sealed []byte, keyLabel, nonceLabel string) ([
 	return aead.Open(nil, iv, sealed, aad)
 }
 
-func inspect(front net.Conn, key []byte) ([]byte, []byte, error) {
+func inspectAEAD(front net.Conn, key []byte, id []byte) ([]byte, []byte, error) {
 	const tag = 16
 	prefix := make([]byte, 16+2+tag+8)
-	if _, err := io.ReadFull(front, prefix); err != nil {
+	copy(prefix, id)
+	if _, err := io.ReadFull(front, prefix[16:]); err != nil {
 		return nil, nil, err
 	}
 	authID, encryptedLen, nonce := prefix[:16], prefix[16:34], prefix[34:]
@@ -62,10 +66,59 @@ func inspect(front net.Conn, key []byte) ([]byte, []byte, error) {
 	return header, append(prefix, payload...), nil
 }
 
-func forward(front *net.TCPConn, upstream *net.TCPAddr, key []byte) {
+func legacyTime(id []byte, alterID uuid.UUID) (int64, bool) {
+	now := time.Now().Unix()
+	mac := hmac.New(md5.New, alterID[:])
+	for t := now - 120; t <= now+120; t++ {
+		mac.Reset()
+		mac.Write(binary.BigEndian.AppendUint64(nil, uint64(t)))
+		if hmac.Equal(mac.Sum(nil), id) {
+			return t, true
+		}
+	}
+	return 0, false
+}
+
+func inspectLegacy(front net.Conn, key, id []byte, timestamp int64) ([]byte, []byte, error) {
+	iv := md5.Sum(bytes.Repeat(binary.BigEndian.AppendUint64(nil, uint64(timestamp)), 4))
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	var wire bytes.Buffer
+	wire.Write(id)
+	reader := &cipher.StreamReader{S: cipher.NewCFBDecrypter(block, iv[:]), R: io.TeeReader(front, &wire)}
+	header := make([]byte, 38)
+	if _, err := io.ReadFull(reader, header); err != nil {
+		return nil, nil, err
+	}
+	if header[37] != vmess.CommandMux {
+		if _, err := vmess.AddressSerializer.ReadAddrPort(reader); err != nil {
+			return nil, nil, err
+		}
+	}
+	if _, err := io.CopyN(io.Discard, reader, int64(header[35]>>4)+4); err != nil {
+		return nil, nil, err
+	}
+	return header, wire.Bytes(), nil
+}
+
+func forward(front *net.TCPConn, upstream *net.TCPAddr, key []byte, alterID uuid.UUID) {
 	defer front.Close()
 	front.SetReadDeadline(time.Now().Add(5 * time.Second))
-	header, wire, err := inspect(front, key)
+	var id [16]byte
+	if _, err := io.ReadFull(front, id[:]); err != nil {
+		log.Print(err)
+		return
+	}
+	timestamp, legacy := legacyTime(id[:], alterID)
+	var header, wire []byte
+	var err error
+	if legacy {
+		header, wire, err = inspectLegacy(front, key, id[:], timestamp)
+	} else {
+		header, wire, err = inspectAEAD(front, key, id[:])
+	}
 	if err != nil {
 		log.Print(err)
 		return
@@ -82,7 +135,7 @@ func forward(front *net.TCPConn, upstream *net.TCPAddr, key []byte) {
 		log.Print(err)
 		return
 	}
-	fmt.Printf("%d %d %d\n", header[34], header[35]&15, header[37])
+	fmt.Printf("%d %d %d %t\n", header[34], header[35]&15, header[37], legacy)
 	done := make(chan struct{})
 	go func() {
 		io.Copy(back, front)
@@ -100,6 +153,7 @@ func main() {
 		log.Fatal(err)
 	}
 	key := vmess.Key(user)
+	alterID := vmess.AlterId(user)
 	upstream, err := net.ResolveTCPAddr("tcp4", os.Args[1])
 	if err != nil {
 		log.Fatal(err)
@@ -115,6 +169,6 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		go forward(front, upstream, key[:])
+		go forward(front, upstream, key[:], alterID)
 	}
 }
