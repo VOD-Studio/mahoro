@@ -536,7 +536,8 @@ impl Socks5Adapter {
 
 struct Socks5Datagram {
     control: Mutex<BoxedStream>,
-    socket: UdpSocket,
+    socket: Box<dyn DatagramSocket>,
+    relay: SocketAddr,
 }
 
 impl DatagramSocket for Socks5Datagram {
@@ -547,7 +548,7 @@ impl DatagramSocket for Socks5Datagram {
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             let packet = encode_udp_packet(&SocksAddr::from_socket_addr(target), payload)?;
-            self.socket.send(&packet).await?;
+            self.socket.send_to(&packet, self.relay).await?;
             Ok(payload.len())
         })
     }
@@ -565,10 +566,18 @@ impl DatagramSocket for Socks5Datagram {
                     "SOCKS5 UDP control stream closed",
                 ))
             };
+            let receive = async {
+                loop {
+                    let (size, peer) = self.socket.recv_from(buffer).await?;
+                    if peer == self.relay {
+                        return Ok::<_, io::Error>(size);
+                    }
+                }
+            };
             let size = tokio::select! {
                 biased;
                 closed = control_closed => return closed,
-                datagram = self.socket.recv(buffer) => datagram?,
+                datagram = receive => datagram?,
             };
             let (source, payload) = decode_udp_packet(&buffer[..size])?;
             let source = source.to_socket_addr().ok_or_else(|| {
@@ -617,12 +626,6 @@ impl ProxyAdapter for Socks5Adapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            if !self.udp {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "SOCKS5 UDP is disabled",
-                ));
-            }
             let mut control = self.connect(ctx).await?;
             let bind = client_handshake(
                 &mut control,
@@ -632,16 +635,24 @@ impl ProxyAdapter for Socks5Adapter {
             )
             .await?;
             let relay = self.relay_address(bind, ctx).await?;
-            let local = match relay {
-                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            let socket = match ctx.dial_datagram_via_proxy(relay).await? {
+                Some(socket) => socket,
+                None => {
+                    let local = match relay {
+                        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                    };
+                    Box::new(DirectDatagram {
+                        socket: ctx.dialer.bind_udp(local, None)?,
+                        dual_stack: false,
+                    })
+                }
             };
-            let socket = ctx.dialer.bind_udp(local, None)?;
-            socket.connect(relay).await?;
             Ok(TrackedDatagram {
                 socket: Box::new(Socks5Datagram {
                     control: Mutex::new(control),
                     socket,
+                    relay,
                 }),
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
@@ -1143,6 +1154,18 @@ impl ProxyAdapter for ChainedProxy {
         Box::pin(async move {
             self.adapter
                 .dial_tcp(metadata, &ctx.via_proxy(&self.upstream))
+                .await
+        })
+    }
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        target: SocketAddr,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            self.adapter
+                .dial_datagram(metadata, target, &ctx.via_proxy(&self.upstream))
                 .await
         })
     }

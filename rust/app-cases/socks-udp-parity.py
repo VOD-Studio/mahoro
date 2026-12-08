@@ -423,6 +423,78 @@ rules: ["MATCH,Provided"]
     print(f"{binary}: UDP provider hot reload parity assertions passed")
 
 
+def snapshot(controller_port):
+    status, _, result = request(controller_port, "GET", "/connections")
+    assert status == 200, result
+    return result
+
+
+def verify_dialer_proxy(binary, primary):
+    ctl, mixed, near_ctl, near_port, far_ctl, far_port = free_ports(6)
+    egress = "mode: direct\nlog-level: warning\n"
+    config = f"""
+mixed-port: {mixed}
+mode: rule
+log-level: warning
+proxies:
+  - name: first-hop
+    type: socks5
+    server: {LOOPBACK}
+    port: {near_port}
+  - name: outer-udp
+    type: socks5
+    server: {LOOPBACK}
+    port: {far_port}
+    udp: true
+    dialer-proxy: Upstream
+proxy-groups:
+  - name: Upstream
+    type: select
+    proxies: [first-hop]
+rules: ["MATCH,outer-udp"]
+"""
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, f"mixed-port: {near_port}\n" + egress, near_ctl, near_port))
+        stack.enter_context(daemon(binary, f"mixed-port: {far_port}\n" + egress, far_ctl, far_port))
+        stack.enter_context(daemon(binary, config, ctl, mixed))
+        client = start_client(stack)
+        payload = b"two-hops"
+        exchange(client, mixed, target(LOOPBACK, primary), payload)
+        outer = connection(ctl, client)
+        assert outer["chains"] == ["outer-udp"], outer
+
+        state = snapshot(ctl)
+        inner = {}
+        for entry in state["connections"]:
+            metadata = entry["metadata"]
+            if metadata["type"] == "Inner":
+                inner[metadata["network"]] = entry
+                assert metadata["destinationPort"] == str(far_port), entry
+                assert entry["chains"] == ["first-hop", "Upstream"], entry
+                assert entry["rule"] == "", entry
+        assert set(inner) == {"tcp", "udp"}, state
+        assert (inner["udp"]["upload"], inner["udp"]["download"]) == (
+            len(payload) + 10, len(payload) + 12,
+        ), inner
+        assert (state["uploadTotal"], state["downloadTotal"]) == (len(payload), len(payload) + 2), state
+
+        hops = [
+            (near_ctl, str(far_port), len(payload) + 10),
+            (far_ctl, str(primary), len(payload)),
+        ]
+        for hop_ctl, port, size in hops:
+            connections = snapshot(hop_ctl)["connections"]
+            assert any(
+                row["metadata"]["network"] == "udp"
+                and row["metadata"]["destinationPort"] == port
+                and row["upload"] == size
+                for row in connections
+            ), connections
+        assert request(ctl, "DELETE", "/connections/" + inner["udp"]["id"])[0] == 204
+        connection(ctl, client, wanted=False)
+    print(f"{binary}: SOCKS5 UDP dialer-proxy parity assertions passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -442,6 +514,7 @@ def main():
                 verify_outbound(path, primary, alternate)
                 verify_groups(path, primary, alternate)
                 verify_provider(path, primary)
+                verify_dialer_proxy(path, primary)
 
 
 if __name__ == "__main__":

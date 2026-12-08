@@ -3,14 +3,16 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll, ready};
 
 use indexmap::IndexMap;
-use mahoro_common::metadata::Metadata;
+use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_outbound::adapter::{
-    BoxFuture, BoxedStream, DialContext, ProxyAdapter, ProxyDialer, TrackedStream, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer, TrackedStream,
+    with_remote_ip,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, futures::OwnedNotified};
@@ -64,25 +66,66 @@ impl ProxyDialer for RuntimeProxyDialer {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let adapter = self
-                .proxies
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(name)
-                .cloned()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("proxyName[{name}] not found"),
-                    )
-                })?;
+            let adapter = self.proxy(name)?;
             let dial = adapter.dial_tracked(&metadata, context).await?;
             Ok(self.track(dial, metadata))
+        })
+    }
+
+    fn dial_datagram<'a>(
+        &'a self,
+        name: &'a str,
+        target: SocketAddr,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<Box<dyn DatagramSocket>>> {
+        Box::pin(async move {
+            let adapter = self.proxy(name)?;
+            let mut metadata = Metadata {
+                inbound_type: InboundType::Inner,
+                network: Network::Udp,
+                dst_ip: Some(target.ip()),
+                dst_port: target.port(),
+                ..Default::default()
+            };
+            let dial = adapter.dial_datagram(&metadata, target, context).await?;
+            metadata.remote_dst = dial.remote_destination;
+            let tracker = self.stats.track(NewTrackerParams {
+                metadata,
+                chains: dial.chain,
+                provider_chains: dial.provider_chain,
+                rule: String::new(),
+                rule_payload: String::new(),
+                initial_upload: 0,
+                initial_download: 0,
+                push_to_manager: false,
+            });
+            let close = Arc::new(Notify::new());
+            let signal = close.clone();
+            tracker.set_on_close(move || signal.notify_waiters());
+            Ok(Box::new(TrackedProxyDatagram {
+                socket: dial.socket,
+                tracker,
+                close,
+            }) as Box<dyn DatagramSocket>)
         })
     }
 }
 
 impl RuntimeProxyDialer {
+    fn proxy(&self, name: &str) -> io::Result<Arc<dyn ProxyAdapter>> {
+        self.proxies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("proxyName[{name}] not found"),
+                )
+            })
+    }
+
     fn track(&self, dial: TrackedStream, mut metadata: Metadata) -> BoxedStream {
         let peer = dial.stream.as_ref().remote_ip();
         if let Some(ip) = peer {
@@ -109,6 +152,64 @@ impl RuntimeProxyDialer {
             write_close,
         };
         with_remote_ip(Box::new(stream), peer)
+    }
+}
+
+struct TrackedProxyDatagram {
+    socket: Box<dyn DatagramSocket>,
+    tracker: Arc<ConnectionTracker>,
+    close: Arc<Notify>,
+}
+
+impl TrackedProxyDatagram {
+    async fn cancelled(&self) -> io::Error {
+        let closed = self.close.notified();
+        if !self.tracker.is_closed() {
+            closed.await;
+        }
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "proxy datagram session closed",
+        )
+    }
+}
+
+impl DatagramSocket for TrackedProxyDatagram {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            let size = tokio::select! {
+                biased;
+                err = self.cancelled() => return Err(err),
+                sent = self.socket.send_to(payload, target) => sent?,
+            };
+            self.tracker.record_upload(size as i64);
+            Ok(size)
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            let (size, source) = tokio::select! {
+                biased;
+                err = self.cancelled() => return Err(err),
+                received = self.socket.recv_from(buffer) => received?,
+            };
+            self.tracker.record_download(size as i64);
+            Ok((size, source))
+        })
+    }
+}
+
+impl Drop for TrackedProxyDatagram {
+    fn drop(&mut self) {
+        self.tracker.close();
     }
 }
 

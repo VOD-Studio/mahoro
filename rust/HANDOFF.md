@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **48 / 187**。SOCKS5 UDP 已接入静态节点、代理组和 provider 节点。复核将仍有负载均衡策略差异的 `adapter/outboundgroup/` 标回进行中。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **48 / 187**。SOCKS5 UDP 已接入静态节点、代理组、provider 节点和 `dialer-proxy`。复核将仍有负载均衡策略差异的 `adapter/outboundgroup/` 标回进行中。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## SOCKS5 UDP
 
@@ -9,6 +9,7 @@
 - 静态 `type: socks5` 节点的 `udp: true` 接通出站转发。实机覆盖用户名密码鉴权、上游返回未指定的中继 IP、数据报封装、多目标复用、代理链字段和计数，以及上游 TCP 控制连接关闭后注销 UDP 会话。
 - UDP 会话接通 Selector、URLTest、Fallback、LoadBalance 和 GLOBAL。实机覆盖嵌套组、健康节点轮询、`disable-udp`、连接快照链路和运行时切换 Selector。已建立的会话沿用原节点。LoadBalance 的一致性哈希、粘性会话和无健康节点时的选路仍待对齐。
 - 规则可通过 `use:` 选择 provider 的 SOCKS5 UDP 节点。文件原子替换后，新会话使用刷新后的节点，既有会话继续使用原中继。实机核对了新旧 UDP 流量及 `providerChains`。
+- 命名 `dialer-proxy` 同时承载 SOCKS5 出站的 TCP 控制流和 UDP 中继。两跳实机核对了每一跳的收发、内层 TCP 与 UDP 连接记录、全局流量去重，以及删除内层 UDP 连接后对外层会话的清理。
 
 ## 代理 provider
 
@@ -68,7 +69,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- UDP 下一步接入链式拨号。还需验证跨入站的会话复用、FakeIP 数据报回写及其他 UDP 协议。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- UDP 下一步接入 Shadowsocks 出站，随后推进其他 UDP 协议、跨入站的会话复用和 FakeIP 数据报回写。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

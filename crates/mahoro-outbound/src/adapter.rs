@@ -300,6 +300,13 @@ pub trait ProxyDialer: Send + Sync {
         metadata: Metadata,
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>>;
+
+    fn dial_datagram<'a>(
+        &'a self,
+        name: &'a str,
+        target: SocketAddr,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<Box<dyn DatagramSocket>>>;
 }
 
 impl DialContext {
@@ -332,6 +339,35 @@ impl DialContext {
         host: &str,
         port: u16,
     ) -> io::Result<Option<BoxedStream>> {
+        let Some((name, dialer, next)) = self.upstream()? else {
+            return Ok(None);
+        };
+        let dst_ip = host.parse().ok();
+        let metadata = Metadata {
+            inbound_type: InboundType::Inner,
+            dst_ip,
+            host: if dst_ip.is_none() {
+                host.to_owned()
+            } else {
+                String::new()
+            },
+            dst_port: port,
+            ..Default::default()
+        };
+        dialer.dial(name, metadata, &next).await.map(Some)
+    }
+
+    pub(crate) async fn dial_datagram_via_proxy(
+        &self,
+        target: SocketAddr,
+    ) -> io::Result<Option<Box<dyn DatagramSocket>>> {
+        let Some((name, dialer, next)) = self.upstream()? else {
+            return Ok(None);
+        };
+        dialer.dial_datagram(name, target, &next).await.map(Some)
+    }
+
+    fn upstream(&self) -> io::Result<Option<(&str, &dyn ProxyDialer, Self)>> {
         let Some(name) = &self.upstream_proxy else {
             return Ok(None);
         };
@@ -349,19 +385,7 @@ impl DialContext {
         let mut next = self.clone();
         next.upstream_proxy = None;
         next.visited_proxies.push(name.clone());
-        let dst_ip = host.parse().ok();
-        let metadata = Metadata {
-            inbound_type: InboundType::Inner,
-            dst_ip,
-            host: if dst_ip.is_none() {
-                host.to_owned()
-            } else {
-                String::new()
-            },
-            dst_port: port,
-            ..Default::default()
-        };
-        dialer.dial(name, metadata, &next).await.map(Some)
+        Ok(Some((name, dialer.as_ref(), next)))
     }
 }
 
