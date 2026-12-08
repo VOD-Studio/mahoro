@@ -1,5 +1,4 @@
-//! Shadowsocks AEAD (AES-128-GCM, AES-256-GCM, ChaCha20-IETF-Poly1305) and
-//! Shadowsocks 2022 (`2022-blake3-*`) stream and UDP packet codecs.
+//! Shadowsocks AEAD stream and packet framing, and Shadowsocks 2022 UDP sessions.
 //!
 //! Ported from `reference/mihomo/transport/shadowsocks/{core,shadowaead}/`.
 
@@ -18,6 +17,9 @@ use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::socks5::SocksAddr;
+
+mod ss2022_udp;
+pub use ss2022_udp::Ss2022Udp;
 
 /// Maximum AEAD plaintext chunk size (`0x3FFF` = 16,383 bytes per Shadowsocks AEAD spec).
 pub const MAX_CHUNK_SIZE: usize = 0x3fff;
@@ -197,6 +199,12 @@ pub fn encrypt_udp_packet(
     target: &SocksAddr,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
+    if kind.is_ss2022() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Shadowsocks 2022 requires a UDP session",
+        ));
+    }
     let salt_len = kind.key_len();
     let mut salt = vec![0u8; salt_len];
     rand::rng().fill(&mut salt[..]);
@@ -219,6 +227,12 @@ pub fn decrypt_udp_packet(
     master_key: &[u8],
     packet: &[u8],
 ) -> io::Result<(SocksAddr, Vec<u8>)> {
+    if kind.is_ss2022() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Shadowsocks 2022 requires a UDP session",
+        ));
+    }
     let salt_len = kind.key_len();
     if packet.len() < salt_len + TAG_SIZE + 1 {
         return Err(io::Error::new(
@@ -759,7 +773,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shadowsocks_aead_and_2022_stream_and_udp_roundtrip() {
+    async fn shadowsocks_stream_and_legacy_udp_roundtrip() {
         let psk16 = BASE64_STD.encode([0x11u8; 16]);
         let psk32 = BASE64_STD.encode([0x22u8; 32]);
 
@@ -774,12 +788,13 @@ mod tests {
             let kind = SsCipherKind::parse(cipher_name).unwrap();
             let key = kind.derive_master_key(password).unwrap();
 
-            // UDP packet roundtrip
-            let target = SocksAddr::Domain("example.com".to_string(), 53);
-            let enc = encrypt_udp_packet(kind, &key, &target, b"udp-payload").unwrap();
-            let (dec_addr, dec_payload) = decrypt_udp_packet(kind, &key, &enc).unwrap();
-            assert_eq!(dec_addr, target);
-            assert_eq!(dec_payload, b"udp-payload");
+            if !kind.is_ss2022() {
+                let target = SocksAddr::Domain("example.com".to_string(), 53);
+                let enc = encrypt_udp_packet(kind, &key, &target, b"udp-payload").unwrap();
+                let (dec_addr, dec_payload) = decrypt_udp_packet(kind, &key, &enc).unwrap();
+                assert_eq!(dec_addr, target);
+                assert_eq!(dec_payload, b"udp-payload");
+            }
 
             // Stream roundtrip (larger than MAX_CHUNK_SIZE to exercise multi-chunk nonce increment)
             let (c, s) = tokio::io::duplex(64 * 1024);

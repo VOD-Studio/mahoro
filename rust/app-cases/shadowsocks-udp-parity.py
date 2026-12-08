@@ -2,6 +2,7 @@
 """Compare Shadowsocks UDP egress against mihomo using real local relays."""
 
 import argparse
+import base64
 from contextlib import ExitStack
 from pathlib import Path
 import runpy
@@ -28,17 +29,33 @@ LEGACY = (
     ("chacha20-ietf-poly1305", "loopback-aead-chacha"),
 )
 
+PSK16 = base64.b64encode(bytes(range(16))).decode()
+PSK32 = base64.b64encode(bytes(range(32))).decode()
+USER16 = base64.b64encode(bytes(range(16, 32))).decode()
+USER32 = base64.b64encode(bytes(range(32, 64))).decode()
+SS2022 = (
+    ("2022-blake3-aes-128-gcm", PSK16),
+    ("2022-blake3-aes-256-gcm", PSK32),
+    ("2022-blake3-chacha20-poly1305", PSK32),
+    ("2022-blake3-aes-128-gcm", f"{PSK16}:{USER16}"),
+    ("2022-blake3-aes-256-gcm", f"{PSK32}:{USER32}"),
+)
+
 
 def listener(name, cipher, password, port):
-    return f"""
+    server, _, user = password.partition(":")
+    config = f"""
   - name: {name}
     type: shadowsocks
     listen: {LOOPBACK}
     port: {port}
     udp: true
     cipher: {cipher}
-    password: "{password}"
+    password: "{server}"
 """
+    if user:
+        config += f'    users: {{fixture: "{user}"}}\n'
+    return config
 
 
 def proxy(name, cipher, password, port, dialer=None):
@@ -135,6 +152,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
+    parser.add_argument("--suite", choices=("all", "legacy", "2022"), default="all")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [original]
@@ -148,7 +166,10 @@ def main():
         except OSError:
             ipv6 = None
         for binary in binaries:
-            verify(binary, original, LEGACY, primary, alternate, ipv6, via_socks=True)
+            if args.suite in ("all", "legacy"):
+                verify(binary, original, LEGACY, primary, alternate, ipv6, via_socks=True)
+            if args.suite in ("all", "2022"):
+                verify(binary, original, SS2022, primary, alternate, ipv6, via_socks=True)
 
 
 if __name__ == "__main__":

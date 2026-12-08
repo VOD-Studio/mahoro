@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
-use mahoro_transport::shadowsocks::{self, SsCipherKind, SsStream};
+use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
     encode_udp_packet,
@@ -701,6 +701,7 @@ pub struct ShadowsocksAdapter {
     port: u16,
     cipher: SsCipherKind,
     master_key: Vec<u8>,
+    identity_keys: Vec<Vec<u8>>,
     udp: bool,
     udp_over_tcp: bool,
     delays: DelayStore,
@@ -716,15 +717,33 @@ impl ShadowsocksAdapter {
         udp: bool,
     ) -> Result<Self, String> {
         let cipher = SsCipherKind::parse(cipher_name).map_err(|e| e.to_string())?;
+        let (identities, password) = if matches!(
+            cipher,
+            SsCipherKind::Blake3Aes128Gcm | SsCipherKind::Blake3Aes256Gcm
+        ) {
+            password
+                .rsplit_once(':')
+                .map_or((None, password), |(identities, key)| {
+                    (Some(identities), key)
+                })
+        } else {
+            (None, password)
+        };
         let master_key = cipher
             .derive_master_key(password)
             .map_err(|e| e.to_string())?;
+        let identity_keys = identities
+            .into_iter()
+            .flat_map(|keys| keys.split(':'))
+            .map(|key| cipher.derive_master_key(key).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             name,
             server,
             port,
             cipher,
             master_key,
+            identity_keys,
             udp,
             udp_over_tcp: false,
             delays: DelayStore::new(),
@@ -734,8 +753,12 @@ impl ShadowsocksAdapter {
 
 struct ShadowsocksDatagram {
     relay: DatagramRelay,
-    cipher: SsCipherKind,
-    master_key: Vec<u8>,
+    cipher: ShadowsocksUdpCipher,
+}
+
+enum ShadowsocksUdpCipher {
+    Legacy { kind: SsCipherKind, key: Vec<u8> },
+    Ss2022(Box<Ss2022Udp>),
 }
 
 impl DatagramSocket for ShadowsocksDatagram {
@@ -745,12 +768,13 @@ impl DatagramSocket for ShadowsocksDatagram {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            let packet = shadowsocks::encrypt_udp_packet(
-                self.cipher,
-                &self.master_key,
-                &SocksAddr::from_socket_addr(target),
-                payload,
-            )?;
+            let target = SocksAddr::from_socket_addr(target);
+            let packet = match &self.cipher {
+                ShadowsocksUdpCipher::Legacy { kind, key } => {
+                    shadowsocks::encrypt_udp_packet(*kind, key, &target, payload)?
+                }
+                ShadowsocksUdpCipher::Ss2022(session) => session.encrypt(&target, payload)?,
+            };
             self.relay.send(&packet).await?;
             Ok(payload.len())
         })
@@ -762,8 +786,13 @@ impl DatagramSocket for ShadowsocksDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let size = self.relay.recv(buffer).await?;
-            let (source, payload) =
-                shadowsocks::decrypt_udp_packet(self.cipher, &self.master_key, &buffer[..size])?;
+            let packet = &buffer[..size];
+            let (source, payload) = match &self.cipher {
+                ShadowsocksUdpCipher::Legacy { kind, key } => {
+                    shadowsocks::decrypt_udp_packet(*kind, key, packet)?
+                }
+                ShadowsocksUdpCipher::Ss2022(session) => session.decrypt(packet)?,
+            };
             let source = source.to_socket_addr().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
             })?;
@@ -792,6 +821,12 @@ impl ProxyAdapter for ShadowsocksAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            if !self.identity_keys.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Shadowsocks 2022 TCP identity headers are unavailable",
+                ));
+            }
             let tcp =
                 dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
             let peer = tcp.as_ref().remote_ip();
@@ -809,10 +844,10 @@ impl ProxyAdapter for ShadowsocksAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            if self.udp_over_tcp || self.cipher.is_ss2022() {
+            if self.udp_over_tcp {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "Shadowsocks UDP transport is unavailable for this configuration",
+                    "Shadowsocks UDP-over-TCP is unavailable",
                 ));
             }
             let ip = ctx
@@ -826,12 +861,20 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 .ok_or_else(|| io::Error::other("Shadowsocks UDP relay server did not resolve"))?;
             let relay =
                 DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx).await?;
+            let cipher = if self.cipher.is_ss2022() {
+                ShadowsocksUdpCipher::Ss2022(Box::new(Ss2022Udp::new(
+                    self.cipher,
+                    &self.master_key,
+                    &self.identity_keys,
+                )?))
+            } else {
+                ShadowsocksUdpCipher::Legacy {
+                    kind: self.cipher,
+                    key: self.master_key.clone(),
+                }
+            };
             Ok(TrackedDatagram {
-                socket: Box::new(ShadowsocksDatagram {
-                    relay,
-                    cipher: self.cipher,
-                    master_key: self.master_key.clone(),
-                }),
+                socket: Box::new(ShadowsocksDatagram { relay, cipher }),
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
                 remote_destination: self.server.clone(),
