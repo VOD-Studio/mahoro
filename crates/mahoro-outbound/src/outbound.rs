@@ -53,6 +53,7 @@ use crate::adapter::{
 };
 
 mod rematch;
+mod websocket;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
 async fn resolve_target_addrs(
@@ -148,6 +149,13 @@ async fn dial_server_stream(
         tcp
     };
 
+    if let StreamNetwork::Ws(options) | StreamNetwork::HttpUpgrade(options) = network
+        && options.max_early_data != 0
+    {
+        let raw = matches!(network, StreamNetwork::HttpUpgrade(_));
+        let stream = websocket::EarlyWebSocket::new(stream, options.clone(), raw);
+        return Ok(with_pending_handshake(Box::new(stream), peer));
+    }
     stream = match network {
         StreamNetwork::Tcp => stream,
         StreamNetwork::Ws(ws_opts) => Box::new(connect_ws(stream, ws_opts).await?),
@@ -1712,11 +1720,14 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
     }
 }
 
-fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> StreamNetwork {
+fn parse_stream_network(
+    map: &IndexMap<String, DynValue>,
+    server: &str,
+) -> Result<StreamNetwork, String> {
     let net = get_str(map, "network")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let parse_ws_opts = || {
+    let parse_ws_opts = || -> Result<WsOptions, String> {
         let mut opts = WsOptions {
             path: "/".to_string(),
             host: server.to_string(),
@@ -1738,8 +1749,14 @@ fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> Strea
                 }
             }
             opts.early_data_header = get_str(ws_map, "early-data-header-name");
+            opts.max_early_data = StructureDecoder::new_weak(ws_map)
+                .get_i64_opt("max-early-data")
+                .map_err(|error| error.to_string())?
+                .and_then(|size| usize::try_from(size).ok())
+                .unwrap_or_default();
         }
-        opts
+        opts.apply_early_data_query();
+        Ok(opts)
     };
 
     let v2ray_upgrade = match map.get("ws-opts") {
@@ -1747,10 +1764,10 @@ fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> Strea
         _ => false,
     };
     match net.as_str() {
-        "ws" if v2ray_upgrade => StreamNetwork::HttpUpgrade(parse_ws_opts()),
-        "ws" => StreamNetwork::Ws(parse_ws_opts()),
-        "httpupgrade" => StreamNetwork::HttpUpgrade(parse_ws_opts()),
-        _ => StreamNetwork::Tcp,
+        "ws" if v2ray_upgrade => parse_ws_opts().map(StreamNetwork::HttpUpgrade),
+        "ws" => parse_ws_opts().map(StreamNetwork::Ws),
+        "httpupgrade" => parse_ws_opts().map(StreamNetwork::HttpUpgrade),
+        _ => Ok(StreamNetwork::Tcp),
     }
 }
 
@@ -1765,7 +1782,7 @@ fn parse_v2ray_stream_network(
     {
         "http" => return parse_http1_options(map.get("http-opts")).map(StreamNetwork::Http1),
         "h2" => {}
-        _ => return Ok(parse_stream_network(map, server)),
+        _ => return parse_stream_network(map, server),
     }
     let options = match map.get("h2-opts") {
         Some(DynValue::Map(fields)) => {
@@ -2057,7 +2074,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("trojan proxy `{name}` missing `password`"))?;
             let mut tls = parse_tls_opts(map, &server);
-            let network = parse_stream_network(map, &server);
+            let network = parse_stream_network(map, &server)?;
             if !map.contains_key("alpn") {
                 let alpn = match network {
                     StreamNetwork::Tcp | StreamNetwork::Http1(_) | StreamNetwork::Http2(_) => {

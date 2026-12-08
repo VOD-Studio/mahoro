@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, PercentEncode, percent_encode};
 
 // Go's url.URL.Path treats percent signs and question marks as path data.
 const PATH_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
@@ -22,6 +22,10 @@ pub(crate) fn request_path(path: &str) -> Cow<'_, str> {
     match path {
         "" => "/".into(),
         "*" => "*".into(),
-        path => utf8_percent_encode(path, PATH_ESCAPE).into(),
+        path => escape_path(path.as_bytes()).into(),
     }
+}
+
+pub(crate) fn escape_path(path: &[u8]) -> PercentEncode<'_> {
+    percent_encode(path, PATH_ESCAPE)
 }

@@ -180,15 +180,12 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
             return Some(report_failure(&error, failure_path));
         }
     }
+    // Proxy constructors validate transport options that raw YAML parsing leaves dynamic.
     let validated = validated.filter(|config| {
         if validate_dns
             || (config.raw.rule_providers.is_empty()
                 && config.raw.proxy_providers.is_empty()
-                && !config
-                    .raw
-                    .proxies
-                    .iter()
-                    .any(|proxy| proxy.contains_key("dialer-proxy")))
+                && config.raw.proxies.is_empty())
         {
             return true;
         }

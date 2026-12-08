@@ -9,9 +9,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use http::header::HeaderName;
+use percent_encoding::percent_decode_str;
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::http_path::escape_path;
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -28,6 +32,8 @@ pub struct WsOptions {
     pub path: String,
     pub host: String,
     pub headers: Vec<(String, String)>,
+    /// Maximum first-write bytes to include in the upgrade request.
+    pub max_early_data: usize,
     /// Optional V2Ray early-data header name (e.g. `Sec-WebSocket-Protocol`).
     pub early_data_header: Option<String>,
     /// Optional initial payload to carry in early-data header (when enabled).
@@ -40,10 +46,118 @@ impl Default for WsOptions {
             path: "/".to_string(),
             host: "localhost".to_string(),
             headers: Vec::new(),
+            max_early_data: 0,
             early_data_header: None,
             early_data: Vec::new(),
         }
     }
+}
+
+impl WsOptions {
+    /// The legacy `ed` query parameter takes precedence over explicit early-data options.
+    pub fn apply_early_data_query(&mut self) {
+        let (path, query) = split_request_target(&self.path);
+        let mut pairs: Vec<_> = form_urlencoded::parse(query.as_bytes()).collect();
+        let Some(value) = pairs.iter().find(|(name, _)| name == "ed") else {
+            return;
+        };
+        let Ok(limit) = value.1.parse::<isize>() else {
+            return;
+        };
+        self.max_early_data = usize::try_from(limit).unwrap_or_default();
+        self.early_data_header = Some("Sec-WebSocket-Protocol".to_owned());
+        pairs.retain(|(name, _)| name != "ed");
+        pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let query = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+            .replace("%7E", "~")
+            .replace('*', "%2A");
+        self.path = if query.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{query}")
+        };
+    }
+
+    fn upgrade_request(&self, key: Option<&str>) -> io::Result<String> {
+        let (path, query) = split_request_target(&self.path);
+        if query.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid WebSocket query",
+            ));
+        }
+        let (header, suffix) = if self.early_data.is_empty() {
+            (None, String::new())
+        } else {
+            let encoded = URL_SAFE_NO_PAD.encode(&self.early_data);
+            if let Some(name) = self
+                .early_data_header
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            {
+                HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                (Some((name, encoded)), String::new())
+            } else {
+                (None, encoded)
+            }
+        };
+        let decoded: Vec<_> = percent_decode_str(path).collect();
+        let mut target = String::new();
+        if !decoded.starts_with(b"/") {
+            target.push('/');
+        }
+        target.extend(escape_path(&decoded));
+        target.push_str(&suffix);
+        if !query.is_empty() {
+            target.push('?');
+            target.push_str(query);
+        }
+        let mut request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
+            self.host,
+        );
+        if let Some(key) = key {
+            request.push_str(&format!(
+                "Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            ));
+        }
+        for (name, value) in &self.headers {
+            let automatic = ["host", "connection", "upgrade"]
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved));
+            let framed = key.is_some()
+                && (name.eq_ignore_ascii_case("sec-websocket-key")
+                    || name.eq_ignore_ascii_case("sec-websocket-version"));
+            let replaced = header
+                .as_ref()
+                .is_some_and(|(early, _)| name.eq_ignore_ascii_case(early));
+            if !automatic && !framed && !replaced {
+                request.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+        if let Some((name, encoded)) = header {
+            request.push_str(&format!("{name}: {encoded}\r\n"));
+        }
+        request.push_str("\r\n");
+        Ok(request)
+    }
+}
+
+fn split_request_target(input: &str) -> (&str, &str) {
+    let input = input.split_once('#').map_or(input, |(target, _)| target);
+    let (path, query) = input.split_once('?').unwrap_or((input, ""));
+    let path = if let Some((_, absolute)) = path
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+    {
+        absolute.find('/').map_or("", |index| &absolute[index..])
+    } else {
+        path
+    };
+    (path, query)
 }
 
 /// Performs an HTTPUpgrade (`Upgrade: websocket`) client handshake and returns the raw stream.
@@ -51,28 +165,7 @@ pub async fn connect_httpupgrade<IO: AsyncRead + AsyncWrite + Unpin>(
     mut io: IO,
     opts: &WsOptions,
 ) -> io::Result<IO> {
-    let path = if opts.path.is_empty() {
-        "/"
-    } else {
-        opts.path.as_str()
-    };
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Connection: Upgrade\r\n\
-         Upgrade: websocket\r\n",
-        opts.host
-    );
-    for (k, v) in &opts.headers {
-        if !k.eq_ignore_ascii_case("host")
-            && !k.eq_ignore_ascii_case("connection")
-            && !k.eq_ignore_ascii_case("upgrade")
-        {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    req.push_str("\r\n");
-
+    let req = opts.upgrade_request(None)?;
     io.write_all(req.as_bytes()).await?;
     io.flush().await?;
 
@@ -117,38 +210,7 @@ pub async fn connect_ws<IO: AsyncRead + AsyncWrite + Unpin>(
     let key = BASE64_STD.encode(nonce);
     let expected_accept = compute_ws_accept(&key);
 
-    let path = if opts.path.is_empty() {
-        "/"
-    } else {
-        opts.path.as_str()
-    };
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: 13\r\n",
-        opts.host
-    );
-    if let Some(ed_hdr) = &opts.early_data_header
-        && !opts.early_data.is_empty()
-    {
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&opts.early_data);
-        req.push_str(&format!("{ed_hdr}: {encoded}\r\n"));
-    }
-    for (k, v) in &opts.headers {
-        if !k.eq_ignore_ascii_case("host")
-            && !k.eq_ignore_ascii_case("upgrade")
-            && !k.eq_ignore_ascii_case("connection")
-            && !k.eq_ignore_ascii_case("sec-websocket-key")
-            && !k.eq_ignore_ascii_case("sec-websocket-version")
-        {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    req.push_str("\r\n");
-
+    let req = opts.upgrade_request(Some(&key))?;
     io.write_all(req.as_bytes()).await?;
     io.flush().await?;
 
