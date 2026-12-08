@@ -12,7 +12,7 @@ use std::net::IpAddr;
 
 use serde::Deserialize;
 
-use self::frame::{BLOCK_SIZE, FrameWriter, encode_single_block};
+use self::frame::FrameWriter;
 use crate::cidr::{CidrError, IpCidrSet};
 use crate::trie::{DomainError, DomainSet, DomainSetBuilder};
 
@@ -417,9 +417,10 @@ pub fn run_cli(args: &[String]) -> Result<(), MrsError> {
     Ok(())
 }
 
-/// Handles conversions whose MRS payload fits in a single reference frame block.
-/// Returns `None` before opening the target if the caller should use mihomo.
-pub fn try_run_single_block_encoding(args: &[String]) -> Option<Result<(), MrsError>> {
+/// Encodes a ruleset natively when its source parses successfully.
+/// Returns `None` before opening the target if the caller should use mihomo
+/// to preserve its source and parsing diagnostics.
+pub fn try_run_encoding(args: &[String]) -> Option<Result<(), MrsError>> {
     let [behavior, format, source, target, ..] = args else {
         return None;
     };
@@ -433,17 +434,9 @@ pub fn try_run_single_block_encoding(args: &[String]) -> Option<Result<(), MrsEr
     if ruleset.count() == 0 {
         return None;
     }
-    let mut buffer = vec![0; BLOCK_SIZE];
-    let mut remaining = buffer.as_mut_slice();
-    ruleset.write_payload(&mut remaining).ok()?;
-    let size = BLOCK_SIZE - remaining.len();
-    if size >= BLOCK_SIZE {
-        return None;
-    }
-    let bytes = encode_single_block(&buffer[..size]);
     Some((|| {
         let mut output = create_target(target)?;
-        output.write_all(&bytes)?;
+        ruleset.encode_mrs(&mut output)?;
         output.flush()?;
         Ok(())
     })())

@@ -2,7 +2,9 @@
 """Compare native MRS rule payloads and exported rules with mihomo."""
 
 import argparse
+from hashlib import sha256
 from ipaddress import IPv4Address
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,11 +30,16 @@ CASES = (
 )
 
 
-def convert(binary, behavior, form, source, target):
-    return subprocess.run(
+def convert(binary, behavior, form, source, target, *, expect_native=False):
+    log = target.with_suffix(".fallback")
+    env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(log)} if expect_native else None
+    result = subprocess.run(
         [binary, "convert-ruleset", behavior, form, source, target],
-        capture_output=True, timeout=6,
+        capture_output=True, timeout=6, env=env,
     )
+    if expect_native and log.exists():
+        assert not log.read_bytes(), (binary, source, log.read_text())
+    return result
 
 
 def decode(path):
@@ -69,23 +76,30 @@ def frame_envelope(path):
 
 def compare_frame_boundaries(root, binaries):
     sizes = (1, 7, 8, 31, 32, 2055, 2056, 4095, 4096, 8192)
-    source = root / "stream-ips.txt"
+    source = root / "stream-rules.txt"
+
+    def compare(behavior):
+        frames = []
+        for i, binary in enumerate(binaries):
+            target = root / f"stream-{i}.mrs"
+            result = convert(binary, behavior, "text", source, target, expect_native=True)
+            assert result.returncode == 0, (binary, result.stderr)
+            frames.append((target.read_bytes(), decode(target), frame_envelope(target)))
+        assert len(frames) < 2 or frames[0] == frames[1], (behavior, source.stat().st_size)
+        return frames[0]
+
     for count in sizes:
         # Non-adjacent /32 ranges keep the uncompressed length at 30 + 32 * count.
         source.write_text("".join(f"{IPv4Address(0x0a000000 + 2 * i)}/32\n" for i in range(count)))
-        frames = []
-        compressed = []
-        for i, binary in enumerate(binaries):
-            target = root / f"stream-{i}.mrs"
-            result = convert(binary, "ipcidr", "text", source, target)
-            assert result.returncode == 0, (binary, result.stderr)
-            assert len(decode(target)) == 30 + 32 * count
-            frames.append(frame_envelope(target))
-            compressed.append(target.read_bytes())
-        if 30 + 32 * count < 128 * 1024 and len(compressed) == 2:
-            assert compressed[0] == compressed[1], (count, "single-block frame differs")
-        assert len(frames) < 2 or frames[0] == frames[1], (count, frames)
-    return len(sizes)
+        _, payload, _ = compare("ipcidr")
+        assert len(payload) == 30 + 32 * count
+
+    source.write_text("".join(
+        f"{sha256(str(i).encode()).hexdigest()[:24]}.example.test\n" for i in range(8192)
+    ))
+    _, payload, (_, blocks, _, _) = compare("domain")
+    assert len(payload) >= 128 * 1024 and blocks > 1
+    return len(sizes) + 1
 
 
 def main():
@@ -102,13 +116,13 @@ def main():
             results = []
             for index, binary in enumerate(binaries):
                 target = root / f"{i}-{index}.mrs"
-                result = convert(binary, behavior, form, source, target)
+                result = convert(binary, behavior, form, source, target, expect_native=verdict is True)
                 if verdict is not True:
                     assert_rejected(result, target, verdict, binary)
                     continue
                 assert result.returncode == 0, (binary, i, text, result.stderr)
                 exported = root / f"{i}-{index}.txt"
-                result = convert(binary, behavior, "mrs", target, exported)
+                result = convert(binary, behavior, "mrs", target, exported, expect_native=True)
                 assert result.returncode == 0, (binary, i, result.stderr)
                 results.append((target.read_bytes(), decode(target), exported.read_bytes()))
             if len(results) == 2:
@@ -126,7 +140,7 @@ def main():
         frames = compare_frame_boundaries(root, binaries)
     total = len(CASES) + 1
     print(f"MRS single-block encoding, rule payload and export parity {total}/{total}")
-    print(f"MRS frame header, block boundary, and checksum parity {frames}/{frames}")
+    print(f"MRS frame, compressed blocks, and checksum parity {frames}/{frames}")
 
 
 if __name__ == "__main__":

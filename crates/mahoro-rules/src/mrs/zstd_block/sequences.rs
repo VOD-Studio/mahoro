@@ -2,6 +2,8 @@
 //! Ported from klauspost/compress v1.17.9. Copyright 2019+ Klaus Post.
 //! See LICENSE in this directory.
 
+use std::borrow::Cow;
+
 use super::bits::Bits;
 use super::fse::{self, Table};
 use super::matches::Sequence;
@@ -58,14 +60,20 @@ impl Codes {
     }
 }
 
-struct Coder {
+struct Coder<'a> {
     mode: u8,
-    table: Table,
+    table: Cow<'a, Table>,
     header: Vec<u8>,
 }
 
-impl Coder {
-    fn new(counts: &[u32], total: u32, predefined: &[i16], predefined_log: u32) -> Self {
+impl<'a> Coder<'a> {
+    fn new(
+        counts: &[u32],
+        total: u32,
+        predefined: &[i16],
+        predefined_log: u32,
+        previous: Option<&'a Table>,
+    ) -> Self {
         let last = counts
             .iter()
             .rposition(|&count| count > 0)
@@ -73,7 +81,7 @@ impl Coder {
         if counts[last] == total {
             return Self {
                 mode: 1,
-                table: Table::run_length(),
+                table: Cow::Owned(Table::run_length()),
                 header: vec![last as u8],
             };
         }
@@ -82,12 +90,23 @@ impl Coder {
         let table = Table::new(&norm, log);
         let default_table = Table::new(predefined, predefined_log);
         let header_size = (((counts.len() as u32 * log) >> 3) + 3) * 8;
-        let cost = table.cost(counts, &norm) + header_size;
+        let cost = table.cost(counts) + header_size;
         let cost_with_penalty = cost + ((cost + 2 * 8 * 16) >> 4);
-        if default_table.cost(counts, predefined) <= cost_with_penalty {
+        let default_cost = default_table.cost(counts);
+        let previous_cost = previous.map_or(u32::MAX, |table| table.cost(counts));
+        if default_cost <= previous_cost && default_cost <= cost_with_penalty {
             return Self {
                 mode: 0,
-                table: default_table,
+                table: Cow::Owned(default_table),
+                header: Vec::new(),
+            };
+        }
+        if let Some(previous) = previous
+            && previous_cost <= cost_with_penalty
+        {
+            return Self {
+                mode: 3,
+                table: Cow::Borrowed(previous),
                 header: Vec::new(),
             };
         }
@@ -95,13 +114,33 @@ impl Coder {
         fse::write_distribution(&mut header, &norm, log);
         Self {
             mode: 2,
-            table,
+            table: Cow::Owned(table),
             header,
+        }
+    }
+
+    fn table_update(self) -> TableUpdate {
+        match self.mode {
+            2 => TableUpdate::Remember(self.table.into_owned()),
+            3 => TableUpdate::Keep,
+            _ => TableUpdate::Forget,
         }
     }
 }
 
-pub(super) fn write(output: &mut Vec<u8>, sequences: &[Sequence]) {
+pub(super) enum TableUpdate {
+    Remember(Table),
+    Keep,
+    Forget,
+}
+
+pub(super) type Tables = [Option<Table>; 3];
+
+pub(super) fn write(
+    output: &mut Vec<u8>,
+    sequences: &[Sequence],
+    previous: &Tables,
+) -> [TableUpdate; 3] {
     let count = sequences.len();
     match count {
         0..128 => output.push(count as u8),
@@ -121,9 +160,21 @@ pub(super) fn write(output: &mut Vec<u8>, sequences: &[Sequence]) {
         offset_counts[code.offset] += 1;
         length_counts[code.length] += 1;
     }
-    let lit = Coder::new(&lit_counts, count as u32, &LL_NORM, 6);
-    let offset = Coder::new(&offset_counts, count as u32, &OF_NORM, 5);
-    let length = Coder::new(&length_counts, count as u32, &ML_NORM, 6);
+    let lit = Coder::new(&lit_counts, count as u32, &LL_NORM, 6, previous[0].as_ref());
+    let offset = Coder::new(
+        &offset_counts,
+        count as u32,
+        &OF_NORM,
+        5,
+        previous[1].as_ref(),
+    );
+    let length = Coder::new(
+        &length_counts,
+        count as u32,
+        &ML_NORM,
+        6,
+        previous[2].as_ref(),
+    );
     output.push((lit.mode << 6) | (offset.mode << 4) | (length.mode << 2));
     output.extend_from_slice(&lit.header);
     output.extend_from_slice(&offset.header);
@@ -150,4 +201,19 @@ pub(super) fn write(output: &mut Vec<u8>, sequences: &[Sequence]) {
     bits.push(offset_state, offset.table.log);
     bits.push(lit_state, lit.table.log);
     bits.finish_reverse();
+    [
+        lit.table_update(),
+        offset.table_update(),
+        length.table_update(),
+    ]
+}
+
+pub(super) fn update(previous: &mut Tables, updates: [TableUpdate; 3]) {
+    for (current, update) in previous.iter_mut().zip(updates) {
+        match update {
+            TableUpdate::Remember(table) => *current = Some(table),
+            TableUpdate::Keep => {}
+            TableUpdate::Forget => *current = None,
+        }
+    }
 }

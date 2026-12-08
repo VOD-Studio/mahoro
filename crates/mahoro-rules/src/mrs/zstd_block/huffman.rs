@@ -16,53 +16,103 @@ struct Code {
 pub(super) enum Literals {
     Raw,
     Repeat,
-    Compressed(Vec<u8>),
+    Compressed { bytes: Vec<u8>, treeless: bool },
 }
 
-pub(super) fn compress(input: &[u8]) -> Literals {
-    if input.len() <= 16 {
-        return Literals::Raw;
-    }
-    let mut counts = [0_u32; 256];
-    for &byte in input {
-        counts[usize::from(byte)] += 1;
-    }
-    let most = *counts.iter().max().expect("256 symbols") as usize;
-    if most == input.len() {
-        return Literals::Repeat;
-    }
-    if most == 1 || most < (input.len() >> 7) {
-        return Literals::Raw;
-    }
-    let last = counts
-        .iter()
-        .rposition(|&count| count > 0)
-        .expect("literals");
-    let (codes, log) = make_codes(&counts, last, input.len());
-    let Some(mut output) = write_tree(&codes[..last], log) else {
-        return Literals::Raw;
-    };
-    if input.len() >= FOUR_STREAMS {
-        let table_offset = output.len();
-        output.extend_from_slice(&[0; 6]);
-        let stream_size = input.len().div_ceil(4);
-        for (i, stream) in input.chunks(stream_size).enumerate() {
-            let start = output.len();
-            write_stream(&mut output, stream, &codes);
-            if i < 3 {
-                let size = (output.len() - start) as u16;
-                let offset = table_offset + 2 * i;
-                output[offset..offset + 2].copy_from_slice(&size.to_le_bytes());
-            }
-        }
-    } else {
-        write_stream(&mut output, input, &codes);
+#[derive(Default)]
+pub(super) struct Huffman {
+    previous: Option<Box<[Code; 256]>>,
+}
+
+impl Huffman {
+    pub(super) fn clear(&mut self) {
+        self.previous = None;
     }
 
-    if output.len() >= input.len() - (input.len() >> 4) {
-        Literals::Raw
-    } else {
-        Literals::Compressed(output)
+    pub(super) fn compress(&mut self, input: &[u8]) -> Literals {
+        if input.len() <= 16 {
+            return Literals::Raw;
+        }
+        let mut counts = [0_u32; 256];
+        for &byte in input {
+            counts[usize::from(byte)] += 1;
+        }
+        let most = *counts.iter().max().expect("256 symbols") as usize;
+        if most == input.len() {
+            return Literals::Repeat;
+        }
+        if most == 1 || most < (input.len() >> 7) {
+            return Literals::Raw;
+        }
+        let last = counts
+            .iter()
+            .rposition(|&count| count > 0)
+            .expect("literals");
+        let (codes, log) = make_codes(&counts, last, input.len());
+        let wanted = input.len() - (input.len() >> 4);
+
+        // The reference compares data sizes before writing either tree. It
+        // retains the previous codes on ties and omits their tree from the block.
+        if let Some(previous) = &self.previous
+            && let Some(previous_size) = estimate_size(previous, &counts)
+            && previous_size <= estimate_size(&codes, &counts).expect("new Huffman codes")
+        {
+            let mut bytes = Vec::new();
+            write_streams(&mut bytes, input, previous);
+            return if bytes.len() < wanted {
+                Literals::Compressed {
+                    bytes,
+                    treeless: true,
+                }
+            } else {
+                Literals::Raw
+            };
+        }
+
+        let Some(mut bytes) = write_tree(&codes[..last], log) else {
+            return Literals::Raw;
+        };
+        write_streams(&mut bytes, input, &codes);
+        if bytes.len() >= wanted {
+            Literals::Raw
+        } else {
+            self.previous = Some(Box::new(codes));
+            Literals::Compressed {
+                bytes,
+                treeless: false,
+            }
+        }
+    }
+}
+
+fn estimate_size(codes: &[Code; 256], counts: &[u32; 256]) -> Option<usize> {
+    let mut bits = 0;
+    for (code, &count) in codes.iter().zip(counts) {
+        if count != 0 && code.width == 0 {
+            return None;
+        }
+        bits += code.width * count as usize;
+    }
+    Some(bits.div_ceil(8))
+}
+
+fn write_streams(output: &mut Vec<u8>, input: &[u8], codes: &[Code; 256]) {
+    if input.len() < FOUR_STREAMS {
+        write_stream(output, input, codes);
+        return;
+    }
+
+    let table_offset = output.len();
+    output.extend_from_slice(&[0; 6]);
+    let stream_size = input.len().div_ceil(4);
+    for (i, stream) in input.chunks(stream_size).enumerate() {
+        let start = output.len();
+        write_stream(output, stream, codes);
+        if i < 3 {
+            let size = (output.len() - start) as u16;
+            let offset = table_offset + 2 * i;
+            output[offset..offset + 2].copy_from_slice(&size.to_le_bytes());
+        }
     }
 }
 

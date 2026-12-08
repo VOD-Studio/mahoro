@@ -1,5 +1,5 @@
 //! Front door glue for the `convert-ruleset` subcommand (`mahoro_rules::mrs`).
-//! Reference output is preserved for streaming frames through fallback.
+//! Defers source and parsing errors to the reference CLI.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -19,7 +19,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
 
     let result = match args.get(1).map(String::as_str) {
         Some("mrs") => mahoro_rules::mrs::run_cli(&args),
-        Some("text" | "yaml") => mahoro_rules::mrs::try_run_single_block_encoding(&args)?,
+        Some("text" | "yaml") => mahoro_rules::mrs::try_run_encoding(&args)?,
         _ => return None,
     };
     match result {

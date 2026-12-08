@@ -14,10 +14,12 @@ struct Transform {
     state_delta: i32,
 }
 
+#[derive(Clone)]
 pub(super) struct Table {
     pub log: u32,
     states: Vec<u32>,
     transforms: Vec<Transform>,
+    norm: Vec<i16>,
 }
 
 impl Table {
@@ -73,6 +75,7 @@ impl Table {
             log,
             states,
             transforms,
+            norm: norm.to_vec(),
         }
     }
 
@@ -81,6 +84,7 @@ impl Table {
             log: 0,
             states: Vec::new(),
             transforms: Vec::new(),
+            norm: Vec::new(),
         }
     }
 
@@ -103,13 +107,13 @@ impl Table {
         }
     }
 
-    pub(super) fn cost(&self, counts: &[u32], norm: &[i16]) -> u32 {
-        if counts.len() > norm.len() {
+    pub(super) fn cost(&self, counts: &[u32]) -> u32 {
+        if counts.len() > self.norm.len() {
             return u32::MAX;
         }
         let mut cost = 0;
         for (symbol, &count) in counts.iter().enumerate().filter(|(_, count)| **count > 0) {
-            if norm[symbol] == 0 {
+            if self.norm[symbol] == 0 {
                 return u32::MAX;
             }
             let delta = self.transforms[symbol].bit_delta;

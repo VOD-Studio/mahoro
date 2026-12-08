@@ -1,73 +1,96 @@
 //! Streaming Zstandard envelope used by the MRS converter.
 
+use std::hash::Hasher;
 use std::io::{self, Write};
 
 use twox_hash::XxHash64;
-use zstd::stream::write::Encoder;
 
 use super::zstd_block;
 
-pub(super) const BLOCK_SIZE: usize = 128 * 1024;
+const BLOCK_SIZE: usize = 128 * 1024;
 const MIN_WINDOW_LOG: u32 = 10;
-const STREAM_WINDOW_LOG: u32 = 23;
+const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// Buffers the first block so a short frame can advertise the same content size
 /// and window as the reference writer. Larger frames are streamed in 128 KiB blocks.
 pub(super) struct FrameWriter<W: Write> {
-    output: Option<W>,
-    encoder: Option<Encoder<'static, W>>,
-    first_block: Vec<u8>,
-    block_len: usize,
+    output: W,
+    pending: Vec<u8>,
+    stream: Option<StreamFrame>,
+    error: Option<io::ErrorKind>,
+}
+
+struct StreamFrame {
+    encoder: zstd_block::Stream,
+    checksum: XxHash64,
+    compressed: Vec<u8>,
 }
 
 impl<W: Write> FrameWriter<W> {
     pub(super) fn new(output: W) -> Self {
         Self {
-            output: Some(output),
-            encoder: None,
-            first_block: Vec::new(),
-            block_len: 0,
+            output,
+            pending: Vec::new(),
+            stream: None,
+            error: None,
         }
     }
 
-    fn output(&mut self) -> io::Result<W> {
-        self.output
-            .take()
-            .ok_or_else(|| io::Error::other("MRS frame writer is unavailable"))
+    fn check_sink(&self) -> io::Result<()> {
+        match self.error {
+            Some(kind) => Err(io::Error::from(kind)),
+            None => Ok(()),
+        }
     }
 
-    fn start_stream(&mut self) -> io::Result<()> {
-        let mut encoder = Encoder::new(self.output()?, 3)?;
-        encoder.include_checksum(true)?;
-        encoder.window_log(STREAM_WINDOW_LOG)?;
-        encoder.include_contentsize(false)?;
-        encoder.write_all(&self.first_block)?;
-        encoder.flush()?;
-        self.first_block = Vec::new();
-        self.encoder = Some(encoder);
+    fn emit_block(&mut self, last: bool) -> io::Result<()> {
+        let first = self.stream.is_none();
+        let stream = self.stream.get_or_insert_with(|| StreamFrame {
+            encoder: zstd_block::Stream::default(),
+            checksum: XxHash64::with_seed(0),
+            compressed: Vec::new(),
+        });
+        stream.compressed.clear();
+        if first {
+            stream.compressed.extend_from_slice(&MAGIC);
+            let window = (zstd_block::WINDOW_LOG - MIN_WINDOW_LOG) << 3;
+            stream.compressed.extend_from_slice(&[0x04, window as u8]);
+        }
+        stream.checksum.write(&self.pending);
+        stream
+            .encoder
+            .write(&mut stream.compressed, &self.pending, last);
+        if last {
+            stream
+                .compressed
+                .extend_from_slice(&(stream.checksum.finish() as u32).to_le_bytes());
+        }
+        if let Err(error) = self.output.write_all(&stream.compressed) {
+            self.error = Some(error.kind());
+            return Err(error);
+        }
+        self.pending.clear();
         Ok(())
     }
 
     pub(super) fn finish(mut self) -> io::Result<()> {
-        if let Some(encoder) = self.encoder.take() {
-            encoder.finish()?;
-        } else if !self.first_block.is_empty() {
-            let frame = encode_single_block(&self.first_block);
-            self.output()?.write_all(&frame)?;
+        self.check_sink()?;
+        if self.stream.is_some() {
+            self.emit_block(true)?;
+        } else if !self.pending.is_empty() {
+            let frame = encode_single_block(&self.pending);
+            self.output.write_all(&frame)?;
         }
         Ok(())
     }
 }
 
 /// Matches the reference streaming writer when Close encodes its first and only block.
-pub(super) fn encode_single_block(input: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len() + 16);
-    if input.is_empty() {
-        return output;
-    }
+fn encode_single_block(input: &[u8]) -> Vec<u8> {
     let len = input.len();
-    debug_assert!(len < BLOCK_SIZE);
-    output.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+    debug_assert!(len > 0 && len < BLOCK_SIZE);
+    let mut output = Vec::with_capacity(len + 16);
+    output.extend_from_slice(&MAGIC);
     match len {
         0..256 => output.extend_from_slice(&[0x04, 0x00]),
         256..=1024 => {
@@ -84,55 +107,32 @@ pub(super) fn encode_single_block(input: &[u8]) -> Vec<u8> {
             output.extend_from_slice(&(len as u32).to_le_bytes());
         }
     }
-    zstd_block::write(&mut output, input);
+    zstd_block::write_single(&mut output, input);
     output.extend_from_slice(&(XxHash64::oneshot(0, input) as u32).to_le_bytes());
     output
 }
 
 impl<W: Write> Write for FrameWriter<W> {
-    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
-        let len = data.len();
-        if self.encoder.is_none() {
-            let needed = BLOCK_SIZE - self.first_block.len();
-            let take = needed.min(len);
-            self.first_block.extend_from_slice(&data[..take]);
-            if take < needed {
-                return Ok(len);
-            }
-            data = &data[take..];
-            self.start_stream()?;
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.check_sink()?;
+        let taken = (BLOCK_SIZE - self.pending.len()).min(data.len());
+        self.pending.extend_from_slice(&data[..taken]);
+        if self.pending.len() == BLOCK_SIZE {
+            self.emit_block(false)?;
         }
-
-        let encoder = self
-            .encoder
-            .as_mut()
-            .ok_or_else(|| io::Error::other("MRS encoder is unavailable"))?;
-        while !data.is_empty() {
-            let take = (BLOCK_SIZE - self.block_len).min(data.len());
-            encoder.write_all(&data[..take])?;
-            self.block_len += take;
-            data = &data[take..];
-            if self.block_len == BLOCK_SIZE {
-                encoder.flush()?;
-                self.block_len = 0;
-            }
-        }
-        Ok(len)
+        Ok(taken)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.encoder.is_none() && !self.first_block.is_empty() {
-            return self.start_stream();
+        self.check_sink()?;
+        if !self.pending.is_empty() {
+            self.emit_block(false)?;
         }
-        if let Some(encoder) = self.encoder.as_mut() {
-            encoder.flush()?;
-            self.block_len = 0;
-            Ok(())
-        } else if let Some(output) = self.output.as_mut() {
-            output.flush()
-        } else {
-            Err(io::Error::other("MRS frame writer is unavailable"))
+        if let Err(error) = self.output.flush() {
+            self.error = Some(error.kind());
+            return Err(error);
         }
+        Ok(())
     }
 }
 
