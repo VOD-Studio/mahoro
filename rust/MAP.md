@@ -147,7 +147,7 @@
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | open |
 | 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | done (VMess AEAD KDF, AuthID, sealed headers, AES-128-GCM/ChaCha20/None stream in mahoro-transport::vmess) |
-| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | open |
+| 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | done (Tunnel mode/rule/FakeIP/SNI router + cancellable bidirectional relay + RawConfig builder in mahoro-core::tunnel) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | open |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |

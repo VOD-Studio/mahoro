@@ -1,0 +1,663 @@
+//! Central proxy routing engine (`Tunnel`): mode dispatch (`rule`/`global`/`direct`),
+//! FakeIP lookback, SNI sniffing, rule evaluation, outbound dialing, and bidirectional
+//! streaming relay integrated with [`ConnectionManager`] and [`CacheStore`].
+//!
+//! Ported from `reference/mihomo/tunnel/tunnel.go`.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use indexmap::IndexMap;
+use mahoro_common::constant::{DnsMode, TunnelMode};
+use mahoro_common::metadata::Metadata;
+use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
+use mahoro_dns::hosts::HostsTable;
+use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
+use mahoro_net::dialer::{DialOptions, Dialer};
+use mahoro_net::sniffer::sniff_tcp;
+use mahoro_outbound::adapter::{DialContext, ProxyAdapter, ProxyInfo, ProxyType};
+use mahoro_outbound::group::build_proxy_groups;
+use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
+use mahoro_rules::rule::parser::parse_rule_line;
+use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleWrapper};
+use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
+
+use crate::cache::CacheStore;
+use crate::config::{RawConfig, StringOrVec};
+use crate::stats::{ConnectionManager, NewTrackerParams};
+
+const RELAY_BUF_SIZE: usize = 32 * 1024;
+const SNIFF_PEEK_TIMEOUT: Duration = Duration::from_millis(120);
+
+/// Serializable rule info entry returned by `GET /rules`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleInfo {
+    #[serde(rename = "type")]
+    pub rule_type: String,
+    pub payload: String,
+    pub proxy: String,
+    pub index: usize,
+    pub disabled: bool,
+    #[serde(rename = "hitCount")]
+    pub hit_count: u64,
+    #[serde(rename = "missCount")]
+    pub miss_count: u64,
+}
+
+/// Outcome of rule matching against a connection's [`Metadata`].
+pub struct MatchOutcome {
+    pub adapter: Arc<dyn ProxyAdapter>,
+    pub rule_name: String,
+    pub rule_payload: String,
+}
+
+/// Central proxy tunnel coordinating DNS, rules, proxies, cache, and connection statistics.
+pub struct Tunnel {
+    mode: AtomicU8,
+    sniffer_enabled: AtomicBool,
+    rules: RwLock<Vec<Arc<RuleWrapper>>>,
+    proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
+    resolver: Arc<DnsResolver>,
+    dialer: Arc<Dialer>,
+    stats: Arc<ConnectionManager>,
+    cache: Option<Arc<CacheStore>>,
+}
+
+impl Tunnel {
+    /// Creates a new [`Tunnel`] with default built-in adapters (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`).
+    #[must_use]
+    pub fn new(
+        mode: TunnelMode,
+        resolver: Arc<DnsResolver>,
+        dialer: Arc<Dialer>,
+        stats: Arc<ConnectionManager>,
+        cache: Option<Arc<CacheStore>>,
+    ) -> Self {
+        let mut proxies: IndexMap<String, Arc<dyn ProxyAdapter>> = IndexMap::new();
+        proxies.insert("DIRECT".to_string(), Arc::new(DirectAdapter::new()));
+        proxies.insert("REJECT".to_string(), Arc::new(RejectAdapter::reject()));
+        proxies.insert(
+            "REJECT-DROP".to_string(),
+            Arc::new(RejectAdapter::reject_drop()),
+        );
+        proxies.insert("PASS".to_string(), Arc::new(RejectAdapter::pass()));
+        proxies.insert("COMPATIBLE".to_string(), Arc::new(DirectAdapter::new()));
+
+        Self {
+            mode: AtomicU8::new(mode_to_u8(mode)),
+            sniffer_enabled: AtomicBool::new(false),
+            rules: RwLock::new(Vec::new()),
+            proxies: RwLock::new(proxies),
+            resolver,
+            dialer,
+            stats,
+            cache,
+        }
+    }
+
+    /// Constructs a live [`Tunnel`] from a parsed mihomo [`RawConfig`].
+    pub fn from_raw_config(
+        raw: &RawConfig,
+        cache: Option<Arc<CacheStore>>,
+    ) -> Result<Arc<Self>, String> {
+        let mode = raw.mode;
+
+        // Build DNS resolver from RawConfig
+        let mut hosts = HostsTable::new(raw.dns.use_system_hosts);
+        for (domain, val) in &raw.hosts {
+            match val {
+                StringOrVec::Single(s) => {
+                    let _ = hosts.insert_str(domain, s);
+                }
+                StringOrVec::List(items) => {
+                    let parsed: Vec<mahoro_dns::hosts::HostValue> = items
+                        .iter()
+                        .filter_map(|v| match v {
+                            mahoro_common::structure::DynValue::String(s) => {
+                                Some(mahoro_dns::hosts::HostValue::parse(s))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !parsed.is_empty() {
+                        let _ = hosts.insert(domain, parsed);
+                    }
+                }
+            }
+        }
+
+        let nameservers: Vec<NameServer> = raw
+            .dns
+            .nameserver
+            .iter()
+            .filter_map(|s| NameServer::parse(s).ok())
+            .collect();
+        let default_nameservers: Vec<NameServer> = raw
+            .dns
+            .default_nameserver
+            .iter()
+            .filter_map(|s| NameServer::parse(s).ok())
+            .collect();
+
+        let dns_mode = raw.dns.enhanced_mode;
+        let fakeip_v4 = if dns_mode == DnsMode::FakeIp {
+            let cidr = if raw.dns.fake_ip_range.is_empty() {
+                DEFAULT_FAKEIP_RANGE_V4
+            } else {
+                raw.dns.fake_ip_range.as_str()
+            };
+            FakeIpPool::new(cidr, 1000).ok().map(Arc::new)
+        } else {
+            None
+        };
+
+        let filter_mode = if raw
+            .dns
+            .fake_ip_filter_mode
+            .eq_ignore_ascii_case("whitelist")
+        {
+            FakeIpFilterMode::Whitelist
+        } else {
+            FakeIpFilterMode::Blacklist
+        };
+        let mut fakeip_filter = FakeIpFilter::new(filter_mode);
+        for pat in &raw.dns.fake_ip_filter {
+            let _ = fakeip_filter.insert(pat);
+        }
+
+        let resolver = Arc::new(DnsResolver::new(ResolverConfig {
+            mode: dns_mode,
+            ipv6: raw.ipv6 && raw.dns.ipv6,
+            nameservers,
+            default_nameservers,
+            hosts,
+            fakeip_v4,
+            fakeip_filter,
+            ..Default::default()
+        }));
+
+        let dialer = Arc::new(Dialer::new(DialOptions {
+            interface_name: (!raw.interface_name.is_empty()).then(|| raw.interface_name.clone()),
+            routing_mark: u32::try_from(raw.routing_mark).ok().filter(|&m| m != 0),
+            ..Default::default()
+        }));
+
+        let stats = ConnectionManager::new();
+        let tunnel = Self::new(mode, resolver, dialer, stats, cache.clone());
+        tunnel.set_sniffer_enabled(raw.sniffer.enable);
+
+        // Parse proxies and proxy-groups
+        let mut registry = tunnel
+            .proxies
+            .write()
+            .map_err(|_| "proxies lock poisoned")?
+            .clone();
+        for pmap in &raw.proxies {
+            let adapter = parse_proxy(pmap)?;
+            registry.insert(adapter.name().to_string(), adapter);
+        }
+        let saved_selected = cache
+            .as_deref()
+            .and_then(|c| c.selected_map().ok())
+            .unwrap_or_default();
+        build_proxy_groups(&raw.proxy_groups, &mut registry, &saved_selected)?;
+        tunnel.update_proxies(registry);
+
+        // Compile rules
+        let mut compiled = Vec::with_capacity(raw.rules.len());
+        for line in &raw.rules {
+            let rule = parse_rule_line(line, None).map_err(|e| format!("rule `{line}`: {e}"))?;
+            compiled.push(Arc::new(RuleWrapper::new(rule)));
+        }
+        tunnel.update_rules(compiled);
+
+        Ok(Arc::new(tunnel))
+    }
+
+    /// Returns the active [`TunnelMode`].
+    #[must_use]
+    pub fn mode(&self) -> TunnelMode {
+        u8_to_mode(self.mode.load(Ordering::Acquire))
+    }
+
+    /// Hot-switches the tunnel routing mode (`PATCH /configs`).
+    pub fn set_mode(&self, mode: TunnelMode) {
+        self.mode.store(mode_to_u8(mode), Ordering::Release);
+    }
+
+    /// Enables or disables protocol SNI sniffing on inbound TCP streams.
+    pub fn set_sniffer_enabled(&self, enabled: bool) {
+        self.sniffer_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Replaces the active rule table atomically.
+    pub fn update_rules(&self, rules: Vec<Arc<RuleWrapper>>) {
+        if let Ok(mut guard) = self.rules.write() {
+            *guard = rules;
+        }
+    }
+
+    /// Replaces the active proxy registry atomically.
+    pub fn update_proxies(&self, proxies: IndexMap<String, Arc<dyn ProxyAdapter>>) {
+        if let Ok(mut guard) = self.proxies.write() {
+            *guard = proxies;
+        }
+    }
+
+    /// Registers a single proxy or group by name.
+    pub fn insert_proxy(&self, adapter: Arc<dyn ProxyAdapter>) {
+        if let Ok(mut guard) = self.proxies.write() {
+            guard.insert(adapter.name().to_string(), adapter);
+        }
+    }
+
+    /// Looks up a proxy or group by name.
+    #[must_use]
+    pub fn get_proxy(&self, name: &str) -> Option<Arc<dyn ProxyAdapter>> {
+        self.proxies.read().ok()?.get(name).cloned()
+    }
+
+    /// Returns snapshots of all registered proxies (`GET /proxies`).
+    #[must_use]
+    pub fn proxies_info(&self) -> IndexMap<String, ProxyInfo> {
+        let Ok(guard) = self.proxies.read() else {
+            return IndexMap::new();
+        };
+        guard.iter().map(|(k, v)| (k.clone(), v.info())).collect()
+    }
+
+    /// Switches a `Selector` group's active proxy and persists it to [`CacheStore`] (`PUT /proxies/:name`).
+    pub fn select_proxy(&self, group_name: &str, proxy_name: &str) -> Result<(), String> {
+        let group = self
+            .get_proxy(group_name)
+            .ok_or_else(|| format!("proxy group `{group_name}` not found"))?;
+        group.select(proxy_name)?;
+        if let Some(cache) = &self.cache {
+            let _ = cache.set_selected(group_name, proxy_name);
+        }
+        Ok(())
+    }
+
+    /// Returns snapshots of all compiled rules (`GET /rules`).
+    #[must_use]
+    pub fn rules_info(&self) -> Vec<RuleInfo> {
+        let Ok(guard) = self.rules.read() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .enumerate()
+            .map(|(index, rw)| RuleInfo {
+                rule_type: rw.rule_type().as_str().to_string(),
+                payload: rw.payload().to_string(),
+                proxy: rw.adapter().to_string(),
+                index,
+                disabled: rw.is_disabled(),
+                hit_count: rw.hit_count(),
+                miss_count: rw.miss_count(),
+            })
+            .collect()
+    }
+
+    /// Toggles disabled state on specific rule indices (`PATCH /rules/disable`).
+    pub fn set_rules_disabled(&self, updates: &HashMap<usize, bool>) {
+        if let Ok(guard) = self.rules.read() {
+            for (&idx, &disabled) in updates {
+                if let Some(rule) = guard.get(idx) {
+                    rule.set_disabled(disabled);
+                }
+            }
+        }
+    }
+
+    /// Returns the shared [`DnsResolver`].
+    #[must_use]
+    pub fn resolver(&self) -> &Arc<DnsResolver> {
+        &self.resolver
+    }
+
+    /// Returns the shared [`ConnectionManager`].
+    #[must_use]
+    pub fn stats(&self) -> &Arc<ConnectionManager> {
+        &self.stats
+    }
+
+    /// Returns the optional persistent [`CacheStore`].
+    #[must_use]
+    pub fn cache(&self) -> Option<&Arc<CacheStore>> {
+        self.cache.as_ref()
+    }
+
+    /// Builds a [`DialContext`] for outbound adapters and delay tests.
+    #[must_use]
+    pub fn dial_context(&self) -> DialContext {
+        DialContext::new(Arc::clone(&self.dialer), Arc::clone(&self.resolver))
+    }
+
+    /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
+    pub async fn match_proxy(&self, metadata: &mut Metadata) -> MatchOutcome {
+        // FakeIP reverse lookup so domain rules match FakeIP traffic transparently.
+        if let Some(dst_ip) = metadata.dst_ip
+            && self.resolver.is_fakeip(dst_ip)
+            && let Some(host) = self.resolver.lookup_fakeip_host(dst_ip)
+        {
+            metadata.host = host;
+            metadata.dns_mode = DnsMode::FakeIp;
+            metadata.dst_ip = None;
+        }
+
+        let direct = self
+            .get_proxy("DIRECT")
+            .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
+
+        match self.mode() {
+            TunnelMode::Direct => MatchOutcome {
+                adapter: direct,
+                rule_name: String::new(),
+                rule_payload: String::new(),
+            },
+            TunnelMode::Global => {
+                let global = self.get_proxy("GLOBAL").unwrap_or(direct);
+                MatchOutcome {
+                    adapter: global,
+                    rule_name: "GLOBAL".to_string(),
+                    rule_payload: String::new(),
+                }
+            }
+            TunnelMode::Rule => {
+                let rules_snapshot: Vec<Arc<RuleWrapper>> =
+                    self.rules.read().map(|g| g.clone()).unwrap_or_default();
+
+                // Check if any IP-based rule might need DNS resolution; resolve once lazily if needed.
+                let needs_ip_resolution = metadata.dst_ip.is_none()
+                    && !metadata.host.is_empty()
+                    && rules_snapshot.iter().any(|r| {
+                        !r.is_disabled()
+                            && matches!(
+                                r.rule_type(),
+                                mahoro_common::constant::RuleType::IpCidr
+                                    | mahoro_common::constant::RuleType::IpSuffix
+                                    | mahoro_common::constant::RuleType::GeoIp
+                                    | mahoro_common::constant::RuleType::IpAsn
+                            )
+                    });
+
+                let mut resolved_ip: Option<std::net::IpAddr> = None;
+                if needs_ip_resolution
+                    && let Ok(res) = self.resolver.resolve_ip(&metadata.host).await
+                    && !res.from_fakeip
+                {
+                    resolved_ip = res.ips.first().copied();
+                }
+
+                let mut helper = RuleMatchHelper {
+                    resolve_ip: Some(&mut |m: &mut Metadata| {
+                        if m.dst_ip.is_none() {
+                            m.dst_ip = resolved_ip;
+                        }
+                    }),
+                    find_process: None,
+                    check_pass_rule: Some(&|name: &str| {
+                        self.get_proxy(name)
+                            .is_some_and(|p| p.proxy_type() == ProxyType::Pass)
+                    }),
+                };
+
+                for rw in &rules_snapshot {
+                    let (matched, adapter_name) = rw.matches(metadata, &mut helper);
+                    if !matched {
+                        continue;
+                    }
+                    if let Some(adapter) = self.get_proxy(&adapter_name) {
+                        if adapter.proxy_type() == ProxyType::Pass {
+                            continue;
+                        }
+                        return MatchOutcome {
+                            adapter,
+                            rule_name: rw.rule_type().as_str().to_string(),
+                            rule_payload: rw.payload().to_string(),
+                        };
+                    }
+                }
+
+                MatchOutcome {
+                    adapter: direct,
+                    rule_name: String::new(),
+                    rule_payload: String::new(),
+                }
+            }
+        }
+    }
+
+    /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
+    /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
+    pub async fn handle_tcp<S>(&self, mut inbound: S, mut metadata: Metadata) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        // Optional SNI sniffing when host is missing and sniffer is enabled.
+        let mut sniffed_prefix = Vec::new();
+        if self.sniffer_enabled.load(Ordering::Acquire) && metadata.host.is_empty() {
+            let mut peek_buf = vec![0u8; 4096];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(SNIFF_PEEK_TIMEOUT, inbound.read(&mut peek_buf)).await
+                && n > 0
+            {
+                peek_buf.truncate(n);
+                if let Ok(res) = sniff_tcp(&peek_buf) {
+                    metadata.sniff_host = res.domain.clone();
+                    metadata.host = res.domain;
+                }
+                sniffed_prefix = peek_buf;
+            }
+        }
+
+        let matched = self.match_proxy(&mut metadata).await;
+        let chains = matched.adapter.chain(&metadata);
+        let ctx = self.dial_context();
+        let mut outbound = matched.adapter.dial_tcp(&metadata, &ctx).await?;
+
+        let tracker = self.stats.track(NewTrackerParams {
+            metadata,
+            chains,
+            provider_chains: Vec::new(),
+            rule: matched.rule_name,
+            rule_payload: matched.rule_payload,
+            initial_upload: 0,
+            initial_download: 0,
+            push_to_manager: true,
+        });
+
+        let cancel = Arc::new(Notify::new());
+        let cancel_hook = Arc::clone(&cancel);
+        tracker.set_on_close(move || {
+            cancel_hook.notify_waiters();
+        });
+
+        // Replay any sniffed prefix bytes to outbound before starting the relay loop.
+        if !sniffed_prefix.is_empty() {
+            outbound.write_all(&sniffed_prefix).await?;
+            tracker.record_upload(sniffed_prefix.len() as i64);
+        }
+
+        let relay_res = relay_bidirectional(inbound, outbound, &tracker, &cancel).await;
+        tracker.close();
+        relay_res
+    }
+}
+
+/// Bidirectional stream relay tracking upload/download bytes and supporting API force-close.
+async fn relay_bidirectional<A, B>(
+    a: A,
+    b: B,
+    tracker: &crate::stats::ConnectionTracker,
+    cancel: &Notify,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_rd, mut a_wr) = tokio::io::split(a);
+    let (mut b_rd, mut b_wr) = tokio::io::split(b);
+
+    let up_fut = async {
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        loop {
+            let n = a_rd.read(&mut buf).await?;
+            if n == 0 {
+                let _ = b_wr.shutdown().await;
+                return Ok::<(), io::Error>(());
+            }
+            b_wr.write_all(&buf[..n]).await?;
+            tracker.record_upload(n as i64);
+        }
+    };
+
+    let down_fut = async {
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        loop {
+            let n = b_rd.read(&mut buf).await?;
+            if n == 0 {
+                let _ = a_wr.shutdown().await;
+                return Ok::<(), io::Error>(());
+            }
+            a_wr.write_all(&buf[..n]).await?;
+            tracker.record_download(n as i64);
+        }
+    };
+
+    tokio::select! {
+        _ = cancel.notified() => Ok(()),
+        res = async {
+            let (u, d) = tokio::join!(up_fut, down_fut);
+            u.and(d)
+        } => res,
+    }
+}
+
+const fn mode_to_u8(m: TunnelMode) -> u8 {
+    match m {
+        TunnelMode::Global => 0,
+        TunnelMode::Rule => 1,
+        TunnelMode::Direct => 2,
+    }
+}
+
+const fn u8_to_mode(v: u8) -> TunnelMode {
+    match v {
+        0 => TunnelMode::Global,
+        2 => TunnelMode::Direct,
+        _ => TunnelMode::Rule,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mahoro_common::constant::TunnelMode;
+    use mahoro_common::metadata::{Metadata, Network};
+    use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
+    use mahoro_dns::resolver::{DnsResolver, ResolverConfig};
+    use mahoro_net::dialer::{DialOptions, Dialer};
+    use mahoro_rules::rule::RuleWrapper;
+    use mahoro_rules::rule::parser::parse_rule_line;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::stats::ConnectionManager;
+    use crate::tunnel::Tunnel;
+
+    #[tokio::test]
+    async fn tunnel_routes_rules_fakeip_modes_and_relays_with_stats() {
+        // Loopback echo backend
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let fake_pool = Arc::new(FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 32).unwrap());
+        let fake_ip = fake_pool.lookup("blocked.example");
+
+        let resolver = Arc::new(DnsResolver::new(ResolverConfig {
+            fakeip_v4: Some(fake_pool),
+            ..Default::default()
+        }));
+        let dialer = Arc::new(Dialer::new(DialOptions::default()));
+        let stats = ConnectionManager::new();
+
+        let tunnel = Arc::new(Tunnel::new(
+            TunnelMode::Rule,
+            resolver,
+            dialer,
+            Arc::clone(&stats),
+            None,
+        ));
+        tunnel.update_rules(vec![
+            Arc::new(RuleWrapper::new(
+                parse_rule_line("DOMAIN,blocked.example,REJECT", None).unwrap(),
+            )),
+            Arc::new(RuleWrapper::new(
+                parse_rule_line("MATCH,DIRECT", None).unwrap(),
+            )),
+        ]);
+
+        // 1. FakeIP reverse lookup triggers DOMAIN,blocked.example,REJECT
+        let mut blocked_meta = Metadata {
+            network: Network::Tcp,
+            dst_ip: Some(fake_ip),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let matched = tunnel.match_proxy(&mut blocked_meta).await;
+        assert_eq!(matched.adapter.name(), "REJECT");
+        assert_eq!(blocked_meta.host, "blocked.example");
+        assert_eq!(matched.rule_name, "Domain");
+
+        // 2. Switching mode to Direct bypasses REJECT rule
+        tunnel.set_mode(TunnelMode::Direct);
+        let m2 = tunnel.match_proxy(&mut blocked_meta).await;
+        assert_eq!(m2.adapter.name(), "DIRECT");
+        tunnel.set_mode(TunnelMode::Rule);
+
+        // 3. End-to-end TCP relay through Tunnel + live traffic accounting
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let direct_meta = Metadata {
+            network: Network::Tcp,
+            dst_ip: Some(echo_addr.ip()),
+            dst_port: echo_addr.port(),
+            ..Default::default()
+        };
+        let t_clone = Arc::clone(&tunnel);
+        let relay_task =
+            tokio::spawn(async move { t_clone.handle_tcp(server_side, direct_meta).await });
+
+        client.write_all(b"mahoro-tunnel-ok").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"mahoro-tunnel-ok");
+        relay_task.await.unwrap().unwrap();
+
+        let (up, down) = stats.total();
+        assert_eq!(up, 16);
+        assert_eq!(down, 16);
+        assert!(stats.is_empty());
+    }
+}

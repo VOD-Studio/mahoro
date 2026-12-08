@@ -22,10 +22,14 @@ chrono = { version = "0.4", features = ["serde"] }
 indexmap = { version = "2", features = ["serde"] }
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
+mahoro-dns.workspace = true
+mahoro-net.workspace = true
+mahoro-outbound.workspace = true
 mahoro-rules.workspace = true
 mahoro-tun.workspace = true
 redb = "5.0"
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 
 [dev-dependencies]

@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod config;
 pub mod stats;
+pub mod tunnel;
 
 /// Aggregates compile-time feature tags from core subsystems.
 pub fn feature_tags() -> Vec<&'static str> {
