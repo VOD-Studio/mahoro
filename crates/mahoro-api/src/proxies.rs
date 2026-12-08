@@ -311,9 +311,8 @@ pub async fn group_delay(
         let _ = config.tunnel.select_proxy(&name, "");
     }
     let p = delay_params(&query, true)?;
-    let group_url = proxy_json(&config.raw, &*proxy);
     let url = if proxy.proxy_type() == ProxyType::UrlTest {
-        group_url["testUrl"].as_str().unwrap_or(p.url)
+        proxy.test_url().unwrap_or(p.url)
     } else {
         p.url
     };

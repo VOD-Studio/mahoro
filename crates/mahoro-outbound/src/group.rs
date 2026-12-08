@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
@@ -231,8 +231,9 @@ impl GroupMembers {
 pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 /// Default health-check timeout (5s).
 pub const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default URLTest tolerance (150ms).
-pub const DEFAULT_TOLERANCE_MS: u16 = 150;
+/// Default URLTest tolerance.
+pub const DEFAULT_TOLERANCE_MS: u16 = 0;
+const URL_TEST_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Common presentation metadata for a proxy group (`hidden`, `icon`).
 #[derive(Debug, Clone, Default)]
@@ -425,10 +426,16 @@ pub struct UrlTestGroup {
     test_url: String,
     tolerance: u16,
     timeout: Duration,
-    fast_selected: RwLock<String>,
+    selection: Mutex<UrlTestSelection>,
     delays: DelayStore,
     meta: GroupMeta,
-    fixed: RwLock<Option<String>>,
+}
+
+#[derive(Default)]
+struct UrlTestSelection {
+    fixed: Option<String>,
+    fastest: Option<Arc<dyn ProxyAdapter>>,
+    cached_at: Option<(Instant, u64)>,
 }
 
 impl UrlTestGroup {
@@ -449,6 +456,7 @@ impl UrlTestGroup {
             test_url,
             tolerance,
             timeout,
+            None,
             meta,
         ))
     }
@@ -459,6 +467,7 @@ impl UrlTestGroup {
         test_url: String,
         tolerance: u16,
         timeout: Duration,
+        fixed: Option<&str>,
         meta: GroupMeta,
     ) -> Self {
         Self {
@@ -471,9 +480,11 @@ impl UrlTestGroup {
             },
             tolerance,
             timeout,
-            fast_selected: RwLock::new(String::new()),
+            selection: Mutex::new(UrlTestSelection {
+                fixed: fixed.map(str::to_owned),
+                ..UrlTestSelection::default()
+            }),
             delays: DelayStore::new(),
-            fixed: RwLock::new(None),
             meta,
         }
     }
@@ -498,23 +509,11 @@ impl UrlTestGroup {
             results[idx] = delay;
         }
 
-        let mut selected = self
-            .fast_selected
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev_delay = members
-            .iter()
-            .position(|proxy| proxy.name() == *selected)
-            .and_then(|idx| results[idx]);
-        if let Some((idx, delay)) = results
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, delay)| delay.map(|delay| (idx, delay)))
-            .min_by_key(|&(_, delay)| delay)
-            && prev_delay.is_none_or(|previous| delay.saturating_add(self.tolerance) < previous)
-        {
-            *selected = members[idx].name().to_owned();
-        }
+        self.selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cached_at = None;
+        self.current();
         members
             .iter()
             .zip(results)
@@ -523,17 +522,25 @@ impl UrlTestGroup {
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
-        let snapshot = self.proxies.members();
-        let alive = |proxy: &dyn ProxyAdapter| proxy.alive_for_url(&self.test_url);
-        if let Some(proxy) = self.fixed.read().ok().and_then(|fixed| {
-            let name = fixed.as_deref()?;
-            snapshot
-                .iter()
-                .find(|proxy| proxy.name() == name && alive(&***proxy))
-                .cloned()
-        }) {
-            return proxy;
+        let mut selection = self
+            .selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let health_generation = self
+            .proxies
+            .failures
+            .as_ref()
+            .map_or(0, |failures| failures.health_generation());
+        if let (Some(previous), Some((cached_at, generation))) =
+            (&selection.fastest, selection.cached_at)
+            && generation == health_generation
+            && cached_at.elapsed() < URL_TEST_CACHE_TTL
+        {
+            return previous.clone();
         }
+
+        let members = self.proxies.members();
+        let alive = |proxy: &dyn ProxyAdapter| proxy.alive_for_url(&self.test_url);
         let delay = |proxy: &dyn ProxyAdapter| {
             proxy
                 .delay_store()
@@ -541,26 +548,45 @@ impl UrlTestGroup {
                 .filter(|&delay| delay > 0)
                 .unwrap_or(u16::MAX)
         };
-        let fastest = snapshot
-            .iter()
-            .filter(|proxy| alive(&***proxy))
-            .min_by_key(|proxy| delay(&***proxy))
-            .unwrap_or(&snapshot[0]);
-        let mut selected = self
-            .fast_selected
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(previous) = snapshot
-            .iter()
-            .find(|proxy| proxy.name() == *selected && alive(&***proxy))
-            && delay(&**previous) <= delay(&**fastest).saturating_add(self.tolerance)
-        {
-            return previous.clone();
-        }
-        if *selected != fastest.name() {
-            *selected = fastest.name().to_owned();
-        }
-        fastest.clone()
+        let winner = selection
+            .fixed
+            .as_deref()
+            .and_then(|name| {
+                members
+                    .iter()
+                    .find(|proxy| proxy.name() == name && alive(&***proxy))
+            })
+            .unwrap_or_else(|| {
+                let mut fastest = &members[0];
+                let mut min_delay = delay(&**fastest);
+                let mut previous_in_tail = false;
+                for proxy in &members[1..] {
+                    previous_in_tail |= selection
+                        .fastest
+                        .as_ref()
+                        .is_some_and(|previous| previous.name() == proxy.name());
+                    if alive(&**proxy)
+                        && let current_delay = delay(&**proxy)
+                        && current_delay < min_delay
+                    {
+                        fastest = proxy;
+                        min_delay = current_delay;
+                    }
+                }
+                // mihomo checks membership in the tail and adds tolerance as a uint16.
+                if let Some(previous) = &selection.fastest
+                    && previous_in_tail
+                    && alive(&**previous)
+                    && delay(&**previous) <= delay(&**fastest).wrapping_add(self.tolerance)
+                {
+                    return previous;
+                }
+                fastest
+            })
+            .clone();
+        selection.fastest = Some(winner.clone());
+        selection.cached_at = Some((Instant::now(), health_generation));
+        winner
     }
 }
 
@@ -605,7 +631,7 @@ impl ProxyAdapter for UrlTestGroup {
         Some(self.proxies.members())
     }
     fn test_url(&self) -> Option<&str> {
-        Some(&self.proxies.test_url)
+        Some(&self.test_url)
     }
     fn chain(&self, metadata: &Metadata) -> Vec<String> {
         let mut c = self.current().chain(metadata);
@@ -646,17 +672,21 @@ impl ProxyAdapter for UrlTestGroup {
         {
             return Err("proxy not exist".to_owned());
         }
-        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
-            (!target.is_empty()).then(|| target.to_owned());
+        let mut selection = self
+            .selection
+            .lock()
+            .map_err(|_| "selection lock poisoned")?;
+        selection.fixed = (!target.is_empty()).then(|| target.to_owned());
+        selection.cached_at = None;
         Ok(())
     }
 
     fn fixed(&self) -> Option<String> {
         Some(
-            self.fixed
-                .read()
+            self.selection
+                .lock()
                 .ok()
-                .and_then(|name| name.clone())
+                .and_then(|selection| selection.fixed.clone())
                 .unwrap_or_default(),
         )
     }
@@ -1004,14 +1034,6 @@ fn get_str(map: &IndexMap<String, DynValue>, key: &str) -> Option<String> {
     }
 }
 
-fn get_u16(map: &IndexMap<String, DynValue>, key: &str) -> Option<u16> {
-    match map.get(key)? {
-        DynValue::Uint(u) => u16::try_from(*u).ok(),
-        DynValue::Int(i) => u16::try_from(*i).ok(),
-        _ => None,
-    }
-}
-
 fn get_bool(map: &IndexMap<String, DynValue>, key: &str, default: bool) -> bool {
     match map.get(key) {
         Some(DynValue::Bool(b)) => *b,
@@ -1254,16 +1276,24 @@ pub fn build_proxy_groups_with_providers(
                     meta,
                 )),
                 "url-test" => {
-                    let mut group = UrlTestGroup::with_members(
+                    let tolerance = decoder
+                        .get_u64_opt("tolerance")
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or(u64::from(DEFAULT_TOLERANCE_MS));
+                    if matches!(def.get("tolerance"), Some(DynValue::String(_)))
+                        && u16::try_from(tolerance).is_err()
+                    {
+                        return Err(format!("{name}: tolerance is out of range"));
+                    }
+                    Arc::new(UrlTestGroup::with_members(
                         name.clone(),
                         members,
                         url,
-                        get_u16(def, "tolerance").unwrap_or(DEFAULT_TOLERANCE_MS),
+                        tolerance as u16,
                         timeout,
+                        selected,
                         meta,
-                    );
-                    group.fixed = RwLock::new(selected.map(str::to_owned));
-                    Arc::new(group)
+                    ))
                 }
                 "fallback" => {
                     let mut group = FallbackGroup::with_members(name.clone(), members, meta);

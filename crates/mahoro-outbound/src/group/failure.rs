@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ pub(super) struct DialFailures {
     timeout: Duration,
     max_failures: i64,
     state: Mutex<FailureState>,
+    health_generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -25,6 +27,7 @@ impl DialFailures {
             timeout,
             max_failures,
             state: Mutex::default(),
+            health_generation: AtomicU64::default(),
         }
     }
 
@@ -59,17 +62,23 @@ impl DialFailures {
                 return;
             }
             state.checking = true;
+            self.health_generation.fetch_add(1, Ordering::Release);
         }
 
         let failures = self.clone();
         let context = context.clone();
         tokio::spawn(async move {
             context.check_provider_health(&failures.providers).await;
+            failures.health_generation.fetch_add(1, Ordering::Release);
             *failures
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = FailureState::default();
         });
+    }
+
+    pub(super) fn health_generation(&self) -> u64 {
+        self.health_generation.load(Ordering::Acquire)
     }
 
     fn should_check(&self, state: &mut FailureState, refused: bool) -> bool {
