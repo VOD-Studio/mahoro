@@ -15,6 +15,8 @@ use mahoro_rules::rule::RuleMatchHelper;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::geo_rules::GeoRuleLists;
+use crate::geo_runtime::GeoRuntime;
 use crate::resource::bundle::BundleEntry;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
@@ -31,6 +33,7 @@ pub struct RuleProvider {
     bundle: Option<BundleEntry>,
     update_lock: tokio::sync::Mutex<()>,
     payload: Vec<String>,
+    geo: Arc<GeoRuntime>,
     state: RwLock<ProviderState>,
 }
 
@@ -66,6 +69,7 @@ impl RuleProvider {
         name: &str,
         cfg: &IndexMap<String, DynValue>,
         home: &Path,
+        geo: Arc<GeoRuntime>,
     ) -> Result<Self, String> {
         let decoder = StructureDecoder::new_weak(cfg);
         let get = |key| {
@@ -112,6 +116,7 @@ impl RuleProvider {
             source,
             bundle,
             payload,
+            geo,
             update_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ProviderState {
                 rules: Arc::new(rules),
@@ -119,6 +124,50 @@ impl RuleProvider {
                 updated_at,
             }),
         })
+    }
+
+    pub(crate) fn payload_uses_geodata(cfg: &IndexMap<String, DynValue>) -> bool {
+        let decoder = StructureDecoder::new_weak(cfg);
+        let Ok(Some(behavior)) = decoder.get_string_opt("behavior") else {
+            return false;
+        };
+        if RuleBehavior::parse(&behavior).ok() != Some(RuleBehavior::Classical) {
+            return false;
+        }
+        let Ok(Some(payload)) = decoder.get_string_slice_opt("payload") else {
+            return false;
+        };
+        let Ok(ProviderRules::Classical(rules)) =
+            ProviderRules::from_payload(&payload, RuleBehavior::Classical)
+        else {
+            return false;
+        };
+        !GeoRuleLists::from_rules(&rules).is_empty()
+    }
+
+    pub(crate) async fn prepare_payload(&self) -> Result<(), String> {
+        if self.payload.is_empty() || self.behavior != RuleBehavior::Classical {
+            return Ok(());
+        }
+        let _update = self.update_lock.lock().await;
+        let rules = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rules
+            .clone();
+        let ProviderRules::Classical(rules) = rules.as_ref() else {
+            return Ok(());
+        };
+        let prepared = self
+            .geo
+            .prepare_provider(&self.name, ProviderRules::Classical(rules.clone()), false)
+            .await?;
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rules = Arc::new(prepared);
+        Ok(())
     }
 
     pub fn info(&self) -> RuleProviderInfo {
@@ -241,6 +290,7 @@ impl RuleProvider {
             .await?;
 
         if let Some((rules, new_hash)) = content {
+            let rules = self.geo.prepare_provider(&self.name, rules, true).await?;
             *self
                 .state
                 .write()
@@ -295,6 +345,7 @@ impl RuleProvider {
         })
         .await
         .map_err(|error| error.to_string())??;
+        let rules = self.geo.prepare_provider(&self.name, rules, true).await?;
         let updated_at = if initial {
             modified
                 .map(DateTime::<Local>::from)
@@ -335,7 +386,13 @@ impl DomainMatcher for RuleProvider {
             host: domain.into(),
             ..Default::default()
         };
-        self.matches(&mut metadata, &mut RuleMatchHelper::default())
+        self.matches(
+            &mut metadata,
+            &mut RuleMatchHelper {
+                match_geosite: Some(&|list, domain| self.geo.sites.matches(list, domain)),
+                ..Default::default()
+            },
+        )
     }
 
     fn count(&self) -> usize {

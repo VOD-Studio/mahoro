@@ -331,6 +331,10 @@ pub(crate) struct GeoRuleLists<'a> {
 }
 
 impl<'a> GeoRuleLists<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sites.is_empty() && self.countries.is_empty() && !self.asn
+    }
+
     pub(crate) fn from_rules(rules: impl IntoIterator<Item = &'a RuleRef>) -> Self {
         let mut lists = Self::default();
         for rule in rules {

@@ -118,12 +118,16 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
     }
 }
 
-/// Validates a parsed configuration and installs any required DNS geodata.
+/// Validates a parsed configuration and loads its geodata dependencies.
 pub fn validate_config_at(config: &ValidatedConfig, home: &Path) -> Result<(), String> {
-    if Tunnel::needs_geodata(config) {
-        runtime()?.block_on(Tunnel::prepare_geodata(config, home))?;
+    let runtime = Tunnel::needs_geodata(config).then(runtime).transpose()?;
+    if let Some(runtime) = &runtime {
+        runtime.block_on(Tunnel::prepare_geodata(config, home))?;
     }
-    Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), home)?;
+    let tunnel = Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), home)?;
+    if let Some(runtime) = runtime {
+        runtime.block_on(tunnel.prepare_rule_provider_payloads());
+    }
     Ok(())
 }
 

@@ -568,10 +568,7 @@ impl Executor {
             .map_err(|_| "GEO database is updating, skip".to_owned())?;
         let _config = self.listeners.lock().await;
         let current = self.current();
-        current
-            .tunnel
-            .update_geodata(&current.raw, &self.home)
-            .await
+        current.tunnel.update_geodata().await
     }
 
     pub(crate) async fn run_geo_updater(&self, controller: &Controller) {

@@ -1,7 +1,8 @@
 //! Compiles DNS upstream policies and fallback filters from daemon configuration.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use indexmap::IndexMap;
 use mahoro_common::constant::RuleType;
@@ -22,8 +23,9 @@ use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use mahoro_tls::{ca::build_root_store, client::TlsClientOptions};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::config::{RawConfig, RawDns, StringOrVec};
+use crate::config::{RawConfig, RawDns, RawGeoXUrl, StringOrVec};
 use crate::geo_rules::{GeoIpRules, GeoRuleLists, GeoSiteRules};
 use crate::resource::ResourceFile;
 use crate::resource::http::{HttpResource, HttpSettings};
@@ -36,6 +38,27 @@ pub(crate) enum Geodata {
     GeoSite,
     Mmdb,
     Asn,
+}
+
+type DatabaseLocks = Mutex<HashMap<(PathBuf, u8), Weak<AsyncMutex<()>>>>;
+static DATABASE_LOCKS: LazyLock<DatabaseLocks> = LazyLock::new(Default::default);
+
+pub(crate) struct GeodataSettings {
+    urls: RawGeoXUrl,
+    loader: LoaderKind,
+    matcher: SiteMatcherKind,
+    http: HttpSettings,
+}
+
+impl From<&RawConfig> for GeodataSettings {
+    fn from(raw: &RawConfig) -> Self {
+        Self {
+            urls: raw.geox_url.clone(),
+            loader: LoaderKind::parse(&raw.geodata_loader),
+            matcher: SiteMatcherKind::parse(&raw.geosite_matcher),
+            http: HttpSettings::from(raw),
+        }
+    }
 }
 
 impl Geodata {
@@ -65,12 +88,32 @@ impl Geodata {
         data_path(home, names)
     }
 
-    fn url(self, raw: &RawConfig) -> &str {
+    /// Serializes writes even while two configurations share the same data directory.
+    pub(crate) async fn lock(self, home: &Path) -> OwnedMutexGuard<()> {
+        let directory = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+        let key = (directory, self.usage_flag());
+        let lock = {
+            let mut locks = DATABASE_LOCKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(AsyncMutex::new(()));
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    fn url(self, urls: &RawGeoXUrl) -> &str {
         match self {
-            Self::GeoIp => &raw.geox_url.geoip,
-            Self::GeoSite => &raw.geox_url.geosite,
-            Self::Mmdb => &raw.geox_url.mmdb,
-            Self::Asn => &raw.geox_url.asn,
+            Self::GeoIp => &urls.geoip,
+            Self::GeoSite => &urls.geosite,
+            Self::Mmdb => &urls.mmdb,
+            Self::Asn => &urls.asn,
         }
     }
 
@@ -106,7 +149,7 @@ impl Geodata {
 
     pub(crate) async fn update(
         self,
-        raw: &RawConfig,
+        settings: &GeodataSettings,
         home: &Path,
         tunnel: &Tunnel,
     ) -> Result<bool, String> {
@@ -122,13 +165,51 @@ impl Geodata {
             .ok_or_else(|| format!("can't save {label} database file: missing file name"))?;
         let file = ResourceFile::new(home, Path::new(name))
             .map_err(|error| format!("can't save {label} database file: {error}"))?;
-        let resource = HttpResource::for_geo_update(self.url(raw), file)
+        let resource = HttpResource::for_geo_update(self.url(&settings.urls), file)
             .map_err(|error| format!("can't download {label} database file: {error}"))?;
         resource
-            .update_geodata(tunnel, &HttpSettings::from(raw), label, move |bytes| {
+            .update_geodata(tunnel, &settings.http, label, move |bytes| {
                 self.validate(bytes, LoaderKind::Standard, SiteMatcherKind::Succinct)
             })
             .await
+    }
+
+    /// Ensures a valid initial database is present. Returns whether it was downloaded.
+    pub(crate) async fn ensure_available(
+        self,
+        settings: &GeodataSettings,
+        home: &Path,
+        tunnel: Option<&Tunnel>,
+    ) -> Result<bool, String> {
+        let path = self.path(home);
+        let existing = path.clone();
+        let loader = settings.loader;
+        let available = tokio::task::spawn_blocking(move || self.available(&existing, loader))
+            .await
+            .map_err(|error| error.to_string())?;
+        if available {
+            return Ok(false);
+        }
+        let filename = path.file_name().ok_or("missing geodata filename")?;
+        let file = ResourceFile::new(home, Path::new(filename))?;
+        let url = self.url(&settings.urls);
+        let resource = if tunnel.is_some() {
+            HttpResource::for_geo_update(url, file)?
+        } else {
+            HttpResource::for_geodata(url, file)?
+        };
+        let matcher = settings.matcher;
+        resource
+            .refresh(
+                tunnel,
+                &settings.http,
+                None,
+                move |bytes| self.validate(bytes, loader, matcher),
+                |_| {},
+            )
+            .await
+            .map_err(|error| format!("can't download {}: {error}", path.display()))?;
+        Ok(true)
     }
 }
 
@@ -197,31 +278,10 @@ pub(crate) async fn prepare_geodata(
     home: &Path,
     routing: &GeoRuleLists<'_>,
 ) -> Result<(), String> {
-    let loader = LoaderKind::parse(&raw.geodata_loader);
-    let matcher = SiteMatcherKind::parse(&raw.geosite_matcher);
-    let settings = HttpSettings::from(raw);
+    let settings = GeodataSettings::from(raw);
     for kind in required_geodata(raw, routing) {
-        let path = kind.path(home);
-        let existing = path.clone();
-        let available = tokio::task::spawn_blocking(move || kind.available(&existing, loader))
-            .await
-            .map_err(|error| error.to_string())?;
-        if available {
-            continue;
-        }
-        let filename = path.file_name().expect("geodata filename");
-        let file = ResourceFile::new(home, Path::new(filename))?;
-        let resource = HttpResource::for_geodata(kind.url(raw), file)?;
-        resource
-            .refresh(
-                None,
-                &settings,
-                None,
-                move |bytes| kind.validate(bytes, loader, matcher),
-                |_| {},
-            )
-            .await
-            .map_err(|error| format!("can't download {}: {error}", path.display()))?;
+        let _file = kind.lock(home).await;
+        kind.ensure_available(&settings, home, None).await?;
     }
     Ok(())
 }

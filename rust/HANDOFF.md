@@ -48,7 +48,7 @@
 - [ASN 选路实机对照](app-cases/asn-routing-parity.py) 验证 `IP-ASN` 和 `SRC-IP-ASN` 从 `geox-url.asn` 补齐数据库。用例覆盖 GeoLite2-ASN、ipinfo MMDB、`no-resolve`、精确规则值、热重载和 `/connections` 的 ASN 编号及组织名。
 - [Geo 更新实机对照](app-cases/controller-geo-parity.py) 验证 `POST /upgrade/geo` 按已经启用的类别下载 GeoSite、GeoIP.dat 或 MMDB，以及 ASN。用例覆盖并发请求、ETag、保留未变化文件的修改时间、单个数据库校验失败时保留原文件，以及新数据立即用于选路、DNS 策略和回退。
 - `geo-auto-update` 和以小时为单位的 `geo-update-interval` 已接入。启动时检查首个现存数据库的修改时间，达到周期后使用当前运行配置执行更新。[自动更新实机对照](app-cases/geo-auto-update-parity.py) 覆盖过期、未过期、停用、无效周期、缺失文件和更新失败。另有加速的定时测试验证周期请求及一次失败后的恢复。
-- 仅由动态 classical provider 引入列表时的下载仍待覆盖。
+- [Classical provider 实机对照](app-cases/geodata-provider-parity.py) 验证 inline、文件与 HTTP 首次引用 GeoSite、GeoIP 和 ASN 时补齐数据库。无效列表只跳过对应规则，多个 provider 共用同一次下载。用例覆盖 `-t`、文件监听、HTTP 刷新、DNS 策略以及数据库更新后继续使用新匹配结果。
 
 ## VMess UDP
 
