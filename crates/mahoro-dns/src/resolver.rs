@@ -26,6 +26,7 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
+use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::wire_cache::WireCache;
 
@@ -254,6 +255,7 @@ pub struct ResolverConfig {
     pub mode: DnsMode,
     pub ipv6: bool,
     pub nameservers: Vec<NameServer>,
+    pub fallback: Arc<DnsFallback>,
     pub default_nameservers: Vec<NameServer>,
     pub policy: DomainTrie<Vec<NameServer>>,
     pub hosts: HostsTable,
@@ -275,6 +277,7 @@ impl Default for ResolverConfig {
             mode: DnsMode::Normal,
             ipv6: false,
             nameservers: Vec::new(),
+            fallback: Arc::default(),
             default_nameservers: Vec::new(),
             policy: DomainTrie::new(),
             hosts: HostsTable::default(),
@@ -636,21 +639,43 @@ impl DnsResolver {
             .first()
             .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
         let name = question.name().to_utf8();
-        let servers = self.select_nameservers(name.trim_end_matches('.'));
-        if let Some(code) = servers.iter().find_map(|server| match server.protocol {
-            NameServerProtocol::Rcode(code) => Some(code),
-            _ => None,
-        }) {
-            let mut response = req.clone();
-            response.metadata.message_type = MessageType::Response;
-            response.metadata.response_code = code;
+        let domain = name.trim_end_matches('.');
+        let policy = self
+            .config
+            .policy
+            .search(domain)
+            .filter(|servers| !servers.is_empty());
+        let fallback = &self.config.fallback;
+        let may_fallback = policy.is_none()
+            && !fallback.nameservers.is_empty()
+            && question.query_class() == DNSClass::IN
+            && matches!(
+                question.query_type(),
+                RecordType::A | RecordType::AAAA | RecordType::CNAME
+            );
+        let fallback_only = may_fallback && fallback.matches_domain(domain);
+        let servers = if let Some(policy) = policy {
+            policy
+        } else if fallback_only {
+            &fallback.nameservers
+        } else {
+            &self.config.nameservers
+        };
+        let compare_fallback = may_fallback && !fallback_only;
+        if !compare_fallback && let Some(response) = synthetic_response(servers, req) {
             return Ok((response, false));
         }
         let upstream = || {
-            self.race_upstreams(
-                servers.to_vec(),
-                req.to_bytes().map_err(|e| DnsError::Proto(e.to_string())),
-            )
+            let primary = self.race_upstreams(servers, req);
+            let secondary =
+                compare_fallback.then(|| self.race_upstreams(&fallback.nameservers, req));
+            let filter = fallback.clone();
+            async move {
+                match secondary {
+                    Some(secondary) => choose_fallback(&filter, primary, secondary).await,
+                    None => primary.await,
+                }
+            }
         };
         let (mut response, cached) = if req.signature.is_some() {
             (upstream().await?, false)
@@ -773,26 +798,23 @@ impl DnsResolver {
         })
     }
 
-    fn select_nameservers(&self, domain: &str) -> &[NameServer] {
-        if let Some(policy_servers) = self.config.policy.search(domain)
-            && !policy_servers.is_empty()
-        {
-            return policy_servers;
-        }
-        &self.config.nameservers
-    }
-
     fn race_upstreams(
         &self,
-        servers: Vec<NameServer>,
-        query_bytes: Result<Vec<u8>, DnsError>,
+        servers: &[NameServer],
+        query: &Message,
     ) -> impl Future<Output = Result<Message, DnsError>> + Send + use<> {
+        let synthetic = synthetic_response(servers, query);
+        let servers = servers.to_vec();
+        let query_bytes = query.to_bytes().map_err(|e| DnsError::Proto(e.to_string()));
         let timeout = self.config.timeout;
         let dial_opts = self.config.dial_options.clone();
         let tls_opts = self.config.tls_options.clone();
         let bootstrap = self.config.default_nameservers.clone();
 
         async move {
+            if let Some(response) = synthetic {
+                return Ok(response);
+            }
             let query_bytes = query_bytes?;
             let mut set = JoinSet::new();
             for server in servers {
@@ -829,6 +851,45 @@ impl DnsResolver {
             Err(last_err)
         }
     }
+}
+
+async fn choose_fallback(
+    filter: &DnsFallback,
+    primary: impl Future<Output = Result<Message, DnsError>>,
+    secondary: impl Future<Output = Result<Message, DnsError>>,
+) -> Result<Message, DnsError> {
+    tokio::pin!(primary, secondary);
+    let mut backup = None;
+    let answer = if filter.lazy {
+        primary.await
+    } else {
+        tokio::select! {
+            biased;
+            result = &mut secondary => {
+                backup = Some(result);
+                primary.await
+            }
+            result = &mut primary => result,
+        }
+    };
+    match answer {
+        Ok(answer) if filter.accepts(&answer) => Ok(answer),
+        _ => match backup {
+            Some(result) => result,
+            None => secondary.await,
+        },
+    }
+}
+
+fn synthetic_response(servers: &[NameServer], req: &Message) -> Option<Message> {
+    let code = servers.iter().find_map(|server| match server.protocol {
+        NameServerProtocol::Rcode(code) => Some(code),
+        _ => None,
+    })?;
+    let mut response = req.clone();
+    response.metadata.message_type = MessageType::Response;
+    response.metadata.response_code = code;
+    Some(response)
 }
 
 fn upstream_mappable(ip: IpAddr) -> bool {

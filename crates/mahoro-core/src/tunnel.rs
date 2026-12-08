@@ -267,10 +267,17 @@ impl Tunnel {
             .then(|| fakeip_pool(&raw.dns.fake_ip_range6, true))
             .transpose()
             .map_err(|error| error.to_string())?;
+        let fallback = crate::dns_config::fallback(raw, home)?;
+        let fallback = if raw.dns.enable {
+            Arc::new(fallback)
+        } else {
+            Arc::default()
+        };
         let mut dns = ResolverConfig {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
             nameservers,
+            fallback,
             default_nameservers,
             hosts,
             use_hosts: raw.dns.use_hosts,
