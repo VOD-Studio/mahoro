@@ -386,6 +386,9 @@ pub fn convert_to_mrs<W: Write>(
     w: &mut W,
 ) -> Result<(), MrsError> {
     let ruleset = MrsRuleset::parse(buf, behavior, format)?;
+    if ruleset.count() == 0 {
+        return Err(MrsError::EmptyRule);
+    }
     if format == RuleFormat::Mrs {
         ruleset.dump_text(w)
     } else {
@@ -409,12 +412,41 @@ pub fn run_cli(args: &[String]) -> Result<(), MrsError> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RulePayload {
-    #[serde(default)]
-    pub(crate) payload: Vec<String>,
-    #[serde(default)]
-    pub(crate) rules: Vec<String>,
+#[derive(Default, Deserialize)]
+struct RulePayload {
+    #[serde(default, deserialize_with = "present_rules")]
+    payload: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_rules")]
+    rules: Option<Vec<String>>,
+}
+
+impl RulePayload {
+    fn update(&mut self, parsed: Self) {
+        if parsed.payload.is_some() {
+            self.payload = parsed.payload;
+        }
+        if parsed.rules.is_some() {
+            self.rules = parsed.rules;
+        }
+    }
+
+    fn first_rule(&self) -> Option<&String> {
+        self.payload
+            .as_deref()
+            .and_then(|items| items.first())
+            .or_else(|| self.rules.as_deref().and_then(|items| items.first()))
+    }
+}
+
+fn present_rules<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Missing keys leave the existing slice intact. YAML null clears it.
+    let items = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
+    Ok(Some(
+        items.unwrap_or_default().into_iter().flatten().collect(),
+    ))
 }
 
 pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<String>, MrsError> {
@@ -431,21 +463,48 @@ pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<Str
             }
             Ok(out)
         }
-        RuleFormat::Yaml => {
-            let parsed: RulePayload =
-                serde_saphyr::from_str(&text).map_err(|_| MrsError::NoPayload)?;
-            let mut out = if !parsed.payload.is_empty() {
-                parsed.payload
-            } else if !parsed.rules.is_empty() {
-                parsed.rules
-            } else {
-                return Err(MrsError::NoPayload);
-            };
-            out.retain(|s| !s.is_empty());
-            Ok(out)
-        }
+        RuleFormat::Yaml => yaml_rule_lines(&text),
         RuleFormat::Mrs => Err(MrsError::InvalidFormat("mrs".to_owned())),
     }
+}
+
+fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
+    // The reference scans for a standalone list header, then decodes each
+    // physical rule line with that header and skips malformed entries.
+    let mut header = None;
+    let mut document = String::new();
+    let mut schema = RulePayload::default();
+    let mut lines = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if header.is_none() && !line.ends_with('\n') {
+            return Err(MrsError::NoPayload);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        document.clear();
+        if let Some(header) = header {
+            document.push_str(header);
+            document.push_str(line);
+            if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
+                schema.update(parsed);
+                if let Some(rule) = schema.first_rule().filter(|rule| !rule.is_empty()) {
+                    lines.push(rule.clone());
+                }
+            }
+        } else {
+            document.push_str(line);
+            document.push_str("  - ''");
+            if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
+                schema.update(parsed);
+                if schema.first_rule().is_some() {
+                    header = Some(line);
+                }
+            }
+        }
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]

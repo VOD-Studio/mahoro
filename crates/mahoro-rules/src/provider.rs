@@ -2,7 +2,7 @@
 
 use mahoro_common::metadata::Metadata;
 
-use crate::mrs::{MrsError, MrsRuleset, RuleBehavior, RuleFormat, RulePayload, parse_rule_lines};
+use crate::mrs::{MrsError, MrsRuleset, RuleBehavior, RuleFormat, parse_rule_lines};
 use crate::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use crate::rule::{RuleMatchHelper, RuleRef};
 
@@ -22,11 +22,7 @@ impl ProviderRules {
         if format == RuleFormat::Mrs {
             return MrsRuleset::decode_mrs(bytes, behavior).map(Self::Compiled);
         }
-        let lines = if format == RuleFormat::Yaml {
-            yaml_lines(bytes)?
-        } else {
-            parse_rule_lines(bytes, format)?
-        };
+        let lines = parse_rule_lines(bytes, format)?;
         Self::from_payload(&lines, behavior)
     }
 
@@ -80,45 +76,4 @@ impl ProviderRules {
             Self::Empty => false,
         }
     }
-}
-
-// Go reads provider YAML one line at a time, skipping invalid lines after the payload header.
-fn yaml_lines(bytes: &[u8]) -> Result<Vec<String>, MrsError> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut head = None;
-    let mut document = String::new();
-    let mut lines = Vec::new();
-    for line in text.split_inclusive('\n') {
-        if head.is_none() && !line.ends_with('\n') {
-            return Err(MrsError::NoPayload);
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = head {
-            document.clear();
-            document.push_str(header);
-            document.push_str(line);
-            if let Ok(parsed) = serde_saphyr::from_str::<RulePayload>(&document)
-                && let Some(rule) = parsed
-                    .payload
-                    .into_iter()
-                    .next()
-                    .or_else(|| parsed.rules.into_iter().next())
-            {
-                lines.push(rule);
-            }
-        } else {
-            document.clear();
-            document.push_str(line);
-            document.push_str("  - ''");
-            if let Ok(parsed) = serde_saphyr::from_str::<RulePayload>(&document)
-                && (!parsed.payload.is_empty() || !parsed.rules.is_empty())
-            {
-                head = Some(line);
-            }
-        }
-    }
-    Ok(lines)
 }

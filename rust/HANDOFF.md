@@ -101,6 +101,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 - 文件保存或原子替换后自动刷新。HTTP 源支持自定义请求头、命名代理、ETag、本地缓存、大小限制和周期刷新。失败时继续使用最后一次成功加载的规则。Front Door 的 `-t` 校验 provider 配置，既有 Go 回退保留错误文案与标准输入。
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。
 - [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。
+- [MRS 转换实机对照](app-cases/mrs-wire-parity.py) **17/17**。离线转换和运行时 provider 共用规则行解析，向 mihomo 对齐 `payload` 与 `rules`、无效条目后的恢复、重复规则和空规则集拒绝。用例逐字节比对解压后的 MRS 内容及导出文本。压缩帧字节仍待对齐。
 
 复现实机对照
 
