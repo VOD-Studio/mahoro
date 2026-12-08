@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -22,8 +21,10 @@ use serde::Deserialize;
 
 mod diagnostic;
 mod listen_address;
+mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
+pub use named_tunnel::NamedTunnelConfig;
 
 /// Built-in proxy adapter names always available in mihomo configs.
 const BUILTIN_ADAPTERS: &[&str] = &[
@@ -252,108 +253,6 @@ pub struct TunnelConfig {
     pub address: String,
     pub target: String,
     pub proxy: String,
-}
-
-/// A fixed-target listener declared under `listeners:`.
-#[derive(Debug)]
-pub struct NamedTunnelConfig {
-    pub name: String,
-    pub listen: String,
-    pub ports: Vec<RangeInclusive<u16>>,
-    pub network: Vec<String>,
-    pub target: String,
-    pub proxy: String,
-    pub rule: String,
-    pub routing_mark: i32,
-}
-
-impl NamedTunnelConfig {
-    fn parse(index: usize, mapping: &IndexMap<String, DynValue>) -> Result<Self, ConfigError> {
-        let fields = StructureDecoder::new_proxy_or_inbound(mapping);
-        let invalid =
-            |error| ConfigError::ReferenceDiagnostic(format!("listener {index}: {error}"));
-        let structure_error = |error: mahoro_common::structure::StructureError| {
-            ConfigError::Validation(format!("listener {index}: {error}"))
-        };
-        let unset: Vec<_> = ["name", "network", "target"]
-            .into_iter()
-            .filter(|key| fields.get(key).is_none())
-            .collect();
-        if !unset.is_empty() {
-            return Err(invalid(format!(
-                "'' has unset fields: {}",
-                unset.join(", ")
-            )));
-        }
-        if !matches!(
-            fields.get("network"),
-            Some(DynValue::Seq(_) | DynValue::Null)
-        ) {
-            return Err(invalid("'network' is not a slice".to_owned()));
-        }
-        let string = |key| {
-            fields
-                .get_string_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(structure_error)
-        };
-        let mut listen = string("listen")?;
-        if listen.is_empty() {
-            listen = "0.0.0.0".to_owned();
-        }
-        listen_address::validate(&listen).map_err(invalid)?;
-        Ok(Self {
-            name: string("name")?,
-            listen,
-            ports: named_listener_ports(&string("port")?).map_err(invalid)?,
-            network: fields
-                .get_string_slice_opt("network")
-                .map_err(structure_error)?
-                .unwrap_or_default(),
-            target: string("target")?,
-            proxy: string("proxy")?,
-            rule: string("rule")?,
-            routing_mark: fields
-                .get_i64_opt("routing-mark")
-                .map_err(structure_error)?
-                .unwrap_or_default() as i32,
-        })
-    }
-}
-
-fn named_listener_ports(raw: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
-    let raw = raw.trim();
-    let list: Vec<_> = raw.split([',', '/']).collect();
-    if list.len() > 28 {
-        return Err(
-            "intRanges error, too many ranges to use, maximum support 28 ranges".to_owned(),
-        );
-    }
-    let mut ports = Vec::new();
-    if raw != "*" {
-        for range in list.into_iter().filter(|range| !range.is_empty()) {
-            let segment = range.trim();
-            let parse = |port: &str| {
-                port.trim_matches(['[', ' ', ']'])
-                    .parse::<u64>()
-                    .map(|port| port as u16)
-                    .map_err(|_| format!("invalid range: {segment}"))
-            };
-            let (start, end) = if segment.is_empty() {
-                (0, 0)
-            } else if let Some((start, end)) = segment.split_once('-') {
-                (parse(start)?, parse(end)?)
-            } else {
-                let port = parse(segment)?;
-                (port, port)
-            };
-            ports.push(start.min(end)..=start.max(end));
-        }
-    }
-    if ports.is_empty() {
-        ports.push(0..=0);
-    }
-    Ok(ports)
 }
 
 impl RawTunnel {

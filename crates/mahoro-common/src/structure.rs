@@ -243,12 +243,10 @@ fn decode_i64(field: &str, val: &DynValue, weak: bool) -> Result<i64, StructureE
         DynValue::Int(n) => Ok(*n),
         DynValue::Uint(n) if weak => Ok(*n as i64),
         DynValue::Float(f) if weak => Ok(*f as i64),
-        DynValue::String(s) if weak => {
-            parse_go_int(s).ok_or_else(|| StructureError::TypeMismatch {
-                field: field.to_owned(),
-                reason: format!("cannot parse {s:?} as int"),
-            })
-        }
+        DynValue::String(s) if weak => parse_go_int(s).map_err(|_| StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: format!("cannot parse {s:?} as int"),
+        }),
         _ => Err(StructureError::TypeMismatch {
             field: field.to_owned(),
             reason: "expected integer".to_owned(),
@@ -262,12 +260,10 @@ fn decode_u64(field: &str, val: &DynValue, weak: bool) -> Result<u64, StructureE
         DynValue::Int(n) if *n >= 0 => Ok(*n as u64),
         DynValue::Int(n) if weak => Ok(*n as u64),
         DynValue::Float(f) if weak => Ok(*f as u64),
-        DynValue::String(s) if weak => {
-            parse_go_uint(s).ok_or_else(|| StructureError::TypeMismatch {
-                field: field.to_owned(),
-                reason: format!("cannot parse {s:?} as uint"),
-            })
-        }
+        DynValue::String(s) if weak => parse_go_uint(s).map_err(|_| StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: format!("cannot parse {s:?} as uint"),
+        }),
         _ => Err(StructureError::TypeMismatch {
             field: field.to_owned(),
             reason: "expected unsigned integer".to_owned(),
@@ -292,7 +288,7 @@ fn decode_string(field: &str, val: &DynValue, weak: bool) -> Result<String, Stru
         DynValue::String(s) => Ok(s.clone()),
         DynValue::Int(n) if weak => Ok(n.to_string()),
         DynValue::Uint(n) if weak => Ok(n.to_string()),
-        DynValue::Float(f) if weak => Ok(format!("{f:E}")),
+        DynValue::Float(f) if weak => Ok(go_scientific(*f)),
         _ => Err(StructureError::TypeMismatch {
             field: field.to_owned(),
             reason: "expected string".to_owned(),
@@ -300,8 +296,44 @@ fn decode_string(field: &str, val: &DynValue, weak: bool) -> Result<String, Stru
     }
 }
 
-/// Parses signed integer in Go `strconv.ParseInt(s, 0, 64)` base-0 format (`0x`, `0o`, `0b`, `0`).
-fn parse_go_int(s: &str) -> Option<i64> {
+fn go_scientific(value: f64) -> String {
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-Inf"
+        } else {
+            "+Inf"
+        }
+        .to_owned();
+    }
+    let text = format!("{value:E}");
+    if let Some((mantissa, exponent)) = text.split_once('E')
+        && let Ok(exponent) = exponent.parse::<i32>()
+    {
+        return format!("{mantissa}E{exponent:+03}");
+    }
+    text
+}
+
+/// Failure from parsing a base-0 Go integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoIntError {
+    /// Input does not match Go's integer literal grammar.
+    Syntax,
+    /// The integer cannot fit the requested type.
+    Range,
+}
+
+impl fmt::Display for GoIntError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Syntax => "invalid syntax",
+            Self::Range => "value out of range",
+        })
+    }
+}
+
+/// Parses a signed integer with the grammar of `strconv.ParseInt(s, 0, 64)`.
+pub fn parse_go_int(s: &str) -> Result<i64, GoIntError> {
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -312,31 +344,47 @@ fn parse_go_int(s: &str) -> Option<i64> {
     let mag = parse_go_uint(rest)?;
     if neg {
         if mag == (i64::MAX as u64) + 1 {
-            Some(i64::MIN)
+            Ok(i64::MIN)
         } else {
-            i64::try_from(mag).ok().map(|v| -v)
+            i64::try_from(mag)
+                .map(|value| -value)
+                .map_err(|_| GoIntError::Range)
         }
     } else {
-        i64::try_from(mag).ok()
+        i64::try_from(mag).map_err(|_| GoIntError::Range)
     }
 }
 
 /// Parses unsigned integer in Go `strconv.ParseUint(s, 0, 64)` base-0 format.
-fn parse_go_uint(s: &str) -> Option<u64> {
-    if s.is_empty() {
-        return None;
+fn parse_go_uint(s: &str) -> Result<u64, GoIntError> {
+    let (base, digits, prefix) = match s.as_bytes() {
+        [] => return Err(GoIntError::Syntax),
+        [b'0', b'x' | b'X', _, ..] => (16, &s[2..], true),
+        [b'0', b'o' | b'O', _, ..] => (8, &s[2..], true),
+        [b'0', b'b' | b'B', _, ..] => (2, &s[2..], true),
+        [b'0', ..] => (8, &s[1..], true),
+        _ => (10, s, false),
+    };
+    let mut value = 0u64;
+    let mut follows_digit = prefix;
+    let mut bad_separator = false;
+    for byte in digits.bytes() {
+        if byte == b'_' {
+            bad_separator |= !follows_digit;
+            follows_digit = false;
+        } else {
+            let digit = char::from(byte).to_digit(base).ok_or(GoIntError::Syntax)?;
+            value = value
+                .checked_mul(u64::from(base))
+                .and_then(|value| value.checked_add(u64::from(digit)))
+                .ok_or(GoIntError::Range)?;
+            follows_digit = true;
+        }
     }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        u64::from_str_radix(oct, 8).ok()
-    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        u64::from_str_radix(bin, 2).ok()
-    } else if s.len() > 1 && s.starts_with('0') {
-        u64::from_str_radix(&s[1..], 8).ok()
-    } else {
-        s.parse::<u64>().ok()
+    if bad_separator || !follows_digit {
+        return Err(GoIntError::Syntax);
     }
+    Ok(value)
 }
 
 #[cfg(test)]

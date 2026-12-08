@@ -90,6 +90,53 @@ def check_listen_addresses(check, home, ctl, base):
         assert response[0] == 400 and response[2] == {"message": message}, response
 
 
+def check_listener_fields(check, home, ctl, base):
+    listener = {"type": "tunnel", "name": "Typed", "network": [], "target": "127.0.0.1:1"}
+    for changes, reason in (
+        ({"network": {}}, "'network' is not a slice"),
+        ({"network": [None, 2, False]}, "'network[2]' expected type 'string', got unconvertible type 'bool'"),
+        ({"network": [{}], "target": [], "name": False, "listen": "127.0.0.999", "port": {}},
+         "'network[0]' expected type 'string', got unconvertible type 'map[string]interface {}',"
+         "'target' expected type 'string', got unconvertible type '[]interface {}',"
+         "'name' expected type 'string', got unconvertible type 'bool',"
+         "'port' expected type 'string', got unconvertible type 'map[string]interface {}'"),
+        ({"routing-mark": True}, "'routing-mark' expected type 'int', got unconvertible type 'bool'"),
+        ({"routing-mark": "0x_"}, "cannot parse 'routing-mark' as int: strconv.ParseInt: parsing \"0x_\": invalid syntax"),
+        ({"routing_mark": "0x8000000000000000"},
+         "cannot parse 'routing-mark' as int: strconv.ParseInt: parsing \"0x8000000000000000\": value out of range"),
+        ({"routing-mark": "%s"}, "cannot parse 'routing-mark' as int: strconv.ParseInt: parsing \"%!s(MISSING)\": invalid syntax"),
+        ({"port": "+5"}, "invalid range: +5"),
+        ({"port": 12.5}, "invalid range: 1.25E+01"),
+    ):
+        invalid = base + f"\nlisteners: {json.dumps([listener | changes])}\n"
+        message = f"listener 0: {reason}"
+        log_message = message.replace("%!s(MISSING)", "%!!(MISSING)s(MISSING)")
+        check(home, invalid, json.dumps(log_message)[1:-1])
+        bad = request(ctl, "PUT", "/configs", {"payload": invalid})
+        assert bad[0] == 400 and bad[2] == {"message": message}, bad
+
+    mixed = {"type": "tunnel", "network": [None, 2, 3.5, {}], "listen": False, "proxy": [], "routing-mark": True}
+    missing = base + f"\nlisteners: {json.dumps([mixed])}\n"
+    message = (
+        "listener 0: 'network[3]' expected type 'string', got unconvertible type 'map[string]interface {}',"
+        "'listen' expected type 'string', got unconvertible type 'bool',"
+        "'proxy' expected type 'string', got unconvertible type '[]interface {}',"
+        "'routing-mark' expected type 'int', got unconvertible type 'bool',"
+        "'' has unset fields: name, target"
+    )
+    check(home, missing, message)
+    bad = request(ctl, "PUT", "/configs", {"payload": missing})
+    assert bad[0] == 400 and bad[2] == {"message": message}, bad
+
+    for valid in (
+        listener | {"routing_mark": "0x_0", "port": 0, "network": [None, 0, 3.5]},
+        {"type": "tunnel", "name": None, "listen": None, "network": None, "target": None},
+    ):
+        check(home, base + f"\nlisteners: {json.dumps([valid])}\n")
+    duplicate = [listener | {"name": 1.5}, listener | {"name": "1.5E+00"}]
+    check(home, base + f"\nlisteners: {json.dumps(duplicate)}\n", "listener 1.5E+00 is the duplicate name")
+
+
 def exercise(binary, tcp, udp, env=None):
     check = partial(check_config, binary, env=env)
     ctl, mixed, sub_tcp, sub_udp, pinned, retry = free_ports(6)
@@ -196,6 +243,7 @@ listeners:
         ):
             check(home, base + f"\nlisteners: {listeners}\n", expected)
         check_listen_addresses(check, home, ctl, base)
+        check_listener_fields(check, home, ctl, base)
 
         cycle = base.replace("IN-NAME,Sub,DIRECT", "SUB-RULE,(NETWORK,TCP),selected")
         check(home, cycle, "sub-rule error: circular references")
