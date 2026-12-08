@@ -10,13 +10,15 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
-use mahoro_transport::sing_mux::{self, PacketMode, ReplyStream, StreamRequest, UdpReader};
+use mahoro_transport::packet_stream::{PacketMode, UdpReader};
+use mahoro_transport::sing_mux::{self, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{
     self, CMD_MUX, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanCipher, TrojanStream,
     TrojanUdpReader,
 };
+use mahoro_transport::uot::UotVersion;
 use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -240,6 +242,9 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if command == CMD_TCP {
+        if let Some(version) = UotVersion::for_destination(&metadata.host) {
+            return relay_uot(stream, metadata, version, tunnel).await;
+        }
         if metadata.host == sing_mux::DESTINATION {
             return sing_mux::serve(stream, mux_padding, move |child, protocol| {
                 let mut metadata = metadata.clone();
@@ -273,13 +278,15 @@ where
             set_target(&mut metadata, target);
             if metadata.host == sing_mux::BRUTAL_EXCHANGE {
                 reject_brutal(&mut stream).await
+            } else if let Some(version) = UotVersion::for_destination(&metadata.host) {
+                relay_uot(&mut stream, metadata, version, tunnel).await
             } else {
                 tunnel.handle_tcp(&mut stream, metadata).await
             }
         }
         StreamRequest::Udp(mode) => {
             metadata.network = Network::Udp;
-            relay_datagrams(&mut stream, metadata, tunnel, DatagramFormat::Sing(mode)).await
+            relay_datagrams(&mut stream, metadata, tunnel, DatagramFormat::Framed(mode)).await
         }
     };
     let _ = stream.shutdown().await;
@@ -292,14 +299,28 @@ async fn reject_brutal(mut io: impl AsyncRead + AsyncWrite + Unpin) -> io::Resul
     io.write_all(message).await
 }
 
+async fn relay_uot<IO>(
+    mut stream: IO,
+    mut metadata: Metadata,
+    version: UotVersion,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mode = version.accept(&mut stream).await?;
+    metadata.network = Network::Udp;
+    relay_datagrams(stream, metadata, tunnel, DatagramFormat::Framed(mode)).await
+}
+
 enum DatagramFormat {
     Trojan,
-    Sing(PacketMode),
+    Framed(PacketMode),
 }
 
 enum DatagramReader<'a, IO> {
     Trojan(TrojanUdpReader<IO>),
-    Sing(UdpReader<'a, IO>),
+    Framed(UdpReader<'a, IO>),
 }
 
 impl<IO: AsyncRead + Unpin> DatagramReader<'_, IO> {
@@ -309,7 +330,7 @@ impl<IO: AsyncRead + Unpin> DatagramReader<'_, IO> {
                 .recv_from(buffer)
                 .await
                 .map(|(size, address)| (size, SocksAddr::from_socket_addr(address))),
-            Self::Sing(reader) => reader.read(buffer).await,
+            Self::Framed(reader) => reader.read(buffer).await,
         }
     }
 }
@@ -326,7 +347,7 @@ where
     let (reader, mut writer) = tokio::io::split(stream);
     let reader = match &format {
         DatagramFormat::Trojan => DatagramReader::Trojan(TrojanUdpReader::new(reader)),
-        DatagramFormat::Sing(mode) => DatagramReader::Sing(mode.reader(reader)),
+        DatagramFormat::Framed(mode) => DatagramReader::Framed(mode.reader(reader)),
     };
     let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
     let send = async {
@@ -336,7 +357,7 @@ where
                 DatagramFormat::Trojan => {
                     trojan::write_udp_packet(&mut writer, &target, &payload).await?;
                 }
-                DatagramFormat::Sing(mode) => mode.write(&mut writer, &target, &payload).await?,
+                DatagramFormat::Framed(mode) => mode.write(&mut writer, &target, &payload).await?,
             }
             writer.flush().await?;
         }
@@ -356,7 +377,7 @@ async fn route_datagrams(
 ) -> io::Result<()> {
     let buffer_len = match &reader {
         DatagramReader::Trojan(_) => MAX_PACKET_LEN,
-        DatagramReader::Sing(_) => usize::from(u16::MAX),
+        DatagramReader::Framed(_) => usize::from(u16::MAX),
     };
     let mut buffer = vec![0; buffer_len];
     let mut receive = async || {

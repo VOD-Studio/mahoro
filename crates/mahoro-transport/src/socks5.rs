@@ -106,13 +106,17 @@ impl SocksAddr {
 
     /// Decodes a [`SocksAddr`] from a byte slice, returning `(addr, bytes_consumed)`.
     pub fn decode_slice(buf: &[u8]) -> io::Result<(Self, usize)> {
-        if buf.is_empty() {
+        let Some(&family) = buf.first() else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "empty SOCKS5 address",
             ));
-        }
-        match buf[0] {
+        };
+        Self::decode_slice_with_family(buf, family)
+    }
+
+    pub(crate) fn decode_slice_with_family(buf: &[u8], family: u8) -> io::Result<(Self, usize)> {
+        match family {
             ATYP_IPV4 => {
                 if buf.len() < 1 + 4 + 2 {
                     return Err(io::Error::new(

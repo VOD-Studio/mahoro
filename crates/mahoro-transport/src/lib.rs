@@ -4,7 +4,7 @@ pub mod grpc;
 pub mod h2stream;
 pub mod http1stream;
 mod http_path;
-mod packet_stream;
+pub mod packet_stream;
 pub mod packetaddr;
 pub mod shadowsocks;
 pub mod sing_mux;

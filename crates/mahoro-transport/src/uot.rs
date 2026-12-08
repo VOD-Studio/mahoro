@@ -1,13 +1,13 @@
-//! Sing UDP-over-TCP client framing for multiple destinations.
+//! Sing UDP-over-TCP negotiation and datagram framing.
 
 use std::io;
 use std::net::SocketAddr;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use crate::{
-    packet_stream::{PacketFrame, PacketReader},
+    packet_stream::{PacketFrame, PacketMode, PacketReader},
     socks5::SocksAddr,
 };
 
@@ -17,14 +17,38 @@ pub enum UotVersion {
     V2,
 }
 
+const LEGACY_HOST: &str = "sp.udp-over-tcp.arpa";
+const V2_HOST: &str = "sp.v2.udp-over-tcp.arpa";
+
 impl UotVersion {
     /// Destination passed to the enclosing stream protocol to request UDP-over-TCP.
     pub fn destination(self) -> SocksAddr {
         let host = match self {
-            Self::Legacy => "sp.udp-over-tcp.arpa",
-            Self::V2 => "sp.v2.udp-over-tcp.arpa",
+            Self::Legacy => LEGACY_HOST,
+            Self::V2 => V2_HOST,
         };
         SocksAddr::Domain(host.to_owned(), 0)
+    }
+
+    pub fn for_destination(host: &str) -> Option<Self> {
+        match host {
+            LEGACY_HOST => Some(Self::Legacy),
+            V2_HOST => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    pub async fn accept(self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<PacketMode> {
+        if matches!(self, Self::Legacy) {
+            return Ok(PacketMode::Uot);
+        }
+        let connected = io.read_u8().await? != 0;
+        let address = SocksAddr::read_async(io).await?;
+        Ok(if connected {
+            PacketMode::Fixed(address)
+        } else {
+            PacketMode::Uot
+        })
     }
 }
 
@@ -55,17 +79,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
     }
 
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
-        let size = u16::try_from(payload.len()).map_err(|_| {
-            io::Error::new(
+        if payload.len() > usize::from(u16::MAX) {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "UDP-over-TCP payload too large",
-            )
-        })?;
-        let mut frame = Vec::with_capacity(payload.len() + 21);
-        SocksAddr::from_socket_addr(target).encode(&mut frame)?;
-        frame[0] = u8::from(target.is_ipv6());
-        frame.extend_from_slice(&size.to_be_bytes());
-        frame.extend_from_slice(payload);
+            ));
+        }
+        let frame = PacketMode::Uot.encode(&SocksAddr::from_socket_addr(target), payload)?;
 
         let mut writer = self.writer.lock().await;
         writer.write_all(&frame).await?;
@@ -86,29 +106,20 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
     let Some(&family) = buffer.first() else {
         return Ok(None);
     };
-    let (address_len, atyp) = match family {
-        0 => (7, 1),
-        1 => (19, 4),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid UDP-over-TCP source address",
-            ));
-        }
-    };
-    let header_len = address_len + 2;
-    let Some(header) = buffer.get(..header_len) else {
+    if family > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid UDP-over-TCP source address",
+        ));
+    }
+    let Some(PacketFrame::Datagram {
+        source,
+        payload,
+        frame_len,
+    }) = PacketMode::Uot.decode(buffer)?
+    else {
         return Ok(None);
     };
-    let size = u16::from_be_bytes([header[address_len], header[address_len + 1]]) as usize;
-    let frame_len = header_len + size;
-    let Some(payload) = buffer.get(header_len..frame_len) else {
-        return Ok(None);
-    };
-    let mut address = [0; 19];
-    address[..address_len].copy_from_slice(&header[..address_len]);
-    address[0] = atyp;
-    let (source, _) = SocksAddr::decode_slice(&address[..address_len])?;
     let source = source.to_socket_addr().expect("UDP-over-TCP IP source");
     Ok(Some(PacketFrame::Datagram {
         source,
@@ -119,8 +130,6 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncReadExt;
-
     use super::*;
 
     #[tokio::test]

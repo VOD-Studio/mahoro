@@ -11,13 +11,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server;
 use http::Response;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::h2stream::Http2Stream;
-use crate::packet_stream::{PacketFrame, PacketReader};
+use crate::packet_stream::PacketMode;
 use crate::socks5::SocksAddr;
 use padding::PaddingStream;
 
@@ -183,78 +183,9 @@ impl StreamRequest {
         } else if flags & 2 == 0 {
             Self::Udp(PacketMode::Fixed(destination))
         } else {
-            Self::Udp(PacketMode::Addressed)
+            Self::Udp(PacketMode::Socks5)
         })
     }
-}
-
-pub enum PacketMode {
-    Fixed(SocksAddr),
-    Addressed,
-}
-
-impl PacketMode {
-    pub fn reader<IO: AsyncRead + Unpin>(&self, io: IO) -> UdpReader<'_, IO> {
-        UdpReader {
-            mode: self,
-            reader: PacketReader::new(io),
-        }
-    }
-
-    pub async fn write(
-        &self,
-        io: &mut (impl AsyncWrite + Unpin),
-        source: &SocksAddr,
-        payload: &[u8],
-    ) -> io::Result<()> {
-        let length = u16::try_from(payload.len()).map_err(io::Error::other)?;
-        let mut frame = Vec::with_capacity(payload.len() + 2);
-        if matches!(self, Self::Addressed) {
-            source.encode(&mut frame)?;
-        }
-        frame.extend_from_slice(&length.to_be_bytes());
-        frame.extend_from_slice(payload);
-        io.write_all(&frame).await
-    }
-}
-
-pub struct UdpReader<'a, IO> {
-    mode: &'a PacketMode,
-    reader: PacketReader<IO>,
-}
-
-impl<IO: AsyncRead + Unpin> UdpReader<'_, IO> {
-    pub async fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocksAddr)> {
-        self.reader
-            .receive(buffer, |data| decode_datagram(self.mode, data))
-            .await
-    }
-}
-
-fn decode_datagram<'a>(
-    mode: &PacketMode,
-    data: &'a [u8],
-) -> io::Result<Option<PacketFrame<'a, SocksAddr>>> {
-    let (target, address_len) = match mode {
-        PacketMode::Fixed(target) => (target.clone(), 0),
-        PacketMode::Addressed => match SocksAddr::decode_slice(data) {
-            Ok(address) => address,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        },
-    };
-    let header_len = address_len + 2;
-    let Some(length) = data.get(address_len..header_len) else {
-        return Ok(None);
-    };
-    let frame_len = header_len + usize::from(u16::from_be_bytes([length[0], length[1]]));
-    Ok(data
-        .get(header_len..frame_len)
-        .map(|payload| PacketFrame::Datagram {
-            source: target,
-            payload,
-            frame_len,
-        }))
 }
 
 /// Writes the success status immediately before the first application response.
