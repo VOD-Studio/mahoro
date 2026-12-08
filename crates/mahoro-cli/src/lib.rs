@@ -5,6 +5,8 @@ mod controller_listeners;
 mod controller_pipe;
 mod controller_tls;
 mod executor;
+#[cfg(target_os = "linux")]
+mod firewall;
 mod flags;
 #[cfg(feature = "controller-ech")]
 mod tls_ech;
@@ -83,7 +85,7 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
         let config = settings
             .load()
             .map_err(|error| (1, format!("Parse config error: {error}")))?;
-        return start(settings, config).map_err(|error| (1, error));
+        return start(settings, config).map_err(|error| (daemon_error_code(&error), error));
     }
     let start = Instant::now();
     let display = match &settings.source {
@@ -358,9 +360,17 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::FAILURE
+            ExitCode::from(daemon_error_code(&error))
         }
     })
+}
+
+fn daemon_error_code(error: &str) -> u8 {
+    if error.starts_with("[IPTABLES]") {
+        2
+    } else {
+        1
+    }
 }
 
 fn check_controller(raw: &RawConfig) -> Result<(), String> {
@@ -486,6 +496,8 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         servers.drain(Duration::from_secs(2)).await;
     }
     servers.stop().await;
+    #[cfg(target_os = "linux")]
+    executor.stop_firewall().await?;
     if restart.is_none() {
         run_script(settings.flags.value("post-down")).await?;
     }

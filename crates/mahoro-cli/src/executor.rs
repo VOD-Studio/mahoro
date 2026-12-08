@@ -32,6 +32,9 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+#[cfg(target_os = "linux")]
+use crate::firewall::Firewall;
+
 mod named_proxy;
 mod service_ports;
 
@@ -816,6 +819,8 @@ pub struct Executor {
     dns: Arc<Mutex<DnsListeners>>,
     tunnels: Arc<Mutex<TunnelListeners>>,
     named_proxy: Arc<Mutex<named_proxy::ProxyListeners>>,
+    #[cfg(target_os = "linux")]
+    firewall: Firewall,
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
@@ -830,11 +835,14 @@ impl Executor {
         home: PathBuf,
         cache: Arc<CacheStore>,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        Firewall::validate(&config.raw).map_err(firewall_error)?;
         let stats = ConnectionManager::new();
         cache.set_store_selected(config.raw.profile.store_selected);
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
         tunnel.initialize_providers().await;
         let mut live = Live::new(config.raw, tunnel).await?;
+        let initial_routing_mark = live.running.raw.effective_routing_mark();
         let options = live.running.raw.tcp_listen_options();
         let mut pending = Vec::new();
         let keys: Vec<_> = live.listener_keys().collect();
@@ -851,6 +859,20 @@ impl Executor {
                 Err(error) => return Err(format!("listen {key}: {error}")),
             }
         }
+        if live.running.raw.effective_routing_mark() != initial_routing_mark {
+            live.running
+                .tunnel
+                .apply_runtime_settings(&live.running.raw);
+        }
+        #[cfg(target_os = "linux")]
+        let firewall = {
+            let firewall = Firewall::default();
+            firewall
+                .configure(&live.running.raw)
+                .await
+                .map_err(firewall_error)?;
+            firewall
+        };
         let (sender, rx) = watch::channel(Arc::new(live));
         cache.set_fakeip_ranges(
             sender
@@ -892,6 +914,8 @@ impl Executor {
             dns: Arc::new(Mutex::new(dns)),
             tunnels: Arc::new(Mutex::new(tunnels)),
             named_proxy: Arc::new(Mutex::new(named_proxy)),
+            #[cfg(target_os = "linux")]
+            firewall,
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
@@ -996,6 +1020,8 @@ impl Executor {
         old: &RunningConfig,
     ) -> Result<Arc<RawConfig>, String> {
         ensure_supported_inbounds(&config)?;
+        #[cfg(target_os = "linux")]
+        Firewall::validate(&config.raw).map_err(firewall_error)?;
         Tunnel::prepare_geodata(&config, &self.home).await?;
         let tunnel = Tunnel::from_validated_config_at(
             &config,
@@ -1032,6 +1058,12 @@ impl Executor {
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
         Ok(self.current().raw)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn stop_firewall(&self) -> Result<(), String> {
+        let _listeners = self.listeners.lock().await;
+        self.firewall.stop().await.map_err(firewall_error)
     }
 
     async fn auto_update_ui(&self) {
@@ -1117,6 +1149,8 @@ impl Executor {
     ) -> Result<(), String> {
         let mut pending = Vec::new();
         let mut stopped = Vec::new();
+        let mut failure = None;
+        let initial_routing_mark = live.running.raw.effective_routing_mark();
         let options = live.running.raw.tcp_listen_options();
         let mut keys: std::collections::BTreeSet<_> = live.listener_keys().collect();
         let added = keys
@@ -1155,18 +1189,34 @@ impl Executor {
                     eprintln!("listen {key}: {error}");
                 }
                 Err(error) => {
-                    drop(pending);
-                    for (old, options) in stopped {
-                        let listener =
-                            BoundListener::bind(old, 0, options).map_err(|rollback| {
-                                format!("listen {key}: {error}; restore {old}: {rollback}")
-                            })?;
-                        let task = listener.spawn(old, self.live.subscribe(), &self.udp_sessions);
-                        tasks.insert(old, ListenerTask { task, options });
-                    }
-                    return Err(format!("listen {key}: {error}"));
+                    failure = Some(format!("listen {key}: {error}"));
+                    break;
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if failure.is_none() {
+            failure = self
+                .firewall
+                .configure(&live.running.raw)
+                .await
+                .err()
+                .map(firewall_error);
+        }
+        if let Some(error) = failure {
+            drop(pending);
+            for (old, options) in stopped {
+                let listener = BoundListener::bind(old, 0, options)
+                    .map_err(|rollback| format!("{error}; restore {old}: {rollback}"))?;
+                let task = listener.spawn(old, self.live.subscribe(), &self.udp_sessions);
+                tasks.insert(old, ListenerTask { task, options });
+            }
+            return Err(error);
+        }
+        if !rebuild || live.running.raw.effective_routing_mark() != initial_routing_mark {
+            live.running
+                .tunnel
+                .apply_runtime_settings(&live.running.raw);
         }
         if rebuild {
             live.running
@@ -1175,10 +1225,6 @@ impl Executor {
                 .inherit_address_mappings(self.live.borrow().running.tunnel.resolver());
             self.cache
                 .set_fakeip_ranges(live.running.tunnel.resolver().persistent_fakeip_ranges());
-        } else {
-            live.running
-                .tunnel
-                .apply_runtime_settings(&live.running.raw);
         }
         self.cache
             .set_store_selected(live.running.raw.profile.store_selected);
@@ -1201,6 +1247,11 @@ impl Executor {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn firewall_error(error: String) -> String {
+    format!("[IPTABLES] setting iptables failed: {error}")
 }
 
 fn log_geo_updater_error(controller: &Controller, message: String) {

@@ -114,7 +114,7 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         "allow-lan": cfg.allow_lan, "bind-address": cfg.bind_address,
         "inbound-tfo": cfg.inbound_tfo, "inbound-mptcp": cfg.inbound_mptcp,
         "mode": cfg.mode, "unified-delay": cfg.unified_delay, "log-level": cfg.log_level,
-        "ipv6": cfg.ipv6, "interface-name": cfg.interface_name, "routing-mark": cfg.routing_mark,
+        "ipv6": cfg.ipv6, "interface-name": cfg.interface_name, "routing-mark": cfg.effective_routing_mark(),
         "geox-url": {"geo-ip": cfg.geox_url.geoip, "geo-site": cfg.geox_url.geosite,
             "mmdb": cfg.geox_url.mmdb, "asn": cfg.geox_url.asn},
         "geo-auto-update": cfg.geo_auto_update, "geo-update-interval": cfg.geo_update_interval,

@@ -478,7 +478,9 @@ impl Tunnel {
     fn dialer_for(raw: &RawConfig) -> Arc<Dialer> {
         let mut options = DialOptions {
             interface_name: (!raw.interface_name.is_empty()).then(|| raw.interface_name.clone()),
-            routing_mark: u32::try_from(raw.routing_mark).ok().filter(|&m| m != 0),
+            routing_mark: u32::try_from(raw.effective_routing_mark())
+                .ok()
+                .filter(|&m| m != 0),
             disable_keepalive: raw.disable_keep_alive,
             ..Default::default()
         };

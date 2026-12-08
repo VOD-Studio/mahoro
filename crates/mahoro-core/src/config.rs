@@ -234,6 +234,19 @@ impl Default for RawConfig {
 }
 
 impl RawConfig {
+    /// Outbound sockets bypass automatic TPROXY interception using the same mark as its OUTPUT rule.
+    pub fn effective_routing_mark(&self) -> i32 {
+        if cfg!(target_os = "linux")
+            && self.iptables.enable
+            && self.tproxy_port != 0
+            && self.routing_mark == 0
+        {
+            2158
+        } else {
+            self.routing_mark
+        }
+    }
+
     pub fn tcp_listen_options(&self) -> TcpListenOptions {
         TcpListenOptions {
             fast_open: self.inbound_tfo,

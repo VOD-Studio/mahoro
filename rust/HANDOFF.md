@@ -152,7 +152,8 @@ python3 rust/app-cases/rule-provider-parity.py
 - Linux 命名 REDIR 入站从 netfilter 读取 TCP 原始目的地址。隔离网络中的 IPv4 和 IPv6 转发对照覆盖 `IN-TYPE,REDIR`、指定出站、配置诊断和监听重载后旧连接继续转发。Front Door 回退日志为空。Android 仍待实机验证，macOS 和 FreeBSD 的原始目的地址查询仍待迁移。[命名 REDIR 实机对照](app-cases/named-redir-parity.py)
 - Linux 命名 TPROXY 入站支持 IPv4、IPv6、TCP 和默认开启的 UDP。UDP 提取原始目的地址与 DSCP，以原始目的地址和端口回包，回复套接字随 UDP 会话回收。两网络命名空间实机对照覆盖空数据报、会话复用、TCP 和 UDP 的入站规则、重载后既有会话继续转发。Front Door 回退日志为空。Android 仍待实机验证。[TPROXY 实机对照](app-cases/named-tproxy-parity.py)
 - Linux 顶层 `tproxy-port` 接入 TCP 和 UDP，入站名为 `DEFAULT-TPROXY`。实机验证双栈转发、UDP 端口占用时 TCP 继续服务、`PATCH /configs` 更换和停用端口，以及非强制 `PUT /configs` 保留运行端口。Front Door 回退日志为空。[顶层 TPROXY 实机对照](app-cases/named-tproxy-parity.py)
-- Linux 顶层 `redir-port` 同时提供 `DEFAULT-REDIR` TCP 和 `DEFAULT-TPROXY` UDP。实机分别通过 IPv4、IPv6 的 netfilter REDIRECT 和 TPROXY 规则对照了转发、连接元数据、端口热切换和重载后的既有会话。Front Door 回退日志为空。自动配置防火墙规则的 `iptables` 选项仍待迁移。[顶层 REDIR 实机对照](app-cases/named-tproxy-parity.py)
+- Linux 顶层 `redir-port` 同时提供 `DEFAULT-REDIR` TCP 和 `DEFAULT-TPROXY` UDP。实机分别通过 IPv4、IPv6 的 netfilter REDIRECT 和 TPROXY 规则对照了转发、连接元数据、端口热切换和重载后的既有会话。Front Door 回退日志为空。[顶层 REDIR 实机对照](app-cases/named-tproxy-parity.py)
+- Linux 的 `iptables` 配置接入 IPv4 TPROXY、策略路由、出站标记、网段绕过和 TCP/UDP DNS 重定向。隔离网络验证了规则顺序、实际转发、重载和退出清理，Front Door 回退日志为空。Rust 为内建链中的自有规则添加注释，重载失败时恢复上一组规则，并在 `PATCH /configs` 切换 TPROXY 端口时同步更新拦截规则。非回环接口开启的 IPv4 转发按 mihomo 行为保留。[自动防火墙实机对照](app-cases/iptables-parity.py)
 - 启动或经控制面切换顶层透明端口时，TCP 绑定失败会停用对应入站，`GET /configs` 报告该端口为 `0`。守护进程与其他监听器继续服务，端口释放后可通过 `PATCH /configs` 重试。三端实机覆盖 REDIR 和 TPROXY 的 TCP、UDP 端口占用情况。[端口冲突对照](app-cases/named-tproxy-parity.py)
 - `inbound-tfo` 和 `inbound-mptcp` 应用于新建的代理入站、固定目标转发和 DNS TCP 监听器。配置重载保留的套接字沿用创建时的选项。控制面首次启动使用默认 TCP 选项，SIGHUP 重绑 TCP 和 TLS 时使用重载后的设置。[监听套接字实机对照](app-cases/inbound-socket-parity.py) 读取 Linux 内核状态，验证 Fast Open 的 SYN 数据、MPTCP 协商、MPTCP 禁用时的 TCP 回退和热重载。Front Door 回退日志为空。隔离网络内也核对了控制面 TCP/TLS、命名隧道及 DNS 的非零 `SO_MARK`。
 - 已迁移的出站适配器会根据节点配置的 `mptcp` 建立 TCP 传输，控制面显示节点的有效配置。通过 `dialer-proxy` 转发时，上游节点决定物理连接的套接字选项。[出站 MPTCP 实机对照](app-cases/outbound-mptcp-parity.py) 核对 Linux 协商、普通 TCP 对端、MPTCP 禁用的隔离网络、provider 覆盖热更新和 SOCKS5 UDP 关联的 TCP 控制连接。Front Door 回退日志为空。
@@ -227,13 +228,14 @@ python3 rust/app-cases/named-redir-parity.py --front-door rust/app/target/debug/
 python3 rust/app-cases/named-tproxy-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tproxy-parity.py --top-level --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tproxy-parity.py --top-level redir --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/iptables-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器，Hosts 多地址条目的随机选址仍待对齐。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。MRS 压缩字节对齐仍待完成。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
-- 透明代理及其他自定义协议入站仍待迁移。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。其他平台的入站 TFO 尚待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
