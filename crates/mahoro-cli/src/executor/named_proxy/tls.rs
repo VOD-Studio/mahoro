@@ -25,7 +25,7 @@ pub(super) struct ProxyTls {
 }
 
 impl ProxyTls {
-    pub(super) fn load(home: &Path, options: &RawTls) -> Result<Option<Self>, String> {
+    pub(super) fn load(home: &Path, options: &RawTls, h2: bool) -> Result<Option<Self>, String> {
         let mode = ClientAuthMode::from_config(
             &options.client_auth_type,
             !options.client_auth_cert.is_empty(),
@@ -53,6 +53,7 @@ impl ProxyTls {
             private_key,
             client_ca,
             mode,
+            h2,
         };
         #[cfg(feature = "controller-ech")]
         if !options.ech_key.is_empty() {
@@ -113,6 +114,7 @@ struct IdentitySource {
     private_key: Pem,
     client_ca: Vec<u8>,
     mode: ClientAuthMode,
+    h2: bool,
 }
 
 impl IdentitySource {
@@ -129,7 +131,11 @@ impl IdentitySource {
         build_server_config_with_auth(
             &self.certificate.read(&self.home)?,
             &self.private_key.read(&self.home)?,
-            Vec::new(),
+            if self.h2 {
+                vec![b"h2".to_vec()]
+            } else {
+                Vec::new()
+            },
             self.mode,
             &self.client_ca,
         )

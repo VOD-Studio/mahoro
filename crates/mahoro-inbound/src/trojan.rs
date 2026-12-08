@@ -8,6 +8,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
+use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trojan::{self, CMD_TCP, CMD_UDP, KEY_LEN, MAX_PACKET_LEN, TrojanUdpReader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,6 +16,36 @@ use tokio::sync::mpsc;
 
 use crate::ProxyRoute;
 use crate::socks::socks_addr_to_metadata;
+
+pub async fn handle_trojan_grpc<IO>(
+    stream: IO,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: Arc<TrojanUsers>,
+    tunnel: Arc<Tunnel>,
+    service: &str,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let name: Arc<str> = Arc::from(route.name);
+    let rule: Arc<str> = Arc::from(route.rule);
+    let proxy: Arc<str> = Arc::from(route.proxy);
+    serve_grpc(stream, service, move |stream| {
+        let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
+        let (auth, tunnel) = (auth.clone(), tunnel.clone());
+        async move {
+            let route = ProxyRoute {
+                name: &name,
+                rule: &rule,
+                proxy: &proxy,
+            };
+            let _ = handle_trojan_route(stream, peer, local, route, &auth, tunnel).await;
+        }
+    })
+    .await
+}
 
 /// Each listener authenticates by password and records the associated username.
 pub struct TrojanUsers(HashMap<[u8; KEY_LEN], String>);

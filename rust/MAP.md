@@ -151,7 +151,7 @@
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache, rule bundle fallback and refresh verified) |
 | 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP listener, Hosts alias routing and multi-address selection, FakeIP, redir-host, LRU/ARC, fallback, outbound DNS, respect-rules, UDP truncation retry, remote TCP resolution, DoT security and connection reuse, DoH with redirects over HTTP/1.1, HTTP/2 and HTTP/3, bootstrap cache, multi-address TCP dialing, per-upstream record type filtering and ECS, direct and routed DoQ, system upstream, and Linux DHCP verified; Tailscale and EasyTier upstreams pending) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
-| 9 | `transport/gun/` | 538 | 0 | 8 (2) | native-rust + app-replay | in_progress (VMess, VLESS and Trojan gRPC outbounds verified with bidirectional TCP and UDP, connection and stream limits, and idle PING; server integration pending) |
+| 9 | `transport/gun/` | 538 | 0 | 8 (2) | native-rust + app-replay | in_progress (VMess, VLESS and Trojan gRPC outbounds verified with TCP/UDP, connection and stream limits and idle PING. Server verifies multiplexed Trojan TCP/UDP over h2c, TLS and Linux ECH; VMess/VLESS inbound integration pending.) |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (Shadowsocks WebSocket, HTTPUpgrade, early data, single-session Mux, inline and file-backed mTLS with credential rotation, and outbound ECH verified) |
 | 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (TCP DIRECT/HTTP/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/Trojan/VLESS/VMess, TCP and UDP reject actions, named reject/direct, SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, REMATCH and Linux outbound Fast Open verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (CONNECT, Basic auth, framed HTTP forwarding, connection reuse, TLS origins and Upgrade verified) |
@@ -208,7 +208,7 @@
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP and UDP with per-listener passwords, plaintext opt-in, TLS/mTLS, route overrides, UDP session renewal and credential reload verified; WebSocket, gRPC, smux and alternative security layers pending) |
+| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, plaintext opt-in, TLS/mTLS, route overrides, UDP renewal, credential reload and gRPC over h2c, TLS and Linux ECH verified; WebSocket, smux and alternative security layers pending) |
 | 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | open |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）

@@ -72,7 +72,8 @@
 ## Trojan UDP
 
 - [实机对照](app-cases/trojan-udp-parity.py) **5/5**，覆盖三种传输、SOCKS5 `dialer-proxy`、错误密码拒绝、IPv6、空数据报、8192 字节分片、连接计数和关闭。Trojan 与 Shadowsocks UDP-over-TCP 共用可保留半帧的流读取器。
-- 命名 Trojan 入站支持按监听器鉴权、TCP/UDP 转发、显式明文、TLS 和双向 TLS。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了用户路由、监听端口、连接计数、控制面关闭 UDP 会话后的重建，以及凭据热重载。Front Door 回退日志为空。WebSocket、gRPC、smux 和其他安全层仍待迁移。[Trojan 入站实机对照](app-cases/trojan-inbound-parity.py)
+- 命名 Trojan 入站支持按监听器鉴权、TCP/UDP 转发、显式明文、TLS 和双向 TLS。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了用户路由、监听端口、连接计数、控制面关闭 UDP 会话后的重建，以及凭据热重载。Front Door 回退日志为空。WebSocket、smux 和其他安全层仍待迁移。[Trojan 入站实机对照](app-cases/trojan-inbound-parity.py)
+- 命名 Trojan 支持 `grpc-service-name`，覆盖明文 HTTP/2、TLS ALPN 和 Linux `controller-ech`。在参考 mihomo、独立 Mahoro 与 Front Door 上验证了同一 HTTP/2 连接中的 TCP 与独立 UDP 会话、自定义服务路径、鉴权拒绝及错误请求的 404 响应。Front Door 回退日志为空。[Trojan gRPC 入站实机对照](app-cases/trojan-grpc-inbound-parity.py)
 
 ## VLESS UDP
 
@@ -219,6 +220,7 @@ python3 rust/app-cases/http-inbound-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/http-forwarding-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-tls-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-inbound-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-grpc-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/rematch-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/reject-outbound-parity.py --front-door rust/app/target/debug/mihomo --wait-for-expiry
 python3 rust/app-cases/inbound-socket-parity.py --front-door rust/app/target/debug/mihomo
@@ -240,6 +242,7 @@ cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-ech-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-grpc-inbound-parity.py --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-socks-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-socks-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-ech-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
@@ -263,7 +266,7 @@ python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mi
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。gRPC 入站仍待迁移。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。VMess 和 VLESS 的 gRPC 入站仍待迁移。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

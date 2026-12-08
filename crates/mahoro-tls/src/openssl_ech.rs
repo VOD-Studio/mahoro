@@ -143,8 +143,9 @@ pub fn proxy_server_context(
     ech: &ServerEchKeys,
     mode: ClientAuthMode,
     client_ca: &[u8],
+    alpn: Option<&'static [u8]>,
 ) -> Result<SslContext, CaError> {
-    build_context(identity, ech, mode, client_ca, None)
+    build_context(identity, ech, mode, client_ca, alpn)
 }
 
 fn build_context(

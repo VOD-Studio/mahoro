@@ -11,9 +11,11 @@ use super::{ConfigError, RawTls};
 pub struct NamedProxyConfig {
     pub listener: NamedListenerConfig,
     pub protocol: NamedProxyProtocol,
-    /// Absent users inherit the global authentication and IP policies.
+    /// HTTP, SOCKS and Mixed inherit global authentication and IP policies when absent.
     pub users: Option<Vec<(String, String)>>,
     pub tls: RawTls,
+    /// A named Trojan gRPC service or an explicit path.
+    pub grpc_service_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,7 @@ impl NamedProxyConfig {
             &["password", "username"]
         };
         let users = collect_error(&mut errors, decode_users(fields.get("users"), user_fields));
+        let mut grpc_service_name = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -62,12 +65,11 @@ impl NamedProxyConfig {
             let allow_insecure =
                 collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
             let ws = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
-            let grpc = collect_error(
+            grpc_service_name = collect_error(
                 &mut errors,
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
             let extra_transport = !ws.is_empty()
-                || !grpc.is_empty()
                 || [
                     "shadow-tls",
                     "res-tls",
@@ -105,6 +107,7 @@ impl NamedProxyConfig {
             protocol,
             users,
             tls,
+            grpc_service_name,
         })
     }
 }

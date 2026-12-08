@@ -11,13 +11,16 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use h2::client::{ResponseFuture, SendRequest};
-use h2::{Ping, PingPong, SendStream};
-use http::header::{CONTENT_TYPE, USER_AGENT};
-use http::{HeaderMap, Method, Request, Uri, Version};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use h2::{Ping, PingPong, SendStream, server};
+use http::header::{CONTENT_TYPE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
+use http::{
+    HeaderMap, HeaderValue, Method, Request, Response as HttpResponse, StatusCode, Uri, Version,
+};
+use percent_encoding::percent_decode_str;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::h2stream::{ReceiveBody, WRITE_CHUNK, poll_send_capacity};
 
@@ -87,14 +90,7 @@ impl GrpcClient {
             match result {
                 Ok((response, send)) => {
                     return Ok((
-                        GrpcStream {
-                            send,
-                            receive: Response::Waiting(response),
-                            header: MessageHeader::default(),
-                            remaining: 0,
-                            shutdown: false,
-                            _lease: lease,
-                        },
+                        GrpcStream::new(send, Response::Waiting(response), Some(lease)),
                         peer,
                     ));
                 }
@@ -149,11 +145,6 @@ impl GrpcClient {
         } else {
             &self.options.service_name
         };
-        let path = if service.starts_with('/') {
-            service.to_owned()
-        } else {
-            format!("/{service}/Tun")
-        };
         let agent = if self.options.user_agent.is_empty() {
             "grpc-go/1.36.0"
         } else {
@@ -162,7 +153,7 @@ impl GrpcClient {
         let uri = Uri::builder()
             .scheme("https")
             .authority(authority)
-            .path_and_query(path)
+            .path_and_query(service_path(service))
             .build()
             .map_err(io::Error::other)?;
         Request::builder()
@@ -174,6 +165,116 @@ impl GrpcClient {
             .body(())
             .map_err(io::Error::other)
     }
+}
+
+fn service_path(service: &str) -> String {
+    if service.starts_with('/') {
+        service.to_owned()
+    } else {
+        format!("/{service}/Tun")
+    }
+}
+
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+async fn read_h2_preface(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    let mut preface = [0; H2_PREFACE.len()];
+    let mut read = 0;
+    while read < preface.len() {
+        let count = io.read(&mut preface[read..]).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let end = read + count;
+        if preface[read..end] != H2_PREFACE[read..end] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP/2 preface",
+            ));
+        }
+        read = end;
+    }
+    Ok(())
+}
+
+/// Serves independent Gun streams on one accepted HTTP/2 connection.
+pub async fn serve_grpc<IO, Handle, Task>(
+    mut io: IO,
+    service: &str,
+    handle: Handle,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(GrpcStream) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
+    // Verify prior knowledge before the HTTP/2 driver writes its SETTINGS.
+    timeout(Duration::from_secs(30), read_h2_preface(&mut io)).await??;
+    let (reader, writer) = tokio::io::split(io);
+    let io = tokio::io::join(H2_PREFACE.as_slice().chain(reader), writer);
+    let path = service_path(service);
+    let mut connection: server::Connection<_, Bytes> = server::Builder::new()
+        .max_concurrent_streams(250)
+        .handshake(io)
+        .await
+        .map_err(io::Error::other)?;
+    let mut streams = JoinSet::new();
+    let result = loop {
+        let accepted = tokio::select! {
+            request = connection.accept() => request,
+            _ = streams.join_next(), if !streams.is_empty() => continue,
+            () = sleep(Duration::from_secs(30)), if streams.is_empty() => {
+                connection.graceful_shutdown();
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    std::future::poll_fn(|cx| connection.poll_closed(cx)),
+                ).await;
+                break Ok(());
+            }
+        };
+        let (request, mut reply) = match accepted {
+            Some(Ok(request)) => request,
+            Some(Err(error)) => break Err(io::Error::other(error)),
+            None => break Ok(()),
+        };
+        if request.method() != Method::POST
+            || !percent_decode_str(request.uri().path())
+                .decode_utf8()
+                .is_ok_and(|received| received == path)
+            || !request
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
+        {
+            let mut response = HttpResponse::new(());
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            response
+                .headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            if let Ok(mut body) = reply.send_response(response, false) {
+                let _ = body.send_data(Bytes::from_static(b"404 page not found\n"), true);
+            }
+            continue;
+        }
+        let mut response = HttpResponse::new(());
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+        response
+            .headers_mut()
+            .insert(TE, HeaderValue::from_static("trailers"));
+        if let Ok(send) = reply.send_response(response, false) {
+            let receive = Response::Reading(ReceiveBody::new(request.into_body()));
+            streams.spawn(handle(GrpcStream::new(send, receive, None)));
+        }
+    };
+    // Let the proxy handlers observe the connection ending and unregister their statistics.
+    streams.detach_all();
+    result
 }
 
 impl Connection {
@@ -342,7 +443,28 @@ pub struct GrpcStream {
     header: MessageHeader,
     remaining: usize,
     shutdown: bool,
-    _lease: Lease,
+    lease: Option<Lease>,
+}
+
+impl GrpcStream {
+    fn new(send: SendStream<Bytes>, receive: Response, lease: Option<Lease>) -> Self {
+        Self {
+            send,
+            receive,
+            header: MessageHeader::default(),
+            remaining: 0,
+            shutdown: false,
+            lease,
+        }
+    }
+}
+
+impl Drop for GrpcStream {
+    fn drop(&mut self) {
+        if self.lease.is_none() && !self.shutdown {
+            let _ = self.send.send_data(Bytes::new(), true);
+        }
+    }
 }
 
 fn check_status(headers: &HeaderMap) -> io::Result<()> {

@@ -18,7 +18,8 @@ pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<ProxyTls, St
         .map_err(|error| error.to_string())
     };
     let context = |source: &IdentitySource, identity: &ServerIdentity, keys: &ServerEchKeys| {
-        proxy_server_context(identity, keys, source.mode, &source.client_ca)
+        let alpn: Option<&'static [u8]> = source.h2.then_some(b"\x02h2");
+        proxy_server_context(identity, keys, source.mode, &source.client_ca, alpn)
     };
 
     let identity = read_identity(&source)?;
