@@ -241,8 +241,14 @@ where
 {
     if command == CMD_TCP {
         if metadata.host == sing_mux::DESTINATION {
-            return sing_mux::serve(stream, mux_padding, move |child| {
-                relay_mux_child(child, metadata.clone(), tunnel.clone())
+            return sing_mux::serve(stream, mux_padding, move |child, protocol| {
+                let mut metadata = metadata.clone();
+                if protocol == sing_mux::Protocol::H2Mux {
+                    // Reference HTTP body streams do not have a local socket address.
+                    metadata.in_ip = None;
+                    metadata.in_port = 0;
+                }
+                relay_mux_child(child, metadata, tunnel.clone())
             })
             .await;
         }
@@ -261,29 +267,29 @@ where
     let Ok(request) = StreamRequest::read(&mut stream).await else {
         return;
     };
-    let stream = ReplyStream::new(stream);
+    let mut stream = ReplyStream::new(stream);
     let _ = match request {
         StreamRequest::Tcp(target) => {
             set_target(&mut metadata, target);
             if metadata.host == sing_mux::BRUTAL_EXCHANGE {
-                reject_brutal(stream).await
+                reject_brutal(&mut stream).await
             } else {
-                tunnel.handle_tcp(stream, metadata).await
+                tunnel.handle_tcp(&mut stream, metadata).await
             }
         }
         StreamRequest::Udp(mode) => {
             metadata.network = Network::Udp;
-            relay_datagrams(stream, metadata, tunnel, DatagramFormat::Sing(mode)).await
+            relay_datagrams(&mut stream, metadata, tunnel, DatagramFormat::Sing(mode)).await
         }
     };
+    let _ = stream.shutdown().await;
 }
 
 async fn reject_brutal(mut io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
     let _receive_rate = io.read_u64().await?;
     let message = b"brutal is not enabled by the server";
     io.write_all(&[0, message.len() as u8]).await?;
-    io.write_all(message).await?;
-    io.shutdown().await
+    io.write_all(message).await
 }
 
 enum DatagramFormat {

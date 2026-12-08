@@ -6,16 +6,32 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
+use bytes::Bytes;
+use h2::server;
+use http::Response;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 
+use crate::h2stream::Http2Stream;
 use crate::packet_stream::{PacketFrame, PacketReader};
-use crate::smux::{self, SmuxStream};
 use crate::socks5::SocksAddr;
 use padding::PaddingStream;
 
 pub const DESTINATION: &str = "sp.mux.sing-box.arpa";
 pub const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Smux,
+    H2Mux,
+}
+
+pub trait MuxStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> MuxStream for T {}
 
 /// Negotiates the session before accepting individual proxy streams.
 pub async fn serve<IO, Handle, Task>(
@@ -25,7 +41,7 @@ pub async fn serve<IO, Handle, Task>(
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(SmuxStream) -> Task,
+    Handle: Fn(Box<dyn MuxStream>, Protocol) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
     let version = io.read_u8().await?;
@@ -50,17 +66,72 @@ where
             "non-padded connection rejected",
         ));
     }
-    if protocol != 0 {
-        return Err(io::Error::new(
+    if padded {
+        serve_protocol(PaddingStream::new(io), protocol, handle).await
+    } else {
+        serve_protocol(io, protocol, handle).await
+    }
+}
+
+async fn serve_protocol<IO, Handle, Task>(io: IO, protocol: u8, handle: Handle) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(Box<dyn MuxStream>, Protocol) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
+    match protocol {
+        0 => crate::smux::serve(io, |stream| handle(Box::new(stream), Protocol::Smux)).await,
+        2 => serve_h2mux(io, |stream| handle(Box::new(stream), Protocol::H2Mux)).await,
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported sing-mux protocol",
-        ));
+        )),
     }
-    if padded {
-        smux::serve(PaddingStream::new(io), handle).await
-    } else {
-        smux::serve(io, handle).await
-    }
+}
+
+async fn serve_h2mux<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(Http2Stream) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
+    let idle = Duration::from_secs(30);
+    let mut connection: server::Connection<_, Bytes> = timeout(
+        idle,
+        server::Builder::new()
+            .max_concurrent_streams(250)
+            .max_frame_size(32 * 1024)
+            .initial_window_size(1024 * 1024)
+            .initial_connection_window_size(1024 * 1024)
+            .handshake(io),
+    )
+    .await?
+    .map_err(io::Error::other)?;
+    let mut streams = JoinSet::new();
+    let result = loop {
+        let accepted = tokio::select! {
+            request = connection.accept() => request,
+            _ = streams.join_next(), if !streams.is_empty() => continue,
+            () = sleep(idle), if streams.is_empty() => {
+                connection.graceful_shutdown();
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    std::future::poll_fn(|cx| connection.poll_closed(cx)),
+                ).await;
+                break Ok(());
+            }
+        };
+        let (request, mut reply) = match accepted {
+            Some(Ok(request)) => request,
+            Some(Err(error)) => break Err(io::Error::other(error)),
+            None => break Ok(()),
+        };
+        if let Ok(send) = reply.send_response(Response::new(()), false) {
+            streams.spawn(handle(Http2Stream::from_bodies(send, request.into_body())));
+        }
+    };
+    streams.detach_all();
+    result
 }
 
 pub enum StreamRequest {

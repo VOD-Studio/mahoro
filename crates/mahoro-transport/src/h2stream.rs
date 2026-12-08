@@ -77,7 +77,7 @@ pub async fn connect_http2(
         send,
         read: ReceiveBody::new(response.into_body()),
         shutdown: false,
-        _driver: driver,
+        _driver: Some(driver),
     })
 }
 
@@ -86,7 +86,18 @@ pub struct Http2Stream {
     send: SendStream<Bytes>,
     read: ReceiveBody,
     shutdown: bool,
-    _driver: JoinSet<()>,
+    _driver: Option<JoinSet<()>>,
+}
+
+impl Http2Stream {
+    pub(crate) fn from_bodies(send: SendStream<Bytes>, receive: RecvStream) -> Self {
+        Self {
+            send,
+            read: ReceiveBody::new(receive),
+            shutdown: false,
+            _driver: None,
+        }
+    }
 }
 
 pub(crate) struct ReceiveBody {
