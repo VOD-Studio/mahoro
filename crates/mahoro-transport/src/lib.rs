@@ -10,6 +10,7 @@ pub mod socks4;
 pub mod socks5;
 pub mod trojan;
 pub mod uot;
+pub mod v2ray_mux;
 pub mod vless;
 pub mod vmess;
 pub mod ws;

@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **52 / 187**。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **51 / 187**。复核后将此前标为完成的 `transport/v2ray-plugin/` 改为进行中，该单元还需出站 ECH 和文件形式的客户端证书支持。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -83,6 +83,7 @@
 - Shadowsocks 2022 UDP 实机覆盖 AES-128-GCM、AES-256-GCM 和 ChaCha20-Poly1305、AES 多用户身份头和 SOCKS5 上游，连同传统 AEAD 共 **10/10**。单元测试覆盖重放窗口、认证失败、时间戳、客户端会话 ID 和服务端会话轮换。
 - Shadowsocks 2022 TCP 的 [实机对照](app-cases/shadowsocks-tcp-parity.py) **6/6**。验证了三种方法、AES 多用户身份头、服务端先发数据、跨帧转发、TCP 半关闭和 SOCKS5 上游。单元测试验证响应中的请求盐绑定。扩展加密方法仍待迁移。
 - UDP-over-TCP 实机 **4/4**，覆盖传统 AEAD 和 Shadowsocks 2022 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 实机合计 **14/14**。
+- [Shadowsocks `v2ray-plugin` 实机对照](app-cases/shadowsocks-v2ray-plugin-parity.py) **9/9**，覆盖默认单会话 Mux、关闭 Mux、WebSocket 早期数据、HTTPUpgrade 快速开启、内联证书双向 TLS、SIP002 订阅、原生 UDP 和 UDP-over-TCP。通过真实 mihomo Shadowsocks 入站验证传统 AEAD 与 Shadowsocks 2022。
 
 ## SOCKS5 UDP
 
@@ -250,6 +251,7 @@ python3 rust/app-cases/vmess-framing-parity.py --front-door rust/app/target/debu
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http1-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/shadowsocks-v2ray-plugin-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围

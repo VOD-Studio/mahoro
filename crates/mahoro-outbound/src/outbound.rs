@@ -30,6 +30,7 @@ use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
 };
 use mahoro_transport::uot::{UotClient, UotVersion};
+use mahoro_transport::v2ray_mux::V2rayMux;
 use mahoro_transport::vless::{
     CMD_MUX as VLESS_CMD_MUX, CMD_TCP as VLESS_CMD_TCP, CMD_UDP as VLESS_CMD_UDP, VlessAddons,
     VlessStream,
@@ -53,6 +54,7 @@ use crate::adapter::{
 };
 
 mod rematch;
+mod shadowsocks_plugin;
 mod websocket;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -936,6 +938,7 @@ pub struct ShadowsocksAdapter {
     identity_keys: Vec<Vec<u8>>,
     udp: bool,
     udp_transport: ShadowsocksUdpTransport,
+    v2ray_plugin: Option<shadowsocks_plugin::V2rayPlugin>,
     delays: DelayStore,
 }
 
@@ -985,6 +988,7 @@ impl ShadowsocksAdapter {
             identity_keys,
             udp,
             udp_transport: ShadowsocksUdpTransport::Datagram,
+            v2ray_plugin: None,
             delays: DelayStore::new(),
         })
     }
@@ -994,11 +998,30 @@ impl ShadowsocksAdapter {
         target: &SocksAddr,
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
-        let tcp =
-            dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
-        let peer = tcp.as_ref().remote_ip();
+        let mut stream = if let Some(plugin) = &self.v2ray_plugin {
+            if plugin.ech_enabled {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "v2ray-plugin outbound ECH is unavailable",
+                ));
+            }
+            dial_server_stream(
+                &self.server,
+                self.port,
+                plugin.tls.as_ref(),
+                &plugin.network,
+                ctx,
+            )
+            .await?
+        } else {
+            dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?
+        };
+        let peer = stream.as_ref().remote_ip();
+        if self.v2ray_plugin.as_ref().is_some_and(|plugin| plugin.mux) {
+            stream = Box::new(V2rayMux::new(stream));
+        }
         let ss = SsStream::connect(
-            tcp,
+            stream,
             self.cipher,
             self.master_key.clone(),
             &self.identity_keys,
@@ -2055,6 +2078,13 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
             let mut adapter = ShadowsocksAdapter::new(name, server, port, &cipher, &password, udp)?;
+            if get_str(map, "plugin").as_deref() == Some("v2ray-plugin") {
+                adapter.v2ray_plugin = Some(shadowsocks_plugin::V2rayPlugin::parse(
+                    map.get("plugin-opts"),
+                    &adapter.server,
+                    port,
+                )?);
+            }
             let version = StructureDecoder::new_weak(map)
                 .get_i64_opt("udp-over-tcp-version")
                 .map_err(|error| error.to_string())?

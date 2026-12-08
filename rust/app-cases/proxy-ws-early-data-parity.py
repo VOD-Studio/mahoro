@@ -100,6 +100,7 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 ssl_shutdown_timeout=1 if backend_tls else None,
             )
             stack.push_async_callback(self.close_stream, backend)
+            responses, backend = self.wrap_backend(responses, backend)
             if early:
                 backend.write(decode_data(early))
             if first_byte:
@@ -122,6 +123,10 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 for task in directions:
                     task.cancel()
                 await asyncio.gather(*directions, return_exceptions=True)
+
+    @staticmethod
+    def wrap_backend(reader, writer):
+        return reader, writer
 
     @staticmethod
     async def close_stream(writer):

@@ -22,6 +22,8 @@ use crate::ca::{
 pub struct TlsClientOptions {
     /// Override SNI hostname (falls back to dial target host).
     pub server_name: Option<String>,
+    /// Optional certificate name distinct from SNI.
+    pub certificate_name: Option<String>,
     /// ALPN protocol list (e.g. `["h2", "http/1.1"]`).
     pub alpn: Vec<String>,
     /// Skip X.509 certificate verification (`skip-cert-verify: true`).
@@ -90,7 +92,7 @@ impl fmt::Debug for TlsClient {
 impl TlsClient {
     /// Builds a new [`TlsClient`] from [`TlsClientOptions`].
     pub fn new(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
-        let config = Self::rustls_config(opts, None)?;
+        let config = Self::rustls_config(opts, opts.certificate_name.as_deref())?;
         Ok(Self::from_rustls_config(config, opts.server_name.clone()))
     }
 
