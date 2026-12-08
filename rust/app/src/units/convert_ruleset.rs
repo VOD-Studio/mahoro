@@ -1,9 +1,9 @@
 //! Front door glue for the `convert-ruleset` subcommand (`mahoro_rules::mrs`).
 //!
 //! Currently wires `mrs` → text dump natively (100% byte-identical); `text`/`yaml` → `.mrs`
-//! output uses libzstd framing vs Go's `klauspost/compress/zstd` framing (decompressed payloads
-//! are byte-for-byte identical, compressed container bytes differ), so encoding cases defer to
-//! the reference binary until the user approves equivalence policy for compressed `.mrs` cases.
+//! output matches the frame headers, block boundaries and checksums of the reference writer.
+//! The compressed blocks still use libzstd's match finder and entropy encoder. Encoding cases
+//! defer to the reference binary until the compressed blocks also match.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -24,7 +24,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         })
         .unwrap_or_default();
 
-    // Only intercept `mrs` export (text output) until compressed-frame replay policy is approved.
+    // The recorded encoding cases also compare the compressed block bytes.
     if args.get(1).map(String::as_str) != Some("mrs") {
         return None;
     }

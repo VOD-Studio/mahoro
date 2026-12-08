@@ -3,12 +3,15 @@
 //! Ported from `reference/mihomo/rules/provider/` (`mrs_converter.go`, `mrs_reader.go`,
 //! `domain_strategy.go`, `ipcidr_strategy.go`, `provider.go`).
 
+mod frame;
+
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 use std::net::IpAddr;
 
 use serde::Deserialize;
 
+use self::frame::FrameWriter;
 use crate::cidr::{CidrError, IpCidrSet};
 use crate::trie::{DomainError, DomainSet, DomainSetBuilder};
 
@@ -307,8 +310,7 @@ impl MrsRuleset {
 
     /// Encodes this ruleset as a Zstandard-compressed MRSv1 stream (with XXH64 checksum enabled).
     pub fn encode_mrs<W: Write>(&self, w: W) -> Result<(), MrsError> {
-        let mut encoder = zstd::stream::write::Encoder::new(w, 3)?;
-        encoder.include_checksum(true)?;
+        let mut encoder = FrameWriter::new(w);
 
         encoder.write_all(&MRS_MAGIC)?;
         encoder.write_all(&[self.behavior().wire_byte()])?;

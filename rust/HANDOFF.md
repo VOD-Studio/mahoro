@@ -119,7 +119,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 - 文件保存或原子替换后自动刷新。HTTP 源支持自定义请求头、命名代理、ETag、本地缓存、大小限制和周期刷新。失败时继续使用最后一次成功加载的规则。Front Door 的 `-t` 校验 provider 配置，既有 Go 回退保留错误文案与标准输入。
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。
 - [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。
-- [MRS 转换实机对照](app-cases/mrs-wire-parity.py) **17/17**。离线转换和运行时 provider 共用规则行解析，向 mihomo 对齐 `payload` 与 `rules`、无效条目后的恢复、重复规则和空规则集拒绝。用例逐字节比对解压后的 MRS 内容及导出文本。压缩帧字节仍待对齐。
+- [MRS 转换实机对照](app-cases/mrs-wire-parity.py) 的规则载荷和导出 **17/17**，帧头、分块边界及校验和 **10/10**。离线转换和运行时 provider 共用规则行解析，向 mihomo 对齐 `payload` 与 `rules`、无效条目后的恢复、重复规则和空规则集拒绝。块内匹配序列与熵编码的字节对齐仍待完成。
 
 复现实机对照
 
@@ -169,14 +169,14 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**78/78**。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**79/79**。
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
 - [服务端证书热换实机对照](app-cases/controller-cert-rotation-parity.py) 验证文件写入和原子替换。证书与私钥完整匹配后才供新连接使用，读取失败时保留最后一组有效凭据。用例确认客户端证书策略、Bearer 鉴权和运行中配置持续生效。
 - 控制面 HTTPS 在证书与私钥均省略时生成内存中的 RSA-2048 自签名证书。每次启动监听器生成一组凭据，同时应用配置中的客户端证书策略和 Bearer 鉴权。只提供一项凭据时，HTTPS 不启动，其他监听器可以继续服务。[缺省证书实机对照](app-cases/controller-default-cert-parity.py)
 - Linux 的 `controller-ech` 构建支持 HTTPS 控制面的 `tls.ech-key`，需要带 ECH 的 OpenSSL 4.0+。支持 Go 和 Rust 生成的内联或文件密钥、多把密钥共享同一 config ID、密钥与证书独立热换，以及 mTLS 和 Bearer 鉴权。旧 ECH 密钥被拒绝时沿用参考实现的空重试列表。[ECH 握手实机对照](app-cases/controller-ech-parity.py)
-- [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **20.0% (4/20)**。独立二进制为 **16/20**。四个差异均为 MRS 压缩帧字节。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
+- [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **20.0% (4/20)**。独立二进制为 **16/20**。四个差异均位于 MRS 压缩块内。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
 - `rust-anything obligations . --check` 报告 **22 blockers**，包括 16 个 CLI flag 与 6 个未 attested 的检测族。waived、attested、bound 各为 **0**。
 
 复现实机对照

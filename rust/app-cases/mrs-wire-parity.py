@@ -2,6 +2,7 @@
 """Compare native MRS rule payloads and exported rules with mihomo."""
 
 import argparse
+from ipaddress import IPv4Address
 from pathlib import Path
 import subprocess
 import tempfile
@@ -45,6 +46,44 @@ def assert_rejected(result, target, diagnostic, binary):
     assert first_line == diagnostic, (binary, target, first_line)
 
 
+def frame_envelope(path):
+    frame = path.read_bytes()
+    assert frame[:4] == b"\x28\xb5\x2f\xfd"
+    descriptor = frame[4]
+    assert descriptor & 4 and not descriptor & 3
+    single_segment = bool(descriptor & 32)
+    size_flag = descriptor >> 6
+    size_length = 1 << size_flag if size_flag else int(single_segment)
+    position = 5 + int(not single_segment) + size_length
+    header = frame[:position]
+    blocks = 0
+    while position < len(frame) - 4:
+        block = int.from_bytes(frame[position:position + 3], "little")
+        blocks += 1
+        position += 3 + (1 if (block >> 1) & 3 == 1 else block >> 3)
+        if block & 1:
+            assert position + 4 == len(frame)
+            return header, blocks, block == 1, frame[-4:]
+    raise AssertionError("missing final Zstandard block")
+
+
+def compare_frame_boundaries(root, binaries):
+    sizes = (1, 7, 8, 31, 32, 2055, 2056, 4095, 4096, 8192)
+    source = root / "stream-ips.txt"
+    for count in sizes:
+        # Non-adjacent /32 ranges keep the uncompressed length at 30 + 32 * count.
+        source.write_text("".join(f"{IPv4Address(0x0a000000 + 2 * i)}/32\n" for i in range(count)))
+        frames = []
+        for i, binary in enumerate(binaries):
+            target = root / f"stream-{i}.mrs"
+            result = convert(binary, "ipcidr", "text", source, target)
+            assert result.returncode == 0, (binary, result.stderr)
+            assert len(decode(target)) == 30 + 32 * count
+            frames.append(frame_envelope(target))
+        assert len(frames) < 2 or frames[0] == frames[1], (count, frames)
+    return len(sizes)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -80,8 +119,10 @@ def main():
             target = root / "zero-count.txt"
             result = convert(binary, "domain", "mrs", source, target)
             assert_rejected(result, target, "empty rule", binary)
+        frames = compare_frame_boundaries(root, binaries)
     total = len(CASES) + 1
     print(f"MRS rule payload and export parity {total}/{total}")
+    print(f"MRS frame header, block boundary, and checksum parity {frames}/{frames}")
 
 
 if __name__ == "__main__":
