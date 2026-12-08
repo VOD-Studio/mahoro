@@ -15,6 +15,7 @@ use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_rules::trie::{DomainError, DomainTrie};
+use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
@@ -219,6 +220,7 @@ pub struct ResolverConfig {
     pub mode: DnsMode,
     pub ipv6: bool,
     pub nameservers: Vec<NameServer>,
+    pub default_nameservers: Vec<NameServer>,
     pub policy: DomainTrie<Vec<NameServer>>,
     pub hosts: HostsTable,
     pub fakeip_v4: Option<Arc<FakeIpPool>>,
@@ -226,6 +228,7 @@ pub struct ResolverConfig {
     pub fakeip_filter: FakeIpFilter,
     pub timeout: Duration,
     pub dial_options: DialOptions,
+    pub tls_options: TlsClientOptions,
 }
 
 impl Default for ResolverConfig {
@@ -234,6 +237,7 @@ impl Default for ResolverConfig {
             mode: DnsMode::Normal,
             ipv6: false,
             nameservers: Vec::new(),
+            default_nameservers: Vec::new(),
             policy: DomainTrie::new(),
             hosts: HostsTable::default(),
             fakeip_v4: None,
@@ -241,6 +245,7 @@ impl Default for ResolverConfig {
             fakeip_filter: FakeIpFilter::default(),
             timeout: DEFAULT_DNS_TIMEOUT,
             dial_options: DialOptions::default(),
+            tls_options: TlsClientOptions::default(),
         }
     }
 }
@@ -536,11 +541,17 @@ impl DnsResolver {
         let mut set = JoinSet::new();
         let timeout = self.config.timeout;
         let dial_opts = self.config.dial_options.clone();
+        let tls_opts = self.config.tls_options.clone();
+        let bootstrap = self.config.default_nameservers.clone();
 
         for server in servers {
             let bytes = query_bytes.clone();
             let opts = dial_opts.clone();
-            set.spawn(async move { exchange_upstream(&server, &bytes, timeout, &opts).await });
+            let t_opts = tls_opts.clone();
+            let boot = bootstrap.clone();
+            set.spawn(async move {
+                exchange_upstream(&server, &bytes, timeout, &opts, &t_opts, &boot).await
+            });
         }
 
         let mut last_err = DnsError::NoNameServers;
@@ -564,26 +575,243 @@ impl DnsResolver {
     }
 }
 
+async fn resolve_bootstrap_addr(
+    server: &NameServer,
+    bootstrap: &[NameServer],
+    timeout: Duration,
+    dial_opts: &DialOptions,
+) -> Result<SocketAddr, DnsError> {
+    if let Some(addr) = server.socket_addr() {
+        return Ok(addr);
+    }
+
+    // Try configured `default-nameserver` bootstrap upstreams first.
+    if !bootstrap.is_empty() {
+        let q = build_query_message(&server.host, RecordType::A)?
+            .to_bytes()
+            .map_err(|e| DnsError::Proto(e.to_string()))?;
+        for ns in bootstrap {
+            if let Some(ns_addr) = ns.socket_addr() {
+                let res = match ns.protocol {
+                    NameServerProtocol::Udp => exchange_udp(ns_addr, &q, timeout).await,
+                    NameServerProtocol::Tcp => exchange_tcp(ns_addr, &q, timeout, dial_opts).await,
+                    _ => continue,
+                };
+                if let Ok(msg) = res {
+                    let (ips, _) = extract_ips_and_ttl(&msg, RecordType::A);
+                    if let Some(&ip) = ips.first() {
+                        return Ok(SocketAddr::new(ip, server.port));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to OS resolver for bootstrap hostnames (e.g. `localhost`, `dns.google`).
+    let mut addrs = tokio::net::lookup_host((server.host.as_str(), server.port)).await?;
+    addrs.next().ok_or_else(|| {
+        DnsError::ResolveFailed(format!(
+            "bootstrap resolution returned no addresses for {}",
+            server.host
+        ))
+    })
+}
+
 async fn exchange_upstream(
     server: &NameServer,
     query: &[u8],
     timeout: Duration,
     dial_opts: &DialOptions,
+    tls_opts: &TlsClientOptions,
+    bootstrap: &[NameServer],
 ) -> Result<Message, DnsError> {
-    let addr = server.socket_addr().ok_or_else(|| {
-        DnsError::InvalidNameServer(format!(
-            "upstream {} requires IP address (bootstrap resolution comes in Wave 2C)",
-            server.host
-        ))
-    })?;
+    let addr = resolve_bootstrap_addr(server, bootstrap, timeout, dial_opts).await?;
 
     match server.protocol {
         NameServerProtocol::Udp => exchange_udp(addr, query, timeout).await,
         NameServerProtocol::Tcp => exchange_tcp(addr, query, timeout, dial_opts).await,
+        NameServerProtocol::Tls => {
+            exchange_dot(addr, &server.host, query, timeout, dial_opts, tls_opts).await
+        }
+        NameServerProtocol::Https => {
+            let path = server.path.as_deref().unwrap_or("/dns-query");
+            exchange_doh(
+                addr,
+                &server.host,
+                server.port,
+                path,
+                query,
+                timeout,
+                dial_opts,
+                tls_opts,
+            )
+            .await
+        }
         other => Err(DnsError::ResolveFailed(format!(
-            "protocol {other:?} requires mahoro-tls (wired in Wave 2C)"
+            "protocol {other:?} not yet wired (QUIC/DoQ/DoH3 follow in Wave 2C/2D)"
         ))),
     }
+}
+
+async fn exchange_dot(
+    addr: SocketAddr,
+    sni: &str,
+    query: &[u8],
+    timeout: Duration,
+    dial_opts: &DialOptions,
+    base_tls_opts: &TlsClientOptions,
+) -> Result<Message, DnsError> {
+    let len = u16::try_from(query.len())
+        .map_err(|_| DnsError::Proto("DNS query exceeds 65535 bytes".to_string()))?;
+
+    let mut tls_opts = base_tls_opts.clone();
+    if tls_opts.alpn.is_empty() {
+        tls_opts.alpn = vec!["dot".to_string()];
+    }
+    let tls_client =
+        TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+    let dialer = Dialer::new(dial_opts.clone());
+
+    let fut = async {
+        let tcp = dialer
+            .dial_tcp(addr, None)
+            .await
+            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        let mut tls = tls_client
+            .connect(tcp, sni)
+            .await
+            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        tls.write_all(&len.to_be_bytes()).await?;
+        tls.write_all(query).await?;
+        tls.flush().await?;
+        let mut hdr = [0u8; 2];
+        tls.read_exact(&mut hdr).await?;
+        let resp_len = usize::from(u16::from_be_bytes(hdr));
+        let mut buf = vec![0u8; resp_len];
+        tls.read_exact(&mut buf).await?;
+        Message::from_bytes(&buf).map_err(|e| DnsError::Proto(e.to_string()))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| DnsError::ResolveFailed(format!("DoT DNS query to {addr} timed out")))?
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal DoH helper takes resolved endpoint and options"
+)]
+async fn exchange_doh(
+    addr: SocketAddr,
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &[u8],
+    timeout: Duration,
+    dial_opts: &DialOptions,
+    base_tls_opts: &TlsClientOptions,
+) -> Result<Message, DnsError> {
+    let mut tls_opts = base_tls_opts.clone();
+    tls_opts.alpn = vec!["http/1.1".to_string()];
+    let tls_client =
+        TlsClient::new(&tls_opts).map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+    let dialer = Dialer::new(dial_opts.clone());
+
+    let host_header = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Content-Type: application/dns-message\r\n\
+         Accept: application/dns-message\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        query.len()
+    );
+
+    let fut = async {
+        let tcp = dialer
+            .dial_tcp(addr, None)
+            .await
+            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        let mut tls = tls_client
+            .connect(tcp, host)
+            .await
+            .map_err(|e| DnsError::ResolveFailed(e.to_string()))?;
+        tls.write_all(req_head.as_bytes()).await?;
+        tls.write_all(query).await?;
+        tls.flush().await?;
+
+        let mut raw = Vec::with_capacity(1024);
+        tls.read_to_end(&mut raw).await?;
+
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| DnsError::Proto("malformed DoH HTTP response".to_string()))?;
+        let header_str = std::str::from_utf8(&raw[..header_end])
+            .map_err(|_| DnsError::Proto("non-UTF-8 DoH response headers".to_string()))?;
+        let mut lines = header_str.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status_code != 200 {
+            return Err(DnsError::ResolveFailed(format!(
+                "DoH server returned HTTP {status_code}"
+            )));
+        }
+
+        let is_chunked = lines.any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        });
+
+        let body_raw = &raw[header_end + 4..];
+        let body = if is_chunked {
+            decode_http_chunked(body_raw)?
+        } else {
+            body_raw.to_vec()
+        };
+        Message::from_bytes(&body).map_err(|e| DnsError::Proto(e.to_string()))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| DnsError::ResolveFailed(format!("DoH DNS query to {addr} timed out")))?
+}
+
+fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>, DnsError> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| DnsError::Proto("truncated HTTP chunk header".to_string()))?;
+        let size_str = std::str::from_utf8(&data[..crlf])
+            .map_err(|_| DnsError::Proto("invalid chunk size".to_string()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16)
+            .map_err(|_| DnsError::Proto("invalid hex chunk size".to_string()))?;
+        data = &data[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if data.len() < chunk_len + 2 {
+            return Err(DnsError::Proto("truncated HTTP chunk body".to_string()));
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[chunk_len + 2..];
+    }
+    Ok(out)
 }
 
 async fn exchange_udp(
@@ -868,5 +1096,145 @@ mod tests {
         let query_msg = super::build_query_message("wire.example", RecordType::A).unwrap();
         let resp = fake_resolver.exchange(&query_msg).await.unwrap();
         assert_eq!(resp.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolves_over_dot_and_doh_loopback_tls() {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.signing_key.serialize_pem();
+
+        // 1. Mock DoT server (RFC 7858)
+        let dot_cfg = mahoro_tls::ca::build_server_config(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            vec![b"dot".to_vec()],
+        )
+        .unwrap();
+        let dot_acceptor = tokio_rustls::TlsAcceptor::from(dot_cfg);
+        let dot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dot_addr = dot_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = dot_listener.accept().await
+                && let Ok(mut tls) = dot_acceptor.accept(tcp).await
+            {
+                let mut hdr = [0u8; 2];
+                tls.read_exact(&mut hdr).await.unwrap();
+                let len = usize::from(u16::from_be_bytes(hdr));
+                let mut buf = vec![0u8; len];
+                tls.read_exact(&mut buf).await.unwrap();
+                let req = Message::from_bytes(&buf).unwrap();
+                let q = req.queries[0].clone();
+                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                resp.metadata.message_type = MessageType::Response;
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.add_query(q.clone());
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::A(Ipv4Addr::new(1, 1, 1, 1).into()),
+                ));
+                let out = resp.to_bytes().unwrap();
+                tls.write_all(&(out.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                tls.write_all(&out).await.unwrap();
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        // 2. Mock DoH server (RFC 8484 POST /dns-query)
+        let doh_cfg = mahoro_tls::ca::build_server_config(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let doh_acceptor = tokio_rustls::TlsAcceptor::from(doh_cfg);
+        let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_addr = doh_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = doh_listener.accept().await
+                && let Ok(mut tls) = doh_acceptor.accept(tcp).await
+            {
+                let mut req_buf = vec![0u8; 4096];
+                let mut total = 0usize;
+                let header_end = loop {
+                    let n = tls.read(&mut req_buf[total..]).await.unwrap();
+                    total += n;
+                    if let Some(pos) = req_buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head_str = std::str::from_utf8(&req_buf[..header_end]).unwrap();
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap();
+                let body_start = header_end + 4;
+                while total < body_start + content_len {
+                    let n = tls.read(&mut req_buf[total..]).await.unwrap();
+                    total += n;
+                }
+                let req =
+                    Message::from_bytes(&req_buf[body_start..body_start + content_len]).unwrap();
+                let q = req.queries[0].clone();
+                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                resp.metadata.message_type = MessageType::Response;
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.add_query(q.clone());
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    RData::A(Ipv4Addr::new(8, 8, 8, 8).into()),
+                ));
+                let out = resp.to_bytes().unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    out.len()
+                );
+                tls.write_all(http_resp.as_bytes()).await.unwrap();
+                tls.write_all(&out).await.unwrap();
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let tls_options = mahoro_tls::client::TlsClientOptions {
+            custom_ca_pems: vec![cert_pem],
+            disable_embed_ca: true,
+            ..Default::default()
+        };
+
+        let dot_resolver = DnsResolver::new(ResolverConfig {
+            nameservers: vec![
+                NameServer::parse(&format!("tls://127.0.0.1:{}", dot_addr.port())).unwrap(),
+            ],
+            hosts: HostsTable::new(false),
+            tls_options: tls_options.clone(),
+            ..Default::default()
+        });
+        let r_dot = dot_resolver.resolve_ip("dot.example").await.unwrap();
+        assert_eq!(r_dot.ips, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+
+        let doh_resolver = DnsResolver::new(ResolverConfig {
+            nameservers: vec![
+                NameServer::parse(&format!("https://127.0.0.1:{}/dns-query", doh_addr.port()))
+                    .unwrap(),
+            ],
+            hosts: HostsTable::new(false),
+            tls_options,
+            ..Default::default()
+        });
+        let r_doh = doh_resolver.resolve_ip("doh.example").await.unwrap();
+        assert_eq!(r_doh.ips, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
     }
 }

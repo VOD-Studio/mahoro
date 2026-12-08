@@ -16,5 +16,10 @@ hickory-proto = "0.26"
 mahoro-common.workspace = true
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
+mahoro-tls.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 

@@ -149,7 +149,7 @@
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | open |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | open |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | open |
-| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/Hosts/FakeIP/Policy/Cache done; DoT/DoH/DoQ/DoH3 in Wave 2C with mahoro-tls) |
+| 9 | `dns/` | 3048 | 0 | 9 (0) | native-rust + app-replay | in_progress (UDP/TCP/DoT/DoH/Hosts/FakeIP/Policy/Cache/Bootstrap done; DoQ/DoH3 follow with QUIC) |
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | cgo-eligible | open |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | open |
