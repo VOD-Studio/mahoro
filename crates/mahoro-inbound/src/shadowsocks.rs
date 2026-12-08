@@ -1,4 +1,4 @@
-//! Classic Shadowsocks AEAD and plaintext proxy listeners.
+//! Shadowsocks AEAD, Shadowsocks 2022 TCP and plaintext proxy listeners.
 
 use std::borrow::Cow;
 use std::io;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::InboundType;
 use mahoro_core::config::NamedShadowsocks;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_transport::shadowsocks::{SsCipherKind, SsStream, decrypt_udp_packet};
+use mahoro_transport::shadowsocks::{Ss2022TcpServer, SsCipherKind, SsStream, decrypt_udp_packet};
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
@@ -19,16 +19,32 @@ use crate::trojan::relay_sing_tcp;
 use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
 
 pub struct ShadowsocksService {
-    cipher: Option<SsCipherKind>,
-    keys: Vec<Arc<[u8]>>,
+    protocol: Protocol,
     users: Vec<String>,
+}
+
+enum Protocol {
+    Plain,
+    Aead {
+        cipher: SsCipherKind,
+        keys: Vec<Arc<[u8]>>,
+    },
+    Aead2022(Ss2022TcpServer),
 }
 
 impl ShadowsocksService {
     pub fn new(options: &NamedShadowsocks) -> Result<Self, String> {
         let mut keys = Vec::new();
         let mut users = Vec::new();
-        if let Some(cipher) = options.cipher {
+        let protocol = if let Some(cipher) = options.cipher.filter(|cipher| cipher.is_ss2022()) {
+            let service = Ss2022TcpServer::new(
+                cipher,
+                &options.password,
+                options.users.iter().map(|(_, password)| password.as_str()),
+            )?;
+            users.extend(options.users.iter().map(|(name, _)| name.clone()));
+            Protocol::Aead2022(service)
+        } else if let Some(cipher) = options.cipher {
             let derive = |password: &str| {
                 if password.is_empty() {
                     return Err("shadowsocks: missing password".to_owned());
@@ -53,6 +69,7 @@ impl ShadowsocksService {
                     users.push(name.clone());
                 }
             }
+            Protocol::Aead { cipher, keys }
         } else if options.method != "none" {
             return Err(format!(
                 "shadowsocks: unsupported method: {}",
@@ -63,12 +80,10 @@ impl ShadowsocksService {
                 "shadowsocks: users is not supported for method: {}",
                 options.method
             ));
-        }
-        Ok(Self {
-            cipher: options.cipher,
-            keys,
-            users,
-        })
+        } else {
+            Protocol::Plain
+        };
+        Ok(Self { protocol, users })
     }
 
     pub async fn handle_tcp(
@@ -80,13 +95,21 @@ impl ShadowsocksService {
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
         let mut encrypted;
-        let (stream, target, user): (&mut dyn MuxStream, _, _) = match self.cipher {
-            Some(cipher) => {
-                let (io, target, key) = SsStream::accept_aead(stream, cipher, &self.keys).await?;
+        let (stream, target, user): (&mut dyn MuxStream, _, _) = match &self.protocol {
+            Protocol::Aead { cipher, keys } => {
+                let (io, target, key) = SsStream::accept_aead(stream, *cipher, keys).await?;
                 encrypted = io;
                 (&mut encrypted, target, self.users[key].clone())
             }
-            None => {
+            Protocol::Aead2022(service) => {
+                let (io, target, user) = service.accept(stream).await?;
+                encrypted = io;
+                let user = user
+                    .map(|index| self.users[index].clone())
+                    .unwrap_or_default();
+                (&mut encrypted, target, user)
+            }
+            Protocol::Plain => {
                 let target = SocksAddr::read_async(&mut stream).await?;
                 (&mut stream, target, String::new())
             }
@@ -113,21 +136,26 @@ impl ShadowsocksService {
     ) -> io::Result<()> {
         sessions
             .serve_decoded_datagrams(socket, |_, packet| {
-                let (target, payload, user, cipher) = if let Some(cipher) = self.cipher {
-                    let (index, target, payload) =
-                        self.keys.iter().enumerate().find_map(|(index, key)| {
-                            let (target, payload) = decrypt_udp_packet(cipher, key, packet).ok()?;
-                            Some((index, target, payload))
-                        })?;
-                    (
-                        target,
-                        Cow::Owned(payload),
-                        self.users[index].clone(),
-                        Some((cipher, self.keys[index].clone())),
-                    )
-                } else {
-                    let (target, end) = SocksAddr::decode_slice(packet).ok()?;
-                    (target, Cow::Borrowed(&packet[end..]), String::new(), None)
+                let (target, payload, user, cipher) = match &self.protocol {
+                    Protocol::Aead { cipher, keys } => {
+                        let (index, target, payload) =
+                            keys.iter().enumerate().find_map(|(index, key)| {
+                                let (target, payload) =
+                                    decrypt_udp_packet(*cipher, key, packet).ok()?;
+                                Some((index, target, payload))
+                            })?;
+                        (
+                            target,
+                            Cow::Owned(payload),
+                            self.users[index].clone(),
+                            Some((*cipher, keys[index].clone())),
+                        )
+                    }
+                    Protocol::Plain => {
+                        let (target, end) = SocksAddr::decode_slice(packet).ok()?;
+                        (target, Cow::Borrowed(&packet[end..]), String::new(), None)
+                    }
+                    Protocol::Aead2022(_) => return None,
                 };
                 Some((
                     UdpIngress {

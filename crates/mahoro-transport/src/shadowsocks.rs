@@ -23,7 +23,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::socks5::SocksAddr;
 
+mod ss2022_tcp;
 mod ss2022_udp;
+pub use ss2022_tcp::Ss2022TcpServer;
 pub use ss2022_udp::Ss2022Udp;
 
 /// Maximum AEAD plaintext chunk size (`0x3FFF` = 16,383 bytes per Shadowsocks AEAD spec).
@@ -380,6 +382,7 @@ pub struct SsStream<IO> {
     read_plain: VecDeque<u8>,
     eof: bool,
     write_aead: Option<AeadInstance>,
+    response_request_salt: Option<Vec<u8>>,
     write_nonce: [u8; MAX_NONCE_SIZE],
     write_buf: Vec<u8>,
     write_pos: usize,
@@ -396,6 +399,7 @@ impl<IO> SsStream<IO> {
             read_plain: VecDeque::new(),
             eof: false,
             write_aead: None,
+            response_request_salt: None,
             write_nonce: [0u8; MAX_NONCE_SIZE],
             write_buf: Vec::new(),
             write_pos: 0,
@@ -727,8 +731,17 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
         };
         let chunk_len = buf.len().min(max_chunk);
         let aead = this.write_aead.as_ref().expect("initialized above");
-        let len_be = (chunk_len as u16).to_be_bytes();
-        let enc_len = aead.seal(&this.write_nonce, &len_be);
+        let length = (chunk_len as u16).to_be_bytes();
+        let enc_len = if let Some(request_salt) = this.response_request_salt.take() {
+            let mut header = Vec::with_capacity(11 + request_salt.len());
+            header.push(1);
+            header.extend_from_slice(&unix_timestamp()?.to_be_bytes());
+            header.extend_from_slice(&request_salt);
+            header.extend_from_slice(&length);
+            aead.seal(&this.write_nonce, &header)
+        } else {
+            aead.seal(&this.write_nonce, &length)
+        };
         increment_nonce_le(&mut this.write_nonce);
         let enc_payload = aead.seal(&this.write_nonce, &buf[..chunk_len]);
         increment_nonce_le(&mut this.write_nonce);

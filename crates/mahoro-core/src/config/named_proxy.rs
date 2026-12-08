@@ -203,10 +203,14 @@ impl NamedProxyConfig {
                 | "chacha8-ietf-poly1305"
                 | "chacha20-ietf-poly1305"
                 | "xchacha8-ietf-poly1305"
-                | "xchacha20-ietf-poly1305" => SsCipherKind::parse(&method).ok(),
+                | "xchacha20-ietf-poly1305"
+                | "2022-blake3-aes-128-gcm"
+                | "2022-blake3-aes-256-gcm"
+                | "2022-blake3-chacha20-poly1305" => SsCipherKind::parse(&method).ok(),
                 _ => None,
             };
             let extra_transport = (cipher.is_none() && method != "none")
+                || (udp && cipher.is_some_and(SsCipherKind::is_ss2022))
                 || mux != MuxOptions::default()
                 || shadowsocks_needs_extra_transport(&fields);
             shadowsocks = Some(NamedShadowsocks {
