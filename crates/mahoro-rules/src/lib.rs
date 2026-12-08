@@ -1,0 +1,10 @@
+//! Routing rule engine, DomainTrie, CIDR sets, GeoIP/GeoSite/MMDB, and MRS ruleset codec.
+
+/// Returns enabled rule-engine compile-time feature tags.
+pub fn feature_tags() -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    if cfg!(feature = "low-memory") {
+        tags.push("low_memory");
+    }
+    tags
+}

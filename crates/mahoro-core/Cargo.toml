@@ -1,0 +1,21 @@
+[package]
+name = "mahoro-core"
+description = "Central tunnel engine, connection/traffic statistics, config lifecycle, cache, and geo updater."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tun-userspace"]
+tun-userspace = ["mahoro-tun/tun-userspace"]
+low-memory = ["mahoro-rules/low-memory"]
+android-cmfa = ["mahoro-tun/android-cmfa"]
+[dependencies]
+mahoro-rules.workspace = true
+mahoro-tun.workspace = true

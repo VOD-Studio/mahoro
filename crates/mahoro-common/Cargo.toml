@@ -1,0 +1,15 @@
+[package]
+name = "mahoro-common"
+description = "Core metadata, constants, config primitives, and shared utilities for Mahoro."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+

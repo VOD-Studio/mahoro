@@ -1,0 +1,36 @@
+[package]
+name = "mahoro-cli"
+description = "Mahoro proxy kernel CLI and daemon entry point."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mahoro"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tun-userspace", "proto-faketcp", "proto-wireguard"]
+tun-userspace = ["mahoro-core/tun-userspace"]
+low-memory = ["mahoro-core/low-memory"]
+android-cmfa = ["mahoro-core/android-cmfa"]
+utls-boring = ["mahoro-tls/utls-boring"]
+proto-faketcp = ["mahoro-outbound/proto-faketcp"]
+proto-wireguard = ["mahoro-outbound/proto-wireguard"]
+proto-easytier = ["mahoro-outbound/proto-easytier"]
+proto-openvpn = ["mahoro-outbound/proto-openvpn"]
+proto-tailscale = ["mahoro-outbound/proto-tailscale"]
+proto-zerotier = ["mahoro-outbound/proto-zerotier"]
+proto-mieru = ["mahoro-outbound/proto-mieru"]
+proto-sudoku = ["mahoro-outbound/proto-sudoku"]
+
+[dependencies]
+mahoro-tls.workspace = true
+mahoro-core.workspace = true
+mahoro-outbound.workspace = true

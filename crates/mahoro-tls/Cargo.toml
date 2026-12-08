@@ -1,0 +1,18 @@
+[package]
+name = "mahoro-tls"
+description = "TLS abstraction (rustls default + optional utls-boring), Reality, ECH, and TLS obfuscators."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+utls-boring = []
+[dependencies]
+

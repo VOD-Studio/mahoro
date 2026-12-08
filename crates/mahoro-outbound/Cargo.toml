@@ -1,0 +1,25 @@
+[package]
+name = "mahoro-outbound"
+description = "Outbound proxy adapters, proxy groups, and dynamic proxy providers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["proto-wireguard", "proto-faketcp"]
+proto-wireguard = []
+proto-easytier = []
+proto-openvpn = []
+proto-tailscale = []
+proto-zerotier = []
+proto-mieru = []
+proto-sudoku = ["mahoro-transport/proto-sudoku"]
+proto-faketcp = ["mahoro-transport/proto-faketcp"]
+[dependencies]
+mahoro-transport.workspace = true

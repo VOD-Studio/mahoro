@@ -1,0 +1,19 @@
+[package]
+name = "mahoro-tun"
+description = "Cross-platform TUN device, smoltcp userspace TCP/IP stack, and OS route automation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tun-userspace"]
+tun-userspace = []
+android-cmfa = []
+[dependencies]
+

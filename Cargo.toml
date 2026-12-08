@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mahoro-common",
+    "crates/mahoro-crypto",
+    "crates/mahoro-tls",
+    "crates/mahoro-net",
+    "crates/mahoro-dns",
+    "crates/mahoro-rules",
+    "crates/mahoro-transport",
+    "crates/mahoro-outbound",
+    "crates/mahoro-inbound",
+    "crates/mahoro-tun",
+    "crates/mahoro-core",
+    "crates/mahoro-api",
+    "crates/mahoro-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+repository = "https://github.com/mahoro-net/mahoro"
+authors = ["Mahoro Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+mahoro-tls = { path = "crates/mahoro-tls" }
+mahoro-rules = { path = "crates/mahoro-rules" }
+mahoro-transport = { path = "crates/mahoro-transport" }
+mahoro-outbound = { path = "crates/mahoro-outbound" }
+mahoro-tun = { path = "crates/mahoro-tun" }
+mahoro-core = { path = "crates/mahoro-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
