@@ -18,6 +18,7 @@ use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
@@ -101,16 +102,17 @@ fn metadata_to_socks_addr(metadata: &Metadata) -> io::Result<SocksAddr> {
     }
 }
 
-/// Optional stream transport wrapper (`tcp` / `ws` / `httpupgrade`).
+/// Optional stream transport wrapper (`tcp` / `ws` / `httpupgrade` / `h2`).
 #[derive(Debug, Clone, Default)]
 pub enum StreamNetwork {
     #[default]
     Tcp,
     Ws(WsOptions),
     HttpUpgrade(WsOptions),
+    Http2(Http2Options),
 }
 
-/// Dials `(server, port)` over TCP, optionally wraps TLS, and optionally upgrades to WS/HTTPUpgrade.
+/// Dials the configured peer over TCP and applies its TLS and stream transport.
 async fn dial_server_stream(
     server: &str,
     port: u16,
@@ -126,7 +128,14 @@ async fn dial_server_stream(
     };
     let peer = tcp.as_ref().remote_ip();
 
-    let mut stream: BoxedStream = if let Some(t_opts) = tls_opts {
+    let http2_tls = tls_opts
+        .filter(|_| matches!(network, StreamNetwork::Http2(_)))
+        .map(|opts| {
+            let mut opts = opts.clone();
+            opts.alpn = vec!["h2".to_owned()];
+            opts
+        });
+    let mut stream: BoxedStream = if let Some(t_opts) = http2_tls.as_ref().or(tls_opts) {
         let client = TlsClient::new(t_opts).map_err(|e| io::Error::other(e.to_string()))?;
         let tls_stream = client
             .connect(tcp, server)
@@ -143,6 +152,9 @@ async fn dial_server_stream(
         StreamNetwork::HttpUpgrade(ws_opts) => {
             Box::new(connect_httpupgrade(stream, ws_opts).await?)
         }
+        StreamNetwork::Http2(options) => Box::new(
+            tokio::time::timeout(DEFAULT_TCP_TIMEOUT, connect_http2(stream, options)).await??,
+        ),
     };
 
     Ok(with_remote_ip(stream, peer))
@@ -1739,6 +1751,39 @@ fn parse_stream_network(map: &IndexMap<String, DynValue>, server: &str) -> Strea
     }
 }
 
+fn parse_v2ray_stream_network(
+    map: &IndexMap<String, DynValue>,
+    server: &str,
+) -> Result<StreamNetwork, String> {
+    if !get_str(map, "network").is_some_and(|network| network.eq_ignore_ascii_case("h2")) {
+        return Ok(parse_stream_network(map, server));
+    }
+    let options = match map.get("h2-opts") {
+        Some(DynValue::Map(fields)) => {
+            if !matches!(
+                fields.get("host"),
+                None | Some(DynValue::Null | DynValue::Seq(_))
+            ) {
+                return Err("'h2-opts.host' is not a slice".to_owned());
+            }
+            let decoder = StructureDecoder::new_weak(fields);
+            Http2Options {
+                hosts: decoder
+                    .get_string_slice_opt("host")
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default(),
+                path: decoder
+                    .get_string_opt("path")
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default(),
+            }
+        }
+        Some(DynValue::Null) | None => Http2Options::default(),
+        Some(_) => return Err("h2-opts must be a mapping".to_owned()),
+    };
+    Ok(StreamNetwork::Http2(options))
+}
+
 struct ConfiguredProxy {
     adapter: Arc<dyn ProxyAdapter>,
     upstream: Option<Arc<str>>,
@@ -1956,7 +2001,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let network = parse_stream_network(map, &server);
             if !map.contains_key("alpn") {
                 let alpn = match network {
-                    StreamNetwork::Tcp => trojan::DEFAULT_ALPN,
+                    StreamNetwork::Tcp | StreamNetwork::Http2(_) => trojan::DEFAULT_ALPN,
                     StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_) => trojan::DEFAULT_WS_ALPN,
                 };
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
@@ -1969,7 +2014,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
-            let network = parse_stream_network(map, &server);
+            let network = parse_v2ray_stream_network(map, &server)?;
             let mut adapter = VlessAdapter::new(
                 name,
                 server,
@@ -1994,7 +2039,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
                 .ok_or_else(|| format!("vmess proxy `{name}` missing `uuid`"))?;
             let cipher = get_str(map, "cipher").unwrap_or_else(|| "auto".to_string());
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
-            let network = parse_stream_network(map, &server);
+            let network = parse_v2ray_stream_network(map, &server)?;
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             adapter.options.global_padding = get_bool(map, "global-padding", false);

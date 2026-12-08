@@ -1,5 +1,6 @@
 //! Stream/packet transports, multiplexers, QUIC/congestion control, and obfuscation layers.
 
+pub mod h2stream;
 mod packet_stream;
 pub mod packetaddr;
 pub mod shadowsocks;

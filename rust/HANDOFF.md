@@ -61,6 +61,7 @@
 ## VMess
 
 - [VMess 握手与分帧实机对照](app-cases/vmess-framing-parity.py) **28/28**，读取实际请求头区分 AEAD 和旧版 `alterId` 握手，通过 mihomo 中继验证双向 TCP 和 UDP。覆盖 AES-GCM、ChaCha20-Poly1305 的长度掩码、`global-padding` 和 `authenticated-length`，以及 AES-128-CFB 的流加密和分块校验、`none` 的 TCP 透明字节流和 UDP 分帧。
+- [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - [实机对照](app-cases/vmess-udp-parity.py) **7/7**，覆盖 AES-GCM、ChaCha20-Poly1305、`none`、WebSocket、SOCKS5 `dialer-proxy` 和 `packet` 别名。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - 普通 UDP 模式沿用会话首个数据报的目标，XUDP 和 `packetaddr` 则逐包携带目标。用例还核对连续数据报边界、IPv6、Hosts、空数据报、连接计数和关闭。普通模式下，空数据报在 AEAD 加密时被忽略，在 `none` 模式下结束当前会话。
 
@@ -243,11 +244,12 @@ python3 rust/app-cases/sniffer-tcp-parity.py --front-door rust/app/target/debug/
 python3 rust/app-cases/sniffer-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sniffer-quic-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-framing-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的代理协议传输仍需接通。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、VMess 和 VLESS 的 HTTP/1.1 传输以及 XHTTP 仍需接通。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
