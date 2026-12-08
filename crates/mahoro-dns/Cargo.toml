@@ -21,6 +21,7 @@ mahoro-common.workspace = true
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
 mahoro-tls.workspace = true
+percent-encoding = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]

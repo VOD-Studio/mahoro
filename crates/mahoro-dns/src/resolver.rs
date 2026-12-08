@@ -3,6 +3,7 @@
 //!
 //! Ported from `reference/mihomo/dns/` and `component/resolver/`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -24,6 +25,7 @@ use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
@@ -117,6 +119,7 @@ pub struct NameServer {
     pub path: Option<String>,
     /// Optional `#interface` or `#proxy` tag suffix.
     pub tag: Option<String>,
+    disabled_types: Vec<RecordType>,
 }
 
 impl NameServer {
@@ -127,18 +130,20 @@ impl NameServer {
             return Err(DnsError::InvalidNameServer(raw.to_string()));
         }
 
-        let (base, tag) = match trimmed.split_once('#') {
-            Some((left, right)) => (
-                left.trim(),
-                right
-                    .rsplit('&')
-                    .find(|part| !part.contains('='))
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(str::to_owned),
-            ),
-            None => (trimmed, None),
-        };
+        let (base, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
+        let base = base.trim();
+        let fragment = percent_decode_str(fragment).decode_utf8_lossy();
+        let mut tag = None;
+        let mut params = HashMap::new();
+        for part in fragment.split('&') {
+            if let Some((name, value)) = part.split_once('=') {
+                params.insert(name, value);
+            } else {
+                let part = part.trim();
+                tag = (!part.is_empty()).then(|| part.to_owned());
+            }
+        }
+        let disabled_types = disabled_query_types(params);
 
         if base.eq_ignore_ascii_case("system")
             || base.eq_ignore_ascii_case("system://")
@@ -146,6 +151,7 @@ impl NameServer {
         {
             return Ok(Self {
                 tag,
+                disabled_types,
                 ..Self::system()
             });
         }
@@ -166,6 +172,7 @@ impl NameServer {
                 port: 0,
                 path: None,
                 tag,
+                disabled_types,
             });
         }
 
@@ -188,6 +195,7 @@ impl NameServer {
                 port: 0,
                 path: None,
                 tag,
+                disabled_types,
             });
         } else {
             (NameServerProtocol::Udp, base, 53)
@@ -207,6 +215,7 @@ impl NameServer {
             port,
             path,
             tag,
+            disabled_types,
         })
     }
 
@@ -217,6 +226,7 @@ impl NameServer {
             port: 0,
             path: None,
             tag: None,
+            disabled_types: Vec::new(),
         }
     }
 
@@ -226,6 +236,29 @@ impl NameServer {
         let ip: IpAddr = self.host.parse().ok()?;
         Some(SocketAddr::new(ip, self.port))
     }
+}
+
+fn disabled_query_types(params: HashMap<&str, &str>) -> Vec<RecordType> {
+    let mut types: Vec<_> = params
+        .into_iter()
+        .filter(|(_, value)| *value == "true")
+        .filter_map(|(name, _)| match name {
+            "disable-ipv4" => Some(1),
+            "disable-ipv6" => Some(28),
+            key => key.strip_prefix("disable-qtype-")?.parse::<u16>().ok(),
+        })
+        // miekg/dns v1.1.63 TypeToRR, including RR types represented as Unknown by Hickory.
+        .filter(|kind| {
+            matches!(
+                kind,
+                1..=10 | 12..=21 | 23..=33 | 35..=37 | 39 | 41..=53 | 55..=65 | 99..=102
+                    | 104..=109 | 128 | 249..=250 | 255..=258 | 260 | 32768..=32769
+            )
+        })
+        .collect();
+    types.sort_unstable();
+    types.dedup();
+    types.into_iter().map(RecordType::from).collect()
 }
 
 fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
@@ -965,7 +998,14 @@ impl DnsResolver {
             for server in servers {
                 let bytes = query_bytes.clone();
                 let options = options.clone();
-                set.spawn(async move { exchange_upstream(&server, &bytes, &options).await });
+                set.spawn(async move {
+                    exchange_with_type_filter(
+                        &server,
+                        &bytes,
+                        exchange_upstream(&server, &bytes, &options),
+                    )
+                    .await
+                });
             }
             first_upstream_answer(set).await
         }
@@ -1035,13 +1075,58 @@ async fn choose_fallback(
 
 fn synthetic_response(servers: &[NameServer], req: &Message) -> Option<Message> {
     let code = servers.iter().find_map(|server| match server.protocol {
-        NameServerProtocol::Rcode(code) => Some(code),
+        NameServerProtocol::Rcode(code) if server.disabled_types.is_empty() => Some(code),
         _ => None,
     })?;
-    let mut response = req.clone();
+    Some(rcode_response(req.clone(), code))
+}
+
+fn rcode_response(mut response: Message, code: ResponseCode) -> Message {
     response.metadata.message_type = MessageType::Response;
     response.metadata.response_code = code;
-    Some(response)
+    response
+}
+
+async fn exchange_with_type_filter(
+    server: &NameServer,
+    query: &[u8],
+    exchange: impl Future<Output = Result<Message, DnsError>>,
+) -> Result<Message, DnsError> {
+    let disabled = &server.disabled_types;
+    if disabled.is_empty() {
+        return exchange.await;
+    }
+
+    let request = Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
+    if let Some(question) = request.queries.first()
+        && request
+            .queries
+            .iter()
+            .any(|q| disabled.contains(&q.query_type()))
+    {
+        let mut response = build_ip_response(&request, question, &[], 0);
+        response.metadata.checking_disabled = request.metadata.checking_disabled;
+        return Ok(response);
+    }
+
+    let mut response = match server.protocol {
+        NameServerProtocol::Rcode(code) => rcode_response(request, code),
+        _ => exchange.await?,
+    };
+    for section in [
+        &mut response.answers,
+        &mut response.authorities,
+        &mut response.additionals,
+    ] {
+        section.retain(|record| !disabled.contains(&record.record_type()));
+    }
+    if disabled.contains(&RecordType::OPT) {
+        response.edns = None;
+    }
+    if disabled.contains(&RecordType::TSIG) {
+        response.signature = None;
+    }
+    Ok(response)
 }
 
 fn upstream_mappable(ip: IpAddr) -> bool {
@@ -1154,7 +1239,12 @@ async fn bootstrap_lookup(
                     let wire = wire.clone();
                     let options = options.clone();
                     set.spawn(async move {
-                        exchange_upstream_at(&server, &wire, &options, addr.as_slice()).await
+                        exchange_with_type_filter(
+                            &server,
+                            &wire,
+                            exchange_upstream_at(&server, &wire, &options, addr.as_slice()),
+                        )
+                        .await
                     });
                 }
                 first_upstream_answer(set).await
