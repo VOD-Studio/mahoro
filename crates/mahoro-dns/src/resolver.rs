@@ -32,12 +32,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
-use crate::doq::{DoqPool, DoqSecurity, DoqTarget};
+use crate::doh3::Doh3Pool;
+use crate::doq::DoqPool;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
-use crate::quic_socket::{direct_endpoint, routed_endpoint};
+use crate::quic_socket::{QuicSecurity, QuicTarget, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
 use crate::upstream::{DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use crate::wire_cache::WireCache;
@@ -125,7 +126,7 @@ pub struct NameServer {
     pub tag: Option<String>,
     disabled_types: Vec<RecordType>,
     ecs: Option<EcsOptions>,
-    doq_security: DoqSecurity,
+    quic_security: QuicSecurity,
 }
 
 impl NameServer {
@@ -150,7 +151,8 @@ impl NameServer {
             }
         }
         let ecs = EcsOptions::from_params(&params);
-        let doq_security = DoqSecurity {
+        let h3_only = params.get("h3") == Some(&"true");
+        let quic_security = QuicSecurity {
             skip_cert_verify: params.get("skip-cert-verify") == Some(&"true"),
             certificate_name: params
                 .get("name-cert-verify")
@@ -189,7 +191,7 @@ impl NameServer {
                 tag,
                 disabled_types,
                 ecs,
-                doq_security: DoqSecurity::default(),
+                quic_security: QuicSecurity::default(),
             });
         }
 
@@ -200,7 +202,12 @@ impl NameServer {
         } else if let Some(r) = base.strip_prefix("tls://") {
             (NameServerProtocol::Tls, r, 853)
         } else if let Some(r) = base.strip_prefix("https://") {
-            (NameServerProtocol::Https, r, 443)
+            let protocol = if h3_only {
+                NameServerProtocol::Http3
+            } else {
+                NameServerProtocol::Https
+            };
+            (protocol, r, 443)
         } else if let Some(r) = base.strip_prefix("quic://") {
             (NameServerProtocol::Quic, r, 853)
         } else if let Some(r) = base.strip_prefix("h3://") {
@@ -214,7 +221,7 @@ impl NameServer {
                 tag,
                 disabled_types,
                 ecs,
-                doq_security: DoqSecurity::default(),
+                quic_security: QuicSecurity::default(),
             });
         } else {
             (NameServerProtocol::Udp, base, 53)
@@ -236,7 +243,7 @@ impl NameServer {
             tag,
             disabled_types,
             ecs,
-            doq_security,
+            quic_security,
         })
     }
 
@@ -249,7 +256,7 @@ impl NameServer {
             tag: None,
             disabled_types: Vec::new(),
             ecs: None,
-            doq_security: DoqSecurity::default(),
+            quic_security: QuicSecurity::default(),
         }
     }
 
@@ -457,6 +464,7 @@ impl DnsResolver {
             servers: std::mem::take(&mut config.default_nameservers),
             ipv6: AtomicBool::new(config.bootstrap_ipv6),
             doq: DoqPool::default(),
+            doh3: Doh3Pool::default(),
             cache: Arc::new(WireCache::new(
                 config.cache_max_size,
                 config.cache_algorithm,
@@ -1346,6 +1354,7 @@ struct BootstrapResolver {
     ipv6: AtomicBool,
     cache: Arc<WireCache>,
     doq: DoqPool,
+    doh3: Doh3Pool,
 }
 
 #[derive(Clone)]
@@ -1410,8 +1419,11 @@ async fn exchange_upstream(
     if server.protocol == NameServerProtocol::System {
         return exchange_upstream_at(server, query, options, &[]).await;
     }
-    if server.protocol == NameServerProtocol::Quic {
-        return exchange_doq(server, query, options, || async {
+    if matches!(
+        server.protocol,
+        NameServerProtocol::Quic | NameServerProtocol::Http3
+    ) {
+        return exchange_quic_dns(server, query, options, || async {
             resolve_bootstrap_addrs(&server.host, server.port, options)
                 .await?
                 .into_iter()
@@ -1463,8 +1475,8 @@ async fn exchange_upstream_at(
             let path = server.path.as_deref().unwrap_or("/dns-query");
             exchange_doh(&upstream, path, query, timeout, &options.tls).await
         }
-        NameServerProtocol::Quic => {
-            exchange_doq(server, query, options, || {
+        NameServerProtocol::Quic | NameServerProtocol::Http3 => {
+            exchange_quic_dns(server, query, options, || {
                 std::future::ready(upstream.resolved_addr())
             })
             .await
@@ -1475,7 +1487,7 @@ async fn exchange_upstream_at(
     }
 }
 
-async fn exchange_doq<F>(
+async fn exchange_quic_dns<F>(
     server: &NameServer,
     query: &[u8],
     options: &UpstreamOptions,
@@ -1484,31 +1496,41 @@ async fn exchange_doq<F>(
 where
     F: Future<Output = Result<SocketAddr, DnsError>> + Send,
 {
-    let target = DoqTarget {
+    let target = QuicTarget {
         host: server.host.clone(),
         port: server.port,
-        security: server.doq_security.clone(),
+        security: server.quic_security.clone(),
         route: server.tag.clone(),
     };
+    let open = || async {
+        let addr = resolve().await?;
+        if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed) {
+            return Err(DnsError::ResolveFailed(
+                "QUIC DNS upstream requires IPv6".into(),
+            ));
+        }
+        if let Some(route) = &server.tag {
+            let router = options.router.as_ref().ok_or_else(|| {
+                DnsError::ResolveFailed(format!("QUIC DNS route {route} has no router"))
+            })?;
+            let socket = router.connect_datagram(route, &server.host, addr).await?;
+            let peer = socket.peer();
+            return Ok((routed_endpoint(socket)?, peer));
+        }
+        Ok((direct_endpoint(&options.dialer, addr)?, addr))
+    };
+    if server.protocol == NameServerProtocol::Http3 {
+        let path = server.path.as_deref().unwrap_or("/dns-query");
+        return options
+            .bootstrap
+            .doh3
+            .exchange(target, &options.tls, options.timeout, path, query, open)
+            .await;
+    }
     options
         .bootstrap
         .doq
-        .exchange(target, &options.tls, options.timeout, query, || async {
-            let addr = resolve().await?;
-            if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed)
-            {
-                return Err(DnsError::ResolveFailed("DoQ upstream requires IPv6".into()));
-            }
-            if let Some(route) = &server.tag {
-                let router = options.router.as_ref().ok_or_else(|| {
-                    DnsError::ResolveFailed(format!("DoQ route {route} has no router"))
-                })?;
-                let socket = router.connect_datagram(route, &server.host, addr).await?;
-                let peer = socket.peer();
-                return Ok((routed_endpoint(socket)?, peer));
-            }
-            Ok((direct_endpoint(&options.dialer, addr)?, addr))
-        })
+        .exchange(target, &options.tls, options.timeout, query, open)
         .await
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -13,7 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/http"
 	quic "github.com/metacubex/quic-go"
+	"github.com/metacubex/quic-go/http3"
 	"github.com/metacubex/tls"
 	"github.com/miekg/dns"
 )
@@ -59,19 +62,7 @@ func answer(conn *quic.Conn, stream *quic.Stream, connection int) error {
 	if label == "reconnect" && reconnected.CompareAndSwap(false, true) {
 		return conn.CloseWithError(0, "renew")
 	}
-	var reply dns.Msg
-	reply.SetReply(&req)
-	reply.RecursionAvailable = true
-	if question.Qtype == dns.TypeA {
-		ip := "192.0.2.101"
-		if label == "peer" || label == "alias" {
-			ip = "127.0.0.1"
-		}
-		reply.Answer = append(reply.Answer, &dns.A{
-			Hdr: dns.RR_Header{Name: question.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-			A:   net.ParseIP(ip),
-		})
-	}
+	reply := dnsReply(&req, label)
 	wire, err := reply.Pack()
 	if err != nil {
 		return err
@@ -85,6 +76,76 @@ func answer(conn *quic.Conn, stream *quic.Stream, connection int) error {
 	}
 	_, err = stream.Write(wire)
 	return err
+}
+
+func dnsReply(request *dns.Msg, label string) *dns.Msg {
+	var reply dns.Msg
+	reply.SetReply(request)
+	reply.RecursionAvailable = true
+	question := request.Question[0]
+	if question.Qtype == dns.TypeA {
+		ip := "192.0.2.101"
+		if label == "peer" || label == "alias" {
+			ip = "127.0.0.1"
+		}
+		reply.Answer = append(reply.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: question.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP(ip),
+		})
+	}
+	return &reply
+}
+
+func answerHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || r.URL.Path != "/custom/dns-query" || len(r.URL.Query()) != 1 || r.Header.Get("Accept") != "application/dns-message" {
+		emit(map[string]any{"event": "error", "error": fmt.Sprintf("unexpected HTTP request %v %s %v", r.Method, r.URL, r.Header)})
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	wire, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+	var request dns.Msg
+	if err != nil || request.Unpack(wire) != nil || request.Id != 0 || len(request.Question) != 1 {
+		emit(map[string]any{"event": "error", "error": "invalid HTTP DNS request"})
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	label := strings.SplitN(request.Question[0].Name, ".", 2)[0]
+	emit(map[string]any{"event": "http", "label": label, "remote": r.RemoteAddr, "proto": r.ProtoMajor, "sni": r.TLS.ServerName})
+	if label == "status" {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	reply := dnsReply(&request, label)
+	if label == "wrong-id" {
+		reply.Id = 1
+	}
+	wire, err = reply.Pack()
+	if err != nil {
+		panic(err)
+	}
+	w.Header().Set("Content-Type", "application/dns-message")
+	if label == "incomplete" {
+		wire = wire[:len(wire)-1]
+	}
+	w.Write(wire)
+}
+
+func serveHTTP3(cert tls.Certificate, listen string) {
+	address, err := net.ResolveUDPAddr("udp", listen)
+	if err != nil {
+		panic(err)
+	}
+	socket, err := net.ListenUDP("udp", address)
+	if err != nil {
+		panic(err)
+	}
+	defer socket.Close()
+	server := http3.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		Handler:   http.HandlerFunc(answerHTTP),
+	}
+	emit(map[string]any{"event": "ready", "port": socket.LocalAddr().(*net.UDPAddr).Port})
+	panic(server.Serve(socket))
 }
 
 func serve(conn *quic.Conn, connection int) {
@@ -107,6 +168,10 @@ func main() {
 	cert, err := tls.LoadX509KeyPair(os.Args[1], os.Args[2])
 	if err != nil {
 		panic(err)
+	}
+	if len(os.Args) == 5 && os.Args[4] == "h3" {
+		serveHTTP3(cert, os.Args[3])
+		return
 	}
 	listener, err := quic.ListenAddr(os.Args[3], &tls.Config{
 		Certificates: []tls.Certificate{cert},

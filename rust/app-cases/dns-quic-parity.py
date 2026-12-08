@@ -22,8 +22,10 @@ ANSWER = "192.0.2.101"
 
 
 @contextmanager
-def server(executable, cert, key, listen="127.0.0.1:0"):
-    with subprocess.Popen([executable, str(cert), str(key), listen], stdout=subprocess.PIPE, text=True) as proc:
+def server(executable, cert, key, listen="127.0.0.1:0", *, protocol="doq"):
+    with subprocess.Popen(
+        [executable, str(cert), str(key), listen, protocol], stdout=subprocess.PIPE, text=True,
+    ) as proc:
         try:
             assert select.select([proc.stdout], [], [], 5)[0], "QUIC fixture did not start"
             ready = json.loads(proc.stdout.readline())

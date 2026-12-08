@@ -9,35 +9,21 @@ use std::time::Duration;
 
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
-use mahoro_tls::client::{TlsClient, TlsClientOptions};
-use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, ConnectionError, Endpoint};
+use mahoro_tls::client::TlsClientOptions;
+use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::io::AsyncReadExt;
 
+use crate::quic_socket::{QuicTarget, retry_connection};
 use crate::resolver::DnsError;
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub(crate) struct DoqTarget {
-    pub host: String,
-    pub port: u16,
-    pub security: DoqSecurity,
-    pub route: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
-pub(crate) struct DoqSecurity {
-    pub skip_cert_verify: bool,
-    pub certificate_name: Option<String>,
-}
-
 #[derive(Debug, Default)]
-pub(crate) struct DoqPool(Mutex<HashMap<DoqTarget, Arc<DoqClient>>>);
+pub(crate) struct DoqPool(Mutex<HashMap<QuicTarget, Arc<DoqClient>>>);
 
 impl DoqPool {
     /// Opens a connection only on a cache miss, then multiplexes queries on distinct streams.
     pub async fn exchange<F>(
         &self,
-        target: DoqTarget,
+        target: QuicTarget,
         tls: &TlsClientOptions,
         timeout: Duration,
         query: &[u8],
@@ -82,26 +68,14 @@ impl Drop for DoqSession {
 }
 
 impl DoqClient {
-    fn new(target: &DoqTarget, tls: &TlsClientOptions) -> Result<Self, DnsError> {
-        let mut tls = tls.clone();
-        tls.alpn = vec!["doq".to_owned()];
-        tls.skip_cert_verify |= target.security.skip_cert_verify;
-        let crypto = TlsClient::rustls_config(&tls, target.security.certificate_name.as_deref())
-            .map_err(dns_failure)?;
-        let crypto = QuicClientConfig::try_from(crypto).map_err(dns_failure)?;
-        let mut config = ClientConfig::new(Arc::new(crypto));
+    fn new(target: &QuicTarget, tls: &TlsClientOptions) -> Result<Self, DnsError> {
         let mut transport = quinn::TransportConfig::default();
         transport
-            .keep_alive_interval(Some(Duration::from_secs(20)))
             .max_concurrent_bidi_streams(0u8.into())
             .max_concurrent_uni_streams(0u8.into());
-        config.transport_config(Arc::new(transport));
         Ok(Self {
-            config,
-            server_name: tls
-                .server_name
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| target.host.clone()),
+            config: target.client_config("doq", tls, transport)?,
+            server_name: target.server_name(tls).to_owned(),
             session: tokio::sync::Mutex::new(None),
         })
     }
@@ -184,18 +158,6 @@ async fn exchange_stream(connection: &Connection, frame: &[u8]) -> Result<Messag
     let mut response = vec![0; usize::from(size)];
     recv.read_exact(&mut response).await.map_err(dns_failure)?;
     Message::from_bytes(&response).map_err(dns_failure)
-}
-
-fn retry_connection(error: ConnectionError) -> bool {
-    match error {
-        ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::LocallyClosed => true,
-        ConnectionError::ApplicationClosed(close) => close.error_code.into_inner() == 0,
-        ConnectionError::ConnectionClosed(close) => {
-            close.error_code == quinn::TransportErrorCode::NO_ERROR
-        }
-        ConnectionError::TransportError(error) => error.code == quinn::TransportErrorCode::NO_ERROR,
-        _ => false,
-    }
 }
 
 fn dns_failure(error: impl Display) -> DnsError {
