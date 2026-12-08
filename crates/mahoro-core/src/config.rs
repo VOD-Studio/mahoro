@@ -375,7 +375,7 @@ impl RawTunnel {
             [network, address, target] => (*network, *address, *target, ""),
             [network, address, target, proxy] => (*network, *address, *target, *proxy),
             _ => {
-                return Err(ConfigError::Validation(format!(
+                return Err(ConfigError::ReferenceDiagnostic(format!(
                     "invalid tunnel config {line}"
                 )));
             }
@@ -383,7 +383,7 @@ impl RawTunnel {
         let mut networks = Vec::new();
         for transport in network.split('/') {
             if !matches!(transport, "tcp" | "udp") {
-                return Err(ConfigError::Validation(format!(
+                return Err(ConfigError::ReferenceDiagnostic(format!(
                     "invalid tunnel network {transport}"
                 )));
             }
@@ -391,7 +391,7 @@ impl RawTunnel {
         }
         for addr in [address, target] {
             if split_tunnel_address(addr).is_none() {
-                return Err(ConfigError::Validation(format!(
+                return Err(ConfigError::ReferenceDiagnostic(format!(
                     "invalid tunnel target or address {addr}"
                 )));
             }
@@ -974,7 +974,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
     for tunnel in &tunnels {
         if !tunnel.proxy.is_empty() && tunnel.proxy != "GLOBAL" && !adapters.contains(&tunnel.proxy)
         {
-            return Err(ConfigError::Validation(format!(
+            return Err(ConfigError::ReferenceDiagnostic(format!(
                 "tunnel proxy {} not found",
                 tunnel.proxy
             )));

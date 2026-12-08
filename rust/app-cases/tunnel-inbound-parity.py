@@ -132,17 +132,18 @@ tunnels:
             assert isolated == other_source, (isolated, other_source)
             closed(only_udp)
 
-            check_config(binary, home, initial)
+            check_config(binary, home, initial, env=env)
             for entry, message in (
                 ("'quic,127.0.0.1:1,127.0.0.1:2'", "invalid tunnel network quic"),
                 ("'tcp,missing-port,127.0.0.1:2'", "invalid tunnel target or address missing-port"),
-                ("'tcp,127.0.0.1:1'", "invalid tunnel config"),
+                ("'tcp,127.0.0.1:1'", "invalid tunnel config tcp,127.0.0.1:1"),
                 ("{network: [tcp], proxy: unknown}", "tunnel proxy unknown not found"),
             ):
-                check_config(binary, home, base + f"  - {entry}\n", message)
-            bad = request(ctl, "PUT", "/configs", {"payload": base + "  - {proxy: unknown}\n"})
-            assert bad[0] == 400 and "tunnel proxy unknown not found" in bad[2]["message"], bad
-            tcp_echo(stream, b"A", b"after failed reload")
+                invalid = base + f"  - {entry}\n"
+                check_config(binary, home, invalid, message, env=env)
+                bad = request(ctl, "PUT", "/configs", {"payload": invalid})
+                assert bad[0] == 400 and bad[2] == {"message": message}, bad
+                tcp_echo(stream, b"A", b"after failed reload")
 
             blocked.close()
             changed = request(ctl, "PUT", "/configs", {"payload": config(tcp2, udp2)})

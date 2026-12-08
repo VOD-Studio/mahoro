@@ -139,7 +139,7 @@
 | 7 | `component/proxydialer/` | 186 | 55 | 5 (0) | native-rust + app-replay | in_progress (named TCP dialing and SOCKS5 UDP associations verified with inner tracking, connected UDP dialing used by WireGuard pending) |
 | 7 | `component/sniffer/` | 1512 | 0 | 9 (1) | cgo-eligible | done (TLS ClientHello, HTTP/1.1 Host, QUIC v1/v2 Initial SNI) |
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
-| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | in_progress (top-level and named TCP/UDP forwards, service-name listeners, port ranges, routing overrides, source NAT, reload, routing marks and Linux inbound TFO and MPTCP verified; remaining config diagnostics pending) |
+| 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | in_progress (top-level and named TCP/UDP forwards, service-name listeners, port ranges, routing overrides, source NAT, reload, shorthand config diagnostics, routing marks and Linux inbound TFO and MPTCP verified; named-listener IP and type diagnostics pending) |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
 | 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | open |
 | 7 | `transport/xhttp/` | 2457 | 0 | 17 (2) | cgo-eligible | open |
