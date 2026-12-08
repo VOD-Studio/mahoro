@@ -160,7 +160,7 @@
 | 11 | `component/updater/` | 925 | 17 | 11 (7) | cgo-eligible | open |
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | open |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | cgo-eligible | open |
-| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | open |
+| 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, UrlTest, Fallback, LoadBalance + nested builder & GLOBAL in mahoro-outbound::group) |
 | 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | open |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | open |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | open |

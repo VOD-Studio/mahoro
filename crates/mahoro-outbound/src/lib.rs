@@ -1,6 +1,7 @@
 //! Outbound proxy adapters, proxy groups, and dynamic proxy providers.
 
 pub mod adapter;
+pub mod group;
 pub mod outbound;
 
 /// Returns enabled outbound compile-time feature tags (aligned with mihomo build tags).
