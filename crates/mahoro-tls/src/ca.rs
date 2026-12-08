@@ -9,6 +9,7 @@ use std::sync::Arc;
 use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256};
 use rsa::pkcs8::EncodePrivateKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -419,13 +420,21 @@ impl ClientCertVerifier for OfferedClientCertificate {
 #[derive(Debug)]
 pub(crate) struct FingerprintVerifier {
     expected_sha256: [u8; 32],
+    certificate_name: Option<String>,
     provider: Arc<CryptoProvider>,
 }
 
 impl FingerprintVerifier {
-    pub(crate) fn new(fingerprint: &str, provider: Arc<CryptoProvider>) -> Result<Self, CaError> {
+    pub(crate) fn new(
+        fingerprint: &str,
+        certificate_name: Option<&str>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, CaError> {
         Ok(Self {
             expected_sha256: parse_fingerprint(fingerprint)?,
+            certificate_name: certificate_name
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
             provider,
         })
     }
@@ -436,21 +445,40 @@ impl ServerCertVerifier for FingerprintVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
+        server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        let matched = std::iter::once(end_entity)
-            .chain(intermediates.iter())
-            .any(|cert| Sha256::digest(cert.as_ref()).as_slice() == self.expected_sha256);
-
-        if matched {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(TlsError::General(
-                "certificate fingerprints do not match".to_string(),
-            ))
+        let matches_pin = |cert: &CertificateDer<'_>| {
+            Sha256::digest(cert.as_ref()).as_slice() == self.expected_sha256
+        };
+        if matches_pin(end_entity) {
+            return Ok(ServerCertVerified::assertion());
         }
+        let Some(index) = intermediates.iter().position(matches_pin) else {
+            return Err(TlsError::General(
+                "certificate fingerprints do not match".to_owned(),
+            ));
+        };
+
+        let mut roots = RootCertStore::empty();
+        roots.add(intermediates[index].clone())?;
+        let leaf = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &leaf,
+            &roots,
+            &intermediates[..index],
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        if let Some(name) = &self.certificate_name {
+            let name = ServerName::try_from(name.as_str())
+                .map_err(|_| TlsError::General("invalid TLS certificate name".to_owned()))?;
+            verify_server_name(&leaf, &name)?;
+        } else if matches!(server_name, ServerName::DnsName(_)) {
+            verify_server_name(&leaf, server_name)?;
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -485,6 +513,47 @@ impl ServerCertVerifier for FingerprintVerifier {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+    use rcgen::{BasicConstraints, CertifiedIssuer, IsCa};
+
+    #[test]
+    fn pinned_issuer_checks_the_chain_and_certificate_name() {
+        let mut params = CertificateParams::new(vec!["issuer.test".to_owned()]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let leaf = CertificateParams::new(vec!["origin.test".to_owned()]).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let issued = leaf.signed_by(&key, &issuer).unwrap();
+        let unrelated = leaf.self_signed(&key).unwrap();
+        let fingerprint = calculate_fingerprint(issuer.der().as_ref());
+        let verifier =
+            FingerprintVerifier::new(&fingerprint, Some("origin.test"), default_crypto_provider())
+                .unwrap();
+        let sni = ServerName::try_from("cover.test").unwrap();
+        let chain = [issuer.der().clone()];
+        let now = UnixTime::now();
+        assert!(
+            verifier
+                .verify_server_cert(issued.der(), &chain, &sni, &[], now)
+                .is_ok()
+        );
+        assert!(
+            verifier
+                .verify_server_cert(unrelated.der(), &chain, &sni, &[], now)
+                .is_err()
+        );
+        let verifier =
+            FingerprintVerifier::new(&fingerprint, None, default_crypto_provider()).unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(issued.der(), &chain, &sni, &[], now)
+                .is_err()
+        );
     }
 }
 

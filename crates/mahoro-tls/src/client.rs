@@ -141,7 +141,7 @@ impl TlsClient {
         let wants_client_auth = if let Some(fp) =
             opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty())
         {
-            let verifier = FingerprintVerifier::new(fp, Arc::clone(&provider))?;
+            let verifier = FingerprintVerifier::new(fp, certificate_name, Arc::clone(&provider))?;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
