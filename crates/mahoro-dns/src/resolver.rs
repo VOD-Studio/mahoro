@@ -7,14 +7,16 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_rules::trie::{DomainError, DomainTrie};
@@ -35,6 +37,7 @@ const MIN_CACHE_TTL_SECS: u32 = 1;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 /// Maximum CNAME/host alias chase depth.
 const MAX_ALIAS_DEPTH: usize = 8;
+const REVERSE_MAPPING_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// Error returned by DNS parsing or resolution operations.
 #[derive(Debug)]
@@ -283,6 +286,7 @@ pub struct DnsResolver {
     config: ResolverConfig,
     ipv6: AtomicBool,
     cache: Arc<WireCache>,
+    reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
 
 impl DnsResolver {
@@ -295,6 +299,8 @@ impl DnsResolver {
                 config.cache_max_size,
                 config.cache_algorithm,
             )),
+            reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
+                .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
         }
     }
@@ -465,6 +471,8 @@ impl DnsResolver {
                 })
                 .collect();
             if !ips.is_empty() {
+                let name = question.name().to_utf8();
+                self.remember_host(name.trim_end_matches('.'), ips.iter().copied());
                 return Ok(build_ip_response(req, question, &ips, 10));
             }
             if let Some(target) = hosts.into_iter().find_map(|host| match host {
@@ -555,6 +563,27 @@ impl DnsResolver {
 
     async fn exchange_for_service(&self, req: &Message) -> Result<Message, DnsError> {
         let mut response = self.exchange_upstream(req).await?;
+        if let Some(q) = req.queries.first()
+            && q.query_class() == DNSClass::IN
+            && matches!(
+                q.query_type(),
+                RecordType::A | RecordType::AAAA | RecordType::CNAME
+            )
+        {
+            let domain = q.name().to_utf8();
+            let ips = response
+                .answers
+                .iter()
+                .filter_map(|record| match record.data {
+                    RData::A(addr) => Some(IpAddr::V4(addr.0)),
+                    RData::AAAA(addr) => Some(IpAddr::V6(addr.0)),
+                    _ => None,
+                });
+            self.remember_host(
+                domain.trim_end_matches('.'),
+                ips.filter(|addr| upstream_mappable(*addr)),
+            );
+        }
         response.metadata.recursion_desired = req.metadata.recursion_desired;
         response.metadata.authoritative = true;
         Ok(response)
@@ -645,8 +674,8 @@ impl DnsResolver {
         v4.and(v6)
     }
 
-    /// Retains FakeIP leases when the DNS configuration is replaced.
-    pub fn inherit_fakeip_leases(&self, previous: &Self) {
+    /// Retains learned addresses and FakeIP leases when the DNS configuration is replaced.
+    pub fn inherit_address_mappings(&self, previous: &Self) {
         for (current, old) in [
             (&self.config.fakeip_v4, &previous.config.fakeip_v4),
             (&self.config.fakeip_v6, &previous.config.fakeip_v6),
@@ -655,6 +684,47 @@ impl DnsResolver {
                 current.inherit_leases(old);
             }
         }
+        if let (Some(mapping), Some(previous)) = (&self.reverse_mapping, &previous.reverse_mapping)
+        {
+            let snapshot = previous.lock().expect("DNS mapping lock").clone();
+            *mapping.lock().expect("DNS mapping lock") = snapshot;
+        }
+    }
+
+    fn remember_host(&self, domain: &str, ips: impl Iterator<Item = IpAddr>) {
+        if let Some(mapping) = &self.reverse_mapping {
+            let mut mapping = mapping.lock().expect("DNS mapping lock");
+            for ip in ips {
+                mapping.put(ip.to_canonical(), domain.to_owned());
+            }
+        }
+    }
+
+    /// Finds the last domain learned for an IP, preferring FakeIP leases over raw answers.
+    #[must_use]
+    pub fn mapped_host(&self, ip: IpAddr) -> Option<String> {
+        let ip = ip.to_canonical();
+        self.lookup_fakeip_host(ip).or_else(|| {
+            self.reverse_mapping
+                .as_ref()?
+                .lock()
+                .expect("DNS mapping lock")
+                .get(&ip)
+                .cloned()
+        })
+    }
+
+    /// Finds a configured Hosts address or alias for routing a learned domain.
+    #[must_use]
+    pub fn host_override(&self, host: &str) -> Option<HostValue> {
+        self.dns_hosts(
+            &host.trim_end_matches('.').to_ascii_lowercase(),
+            RecordType::A,
+        )
+        .ok()
+        .flatten()?
+        .into_iter()
+        .next()
     }
 
     /// Returns the active persistent allocation range for IPv4 and IPv6, respectively.
@@ -726,6 +796,17 @@ impl DnsResolver {
             Err(last_err)
         }
     }
+}
+
+fn upstream_mappable(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && match ip {
+            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+        }
 }
 
 async fn resolve_bootstrap_addr(

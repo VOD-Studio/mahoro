@@ -590,7 +590,7 @@ impl Executor {
             live.running
                 .tunnel
                 .resolver()
-                .inherit_fakeip_leases(self.live.borrow().running.tunnel.resolver());
+                .inherit_address_mappings(self.live.borrow().running.tunnel.resolver());
             self.cache
                 .set_fakeip_ranges(live.running.tunnel.resolver().persistent_fakeip_ranges());
         } else {

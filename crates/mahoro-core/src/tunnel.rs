@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, TunnelMode};
 use mahoro_common::metadata::{Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpFilter, FakeIpFilterMode, FakeIpPool};
-use mahoro_dns::hosts::HostsTable;
+use mahoro_dns::hosts::{HostValue, HostsTable};
 use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, NameServer, ResolverConfig};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::sniffer::sniff_tcp;
@@ -726,16 +726,11 @@ impl Tunnel {
 
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
     pub async fn match_proxy(&self, metadata: &mut Metadata) -> MatchOutcome {
-        // FakeIP reverse lookup so domain rules match FakeIP traffic transparently.
-        if let Some(dst_ip) = metadata.dst_ip
-            && self.resolver.is_fakeip(dst_ip)
-            && let Some(host) = self.resolver.lookup_fakeip_host(dst_ip)
-        {
-            metadata.host = host;
-            metadata.dns_mode = DnsMode::FakeIp;
-            metadata.dst_ip = None;
-        }
+        Self::apply_dns_mapping(&self.resolver, metadata);
+        self.match_proxy_for_destination(metadata).await
+    }
 
+    async fn match_proxy_for_destination(&self, metadata: &mut Metadata) -> MatchOutcome {
         let direct = self
             .get_proxy("DIRECT")
             .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
@@ -803,6 +798,26 @@ impl Tunnel {
         }
     }
 
+    pub(crate) fn apply_dns_mapping(resolver: &DnsResolver, metadata: &mut Metadata) {
+        if metadata.host.is_empty()
+            && let Some(dst_ip) = metadata.dst_ip
+            && let Some(host) = resolver.mapped_host(dst_ip)
+        {
+            metadata.host = host;
+            if resolver.is_fakeip(dst_ip) {
+                metadata.dns_mode = DnsMode::FakeIp;
+                metadata.dst_ip = None;
+            } else {
+                metadata.dns_mode = DnsMode::Mapping;
+                match resolver.host_override(&metadata.host) {
+                    Some(HostValue::Ip(ip)) => metadata.dst_ip = Some(ip.to_canonical()),
+                    Some(HostValue::Domain(host)) => metadata.host = host,
+                    None => {}
+                }
+            }
+        }
+    }
+
     fn evaluate_rule(
         &self,
         rule: &RuleRef,
@@ -843,6 +858,7 @@ impl Tunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        Self::apply_dns_mapping(&self.resolver, &mut metadata);
         // Optional SNI sniffing when host is missing and sniffer is enabled.
         let mut sniffed_prefix = Vec::new();
         if self.sniffer_enabled.load(Ordering::Acquire) && metadata.host.is_empty() {
@@ -860,9 +876,22 @@ impl Tunnel {
             }
         }
 
-        let matched = self.match_proxy(&mut metadata).await;
+        let matched = self.match_proxy_for_destination(&mut metadata).await;
         let ctx = self.dial_context();
-        let dial = matched.adapter.dial_tracked(&metadata, &ctx).await?;
+        let hosts_target = if metadata.dns_mode == DnsMode::Mapping
+            && let Some(HostValue::Ip(ip)) = self.resolver.host_override(&metadata.host)
+            && !self.resolver.is_fakeip(ip)
+        {
+            metadata.dns_mode = DnsMode::Hosts;
+            metadata.dst_ip = Some(ip.to_canonical());
+            Some(metadata.pure())
+        } else {
+            None
+        };
+        let dial = matched
+            .adapter
+            .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
+            .await?;
         let mut outbound = dial.stream;
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();

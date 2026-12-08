@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **46 / 187**。DNS 的 LRU 和 ARC 应答缓存均已通过 mihomo 实机对照。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **46 / 187**。DNS 的 LRU、ARC 应答缓存和 `redir-host` 反查选路均已通过 mihomo 实机对照。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -8,6 +8,7 @@
 - [实机对照](app-cases/dns-listener-parity.py) 覆盖 Hosts 本地地址及域名别名、NXDOMAIN、UDP 截断、EDNS、同一 TCP 连接的连续查询、IPv4/IPv6 FakeIP 和自定义 TTL。
 - `dns.listen`、`/dns/query` 和内部域名解析共享完整的上游应答缓存。[实机对照](app-cases/dns-cache-parity.py) 验证 `cache-max-size`、LRU 淘汰、TTL 递减、NXDOMAIN、ACME TXT 绕过缓存、并发查询合并、过期应答后台刷新和控制面清空。缓存命中时按本次请求生成 EDNS 应答。
 - `cache-algorithm: arc` 按近期访问与重复访问动态调整缓存分配。实机对照核对了 41 步访问序列、清空缓存和过期应答后台刷新。
+- [反查选路实机对照](app-cases/redir-host-parity.py) 验证 DNS 答复中的 IPv4/IPv6 地址参与后续 TCP/UDP 域名规则匹配。控制面查询与上游返回的回环地址保持参考行为。配置重载和清空应答缓存时保留反查映射，Hosts 覆盖可将报文送到实际目标并恢复原始 UDP 回包地址。
 - [FakeIP 重载实机对照](app-cases/fakeip-udp-parity.py) 验证同网段重载保留 IPv4/IPv6 租约和分配位置。切换网段后，已经查询过的域名保留原租约，新域名从新网段分配。新建和已建立的 UDP 会话均可继续使用已有租约，存量会话也可使用重载后首次分配的目标。
 - `profile.store-fake-ip: true` 将 IPv4/IPv6 租约的双向记录和分配位置在同一事务中写入 `mahoro-cache.redb`。实机验证重启后的反查转发、关闭存储时使用内存池、并发分配、网段更换、地址回绕及清空后重启。切换配置时，缓存拒绝旧网段的迟到写入。
 
@@ -101,7 +102,7 @@ python3 rust/app-cases/controller-parity.py
 
 ## 后续兼容范围
 
-- 下一步接入 `redir-host` 反查选路。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
+- 下一步继续迁移 DNS 上游策略与回退。VMess 仍需支持旧版 `alterId`、`global-padding` 和 `authenticated-length`。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，Shadowsocks 插件、REALITY、gRPC、HTTP/2 和 XHTTP 的实际传输仍需接通。规则 provider 的 bundle 文件源、DNS 规则集接线和 MRS 压缩字节对齐仍待完成。
 - 升级、应用重启、外部 DoH 和 Geo 数据更新路由，以及透明代理和其他入站类型仍待迁移。日志流当前覆盖 Rust 守护进程发出的配置事件与存储错误。
 - Windows named pipe、控制面 TLS 客户端认证与服务端 ECH、SIGHUP 重绑控制面监听器仍待实现。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

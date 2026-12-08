@@ -80,14 +80,17 @@ impl Tunnel {
             _ => {
                 let addr = target.to_socket_addr().expect("IP target");
                 let ip = addr.ip().to_canonical();
-                if resolver.is_fakeip(ip) {
-                    let host = resolver
-                        .lookup_fakeip_host(ip)
-                        .ok_or_else(|| io::Error::other("missing UDP FakeIP mapping"))?;
-                    Self::udp_destination(resolver, &host, None, addr.port()).await
-                } else {
-                    Ok(SocketAddr::new(ip, addr.port()))
+                if resolver.is_unleased_fakeip(ip) {
+                    return Err(io::Error::other("missing UDP FakeIP mapping"));
                 }
+                let mut metadata = Metadata {
+                    dst_ip: Some(ip),
+                    dst_port: addr.port(),
+                    ..Default::default()
+                };
+                Self::apply_dns_mapping(resolver, &mut metadata);
+                Self::udp_destination(resolver, &metadata.host, metadata.dst_ip, metadata.dst_port)
+                    .await
             }
         }
     }
@@ -121,7 +124,7 @@ impl Tunnel {
             .await?;
             let outbound = matched
                 .adapter
-                .dial_datagram(&metadata, destination, &ctx)
+                .dial_datagram(&metadata.pure(), destination, &ctx)
                 .await?;
             Ok::<_, io::Error>((destination, outbound))
         })
