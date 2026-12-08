@@ -254,9 +254,11 @@ impl Tunnel {
             nameservers,
             default_nameservers,
             hosts,
+            use_hosts: raw.dns.use_hosts,
             fakeip_v4,
             fakeip_v6,
             fakeip_filter,
+            fakeip_ttl: raw.dns.fake_ip_ttl,
             ..Default::default()
         };
         for (pattern, servers) in &raw.dns.nameserver_policy {

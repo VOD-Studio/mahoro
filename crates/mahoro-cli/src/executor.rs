@@ -9,6 +9,7 @@ use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
+use mahoro_dns::server;
 use mahoro_inbound::http::handle_http_conn;
 use mahoro_inbound::mixed::handle_mixed_conn;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_conn};
@@ -182,6 +183,10 @@ enum BoundListener {
 
 impl BoundListener {
     fn bind(key: ListenerKey) -> io::Result<Self> {
+        Self::bind_with_mark(key, 0)
+    }
+
+    fn bind_with_mark(key: ListenerKey, mark: i32) -> io::Result<Self> {
         let address = key.address;
         let (kind, protocol) = match key.transport {
             ListenerTransport::Tcp => (Type::STREAM, Protocol::TCP),
@@ -195,6 +200,12 @@ impl BoundListener {
         if address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) {
             socket.set_only_v6(false)?;
         }
+        #[cfg(target_os = "linux")]
+        if mark != 0 {
+            socket.set_mark(mark as u32)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = mark;
         socket.bind(&address.into())?;
         socket.set_nonblocking(true)?;
         match key.transport {
@@ -292,11 +303,102 @@ fn listener_task(
 
 type ListenerTasks = BTreeMap<ListenerKey, JoinHandle<()>>;
 
+#[derive(Default)]
+struct DnsListeners {
+    address: Option<SocketAddr>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl DnsListeners {
+    async fn update(&mut self, live: watch::Receiver<Arc<Live>>) {
+        let config = live.borrow().running.raw.clone();
+        let address = if config.dns.enable && !config.dns.listen.is_empty() {
+            match dns_listen_address(&config.dns.listen).await {
+                Ok(address) => address,
+                Err(error) => {
+                    eprintln!("DNS listener {}: {error}", config.dns.listen);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if self.address == address {
+            return;
+        }
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        self.address = address;
+        let Some(address) = address else {
+            return;
+        };
+        for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+            let key = ListenerKey { address, transport };
+            let listener = match BoundListener::bind_with_mark(key, config.dns.listen_routing_mark)
+            {
+                Ok(listener) => listener,
+                Err(error) => {
+                    eprintln!("DNS listener {key}: {error}");
+                    continue;
+                }
+            };
+            let live = live.clone();
+            self.tasks.push(tokio::spawn(async move {
+                let resolver = move || live.borrow().running.tunnel.resolver().clone();
+                let result = match listener {
+                    BoundListener::Tcp(listener) => server::serve_tcp(listener, resolver).await,
+                    BoundListener::Udp(socket) => server::serve_udp(socket, resolver).await,
+                };
+                if let Err(error) = result {
+                    eprintln!("DNS listener {key}: {error}");
+                }
+            }));
+        }
+    }
+}
+
+impl Drop for DnsListeners {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn dns_listen_address(address: &str) -> io::Result<Option<SocketAddr>> {
+    let wildcard;
+    let address = if address.starts_with(':') {
+        wildcard = format!("[::]{address}");
+        wildcard.as_str()
+    } else {
+        address
+    };
+    let Some((_, port)) = address.rsplit_once(':') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing DNS port",
+        ));
+    };
+    if matches!(port, "" | "0") {
+        return Ok(None);
+    }
+    let address = tokio::net::lookup_host(address)
+        .await?
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no DNS listener address")
+        })?;
+    Ok((address.port() != 0).then_some(address))
+}
+
 #[derive(Clone)]
 pub struct Executor {
     live: watch::Sender<Arc<Live>>,
     listeners: Arc<Mutex<ListenerTasks>>,
     udp_sessions: SocksUdpSessions,
+    dns: Arc<Mutex<DnsListeners>>,
     source: Arc<ConfigSource>,
     home: Arc<PathBuf>,
     cache: Arc<CacheStore>,
@@ -326,11 +428,14 @@ impl Executor {
             .into_iter()
             .map(|(key, listener)| (key, listener.spawn(key, rx.clone(), &udp_sessions)))
             .collect();
+        let mut dns = DnsListeners::default();
+        dns.update(rx).await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         Ok(Self {
             live: sender,
             listeners: Arc::new(Mutex::new(listeners)),
             udp_sessions,
+            dns: Arc::new(Mutex::new(dns)),
             source: Arc::new(source),
             home: Arc::new(home),
             cache,
@@ -418,6 +523,7 @@ impl Executor {
         self.replace_listeners(&mut listeners, live, rebuild)
             .await?;
         if rebuild {
+            self.dns.lock().await.update(self.live.subscribe()).await;
             old.tunnel.stop_provider_updates();
         }
         Ok(())

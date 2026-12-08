@@ -3,3 +3,4 @@
 pub mod fakeip;
 pub mod hosts;
 pub mod resolver;
+pub mod server;

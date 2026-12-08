@@ -85,8 +85,8 @@ impl HostsTable {
     #[must_use]
     pub fn lookup(&self, host: &str) -> Option<Vec<HostValue>> {
         let normalized = host.trim_end_matches('.');
-        if let Some(values) = self.trie.search(normalized) {
-            return Some(values.clone());
+        if let Some(values) = self.lookup_configured(normalized) {
+            return Some(values);
         }
         if self.use_system_hosts
             && let Ok(mut cache) = self.system_hosts.lock()
@@ -97,6 +97,10 @@ impl HostsTable {
             }
         }
         None
+    }
+
+    pub(crate) fn lookup_configured(&self, host: &str) -> Option<Vec<HostValue>> {
+        self.trie.search(host).cloned()
     }
 
     /// Reverse-looks up hostnames associated with `ip` in the system hosts file.

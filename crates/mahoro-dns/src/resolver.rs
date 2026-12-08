@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
@@ -224,9 +224,11 @@ pub struct ResolverConfig {
     pub default_nameservers: Vec<NameServer>,
     pub policy: DomainTrie<Vec<NameServer>>,
     pub hosts: HostsTable,
+    pub use_hosts: bool,
     pub fakeip_v4: Option<Arc<FakeIpPool>>,
     pub fakeip_v6: Option<Arc<FakeIpPool>>,
     pub fakeip_filter: FakeIpFilter,
+    pub fakeip_ttl: u32,
     pub timeout: Duration,
     pub dial_options: DialOptions,
     pub tls_options: TlsClientOptions,
@@ -241,9 +243,11 @@ impl Default for ResolverConfig {
             default_nameservers: Vec::new(),
             policy: DomainTrie::new(),
             hosts: HostsTable::default(),
+            use_hosts: true,
             fakeip_v4: None,
             fakeip_v6: None,
             fakeip_filter: FakeIpFilter::default(),
+            fakeip_ttl: 1,
             timeout: DEFAULT_DNS_TIMEOUT,
             dial_options: DialOptions::default(),
             tls_options: TlsClientOptions::default(),
@@ -367,7 +371,7 @@ impl DnsResolver {
             if !ips.is_empty() {
                 return Ok(ResolveResult {
                     ips,
-                    ttl: 1,
+                    ttl: self.config.fakeip_ttl,
                     from_fakeip: true,
                     from_cache: false,
                 });
@@ -432,33 +436,128 @@ impl DnsResolver {
         })
     }
 
-    /// Exchanges a raw DNS wire query message and returns a wire response message
-    /// (used by `dns.listen` UDP/TCP server and `/dns/query` API).
+    /// Serves a DNS query with the configured Hosts and FakeIP overlays.
     pub async fn exchange(&self, req: &Message) -> Result<Message, DnsError> {
         let Some(question) = req.queries.first() else {
             return Err(DnsError::Proto("empty DNS query".to_string()));
         };
-        let qname = question.name().to_utf8();
+        let domain = question.name().to_utf8();
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
         let qtype = question.query_type();
+        let is_in = question.query_class() == DNSClass::IN;
 
-        // Handle A / AAAA locally via hosts / FakeIP / cache when possible.
-        if matches!(qtype, RecordType::A | RecordType::AAAA)
-            && let Ok(res) = self.resolve_ip(&qname).await
+        if self.config.use_hosts
+            && is_in
+            && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+            && let Some(hosts) = self.dns_hosts(&domain, qtype)?
         {
-            let filtered: Vec<IpAddr> = res
-                .ips
-                .into_iter()
-                .filter(|ip| {
-                    (qtype == RecordType::A && ip.is_ipv4())
-                        || (qtype == RecordType::AAAA && ip.is_ipv6())
+            let ips: Vec<_> = hosts
+                .iter()
+                .filter_map(|host| match host {
+                    HostValue::Ip(ip)
+                        if matches!(
+                            (qtype, ip),
+                            (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                        ) =>
+                    {
+                        Some(*ip)
+                    }
+                    _ => None,
                 })
                 .collect();
-            if !filtered.is_empty() {
-                return Ok(build_ip_response(req, question, &filtered, res.ttl));
+            if !ips.is_empty() {
+                return Ok(build_ip_response(req, question, &ips, 10));
+            }
+            if let Some(target) = hosts.into_iter().find_map(|host| match host {
+                HostValue::Domain(target) => Some(target),
+                _ => None,
+            }) {
+                let target = Name::from_utf8(format!("{}.", target.trim_end_matches('.')))
+                    .map_err(|error| DnsError::InvalidDomain(error.to_string()))?;
+                let mut response = if qtype == RecordType::CNAME {
+                    build_ip_response(req, question, &[], 0)
+                } else {
+                    let mut aliased = req.clone();
+                    aliased.queries[0].set_name(target.clone());
+                    self.exchange_without_hosts(&aliased, &aliased.queries[0])
+                        .await?
+                };
+                response.queries.clone_from(&req.queries);
+                response.answers.insert(
+                    0,
+                    Record::from_rdata(question.name().clone(), 10, RData::CNAME(CNAME(target))),
+                );
+                return Ok(response);
+            }
+            if matches!(qtype, RecordType::A | RecordType::AAAA) {
+                return Ok(build_ip_response(req, question, &[], 0));
             }
         }
 
-        self.exchange_upstream(req).await
+        self.exchange_without_hosts(req, question).await
+    }
+
+    fn dns_hosts(&self, host: &str, qtype: RecordType) -> Result<Option<Vec<HostValue>>, DnsError> {
+        let Some(mut hosts) = self.config.hosts.lookup(host) else {
+            return Ok(None);
+        };
+        if qtype != RecordType::CNAME {
+            for _ in 0..MAX_ALIAS_DEPTH {
+                let [HostValue::Domain(target)] = hosts.as_slice() else {
+                    return Ok(Some(hosts));
+                };
+                let Some(next) = self.config.hosts.lookup_configured(target) else {
+                    return Ok(Some(hosts));
+                };
+                hosts = next;
+            }
+            return Err(DnsError::ResolveFailed("DNS hosts alias loop".to_owned()));
+        }
+        Ok(Some(hosts))
+    }
+
+    async fn exchange_without_hosts(
+        &self,
+        req: &Message,
+        question: &Query,
+    ) -> Result<Message, DnsError> {
+        let domain = question.name().to_utf8();
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let qtype = question.query_type();
+        let ipv6 = self.ipv6.load(Ordering::Relaxed);
+        if question.query_class() == DNSClass::IN
+            && self.config.mode == DnsMode::FakeIp
+            && !self.config.fakeip_filter.should_skip(&domain)
+        {
+            let pool = match qtype {
+                RecordType::A => self.config.fakeip_v4.as_ref(),
+                RecordType::AAAA if ipv6 => self.config.fakeip_v6.as_ref(),
+                RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
+                    return Ok(build_ip_response(req, question, &[], 0));
+                }
+                _ => return self.exchange_for_service(req).await,
+            };
+            let ips: Vec<_> = pool.map(|pool| pool.lookup(&domain)).into_iter().collect();
+            return Ok(build_ip_response(
+                req,
+                question,
+                &ips,
+                self.config.fakeip_ttl,
+            ));
+        }
+        if qtype == RecordType::AAAA && !ipv6 {
+            return Ok(build_ip_response(req, question, &[], 0));
+        }
+        self.exchange_for_service(req).await
+    }
+
+    async fn exchange_for_service(&self, req: &Message) -> Result<Message, DnsError> {
+        let mut response = self.exchange_upstream(req).await?;
+        response.metadata.id = req.metadata.id;
+        response.metadata.recursion_desired = req.metadata.recursion_desired;
+        response.metadata.authoritative = true;
+        response.queries.clone_from(&req.queries);
+        Ok(response)
     }
 
     /// Forwards a DNS control-plane query to the configured resolver, bypassing FakeIP.
@@ -587,7 +686,12 @@ impl DnsResolver {
         let mut last_err = DnsError::NoNameServers;
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok(Ok(msg)) if msg.metadata.response_code == ResponseCode::NoError => {
+                Ok(Ok(msg))
+                    if !matches!(
+                        msg.metadata.response_code,
+                        ResponseCode::ServFail | ResponseCode::Refused
+                    ) =>
+                {
                     set.abort_all();
                     return Ok(msg);
                 }
@@ -913,6 +1017,7 @@ fn build_query_message(domain: &str, record_type: RecordType) -> Result<Message,
 fn build_ip_response(req: &Message, question: &Query, ips: &[IpAddr], ttl: u32) -> Message {
     let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
     resp.metadata.message_type = MessageType::Response;
+    resp.metadata.authoritative = true;
     resp.metadata.recursion_desired = req.metadata.recursion_desired;
     resp.metadata.recursion_available = true;
     resp.metadata.response_code = ResponseCode::NoError;

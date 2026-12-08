@@ -40,6 +40,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 mahoro-api = { path = "../mahoro-api" }
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
+mahoro-dns.workspace = true
 mahoro-inbound = { path = "../mahoro-inbound" }
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
