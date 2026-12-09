@@ -20,6 +20,7 @@ pub mod snell;
 pub mod socks4;
 pub mod socks5;
 mod stream_limits;
+pub mod tlsmirror;
 pub mod trojan;
 pub mod uot;
 pub mod v2ray_mux;

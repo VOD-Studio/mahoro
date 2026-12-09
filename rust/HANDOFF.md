@@ -74,6 +74,7 @@
 - Mekya 客户端传输已接通 mKCP。分包使用两字节大端长度，单个会话使用稳定的 `X-Session-ID`，按轮询间隔和首包后的写入延迟聚合请求，并按配置上限拆分请求。Rust 客户端与参考 Go 服务端在 HTTP/1.1 和 h2c 上均通过 128 KiB 双向同时传输，共 **2/2**。单个数据报无法装入请求时，Rust 结束该会话。[Go 互通对端](app-cases/fixtures/mekya-client-probe.go)
 - VMess 出站支持 `network: mekya` 和 `mekya-opts`。对照固定版本的 Go 命名入站，参考 mihomo、独立 Mahoro 和 Front Door 共通过 **12/12** 组实机用例，覆盖 h2c、TLS 协商的 HTTP/2 和 HTTP/1.1、证书固定、TCP 与三种 UDP 模式。通过 SOCKS5 `dialer-proxy` 实测两个 HTTP/2 连接服务同一出站的并发会话。各客户端通过 8 项配置校验，Front Door 实机回退日志为空。参考 Go 的 HTTP/1.1 首轮出现一次连接重置，重跑通过。[VMess Mekya 出站实机对照](app-cases/vmess-mekya-outbound-parity.py)
 - 命名 `vmess` 入站通过 `mekya-config` 启用。参考 mihomo、独立 Mahoro 和 Front Door 共通过 **20/20** 组实机对照，覆盖 h2c、TLS HTTP/2 和 HTTP/1.1、TCP 与三种 UDP 模式、并发会话及 SOCKS5 链路。核对错误响应体、缺省会话 ID、TLS 默认选择 HTTP/2、拒绝与 mKCP 或 WebSocket/gRPC 同时启用，以及同端口重载后清理旧 TCP 连接和拒绝旧凭据。原生会话表在收到后续请求时回收闲置超过 240 秒且已无活跃流的条目。Front Door 实机回退日志为空。[VMess Mekya 实机对照](app-cases/vmess-mekya-outbound-parity.py)
+- TLSMirror 已迁移主密钥生成与解码、TLS 记录读写、双向 AEAD、显式 nonce、填充及序列水印。通过 **168/168** 项固定版本 Go 对照，覆盖水印启用时机、认证失败后重用当前读取序号、坏填充、截断记录与握手字段解析。原生测试验证取消读取后保留已读字节及 16 KiB 记录上限。真实 TLS 承载握手、连接注册及代理入出站仍待迁移。[Go 线格式生成器](app-cases/fixtures/tlsmirror-wire-probe.go) · [参考向量](app-cases/fixtures/tlsmirror-wire-vectors.txt)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -371,6 +372,7 @@ python3 rust/app-cases/vmess-shadowtls-parity.py --front-door rust/app/target/de
 MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchanges_with_the_pinned_go_transport -- --ignored --nocapture
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mekya-go-peer ../../rust/app-cases/fixtures/mekya-client-probe.go)
 MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_mekya_client_exchanges_with_the_pinned_go_listener -- --ignored --nocapture
+cargo test -p mahoro-transport tlsmirror
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo
@@ -405,6 +407,30 @@ python3 rust/app-cases/shadowsocks-stream-parity.py --front-door rust/app/target
 python3 rust/app-cases/shadowsocks-stream-parity.py --embedded-aead --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-global-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mihomo
+```
+
+### TLSMirror Go 线格式复验
+
+```bash
+(
+  set -euo pipefail
+  tlsmirror_overlay=$(mktemp)
+  tlsmirror_output=$(mktemp)
+  trap 'rm -f "$tlsmirror_overlay" "$tlsmirror_output"' EXIT
+  python3 - "$tlsmirror_overlay" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path.cwd()
+fixture = root / "rust/app-cases/fixtures/tlsmirror-wire-probe.go"
+virtual = root / "reference/mihomo/transport/tlsmirror/mahoro_wire_probe_test.go"
+Path(sys.argv[1]).write_text(json.dumps({"Replace": {str(virtual): str(fixture)}}))
+PY
+  (cd reference/mihomo && go test -mod=readonly -overlay="$tlsmirror_overlay" \
+    ./transport/tlsmirror -run '^TestTLSMirrorWireProbe$' -count=1 -v) > "$tlsmirror_output"
+  sed -n 's/^TLSMIRROR|//p' "$tlsmirror_output" | cmp - rust/app-cases/fixtures/tlsmirror-wire-vectors.txt
+)
 ```
 
 ## 后续兼容范围
