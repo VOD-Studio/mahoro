@@ -100,7 +100,7 @@ def check_events(events, h2, background, application_ready):
         assert application_ready >= seen[body]["Nanoseconds"], seen[body]
 
 
-def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False):
+def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False, client_fingerprint=""):
     ctl, mixed, remote_ctl, remote_mixed, port = free_ports(5)
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-traffic-") as home, ExitStack() as stack:
         fallback = Path(home, "fallback.log")
@@ -112,6 +112,8 @@ def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False)
             "tlsmirror-config": {"primary-key": fixture["KEY"], "dest": address, "proxy": "DIRECT"},
         }
         node = fixture["node"]("Traffic", port) | {"fingerprint": fingerprint}
+        if client_fingerprint:
+            node["client-fingerprint"] = client_fingerprint
         if h2:
             node["alpn"] = ["h2"]
         node["tlsmirror-opts"]["embedded-traffic-generator"] = {"steps": steps(background)}
@@ -162,6 +164,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--client-fingerprint", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-traffic-peer-") as home, ExitStack() as stack:
@@ -175,7 +178,8 @@ def main():
             if binary:
                 client = str(Path(binary).resolve())
                 for h2, background in ((False, False), (True, False), (True, True)):
-                    exercise(client, original, peer, tcp, datagram, h2=h2, background=background)
+                    exercise(client, original, peer, tcp, datagram, h2=h2, background=background,
+                             client_fingerprint=args.client_fingerprint)
 
 
 if __name__ == "__main__":

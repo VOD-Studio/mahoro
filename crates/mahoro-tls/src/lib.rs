@@ -4,6 +4,8 @@
 pub mod ca;
 pub mod client;
 mod client_hello;
+pub mod fingerprint;
+mod shaped_stream;
 mod tls12_sequence;
 pub use rustls_shaped as shaped;
 pub mod ech;

@@ -5,6 +5,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_tls::fingerprint;
 use tokio::io::{
     self as asynchronous, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
     BufReader, DuplexStream, ReadBuf, ReadHalf, WriteHalf,
@@ -145,16 +146,9 @@ pub async fn dial_with_traffic<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let tls = if config.explicit_nonce_cipher_suites.is_empty() {
-        TlsClient::new(tls_options)
-    } else {
-        TlsClient::new_with_tls12_sequence_nonces(tls_options)
-    }
-    .map_err(|error| {
-        io::Error::other(format!("tlsmirror: invalid carrier configuration: {error}"))
-    })?;
+    let sequence_nonces = !config.explicit_nonce_cipher_suites.is_empty();
     let (cover, client_side) = asynchronous::duplex(PIPE_CAPACITY);
-    let mut stream = start(
+    let stream = start(
         client_side,
         carrier,
         Direction::ClientToServer,
@@ -162,14 +156,45 @@ where
         None,
         None,
     );
-    let mut cover = tls.connect(cover, server_name).await.map_err(|error| {
-        io::Error::other(format!("tlsmirror: carrier handshake failed: {error}"))
+    let handshake_error =
+        |error| io::Error::other(format!("tlsmirror: carrier handshake failed: {error}"));
+    if tls_options
+        .client_fingerprint
+        .as_deref()
+        .is_some_and(fingerprint::supported)
+    {
+        let cover = fingerprint::connect(cover, tls_options, server_name, sequence_nonces)
+            .await
+            .map_err(handshake_error)?;
+        let protocol = cover.alpn_protocol().map(<[u8]>::to_vec);
+        return attach_cover(stream, cover, protocol, traffic).await;
+    }
+    let tls = if sequence_nonces {
+        TlsClient::new_with_tls12_sequence_nonces(tls_options)
+    } else {
+        TlsClient::new(tls_options)
+    }
+    .map_err(|error| {
+        io::Error::other(format!("tlsmirror: invalid carrier configuration: {error}"))
     })?;
+    let cover = tls
+        .connect(cover, server_name)
+        .await
+        .map_err(handshake_error)?;
+    let protocol = cover.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    attach_cover(stream, cover, protocol, traffic).await
+}
+
+async fn attach_cover(
+    mut stream: MirrorStream,
+    mut cover: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    protocol: Option<Vec<u8>>,
+    traffic: Option<Arc<TrafficGenerator>>,
+) -> io::Result<MirrorStream> {
     if let Some(traffic) = traffic {
         let waits = traffic.waits_for_ready();
         let (ready, readiness) = oneshot::channel();
         stream.cover = Some(tokio::spawn(async move {
-            let protocol = cover.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
             traffic.drive(cover, protocol.as_deref(), ready).await;
         }));
         if waits && readiness.await.is_err() {

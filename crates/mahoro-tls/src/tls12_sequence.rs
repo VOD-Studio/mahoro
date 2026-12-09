@@ -1,41 +1,5 @@
 use std::sync::Arc;
 
-use rustls::crypto::cipher::{
-    AeadKey, KeyBlockShape, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm,
-    UnsupportedOperationError,
-};
-use rustls::crypto::{CryptoProvider, ring::cipher_suite};
-use rustls::{CipherSuiteCommon, ConnectionTrafficSecrets, SupportedCipherSuite, Tls12CipherSuite};
-
-use crate::ca::default_crypto_provider;
-
-struct SequentialNonce(&'static dyn Tls12AeadAlgorithm);
-
-impl Tls12AeadAlgorithm for SequentialNonce {
-    fn encrypter(&self, key: AeadKey, iv: &[u8], _extra: &[u8]) -> Box<dyn MessageEncrypter> {
-        // Ring XORs this suffix with the record sequence. A zero suffix puts
-        // the sequence itself on the wire, as expected by the Go TLS carrier.
-        self.0.encrypter(key, iv, &[0; 8])
-    }
-
-    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
-        self.0.decrypter(key, iv)
-    }
-
-    fn key_block_shape(&self) -> KeyBlockShape {
-        self.0.key_block_shape()
-    }
-
-    fn extract_keys(
-        &self,
-        key: AeadKey,
-        iv: &[u8],
-        _extra: &[u8],
-    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
-        self.0.extract_keys(key, iv, &[0; 8])
-    }
-}
-
 macro_rules! sequential_suites {
     ($($name:ident),+ $(,)?) => {
         $(static $name: Tls12CipherSuite = {
@@ -62,22 +26,84 @@ macro_rules! sequential_suites {
     };
 }
 
-sequential_suites!(
-    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-    TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-);
+macro_rules! sequence_nonces {
+    ($backend:ident) => {
+        use std::sync::Arc;
 
-pub(crate) fn provider() -> Arc<CryptoProvider> {
-    let mut provider = default_crypto_provider();
-    for suite in &mut Arc::make_mut(&mut provider).cipher_suites {
-        if let Some(replacement) = SUITES
-            .iter()
-            .find(|entry| entry.common.suite == suite.suite())
-        {
-            *suite = SupportedCipherSuite::Tls12(replacement);
+        use $backend::crypto::cipher::{
+            AeadKey, KeyBlockShape, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm,
+            UnsupportedOperationError,
+        };
+        use $backend::crypto::{CryptoProvider, ring::cipher_suite};
+        use $backend::{
+            CipherSuiteCommon, ConnectionTrafficSecrets, SupportedCipherSuite, Tls12CipherSuite,
+        };
+
+        struct SequentialNonce(&'static dyn Tls12AeadAlgorithm);
+
+        impl Tls12AeadAlgorithm for SequentialNonce {
+            fn encrypter(
+                &self,
+                key: AeadKey,
+                iv: &[u8],
+                _extra: &[u8],
+            ) -> Box<dyn MessageEncrypter> {
+                // Ring XORs this suffix with the record sequence. A zero suffix puts
+                // the sequence itself on the wire, as expected by the Go TLS carrier.
+                self.0.encrypter(key, iv, &[0; 8])
+            }
+
+            fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+                self.0.decrypter(key, iv)
+            }
+
+            fn key_block_shape(&self) -> KeyBlockShape {
+                self.0.key_block_shape()
+            }
+
+            fn extract_keys(
+                &self,
+                key: AeadKey,
+                iv: &[u8],
+                _extra: &[u8],
+            ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+                self.0.extract_keys(key, iv, &[0; 8])
+            }
         }
-    }
-    provider
+
+        sequential_suites!(
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        );
+
+        pub(super) fn apply(mut provider: Arc<CryptoProvider>) -> Arc<CryptoProvider> {
+            for suite in &mut Arc::make_mut(&mut provider).cipher_suites {
+                if let Some(replacement) = SUITES
+                    .iter()
+                    .find(|entry| entry.common.suite == suite.suite())
+                {
+                    *suite = SupportedCipherSuite::Tls12(replacement);
+                }
+            }
+            provider
+        }
+    };
+}
+
+mod upstream {
+    sequence_nonces!(rustls);
+}
+
+mod shaped {
+    sequence_nonces!(rustls_shaped);
+}
+
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    upstream::apply(crate::ca::default_crypto_provider())
+}
+
+pub(crate) fn shaped_provider() -> Arc<rustls_shaped::crypto::CryptoProvider> {
+    shaped::apply(Arc::new(rustls_shaped::crypto::ring::default_provider()))
 }

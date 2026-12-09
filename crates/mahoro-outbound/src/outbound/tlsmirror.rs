@@ -71,7 +71,12 @@ impl Client {
                 "tlsmirror: loopback protection refused dialing to self",
             ));
         }
-        if self.browser_fingerprint {
+        if self.browser_fingerprint
+            && !options
+                .client_fingerprint
+                .as_deref()
+                .is_some_and(mahoro_tls::fingerprint::supported)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "TLSMirror client fingerprint is unavailable",

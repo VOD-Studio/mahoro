@@ -146,6 +146,8 @@ pub fn shaped_client_config(
         .iter()
         .map(|protocol| protocol.as_bytes().to_vec())
         .collect();
+    config.cert_decompressors.clear();
+    config.cert_compressors.clear();
     Ok(config)
 }
 
