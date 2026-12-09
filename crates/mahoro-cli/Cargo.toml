@@ -33,6 +33,7 @@ proto-sudoku = ["mahoro-outbound/proto-sudoku"]
 
 [dependencies]
 mahoro-tls.workspace = true
+mahoro-transport.workspace = true
 mahoro-core.workspace = true
 mahoro-outbound.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }

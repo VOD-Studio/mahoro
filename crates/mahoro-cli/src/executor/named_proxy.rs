@@ -27,9 +27,10 @@ use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
+use mahoro_transport::mkcp;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{BoundListener, ListenerTransport, Live, bind_endpoint, named_endpoint};
@@ -41,9 +42,14 @@ pub(super) struct ProxyListeners {
 
 struct ActiveProxyListener {
     config: Arc<NamedProxyConfig>,
-    tasks: HashMap<(u16, ListenerTransport), JoinHandle<()>>,
+    tasks: HashMap<(u16, ListenerTransport), ListenerTask>,
     tls: Option<tls::ProxyTls>,
     auth: Authentication,
+}
+
+struct ListenerTask {
+    task: JoinHandle<()>,
+    stop: Option<oneshot::Sender<()>>,
 }
 
 const GLOBAL_SS_NAME: &str = "DEFAULT-SHADOWSOCKS";
@@ -257,7 +263,7 @@ impl ProxyListeners {
             .iter()
             .map(|config| (&config.listener.name, config))
             .collect();
-        let retired: Vec<_> = self
+        let mut retired: Vec<_> = self
             .entries
             .extract_if(|name, active| {
                 desired
@@ -266,11 +272,15 @@ impl ProxyListeners {
             })
             .flat_map(|(_, active)| active.tasks.into_values())
             .collect();
-        for task in &retired {
-            task.abort();
+        for listener in &mut retired {
+            if let Some(stop) = listener.stop.take() {
+                let _ = stop.send(());
+            } else {
+                listener.task.abort();
+            }
         }
-        for task in retired {
-            let _ = task.await;
+        for listener in retired {
+            let _ = listener.task.await;
         }
 
         let options = live.borrow().running.raw.tcp_listen_options();
@@ -300,7 +310,9 @@ impl ProxyListeners {
                     })
                 }
             };
-            active.tasks.retain(|_, task| !task.is_finished());
+            active
+                .tasks
+                .retain(|_, listener| !listener.task.is_finished());
             let base = &active.config.listener;
             let auth = active.auth.clone();
             let transports: &'static [ListenerTransport] = match active.config.protocol {
@@ -308,6 +320,9 @@ impl ProxyListeners {
                 | NamedProxyProtocol::Mixed { udp: true }
                 | NamedProxyProtocol::Shadowsocks { udp: true, .. } => {
                     &[ListenerTransport::Tcp, ListenerTransport::Udp]
+                }
+                NamedProxyProtocol::Vmess { .. } if active.config.mkcp.is_some() => {
+                    &[ListenerTransport::Udp]
                 }
                 _ => &[ListenerTransport::Tcp],
             };
@@ -325,29 +340,51 @@ impl ProxyListeners {
                     continue;
                 }
                 let address = named_endpoint(&base.listen, port);
-                let listener =
-                    match bind_endpoint(&address, transport, base.routing_mark, options).await {
-                        Ok(listener) => listener,
-                        Err(error) => {
-                            eprintln!("Listener {} listen err: {error}", base.name);
-                            if matches!(auth, Authentication::Snell(_)) {
-                                bound.clear();
-                            }
-                            break;
+                let listener = match bind_endpoint(&address, transport, base.routing_mark, options)
+                    .await
+                {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        eprintln!("Listener {} listen err: {error}", base.name);
+                        if matches!(auth, Authentication::Snell(_)) || active.config.mkcp.is_some()
+                        {
+                            bound.clear();
                         }
-                    };
+                        break;
+                    }
+                };
                 bound.insert((port, transport), listener);
             }
             for ((port, transport), listener) in bound {
-                let task = match listener {
-                    BoundListener::Tcp(listener) => tokio::spawn(serve(
+                let mut stop = None;
+                let task = match (listener, &active.config.mkcp) {
+                    (BoundListener::Tcp(listener), _) => tokio::spawn(serve(
                         listener,
                         active.config.clone(),
                         auth.clone(),
                         live.clone(),
                         active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                     )),
-                    BoundListener::Udp(socket) => {
+                    (BoundListener::Udp(socket), Some(options)) => {
+                        let listener = match mkcp::Listener::bind(socket, options.clone()) {
+                            Ok(listener) => listener,
+                            Err(error) => {
+                                eprintln!("Listener {} listen err: {error}", base.name);
+                                continue;
+                            }
+                        };
+                        let (close, closing) = oneshot::channel();
+                        stop = Some(close);
+                        tokio::spawn(serve_mkcp(
+                            listener,
+                            active.config.clone(),
+                            auth.clone(),
+                            live.clone(),
+                            active.tls.as_ref().map(|tls| tls.acceptor.clone()),
+                            closing,
+                        ))
+                    }
+                    (BoundListener::Udp(socket), None) => {
                         let config = active.config.clone();
                         let udp_sessions = udp_sessions.clone();
                         let live = live.clone();
@@ -367,7 +404,9 @@ impl ProxyListeners {
                         })
                     }
                 };
-                active.tasks.insert((port, transport), task);
+                active
+                    .tasks
+                    .insert((port, transport), ListenerTask { task, stop });
             }
         }
     }
@@ -377,7 +416,7 @@ impl Drop for ProxyListeners {
     fn drop(&mut self) {
         for entry in self.entries.values() {
             for task in entry.tasks.values() {
-                task.abort();
+                task.task.abort();
             }
         }
     }
@@ -439,6 +478,17 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             "security modes are mutually exclusive: {}",
             configured.join(", ")
         ));
+    }
+    if config.mkcp.is_some() {
+        let tcp_only = config
+            .shadow_tls
+            .as_ref()
+            .map(|_| "ShadowTLS")
+            .or(config.restls.as_ref().map(|_| "Restls"))
+            .or(config.jls.as_ref().map(|_| "JLS"));
+        if let Some(name) = tcp_only {
+            return Err(format!("{name} only supports TCP transports"));
+        }
     }
     if let Some(restls) = &config.restls {
         return Ok(Some(tls::ProxyTls::restls(restls)));
@@ -515,7 +565,7 @@ async fn serve(
     tls: Option<tls::Acceptor>,
 ) {
     loop {
-        let (mut stream, peer, local) = next_connection(&listener, &config.listener.name).await;
+        let (stream, peer, local) = next_connection(&listener, &config.listener.name).await;
         let current = live.borrow().clone();
         if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
             continue;
@@ -529,79 +579,103 @@ async fn serve(
                 .brutal
                 .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
             let connection = ProxyConnection::new(peer, local, socket.as_ref());
-            match tls {
-                Some(tls::Acceptor::Restls(acceptor)) => {
-                    if let Ok(Some(stream)) = acceptor
-                        .accept(stream, current.running.tunnel.clone())
-                        .await
-                    {
-                        let _ =
-                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
-                    }
-                }
-                Some(tls::Acceptor::Jls(acceptor)) => {
-                    if let Ok(Some((stream, user))) = acceptor
-                        .accept(stream, current.running.tunnel.clone())
-                        .await
-                    {
-                        let _ =
-                            handle_proxy(stream, connection, &config, &auth, &current, &user).await;
-                    }
-                }
-                Some(tls::Acceptor::Rustls(tls_config)) => {
-                    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
-                    if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ =
-                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
-                    }
-                }
-                #[cfg(feature = "controller-ech")]
-                Some(tls::Acceptor::Ech(acceptor)) => {
-                    if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                        let _ =
-                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
-                    }
-                }
-                None => match &config.shadow_tls {
-                    Some(ShadowTls::V1(handshake)) => {
-                        if relay_shadow_tls_v1(
-                            &mut stream,
-                            handshake,
-                            current.running.tunnel.clone(),
-                        )
-                        .await
-                        .is_ok()
-                        {
-                            let _ = handle_proxy(stream, connection, &config, &auth, &current, "")
-                                .await;
-                        }
-                    }
-                    Some(ShadowTls::V2(options)) => {
-                        if let Ok(Some(stream)) =
-                            relay_shadow_tls_v2(stream, options, current.running.tunnel.clone())
-                                .await
-                        {
-                            let _ = handle_proxy(stream, connection, &config, &auth, &current, "")
-                                .await;
-                        }
-                    }
-                    Some(ShadowTls::V3(options)) => {
-                        if let Ok(Some((stream, user))) =
-                            relay_shadow_tls_v3(stream, options, current.running.tunnel.clone())
-                                .await
-                        {
-                            let _ =
-                                handle_proxy(stream, connection, &config, &auth, &current, user)
-                                    .await;
-                        }
-                    }
-                    None => {
-                        let _ =
-                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
-                    }
-                },
-            }
+            serve_connection(stream, connection, &config, &auth, &current, tls).await;
         });
+    }
+}
+
+async fn serve_mkcp(
+    mut listener: mkcp::Listener,
+    config: Arc<NamedProxyConfig>,
+    auth: Authentication,
+    live: watch::Receiver<Arc<Live>>,
+    tls: Option<tls::Acceptor>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            incoming = listener.accept() => {
+                let Ok(stream) = incoming else { break };
+                let current = live.borrow().clone();
+                let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
+                let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
+                connections.spawn(async move {
+                    serve_connection(stream, connection, &config, &auth, &current, tls).await;
+                });
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+    listener.shutdown().await;
+    connections.shutdown().await;
+}
+
+async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: IO,
+    connection: ProxyConnection,
+    config: &NamedProxyConfig,
+    auth: &Authentication,
+    current: &Live,
+    tls: Option<tls::Acceptor>,
+) {
+    match tls {
+        Some(tls::Acceptor::Restls(acceptor)) => {
+            if let Ok(Some(stream)) = acceptor
+                .accept(stream, current.running.tunnel.clone())
+                .await
+            {
+                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+            }
+        }
+        Some(tls::Acceptor::Jls(acceptor)) => {
+            if let Ok(Some((stream, user))) = acceptor
+                .accept(stream, current.running.tunnel.clone())
+                .await
+            {
+                let _ = handle_proxy(stream, connection, config, auth, current, &user).await;
+            }
+        }
+        Some(tls::Acceptor::Rustls(tls_config)) => {
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
+            if let Ok(stream) = acceptor.accept(stream).await {
+                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+            }
+        }
+        #[cfg(feature = "controller-ech")]
+        Some(tls::Acceptor::Ech(acceptor)) => {
+            if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
+                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+            }
+        }
+        None => match &config.shadow_tls {
+            Some(ShadowTls::V1(handshake)) => {
+                if relay_shadow_tls_v1(&mut stream, handshake, current.running.tunnel.clone())
+                    .await
+                    .is_ok()
+                {
+                    let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                }
+            }
+            Some(ShadowTls::V2(options)) => {
+                if let Ok(Some(stream)) =
+                    relay_shadow_tls_v2(stream, options, current.running.tunnel.clone()).await
+                {
+                    let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                }
+            }
+            Some(ShadowTls::V3(options)) => {
+                if let Ok(Some((stream, user))) =
+                    relay_shadow_tls_v3(stream, options, current.running.tunnel.clone()).await
+                {
+                    let _ = handle_proxy(stream, connection, config, auth, current, user).await;
+                }
+            }
+            None => {
+                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+            }
+        },
     }
 }
 

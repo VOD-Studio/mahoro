@@ -36,6 +36,7 @@ http = "1"
 httparse = "1"
 httpdate = "1"
 idna = "1"
+mahoro-common.workspace = true
 mahoro-net.workspace = true
 mahoro-tls.workspace = true
 md-5 = "0.11"

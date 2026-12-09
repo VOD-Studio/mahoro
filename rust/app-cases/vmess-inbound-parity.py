@@ -39,9 +39,11 @@ def inspect(control, network, name, user, origin):
 
 
 def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *, alias, legacy,
-             grpc_probe=None, ech_keys=None, web_transport=None, websocket=None):
-    client_ctl, mixed, server_ctl, server_mixed, plain, secure, *web_ports = free_ports(6 + bool(web_transport))
-    web_only = web_ports[0] if web_ports else plain
+             grpc_probe=None, ech_keys=None, web_transport=None, websocket=None, mkcp=False):
+    client_ctl, mixed, server_ctl, server_mixed, plain, secure, *extra_ports = free_ports(
+        6 + bool(web_transport) + 2 * mkcp,
+    )
+    web_only = extra_ports[0] if web_transport else plain
     users = [{"username": "main", "uuid": UUID}, {"username": "alias", "uuid": ALIAS}]
     if legacy:
         users[0]["alterId"] = 16
@@ -63,6 +65,11 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
         listeners[1]["ws-path"] = WS_SECURE
         listeners.append(listener | {"name": "WebOnly", "port": web_only,
                                      "ws-path": "GET localhost/standalone/{name}/{$}"})
+    if mkcp:
+        listeners[0]["mkcp-config"] = {"enable": True, "header": "wechat-video", "mtu": 1200, "tti": 20,
+                                       "uplink-capacity": 8, "downlink-capacity": 12, "congestion": True,
+                                       "write-buffer": 65536, "read-buffer": 65536}
+        listeners[1]["mkcp-config"] = {"enable": True, "header": "dtls", "seed": "local-wire-fixture"}
     listener_names = {entry["port"]: entry["name"] for entry in listeners}
     rules = ["IN-USER,main,DIRECT", "IN-USER,alias,DIRECT", "MATCH,REJECT"]
     server = config(server_mixed, listeners=listeners, rules=rules)
@@ -89,10 +96,26 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
         ])
     if alias:
         cases.append(("Alias", secure, "aes-128-gcm", {"tls": True, "skip-cert-verify": True, "uuid": ALIAS}))
+    if mkcp:
+        cases.append(("SocksHop", plain, "aes-128-gcm", {"dialer-proxy": "Hop"}))
     excluded = "64239c67-c0b0-4a42-95b9-5f7484db583b"
     cases.append(("WrongUUID", plain, "aes-128-gcm", {"uuid": excluded, "alterId": int(legacy)}))
     proxies = [{"name": name, "type": "vmess", "server": LOOPBACK, "port": port, "udp": True,
                 "cipher": cipher, "uuid": UUID, "alterId": 0, **extra} for name, port, cipher, extra in cases]
+    hosts = {"udp-target.test": LOOPBACK}
+    if mkcp:
+        network_by_port = {plain: "mkcp", secure: "kcp"}
+        opts_by_port = {entry["port"]: {key: value for key, value in entry["mkcp-config"].items() if key != "enable"}
+                        for entry in listeners}
+        for proxy in proxies:
+            proxy.update({"network": network_by_port[proxy["port"]], "mkcp-opts": opts_by_port[proxy["port"]]})
+            if ech_config and proxy["port"] == secure:
+                proxy["servername"] = "localhost"
+                proxy["ech-opts"] = {"enable": True, "config": ech_config}
+        proxies[0]["server"] = "mkcp-peer.test"
+        hosts["mkcp-peer.test"] = ["2001:db8::1", LOOPBACK]
+        hop_ctl, hop_mixed = extra_ports
+        proxies.append({"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": hop_mixed, "udp": True})
     replacement = "Replacement" if grpc_probe else "WrongUUID"
     if grpc_probe:
         web_paths = {plain: WS_CLEAR + "child?test=1", secure: WS_SECURE}
@@ -123,13 +146,19 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
                          if key != "ws-opts"}
                 proxies.append(proxy | {"name": name, "network": "grpc", "grpc-opts": {"grpc-service-name": service}})
     group = [{"name": "Route", "type": "select", "proxies": [proxy["name"] for proxy in proxies]}]
-    client = config(mixed, proxies=proxies, rules=["MATCH,Route"],
-                    hosts={"udp-target.test": LOOPBACK}, **{"proxy-groups": group})
+    client = config(mixed, proxies=proxies, rules=["MATCH,Route"], hosts=hosts, **{"proxy-groups": group})
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-inbound-") as directory:
         fallback = Path(directory, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(server_binary, server, server_ctl, server_mixed, files, env=env),
+        with (ExitStack() as hops,
+              daemon(server_binary, server, server_ctl, server_mixed, files, env=env),
               daemon(client_binary, client, client_ctl, mixed, env=env)):
+            if mkcp:
+                hop_config = config(hop_mixed, rules=[f"DST-PORT,{plain},DIRECT", "MATCH,REJECT"])
+                hops.enter_context(daemon(server_binary, hop_config, hop_ctl, hop_mixed, env=env))
+                with socket.socket() as probe:
+                    probe.settimeout(1)
+                    assert probe.connect_ex((LOOPBACK, plain)) != 0, "mKCP listener unexpectedly accepted TCP"
             if grpc_probe:
                 check_http_grpc(grpc_probe, plain, secure, ech_config, websocket=bool(web_transport))
             if web_transport:
@@ -172,6 +201,12 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
                     assert udp["exchange"](client_udp, mixed, udp["target"]("udp-target.test", primary),
                                            b"domain", origin=first) == source
                     inspect(server_ctl, "udp", listener_name, user, primary)
+                    if name == "SocksHop":
+                        entries = flows(hop_ctl)
+                        assert any(row["metadata"]["type"] == "Socks5"
+                                   and row["metadata"]["network"] == "udp"
+                                   and row["metadata"]["destinationPort"] == str(plain)
+                                   for row in entries), entries
                     row = udp["connection"](client_ctl, client_udp)
                     assert request(client_ctl, "DELETE", "/connections/" + row["id"])[0] == 204
                 assert request(server_ctl, "DELETE", "/connections")[0] == 204
@@ -188,8 +223,11 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
                 rules.insert(0, "IN-USER,replacement,DIRECT")
                 updated = config(server_mixed, listeners=listeners, rules=rules)
                 assert request(server_ctl, "PUT", "/configs", {"payload": updated})[0] == 204
-                wire.sendall(b"after reload")
-                assert mux["read"](wire, 12) == b"after reload"
+                if mkcp:
+                    assert_mkcp_session_closed(wire)
+                else:
+                    wire.sendall(b"after reload")
+                    assert mux["read"](wire, 12) == b"after reload"
                 if grpc_probe:
                     grpc_probe[0](grpc_probe[1], plain, SERVICE, False, "")
                 if not grpc_probe or web_transport:
@@ -200,6 +238,15 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
                     assert any(row["metadata"]["inboundUser"] == "replacement" for row in entries), entries
             print(f"{client_binary} -> {server_binary}: VMess inbound credential reload passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), (client_binary, server_binary)
+
+
+def assert_mkcp_session_closed(wire):
+    wire.settimeout(1)
+    try:
+        wire.sendall(b"after reload")
+        assert wire.recv(12) == b""
+    except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        pass
 
 
 def ws_options(path, transport):
@@ -264,12 +311,13 @@ def main():
     parser.add_argument("--legacy", action="store_true", help="also exercise legacy and AEAD on one listener")
     carriers = parser.add_mutually_exclusive_group()
     carriers.add_argument("--grpc", action="store_true", help="carry VMess in multiplexed HTTP/2 streams")
+    carriers.add_argument("--mkcp", action="store_true", help="carry VMess over reliable UDP")
     carriers.add_argument("--web-transport", choices=("ws", "httpupgrade"),
                           help="carry VMess over HTTP upgrades with gRPC on the same ports")
     parser.add_argument("--ech", action="store_true", help="enable ECH for the TLS HTTP listener")
     args = parser.parse_args()
-    if args.ech and not (args.grpc or args.web_transport):
-        parser.error("--ech requires --grpc or --web-transport")
+    if args.ech and not (args.grpc or args.web_transport or args.mkcp):
+        parser.error("--ech requires --grpc, --web-transport or --mkcp")
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), framing["TcpEcho"])))
@@ -282,22 +330,25 @@ def main():
         websocket = None
         if args.web_transport:
             websocket = runpy.run_path(str(CASES / "trojan-websocket-inbound-parity.py"))
-        if args.grpc or args.web_transport:
+        if args.grpc or args.web_transport or args.ech:
             http = runpy.run_path(str(CASES / "trojan-grpc-inbound-parity.py"))
+        if args.grpc or args.web_transport:
             directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vmess-grpc-")))
             executable = directory / "probe"
             subprocess.run(["go", "build", "-mod=readonly", "-o", executable, CASES / "fixtures/trojan-grpc-probe.go"],
                            cwd=http["h2"]["REFERENCE"], check=True, timeout=60)
             grpc_probe = http["expect_not_found"], executable
-            if args.ech:
-                ech_keys = http["ech"]["ech_key"](args.original)
+        if args.ech:
+            ech_keys = http["ech"]["ech_key"](args.original)
         options = {"legacy": args.legacy, "grpc_probe": grpc_probe, "ech_keys": ech_keys,
-                   "web_transport": args.web_transport, "websocket": websocket}
+                   "web_transport": args.web_transport, "websocket": websocket, "mkcp": args.mkcp}
         exercise(original, original, tcp, primary, alternate, *identity, alias=True, **options)
         for binary in (args.build, args.front_door):
             if binary:
                 native = str(Path(binary).resolve())
                 exercise(original, native, tcp, primary, alternate, *identity, alias=True, **options)
+                if args.mkcp:
+                    exercise(native, original, tcp, primary, alternate, *identity, alias=False, **options)
                 exercise(native, native, tcp, primary, alternate, *identity, alias=False, **options)
 
 

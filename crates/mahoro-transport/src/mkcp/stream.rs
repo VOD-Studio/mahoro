@@ -1,6 +1,7 @@
 //! UDP session dispatch and async byte streams for mKCP.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -10,9 +11,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use mahoro_common::structure::StructureDecoder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
@@ -25,7 +27,7 @@ const QUEUE_CAPACITY: usize = 1024;
 static NEXT_CONVERSATION: LazyLock<AtomicU16> = LazyLock::new(|| AtomicU16::new(rand::random()));
 
 /// mKCP socket settings. Numeric zero values use the reference defaults.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub mtu: u32,
     pub tti: u32,
@@ -38,16 +40,67 @@ pub struct Config {
     pub header: String,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("mtu", &self.mtu)
+            .field("tti", &self.tti)
+            .field("uplink_capacity", &self.uplink_capacity)
+            .field("downlink_capacity", &self.downlink_capacity)
+            .field("congestion", &self.congestion)
+            .field("write_buffer", &self.write_buffer)
+            .field("read_buffer", &self.read_buffer)
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Config {
-    fn limits(&self, codec: &PacketCodec) -> io::Result<Limits> {
-        let mtu = with_default(self.mtu, 1350);
-        let tick = with_default(self.tti, 50);
-        if mtu as usize > MAX_UDP_PAYLOAD || tick > 1000 {
+    pub fn decode(fields: &StructureDecoder<'_>) -> Result<Self, String> {
+        let number = |key| {
+            let value = fields
+                .get_u64_opt(key)
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default();
+            u32::try_from(value).map_err(|_| format!("'{key}' exceeds the 32-bit range"))
+        };
+        let text = |key| {
+            fields
+                .get_string_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        Ok(Self {
+            mtu: number("mtu")?,
+            tti: number("tti")?,
+            uplink_capacity: number("uplink-capacity")?,
+            downlink_capacity: number("downlink-capacity")?,
+            congestion: fields
+                .get_bool_opt("congestion")
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default(),
+            write_buffer: number("write-buffer")?,
+            read_buffer: number("read-buffer")?,
+            seed: text("seed")?,
+            header: text("header")?,
+        })
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if self.mtu as usize > MAX_UDP_PAYLOAD || self.tti > 1000 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid mKCP MTU or TTI",
             ));
         }
+        Ok(())
+    }
+
+    fn limits(&self, codec: &PacketCodec) -> io::Result<Limits> {
+        self.validate()?;
+        let mtu = with_default(self.mtu, 1350);
+        let tick = with_default(self.tti, 50);
         // The reference sizes segments without accounting for the AES-GCM nonce.
         let overhead = codec.overhead() - usize::from(!self.seed.is_empty()) * NONCE_SIZE;
         let mss = (mtu as usize)
@@ -71,6 +124,14 @@ fn with_default(value: u32, default: u32) -> u32 {
     if value == 0 { default } else { value }
 }
 
+type DatagramIo<'a> = Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+
+/// A datagram path bound to one remote peer.
+pub trait Datagram: Send + Sync + 'static {
+    fn send<'a>(&'a self, payload: &'a [u8]) -> DatagramIo<'a>;
+    fn recv<'a>(&'a self, buffer: &'a mut [u8]) -> DatagramIo<'a>;
+}
+
 /// An async stream multiplexed by peer address and mKCP conversation ID.
 pub struct Stream {
     io: DuplexStream,
@@ -83,17 +144,33 @@ impl Stream {
     pub fn connect(socket: UdpSocket, config: &Config) -> io::Result<Self> {
         let local = socket.local_addr()?;
         let peer = socket.peer_addr()?;
+        Self::start(Endpoint::Connected(socket), local, peer, config)
+    }
+
+    pub fn connect_datagram(
+        transport: Box<dyn Datagram>,
+        peer: SocketAddr,
+        config: &Config,
+    ) -> io::Result<Self> {
+        let local = if peer.is_ipv4() {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        Self::start(Endpoint::Proxied(transport), local, peer, config)
+    }
+
+    fn start(
+        endpoint: Endpoint,
+        local: SocketAddr,
+        peer: SocketAddr,
+        config: &Config,
+    ) -> io::Result<Self> {
         let codec = PacketCodec::new(&config.seed, &config.header);
         let limits = config.limits(&codec)?;
         let conv = NEXT_CONVERSATION.fetch_add(1, Ordering::Relaxed);
         let (stream, worker) = stream_pair(limits, local, peer);
-        tokio::spawn(run(
-            worker,
-            Endpoint::Connected(socket),
-            codec,
-            limits,
-            conv,
-        ));
+        tokio::spawn(run(worker, endpoint, codec, limits, conv));
         Ok(stream)
     }
 
@@ -145,6 +222,7 @@ fn stream_pair(limits: Limits, local: SocketAddr, peer: SocketAddr) -> (Stream, 
 pub struct Listener {
     accepted: mpsc::Receiver<Stream>,
     task: JoinHandle<()>,
+    stop: Option<oneshot::Sender<()>>,
     local: SocketAddr,
 }
 
@@ -154,6 +232,7 @@ impl Listener {
         let codec = PacketCodec::new(&config.seed, &config.header);
         let limits = config.limits(&codec)?;
         let (accept, accepted) = mpsc::channel(QUEUE_CAPACITY);
+        let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(listen(
             Arc::new(socket),
             config,
@@ -161,10 +240,12 @@ impl Listener {
             limits,
             local,
             accept,
+            stopped,
         ));
         Ok(Self {
             accepted,
             task,
+            stop: Some(stop),
             local,
         })
     }
@@ -174,6 +255,14 @@ impl Listener {
             .recv()
             .await
             .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    /// Close all sessions and release the UDP socket before rebinding.
+    pub async fn shutdown(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = (&mut self.task).await;
     }
 
     #[must_use]
@@ -195,12 +284,14 @@ async fn listen(
     limits: Limits,
     local: SocketAddr,
     accept: mpsc::Sender<Stream>,
+    mut stopped: oneshot::Receiver<()>,
 ) {
     let mut sessions: HashMap<_, mpsc::Sender<Vec<Segment>>> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; 65_536];
     loop {
         tokio::select! {
+            _ = &mut stopped => break,
             received = socket.recv_from(&mut buffer) => {
                 let Ok((size, peer)) = received else { break };
                 let segments = codec.open(&mut buffer[..size]);
@@ -232,10 +323,12 @@ async fn listen(
             }
         }
     }
+    tasks.shutdown().await;
 }
 
 enum Endpoint {
     Connected(UdpSocket),
+    Proxied(Box<dyn Datagram>),
     Accepted {
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
@@ -249,18 +342,18 @@ impl Endpoint {
         codec: &PacketCodec,
         scratch: &mut [u8],
     ) -> io::Result<Option<Vec<Segment>>> {
-        match self {
-            Self::Connected(socket) => {
-                let size = socket.recv(scratch).await?;
-                Ok(Some(codec.open(&mut scratch[..size])))
-            }
-            Self::Accepted { receiver, .. } => Ok(receiver.recv().await),
-        }
+        let size = match self {
+            Self::Connected(socket) => socket.recv(scratch).await?,
+            Self::Proxied(transport) => transport.recv(scratch).await?,
+            Self::Accepted { receiver, .. } => return Ok(receiver.recv().await),
+        };
+        Ok(Some(codec.open(&mut scratch[..size])))
     }
 
     async fn send(&self, packet: &[u8]) -> io::Result<usize> {
         match self {
             Self::Connected(socket) => socket.send(packet).await,
+            Self::Proxied(transport) => transport.send(packet).await,
             Self::Accepted { socket, peer, .. } => socket.send_to(packet, *peer).await,
         }
     }
@@ -274,10 +367,10 @@ async fn run(
     conv: u16,
 ) {
     let mut state = Session::new(conv, limits);
-    let mut scratch = if matches!(endpoint, Endpoint::Connected(_)) {
-        vec![0; 65_536]
-    } else {
+    let mut scratch = if matches!(endpoint, Endpoint::Accepted { .. }) {
         Vec::new()
+    } else {
+        vec![0; 65_536]
     };
     let mut application = vec![0; limits.mss];
     let (mut input, mut output) = tokio::io::split(worker);

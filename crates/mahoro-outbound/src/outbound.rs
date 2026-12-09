@@ -28,6 +28,7 @@ use mahoro_tls::jls::JlsClient;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
+use mahoro_transport::mkcp;
 use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::restls::RestlsClient;
 use mahoro_transport::shadow_tls::{
@@ -329,20 +330,30 @@ async fn dial_server_transport(
             };
             return Ok((stream, peer));
         }
-        let options = ech::resolve(tls.options, server, ctx).await?;
-        let client = TlsClient::new(&options).map_err(|e| io::Error::other(e.to_string()))?;
-        let tls_stream = client
-            .connect(tcp, server)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        if require_h2_alpn && tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-            return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
-        }
-        Box::new(tls_stream)
+        connect_standard_tls(tcp, tls.options, server, require_h2_alpn, ctx).await?
     } else {
         tcp
     };
     Ok((stream, peer))
+}
+
+async fn connect_standard_tls(
+    stream: BoxedStream,
+    options: &TlsClientOptions,
+    server: &str,
+    require_h2_alpn: bool,
+    ctx: &DialContext,
+) -> io::Result<BoxedStream> {
+    let options = ech::resolve(options, server, ctx).await?;
+    let stream = TlsClient::new(&options)
+        .map_err(io::Error::other)?
+        .connect(stream, server)
+        .await
+        .map_err(io::Error::other)?;
+    if require_h2_alpn && stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
+    }
+    Ok(Box::new(stream))
 }
 
 fn stream_alpn(network: &StreamNetwork, wrapped_tls: bool) -> Option<&'static str> {
@@ -595,6 +606,16 @@ impl DatagramRelay {
                 return Ok(size);
             }
         }
+    }
+}
+
+impl mkcp::Datagram for DatagramRelay {
+    fn send<'a>(&'a self, payload: &'a [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        self.socket.send_to(payload, self.address)
+    }
+
+    fn recv<'a>(&'a self, buffer: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(DatagramRelay::recv(self, buffer))
     }
 }
 
@@ -1941,6 +1962,7 @@ pub struct VmessAdapter {
     tls_layer: TlsLayer,
     client_key_files: Option<ClientKeyFiles>,
     network: StreamNetwork,
+    mkcp: Option<mkcp::Config>,
     udp: bool,
     udp_mode: VmessUdpMode,
     delays: DelayStore,
@@ -1979,6 +2001,7 @@ impl VmessAdapter {
             tls_layer: TlsLayer::Standard,
             client_key_files: None,
             network,
+            mkcp: None,
             udp,
             udp_mode: VmessUdpMode::Fixed,
             delays: DelayStore::new(),
@@ -2016,7 +2039,7 @@ impl VmessAdapter {
                 .map(|value| value.filter(|text| !text.is_empty()))
                 .map_err(|error| error.to_string())
         };
-        if text("network")?.is_some_and(|value| matches!(value.as_str(), "mkcp" | "kcp")) {
+        if self.mkcp.is_some() {
             return Err(format!("{name} only supports TCP transports"));
         }
         tls.server_name = text("servername")?.or_else(|| Some(host.clone()));
@@ -2046,6 +2069,19 @@ impl VmessAdapter {
             }
             None => None,
         };
+        if let Some(config) = &self.mkcp {
+            let stream = dial_mkcp(&self.server, self.port, config, ctx).await?;
+            let peer = stream.peer_addr().ip();
+            let mut stream: BoxedStream = Box::new(stream);
+            if let Some(options) = options.as_deref() {
+                stream = tokio::time::timeout(
+                    DEFAULT_TCP_TIMEOUT,
+                    connect_standard_tls(stream, options, &self.server, false, ctx),
+                )
+                .await??;
+            }
+            return Ok(with_remote_ip(stream, Some(peer)));
+        }
         dial_server_stream(
             &self.server,
             self.port,
@@ -2058,6 +2094,38 @@ impl VmessAdapter {
         )
         .await
     }
+}
+
+async fn dial_mkcp(
+    server: &str,
+    port: u16,
+    config: &mkcp::Config,
+    ctx: &DialContext,
+) -> io::Result<mkcp::Stream> {
+    let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
+    let mut error = io::Error::other("VMess server has no addresses");
+    for address in addrs {
+        let address = SocketAddr::new(address.ip().to_canonical(), address.port());
+        let result = async {
+            if let Some(socket) = ctx.dial_datagram_via_proxy(address).await? {
+                let relay = DatagramRelay { socket, address };
+                return mkcp::Stream::connect_datagram(Box::new(relay), address, config);
+            }
+            let local = match address {
+                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            };
+            let socket = ctx.dialer.bind_udp(local, None)?;
+            socket.connect(address).await?;
+            mkcp::Stream::connect(socket, config)
+        }
+        .await;
+        match result {
+            Ok(stream) => return Ok(stream),
+            Err(failure) => error = failure,
+        }
+    }
+    Err(error)
 }
 
 impl<IO: AsyncRead + AsyncWrite + Send + Unpin> DatagramSocket for VmessDatagrams<IO> {
@@ -3178,6 +3246,18 @@ fn parse_base_proxy(
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             let fields = StructureDecoder::new_proxy_or_inbound(map);
+            let mkcp = match fields.get("mkcp-opts") {
+                None | Some(DynValue::Null) => mkcp::Config::default(),
+                Some(DynValue::Map(options)) => {
+                    mkcp::Config::decode(&StructureDecoder::new_proxy_or_inbound(options))
+                        .map_err(|error| format!("mkcp-opts: {error}"))?
+                }
+                Some(_) => return Err("'mkcp-opts' is not a map".to_owned()),
+            };
+            if matches!(get_str(map, "network").as_deref(), Some("mkcp" | "kcp")) {
+                mkcp.validate().map_err(|error| error.to_string())?;
+                adapter.mkcp = Some(mkcp);
+            }
             adapter.configure_tls_layer(&fields, home)?;
             adapter.options.global_padding = get_bool(map, "global-padding", false);
             adapter.options.authenticated_length = get_bool(map, "authenticated-length", false);

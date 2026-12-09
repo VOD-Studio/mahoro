@@ -15,7 +15,7 @@ use crate::fnv1a_32;
 
 use header::Header;
 pub use segment::{COMMAND_PING, COMMAND_TERMINATE, DATA_OVERHEAD, OPTION_CLOSE, Payload, Segment};
-pub use stream::{Config, Listener, Stream};
+pub use stream::{Config, Datagram, Listener, Stream};
 
 const CHECKSUM_OVERHEAD: usize = 6;
 const NONCE_SIZE: usize = 12;

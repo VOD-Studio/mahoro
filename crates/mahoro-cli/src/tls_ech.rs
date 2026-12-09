@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum_server::accept::Accept;
 use openssl::ssl::{Ssl, SslContext};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_openssl::SslStream;
 
 #[derive(Clone)]
@@ -31,12 +31,16 @@ impl EchAcceptor {
     }
 }
 
-impl<S: Send + 'static> Accept<TcpStream, S> for EchAcceptor {
-    type Stream = SslStream<TcpStream>;
+impl<IO, S> Accept<IO, S> for EchAcceptor
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = SslStream<IO>;
     type Service = S;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, S)>> + Send>>;
 
-    fn accept(&self, tcp: TcpStream, service: S) -> Self::Future {
+    fn accept(&self, transport: IO, service: S) -> Self::Future {
         let context = self
             .context
             .read()
@@ -45,7 +49,7 @@ impl<S: Send + 'static> Accept<TcpStream, S> for EchAcceptor {
         let timeout = self.handshake_timeout;
         Box::pin(async move {
             let ssl = Ssl::new(&context).map_err(io::Error::other)?;
-            let mut stream = SslStream::new(ssl, tcp).map_err(io::Error::other)?;
+            let mut stream = SslStream::new(ssl, transport).map_err(io::Error::other)?;
             let handshake = Pin::new(&mut stream).accept();
             let result = if let Some(timeout) = timeout {
                 tokio::time::timeout(timeout, handshake)
