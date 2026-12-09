@@ -12,11 +12,12 @@ use quinn_jls::udp::Transmit;
 use quinn_jls::{
     Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
 };
+use quinn_proto_jls::congestion::ControllerSwitch;
 use quinn_proto_jls::{ConnectionId, JlsPacketForwarder, Transmit as ProtoTransmit};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::Session;
+use super::{BrutalServer, ServerBandwidth, Session};
 
 const MAX_FALLBACK_FLOWS: usize = 256;
 const MAX_FALLBACK_FLOWS_PER_IP: usize = 16;
@@ -36,6 +37,7 @@ pub struct ServerOptions {
     pub max_datagram_size: u64,
     pub disable_mtu_discovery: bool,
     pub new_reno: bool,
+    pub bandwidth: ServerBandwidth,
     pub upstream_sni: String,
     pub rate_limit: u64,
 }
@@ -289,7 +291,17 @@ impl RateLimit {
 /// A listening ShadowQUIC endpoint and its upstream packet writer.
 pub struct Server {
     endpoint: Endpoint,
+    config: Arc<ServerConfig>,
+    bandwidth: ServerBandwidth,
+    zero_rtt: bool,
     _replies: JoinSet<()>,
+}
+
+pub struct Incoming {
+    inner: quinn_jls::Incoming,
+    config: Arc<ServerConfig>,
+    bandwidth: ServerBandwidth,
+    zero_rtt: bool,
 }
 
 impl Server {
@@ -345,7 +357,8 @@ impl Server {
         let runtime = Arc::new(TokioRuntime);
         let socket = runtime.wrap_udp_socket(socket)?;
         let mut sender = socket.create_sender();
-        let endpoint = Endpoint::new_with_abstract_socket(config, Some(server), socket, runtime)?;
+        let endpoint =
+            Endpoint::new_with_abstract_socket(config, Some(server.clone()), socket, runtime)?;
         let mut replies = JoinSet::new();
         replies.spawn(async move {
             while let Some((path, payload)) = outgoing.recv().await {
@@ -362,22 +375,39 @@ impl Server {
         Ok((
             Self {
                 endpoint,
+                config: Arc::new(server),
+                bandwidth: options.bandwidth,
+                zero_rtt: options.zero_rtt,
                 _replies: replies,
             },
             flows,
         ))
     }
 
-    pub async fn accept(&self) -> Option<quinn_jls::Incoming> {
-        self.endpoint.accept().await
+    pub async fn accept(&self) -> Option<Incoming> {
+        Some(Incoming {
+            inner: self.endpoint.accept().await?,
+            config: self.config.clone(),
+            bandwidth: self.bandwidth,
+            zero_rtt: self.zero_rtt,
+        })
     }
 
-    pub async fn authenticate(
-        incoming: quinn_jls::Incoming,
-        zero_rtt: bool,
-    ) -> Option<(Arc<Session>, String)> {
-        let connecting = incoming.accept().ok()?;
-        let connection = if zero_rtt {
+    pub async fn close(&self) {
+        self.endpoint.close(0u32.into(), b"listener closed");
+        self.endpoint.wait_idle().await;
+    }
+}
+
+impl Incoming {
+    pub async fn authenticate(self) -> Option<(Arc<Session>, String)> {
+        let control = ControllerSwitch::default();
+        let mut config = self.config.as_ref().clone();
+        let mut transport = config.transport.as_ref().clone();
+        transport.congestion_controller_switch(control.clone());
+        config.transport_config(Arc::new(transport));
+        let connecting = self.inner.accept_with(Arc::new(config)).ok()?;
+        let connection = if self.zero_rtt {
             match connecting.into_0rtt() {
                 Ok(connection) => {
                     // The TLS backend consumes the stateful ticket and verifies its binder
@@ -396,12 +426,12 @@ impl Server {
             connection.close(0u32.into(), b"JLS authentication failed");
             return None;
         };
-        Some((Arc::new(Session::new(None, connection)), user))
-    }
-
-    pub async fn close(&self) {
-        self.endpoint.close(0u32.into(), b"listener closed");
-        self.endpoint.wait_idle().await;
+        let mut session = Session::new(None, connection);
+        session.brutal = Some(BrutalServer {
+            bandwidth: self.bandwidth,
+            control,
+        });
+        Some((Arc::new(session), user))
     }
 }
 

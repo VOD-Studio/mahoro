@@ -68,7 +68,10 @@ async fn client(
     if let Some(before) = before {
         assert!(connection_stats(&connection).await? > before);
         for (opcode, subcommand) in [(1, Some(1)), (2, Some(0)), (3, None)] {
-            assert_eq!(extension(&connection, opcode, subcommand).await?, [1, 0]);
+            assert_eq!(
+                extension(&connection, opcode, subcommand.as_slice()).await?,
+                [1, 0]
+            );
         }
     }
     // Keep the endpoint alive while it sends the ACK for the response FIN.
@@ -152,6 +155,118 @@ async fn brutal_loopback(version: u32) -> Result<()> {
     Ok(())
 }
 
+async fn brutal_inbound(
+    version: u32,
+    peer: SocketAddr,
+    port: u16,
+    server_receive: u64,
+    server_send: u64,
+    wire_only: bool,
+) -> Result<()> {
+    const OPCODE: u64 = 0x6d69_686f_6d6f_0001;
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(PASSWORD))?));
+    config.version(version);
+    let endpoint = endpoint(version, None)?;
+    let connection = tokio::time::timeout(
+        Duration::from_secs(2),
+        endpoint.connect_with(config.clone(), peer, SNI)?,
+    )
+    .await
+    .map_err(|_| "Brutal listener handshake timed out")??;
+    assert_eq!(connection.is_jls(), Some(true));
+
+    let mut malformed = vec![
+        vec![2, 0, 0, 8],
+        vec![1, 0, 0, 7],
+        vec![1, 0, 0, 65],
+        vec![1, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1],
+    ];
+    if server_receive != 0 {
+        malformed.push(vec![1, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    for request in malformed {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(1),
+            extension(&connection, OPCODE, &request),
+        )
+        .await
+        .map_err(|_| format!("no end of stream for malformed Brutal request {request:?}"))??;
+        assert!(reply.is_empty());
+    }
+
+    const PAYLOAD_LEN: usize = 96 * 1024;
+    let payload = vec![0x73; PAYLOAD_LEN];
+    let mut slow = Duration::ZERO;
+    let mut response = vec![1, 0, 0, 8];
+    response.extend_from_slice(&server_receive.to_be_bytes());
+    for (receive, length) in [(250_000u64, 64), (2_000_000, 8)] {
+        // Unrecognized flags and trailing payload bytes are reserved for future extensions.
+        let mut request = vec![1, 0x95, 0, length];
+        request.extend_from_slice(&receive.to_be_bytes());
+        request.resize(4 + usize::from(length), 0xcc);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(1),
+            extension(&connection, OPCODE, &request),
+        )
+        .await
+        .map_err(|_| format!("no Brutal negotiation response for {receive} bytes/s"))??;
+        assert_eq!(reply, response);
+        if wire_only {
+            continue;
+        }
+        let before = tokio::time::timeout(Duration::from_secs(1), connection_stats(&connection))
+            .await
+            .map_err(|_| "no stats after Brutal negotiation")??;
+        let elapsed = tokio::time::timeout(
+            Duration::from_secs(2),
+            timed_echo(&connection, port, &payload),
+        )
+        .await
+        .map_err(|_| format!("echo timed out after Brutal negotiation at {receive} bytes/s"))??;
+        let after = tokio::time::timeout(Duration::from_secs(1), connection_stats(&connection))
+            .await
+            .map_err(|_| "no stats after paced echo")??;
+        assert!(after > before);
+        let send_rate = if server_send == 0 {
+            receive
+        } else {
+            receive.min(server_send)
+        };
+        let minimum =
+            Duration::from_secs_f64((PAYLOAD_LEN - 14_000) as f64 / send_rate as f64 * 0.6);
+        assert!(
+            elapsed >= minimum,
+            "{elapsed:?} below {minimum:?} at {send_rate} bytes/s"
+        );
+        slow = slow.max(elapsed);
+        println!(
+            "Brutal listener echoed {PAYLOAD_LEN} bytes in {elapsed:?} at {send_rate} bytes/s"
+        );
+    }
+    if wire_only {
+        return Ok(());
+    }
+
+    let new_connection = endpoint.connect_with(config, peer, SNI)?.await?;
+    assert_eq!(new_connection.is_jls(), Some(true));
+    let ordinary = timed_echo(&new_connection, port, &payload).await?;
+    assert!(
+        ordinary < slow / 2,
+        "independent session took {ordinary:?}, versus {slow:?}"
+    );
+    Ok(())
+}
+
+async fn timed_echo(connection: &Connection, port: u16, payload: &[u8]) -> Result<Duration> {
+    let start = Instant::now();
+    let (mut send, mut receive) = connection.open_bi().await?;
+    send.write_all(&connect_header(port)).await?;
+    send.write_all(payload).await?;
+    send.finish()?;
+    assert_eq!(receive.read_to_end(payload.len()).await?, payload);
+    Ok(start.elapsed())
+}
+
 async fn early_client(version: u32, peer: SocketAddr, target: u16, scenario: &str) -> Result<()> {
     let cache = Arc::new(ClientSessionMemoryCache::new(8));
     let name = ServerName::try_from(SNI)?;
@@ -215,18 +330,18 @@ async fn early_client(version: u32, peer: SocketAddr, target: u16, scenario: &st
     Ok(())
 }
 
-async fn extension(conn: &Connection, opcode: u64, subcommand: Option<u8>) -> Result<Vec<u8>> {
+async fn extension(conn: &Connection, opcode: u64, body: &[u8]) -> Result<Vec<u8>> {
     let (mut send, mut receive) = conn.open_bi().await?;
     let mut request = vec![0xff];
     request.extend_from_slice(&opcode.to_be_bytes());
-    request.extend(subcommand);
+    request.extend_from_slice(body);
     send.write_all(&request).await?;
     send.finish()?;
     Ok(receive.read_to_end(31).await?)
 }
 
 async fn connection_stats(conn: &Connection) -> Result<u64> {
-    let response = extension(conn, 1, Some(0)).await?;
+    let response = extension(conn, 1, &[0]).await?;
     assert_eq!(response.len(), 31);
     assert_eq!(&response[..5], &[0, 0, 0, 0, 26]);
     let lost = u64::from_be_bytes(response[5..13].try_into()?);
@@ -484,6 +599,17 @@ async fn main() -> Result<()> {
             }
             "listener" => listener(version).await,
             "brutal-loopback" => brutal_loopback(version).await,
+            "brutal-inbound" => {
+                brutal_inbound(
+                    version,
+                    args.next().ok_or("missing peer")?.parse()?,
+                    args.next().ok_or("missing target port")?.parse()?,
+                    args.next().ok_or("missing receive rate")?.parse()?,
+                    args.next().ok_or("missing send rate")?.parse()?,
+                    args.next().as_deref() == Some("wire-only"),
+                )
+                .await
+            }
             "early-listener" => {
                 early_listener(version, &args.next().ok_or("missing early data scenario")?).await
             }
@@ -506,7 +632,7 @@ async fn main() -> Result<()> {
                 .await
             }
             _ => Err(
-                "expected client, listener, cover-client, cover-listener, early-client, early-listener, stats, or brutal-loopback"
+                "expected client, listener, cover-client, cover-listener, early-client, early-listener, stats, brutal-loopback, or brutal-inbound"
                     .into(),
             ),
         }

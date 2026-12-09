@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::shadowquic::{ServerOptions, parse_versions};
+use mahoro_transport::shadowquic::{ServerBandwidth, ServerOptions, parse_versions};
 
 use super::named_tunnel::{decode_flag, decode_text, go_kind};
 use super::split_tunnel_address;
@@ -47,11 +47,13 @@ impl NamedShadowQuic {
         }
         let versions = parse_versions(&strings(fields, "quic-versions")?)?;
         let congestion = text("congestion-controller")?;
-        let unsupported_options =
-            matches!(congestion.as_str(), "bbr" | "bbr_meta_v1" | "bbr_meta_v2")
-                || !matches!(text("up")?.as_str(), "" | "0")
-                || !matches!(text("down")?.as_str(), "" | "0")
-                || decode_flag(fields, "ignore-client-bandwidth", false)?;
+        let bandwidth = ServerBandwidth::from_config(
+            &text("up")?,
+            &text("down")?,
+            decode_flag(fields, "ignore-client-bandwidth", false)?,
+        );
+        let unsupported_options = !bandwidth.supported()
+            || matches!(congestion.as_str(), "bbr" | "bbr_meta_v1" | "bbr_meta_v2");
         let upstream_sni = if sni.is_empty() {
             let host = split_tunnel_address(&upstream).map_or(upstream.as_str(), |(host, _)| host);
             if host.contains(':') || host.parse::<IpAddr>().is_ok() {
@@ -73,6 +75,7 @@ impl NamedShadowQuic {
                 max_datagram_size: unsigned("max-datagram-frame-size", 1400)?,
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
                 new_reno: congestion == "new_reno",
+                bandwidth,
                 upstream_sni,
                 rate_limit,
             },

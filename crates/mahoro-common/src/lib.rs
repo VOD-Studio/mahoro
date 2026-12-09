@@ -2,6 +2,7 @@
 
 pub mod arc;
 pub mod backoff;
+pub mod bandwidth;
 pub mod constant;
 pub mod local_time;
 pub mod metadata;

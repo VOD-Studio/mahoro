@@ -1,5 +1,6 @@
 //! ShadowQUIC commands and association framing over an authenticated JLS QUIC connection.
 
+mod brutal;
 mod datagrams;
 mod server;
 
@@ -16,9 +17,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 
 use crate::socks5::SocksAddr;
+use brutal::BrutalServer;
+pub use brutal::ServerBandwidth;
 pub use datagrams::Association;
 use datagrams::Datagrams;
-pub use server::{FallbackFlow, Server, ServerOptions};
+pub use server::{FallbackFlow, Incoming, Server, ServerOptions};
 
 const CONNECT: u8 = 1;
 const ASSOCIATE_DATAGRAM: u8 = 3;
@@ -61,6 +64,7 @@ pub struct Session {
     connection: Connection,
     datagrams: Arc<Datagrams>,
     early: bool,
+    brutal: Option<BrutalServer>,
 }
 
 pub enum Request {
@@ -99,6 +103,7 @@ impl Session {
             datagrams: Datagrams::new(&connection),
             connection,
             early: false,
+            brutal: None,
         }
     }
 
@@ -179,7 +184,12 @@ impl Session {
                 receive.read_u8().await?;
                 false
             }
-            EXTENSION_BRUTAL => return Ok(()),
+            EXTENSION_BRUTAL => {
+                if let Some(brutal) = &self.brutal {
+                    return brutal.negotiate(send, receive).await;
+                }
+                return Ok(());
+            }
             _ => false,
         };
         if stats_requested {

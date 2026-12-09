@@ -81,6 +81,56 @@ def verify(probe, binary, original, version, target):
           flush=True)
 
 
+def verify_brutal(probe, binary, original, version, target):
+    for name, options, rx, tx in (
+        ("default", {}, 0, 0),
+        ("fixed", {"ignore-client-bandwidth": True, "down": "8 Mbps"}, 1_000_000, 0),
+        ("capped", {"ignore-client-bandwidth": True, "down": "8 Mbps", "up": "512 KBps"},
+         1_000_000, 512_000),
+    ):
+        ctl, mixed, port = free_ports(3)
+        listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": port,
+                    "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                    "disable-mtu-discovery": True,
+                    "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}, **options}
+        config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
+                  "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
+        with tempfile.TemporaryDirectory(prefix="shadowquic-brutal-") as directory:
+            log = Path(directory, "fallback.log")
+            with daemon(binary, json.dumps(config), ctl, mixed,
+                        env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+                command = [probe, "brutal-inbound", version, f"{LOOPBACK}:{port}",
+                           str(target), str(rx), str(tx)]
+                # Pinned jls-quic-go derives v2 key updates with the v1 HKDF label.
+                if binary == original and version == "v2":
+                    subprocess.run([*command, "wire-only"], check=True, timeout=6)
+                    verify_reference_v2_brutal(original, port, target, tx)
+                else:
+                    subprocess.run(command, check=True, timeout=6)
+                assert not log.exists() or not log.read_bytes(), log
+        print(f"{binary}: {version} {name} Brutal negotiation passed", flush=True)
+
+
+def verify_reference_v2_brutal(original, listener, target, cap):
+    for down in (250_000, 2_000_000):
+        ctl, mixed = free_ports(2)
+        client = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "rules": ["MATCH,Peer"],
+                  "proxies": [{"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": listener,
+                               "username": USER, "password": PASSWORD, "sni": "localhost", "quic-versions": ["v2"],
+                               "up": "8 MBps", "down": f"{down}Bps"}]}
+        with daemon(original, json.dumps(client), ctl, mixed):
+            with outbound["tunnel"](mixed, carrier["socks"]["target"](LOOPBACK, target)) as stream:
+                outbound["exchange_tcp"](stream, b"warm up")
+                time.sleep(0.03)
+                payload = b"s" * (96 * 1024)
+                start = time.monotonic()
+                outbound["exchange_tcp"](stream, payload)
+                elapsed = time.monotonic() - start
+                rate = min(down, cap) if cap else down
+                assert elapsed >= (len(payload) - 14_000) / rate * 0.6, (elapsed, rate)
+                print(f"Go-to-Go v2 echoed {len(payload)} bytes in {elapsed:.3f}s at {rate} bytes/s", flush=True)
+
+
 def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavior, hop_binary=None):
     other = "v2" if version == "v1" else "v1"
     with tempfile.TemporaryDirectory(prefix="shadowquic-version-probe-") as directory, ExitStack() as stack:
@@ -289,6 +339,7 @@ def main():
     test_mode.add_argument("--negotiate", action="store_true", help="compare the configured version order and retry")
     test_mode.add_argument("--early-data", action="store_true", help="test 0-RTT and ticket rejection")
     test_mode.add_argument("--early-outbound", action="store_true", help="verify outbound early streams")
+    test_mode.add_argument("--brutal", action="store_true", help="verify fixed-rate negotiation on named listeners")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -300,7 +351,9 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), carrier["socks"]["Echo"])))
         for version in ("v1", "v2"):
             for binary in binaries:
-                if args.early_outbound:
+                if args.brutal:
+                    verify_brutal(probe, binary, original, version, tcp)
+                elif args.early_outbound:
                     scenarios = ["resume", "disabled", "udp-datagram", "udp-stream"]
                     if binary != original:
                         scenarios.append("reload")
