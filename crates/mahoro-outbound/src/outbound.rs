@@ -1939,6 +1939,7 @@ pub struct VmessAdapter {
     options: VmessOptions,
     tls: Option<TlsClientOptions>,
     tls_layer: TlsLayer,
+    client_key_files: Option<ClientKeyFiles>,
     network: StreamNetwork,
     udp: bool,
     udp_mode: VmessUdpMode,
@@ -1976,6 +1977,7 @@ impl VmessAdapter {
             options: VmessOptions::default(),
             tls,
             tls_layer: TlsLayer::Standard,
+            client_key_files: None,
             network,
             udp,
             udp_mode: VmessUdpMode::Fixed,
@@ -1983,11 +1985,71 @@ impl VmessAdapter {
         })
     }
 
+    fn configure_tls_layer(
+        &mut self,
+        fields: &StructureDecoder<'_>,
+        home: &Path,
+    ) -> Result<(), String> {
+        let host = match &self.network {
+            StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => {
+                &ws.host
+            }
+            _ => &self.server,
+        };
+        let (layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields)? {
+            (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
+        } else if let Some(restls) = parse_restls(fields)? {
+            (TlsLayer::Restls(restls), "Restls", "restls-opts")
+        } else if let Some(jls) = parse_vmess_jls(fields, host, &self.network)? {
+            (TlsLayer::Jls(jls), "JLS", "jls-opts")
+        } else {
+            return Ok(());
+        };
+        reject_conflicting_tls_options(fields, key, &[("tlsmirror-opts", &["primary-key"])])?;
+        let tls = self
+            .tls
+            .as_mut()
+            .ok_or_else(|| format!("{name} requires TLS"))?;
+        let text = |key| {
+            fields
+                .get_string_opt(key)
+                .map(|value| value.filter(|text| !text.is_empty()))
+                .map_err(|error| error.to_string())
+        };
+        if text("network")?.is_some_and(|value| matches!(value.as_str(), "mkcp" | "kcp")) {
+            return Err(format!("{name} only supports TCP transports"));
+        }
+        tls.server_name = text("servername")?.or_else(|| Some(host.clone()));
+        tls.certificate_name = text("name-cert-verify")?;
+        if matches!(layer, TlsLayer::ShadowTls(_)) {
+            tls.ech = None;
+            tls.alpn = fields
+                .get_string_slice_opt("alpn")
+                .map_err(|error| error.to_string())?
+                .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
+            self.client_key_files = ClientKeyFiles::configure(
+                tls,
+                home,
+                text("certificate")?,
+                text("private-key")?,
+                name,
+            )?;
+        }
+        self.tls_layer = layer;
+        Ok(())
+    }
+
     async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        let options = match &self.tls {
+            Some(tls) => {
+                Some(ClientKeyFiles::tls_options(tls, self.client_key_files.as_ref()).await?)
+            }
+            None => None,
+        };
         dial_server_stream(
             &self.server,
             self.port,
-            self.tls.as_ref().map(|options| StreamTls {
+            options.as_deref().map(|options| StreamTls {
                 options,
                 layer: &self.tls_layer,
             }),
@@ -2390,9 +2452,8 @@ fn parse_proxy_jls(
 
 fn parse_vmess_jls(
     fields: &StructureDecoder<'_>,
-    server: &str,
+    host: &str,
     network: &StreamNetwork,
-    tls_enabled: bool,
 ) -> Result<Option<JlsClient>, String> {
     if let Some(DynValue::Map(options)) = fields.get("jls-opts") {
         let options = StructureDecoder::new_proxy_or_inbound(options);
@@ -2404,54 +2465,7 @@ fn parse_vmess_jls(
             return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
         }
     }
-    let host = vmess_tls_host(server, network);
-    let Some(jls) = parse_proxy_jls(fields, host, network, "servername")? else {
-        return Ok(None);
-    };
-    parse_shadow_tls(fields)?;
-    reject_conflicting_tls_options(fields, "jls-opts", &[("tlsmirror-opts", &["primary-key"])])?;
-    if !tls_enabled {
-        return Err("JLS requires TLS".to_owned());
-    }
-    Ok(Some(jls))
-}
-
-fn vmess_tls_host<'a>(server: &'a str, network: &'a StreamNetwork) -> &'a str {
-    match network {
-        StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => &ws.host,
-        _ => server,
-    }
-}
-
-fn parse_vmess_restls(
-    fields: &StructureDecoder<'_>,
-    server: &str,
-    network: &StreamNetwork,
-    tls: Option<&mut TlsClientOptions>,
-) -> Result<Option<RestlsClient>, String> {
-    let Some(restls) = parse_restls(fields)? else {
-        return Ok(None);
-    };
-    parse_shadow_tls(fields)?;
-    reject_conflicting_tls_options(
-        fields,
-        "restls-opts",
-        &[("tlsmirror-opts", &["primary-key"])],
-    )?;
-    let tls = tls.ok_or_else(|| "Restls requires TLS".to_owned())?;
-    let text = |key| {
-        fields
-            .get_string_opt(key)
-            .map(|value| value.filter(|text| !text.is_empty()))
-            .map_err(|error| error.to_string())
-    };
-    if text("network")?.is_some_and(|value| matches!(value.as_str(), "mkcp" | "kcp")) {
-        return Err("Restls only supports TCP transports".to_owned());
-    }
-    tls.server_name =
-        text("servername")?.or_else(|| Some(vmess_tls_host(server, network).to_owned()));
-    tls.certificate_name = text("name-cert-verify")?;
-    Ok(Some(restls))
+    parse_proxy_jls(fields, host, network, "servername")
 }
 
 fn parse_jls_plugin(
@@ -3164,21 +3178,7 @@ fn parse_base_proxy(
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            if let Some(restls) = parse_vmess_restls(
-                &fields,
-                &adapter.server,
-                &adapter.network,
-                adapter.tls.as_mut(),
-            )? {
-                adapter.tls_layer = TlsLayer::Restls(restls);
-            } else if let Some(jls) = parse_vmess_jls(
-                &fields,
-                &adapter.server,
-                &adapter.network,
-                adapter.tls.is_some(),
-            )? {
-                adapter.tls_layer = TlsLayer::Jls(jls);
-            }
+            adapter.configure_tls_layer(&fields, home)?;
             adapter.options.global_padding = get_bool(map, "global-padding", false);
             adapter.options.authenticated_length = get_bool(map, "authenticated-length", false);
             if let Some(raw) = get_str(map, "alterId") {
