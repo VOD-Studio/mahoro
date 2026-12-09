@@ -30,16 +30,31 @@ pub fn supported(name: &str) -> bool {
     BrowserProfile::named(name).is_some()
 }
 
-/// Connects with the browser preset chosen in `TlsClientOptions::client_fingerprint`.
+/// Connects with the selected browser preset. On failure, returns the carrier
+/// so the caller can drain any TLS alert that was queued during the handshake.
 pub async fn connect<IO>(
     carrier: IO,
     options: &TlsClientOptions,
     host: &str,
     sequence_nonces: bool,
-) -> Result<ShapedStream<IO>, TlsClientError>
+) -> Result<ShapedStream<IO>, (TlsClientError, IO)>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    let connection = match connection(options, host, sequence_nonces) {
+        Ok(connection) => connection,
+        Err(error) => return Err((error, carrier)),
+    };
+    ShapedStream::connect(carrier, connection)
+        .await
+        .map_err(|(error, carrier)| (error.into(), carrier))
+}
+
+fn connection(
+    options: &TlsClientOptions,
+    host: &str,
+    sequence_nonces: bool,
+) -> Result<ClientConnection, TlsClientError> {
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     let profile = BrowserProfile::named(name)
         .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
@@ -58,7 +73,7 @@ where
     config.cert_decompressors = rustls_shaped::compress::default_cert_decompressors()
         .iter()
         .copied()
-        .filter(|decompressor| decompressor.algorithm() == profile.wire().cert_compression)
+        .filter(|decompressor| Some(decompressor.algorithm()) == profile.wire().cert_compression)
         .collect();
     config.resumption = Resumption::disabled();
     config.client_hello_customizer = Some(Arc::new(profile));
@@ -69,19 +84,21 @@ where
         .unwrap_or(host);
     let name = ServerName::try_from(name.to_owned())
         .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
-    let connection = ClientConnection::new(Arc::new(config), name)
-        .map_err(|error| CaError::Tls(error.to_string()))?;
-    Ok(ShapedStream::connect(carrier, connection).await?)
+    ClientConnection::new(Arc::new(config), name)
+        .map_err(|error| CaError::Tls(error.to_string()).into())
 }
 
 const ALPS: u16 = 0x4469;
+const DELEGATED_CREDENTIALS: u16 = 34;
 const ECH: u16 = 0xfe0d;
 const PADDING: u16 = 21;
+const RECORD_SIZE_LIMIT: u16 = 28;
 
 #[derive(Clone, Copy, Debug)]
 enum BrowserProfile {
     Safari16,
     Chrome120,
+    Firefox120,
 }
 
 impl BrowserProfile {
@@ -89,6 +106,7 @@ impl BrowserProfile {
         match name {
             "safari16" => Some(Self::Safari16),
             "chrome120" => Some(Self::Chrome120),
+            "firefox120" => Some(Self::Firefox120),
             _ => None,
         }
     }
@@ -97,6 +115,7 @@ impl BrowserProfile {
         match self {
             Self::Safari16 => &SAFARI16,
             Self::Chrome120 => &CHROME120,
+            Self::Firefox120 => &FIREFOX120,
         }
     }
 }
@@ -107,10 +126,10 @@ struct WireProfile {
     groups: &'static [u16],
     versions: &'static [u16],
     extension_order: &'static [u16],
-    cert_compression: CertificateCompressionAlgorithm,
+    cert_compression: Option<CertificateCompressionAlgorithm>,
 }
 
-// Wire fields from Mihomo's pinned uTLS HelloSafari_16_0 and HelloChrome_120.
+// Wire fields from the browser presets in Mihomo's pinned uTLS.
 const SAFARI16: WireProfile = WireProfile {
     cipher_suites: &[
         0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
@@ -122,7 +141,7 @@ const SAFARI16: WireProfile = WireProfile {
     groups: &[29, 23, 24, 25],
     versions: &[0x0304, 0x0303, 0x0302, 0x0301],
     extension_order: &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
-    cert_compression: CertificateCompressionAlgorithm::Zlib,
+    cert_compression: Some(CertificateCompressionAlgorithm::Zlib),
 };
 
 const CHROME120: WireProfile = WireProfile {
@@ -138,71 +157,147 @@ const CHROME120: WireProfile = WireProfile {
     extension_order: &[
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS, ECH,
     ],
-    cert_compression: CertificateCompressionAlgorithm::Brotli,
+    cert_compression: Some(CertificateCompressionAlgorithm::Brotli),
+};
+
+const FIREFOX120: WireProfile = WireProfile {
+    cipher_suites: &[
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
+        0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    ],
+    signatures: &[
+        0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+    ],
+    groups: &[29, 23, 24, 25, 256, 257],
+    versions: &[0x0304, 0x0303],
+    extension_order: &[
+        0,
+        23,
+        65281,
+        10,
+        11,
+        35,
+        16,
+        5,
+        DELEGATED_CREDENTIALS,
+        51,
+        43,
+        13,
+        45,
+        RECORD_SIZE_LIMIT,
+        ECH,
+    ],
+    cert_compression: None,
 };
 
 impl ClientHelloCustomizer for BrowserProfile {
     fn build_client_hello_plan(
         &self,
-        _context: ClientHelloContext<'_>,
+        context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.wire();
         let mut order = wire.extension_order.to_vec();
-        let mut forced = ClientHelloForcedExtensions::new()
-            .with_renegotiation_info_empty()
-            .with_signed_certificate_timestamp_empty();
-        let mut exact = Vec::new();
+        let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
+        let mut exact = vec![ClientHelloExactExtension::new(
+            13,
+            signature_list(wire.signatures),
+        )?];
         let mut plan = ClientHelloPlan::new();
-        if matches!(self, Self::Chrome120) {
-            forced = forced.with_session_ticket_request();
-            exact.push(ClientHelloExactExtension::new(ECH, chrome_grease_ech()?)?);
-            plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
-                ClientHelloRawExtension::new(ALPS, b"\x00\x03\x02h2".to_vec())?,
-            ])?);
-            // The leading GREASE extension participates in the shuffle's
-            // index selection but stays in place, as it does in uTLS.
-            for index in (1..=order.len()).rev() {
-                let other = rand::random_range(0..=index);
-                if other != 0 {
-                    order.swap(index - 1, other - 1);
+        let mut groups = wire.groups.to_vec();
+        let mut versions = wire.versions.to_vec();
+        match self {
+            Self::Safari16 => {
+                forced = forced.with_signed_certificate_timestamp_empty();
+            }
+            Self::Chrome120 => {
+                forced = forced
+                    .with_session_ticket_request()
+                    .with_signed_certificate_timestamp_empty();
+                exact.push(ClientHelloExactExtension::new(
+                    ECH,
+                    grease_ech(1, 144 + 32 * rand::random_range(0..4))?,
+                )?);
+                plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
+                    ClientHelloRawExtension::new(ALPS, b"\x00\x03\x02h2".to_vec())?,
+                ])?);
+                // uTLS includes the first, fixed GREASE slot when choosing
+                // a shuffle index and skips the swap if that slot is chosen.
+                for index in (1..=order.len()).rev() {
+                    let other = rand::random_range(0..=index);
+                    if other != 0 {
+                        order.swap(index - 1, other - 1);
+                    }
                 }
+            }
+            Self::Firefox120 => {
+                forced = forced.with_session_ticket_request();
+                exact.push(ClientHelloExactExtension::new(
+                    ECH,
+                    grease_ech(1 + 2 * rand::random_range(0..2), 239)?,
+                )?);
+                plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
+                    ClientHelloRawExtension::new(
+                        DELEGATED_CREDENTIALS,
+                        signature_list(&[0x0403, 0x0503, 0x0603, 0x0203]),
+                    )?,
+                    ClientHelloRawExtension::new(
+                        RECORD_SIZE_LIMIT,
+                        0x4001u16.to_be_bytes().to_vec(),
+                    )?,
+                ])?);
+                // The pinned uTLS keeps only the first classical private key
+                // from the preset. A server selecting the initial P-256 share
+                // therefore gets illegal_parameter, just as in the Go client.
+                let p256 = context
+                    .crypto_provider
+                    .kx_groups
+                    .iter()
+                    .find(|group| group.name() == NamedGroup::secp256r1)
+                    .ok_or_else(|| {
+                        Error::General("Firefox 120 requires a P-256 public key share".into())
+                    })?;
+                plan = plan.with_raw_key_shares(ClientHelloRawKeyShares::try_from(vec![
+                    ClientHelloRawKeyShare::new(
+                        NamedGroup::secp256r1,
+                        p256.start()?.pub_key().to_vec(),
+                    )?,
+                ])?);
             }
         }
 
-        // Preserve the advertised list, which includes legacy SHA-1 in Safari,
-        // without changing the certificate verifier's accepted algorithms.
-        let mut signature_body = ((wire.signatures.len() * 2) as u16).to_be_bytes().to_vec();
-        signature_body.extend(wire.signatures.iter().copied().flat_map(u16::to_be_bytes));
-        exact.push(ClientHelloExactExtension::new(13, signature_body)?);
-
-        let mut random = [0; 5];
-        getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
-        let [suite, first, group, version, mut last] = random.map(grease);
-        if last == first {
-            last = grease(random[4].wrapping_add(1));
+        if !matches!(self, Self::Firefox120) {
+            let mut random = [0; 5];
+            getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
+            let [suite, first, group, version, mut last] = random.map(grease);
+            if last == first {
+                last = grease(random[4].wrapping_add(1));
+            }
+            let grease = ClientHelloGreasePlan::new(suite)?
+                .with_cipher_suite_position(0)
+                .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
+                .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
+            order.push(PADDING);
+            groups.insert(0, group);
+            versions.insert(0, version);
+            let shares = ClientHelloRawKeyShares::try_from(vec![ClientHelloRawKeyShare::new_at(
+                0,
+                NamedGroup::from(group),
+                vec![0],
+            )?])?;
+            plan = plan
+                .with_raw_key_shares(shares)
+                .with_grease(grease)
+                .with_padding(ClientHelloPaddingPlan::boringssl(0)?);
         }
-        let grease = ClientHelloGreasePlan::new(suite)?
-            .with_cipher_suite_position(0)
-            .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
-            .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
-        order.push(PADDING);
-        let shares = ClientHelloRawKeyShares::try_from(vec![ClientHelloRawKeyShare::new_at(
-            0,
-            NamedGroup::from(group),
-            vec![0],
-        )?])?;
         let cipher_suites = wire
             .cipher_suites
             .iter()
             .copied()
             .map(CipherSuite::from)
             .collect::<Vec<_>>();
-        let groups = std::iter::once(group)
-            .chain(wire.groups.iter().copied())
-            .map(NamedGroup::from)
-            .collect::<Vec<_>>();
-        let versions = std::iter::once(version)
-            .chain(wire.versions.iter().copied())
+        let groups = groups.into_iter().map(NamedGroup::from).collect::<Vec<_>>();
+        let versions = versions
+            .into_iter()
             .map(ProtocolVersion::from)
             .collect::<Vec<_>>();
         Ok(Some(
@@ -222,28 +317,33 @@ impl ClientHelloCustomizer for BrowserProfile {
             .with_advertised_supported_versions(ClientHelloAdvertisedSupportedVersions::try_from(
                 versions,
             )?)
-            .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?)
-            .with_raw_key_shares(shares)
-            .with_grease(grease)
-            .with_padding(ClientHelloPaddingPlan::boringssl(0)?),
+            .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?),
         ))
     }
 }
 
-fn chrome_grease_ech() -> Result<Vec<u8>, Error> {
+fn signature_list(signatures: &[u16]) -> Vec<u8> {
+    // Keep the wire list, including legacy SHA-1, separate from the verifier.
+    let mut body = ((signatures.len() * 2) as u16).to_be_bytes().to_vec();
+    body.extend(signatures.iter().copied().flat_map(u16::to_be_bytes));
+    body
+}
+
+fn grease_ech(aead: u16, payload_size: u16) -> Result<Vec<u8>, Error> {
     // GREASE ECH carries a fresh X25519 public key and an opaque dummy payload.
     let (_, key) = X25519HkdfSha256::gen_keypair();
     let key = key.to_bytes();
-    let mut random = [0; 242];
+    let mut random = vec![0; 1 + usize::from(payload_size)];
     getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
-    let payload_size = 144 + 32 * u16::from(random[0] & 3);
     let mut body = Vec::with_capacity(10 + key.len() + usize::from(payload_size));
-    // Outer ClientHello, HKDF-SHA256, AES-128-GCM, random config ID.
-    body.extend([0, 0, 1, 0, 1, random[1]]);
+    // Outer ClientHello, HKDF-SHA256, AEAD ID, random config ID.
+    body.extend([0, 0, 1]);
+    body.extend(aead.to_be_bytes());
+    body.push(random[0]);
     body.extend((key.len() as u16).to_be_bytes());
     body.extend_from_slice(&key);
     body.extend(payload_size.to_be_bytes());
-    body.extend_from_slice(&random[2..2 + usize::from(payload_size)]);
+    body.extend_from_slice(&random[1..]);
     Ok(body)
 }
 
@@ -355,7 +455,7 @@ mod tests {
             connect(client, &options, "localhost", false),
             TlsAcceptor::from(config).accept(server),
         );
-        let mut client = client.unwrap_or_else(|error| panic!("Safari TLS: {error}"));
+        let mut client = client.unwrap_or_else(|(error, _)| panic!("Safari TLS: {error}"));
         let mut server = server.unwrap();
         assert_eq!(client.alpn_protocol(), Some(b"h2".as_slice()));
         tokio::join!(

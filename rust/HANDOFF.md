@@ -83,6 +83,8 @@
 - VMess TLSMirror 出站支持 `client-fingerprint: safari16`。独立 Mahoro 和 Front Door 在 TLS 1.2 AES-GCM 与 TLS 1.3 上均通过固定版 Mihomo 的 ClientHello 实机对照。对照归一化随机值与临时密钥，对比密码套件及扩展的顺序与内容。TCP、UDP 转发和三种内嵌 HTTP 流量用例均通过，Front Door 回退日志为空。[Safari 16 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。其他浏览器指纹及指纹与真实 ECH 的组合待迁移。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
+
+- VMess TLSMirror 出站支持 `client-fingerprint: firefox120`。TLS 1.2 AES-GCM 和 TLS 1.3 实机对照覆盖 ClientHello 扩展顺序、委托凭据通告、记录大小限制、双密钥份额，以及占位 ECH 的 AEAD 选项和 239 字节密文。参考 Mihomo 只保留首个 X25519 份额的私钥，服务端选择首包中的 P-256 时，独立 Mahoro 和 Front Door 均发送相同的 `illegal_parameter` 告警。TCP、UDP 和三组内嵌 HTTP 流量用例均通过，回退日志为空。[Firefox 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -389,6 +391,7 @@ python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --front-door rust/app/t
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari16 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome120 --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint firefox120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo

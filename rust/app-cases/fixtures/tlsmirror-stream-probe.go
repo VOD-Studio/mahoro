@@ -235,6 +235,8 @@ func serveCover(profile string) error {
 		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
 	}
 	switch profile {
+	case "p256":
+		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	case "traffic-h1":
 		config.NextProtos = []string{"http/1.1"}
 	case "traffic-h2":

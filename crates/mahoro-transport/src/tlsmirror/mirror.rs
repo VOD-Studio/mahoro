@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_tls::fingerprint;
 use tokio::io::{
@@ -12,7 +13,7 @@ use tokio::io::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use super::enrollment::{HandshakeRandoms, Registration, Registry};
 use super::{
@@ -148,7 +149,7 @@ where
 {
     let sequence_nonces = !config.explicit_nonce_cipher_suites.is_empty();
     let (cover, client_side) = asynchronous::duplex(PIPE_CAPACITY);
-    let stream = start(
+    let mut stream = start(
         client_side,
         carrier,
         Direction::ClientToServer,
@@ -163,9 +164,17 @@ where
         .as_deref()
         .is_some_and(fingerprint::supported)
     {
-        let cover = fingerprint::connect(cover, tls_options, server_name, sequence_nonces)
-            .await
-            .map_err(handshake_error)?;
+        let cover =
+            match fingerprint::connect(cover, tls_options, server_name, sequence_nonces).await {
+                Ok(cover) => cover,
+                Err((error, mut cover)) => {
+                    // Keep the read half alive until the relay sends the queued
+                    // TLS alert or reaches EOF on this half-closed carrier.
+                    let _ = cover.shutdown().await;
+                    let _ = timeout(DEFAULT_TCP_TIMEOUT, &mut stream.worker).await;
+                    return Err(handshake_error(error));
+                }
+            };
         let protocol = cover.alpn_protocol().map(<[u8]>::to_vec);
         return attach_cover(stream, cover, protocol, traffic).await;
     }

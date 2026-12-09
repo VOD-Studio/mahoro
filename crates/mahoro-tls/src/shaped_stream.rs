@@ -15,21 +15,27 @@ pub struct ShapedStream<IO> {
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> ShapedStream<IO> {
-    pub(crate) async fn connect(carrier: IO, mut connection: ClientConnection) -> io::Result<Self> {
+    pub(crate) async fn connect(
+        carrier: IO,
+        mut connection: ClientConnection,
+    ) -> Result<Self, (io::Error, IO)> {
         connection.set_buffer_limit(Some(64 * 1024));
         let mut stream = Self {
             carrier,
             connection,
             closing: false,
         };
-        poll_fn(|cx| {
+        let result = poll_fn(|cx| {
             while stream.connection.is_handshaking() {
                 ready!(stream.drive(cx))?;
             }
             stream.flush_tls(cx)
         })
-        .await?;
-        Ok(stream)
+        .await;
+        match result {
+            Ok(()) => Ok(stream),
+            Err(error) => Err((error, stream.carrier)),
+        }
     }
 
     pub fn alpn_protocol(&self) -> Option<&[u8]> {

@@ -2,7 +2,7 @@
 """Compare browser ClientHello profiles on live TLSMirror carriers."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 import queue
 import runpy
@@ -20,6 +20,7 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
+FINGERPRINTS = ("safari16", "chrome120", "firefox120")
 
 
 def grease(value):
@@ -32,7 +33,7 @@ def vector16(body):
     return tuple(grease(value) for value, in struct.iter_unpack("!H", body))
 
 
-def extensions(wire):
+def extensions(wire, fingerprint):
     entries = []
     while wire:
         kind, size = struct.unpack("!HH", wire[:4])
@@ -53,14 +54,19 @@ def extensions(wire):
                 data = data[size + 4:]
             data = tuple(groups)
         elif kind == 0xFE0D:
-            assert data[:5] == bytes.fromhex("0000010001"), data.hex()
+            assert data[:3] == bytes.fromhex("000001"), data.hex()
+            aead = int.from_bytes(data[3:5])
             key_size = int.from_bytes(data[6:8])
             assert key_size == 32 and any(data[8:8 + key_size]), data.hex()
             payload = data[8 + key_size:]
             payload_size = int.from_bytes(payload[:2])
-            assert payload_size in (144, 176, 208, 240), data.hex()
             assert len(payload) == payload_size + 2 and any(payload[2:]), data.hex()
-            data = (data[:5].hex(), key_size)
+            if fingerprint == "firefox120":
+                assert aead in (1, 3) and payload_size == 239, data.hex()
+                data = (data[:3].hex(), key_size, payload_size)
+            else:
+                assert aead == 1 and payload_size in (144, 176, 208, 240), data.hex()
+                data = (data[:5].hex(), key_size)
         elif kind == 21:
             assert data and not any(data), data.hex()
             data = len(data)
@@ -81,7 +87,7 @@ def client_hello(header, message, fingerprint):
     compression = message[offset + 1:offset + 1 + size]
     offset += 1 + size
     assert int.from_bytes(message[offset:offset + 2]) == len(message) - offset - 2
-    entries = extensions(message[offset + 2:])
+    entries = extensions(message[offset + 2:], fingerprint)
     order = tuple(kind for kind, _ in entries)
     if fingerprint == "chrome120":
         assert entries[0] == (0x0A0A, ""), entries
@@ -108,6 +114,7 @@ class Capture(socketserver.BaseRequestHandler):
             cover.sendall(header + hello)
             # Propagate half-closes and keep the other direction available for replies.
             routes = {self.request: cover, cover: self.request}
+            records = bytearray()
             while routes:
                 readable, _, _ = select.select(routes, (), (), 5)
                 if not readable:
@@ -115,9 +122,21 @@ class Capture(socketserver.BaseRequestHandler):
                 for source in readable:
                     data = source.recv(65536)
                     if data:
+                        if self.server.alerts is not None and source is self.request:
+                            records.extend(data)
+                            self.read_alerts(records)
                         routes[source].sendall(data)
                     else:
                         routes.pop(source).shutdown(socket.SHUT_WR)
+
+    def read_alerts(self, records):
+        while len(records) >= 5:
+            end = 5 + int.from_bytes(records[3:5])
+            if len(records) < end:
+                return
+            if records[0] == 21:
+                self.server.alerts.put(bytes(records[5:end]))
+            del records[:end]
 
 
 def exercise(client, server, peer, tcp, target, profile, fingerprint):
@@ -129,6 +148,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
         capture.upstream = host, int(port)
         capture.hellos = queue.Queue()
         capture.fingerprint = fingerprint
+        capture.alerts = queue.Queue() if profile == "p256" else None
         capture_port = stack.enter_context(serving(capture))
         ctl, mixed, remote_ctl, remote_mixed, port = free_ports(5)
         options = {"primary-key": fixture["KEY"], "transport-layer-padding": {"enabled": True},
@@ -149,6 +169,18 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
                                    remote_ctl, remote_mixed, env=env))
         stack.enter_context(daemon(client, config(mixed, proxies=[node], rules=["MATCH,Mirror"]),
                                    ctl, mixed, env=env))
+        if capture.alerts is not None:
+            with socket.create_connection((LOOPBACK, mixed), timeout=5) as conn:
+                conn.sendall(b"\x05\x01\x00")
+                assert mux["read"](conn, 2) == b"\x05\x00"
+                conn.sendall(b"\x05\x01\x00" + udp["target"](LOOPBACK, tcp))
+                assert mux["read"](conn, 10).startswith(b"\x05\x00")
+                conn.sendall(b"TLSMirror P-256")
+                assert capture.alerts.get(timeout=5) == b"\x02\x2f"
+                with suppress(ConnectionResetError):
+                    assert not conn.recv(1)
+            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+            return capture.hellos.get(timeout=5)[0]
         with mux["grpc"]["tunnel"](mixed, tcp, b"TLSMirror TCP") as conn, ExitStack() as association:
             tcp_hello, tcp_order = capture.hellos.get(timeout=5)
             payload = bytes(range(256)) * 512
@@ -173,7 +205,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--client-fingerprint", choices=("safari16", "chrome120"))
+    parser.add_argument("--client-fingerprint", choices=FINGERPRINTS)
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
@@ -183,16 +215,18 @@ def main():
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else ("safari16", "chrome120"):
-            for profile in ("tls12", "ca"):
+        for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS:
+            profiles = ("tls12", "ca", "p256") if fingerprint == "firefox120" else ("tls12", "ca")
+            for profile in profiles:
+                expectation = "P-256 rejection" if profile == "p256" else "TCP and UDP"
                 expected = exercise(original, original, peer, tcp, target, profile, fingerprint)
-                print(f"{original}: {fingerprint} TCP and UDP passed ({profile})", flush=True)
+                print(f"{original}: {fingerprint} {expectation} passed ({profile})", flush=True)
                 for binary in (args.build, args.front_door):
                     if binary:
                         client = str(Path(binary).resolve())
                         actual = exercise(client, original, peer, tcp, target, profile, fingerprint)
                         assert actual == expected, (fingerprint, profile, actual, expected)
-                        print(f"{client}: {fingerprint} ClientHello, TCP and UDP passed ({profile})", flush=True)
+                        print(f"{client}: {fingerprint} ClientHello, {expectation} passed ({profile})", flush=True)
 
 
 if __name__ == "__main__":
