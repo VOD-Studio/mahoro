@@ -241,6 +241,10 @@ func serveCover(profile string) error {
 	switch profile {
 	case "p256":
 		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	case "mlkem":
+		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	case "x25519":
+		config.CurvePreferences = []tls.CurveID{tls.X25519}
 	case "traffic-h1":
 		config.NextProtos = []string{"http/1.1"}
 	case "traffic-h1-tls12", "traffic-h1-tls12-chacha":

@@ -62,7 +62,7 @@ fn connection(
     if real_ech
         && !matches!(
             profile,
-            BrowserProfile::Firefox120 | BrowserProfile::Chrome120
+            BrowserProfile::Firefox120 | BrowserProfile::Chrome120 | BrowserProfile::Chrome133
         )
     {
         return Err(CaError::Tls(format!(
@@ -70,11 +70,16 @@ fn connection(
         ))
         .into());
     }
-    let provider = if sequence_nonces {
+    let mut provider = if sequence_nonces {
         crate::tls12_sequence::shaped_provider()
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
+    if matches!(profile, BrowserProfile::Chrome133) {
+        Arc::make_mut(&mut provider)
+            .kx_groups
+            .push(crate::kem::X25519_MLKEM768);
+    }
     let versions = if matches!(profile, BrowserProfile::Android11) {
         &[&rustls_shaped::version::TLS12]
     } else {
@@ -101,6 +106,7 @@ fn connection(
 }
 
 const ALPS: u16 = 0x4469;
+const ALPS_NEW: u16 = 0x44cd;
 const DELEGATED_CREDENTIALS: u16 = 34;
 const ECH: u16 = 0xfe0d;
 const PADDING: u16 = 21;
@@ -111,6 +117,7 @@ const SUPPORTED_VERSIONS: u16 = 43;
 enum BrowserProfile {
     Safari16,
     Chrome120,
+    Chrome133,
     Firefox120,
     Android11,
 }
@@ -120,6 +127,7 @@ impl BrowserProfile {
         match name {
             "safari16" => Some(Self::Safari16),
             "chrome120" => Some(Self::Chrome120),
+            "chrome" => Some(Self::Chrome133),
             "firefox120" => Some(Self::Firefox120),
             "android" => Some(Self::Android11),
             _ => None,
@@ -130,6 +138,7 @@ impl BrowserProfile {
         match self {
             Self::Safari16 => &SAFARI16,
             Self::Chrome120 => &CHROME120,
+            Self::Chrome133 => &CHROME133,
             Self::Firefox120 => &FIREFOX120,
             Self::Android11 => &ANDROID11,
         }
@@ -174,6 +183,14 @@ const CHROME120: WireProfile = WireProfile {
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS, ECH,
     ],
     cert_compression: Some(CertificateCompressionAlgorithm::Brotli),
+};
+
+const CHROME133: WireProfile = WireProfile {
+    groups: &[0x11ec, 29, 23, 24],
+    extension_order: &[
+        0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS_NEW, ECH,
+    ],
+    ..CHROME120
 };
 
 const FIREFOX120: WireProfile = WireProfile {
@@ -245,7 +262,7 @@ impl ClientHelloCustomizer for Fingerprint {
             BrowserProfile::Safari16 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
             }
-            BrowserProfile::Chrome120 => {
+            BrowserProfile::Chrome120 | BrowserProfile::Chrome133 => {
                 forced = forced
                     .with_session_ticket_request()
                     .with_signed_certificate_timestamp_empty();
@@ -257,8 +274,13 @@ impl ClientHelloCustomizer for Fingerprint {
                         grease_ech(1, 144 + 32 * rand::random_range(0..4))?,
                     )?);
                 }
+                let alps = if matches!(self.profile, BrowserProfile::Chrome133) {
+                    ALPS_NEW
+                } else {
+                    ALPS
+                };
                 plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
-                    ClientHelloRawExtension::new(ALPS, b"\x00\x03\x02h2".to_vec())?,
+                    ClientHelloRawExtension::new(alps, b"\x00\x03\x02h2".to_vec())?,
                 ])?);
                 // uTLS includes the first, fixed GREASE slot when choosing
                 // a shuffle index and skips the swap if that slot is chosen.
@@ -322,7 +344,7 @@ impl ClientHelloCustomizer for Fingerprint {
 
         if matches!(
             self.profile,
-            BrowserProfile::Safari16 | BrowserProfile::Chrome120
+            BrowserProfile::Safari16 | BrowserProfile::Chrome120 | BrowserProfile::Chrome133
         ) {
             let mut random = [0; 5];
             getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
@@ -334,7 +356,10 @@ impl ClientHelloCustomizer for Fingerprint {
                 .with_cipher_suite_position(0)
                 .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
                 .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
-            order.push(PADDING);
+            if !matches!(self.profile, BrowserProfile::Chrome133) {
+                order.push(PADDING);
+                plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
+            }
             groups.insert(0, group);
             versions.insert(0, version);
             let shares = ClientHelloRawKeyShares::try_from(vec![ClientHelloRawKeyShare::new_at(
@@ -342,10 +367,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 NamedGroup::from(group),
                 vec![0],
             )?])?;
-            plan = plan
-                .with_raw_key_shares(shares)
-                .with_grease(grease)
-                .with_padding(ClientHelloPaddingPlan::boringssl(0)?);
+            plan = plan.with_raw_key_shares(shares).with_grease(grease);
         }
         let cipher_suites = wire
             .cipher_suites
@@ -359,11 +381,16 @@ impl ClientHelloCustomizer for Fingerprint {
                 .into_iter()
                 .map(ProtocolVersion::from)
                 .collect::<Vec<_>>();
+            let shares = if matches!(self.profile, BrowserProfile::Chrome133) {
+                vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+            } else {
+                vec![NamedGroup::X25519]
+            };
             plan = plan
                 .with_advertised_supported_versions(
                     ClientHelloAdvertisedSupportedVersions::try_from(versions)?,
                 )
-                .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?)
+                .with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?)
                 .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
                     b"h2".to_vec(),
                     b"http/1.1".to_vec(),

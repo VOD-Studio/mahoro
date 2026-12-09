@@ -70,7 +70,7 @@ def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerpri
             ech["accepted"](relay)
             udp_hello, udp_order = capture.hellos.get(timeout=5)
             assert udp_hello == hello, (udp_hello, hello)
-            if fingerprint == "chrome120":
+            if fingerprint in wire["CHROME_FINGERPRINTS"]:
                 assert tcp_order != udp_order, tcp_order
             inspect(remote_ctl, "udp", "Mirror", "inside", target)
         fixture["select"](ctl, "Stale")
@@ -110,14 +110,14 @@ def main():
                 actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target, args.client_fingerprint, active, stale)
                 assert actual == expected, (actual, expected)
                 print(f"{client}: {args.client_fingerprint} ECH TCP, UDP and stale-key rejection passed", flush=True)
-        if args.client_fingerprint == "chrome120":
+        if args.client_fingerprint in wire["CHROME_FINGERPRINTS"]:
             for binary in (original, args.build, args.front_door):
                 if binary:
                     client = str(Path(binary).resolve())
                     actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target,
                                       args.client_fingerprint, active, stale, force_p256=True)
                     assert actual == expected, (actual, expected)
-                    print(f"{client}: chrome120 ECH P-256 retry rejection passed", flush=True)
+                    print(f"{client}: {args.client_fingerprint} ECH P-256 retry rejection passed", flush=True)
 
 
 if __name__ == "__main__":

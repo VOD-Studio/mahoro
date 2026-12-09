@@ -20,7 +20,8 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
-FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android")
+FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome")
+CHROME_FINGERPRINTS = ("chrome", "chrome120")
 
 
 def grease(value):
@@ -46,10 +47,16 @@ def extensions(wire, fingerprint, real_ech=False):
         elif kind == 51:
             assert int.from_bytes(data[:2]) == len(data) - 2
             groups = []
+            hybrid_x25519 = None
             data = data[2:]
             while data:
                 group, size = struct.unpack("!HH", data[:4])
                 assert len(data) >= size + 4
+                if group == 0x11EC:
+                    assert size == 1216, size
+                    hybrid_x25519 = data[4 + 1184:4 + size]
+                if group == 29 and hybrid_x25519 is not None:
+                    assert data[4:4 + size] != hybrid_x25519
                 groups.append((grease(group), size, data[4:size + 4].hex() if grease(group) == 0x0A0A else ""))
                 data = data[size + 4:]
             data = tuple(groups)
@@ -94,7 +101,7 @@ def client_hello(header, message, fingerprint, real_ech=False):
     if fingerprint == "android":
         assert order == (0, 23, 65281, 10, 11, 5, 13), entries
         assert message[38] == 32, message[38]
-    elif fingerprint == "chrome120":
+    elif fingerprint in CHROME_FINGERPRINTS:
         assert entries[0] == (0x0A0A, ""), entries
         padding = entries[-1][1] if entries[-1][0] == 21 else 0
         tail = -2 if padding else -1
@@ -209,7 +216,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
             inspect(remote_ctl, "udp", "Mirror", "inside", target)
             udp_hello, udp_order = capture.hellos.get(timeout=5)
             assert tcp_hello == udp_hello, (tcp_hello, udp_hello)
-            if fingerprint == "chrome120":
+            if fingerprint in CHROME_FINGERPRINTS:
                 # With 16 independently shuffled extensions, repeating an entire
                 # order is vanishingly unlikely across two fresh TLS connections.
                 assert tcp_order != udp_order, tcp_order
@@ -235,6 +242,7 @@ def main():
         for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS:
             profiles = {
                 "android": ("tls12", "traffic-h1-tls12-chacha"),
+                "chrome": ("tls12", "mlkem", "x25519"),
                 "firefox120": ("tls12", "ca", "p256"),
             }.get(fingerprint, ("tls12", "ca"))
             for profile in profiles:
