@@ -257,6 +257,7 @@
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 3 组回环互通用例，覆盖控制面出站类型、单对端、双对端和带鉴权的 SOCKS5 上游。每组都验证了 IPv4/IPv6 TCP 和 UDP，Front Door 回退日志为空。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - `refresh-server-ip-interval` 到期后由下一次拨号触发对端重新解析，继续使用 `proxy-server-nameserver`。只有地址实际变化并且新 UDP 路径建立成功后才切换，解析失败时继续走原路径。直连与 SOCKS5 上游各通过一组地址切换用例，覆盖现有 TCP 流、切换后的新连接和 DNS 失败时的继续转发。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - `remote-dns-resolve` 将目的域名交给节点的 `dns` 解析。配置的网络 DNS 请求沿 WireGuard 链路发送，对端自身仍通过 `proxy-server-nameserver` 解析。实机覆盖 UDP、TCP、DoT、自定义 CA、UDP 截断后改用 TCP、独立 DNS 缓存、IPv4/IPv6 以及同一 UDP 会话中的多个域名。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过。[WireGuard 实机对照](app-cases/wireguard-parity.py)
+- `PATCH /configs` 热切换 `ipv6` 时，已运行的 WireGuard DNS 立即对新会话应用全局开关。实机验证了启动时关闭后启用，以及禁用时缓存中的 AAAA 地址也无法用于新会话。重新启用后可继续使用缓存，IPv4 解析与转发持续可用。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - 命名 SOCKS5 上游的 UDP 关联断开后会自动重建。实机让连续 16 次关联协商失败，确认持续失败后进入退避，并验证旧 TCP 流和新 TCP、UDP 流量经新的 UDP 中继恢复。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - WireGuard 的 `auto` 和 `mips` 模式默认使用 CUBIC，并支持实际生效的 `reno`、`cubic` 和 `bbr3`。`gvisor` 模式继续由 smoltcp 提供用户态链路，并沿用参考版忽略拥塞控制覆盖项的行为。实机验证了三种算法配置的 IPv4/IPv6 TCP 和 UDP 互通、大小写归一化及无效配置诊断，单元测试读取了连接实际使用的控制器。旧版 `bbr` 和 AmneziaWG 仍待迁移。[WireGuard 实机对照](app-cases/wireguard-parity.py) · [tcpip 拥塞控制](https://docs.rs/tcpip/0.2.0/tcpip/tcp/congestion/enum.Algorithm.html)
 

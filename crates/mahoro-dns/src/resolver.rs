@@ -540,6 +540,7 @@ impl ResolverConfig {
 pub struct DnsResolver {
     config: ResolverConfig,
     ipv6: AtomicBool,
+    follow_global_ipv6: bool,
     tcp_concurrent: AtomicBool,
     cache: Arc<WireCache>,
     bootstrap: Arc<BootstrapResolver>,
@@ -553,10 +554,15 @@ pub struct DnsResolver {
 impl DnsResolver {
     /// Creates a new [`DnsResolver`] from `config`.
     #[must_use]
-    pub fn new(mut config: ResolverConfig) -> Self {
+    pub fn new(config: ResolverConfig) -> Self {
+        let global_ipv6 = Arc::new(AtomicBool::new(config.bootstrap_ipv6));
+        Self::with_global_ipv6(config, global_ipv6)
+    }
+
+    fn with_global_ipv6(mut config: ResolverConfig, global_ipv6: Arc<AtomicBool>) -> Self {
         let bootstrap = Arc::new(BootstrapResolver {
             servers: std::mem::take(&mut config.default_nameservers),
-            ipv6: AtomicBool::new(config.bootstrap_ipv6),
+            ipv6: global_ipv6,
             prefer_h3: config.prefer_h3,
             dhcp: DhcpPool::default(),
             doq: DoqPool::default(),
@@ -574,6 +580,7 @@ impl DnsResolver {
     fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
         Self {
             ipv6: AtomicBool::new(config.ipv6),
+            follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             cache: Arc::new(WireCache::new(
                 config.cache_max_size,
@@ -672,15 +679,17 @@ impl DnsResolver {
         for server in &mut servers {
             server.tag = Some("outbound".to_owned());
         }
-        let bootstrap_ipv6 = self.bootstrap.ipv6.load(Ordering::Relaxed);
-        let resolver = Self::new(ResolverConfig {
-            nameservers: servers,
-            ipv6: ipv6 && bootstrap_ipv6,
-            bootstrap_ipv6,
-            hosts: self.config.hosts.clone(),
-            tls_options: self.config.tls_options.clone(),
-            ..ResolverConfig::default()
-        });
+        let mut resolver = Self::with_global_ipv6(
+            ResolverConfig {
+                nameservers: servers,
+                ipv6,
+                hosts: self.config.hosts.clone(),
+                tls_options: self.config.tls_options.clone(),
+                ..ResolverConfig::default()
+            },
+            self.bootstrap.ipv6.clone(),
+        );
+        resolver.follow_global_ipv6 = true;
         resolver.set_upstream_router(router);
         resolver
     }
@@ -730,6 +739,11 @@ impl DnsResolver {
         self.bootstrap.ipv6.store(enabled, Ordering::Relaxed);
     }
 
+    fn ipv6_enabled(&self) -> bool {
+        self.ipv6.load(Ordering::Relaxed)
+            && (!self.follow_global_ipv6 || self.bootstrap.ipv6.load(Ordering::Relaxed))
+    }
+
     pub fn set_tcp_concurrent(&self, enabled: bool) {
         self.tcp_concurrent.store(enabled, Ordering::Relaxed);
         for resolver in self.outbound_resolvers() {
@@ -768,7 +782,7 @@ impl DnsResolver {
                 "hosts alias loop detected for {host}"
             )));
         }
-        if family == Some(IpFamily::V6) && !self.ipv6.load(Ordering::Relaxed) {
+        if family == Some(IpFamily::V6) && !self.ipv6_enabled() {
             return Err(DnsError::Ipv6Disabled);
         }
 
@@ -833,7 +847,7 @@ impl DnsResolver {
             if let Some(pool4) = &self.config.fakeip_v4 {
                 ips.push(Self::fakeip_address(pool4, &lowered).await?);
             }
-            if self.ipv6.load(Ordering::Relaxed)
+            if self.ipv6_enabled()
                 && let Some(pool6) = &self.config.fakeip_v6
             {
                 ips.push(Self::fakeip_address(pool6, &lowered).await?);
@@ -853,7 +867,7 @@ impl DnsResolver {
             return self.query_record(&lowered, family.record_type()).await;
         }
         let a_res = self.query_record(&lowered, RecordType::A).await;
-        if !self.ipv6.load(Ordering::Relaxed) {
+        if !self.ipv6_enabled() {
             return a_res;
         }
 
@@ -990,7 +1004,7 @@ impl DnsResolver {
         let domain = question.name().to_utf8();
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
         let qtype = question.query_type();
-        let ipv6 = self.ipv6.load(Ordering::Relaxed);
+        let ipv6 = self.ipv6_enabled();
         if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(&domain) {
             let pool = match qtype {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
@@ -1545,7 +1559,7 @@ async fn bootstrap_lookup(
 #[derive(Debug)]
 struct BootstrapResolver {
     servers: Vec<NameServer>,
-    ipv6: AtomicBool,
+    ipv6: Arc<AtomicBool>,
     prefer_h3: bool,
     cache: Arc<WireCache>,
     dhcp: DhcpPool,

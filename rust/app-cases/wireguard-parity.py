@@ -387,6 +387,7 @@ def verify_remote_dns(binary, fixture, fallback_log, protocol):
         mixed, controller_port = free_ports(2)
         body = json.loads(config(mixed, first))
         body["log-level"] = "info"
+        body["ipv6"] = protocol != "tcp"
         body["dns"] = {"enable": True, "nameserver": [f"{LOOPBACK}:{global_port}"],
                        "proxy-server-nameserver": [f"{LOOPBACK}:{endpoint_port}"]}
         # An explicit nameserver tag must yield to the WireGuard adapter.
@@ -404,6 +405,9 @@ def verify_remote_dns(binary, fixture, fallback_log, protocol):
         service_v6 = dict(v6, ip="ipv6.wg.test", answer=v6["ip"])
         check_tcp(mixed, v4)
         assert not peer_log.read_text(), "IP destination triggered remote DNS"
+        if protocol == "tcp":
+            check_tcp(mixed, service_v4)
+            assert request(controller_port, "PATCH", "/configs", {"ipv6": True})[0] == 204
         if protocol == "udp":
             # Start a single UDP association, then resolve a second domain over the same outbound.
             check_udp(mixed, [service_v4, service_v6])
@@ -411,6 +415,15 @@ def verify_remote_dns(binary, fixture, fallback_log, protocol):
         check_tcp(mixed, service_v4)
         check_tcp(mixed, service_v6)
         check_tcp(mixed, service_v4)
+        if protocol == "udp":
+            assert request(controller_port, "PATCH", "/configs", {"ipv6": False})[0] == 204
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.settimeout(0.5)
+                datagram = b"\0\0\0" + target(service_v6["ip"], service_v6["udp"]) + b"IPv6 is disabled"
+                socks["no_reply"](client, mixed, datagram)
+            check_udp(mixed, [service_v4])
+            assert request(controller_port, "PATCH", "/configs", {"ipv6": True})[0] == 204
+            check_udp(mixed, [service_v6])
         requests = peer_log.read_text().splitlines()
         for domain, qtype in (("ipv4.wg.test", 1), ("ipv6.wg.test", 28)):
             assert requests.count(f"dns {protocol} {domain}. {qtype}") == 1, requests
