@@ -17,6 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 granit-parser = "3"
 indexmap = { version = "2", features = ["serde"] }
 lru.workspace = true
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 

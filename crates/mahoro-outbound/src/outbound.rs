@@ -21,7 +21,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
-use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
+use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration, LoopbackRejection};
 use mahoro_tls::ca::parse_fingerprint;
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
 use mahoro_tls::jls::JlsClient;
@@ -99,7 +99,7 @@ async fn resolve_target_addrs(
     let resolved = resolver
         .resolve_real_ip(host)
         .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        .map_err(io::Error::other)?;
     Ok(resolved
         .ips
         .into_iter()
@@ -706,10 +706,7 @@ impl AsyncWrite for DirectStream {
 fn reject_loopback(metadata: &Metadata) -> io::Error {
     io::Error::new(
         io::ErrorKind::ConnectionAborted,
-        format!(
-            "reject loopback connection to: {}",
-            metadata.remote_address()
-        ),
+        LoopbackRejection(metadata.remote_address()),
     )
 }
 

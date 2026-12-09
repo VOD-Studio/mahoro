@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod core_update;
 mod dial_proxy;
+mod dial_retry;
 mod dns_config;
 mod geo_rules;
 mod geo_runtime;

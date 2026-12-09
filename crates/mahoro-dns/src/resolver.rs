@@ -73,6 +73,12 @@ pub enum DnsError {
     NoNameServers,
     /// All upstream queries failed or timed out.
     ResolveFailed(String),
+    /// The requested IPv4 or IPv6 family does not match the literal address.
+    IpVersionMismatch,
+    /// IPv6 resolution is disabled.
+    Ipv6Disabled,
+    /// The reply contained no addresses of the requested family.
+    NoAddresses(String),
     /// Network I/O error.
     Io(std::io::Error),
     /// DNS wire protocol encode/decode error.
@@ -89,7 +95,9 @@ impl fmt::Display for DnsError {
             Self::InvalidNameServer(s) => write!(f, "invalid nameserver: {s}"),
             Self::InvalidDomain(s) => write!(f, "invalid domain name: {s}"),
             Self::NoNameServers => f.write_str("no upstream nameservers configured"),
-            Self::ResolveFailed(s) => write!(f, "dns resolve failed: {s}"),
+            Self::ResolveFailed(s) | Self::NoAddresses(s) => write!(f, "dns resolve failed: {s}"),
+            Self::IpVersionMismatch => f.write_str("dns resolve failed: IP version mismatch"),
+            Self::Ipv6Disabled => f.write_str("dns resolve failed: IPv6 disabled"),
             Self::Io(err) => write!(f, "dns I/O error: {err}"),
             Self::Proto(s) => write!(f, "dns protocol error: {s}"),
             Self::UnsupportedRcode(s) => write!(f, "unsupported RCode type: {s}"),
@@ -98,7 +106,15 @@ impl fmt::Display for DnsError {
     }
 }
 
-impl std::error::Error for DnsError {}
+impl std::error::Error for DnsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Shared(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for DnsError {
     fn from(err: std::io::Error) -> Self {
@@ -649,7 +665,7 @@ impl DnsResolver {
             .into_iter()
             .filter(|addr| !has_ipv4 || is_ipv4(addr))
             .choose(&mut rand::rng())
-            .ok_or_else(|| DnsError::ResolveFailed(format!("no bootstrap addresses for {host}")))
+            .ok_or_else(|| DnsError::NoAddresses(format!("no bootstrap addresses for {host}")))
     }
 
     /// Returns all bootstrap addresses for a DNS server.
@@ -724,13 +740,13 @@ impl DnsResolver {
             )));
         }
         if family == Some(IpFamily::V6) && !self.ipv6.load(Ordering::Relaxed) {
-            return Err(DnsError::ResolveFailed("IPv6 disabled".to_owned()));
+            return Err(DnsError::Ipv6Disabled);
         }
 
         let trimmed = host.trim().trim_end_matches('.');
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
             if family.is_some_and(|family| !family.matches(ip)) {
-                return Err(DnsError::ResolveFailed("IP version mismatch".to_owned()));
+                return Err(DnsError::IpVersionMismatch);
             }
             return Ok(ResolveResult {
                 ips: vec![ip],
@@ -835,7 +851,7 @@ impl DnsResolver {
         let (response, from_cache) = self.exchange_cached(&query).await?;
         let (ips, ttl) = extract_ips_and_ttl(&response, record_type);
         if ips.is_empty() {
-            return Err(DnsError::ResolveFailed(format!(
+            return Err(DnsError::NoAddresses(format!(
                 "no {record_type} records for {domain}"
             )));
         }

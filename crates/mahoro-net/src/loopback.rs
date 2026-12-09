@@ -1,5 +1,16 @@
 //! Source socket registration for the direct outbound's loopback detector.
 
+#[derive(Debug)]
+pub struct LoopbackRejection(pub String);
+
+impl std::fmt::Display for LoopbackRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reject loopback connection to: {}", self.0)
+    }
+}
+
+impl std::error::Error for LoopbackRejection {}
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;

@@ -38,6 +38,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::cache::CacheStore;
 use crate::config::{NamedProxyConfig, RawConfig, StringOrVec, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
+use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
 use crate::geo_rules::GeoRuleLists;
 use crate::geo_runtime::GeoRuntime;
@@ -1271,33 +1272,44 @@ impl Tunnel {
         } else {
             None
         };
-        let dial = matched
-            .adapter
-            .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
-            .await?;
-        let mut outbound = dial.stream;
         let mut initial_upload = 0;
-        if outbound.as_ref().needs_handshake() {
-            if sniffed_prefix.is_empty() {
-                let mut first_payload = [0; 4096];
-                if let Ok(read) = tokio::time::timeout_at(
-                    first_payload_deadline,
-                    inbound.read(&mut first_payload),
-                )
-                .await
-                {
-                    sniffed_prefix.extend_from_slice(&first_payload[..read?]);
-                }
+        let mut retry = DialRetry::new();
+        let dial = loop {
+            if let Some(dial) = retry
+                .attempt(async {
+                    let mut dial = matched
+                        .adapter
+                        .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
+                        .await?;
+                    if dial.stream.as_ref().needs_handshake() {
+                        if sniffed_prefix.is_empty() {
+                            let mut first_payload = [0; 4096];
+                            if let Ok(Ok(read)) = tokio::time::timeout_at(
+                                first_payload_deadline,
+                                inbound.read(&mut first_payload),
+                            )
+                            .await
+                            {
+                                sniffed_prefix.extend_from_slice(&first_payload[..read]);
+                            }
+                        }
+                        if sniffed_prefix.is_empty() {
+                            let _ = dial.stream.write(&[]).await?;
+                        } else {
+                            dial.stream.write_all(&sniffed_prefix).await?;
+                        }
+                        dial.stream.flush().await?;
+                        initial_upload = sniffed_prefix.len() as i64;
+                        sniffed_prefix.clear();
+                    }
+                    Ok(dial)
+                })
+                .await?
+            {
+                break dial;
             }
-            if sniffed_prefix.is_empty() {
-                let _ = outbound.write(&[]).await?;
-            } else {
-                outbound.write_all(&sniffed_prefix).await?;
-            }
-            outbound.flush().await?;
-            initial_upload = sniffed_prefix.len() as i64;
-            sniffed_prefix.clear();
-        }
+        };
+        let mut outbound = dial.stream;
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();
         }
@@ -1574,6 +1586,10 @@ mod tests {
     use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
     use mahoro_dns::resolver::{DnsResolver, ResolverConfig};
     use mahoro_net::dialer::{DialOptions, Dialer};
+    use mahoro_outbound::adapter::{
+        BoxFuture, BoxedStream, DelayHistory, DialContext, ProxyAdapter, ProxyType,
+        with_pending_handshake,
+    };
     use mahoro_rules::rule::RuleWrapper;
     use mahoro_rules::rule::parser::parse_rule_line;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1581,6 +1597,89 @@ mod tests {
 
     use crate::stats::ConnectionManager;
     use crate::tunnel::Tunnel;
+
+    #[tokio::test]
+    async fn failed_early_handshake_replays_the_original_payload_once() {
+        use std::io;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct Pending(Arc<AtomicUsize>);
+
+        impl ProxyAdapter for Pending {
+            fn name(&self) -> &str {
+                "pending"
+            }
+
+            fn proxy_type(&self) -> ProxyType {
+                ProxyType::Direct
+            }
+
+            fn support_udp(&self) -> bool {
+                false
+            }
+
+            fn record_delay(&self, _: u16) {}
+
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+
+            fn dial_tcp<'a>(
+                &'a self,
+                _: &'a Metadata,
+                _: &'a DialContext,
+            ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                Box::pin(async move {
+                    let (stream, mut peer) = tokio::io::duplex(1024);
+                    if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+                        tokio::spawn(async move {
+                            let mut payload = [0; 7];
+                            peer.read_exact(&mut payload).await.unwrap();
+                            peer.write_all(&payload).await.unwrap();
+                            peer.shutdown().await.unwrap();
+                            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                        });
+                    }
+                    Ok(with_pending_handshake(Box::new(stream), None))
+                })
+            }
+        }
+
+        let stats = ConnectionManager::new();
+        let tunnel = Tunnel::new(
+            TunnelMode::Direct,
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+            Arc::new(Dialer::default()),
+            stats.clone(),
+            None,
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        tunnel.insert_proxy(Arc::new(Pending(attempts.clone())));
+        let metadata = Metadata {
+            dst_ip: Some("127.0.0.1".parse().unwrap()),
+            dst_port: 12345,
+            special_proxy: "pending".to_owned(),
+            ..Metadata::default()
+        };
+        let (mut client, inbound) = tokio::io::duplex(1024);
+        client.write_all(b"payload").await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (relay, echo) = tokio::join!(tunnel.handle_tcp(inbound, metadata), async {
+                let mut echo = Vec::new();
+                client.read_to_end(&mut echo).await.unwrap();
+                echo
+            },);
+            relay.unwrap();
+            assert_eq!(echo, b"payload");
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        let (up, down) = stats.total();
+        assert_eq!((up, down), (7, 7));
+    }
 
     #[tokio::test]
     async fn cancelled_tcp_relay_unregisters_its_connection() {

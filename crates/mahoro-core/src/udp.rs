@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_dns::resolver::DnsResolver;
-use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_outbound::adapter::{DirectIpPreference, resolve_direct_udp_target, resolve_udp_target};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
+use crate::dial_retry::DialRetry;
 use crate::stats::{ConnectionTracker, NewTrackerParams};
 use crate::tunnel::Tunnel;
 
@@ -112,11 +112,15 @@ impl Tunnel {
         let mut ctx = self.dial_context();
         ctx.resolver = first.resolver.clone();
         let dial_metadata = metadata.pure();
-        let outbound = timeout(
-            DEFAULT_TCP_TIMEOUT,
-            matched.adapter.dial_datagram(&dial_metadata, &ctx),
-        )
-        .await??;
+        let mut retry = DialRetry::new();
+        let outbound = loop {
+            if let Some(dial) = retry
+                .attempt(matched.adapter.dial_datagram(&dial_metadata, &ctx))
+                .await?
+            {
+                break dial;
+            }
+        };
         let destination = outbound.destination;
         let direct_ip_preference = outbound.direct_ip_preference;
         metadata.remote_dst = outbound.remote_destination;

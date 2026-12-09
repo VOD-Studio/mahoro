@@ -251,6 +251,11 @@
 
 - Snell 出站通过 `obfs-opts.mode: restls` 支持 TLS 1.2 完整握手、`force-tls12` 和 TLS 1.3。独立 Mahoro 和 Front Door 对照参考 mihomo，各通过三组 TCP/UDP 和两组鉴权失败用例。纯 Rust 两端同样通过。实测覆盖 TLS 1.2 AES-GCM 和 P-384/ChaCha20、TLS 1.3 证书指纹、错误密码和错误证书指纹、Restls 脚本，以及 Snell v6 连接复用。原生用例的 Front Door 回退日志为空。Rust 出站使用 rustls ClientHello 和 TLS 1.2 完整握手，显式选择 Chrome、Firefox、Safari 或 iOS 指纹的出站仍由 Front Door 调用参考 mihomo。原生出站的 TLS 1.2 票据恢复待迁移。[Restls 双向实机对照](app-cases/snell-restls-parity.py)
 
+## 隧道拨号重试
+
+- TCP 和 UDP 隧道共享 5 秒拨号预算，临时失败时从 10 毫秒起带抖动地退避，最多尝试十次。DNS 地址族错误、无地址应答及回环拒绝会提前返回。提前握手失败时保留首包，拨号成功后按实际转发字节记账。
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **6/6** 个回环 SOCKS5 场景，覆盖首次成功、两次失败后恢复和十次失败。单元测试验证提前握手失败后完整重放首包及连接统计。[拨号重试实机对照](app-cases/dial-retry-parity.py)
+
 ## SOCKS5 UDP
 
 - `socks-port` 和 `mixed-port` 同时监听 TCP 和 UDP。UDP ASSOCIATE 保持 TCP 控制流，数据报按客户端 UDP 源地址复用出站 socket。两种端口的 UDP 连接都报告 `DEFAULT-SOCKS`。
