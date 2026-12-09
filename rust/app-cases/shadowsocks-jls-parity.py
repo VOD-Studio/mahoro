@@ -33,6 +33,8 @@ METHODS = (
     ("ClassicUser", "aes-128-gcm", "", "classic-user-password"),
     ("SS2022", "2022-blake3-aes-128-gcm", udp["PSK16"], udp["USER16"]),
 )
+FINGERPRINTS = {"Classic": "firefox", "Stream": "chrome120", "Plain": "safari16",
+                "ClassicUser": "firefox120", "SS2022": "chrome"}
 
 
 def select(control, name):
@@ -50,7 +52,7 @@ def expect_session(control, listener, network, user, chain):
     raise AssertionError((listener, network, user, chain, entries))
 
 
-def verify(client, server, cover, tcp_port, udp_port):
+def verify(client, server, cover, tcp_port, udp_port, *, fingerprints=False):
     ctl, mixed, client_ctl, client_mixed, invalid_port, *ports = free_ports(5 + 2 * len(METHODS))
     layer = {"enable": True, "dest": f"{LOOPBACK}:{cover.server_address[1]}",
              "sni": "localhost", "users": [OUTER], "proxy": "Cover", "alpn": ALPN,
@@ -70,6 +72,8 @@ def verify(client, server, cover, tcp_port, udp_port):
                 "plugin-opts": OUTER | {"host": "localhost"}}
         if name in ("Stream", "Plain"):
             node["plugin-opts"]["alpn"] = ALPN
+        if fingerprints:
+            node["client-fingerprint"] = FINGERPRINTS[name]
         proxies.append(node)
         proxies.extend(node | {"name": f"{name}-Uot{version}", "port": stream_port,
                                "udp-over-tcp": True, "udp-over-tcp-version": version}
@@ -97,15 +101,24 @@ rules: ['AND,((IN-USER,outer),(DST-PORT,{tcp_port})),OuterTcp',
         'AND,((IN-USER,inner),(DST-PORT,{udp_port})),InnerUdp',
         'AND,((NETWORK,udp),(DST-PORT,{udp_port})),AnonymousUdp', 'MATCH,REJECT']
 """
-    client_config = f"""mixed-port: {client_mixed}
+    udp_target = socks["target"](LOOPBACK, udp_port)
+    hellos = {}
+    with tempfile.TemporaryDirectory(prefix="mahoro-shadowsocks-jls-") as home, ExitStack() as taps:
+        captures = {}
+        if fingerprints:
+            probe = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
+            for proxy in proxies:
+                if "udp-over-tcp-version" in proxy:
+                    captures[proxy["name"]], proxy["port"] = probe["capture_client_hello"](
+                        taps, proxy["port"], proxy["client-fingerprint"],
+                    )
+        client_config = f"""mixed-port: {client_mixed}
 mode: rule
 log-level: warning
 proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([proxy['name'] for proxy in proxies])}}}]
 rules: ['MATCH,Choose']
 """
-    udp_target = socks["target"](LOOPBACK, udp_port)
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowsocks-jls-") as home:
         fallback = Path(home, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with (daemon(server, server_config, ctl, mixed, env=env),
@@ -120,13 +133,19 @@ rules: ['MATCH,Choose']
                     expect_session(ctl, name, "tcp", user, user.capitalize() + "Tcp")
                 for version in (None, 1, 2):
                     if version:
-                        select(client_ctl, f"{name}-Uot{version}")
+                        variant = f"{name}-Uot{version}"
+                        select(client_ctl, variant)
                     udp_user = user if version or inner else ""
                     with ExitStack() as flows:
                         sock = socks["start_client"](flows, seconds=5)
                         socks["exchange"](sock, client_mixed, udp_target, b"jls shadowsocks datagram")
                         listener = f"{name}-Uot" if version else name
                         expect_session(ctl, listener, "udp", udp_user, (udp_user or "anonymous").capitalize() + "Udp")
+                    if version and fingerprints:
+                        hello, _ = captures[variant].hellos.get(timeout=5)
+                        if name in ("Stream", "Plain"):
+                            assert dict(hello[-1])[16] == "000908687474702f312e31", (variant, hello)
+                        hellos[variant] = hello
                 print(f"{client} -> {server}: Shadowsocks JLS {name} TCP, UDP and UoT passed", flush=True)
 
             for name in ("WrongInner", "WrongOuter"):
@@ -153,6 +172,7 @@ rules: ['MATCH,Choose']
                 assert time.monotonic() - start >= 0.6
             print(f"{server}: Shadowsocks JLS routed TLS fallback and rate limit passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
+    return hellos
 
 
 def main():
@@ -160,6 +180,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -171,15 +192,19 @@ def main():
         cover.context.set_servername_callback(lambda *_: cover.client_hello.set())
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
-        verify(original, original, cover, tcp, datagram)
+        options = {"fingerprints": args.fingerprints}
+        expected = verify(original, original, cover, tcp, datagram, **options)
         for binary in (args.build, args.front_door):
             if binary:
                 binary = str(Path(binary).resolve())
-                verify(original, binary, cover, tcp, datagram)
-                verify(binary, original, cover, tcp, datagram)
+                actual = verify(original, binary, cover, tcp, datagram, **options)
+                assert actual == expected, (actual, expected)
+                actual = verify(binary, original, cover, tcp, datagram, **options)
+                assert actual == expected, (actual, expected)
         if args.build:
             build = str(Path(args.build).resolve())
-            verify(build, build, cover, tcp, datagram)
+            actual = verify(build, build, cover, tcp, datagram, **options)
+            assert actual == expected, (actual, expected)
 
 
 if __name__ == "__main__":

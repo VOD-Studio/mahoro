@@ -3303,9 +3303,6 @@ fn parse_base_proxy(
                         Some(_) => return Err("JLS plugin options must be a mapping".to_owned()),
                     };
                     let fields = StructureDecoder::new_weak(map);
-                    if configured_browser_fingerprint(&fields)? {
-                        return Err("requested JLS client fingerprint is unavailable".to_owned());
-                    }
                     Some(ShadowsocksPlugin::Jls(parse_jls_plugin(
                         &StructureDecoder::new_weak(options),
                         &fields,
