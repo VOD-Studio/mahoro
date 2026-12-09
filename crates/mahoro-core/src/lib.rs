@@ -7,6 +7,7 @@ mod dial_proxy;
 mod dns_config;
 mod geo_rules;
 mod geo_runtime;
+pub mod process;
 pub mod proxy_provider;
 mod resource;
 pub mod rule_provider;

@@ -260,6 +260,11 @@ impl UdpSessions {
             ingress.user,
         );
         metadata.network = Network::Udp;
+        metadata.raw_src_addr = Some(source);
+        metadata.raw_dst_addr = packet
+            .target
+            .to_socket_addr()
+            .map(crate::canonical_socket_addr);
         metadata.dscp = dscp;
         metadata.special_proxy = ingress.proxy;
         metadata.special_rules = ingress.rule;

@@ -198,9 +198,11 @@ where
 }
 
 fn set_target(metadata: &mut Metadata, target: SocksAddr) {
-    metadata.dst_ip = target
-        .to_socket_addr()
-        .map(|address| address.ip().to_canonical());
+    let destination = target.to_socket_addr().map(crate::canonical_socket_addr);
+    if metadata.raw_src_addr.is_some() {
+        metadata.raw_dst_addr = destination;
+    }
+    metadata.dst_ip = destination.map(|address| address.ip());
     metadata.dst_port = target.port();
     metadata.host = match target {
         SocksAddr::Domain(host, _) => host,
@@ -336,6 +338,9 @@ async fn relay_mux_child<IO>(
     let mut stream = ReplyStream::new(stream);
     let _ = match request {
         StreamRequest::Tcp(target) => {
+            metadata.raw_src_addr = metadata
+                .src_ip
+                .map(|ip| SocketAddr::new(ip, metadata.src_port));
             set_target(&mut metadata, target);
             if metadata.host == sing_mux::BRUTAL_EXCHANGE {
                 sing_mux::exchange_brutal(&mut stream, mux.options.brutal, |rate| {
@@ -370,6 +375,9 @@ async fn relay_vmess_child(
     metadata.in_port = 0;
     let _ = match child {
         vmess_mux::Child::Tcp(mut stream, target) => {
+            metadata.raw_src_addr = metadata
+                .src_ip
+                .map(|ip| SocketAddr::new(ip, metadata.src_port));
             set_target(&mut metadata, target);
             relay_tcp(&mut stream, metadata, mux, tunnel).await
         }
@@ -532,6 +540,13 @@ pub(crate) async fn route_datagrams(
             None => receive().await?,
         };
         let mut session_metadata = metadata.clone();
+        if session_metadata.inbound_type != InboundType::Snell {
+            session_metadata.raw_src_addr = metadata.raw_src_addr.or_else(|| {
+                metadata
+                    .src_ip
+                    .map(|ip| SocketAddr::new(ip, metadata.src_port))
+            });
+        }
         set_target(&mut session_metadata, first.target.clone());
         let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let upload = async {

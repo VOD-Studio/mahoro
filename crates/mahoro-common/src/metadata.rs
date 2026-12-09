@@ -257,6 +257,12 @@ pub struct Metadata {
     pub dscp: u8,
     /// Protocol-sniffed host (takes precedence in domain rules when non-empty).
     pub sniff_host: String,
+    /// Original local endpoint supplied by the inbound for package resolution.
+    #[serde(skip)]
+    pub raw_src_addr: Option<SocketAddr>,
+    /// Original remote endpoint supplied by the inbound for package resolution.
+    #[serde(skip)]
+    pub raw_dst_addr: Option<SocketAddr>,
 }
 
 impl Metadata {

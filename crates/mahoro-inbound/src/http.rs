@@ -70,6 +70,8 @@ where
             src_port: peer_addr.port(),
             in_ip: Some(local_addr.ip().to_canonical()),
             in_port: local_addr.port(),
+            raw_src_addr: Some(crate::canonical_socket_addr(peer_addr)),
+            raw_dst_addr: Some(crate::canonical_socket_addr(local_addr)),
             in_name: route.name.to_owned(),
             special_proxy: route.proxy.to_owned(),
             special_rules: route.rule.to_owned(),

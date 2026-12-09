@@ -41,6 +41,7 @@ use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
 use crate::dns_config::Geodata;
 use crate::geo_rules::GeoRuleLists;
 use crate::geo_runtime::GeoRuntime;
+use crate::process::find_process;
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
@@ -978,8 +979,8 @@ impl Tunnel {
             metadata.dst_ip = Some(ip.to_canonical());
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
-        let mut process_pending = mahoro_net::process::SUPPORTED
-            && !cfg!(feature = "android-cmfa")
+        let mut process_pending = (mahoro_net::process::SUPPORTED
+            || cfg!(feature = "android-cmfa"))
             && metadata.inbound_type != InboundType::Inner
             && process_mode != FindProcessMode::Off as u8;
         if process_pending && process_mode == FindProcessMode::Always as u8 {
@@ -1514,29 +1515,6 @@ where
     tokio::select! {
         _ = cancel.notified() => Ok(()),
         res = async { tokio::try_join!(up_fut, down_fut) } => res.map(|_| ()),
-    }
-}
-
-async fn find_process(metadata: &mut Metadata) {
-    let Some(address) = metadata.src_ip else {
-        return;
-    };
-    let network = metadata.network.as_str();
-    let port = metadata.src_port;
-    let result = tokio::task::spawn_blocking(move || {
-        mahoro_net::process::find_process(network, address, port)
-    })
-    .await;
-    if let Ok(Ok((uid, path))) = result {
-        metadata.uid = uid;
-        metadata.process_path = path.to_string_lossy().into_owned();
-        metadata.process = if cfg!(target_os = "android") {
-            metadata.process_path.clone()
-        } else {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
     }
 }
 

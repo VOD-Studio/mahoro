@@ -93,6 +93,7 @@ pub(crate) fn socks_addr_to_metadata(
         ),
         SocksAddr::Domain(host, port) => (None, host.clone(), *port),
     };
+    let sing_inbound = matches!(inbound_type, InboundType::Vmess | InboundType::Vless);
     Metadata {
         network: Network::Tcp,
         inbound_type,
@@ -105,6 +106,10 @@ pub(crate) fn socks_addr_to_metadata(
         in_ip: Some(local_addr.ip().to_canonical()),
         in_port: local_addr.port(),
         in_user: user,
+        raw_src_addr: sing_inbound.then(|| crate::canonical_socket_addr(peer_addr)),
+        raw_dst_addr: dst_ip
+            .filter(|_| sing_inbound)
+            .map(|ip| SocketAddr::new(ip, dst_port)),
         ..Default::default()
     }
 }

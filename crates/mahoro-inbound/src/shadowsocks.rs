@@ -198,6 +198,10 @@ impl ShadowsocksService {
         );
         metadata.special_proxy = route.proxy.to_owned();
         metadata.special_rules = route.rule.to_owned();
+        if !self.uses_shared_udp_sessions() {
+            metadata.raw_src_addr = Some(crate::canonical_socket_addr(connection.peer));
+            metadata.raw_dst_addr = target.to_socket_addr().map(crate::canonical_socket_addr);
+        }
         relay_sing_tcp(stream, metadata, self.mux, connection, tunnel).await
     }
 

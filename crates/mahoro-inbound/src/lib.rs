@@ -29,6 +29,15 @@ use std::task::{Context, Poll};
 use mahoro_net::tcp_brutal::BrutalSocket;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+fn canonical_socket_addr(address: SocketAddr) -> SocketAddr {
+    let ip = address.ip().to_canonical();
+    if ip == address.ip() {
+        address
+    } else {
+        SocketAddr::new(ip, address.port())
+    }
+}
+
 #[derive(Clone)]
 pub struct ProxyConnection {
     pub peer: SocketAddr,
