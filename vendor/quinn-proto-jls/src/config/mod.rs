@@ -569,6 +569,8 @@ pub struct ClientConfig {
 
     /// QUIC protocol version to use
     pub(crate) version: u32,
+    /// Preferred version from a preceding Version Negotiation exchange.
+    pub(crate) negotiated_from: Option<u32>,
 }
 
 impl ClientConfig {
@@ -582,6 +584,7 @@ impl ClientConfig {
                 RandomConnectionIdGenerator::new(MAX_CID_SIZE).generate_cid()
             }),
             version: 1,
+            negotiated_from: None,
         }
     }
 
@@ -618,6 +621,14 @@ impl ClientConfig {
     /// Set the QUIC version to use
     pub fn version(&mut self, version: u32) -> &mut Self {
         self.version = version;
+        self
+    }
+
+    /// Validate authenticated version information on a v1/v2 negotiation retry.
+    ///
+    /// Legacy peers without the version information parameter are supported.
+    pub fn negotiated_from(&mut self, original: u32) -> &mut Self {
+        self.negotiated_from = Some(original);
         self
     }
 }

@@ -9,12 +9,13 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
-use mahoro_transport::shadowquic::{Association, Session, parse_version};
+use mahoro_transport::shadowquic::{Association, Session, parse_versions};
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{CubicConfig, NewRenoConfig};
 use quinn_jls::crypto::rustls::QuicClientConfig;
 use quinn_jls::{
-    ClientConfig, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt, rustls,
+    ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
+    rustls,
 };
 use tokio::sync::Mutex;
 
@@ -35,7 +36,7 @@ pub(super) struct ShadowQuic {
     password: String,
     sni: String,
     alpn: Vec<Vec<u8>>,
-    version: u32,
+    versions: Vec<u32>,
     udp_over_stream: bool,
     transport: Arc<TransportConfig>,
     interface: Option<String>,
@@ -85,17 +86,7 @@ impl ShadowQuic {
         if flag("zero-rtt")? {
             return Err("ShadowQUIC zero-rtt is unsupported".into());
         }
-        let mut versions = strings("quic-versions")?
-            .unwrap_or_default()
-            .iter()
-            .map(|version| parse_version(version))
-            .collect::<Result<Vec<_>, _>>()?;
-        versions.dedup();
-        let version = match versions.as_slice() {
-            [] => 1,
-            [version] => *version,
-            _ => return Err("ShadowQUIC version negotiation is unsupported".into()),
-        };
+        let versions = parse_versions(&strings("quic-versions")?.unwrap_or_default())?;
         let sni = text("sni")?
             .filter(|sni| !sni.is_empty())
             .unwrap_or_else(|| server.clone());
@@ -131,7 +122,7 @@ impl ShadowQuic {
             server,
             port,
             sni,
-            version,
+            versions,
             username: text("username")?.unwrap_or_default(),
             password: text("password")?.unwrap_or_default(),
             alpn: alpn.into_iter().map(String::into_bytes).collect(),
@@ -174,7 +165,7 @@ impl ShadowQuic {
             options.routing_mark = self.mark;
         }
         let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.supported_versions(vec![self.version]);
+        endpoint_config.supported_versions(self.versions.clone());
         let runtime = Arc::new(TokioRuntime);
         let endpoint = if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
             Endpoint::new_with_abstract_socket(
@@ -190,13 +181,26 @@ impl ShadowQuic {
                 .into_std()?;
             Endpoint::new(endpoint_config, None, socket, runtime)?
         };
-        let config = self.client_config(context.custom_trust_certificates())?;
-        let connecting = endpoint
-            .connect_with(config, peer, &self.sni)
-            .map_err(io::Error::other)?;
-        let connection = tokio::time::timeout(options.connect_timeout, connecting)
-            .await?
-            .map_err(io::Error::other)?;
+        let mut config = self.client_config(context.custom_trust_certificates())?;
+        let original = self.versions[0];
+        let connection = tokio::time::timeout(options.connect_timeout, async {
+            let initial = endpoint
+                .connect_with(config.clone(), peer, &self.sni)
+                .map_err(io::Error::other)?;
+            let result = match initial.await {
+                Err(ConnectionError::VersionNegotiation(version)) => {
+                    // Both attempts share the same socket and deadline, including dialer-proxy.
+                    config.version(version).negotiated_from(original);
+                    endpoint
+                        .connect_with(config, peer, &self.sni)
+                        .map_err(io::Error::other)?
+                        .await
+                }
+                result => result,
+            };
+            result.map_err(io::Error::other)
+        })
+        .await??;
         if connection.is_jls() != Some(true) {
             connection.close(0u32.into(), b"JLS authentication failed");
             return Err(io::Error::new(
@@ -225,7 +229,7 @@ impl ShadowQuic {
         let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = ClientConfig::new(Arc::new(crypto));
         config
-            .version(self.version)
+            .version(self.versions[0])
             .transport_config(self.transport.clone());
         Ok(config)
     }

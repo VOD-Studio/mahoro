@@ -33,7 +33,7 @@ use crate::{
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner, IssuedCid,
-    }, token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload}, transport_parameters::{PreferredAddress, TransportParameters},
+    }, token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload}, transport_parameters::{PreferredAddress, TransportParameters, VersionInformation},
 };
 
 /// The main entry point to the library
@@ -394,7 +394,8 @@ impl Endpoint {
             None,
             &mut self.rng,
         );
-        params.chosen_version = (config.version == crate::QUIC_VERSION_2).then_some(config.version);
+        params.version_information =
+            VersionInformation::for_handshake(config.version, &self.config.supported_versions);
         let tls = config
             .crypto
             .start_session(config.version, server_name, &params)
@@ -403,7 +404,7 @@ impl Endpoint {
                 self.index.connection_ids.remove(&loc_cid);
             })?;
 
-        let conn = self.add_connection(
+        let mut conn = self.add_connection(
             ch,
             config.version,
             remote_id,
@@ -421,6 +422,7 @@ impl Endpoint {
                 server_name: server_name.into(),
             },
         );
+        conn.negotiated_from = config.negotiated_from;
         Ok((ch, conn))
     }
 
@@ -704,7 +706,8 @@ impl Endpoint {
         params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
         params.original_dst_cid = Some(incoming.token.orig_dst_cid);
         params.retry_src_cid = incoming.token.retry_src_cid;
-        params.chosen_version = (version == crate::QUIC_VERSION_2).then_some(version);
+        params.version_information =
+            VersionInformation::for_handshake(version, &self.config.supported_versions);
         let mut pref_addr_cid = None;
         if server_config.has_preferred_address() {
             let cid = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx));

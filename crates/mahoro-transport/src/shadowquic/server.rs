@@ -28,7 +28,7 @@ const MIN_BURST: f64 = 1452.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerOptions {
     pub alpn: Vec<String>,
-    pub version: u32,
+    pub versions: Vec<u32>,
     pub max_idle_time: Duration,
     pub stream_window: u64,
     pub connection_window: u64,
@@ -333,7 +333,7 @@ impl Server {
         });
         let mut config = EndpointConfig::default();
         config
-            .supported_versions(vec![options.version])
+            .supported_versions(options.versions.clone())
             .jls_packet_forwarder(forwarder);
         let runtime = Arc::new(TokioRuntime);
         let socket = runtime.wrap_udp_socket(socket)?;

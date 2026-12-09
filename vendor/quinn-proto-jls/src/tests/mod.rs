@@ -149,40 +149,62 @@ fn version_negotiate_client() {
     // packet
     let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
         || Box::new(RandomConnectionIdGenerator::new(0));
-    let mut client = Endpoint::new(
-        Arc::new(EndpointConfig {
-            connection_id_generator_factory: Arc::new(cid_generator_factory),
-            ..Default::default()
-        }),
-        None,
-        true,
-    );
-    let (_, mut client_ch) = client
-        .connect(Instant::now(), client_config(), server_addr, "localhost")
-        .unwrap();
-    let now = Instant::now();
-    let mut buf = Vec::with_capacity(client.config().get_max_udp_payload_size() as usize);
-    let opt_event = client.handle(
-        now,
-        server_addr,
-        None,
-        None,
-        // Version negotiation packet for reserved version, with empty DCID
-        hex!(
-            "80 00000000 00 04 00000000
-             0a1a2a3a"
-        )[..]
-            .into(),
-        &mut buf,
-    );
-    if let Some(DatagramEvent::ConnectionEvent(_, event)) = opt_event {
-        client_ch.handle_event(event);
+    for (available, expected) in [
+        (vec![1], ConnectionError::VersionMismatch),
+        (vec![1, QUIC_VERSION_2], ConnectionError::VersionNegotiation(QUIC_VERSION_2)),
+    ] {
+        let mut client = Endpoint::new(
+            Arc::new(EndpointConfig {
+                connection_id_generator_factory: Arc::new(cid_generator_factory),
+                supported_versions: available,
+                ..Default::default()
+            }),
+            None,
+            true,
+        );
+        let mut config = client_config();
+        config.initial_dst_cid_provider(Arc::new(|| ConnectionId::new(&[0; 8])));
+        let now = Instant::now();
+        let (_, mut client_ch) = client.connect(now, config, server_addr, "localhost").unwrap();
+        let mut handle = |data: &[u8]| {
+            if let Some(DatagramEvent::ConnectionEvent(_, event)) =
+                client.handle(now, server_addr, None, None, data.into(), &mut Vec::new())
+            {
+                client_ch.handle_event(event);
+            }
+            client_ch.poll()
+        };
+        for invalid in [
+            // Incorrect source CID, incomplete list, and echo of the attempted version.
+            &hex!("80 00000000 00 08 0000000000000001 6b3343cf")[..],
+            &hex!("80 00000000 00 08 0000000000000000 6b3343cf 12")[..],
+            &hex!("80 00000000 00 08 0000000000000000 00000001 6b3343cf")[..],
+        ] {
+            assert_matches!(handle(invalid), None);
+        }
+        assert_matches!(
+            handle(&hex!("80 00000000 00 08 0000000000000000 0a1a2a3a 6b3343cf")),
+            Some(Event::ConnectionLost { reason }) if reason == expected
+        );
     }
+}
+
+#[test]
+fn negotiation_retry_checks_authenticated_offers() {
+    let _guard = subscribe();
+    let mut endpoint = EndpointConfig::default();
+    endpoint.supported_versions(vec![1, QUIC_VERSION_2]);
+    let mut pair = Pair::new(Arc::new(endpoint), server_config());
+    let mut retry = client_config();
+    retry.version(1).negotiated_from(QUIC_VERSION_2);
+    let ch = pair.begin_connect(retry);
+    pair.drive();
+    let connection = pair.client_conn_mut(ch);
+    assert_matches!(connection.poll(), Some(Event::HandshakeDataReady));
     assert_matches!(
-        client_ch.poll(),
-        Some(Event::ConnectionLost {
-            reason: ConnectionError::VersionMismatch,
-        })
+        connection.poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::TransportError(error) })
+            if error.code == TransportErrorCode::VERSION_NEGOTIATION_ERROR
     );
 }
 

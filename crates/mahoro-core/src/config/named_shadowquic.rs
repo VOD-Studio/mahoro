@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::shadowquic::{ServerOptions, parse_version};
+use mahoro_transport::shadowquic::{ServerOptions, parse_versions};
 
 use super::named_tunnel::{decode_flag, decode_text, go_kind};
 use super::split_tunnel_address;
@@ -45,14 +45,9 @@ impl NamedShadowQuic {
         if alpn.is_empty() {
             alpn.push("h3".to_owned());
         }
-        let mut versions = strings(fields, "quic-versions")?
-            .iter()
-            .map(|label| parse_version(label))
-            .collect::<Result<Vec<_>, _>>()?;
-        versions.dedup();
+        let versions = parse_versions(&strings(fields, "quic-versions")?)?;
         let congestion = text("congestion-controller")?;
-        let unsupported_options = versions.len() > 1
-            || decode_flag(fields, "zero-rtt", false)?
+        let unsupported_options = decode_flag(fields, "zero-rtt", false)?
             || matches!(congestion.as_str(), "bbr" | "bbr_meta_v1" | "bbr_meta_v2")
             || !matches!(text("up")?.as_str(), "" | "0")
             || !matches!(text("down")?.as_str(), "" | "0")
@@ -70,7 +65,7 @@ impl NamedShadowQuic {
         Ok(Self {
             server: ServerOptions {
                 alpn,
-                version: versions.first().copied().unwrap_or(1),
+                versions,
                 max_idle_time: Duration::from_millis(unsigned("max-idle-time", 30_000)?),
                 stream_window: unsigned("recv-window-conn", 15 * 1024 * 1024 / 10)?,
                 connection_window: unsigned("recv-window", 64 * 1024 * 1024 / 10)?,

@@ -29,7 +29,21 @@ const EXTENSION_GET_STATS: u8 = 0;
 const EXTENSION_NOT_AVAILABLE: [u8; 2] = [1, 0];
 const CONNECTION_STATS_SIZE: u32 = 26;
 
-pub fn parse_version(value: &str) -> Result<u32, String> {
+pub fn parse_versions(values: &[String]) -> Result<Vec<u32>, String> {
+    let mut versions = Vec::new();
+    for label in values {
+        let version = parse_version(label)?;
+        if !versions.contains(&version) {
+            versions.push(version);
+        }
+    }
+    if versions.is_empty() {
+        versions.push(1);
+    }
+    Ok(versions)
+}
+
+fn parse_version(value: &str) -> Result<u32, String> {
     match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
         "v1" | "1" | "rfc9000" | "rfc-9000" => Ok(1),
         "v2" | "2" | "rfc9369" | "rfc-9369" => Ok(quinn_proto_jls::QUIC_VERSION_2),

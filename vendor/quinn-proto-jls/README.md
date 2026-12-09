@@ -2,7 +2,7 @@
 
 Vendored from the crates.io `quinn-proto-jls` 0.4.1 release at source revision `6afb0d35e064db6fcb5eb021f8acb60d84d4ff5b`. The original MIT and Apache-2.0 licenses are included. [Registry release](https://crates.io/crates/quinn-proto-jls/0.4.1)
 
-Mahoro adds explicitly selected QUIC v2 packet types, TLS key selection, Retry integrity, and authenticated version information. QUIC v2 is enabled through `EndpointConfig::supported_versions`. The carrier uses a fixed version for each connection, with separate endpoints and TLS session stores for v1 and v2. The pinned mihomo peer can complete a fixed-version handshake without sending `version_information`. [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html) · [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)
+Mahoro adds QUIC v2 packet types, TLS key selection, and Retry integrity. `EndpointConfig::supported_versions` can enable v1 and v2 on one endpoint. A valid Version Negotiation response can select a mutually supported version for a fresh handshake. When the peer sends authenticated `version_information`, a negotiating client verifies that it confirms the switch. The pinned mihomo peer omits this parameter, so ShadowQUIC also supports a legacy retry followed by normal JLS authentication. [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html) · [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)
 
 Mahoro supplies `EndpointConfig::jls_packet_forwarder` so a ShadowQUIC listener can hand unauthenticated traffic to the configured UDP tunnel. The hook receives captured datagrams, unsupported-version probes, and subsequent packets for the forwarding path. Known QUIC connections keep their own packet routes.
 

@@ -79,42 +79,82 @@ def verify(probe, binary, original, version, target):
           flush=True)
 
 
-def verify_version_probe(probe, binary, original, version, target, negotiate):
+def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavior, hop_binary=None):
     other = "v2" if version == "v1" else "v1"
     with tempfile.TemporaryDirectory(prefix="shadowquic-version-probe-") as directory, ExitStack() as stack:
         certificate = str(Path(directory, "cover.der"))
-        cover = stack.enter_context(cover_listener(probe, version if negotiate else other, certificate))
+        cover = stack.enter_context(cover_listener(
+            probe, other if behavior == "ordinary upstream" else version, certificate))
         ctl, mixed, inbound = free_ports(3)
         listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
                     "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
                     "jls-upstream": {"addr": f"{LOOPBACK}:{cover}", "sni": "localhost"}}
         config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
                   "rules": [f"IN-USER,{USER},DIRECT", f"DST-PORT,{cover},DIRECT", "MATCH,REJECT"]}
-        log = Path(directory, "fallback.log")
+        log = Path(directory, "listener-fallback.log")
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
-        if negotiate:
-            client_ctl, client_mixed = free_ports(2)
-            proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": inbound,
-                     "username": USER, "password": PASSWORD, "sni": "localhost",
-                     "quic-versions": [other, version]}
-            client = {"mixed-port": client_mixed, "mode": "rule", "log-level": "warning",
-                      "rules": ["MATCH,Peer"], "proxies": [proxy]}
-            stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed))
-            address = carrier["socks"]["target"](LOOPBACK, target)
-            with outbound["tunnel"](client_mixed, address) as stream:
-                outbound["exchange_tcp"](stream, b"JLS after upstream version negotiation")
-                connections = snapshot(ctl)["connections"] or []
-                assert any(row["metadata"]["inboundUser"] == USER for row in connections), connections
-        else:
+        if behavior == "ordinary upstream":
             subprocess.run([probe, "cover-client", other, f"{LOOPBACK}:{inbound}", certificate],
                            check=True, timeout=6)
+        else:
+            client_ctl, client_mixed = free_ports(2)
+            versions = [version, other] if behavior == "configured preference" else [other, version]
+            repeated = " RFC_9369 " if versions[0] == "v2" else " RFC_9000 "
+            proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": inbound,
+                     "username": USER, "password": PASSWORD, "sni": "localhost",
+                     "quic-versions": [*versions, repeated], "udp-over-stream": version == "v2"}
+            client = {"mixed-port": client_mixed, "mode": "rule", "log-level": "warning",
+                      "rules": ["MATCH,Peer"], "proxies": [proxy]}
+            if hop_binary:
+                hop_ctl, hop_port = free_ports(2)
+                hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
+                stack.enter_context(daemon(hop_binary, json.dumps(hop), hop_ctl, hop_port))
+                client["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
+                                          "port": hop_port, "udp": True})
+                proxy["dialer-proxy"] = "Hop"
+            client_log = Path(directory, "client-fallback.log")
+            stack.enter_context(daemon(client_binary, json.dumps(client), client_ctl, client_mixed,
+                                       env={"RUST_ANYTHING_FALLBACK_LOG": str(client_log)}))
+            socks = carrier["socks"]
+            address = socks["target"](LOOPBACK, tcp)
+            with outbound["tunnel"](client_mixed, address) as stream:
+                outbound["exchange_tcp"](stream, b"JLS after upstream version negotiation")
+                datagrams = socks["start_client"](stack, seconds=5)
+                udp_address = socks["target"](LOOPBACK, udp)
+                assert socks["exchange"](datagrams, client_mixed, udp_address, b"UDP through selected QUIC")
+                connections = snapshot(ctl)["connections"] or []
+                assert any(row["metadata"]["inboundUser"] == USER for row in connections), connections
+                if hop_binary:
+                    hops = [row["metadata"] for row in snapshot(hop_ctl)["connections"] or []
+                            if row["metadata"]["network"] == "udp"]
+                    assert len(hops) == 1 and hops[0]["destinationPort"] == str(inbound), hops
+            assert not client_log.exists() or not client_log.read_bytes(), client_log
         connections = snapshot(ctl)["connections"] or []
-        assert any(row["metadata"]["destinationPort"] == str(cover) and
-                   row["metadata"]["type"] == "Inner" for row in connections), connections
+        probed = any(row["metadata"]["destinationPort"] == str(cover) and
+                     row["metadata"]["type"] == "Inner" for row in connections)
+        assert probed == (behavior != "configured preference"), connections
         assert not log.exists() or not log.read_bytes(), log
-    result = "upstream Version Negotiation followed by JLS" if negotiate else "ordinary QUIC upstream"
-    print(f"{binary}: {other} probe to {version} listener, {result} passed", flush=True)
+    route = " via SOCKS5" if hop_binary else ""
+    print(f"{client_binary} -> {binary}: {version} listener, {behavior}{route} passed", flush=True)
+
+
+def verify_dual_listener(probe, binary, target):
+    ctl, mixed, inbound = free_ports(3)
+    config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+              "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"],
+              "listeners": [{"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                             "quic-versions": ["v2", "v1", "RFC_9369"],
+                             "users": [{"username": USER, "password": PASSWORD}],
+                             "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}]}
+    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-dual-") as directory:
+        log = Path(directory, "fallback.log")
+        with daemon(binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+            for version in ("v1", "v2"):
+                subprocess.run([probe, "stats", version, f"{LOOPBACK}:{inbound}", str(target), PASSWORD],
+                               check=True, timeout=6)
+        assert not log.exists() or not log.read_bytes(), log
+    print(f"{binary}: v1 and v2 accepted by the same listening endpoint", flush=True)
 
 
 def main():
@@ -124,16 +164,31 @@ def main():
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--probe", default="target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe")
     parser.add_argument("--version-probes", action="store_true", help="include locally unsupported QUIC versions")
+    parser.add_argument("--negotiate", action="store_true", help="compare the configured version order and retry")
+    parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
     probe = str(Path(args.probe).resolve())
-    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])) as target:
+    original = binaries[0]
+    with ExitStack() as stack:
+        tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(
+            (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))
+        udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), carrier["socks"]["Echo"])))
         for version in ("v1", "v2"):
             for binary in binaries:
-                verify(probe, binary, binaries[0], version, target)
-                if args.version_probes:
-                    for negotiate in (False, True):
-                        verify_version_probe(probe, binary, binaries[0], version, target, negotiate)
+                if args.negotiate:
+                    for client in binaries:
+                        for behavior in ("configured preference", "negotiated retry"):
+                            verify_version_probe(probe, binary, client, version, tcp, udp, behavior,
+                                                 original if args.dialer_proxy else None)
+                else:
+                    verify(probe, binary, original, version, tcp)
+                    if args.version_probes:
+                        for behavior in ("ordinary upstream", "negotiated retry"):
+                            verify_version_probe(probe, binary, original, version, tcp, udp, behavior)
+        if args.negotiate:
+            for binary in binaries:
+                verify_dual_listener(probe, binary, tcp)
 
 
 if __name__ == "__main__":

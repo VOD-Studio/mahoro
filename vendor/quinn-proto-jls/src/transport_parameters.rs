@@ -64,6 +64,53 @@ macro_rules! apply_params {
     };
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct VersionInformation {
+    pub(crate) chosen: u32,
+    /// Whether the other standardized version (v1 or v2) is in the list.
+    includes_alternate: bool,
+    has_available_versions: bool,
+}
+
+impl VersionInformation {
+    fn alternate(version: u32) -> Option<u32> {
+        match version {
+            1 => Some(crate::QUIC_VERSION_2),
+            crate::QUIC_VERSION_2 => Some(1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn for_handshake(chosen: u32, available: &[u32]) -> Option<Self> {
+        let includes_alternate = Self::alternate(chosen)
+            .is_some_and(|alternate| available.contains(&alternate));
+        (chosen == crate::QUIC_VERSION_2 || includes_alternate).then_some(Self {
+            chosen,
+            includes_alternate,
+            has_available_versions: true,
+        })
+    }
+
+    pub(crate) fn confirms_retry(self, original: u32) -> bool {
+        self.has_available_versions
+            && !(self.includes_alternate && Self::alternate(self.chosen) == Some(original))
+    }
+
+    fn write(self, w: &mut impl BufMut) {
+        let alternate = Self::alternate(self.chosen).filter(|_| self.includes_alternate);
+        let length = 4 * (1 + u64::from(self.has_available_versions) + u64::from(alternate.is_some()));
+        w.write_var(TransportParameterId::VersionInformation as u64);
+        w.write_var(length);
+        w.put_u32(self.chosen);
+        if self.has_available_versions {
+            w.put_u32(self.chosen);
+        }
+        if let Some(alternate) = alternate {
+            w.put_u32(alternate);
+        }
+    }
+}
+
 macro_rules! make_struct {
     {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
         /// Transport parameters used to negotiate connection-level preferences between peers
@@ -82,8 +129,8 @@ macro_rules! make_struct {
             /// bit
             pub(crate) grease_quic_bit: bool,
 
-            /// Chosen version from the authenticated RFC 9368 transport parameter.
-            pub(crate) chosen_version: Option<u32>,
+            /// Authenticated RFC 9368 transport parameter.
+            pub(crate) version_information: Option<VersionInformation>,
 
             /// Minimum amount of time in microseconds by which the endpoint is able to delay
             /// sending acknowledgments
@@ -128,7 +175,7 @@ macro_rules! make_struct {
                     max_datagram_frame_size: None,
                     initial_src_cid: None,
                     grease_quic_bit: false,
-                    chosen_version: None,
+                    version_information: None,
                     min_ack_delay: None,
 
                     original_dst_cid: None,
@@ -382,12 +429,8 @@ impl TransportParameters {
                     }
                 }
                 TransportParameterId::VersionInformation => {
-                    if let Some(version) = self.chosen_version {
-                        // This handshake advertises a single available version.
-                        w.write_var(id as u64);
-                        w.write_var(8);
-                        w.put_u32(version);
-                        w.put_u32(version);
+                    if let Some(info) = self.version_information {
+                        info.write(w);
                     }
                 }
                 TransportParameterId::MinAckDelayDraft07 => {
@@ -495,7 +538,7 @@ impl TransportParameters {
                     _ => return Err(Error::Malformed),
                 },
                 TransportParameterId::VersionInformation => {
-                    if len < 4 || len % 4 != 0 || params.chosen_version.is_some() {
+                    if len < 4 || len % 4 != 0 || params.version_information.is_some() {
                         return Err(Error::Malformed);
                     }
                     let chosen = r.get_u32();
@@ -503,17 +546,24 @@ impl TransportParameters {
                         return Err(Error::Malformed);
                     }
                     let mut includes_chosen = false;
+                    let mut includes_alternate = false;
+                    let alternate = VersionInformation::alternate(chosen);
                     for _ in 1..len / 4 {
                         let version = r.get_u32();
                         if version == 0 {
                             return Err(Error::Malformed);
                         }
                         includes_chosen |= version == chosen;
+                        includes_alternate |= Some(version) == alternate;
                     }
                     if side.is_server() && !includes_chosen {
                         return Err(Error::Malformed);
                     }
-                    params.chosen_version = Some(chosen);
+                    params.version_information = Some(VersionInformation {
+                        chosen,
+                        includes_alternate,
+                        has_available_versions: len > 4,
+                    });
                 }
                 TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
                 _ => {
@@ -777,7 +827,10 @@ mod test {
     #[test]
     fn quic_v2_version_information() {
         let expected = TransportParameters {
-            chosen_version: Some(crate::QUIC_VERSION_2),
+            version_information: VersionInformation::for_handshake(
+                crate::QUIC_VERSION_2,
+                &[crate::QUIC_VERSION_2],
+            ),
             ..TransportParameters::default()
         };
         let mut bytes = Vec::new();
