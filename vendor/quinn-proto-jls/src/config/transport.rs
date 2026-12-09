@@ -24,6 +24,7 @@ use crate::{
 /// for higher bandwidths and latencies increases worst-case memory consumption, but does not impair
 /// performance at lower bandwidths and latencies. The default configuration is tuned for a 100Mbps
 /// link with a 100ms round trip time.
+#[derive(Clone)]
 pub struct TransportConfig {
     pub(crate) max_concurrent_bidi_streams: VarInt,
     pub(crate) max_concurrent_uni_streams: VarInt,
@@ -54,6 +55,7 @@ pub struct TransportConfig {
     pub(crate) deterministic_packet_numbers: bool,
 
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
+    pub(crate) congestion_controller_switch: Option<congestion::ControllerSwitch>,
 
     pub(crate) enable_segmentation_offload: bool,
 
@@ -354,6 +356,15 @@ impl TransportConfig {
         self
     }
 
+    /// Enable replacing the congestion controller on an active connection.
+    pub fn congestion_controller_switch(
+        &mut self,
+        switch: congestion::ControllerSwitch,
+    ) -> &mut Self {
+        self.congestion_controller_switch = Some(switch);
+        self
+    }
+
     /// Whether to use "Generic Segmentation Offload" to accelerate transmits, when supported by the
     /// environment
     ///
@@ -416,6 +427,7 @@ impl Default for TransportConfig {
             deterministic_packet_numbers: false,
 
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
+            congestion_controller_switch: None,
 
             enable_segmentation_offload: true,
 
@@ -453,6 +465,7 @@ impl fmt::Debug for TransportConfig {
             #[cfg(test)]
                 deterministic_packet_numbers: _,
             congestion_controller_factory: _,
+            congestion_controller_switch: _,
             enable_segmentation_offload,
             qlog_sink,
         } = self;

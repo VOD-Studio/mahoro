@@ -8,6 +8,8 @@ Mahoro supplies `EndpointConfig::jls_packet_forwarder` so a ShadowQUIC listener 
 
 `congestion::BrutalConfig` installs a fixed-bandwidth QUIC Brutal controller. It schedules sends with its own token bucket and adjusts the rate using recent ACK and loss counts. The token bucket starts with a ten-packet burst or four milliseconds of traffic, whichever is larger. The tests compare its window and pacing deadlines with the Brutal implementation in the pinned Mihomo source.
 
+`TransportConfig::congestion_controller_switch` can associate a separate selection handle with each connection. A selection replaces the send controller and its pacing state on the next QUIC driver poll. Existing streams, RTT history and in-flight packets carry over. The loopback probe switches from CUBIC to Brutal while an authenticated stream is open.
+
 ```sh
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml --target-dir target/quinn-proto-jls
 cargo build --manifest-path rust/app-cases/fixtures/shadowquic-carrier/Cargo.toml --target-dir target/quinn-proto-jls

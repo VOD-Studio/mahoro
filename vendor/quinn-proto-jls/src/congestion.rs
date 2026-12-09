@@ -3,7 +3,10 @@
 use crate::Instant;
 use crate::connection::RttEstimator;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 mod bbr;
 mod brutal;
@@ -71,6 +74,10 @@ pub trait Controller: Send + Sync {
     /// Reports newly acknowledged and lost packets on the current path after updating its RTT.
     #[allow(unused_variables)]
     fn on_packet_feedback(&mut self, now: Instant, acked: u64, lost: u64, rtt: &RttEstimator) {}
+
+    /// Supplies the existing RTT estimator when a controller takes over an active path.
+    #[allow(unused_variables)]
+    fn on_path_takeover(&mut self, rtt: &RttEstimator) {}
 
     /// Returns whether the next datagram fits the congestion controller's send allowance.
     fn can_send(&self, in_flight: u64, pending: u64, datagram_size: u64) -> bool {
@@ -142,6 +149,39 @@ pub struct ControllerMetrics {
 pub trait ControllerFactory {
     /// Construct a fresh `Controller`
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller>;
+}
+
+/// Selects a new controller for connections using the associated transport settings.
+///
+/// Use a separate handle per connection when negotiating controllers. Changes take effect
+/// when the connection next processes network input, timers, or outgoing data.
+#[derive(Clone, Default)]
+pub struct ControllerSwitch(Arc<SwitchState>);
+
+type Factory = Arc<dyn ControllerFactory + Send + Sync>;
+
+#[derive(Default)]
+struct SwitchState {
+    revision: AtomicU64,
+    factory: Mutex<Option<Factory>>,
+}
+
+impl ControllerSwitch {
+    /// Replace the active controller with a fresh controller from `factory`.
+    pub fn select(&self, factory: Factory) {
+        let mut chosen = self.0.factory.lock().expect("QUIC controller selection");
+        *chosen = Some(factory);
+        self.0.revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn changed(&self, revision: &mut u64) -> Option<Factory> {
+        if self.0.revision.load(Ordering::Acquire) == *revision {
+            return None;
+        }
+        let factory = self.0.factory.lock().expect("QUIC controller selection");
+        *revision = self.0.revision.load(Ordering::Relaxed);
+        factory.clone()
+    }
 }
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;

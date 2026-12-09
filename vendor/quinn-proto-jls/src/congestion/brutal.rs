@@ -76,6 +76,10 @@ impl Brutal {
 }
 
 impl Controller for Brutal {
+    fn on_path_takeover(&mut self, rtt: &RttEstimator) {
+        self.smoothed_rtt = rtt.smoothed();
+    }
+
     fn on_packet_feedback(&mut self, now: Instant, acked: u64, lost: u64, rtt: &RttEstimator) {
         self.smoothed_rtt = rtt.smoothed();
         let second = now.saturating_duration_since(self.epoch).as_secs();

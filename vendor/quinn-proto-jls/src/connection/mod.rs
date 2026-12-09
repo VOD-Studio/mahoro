@@ -474,6 +474,7 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        self.apply_controller_switch(now);
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -1185,6 +1186,7 @@ impl Connection {
                     return;
                 }
 
+                self.apply_controller_switch(now);
                 let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
 
                 self.stats.udp_rx.datagrams += 1;
@@ -1240,6 +1242,7 @@ impl Connection {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.apply_controller_switch(now);
         for &timer in &Timer::VALUES {
             if !self.timers.is_expired(timer, now) {
                 continue;
@@ -1303,6 +1306,12 @@ impl Connection {
                         .on_max_ack_delay_timeout()
                 }
             }
+        }
+    }
+
+    fn apply_controller_switch(&mut self, now: Instant) {
+        if self.path.update_controller(now, &self.config) {
+            self.timers.stop(Timer::Pacing);
         }
     }
 

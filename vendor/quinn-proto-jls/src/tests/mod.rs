@@ -901,6 +901,76 @@ fn brutal_paces_quic_with_packet_loss_feedback() {
 }
 
 #[test]
+fn switching_controller_preserves_an_active_path() {
+    use std::num::NonZeroU64;
+
+    let _guard = subscribe();
+    let switch = congestion::ControllerSwitch::default();
+    let mut transport = TransportConfig::default();
+    transport
+        .congestion_controller_switch(switch.clone())
+        .mtu_discovery_config(None);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    let (client_ch, server_ch) = pair.connect_with(config);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, stream).write(b"before").unwrap();
+    pair.drive_client();
+
+    let client = pair.client_conn_mut(client_ch);
+    let in_flight = client.bytes_in_flight();
+    assert!(in_flight > 0);
+    let rtt = client.rtt();
+    assert_eq!(client.congestion_state().metrics().pacing_rate, None);
+    switch.select(Arc::new(congestion::BrutalConfig::new(
+        NonZeroU64::new(500_000).unwrap(),
+    )));
+    pair.client.drive_outgoing(pair.time);
+    let client = pair.client_conn_mut(client_ch);
+    assert_eq!(client.rtt(), rtt);
+    assert_eq!(client.bytes_in_flight(), in_flight);
+    assert_eq!(
+        client.congestion_state().metrics().pacing_rate,
+        Some(4_000_000),
+    );
+    assert_eq!(
+        client.congestion_state().window(),
+        (rtt.as_secs_f64() * 1_000_000.0) as u64,
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .congestion_state()
+            .metrics()
+            .pacing_rate,
+        None,
+    );
+
+    let mut send = pair.client_send(client_ch, stream);
+    send.write(b"after").unwrap();
+    send.finish().unwrap();
+    pair.drive();
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream));
+    let mut recv = pair.server_recv(server_ch, stream);
+    let mut chunks = recv.read(true).unwrap();
+    let mut received = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(received, b"beforeafter");
+
+    switch.select(Arc::new(congestion::NewRenoConfig::default()));
+    let now = pair.time;
+    let client = pair.client_conn_mut(client_ch);
+    client.path_changed(now);
+    assert!(
+        client.congestion_state().clone_box().into_any().is::<congestion::NewReno>()
+    );
+}
+
+#[test]
 fn full_initial_window() {
     let _guard = subscribe();
 

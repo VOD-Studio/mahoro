@@ -195,7 +195,8 @@
 
 ## ShadowQUIC
 
-- QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。ShadowQUIC 的线上速率协商和控制器切换仍待接入。[复测命令](../vendor/quinn-proto-jls/README.md)
+- QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。ShadowQUIC 的线上速率协商仍待接入。[复测命令](../vendor/quinn-proto-jls/README.md)
+- QUIC 可按连接切换拥塞控制器，切换时保留流、RTT 和在途数据。QUIC v1/v2 的 JLS 回环在同一条已认证流上从 CUBIC 切到 Brutal 并完成双向传输。依赖测试 **367/367**，文档测试 **3/3**。[复测命令](../vendor/quinn-proto-jls/README.md)
 - `quinn-proto-jls` 0.4.1 的本地依赖支持显式选择 QUIC v2，接入 v2 长包头、Retry 完整性和握手版本校验。QUIC v1/v2 各通过四组回环实测，覆盖固定版 mihomo 双向 JLS 鉴权、错误密码、Retry 及 TCP CONNECT。依赖测试通过 **363/363**，文档测试通过 **3/3**。 [依赖与复测命令](../vendor/quinn-proto-jls/README.md) · [实机对照](app-cases/shadowquic-carrier-parity.py)
 - `type: shadowquic` 出站可在同一条 JLS QUIC 连接上复用 TCP 和 UDP。固定版 mihomo、独立 Mahoro 和 Front Door 的 **12/12** 组对照覆盖 v1/v2、DATAGRAM 和可靠流、IPv4/IPv6 多目标、空数据报、并发关联和关闭后重建。已接入 ALPN、保活、流数、接收窗口、DATAGRAM 帧上限、MTU 发现及 Cubic/NewReno。BBR 和 Brutal 带宽协商仍待迁移。 [ShadowQUIC 出站实机对照](app-cases/shadowquic-outbound-parity.py) · [mihomo 配置](https://wiki.metacubex.one/en/config/proxies/shadowquic/)
 - ShadowQUIC 出站支持 `dialer-proxy`，与 DoQ 共用有界 UDP 转发队列。SOCKS5 上游的 **12/12** 组对照覆盖 QUIC v1/v2 与两种 UDP 模式，并用上游连接记录核对 QUIC 只占用一条 UDP 关联。直连和代理用例的 Front Door 回退日志均为空，DoQ 直连与 `respect-rules` 路由回归通过。 [ShadowQUIC 代理拨号对照](app-cases/shadowquic-outbound-parity.py) · [DoQ 路由对照](app-cases/dns-quic-routing-parity.py)

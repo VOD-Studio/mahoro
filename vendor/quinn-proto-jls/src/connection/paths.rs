@@ -20,6 +20,7 @@ pub(super) struct PathData {
     pub(super) sending_ecn: bool,
     /// Congestion controller state
     pub(super) congestion: Box<dyn congestion::Controller>,
+    controller_revision: u64,
     /// Pacing state
     pub(super) pacing: Pacer,
     pub(super) challenge: Option<u64>,
@@ -63,10 +64,8 @@ impl PathData {
         now: Instant,
         config: &TransportConfig,
     ) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        let mut controller_revision = 0;
+        let congestion = build_controller(config, &mut controller_revision, now);
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -79,6 +78,7 @@ impl PathData {
                 now,
             ),
             congestion,
+            controller_revision,
             challenge: None,
             challenge_pending: false,
             validated: false,
@@ -128,6 +128,7 @@ impl PathData {
             ),
             sending_ecn: true,
             congestion,
+            controller_revision: prev.controller_revision,
             challenge: None,
             challenge_pending: false,
             validated: false,
@@ -148,10 +149,8 @@ impl PathData {
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        self.controller_revision = 0;
+        self.congestion = build_controller(config, &mut self.controller_revision, now);
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
         self.pacing = Pacer::new(
             self.rtt.get(),
@@ -160,6 +159,28 @@ impl PathData {
             config.max_outgoing_bytes_per_second,
             now,
         );
+    }
+
+    /// Replace the controller and its pacing state while keeping the path's recovery state.
+    pub(super) fn update_controller(&mut self, now: Instant, config: &TransportConfig) -> bool {
+        let Some(factory) = config
+            .congestion_controller_switch
+            .as_ref()
+            .and_then(|switch| switch.changed(&mut self.controller_revision))
+        else {
+            return false;
+        };
+        let mtu = self.current_mtu();
+        self.congestion = factory.build(now, mtu);
+        self.congestion.on_path_takeover(&self.rtt);
+        self.pacing = Pacer::new(
+            self.rtt.get(),
+            self.congestion.window(),
+            mtu,
+            config.max_outgoing_bytes_per_second,
+            now,
+        );
+        true
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
@@ -228,6 +249,19 @@ impl PathData {
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+fn build_controller(
+    config: &TransportConfig,
+    revision: &mut u64,
+    now: Instant,
+) -> Box<dyn congestion::Controller> {
+    config
+        .congestion_controller_switch
+        .as_ref()
+        .and_then(|switch| switch.changed(revision))
+        .unwrap_or_else(|| config.congestion_controller_factory.clone())
+        .build(now, config.get_initial_mtu())
 }
 
 /// Congestion metrics as described in [`recovery_metrics_updated`].

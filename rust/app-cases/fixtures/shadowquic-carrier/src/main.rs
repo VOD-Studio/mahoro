@@ -10,7 +10,7 @@ use quinn_jls::{
     TokioRuntime, TransportConfig, rustls,
 };
 use quinn_proto_jls::QUIC_VERSION_2;
-use quinn_proto_jls::congestion::BrutalConfig;
+use quinn_proto_jls::congestion::{BrutalConfig, ControllerSwitch};
 use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 
@@ -89,17 +89,25 @@ async fn brutal_loopback(version: u32) -> Result<()> {
     const PAYLOAD_LEN: usize = 128 * 1024;
     const RATE: u64 = 500_000;
 
-    let mut transport = TransportConfig::default();
-    transport.initial_mtu(1280).mtu_discovery_config(None);
-    transport
-        .congestion_controller_factory(Arc::new(BrutalConfig::new(NonZeroU64::new(RATE).unwrap())));
-    let transport = Arc::new(transport);
+    let transport = |selection| {
+        let mut transport = TransportConfig::default();
+        transport
+            .initial_mtu(1280)
+            .mtu_discovery_config(None)
+            .congestion_controller_switch(selection);
+        Arc::new(transport)
+    };
+    let client_switch = ControllerSwitch::default();
+    let server_switch = ControllerSwitch::default();
+    let brutal = Arc::new(BrutalConfig::new(NonZeroU64::new(RATE).unwrap()));
 
     let mut server_config = jls_listener_config(false)?;
-    server_config.transport_config(transport.clone());
+    server_config.transport_config(transport(server_switch.clone()));
     let server = endpoint(version, Some(server_config))?;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(PASSWORD))?));
-    config.version(version).transport_config(transport);
+    config
+        .version(version)
+        .transport_config(transport(client_switch.clone()));
     let client = endpoint(version, None)?;
     let connecting = client.connect_with(config, server.local_addr()?, SNI)?;
 
@@ -107,6 +115,12 @@ async fn brutal_loopback(version: u32) -> Result<()> {
         let connection = server.accept().await.ok_or("missing JLS session")?.await?;
         assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
         let (mut send, mut receive) = connection.accept_bi().await?;
+        let mut command = [0];
+        receive.read_exact(&mut command).await?;
+        assert_eq!(command, [1]);
+        assert_eq!(connection.congestion_state().metrics().pacing_rate, None);
+        server_switch.select(brutal.clone());
+        send.write_all(&command).await?;
         let payload = receive.read_to_end(PAYLOAD_LEN).await?;
         send.write_all(&payload).await?;
         send.finish()?;
@@ -116,9 +130,15 @@ async fn brutal_loopback(version: u32) -> Result<()> {
     let round_trip = async {
         let connection = connecting.await?;
         assert_eq!(connection.is_jls(), Some(true));
+        assert_eq!(connection.congestion_state().metrics().pacing_rate, None);
+        let (mut send, mut receive) = connection.open_bi().await?;
+        send.write_all(&[1]).await?;
+        let mut response = [0];
+        receive.read_exact(&mut response).await?;
+        assert_eq!(response, [1]);
+        client_switch.select(brutal.clone());
         let payload = vec![0x5b; PAYLOAD_LEN];
         let start = Instant::now();
-        let (mut send, mut receive) = connection.open_bi().await?;
         send.write_all(&payload).await?;
         send.finish()?;
         assert_eq!(receive.read_to_end(PAYLOAD_LEN).await?, payload);
