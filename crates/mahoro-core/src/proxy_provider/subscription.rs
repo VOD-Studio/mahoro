@@ -10,7 +10,9 @@ use base64::alphabet;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use mahoro_common::structure::DynValue;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{
+    AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode, utf8_percent_encode,
+};
 use url::Url;
 
 use super::Definition;
@@ -70,6 +72,9 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 "trojan" => trojan(body, &mut names),
                 "anytls" => anytls(body, &mut names),
                 "hysteria" => hysteria(body, &mut names),
+                "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
+                    hysteria2(body, scheme.ends_with("+realm"), &mut names)
+                }
                 "vless" => v2ray::xray(&scheme, body, &mut names),
                 "vmess" => v2ray::vmess(body, &mut names),
                 _ => None,
@@ -478,6 +483,115 @@ fn hysteria(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition
     Some(definition)
 }
 
+fn hysteria2(body: &str, realm: bool, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let (location, fragment) = body.split_once('#').unwrap_or((body, ""));
+    let (location, query) = location.split_once('?').unwrap_or((location, ""));
+    let (authority, path) = location.split_at(location.find('/').unwrap_or(location.len()));
+    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let (host, ports) = if host.ends_with(']') {
+        (host, "")
+    } else {
+        host.rsplit_once(':').unwrap_or((host, ""))
+    };
+    let first_port = if host.ends_with(']') {
+        ports
+    } else {
+        ports.split([',', '-']).next().unwrap_or_default()
+    };
+    if !first_port.bytes().all(|byte| byte.is_ascii_digit())
+        || (!ports.is_empty() && first_port.is_empty())
+    {
+        return None;
+    }
+    let location = if userinfo.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{userinfo}@{host}")
+    };
+    // Keep the original port string for the weak integer decoder, including a leading zero.
+    let link = parse_uri(&format!("{location}{path}#{fragment}"))?;
+    hostname(&link)?;
+    let server = unescape(host.trim_start_matches('[').trim_end_matches(']'));
+    let name = unique_name(
+        names,
+        unescape(link.fragment().unwrap_or_default()).into_owned(),
+    );
+    let query: Vec<_> = query
+        .split('&')
+        .filter(|field| !field.contains(';') && valid_url_escapes(field))
+        .flat_map(|field| url::form_urlencoded::parse(field.as_bytes()))
+        .collect();
+    let get = |key| {
+        query
+            .iter()
+            .find(|(name, _)| name == key)
+            .map_or("", |(_, value)| value.as_ref())
+    };
+
+    let mut definition = Definition::from([
+        ("name".to_owned(), DynValue::String(name)),
+        ("type".to_owned(), text("hysteria2")),
+        ("server".to_owned(), text(&server)),
+        ("port".to_owned(), text(nonempty(first_port, "443"))),
+        ("obfs".to_owned(), text(get("obfs"))),
+        ("obfs-password".to_owned(), text(get("obfs-password"))),
+        ("sni".to_owned(), text(get("sni"))),
+        ("fingerprint".to_owned(), text(get("pinSHA256"))),
+        ("up".to_owned(), text(get("up"))),
+        ("down".to_owned(), text(get("down"))),
+        (
+            "skip-cert-verify".to_owned(),
+            DynValue::Bool(go_bool(get("insecure")).unwrap_or(false)),
+        ),
+    ]);
+    if ports != first_port {
+        definition.insert("ports".to_owned(), text(ports));
+    }
+    insert_alpn(&mut definition, get("alpn"));
+
+    let password = if realm {
+        let server_url = if first_port.is_empty() {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{first_port}")
+        };
+        let mut options = Definition::from([
+            ("enable".to_owned(), DynValue::Bool(true)),
+            ("server-url".to_owned(), text(&server_url)),
+        ]);
+        let id = unescape(path.strip_prefix('/').unwrap_or(path));
+        if !id.is_empty() {
+            options.insert("realm-id".to_owned(), text(&id));
+        }
+        if !userinfo.is_empty() {
+            options.insert("token".to_owned(), text(&unescape(userinfo)));
+        }
+        let stun: Vec<_> = query
+            .iter()
+            .filter(|(key, _)| key == "stun")
+            .map(|(_, value)| text(value))
+            .collect();
+        if !stun.is_empty() {
+            options.insert("stun-servers".to_owned(), DynValue::Seq(stun));
+        }
+        definition.insert("realm-opts".to_owned(), DynValue::Map(options));
+        get("auth").to_owned()
+    } else {
+        userinfo
+            .splitn(2, ':')
+            .map(|part| {
+                let bytes: Vec<_> = percent_decode_str(part).collect();
+                percent_encode(&bytes, USER_INFO).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    if !password.is_empty() {
+        definition.insert("password".to_owned(), DynValue::String(password));
+    }
+    Some(definition)
+}
+
 fn websocket_options(
     definition: &mut Definition,
     network: &str,
@@ -617,6 +731,41 @@ mod tests {
         assert_eq!(second.get("skip-cert-verify"), Some(&DynValue::Bool(false)));
         assert_eq!(third.get("name"), Some(&text("")));
         assert_eq!(third.get("port"), Some(&text("")));
+    }
+
+    #[test]
+    fn hysteria2_links_preserve_go_ports_userinfo_and_realm_fields() {
+        let definitions = convert(concat!(
+            "Hy2://a%40b:c%3ad@EXAMPLE.test:01234,2000-2001/?insecure=True&obfs=salamander&",
+            "obfs-password=p+q&alpn=h3,h4&sni=echo.test&unrelated=%GG#HY%20URI\r\n",
+            "hysteria2://secret@[2001:db8::1]/?insecure=false#HY%20URI\r\n",
+            "hy2+realm://tok%3Aen@rdv.example:8443/room%2Fname?auth=client+key&stun=one:3478&stun=two:3478#realm\n",
+            "hysteria2://secret@[::1]:444,448/#bad\n",
+        ).as_bytes()).unwrap();
+        let [hopping, ipv6, realm] = definitions.as_slice() else {
+            panic!("expected three Hysteria 2 links");
+        };
+        assert_eq!(hopping["name"], text("HY URI"));
+        assert_eq!(hopping["server"], text("EXAMPLE.test"));
+        assert_eq!(hopping["port"], text("01234"));
+        assert_eq!(hopping["ports"], text("01234,2000-2001"));
+        assert_eq!(hopping["password"], text("a%40b:c%3Ad"));
+        assert_eq!(hopping["obfs-password"], text("p q"));
+        assert_eq!(hopping["alpn"], DynValue::Seq(vec![text("h3"), text("h4")]));
+        assert_eq!(ipv6["server"], text("2001:db8::1"));
+        assert_eq!(ipv6["port"], text("443"));
+        assert_eq!(ipv6["name"], text("HY URI-01"));
+        assert_eq!(realm["password"], text("client key"));
+        let DynValue::Map(options) = &realm["realm-opts"] else {
+            panic!("realm options were dropped");
+        };
+        assert_eq!(options["server-url"], text("https://rdv.example:8443"));
+        assert_eq!(options["token"], text("tok:en"));
+        assert_eq!(options["realm-id"], text("room/name"));
+        assert_eq!(
+            options["stun-servers"],
+            DynValue::Seq(vec![text("one:3478"), text("two:3478")])
+        );
     }
 
     #[test]

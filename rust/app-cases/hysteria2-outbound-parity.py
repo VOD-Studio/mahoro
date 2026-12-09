@@ -2,8 +2,10 @@
 """Compare Hysteria 2 daemon outbounds against a pinned Mihomo named listener."""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager, suppress
 import hashlib
+import http.server
 import json
 from pathlib import Path
 import runpy
@@ -19,6 +21,7 @@ CASES = Path(__file__).resolve().parent
 socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
 hysteria = runpy.run_path(str(CASES / "hysteria-outbound-parity.py"))
 make_client_certificate, hop_relay = (hysteria[name] for name in ("make_client_certificate", "hop_relay"))
+providers = runpy.run_path(str(CASES / "proxy-provider-parity.py"))
 daemon, free_ports, request, serving, read, target, exchange = (
     socks[name] for name in ("daemon", "free_ports", "request", "serving", "read", "target", "exchange")
 )
@@ -196,10 +199,78 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     print(f"{Path(binary).name}: {case} passed", flush=True)
 
 
+def exercise_subscription(binary, original, directory, target_port, udp_port, certificates, over_http):
+    ctl, mixed, server_ctl, server_mixed, server_port = free_ports(5)
+    cert, key = certificates
+    peer = "::1" if over_http else LOOPBACK
+    listener = {
+        "type": "hysteria2", "name": "HY-SERVER", "listen": peer, "port": server_port,
+        "users": {"fixture": "fixture%3Akey:%40pass"},
+        "certificate": cert.read_text(), "private-key": key.read_text(),
+    }
+    if over_http:
+        listener.update({"obfs": "salamander", "obfs-password": "fixture key"})
+        authority = f"[::1]:0{server_port:o}"
+        query = "obfs=salamander&obfs-password=fixture+key&insecure=True&sni=localhost"
+    else:
+        authority = f"{peer}:{server_port},{server_port}"
+        query = "sni=localhost&up=16&down=32&alpn=h3&unrelated=%GG"
+    links = [f"{scheme}://fixture%3akey:%40pass@{authority}/?{query}#HY%20URI"
+             for scheme in ("HY2", "hysteria2")]
+    wire = ("\r\n".join([*links, links[0].replace("#HY%20URI", "#bad%GG")]) + "\r\n").encode()
+    fallback = Path(directory, f"subscription-{ctl}.log")
+    env = {"SSL_CERT_FILE": str(cert), "SKIP_SYSTEM_IPV6_CHECK": "true",
+           "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    provider, files = {"type": "file", "path": "nodes.txt"}, {"nodes.txt": wire}
+    server = {"mixed-port": server_mixed, "mode": "direct", "ipv6": True, "listeners": [listener]}
+    with ExitStack() as stack:
+        stack.enter_context(daemon(original, json.dumps(server), server_ctl, server_mixed, env=env))
+        if over_http:
+            encoded = base64.b64encode(wire).rstrip(b"=")
+            feed = http.server.ThreadingHTTPServer((LOOPBACK, 0), providers["SubscriptionFeed"])
+            feed.requests = []
+            feed.responses = {"/nodes": (200, '"hy2"', encoded, None)}
+            port = stack.enter_context(serving(feed))
+            provider.update({"type": "http", "url": f"http://{LOOPBACK}:{port}/nodes", "proxy": "DIRECT"})
+            files.clear()
+        config = {
+            "mixed-port": mixed, "mode": "rule", "ipv6": True,
+            "tls": {"custom-certifactes": [cert.read_text()]},
+            "proxy-providers": {"Nodes": provider},
+            "proxy-groups": [{"name": "Choice", "type": "select", "use": ["Nodes"]}],
+            "rules": ["MATCH,Choice"],
+        }
+        home = stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, fixtures=files, env=env))
+        names = ["HY URI", "HY URI-01"]
+        _, _, listed = providers["wait_until"](
+            lambda: request(ctl, "GET", "/providers/proxies/Nodes"),
+            lambda reply: reply[0] == 200 and len(reply[2]["proxies"]) == 2,
+            "Hysteria 2 subscription did not load",
+        )
+        assert [node["name"] for node in listed["proxies"]] == names, listed
+        assert all(node["type"] == "Hysteria2" and node["udp"] for node in listed["proxies"]), listed
+        for name in names:
+            assert request(ctl, "PUT", "/proxies/Choice", body={"name": name})[0] == 204
+            with tcp_client(mixed, LOOPBACK, target_port) as client, ExitStack() as udp_stack:
+                tcp_echo(client, b"TCP via Hysteria 2 URI")
+                exchange(socks["start_client"](udp_stack), mixed, target(LOOPBACK, udp_port), b"UDP via URI")
+        if over_http:
+            assert (home / "nodes.txt").read_bytes() == encoded
+            feed.responses["/nodes"] = (200, '"invalid"', b"invalid subscription", None)
+        else:
+            (home / "nodes.txt").write_text("invalid subscription")
+        assert request(ctl, "PUT", "/providers/proxies/Nodes")[0] == 503
+        assert [node["name"] for node in request(ctl, "GET", "/providers/proxies/Nodes")[2]["proxies"]] == names
+    assert not fallback.exists() or not fallback.read_bytes(), fallback
+    print(f"{Path(binary).name}: {'HTTP Base64' if over_http else 'local file'} Hysteria 2 URI passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
-    parser.add_argument("--port-hopping", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--port-hopping", action="store_true")
+    mode.add_argument("--subscription", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
@@ -211,6 +282,10 @@ def main():
             "wrong-password", "wrong-pin",
         )
         for binary in [args.original, *args.binaries]:
+            if args.subscription:
+                for over_http in (False, True):
+                    exercise_subscription(binary, args.original, directory, tcp, udp, cert, over_http)
+                continue
             for case in cases:
                 exercise(binary, args.original, case, directory, tcp, udp, cert)
 
