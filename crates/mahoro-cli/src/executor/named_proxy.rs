@@ -397,7 +397,7 @@ async fn serve_global_shadowsocks_tcp(
         let tunnel = live.borrow().running.tunnel.clone();
         tokio::spawn(async move {
             let _ = service
-                .handle_tcp(stream, peer, local, GLOBAL_SS_NAME.into(), tunnel)
+                .handle_tcp(stream, peer, local, GLOBAL_SS_NAME.into(), tunnel, "")
                 .await;
         });
     }
@@ -526,7 +526,9 @@ where
     let tunnel = current.running.tunnel.clone();
     let auth = match auth {
         Authentication::Shadowsocks(service, _) => {
-            return service.handle_tcp(stream, peer, local, route, tunnel).await;
+            return service
+                .handle_tcp(stream, peer, local, route, tunnel, transport_user)
+                .await;
         }
         Authentication::Snell(service) => {
             return service

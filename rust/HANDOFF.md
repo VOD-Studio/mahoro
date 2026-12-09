@@ -118,6 +118,7 @@
 - UDP-over-TCP 实机 **6/6**，覆盖传统 AEAD、Shadowsocks 2022 和 `none` 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 出站实机合计 **23/23**。
 - [Shadowsocks `v2ray-plugin` 实机对照](app-cases/shadowsocks-v2ray-plugin-parity.py) **9/9**，覆盖默认单会话 Mux、关闭 Mux、WebSocket 早期数据、HTTPUpgrade 快速开启、内联证书双向 TLS、SIP002 订阅、原生 UDP 和 UDP-over-TCP。通过真实 mihomo Shadowsocks 入站验证传统 AEAD 与 Shadowsocks 2022。
 - Shadowsocks 命名入站的 `simple-obfs` 和出站的 `plugin: obfs` 支持 HTTP 和 TLS。独立 Mahoro 和 Front Door 与参考 mihomo 双向各通过 **8/8**，覆盖传统 AEAD、传统流加密、Shadowsocks 2022、`none`、TCP 服务端先发数据、原生 UDP 和 UDP-over-TCP v1/v2。Front Door 回退日志为空。HTTP 响应的 `Date` 统一使用 GMT。[simple-obfs 双向实机对照](app-cases/shadowsocks-simple-obfs-parity.py)
+- 命名 Shadowsocks 入站支持 `jls-config`。独立 Mahoro 和 Front Door 与参考 mihomo 各通过 **7/7**，涵盖传统 AEAD、传统流加密、`none` 与 Shadowsocks 2022 的 TCP、原生 UDP 和 UDP-over-TCP v1/v2。单用户连接使用外层 JLS 用户选路，多用户连接采用内层 Shadowsocks 用户。实测也覆盖错误内外层密码、独立 UDP、无用户配置拒绝绑定和普通 TLS 回落限速。[Shadowsocks JLS 入站实机对照](app-cases/shadowsocks-jls-parity.py)
 - 默认 rustls 后端支持 VMess、VLESS、Trojan 和 Shadowsocks `v2ray-plugin` 出站 ECH。独立 Mahoro、Front Door 和参考 mihomo 各通过 **11/11** 项，覆盖静态配置、通过代理 DNS 的 HTTPS 记录获取混合 ML-KEM-768/X25519 配置、WebSocket Host、TCP/UDP 转发，以及拒绝过期密钥、缺失记录和非法 Base64。Front Door 回退日志为空。[出站 ECH 实机对照](app-cases/proxy-ech-parity.py)
 - 同一脚本新增文件式客户端证书对照 **10/10**。静态节点和文件 provider 的相对路径均以配置目录为根，外部路径沿用 `SAFE_PATHS` 校验。新连接读取当前证书和私钥，验证缺失或不匹配时的拒绝、轮换后使用新证书，以及轮换期间已建立连接继续转发。
 

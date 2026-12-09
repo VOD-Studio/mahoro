@@ -70,7 +70,6 @@ impl ShadowsocksService {
             };
             if options.users.is_empty() {
                 keys.push(derive(&options.password)?);
-                users.push(String::new());
             } else {
                 if !options.password.is_empty() {
                     return Err(format!(
@@ -139,6 +138,7 @@ impl ShadowsocksService {
         local: SocketAddr,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
+        transport_user: &str,
     ) -> io::Result<()> {
         let mut http;
         let mut tls;
@@ -159,29 +159,28 @@ impl ShadowsocksService {
             Protocol::Aead { cipher, keys } => {
                 let (io, target, key) = SsStream::accept_aead(stream, *cipher, keys).await?;
                 encrypted = io;
-                (&mut encrypted, target, self.users[key].clone())
+                let user = self.users.get(key).map_or(transport_user, String::as_str);
+                (&mut encrypted, target, user)
             }
             Protocol::EmbeddedAead { cipher, key } => {
                 let (io, target) = SsStream::accept_embedded(stream, *cipher, key).await?;
                 encrypted = io;
-                (&mut encrypted, target, String::new())
+                (&mut encrypted, target, transport_user)
             }
             Protocol::Aead2022 { tcp, .. } => {
                 let (io, target, user) = tcp.accept(stream).await?;
                 encrypted = io;
-                let user = user
-                    .map(|index| self.users[index].clone())
-                    .unwrap_or_default();
+                let user = user.map_or(transport_user, |index| self.users[index].as_str());
                 (&mut encrypted, target, user)
             }
             Protocol::Plain { .. } => {
                 let target = SocksAddr::read_async(&mut stream).await?;
-                (stream, target, String::new())
+                (stream, target, transport_user)
             }
             Protocol::Stream(cipher) => {
                 let (io, target) = cipher.accept(stream).await?;
                 legacy = io;
-                (&mut legacy, target, String::new())
+                (&mut legacy, target, transport_user)
             }
         };
         let mut metadata = socks_addr_to_metadata(
@@ -190,7 +189,7 @@ impl ShadowsocksService {
             peer,
             local,
             route.name,
-            user,
+            user.to_owned(),
         );
         metadata.special_proxy = route.proxy.to_owned();
         metadata.special_rules = route.rule.to_owned();
@@ -217,7 +216,7 @@ impl ShadowsocksService {
                         (
                             target,
                             Cow::Owned(payload),
-                            self.users[index].clone(),
+                            self.users.get(index).cloned().unwrap_or_default(),
                             UdpReplyFormat::ShadowsocksAead {
                                 cipher: *cipher,
                                 key: keys[index].clone(),
