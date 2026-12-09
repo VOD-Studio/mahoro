@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -144,12 +145,39 @@ func serveCover(profile string) error {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	certDER, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	issuer, signer := cert, key
+	var caDER []byte
+	if profile == "ca" {
+		signer, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return err
+		}
+		issuer = &x509.Certificate{
+			SerialNumber:          big.NewInt(2),
+			Subject:               pkix.Name{CommonName: "Mahoro TLSMirror test CA"},
+			NotBefore:             cert.NotBefore,
+			NotAfter:              cert.NotAfter,
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		caDER, err = x509.CreateCertificate(rand.Reader, issuer, issuer, &signer.PublicKey, signer)
+		if err != nil {
+			return err
+		}
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, cert, issuer, &key.PublicKey, signer)
 	if err != nil {
 		return err
 	}
+	chain := [][]byte{certDER}
+	trust := certDER
+	if caDER != nil {
+		chain = append(chain, caDER)
+		trust = caDER
+	}
 	config := &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: key}},
+		Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: key}},
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
 	}
@@ -164,7 +192,7 @@ func serveCover(profile string) error {
 	}
 	defer listener.Close()
 	fmt.Println(listener.Addr())
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: trust})
 	fmt.Println(base64.StdEncoding.EncodeToString(certPEM))
 	go func() {
 		for {

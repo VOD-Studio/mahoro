@@ -1,10 +1,12 @@
 //! TLSMirror key derivation, wire records, and TLS carrier streams.
 
 mod codec;
+mod config;
 mod mirror;
 mod record;
 
 pub use codec::{Direction, HandshakeKeys, OpenedRecord, Receiver, RecordOptions, Sender};
+pub use config::CarrierOptions;
 pub use mirror::{MirrorConfig, MirrorStream, RECOMMENDED_EXPLICIT_NONCE_SUITES, accept, dial};
 pub use record::{
     ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE, HandshakePrefix, MAX_RECORD_PAYLOAD,

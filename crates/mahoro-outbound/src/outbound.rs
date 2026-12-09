@@ -74,6 +74,7 @@ mod rematch;
 mod shadowsocks_plugin;
 mod sing_mux;
 mod snell;
+mod tlsmirror;
 mod websocket;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -152,6 +153,7 @@ enum TlsLayer {
     ShadowTls(ShadowTlsClient),
     Restls(RestlsClient),
     Jls(JlsClient),
+    TlsMirror(tlsmirror::Client),
 }
 
 impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
@@ -317,6 +319,14 @@ async fn dial_server_with_alpn(
                 tls_h2: None,
             });
         }
+        if let TlsLayer::TlsMirror(client) = tls.layer {
+            let stream = client.connect(tcp, tls.options, server, ctx).await?;
+            return Ok(ServerTransport {
+                stream,
+                peer,
+                tls_h2: None,
+            });
+        }
         if let TlsLayer::ShadowTls(shadow_tls) = tls.layer {
             let stream: BoxedStream = match shadow_tls {
                 ShadowTlsClient::V1 => {
@@ -422,7 +432,7 @@ async fn dial_server_stream(
     };
     let alpn = stream_alpn(
         network,
-        tls.is_some_and(|tls| !matches!(tls.layer, TlsLayer::Standard)),
+        tls.is_some_and(|tls| !matches!(tls.layer, TlsLayer::Standard | TlsLayer::TlsMirror(_))),
     );
     let override_options = tls.zip(alpn).map(|(tls, protocol)| {
         let mut options = tls.options.clone();
@@ -2053,6 +2063,7 @@ impl VmessAdapter {
         fields: &StructureDecoder<'_>,
         home: &Path,
     ) -> Result<(), String> {
+        let mirror = tlsmirror::Client::decode(fields)?;
         let host = match &self.network {
             StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => {
                 &ws.host
@@ -2065,10 +2076,17 @@ impl VmessAdapter {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
         } else if let Some(jls) = parse_vmess_jls(fields, host, &self.network)? {
             (TlsLayer::Jls(jls), "JLS", "jls-opts")
+        } else if let Some(mirror) = mirror {
+            (TlsLayer::TlsMirror(mirror), "TLSMirror", "tlsmirror-opts")
         } else {
             return Ok(());
         };
-        reject_conflicting_tls_options(fields, key, &[("tlsmirror-opts", &["primary-key"])])?;
+        let is_mirror = matches!(layer, TlsLayer::TlsMirror(_));
+        if is_mirror {
+            reject_conflicting_tls_options(fields, key, &[("reality-opts", &["public-key"])])?;
+        } else {
+            reject_conflicting_tls_options(fields, key, &[("tlsmirror-opts", &["primary-key"])])?;
+        }
         let tls = self
             .tls
             .as_mut()
@@ -2079,10 +2097,11 @@ impl VmessAdapter {
                 .map(|value| value.filter(|text| !text.is_empty()))
                 .map_err(|error| error.to_string())
         };
-        if self.mkcp.is_some() {
+        if self.mkcp.is_some() && !is_mirror {
             return Err(format!("{name} only supports TCP transports"));
         }
-        tls.server_name = text("servername")?.or_else(|| Some(host.clone()));
+        let default_host = if is_mirror { &self.server } else { host };
+        tls.server_name = text("servername")?.or_else(|| Some(default_host.clone()));
         tls.certificate_name = text("name-cert-verify")?;
         if matches!(layer, TlsLayer::ShadowTls(_)) {
             tls.ech = None;
@@ -2090,6 +2109,15 @@ impl VmessAdapter {
                 .get_string_slice_opt("alpn")
                 .map_err(|error| error.to_string())?
                 .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
+        } else if is_mirror {
+            tls.alpn = parse_alpn(fields)?.unwrap_or_default();
+            tls.fingerprint = text("fingerprint")?;
+            tls.skip_cert_verify = fields
+                .get_bool_opt("skip-cert-verify")
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default();
+        }
+        if matches!(layer, TlsLayer::ShadowTls(_) | TlsLayer::TlsMirror(_)) {
             self.client_key_files = ClientKeyFiles::configure(
                 tls,
                 home,
@@ -2117,12 +2145,15 @@ impl VmessAdapter {
             let peer = stream.peer_addr().ip();
             let mut stream: BoxedStream = Box::new(stream);
             if let Some(options) = options.as_deref() {
-                stream = tokio::time::timeout(
-                    DEFAULT_TCP_TIMEOUT,
-                    connect_standard_tls(stream, options, &self.server, false, ctx),
-                )
-                .await??
-                .0;
+                stream = tokio::time::timeout(DEFAULT_TCP_TIMEOUT, async {
+                    if let TlsLayer::TlsMirror(client) = self.tls_layer.as_ref() {
+                        return client.connect(stream, options, &self.server, ctx).await;
+                    }
+                    let (stream, _) =
+                        connect_standard_tls(stream, options, &self.server, false, ctx).await?;
+                    Ok::<_, io::Error>(stream)
+                })
+                .await??;
             }
             return Ok(with_remote_ip(stream, Some(peer)));
         }

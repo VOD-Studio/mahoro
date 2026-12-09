@@ -236,6 +236,37 @@ impl<'a> StructureDecoder<'a> {
             other => Ok(Some(vec![decode_string(key, other, self.weak)?])),
         }
     }
+
+    /// Decodes a sequence of unsigned 16-bit values with Go's weak integer coercion.
+    pub fn get_u16_slice_opt(&self, key: &str) -> Result<Option<Vec<u16>>, StructureError> {
+        let items = match self.get(key) {
+            None | Some(DynValue::Null) => return Ok(None),
+            Some(DynValue::Seq(items)) => items,
+            Some(_) => {
+                return Err(StructureError::TypeMismatch {
+                    field: key.to_owned(),
+                    reason: "expected a sequence".to_owned(),
+                });
+            }
+        };
+        let mut values = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            if self.weak && matches!(item, DynValue::Null) {
+                values.push(0);
+                continue;
+            }
+            let field = format!("{key}[{index}]");
+            let value = decode_u64(&field, item, self.weak)?;
+            if (!self.weak || matches!(item, DynValue::String(_))) && value > u64::from(u16::MAX) {
+                return Err(StructureError::TypeMismatch {
+                    field,
+                    reason: "exceeds the 16-bit range".to_owned(),
+                });
+            }
+            values.push(value as u16);
+        }
+        Ok(Some(values))
+    }
 }
 
 fn decode_i64(field: &str, val: &DynValue, weak: bool) -> Result<i64, StructureError> {
