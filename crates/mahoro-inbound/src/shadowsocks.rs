@@ -256,10 +256,11 @@ impl ShadowsocksService {
                         )
                     }
                     Protocol::Stream(cipher) => {
-                        let (target, payload) = cipher.decrypt_udp(packet).ok()?;
+                        let packet = cipher.decrypt_udp_in_place(packet).ok()?;
+                        let (target, end) = SocksAddr::decode_slice(packet).ok()?;
                         (
                             target,
-                            Cow::Owned(payload),
+                            Cow::Borrowed(&packet[end..]),
                             String::new(),
                             UdpReplyFormat::ShadowsocksStream(cipher.clone()),
                         )

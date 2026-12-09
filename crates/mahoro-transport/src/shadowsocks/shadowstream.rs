@@ -21,6 +21,7 @@ use crate::socks5::SocksAddr;
 use super::evp_bytes_to_key_md5;
 
 const MAX_IV_LEN: usize = 24;
+const MAX_PACKET_LEN: usize = 64 * 1024;
 const WRITE_CHUNK_LEN: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +148,9 @@ impl LegacyCipher {
     }
 
     fn seal_udp(&self, mut packet: Vec<u8>) -> io::Result<Vec<u8>> {
+        if packet.len() > MAX_PACKET_LEN {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "short buffer"));
+        }
         let iv_len = self.iv_len();
         let (iv, plaintext) = packet.split_at_mut(iv_len);
         self.transform(iv, true)(plaintext)?;
@@ -170,6 +174,18 @@ impl LegacyCipher {
         })?;
         let mut body = ciphertext.to_vec();
         self.transform(iv, false)(&mut body)?;
+        Ok(body)
+    }
+
+    /// Decrypts into the socket's receive buffer and returns the plaintext after the IV.
+    pub fn decrypt_udp_in_place<'a>(&self, packet: &'a mut [u8]) -> io::Result<&'a mut [u8]> {
+        let (iv, body) = packet.split_at_mut_checked(self.iv_len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short Shadowsocks stream UDP IV",
+            )
+        })?;
+        self.transform(iv, false)(body)?;
         Ok(body)
     }
 
@@ -350,11 +366,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyStream<IO> {
     ) -> Poll<io::Result<usize>> {
         let stream = self.get_mut();
         ready!(stream.poll_send_pending(cx))?;
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
         if stream.writer.is_none() {
             stream.prepare_write_iv();
+        }
+        if input.is_empty() {
+            // An explicit first zero-length write still sends the IV in the original.
+            ready!(stream.poll_send_pending(cx))?;
+            return Poll::Ready(Ok(0));
         }
         let offset = stream.pending.len();
         let len = input.len().min(WRITE_CHUNK_LEN);
@@ -388,9 +406,117 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyStream<IO> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
+
+    use sha2::Sha256;
     use tokio::io::AsyncReadExt;
 
     use super::*;
+
+    const VECTORS: &str =
+        include_str!("../../../../rust/app-cases/fixtures/shadowstream-vectors.txt");
+    const STREAM_WRITES: [usize; 11] = [0, 1, 15, 16, 17, 63, 64, 65, 2047, 2048, 16385];
+
+    fn pattern(size: usize, seed: usize) -> Vec<u8> {
+        (0..size).map(|index| (index * 67 + seed) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn stream_matches_go_after_short_io_cancelled_read_and_half_close() {
+        let mut count = 0;
+        for row in VECTORS
+            .lines()
+            .filter_map(|line| line.strip_prefix("stream "))
+        {
+            let mut fields = row.split_whitespace();
+            let method = fields.next().unwrap();
+            let password = hex::decode(fields.next().unwrap()).unwrap();
+            let iv = hex::decode(fields.next().unwrap()).unwrap();
+            let fingerprint = fields.next().unwrap();
+            let cipher = LegacyCipher::parse(method, password).unwrap();
+            let (sender, mut capture) = tokio::io::duplex(31);
+            let mut writer = cipher.wrap(sender);
+            writer.pending.extend_from_slice(&iv);
+            writer.writer = Some(cipher.transform(&iv, true));
+            let payloads: Vec<_> = STREAM_WRITES
+                .into_iter()
+                .enumerate()
+                .map(|(index, len)| pattern(len, index))
+                .collect();
+            let send = async {
+                for payload in &payloads {
+                    writer.write_all(payload).await.unwrap();
+                }
+                writer.shutdown().await.unwrap();
+            };
+            let mut wire = Vec::new();
+            let ((), read) = tokio::join!(send, capture.read_to_end(&mut wire));
+            read.unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&wire)), fingerprint, "{method}");
+
+            let (mut peer, receiver) = tokio::io::duplex(19);
+            let mut reader = cipher.wrap(receiver);
+            peer.write_all(&wire[..3]).await.unwrap();
+            let first = poll_fn(|cx| {
+                let mut byte = [0];
+                Poll::Ready(Pin::new(&mut reader).poll_read(cx, &mut ReadBuf::new(&mut byte)))
+            })
+            .await;
+            assert!(first.is_pending(), "{method}");
+            let forward = async {
+                peer.write_all(&wire[3..]).await.unwrap();
+                peer.shutdown().await.unwrap();
+            };
+            let mut plain = Vec::new();
+            let ((), read) = tokio::join!(forward, reader.read_to_end(&mut plain));
+            read.unwrap();
+            assert_eq!(plain, payloads.concat(), "{method}");
+            count += 1;
+        }
+        assert_eq!(count, 10);
+    }
+
+    #[test]
+    fn datagrams_match_go_and_decrypt_in_the_receive_buffer() {
+        let mut count = 0;
+        for row in VECTORS
+            .lines()
+            .filter_map(|line| line.strip_prefix("datagram "))
+        {
+            let mut fields = row.split_whitespace();
+            let method = fields.next().unwrap();
+            let password = hex::decode(fields.next().unwrap()).unwrap();
+            let iv = hex::decode(fields.next().unwrap()).unwrap();
+            let payload = pattern(fields.next().unwrap().parse().unwrap(), 91);
+            let fingerprint = fields.next().unwrap();
+            let cipher = LegacyCipher::parse(method, password).unwrap();
+            let mut packet = iv.clone();
+            packet.extend_from_slice(&payload);
+            let mut wire = cipher.seal_udp(packet).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&wire)), fingerprint, "{method}");
+            assert_eq!(
+                cipher.decrypt_udp_in_place(&mut wire).unwrap(),
+                payload,
+                "{method}"
+            );
+            assert_eq!(&wire[..iv.len()], &iv, "{method}");
+            count += 1;
+        }
+        assert_eq!(count, 60);
+    }
+
+    #[tokio::test]
+    async fn explicit_empty_first_write_sends_the_iv_once() {
+        let cipher = LegacyCipher::parse("AES-128-CFB", "secret").unwrap();
+        let (client, mut peer) = tokio::io::duplex(32);
+        let mut stream = cipher.wrap(client);
+        assert_eq!(stream.write(&[]).await.unwrap(), 0);
+        assert_eq!(stream.write(&[]).await.unwrap(), 0);
+        stream.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire.len(), cipher.iv_len());
+    }
 
     #[tokio::test]
     async fn stream_wrappers_preserve_data_across_fragmented_io() {
@@ -431,5 +557,12 @@ mod tests {
         );
         assert_eq!(cipher.decrypt_udp(&second).unwrap(), (target, vec![]));
         assert!(cipher.decrypt_udp(&first[..11]).is_err());
+        assert_eq!(
+            cipher
+                .encrypt_udp_bytes(&vec![0; MAX_PACKET_LEN])
+                .unwrap_err()
+                .to_string(),
+            "short buffer",
+        );
     }
 }

@@ -1786,40 +1786,55 @@ impl DatagramSocket for ShadowsocksDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let size = self.relay.recv(buffer).await?;
-            let packet = &buffer[..size];
-            let (source, payload) = match &self.cipher {
+            let (source, payload_len) = match &self.cipher {
                 ShadowsocksUdpCipher::Aead { kind, key } => {
-                    shadowsocks::decrypt_udp_packet(*kind, key, packet)?
+                    let (source, payload) =
+                        shadowsocks::decrypt_udp_packet(*kind, key, &buffer[..size])?;
+                    buffer[..payload.len()].copy_from_slice(&payload);
+                    (source, payload.len())
                 }
-                ShadowsocksUdpCipher::Stream(cipher) => cipher.decrypt_udp(packet)?,
-                ShadowsocksUdpCipher::Ss2022(session) => session.decrypt(packet)?,
+                ShadowsocksUdpCipher::Stream(cipher) => {
+                    let body = cipher.decrypt_udp_in_place(&mut buffer[..size])?;
+                    let body_start = size - body.len();
+                    unpack_shadowsocks_datagram(buffer, body_start..size)?
+                }
+                ShadowsocksUdpCipher::Ss2022(session) => {
+                    let (source, payload) = session.decrypt(&buffer[..size])?;
+                    buffer[..payload.len()].copy_from_slice(&payload);
+                    (source, payload.len())
+                }
                 ShadowsocksUdpCipher::SsrAuth { cipher, auth } => {
-                    let mut decrypted;
-                    let packet = if let Some(cipher) = cipher {
-                        decrypted = cipher.decrypt_udp_bytes(packet)?;
-                        &mut decrypted
+                    let body = if let Some(cipher) = cipher {
+                        cipher.decrypt_udp_in_place(&mut buffer[..size])?
                     } else {
                         &mut buffer[..size]
                     };
-                    let packet = auth.decode_udp(packet)?;
-                    let (source, offset) = SocksAddr::decode_slice(packet)?;
-                    (source, packet[offset..].to_vec())
+                    let start = size - body.len();
+                    let end = start + auth.decode_udp(body)?.len();
+                    unpack_shadowsocks_datagram(buffer, start..end)?
                 }
-                ShadowsocksUdpCipher::Plain => {
-                    let (source, offset) = SocksAddr::decode_slice(packet)?;
-                    (source, packet[offset..].to_vec())
-                }
+                ShadowsocksUdpCipher::Plain => unpack_shadowsocks_datagram(buffer, 0..size)?,
             };
             let source = source.to_socket_addr().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
             })?;
-            buffer[..payload.len()].copy_from_slice(&payload);
             Ok((
-                payload.len(),
+                payload_len,
                 SocketAddr::new(source.ip().to_canonical(), source.port()),
             ))
         })
     }
+}
+
+fn unpack_shadowsocks_datagram(
+    buffer: &mut [u8],
+    body: std::ops::Range<usize>,
+) -> io::Result<(SocksAddr, usize)> {
+    let (source, addr_len) = SocksAddr::decode_slice(&buffer[body.clone()])?;
+    let payload = body.start + addr_len..body.end;
+    let payload_len = payload.len();
+    buffer.copy_within(payload, 0);
+    Ok((source, payload_len))
 }
 
 impl ProxyAdapter for ShadowsocksAdapter {

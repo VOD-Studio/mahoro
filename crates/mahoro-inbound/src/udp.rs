@@ -149,7 +149,7 @@ impl UdpSessions {
     pub(crate) async fn serve_decoded_datagrams(
         self,
         socket: UdpSocket,
-        inbound: impl for<'a> Fn(SocketAddr, &'a [u8]) -> Option<(UdpIngress<'a>, UdpReplyFormat)>,
+        inbound: impl for<'a> Fn(SocketAddr, &'a mut [u8]) -> Option<(UdpIngress<'a>, UdpReplyFormat)>,
     ) -> io::Result<()> {
         let local = socket.local_addr()?;
         let mut buffer = vec![0; u16::MAX as usize];
@@ -163,7 +163,7 @@ impl UdpSessions {
                     continue;
                 }
             };
-            if let Some((ingress, format)) = inbound(peer, &buffer[..size]) {
+            if let Some((ingress, format)) = inbound(peer, &mut buffer[..size]) {
                 let reply = match format {
                     UdpReplyFormat::Shadowsocks2022(codec) => Reply::Roaming(
                         self.roaming
