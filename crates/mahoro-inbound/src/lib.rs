@@ -14,6 +14,7 @@ pub mod socks;
 pub mod trojan;
 pub mod tunnel;
 pub mod udp;
+pub mod vless;
 mod web_upgrade;
 
 use std::io;

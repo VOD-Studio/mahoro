@@ -88,7 +88,8 @@ impl PacketMode {
         packetaddr: false,
     };
 
-    pub(crate) fn fixed(dst: SocksAddr) -> Self {
+    /// Frames each datagram with its length and uses the session's fixed destination.
+    pub fn fixed(dst: SocksAddr) -> Self {
         let packetaddr = is_packetaddr(&dst);
         Self {
             address: AddressMode::Fixed(dst),

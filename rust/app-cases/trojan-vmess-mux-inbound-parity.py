@@ -102,7 +102,8 @@ class Udp6Server(socketserver.UDPServer):
     address_family = socket.AF_INET6
 
 
-def verify(session, control, name, source_port, tcp, eof, greeting, primary, alternate, ipv6):
+def verify(session, control, name, source_port, tcp, eof, greeting, primary, alternate, ipv6,
+           *, inbound_type="Trojan"):
     tcp_target = bytes([TCP]) + mux_address(LOOPBACK, tcp)
     first = mux_address(LOOPBACK, primary)
     second = mux_address(LOOPBACK, alternate)
@@ -131,7 +132,7 @@ def verify(session, control, name, source_port, tcp, eof, greeting, primary, alt
     for row in rows:
         meta = row["metadata"]
         assert (meta["type"], meta["inboundUser"], meta["inboundName"], meta["inboundPort"]) == (
-            "Trojan", "mux", name, "0",
+            inbound_type, "mux", name, "0",
         ), row
         assert row["chains"] == ["DIRECT"] and row["rule"] == "InUser", row
 

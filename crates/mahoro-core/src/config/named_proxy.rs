@@ -6,6 +6,7 @@ use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
+use mahoro_transport::vless::map_uuid;
 
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
@@ -20,11 +21,12 @@ pub struct NamedProxyConfig {
     /// HTTP, SOCKS and Mixed inherit global authentication and IP policies when absent.
     pub users: Option<Vec<(String, String)>>,
     pub tls: RawTls,
-    /// A named Trojan gRPC service or an explicit path.
+    /// A named gRPC service or an explicit path for the listener transport.
     pub grpc_service_name: String,
-    /// The HTTP route for Trojan WebSocket and HTTPUpgrade.
+    /// The route for WebSocket and HTTPUpgrade.
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
+    pub vless_users: Vec<([u8; 16], String)>,
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
@@ -292,6 +294,10 @@ pub enum NamedProxyProtocol {
         allow_insecure: bool,
         extra_transport: bool,
     },
+    Vless {
+        allow_insecure: bool,
+        extra_transport: bool,
+    },
     Shadowsocks {
         udp: bool,
         extra_transport: bool,
@@ -309,9 +315,11 @@ impl NamedProxyConfig {
     ) -> Result<Self, ConfigError> {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
         let trojan = kind == "trojan";
+        let is_vless = kind == "vless";
         let is_shadowsocks = kind == "shadowsocks";
         let is_snell = kind == "snell";
         if !trojan
+            && !is_vless
             && !is_shadowsocks
             && !is_snell
             && !matches!(fields.get("reality-config"), None | Some(DynValue::Null))
@@ -326,7 +334,7 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let users = if is_shadowsocks || is_snell {
+        let users = if is_shadowsocks || is_snell || is_vless {
             None
         } else {
             collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
@@ -334,6 +342,7 @@ impl NamedProxyConfig {
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
+        let mut vless_users = Vec::new();
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
         let mut jls = None;
@@ -365,12 +374,58 @@ impl NamedProxyConfig {
             restls = parse_restls(fields.get("res-tls"));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
-                extra_transport: trojan_needs_extra_transport(
+                extra_transport: tls_proxy_needs_extra_transport(
                     &fields,
                     shadow_tls.is_some(),
                     jls.is_some(),
                     restls.is_some(),
                 ),
+            }
+        } else if is_vless {
+            let allow_insecure =
+                collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
+            let entries = collect_error(
+                &mut errors,
+                decode_user_fields(fields.get("users"), ["username", "uuid", "flow"], &["uuid"]),
+            );
+            let mut vision = false;
+            for [username, uuid, flow] in entries.unwrap_or_default() {
+                vision |= flow == mahoro_transport::vless::FLOW_VISION;
+                vless_users.push((*map_uuid(&uuid).as_bytes(), username));
+            }
+            websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
+            grpc_service_name = collect_error(
+                &mut errors,
+                decode_text(&fields, "grpc-service-name", "grpc-service-name"),
+            );
+            let decryption = collect_error(
+                &mut errors,
+                decode_text(&fields, "decryption", "decryption"),
+            );
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
+            jls = parse_jls(fields.get("jls-config"));
+            restls = parse_restls(fields.get("res-tls"));
+            let xhttp = !valid_optional_map(fields.get("xhttp-config"), |options| {
+                ["path", "host", "mode"].into_iter().all(|key| {
+                    options
+                        .get_string_opt(key)
+                        .is_ok_and(|value| value.is_none_or(|text| text.is_empty()))
+                })
+            });
+            NamedProxyProtocol::Vless {
+                allow_insecure,
+                extra_transport: vision
+                    || !websocket_path.is_empty()
+                    || !grpc_service_name.is_empty()
+                    || !matches!(decryption.as_str(), "" | "none")
+                    || xhttp
+                    || tls_proxy_needs_extra_transport(
+                        &fields,
+                        shadow_tls.is_some(),
+                        jls.is_some(),
+                        restls.is_some(),
+                    ),
             }
         } else if is_shadowsocks {
             let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
@@ -440,7 +495,7 @@ impl NamedProxyConfig {
                 ..RawTls::default()
             }
         };
-        let required: &[&str] = if trojan {
+        let required: &[&str] = if trojan || is_vless {
             &["name", "users"]
         } else if is_shadowsocks {
             &["cipher", "name"]
@@ -474,6 +529,7 @@ impl NamedProxyConfig {
             grpc_service_name,
             websocket_path,
             trojan_ss,
+            vless_users,
             mux,
             shadow_tls,
             jls,
@@ -600,7 +656,7 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>,
     }
 }
 
-fn trojan_needs_extra_transport(
+fn tls_proxy_needs_extra_transport(
     fields: &StructureDecoder<'_>,
     native_shadow_tls: bool,
     native_jls: bool,
@@ -878,6 +934,21 @@ fn decode_users(
     value: Option<&DynValue>,
     required: &[&str],
 ) -> Result<Option<Vec<(String, String)>>, String> {
+    decode_user_fields(value, ["username", "password"], required).map(|entries| {
+        entries.map(|users| {
+            users
+                .into_iter()
+                .map(|[name, password]| (name, password))
+                .collect()
+        })
+    })
+}
+
+fn decode_user_fields<const N: usize>(
+    value: Option<&DynValue>,
+    keys: [&str; N],
+    required: &[&str],
+) -> Result<Option<Vec<[String; N]>>, String> {
     let entries = match value {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Seq(entries)) => entries,
@@ -887,7 +958,7 @@ fn decode_users(
     for (index, value) in entries.iter().enumerate() {
         let entry = match value {
             DynValue::Null => {
-                users.push((String::new(), String::new()));
+                users.push(std::array::from_fn(|_| String::new()));
                 continue;
             }
             DynValue::Map(entry) => entry,
@@ -902,14 +973,12 @@ fn decode_users(
         };
         let fields = StructureDecoder::new_proxy_or_inbound(entry);
         let mut errors = Vec::new();
-        let username = collect_error(
-            &mut errors,
-            decode_text(&fields, "username", &format!("users[{index}].username")),
-        );
-        let password = collect_error(
-            &mut errors,
-            decode_text(&fields, "password", &format!("users[{index}].password")),
-        );
+        let values = keys.map(|key| {
+            collect_error(
+                &mut errors,
+                decode_text(&fields, key, &format!("users[{index}].{key}")),
+            )
+        });
         let unset: Vec<_> = required
             .iter()
             .copied()
@@ -926,7 +995,7 @@ fn decode_users(
                 super::diagnostic::format_without_arguments(&errors.join(",")).into_owned(),
             );
         }
-        users.push((username, password));
+        users.push(values);
     }
     Ok(Some(users))
 }
@@ -953,7 +1022,7 @@ mod tests {
             let jls = parse_jls(fields.get("jls-config"));
             let restls = parse_restls(fields.get("res-tls"));
             assert!(
-                trojan_needs_extra_transport(
+                tls_proxy_needs_extra_transport(
                     &fields,
                     shadow.is_some(),
                     jls.is_some(),

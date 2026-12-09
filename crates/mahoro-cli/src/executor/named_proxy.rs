@@ -21,6 +21,7 @@ use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
+use mahoro_inbound::vless::VlessService;
 use mahoro_inbound::{ProxyConnection, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -140,6 +141,7 @@ enum Authentication {
     Global,
     Local(Arc<AuthStore>),
     Trojan(Arc<TrojanUsers>),
+    Vless(Arc<VlessService>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
 }
@@ -158,6 +160,11 @@ impl Authentication {
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if let Some(options) = &config.snell {
             Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
+        } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
+            Ok(Self::Vless(Arc::new(VlessService::new(
+                &config.vless_users,
+                config.mux,
+            ))))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
             let mut users =
                 TrojanUsers::new(config.users.as_deref().unwrap_or_default()).with_mux(config.mux);
@@ -332,6 +339,24 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             && config.jls.is_none()
         {
             return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
+        }
+    }
+    if let NamedProxyProtocol::Vless { allow_insecure, .. } = config.protocol
+        && (options.certificate.is_empty() || options.private_key.is_empty())
+    {
+        if ClientAuthMode::from_config(
+            &options.client_auth_type,
+            !options.client_auth_cert.is_empty(),
+        ) != ClientAuthMode::None
+        {
+            return Err("client-auth requires certificate".to_owned());
+        }
+        if !allow_insecure
+            && config.shadow_tls.is_none()
+            && config.restls.is_none()
+            && config.jls.is_none()
+        {
+            return Err("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".to_owned());
         }
     }
     let tls = tls::ProxyTls::load(
@@ -553,6 +578,9 @@ where
             }
             return handle_trojan_route(stream, connection, route, users, tunnel).await;
         }
+        Authentication::Vless(service) => {
+            return service.handle_tcp(stream, connection, route, tunnel).await;
+        }
         Authentication::Local(users) => Some(users.as_ref()),
         Authentication::Global => {
             let ip = peer.ip().to_canonical();
@@ -573,6 +601,7 @@ where
             handle_mixed_route(stream, peer, local, route, auth, tunnel).await
         }
         NamedProxyProtocol::Trojan { .. }
+        | NamedProxyProtocol::Vless { .. }
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. } => {
             unreachable!()

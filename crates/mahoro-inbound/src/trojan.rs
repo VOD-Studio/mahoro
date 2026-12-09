@@ -303,17 +303,43 @@ fn relay_tcp<'a>(
             .await;
         }
         if metadata.host == vmess_mux::DESTINATION {
-            let mux = mux.nested(Carrier::nested(
-                "*vmess.serverMuxConn",
-                "*vmess.serverMuxConn",
-            ));
-            return vmess_mux::serve(stream, move |child| {
-                relay_vmess_child(child, metadata.clone(), mux.clone(), tunnel.clone())
-            })
-            .await;
+            return relay_vmess_mux(stream, metadata, mux.options, tunnel).await;
         }
         tunnel.handle_tcp(stream, metadata).await
     })
+}
+
+pub(crate) async fn relay_vmess_mux<IO>(
+    stream: IO,
+    metadata: Metadata,
+    options: MuxOptions,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mux = MuxContext {
+        options,
+        carrier: Carrier::nested("*vmess.serverMuxConn", "*vmess.serverMuxConn"),
+    };
+    vmess_mux::serve(stream, move |child| {
+        relay_vmess_child(child, metadata.clone(), mux.clone(), tunnel.clone())
+    })
+    .await
+}
+
+pub(crate) async fn relay_fixed_udp<IO>(
+    stream: IO,
+    mut metadata: Metadata,
+    target: SocksAddr,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    metadata.network = Network::Udp;
+    let mode = DatagramFormat::Framed(PacketMode::fixed(target));
+    relay_datagrams(stream, metadata, tunnel, mode).await
 }
 
 pub(crate) async fn relay_sing_tcp(

@@ -105,6 +105,7 @@
 ## VLESS UDP
 
 - [实机对照](app-cases/vless-udp-parity.py) **5/5**，覆盖默认 XUDP、显式 `packetaddr`、`packet` 别名、TCP/WebSocket/HTTPUpgrade 和 SOCKS5 `dialer-proxy`。两种数据报模式均验证 IPv6、Hosts 解析、多目标、流量统计和连接关闭。
+- 命名 VLESS 入站接通明文与 TLS，按 UUID 或映射后的字符串凭据鉴权。参考 mihomo、独立 Mahoro 和 Front Door 的 **27/27** 对照覆盖 TCP 半关闭、固定目标 UDP、`packetaddr`、Mux.Cool/XUDP、sing-mux、用户路由及热重载。Front Door 回退日志为空。gRPC、WebSocket、Vision 和额外传输仍待迁移。[VLESS 入站实机对照](app-cases/vless-inbound-parity.py)
 - XUDP 的读取测试覆盖保活帧、取消读取后恢复半帧，以及中继结束会话。VLESS 和 VMess 共用 XUDP 帧处理。
 
 ## Shadowsocks
@@ -343,6 +344,7 @@ python3 rust/app-cases/sing-mux-outbound-parity.py --front-door rust/app/target/
 python3 rust/app-cases/sing-mux-outbound-parity.py --protocol smux --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sing-mux-outbound-parity.py --protocol yamux --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sing-mux-outbound-brutal-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vless-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/yamux-outbound-keepalive-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http1-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/target/debug/mihomo

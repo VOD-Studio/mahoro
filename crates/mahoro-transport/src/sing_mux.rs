@@ -8,14 +8,12 @@ mod yamux_keepalive;
 
 use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server;
 use http::Response;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
@@ -24,6 +22,8 @@ use crate::h2stream::Http2Stream;
 use crate::packet_stream::PacketMode;
 use crate::socks5::SocksAddr;
 use padding::PaddingStream;
+
+pub type ReplyStream<IO> = crate::response_prefix::ResponsePrefix<IO, 1>;
 
 pub use brutal::{BrutalRates, exchange_brutal};
 pub use client::{ClientStream, MuxCarrier, MuxClient, MuxDatagrams};
@@ -246,57 +246,5 @@ impl StreamRequest {
         } else {
             Self::Udp(PacketMode::socks5(&destination))
         })
-    }
-}
-
-/// Writes the success status immediately before the first application response.
-pub struct ReplyStream<IO> {
-    inner: IO,
-    started: bool,
-}
-
-impl<IO> ReplyStream<IO> {
-    pub fn new(inner: IO) -> Self {
-        Self {
-            inner,
-            started: false,
-        }
-    }
-}
-
-impl<IO: AsyncRead + Unpin> AsyncRead for ReplyStream<IO> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buffer)
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> AsyncWrite for ReplyStream<IO> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let stream = self.get_mut();
-        let mut inner = Pin::new(&mut stream.inner);
-        if !stream.started && !data.is_empty() {
-            let size = ready!(inner.as_mut().poll_write(cx, &[0]))?;
-            if size == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            stream.started = true;
-        }
-        inner.poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
