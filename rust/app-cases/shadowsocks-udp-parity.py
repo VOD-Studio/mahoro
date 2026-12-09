@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import runpy
 import socketserver
+import time
 
 
 socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
@@ -29,6 +30,7 @@ LEGACY = (
     ("chacha20-ietf-poly1305", "loopback-aead-chacha"),
     ("xchacha8-ietf-poly1305", "loopback-aead-xchacha8"),
 )
+PLAIN = ("none", "")
 
 PSK16 = base64.b64encode(bytes(range(16))).decode()
 PSK32 = base64.b64encode(bytes(range(32))).decode()
@@ -50,6 +52,8 @@ SS2022 = (
 
 def listener(name, cipher, password, port):
     server, _, user = password.partition(":")
+    if cipher == "none":
+        server = "unused"
     config = f"""
   - name: {name}
     type: shadowsocks
@@ -154,12 +158,14 @@ rules: ["MATCH,Choose"]
 
 
 def verify_uot(binary, original, primary, alternate, ipv6):
-    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_port, legacy_port, current_port = free_ports(8)
+    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_port, legacy_port, current_port, plain_port = free_ports(9)
     legacy = (*LEGACY[0], legacy_port)
     current = (*SS2022[3], current_port)
+    plain = (*PLAIN, plain_port)
     relay = f"mixed-port: {relay_mixed}\nmode: direct\nlog-level: warning\nlisteners:"
     relay += listener("legacy", *legacy).replace("udp: true", "udp: false")
     relay += listener("ss2022", *current).replace("udp: true", "udp: false")
+    relay += listener("plain", *plain).replace("udp: true", "udp: false")
     config = f"""
 mixed-port: {mixed}
 mode: rule
@@ -172,6 +178,8 @@ proxies:
         ("legacy-v2", legacy, 2, None),
         ("2022-v1", current, 1, None),
         ("2022-v2-chained", current, 2, "hop"),
+        ("plain-v1", plain, 1, None),
+        ("plain-v2", plain, 2, None),
     ]
     for name, case, version, dialer in configs:
         config += proxy(name, *case, dialer=dialer)
@@ -252,7 +260,7 @@ def main():
             ipv6 = None
         for binary in binaries:
             if args.suite in ("all", "legacy"):
-                verify(binary, original, LEGACY, primary, alternate, ipv6, via_socks=True)
+                verify(binary, original, LEGACY + (PLAIN,), primary, alternate, ipv6, via_socks=True)
             if args.suite in ("all", "2022"):
                 verify(binary, original, SS2022, primary, alternate, ipv6, via_socks=True)
             if args.suite in ("all", "uot"):

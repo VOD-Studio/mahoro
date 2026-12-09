@@ -1145,6 +1145,7 @@ enum ShadowsocksCipher {
         identities: Vec<Vec<u8>>,
     },
     Stream(LegacyCipher),
+    Plain,
 }
 
 #[derive(Debug)]
@@ -1220,6 +1221,7 @@ impl ShadowsocksAdapter {
                     identities,
                 }
             }
+            Err(_) if cipher_name == "none" => ShadowsocksCipher::Plain,
             Err(error) => {
                 if cipher_name.bytes().any(|byte| byte.is_ascii_uppercase())
                     || !LegacyCipher::supports(cipher_name)
@@ -1286,6 +1288,11 @@ impl ShadowsocksAdapter {
                 identities,
             } => Box::new(SsStream::connect(stream, *kind, key.clone(), identities, target).await?),
             ShadowsocksCipher::Stream(cipher) => Box::new(cipher.connect(stream, target).await?),
+            ShadowsocksCipher::Plain => {
+                stream.write_all(&target.to_bytes()?).await?;
+                stream.flush().await?;
+                stream
+            }
         };
         Ok(with_remote_ip(stream, peer))
     }
@@ -1300,6 +1307,7 @@ enum ShadowsocksUdpCipher {
     Aead { kind: SsCipherKind, key: Vec<u8> },
     Stream(LegacyCipher),
     Ss2022(Box<Ss2022Udp>),
+    Plain,
 }
 
 impl DatagramSocket for UotClient<BoxedStream> {
@@ -1333,6 +1341,11 @@ impl DatagramSocket for ShadowsocksDatagram {
                 }
                 ShadowsocksUdpCipher::Stream(cipher) => cipher.encrypt_udp(&target, payload)?,
                 ShadowsocksUdpCipher::Ss2022(session) => session.encrypt(&target, payload)?,
+                ShadowsocksUdpCipher::Plain => {
+                    let mut packet = target.to_bytes()?;
+                    packet.extend_from_slice(payload);
+                    packet
+                }
             };
             self.relay.send(&packet).await?;
             Ok(payload.len())
@@ -1352,6 +1365,10 @@ impl DatagramSocket for ShadowsocksDatagram {
                 }
                 ShadowsocksUdpCipher::Stream(cipher) => cipher.decrypt_udp(packet)?,
                 ShadowsocksUdpCipher::Ss2022(session) => session.decrypt(packet)?,
+                ShadowsocksUdpCipher::Plain => {
+                    let (source, offset) = SocksAddr::decode_slice(packet)?;
+                    (source, packet[offset..].to_vec())
+                }
             };
             let source = source.to_socket_addr().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
@@ -1432,6 +1449,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                         ShadowsocksCipher::Stream(cipher) => {
                             ShadowsocksUdpCipher::Stream(cipher.clone())
                         }
+                        ShadowsocksCipher::Plain => ShadowsocksUdpCipher::Plain,
                     };
                     Box::new(ShadowsocksDatagram { relay, cipher })
                 }

@@ -25,6 +25,7 @@ METHODS = (
     ("aes-128-gcm", "classic"),
     ("aes-128-cfb", "stream"),
     ("2022-blake3-aes-128-gcm", udp["PSK16"]),
+    udp["PLAIN"],
 )
 
 
@@ -37,7 +38,7 @@ def verify(server_binary, client_binary, tcp_target, udp_targets):
     for index, ((mode, method, password), port) in enumerate(zip(configs, ports, strict=True)):
         name = f"{mode}-{index}"
         listeners.append({"name": name, "type": "shadowsocks", "listen": LOOPBACK, "port": port,
-                          "cipher": method, "password": password, "proxy": "Relay",
+                          "cipher": method, "password": password or "unused", "proxy": "Relay",
                           "simple-obfs": {"enable": True, "mode": mode}})
         node = {"name": name, "type": "ss", "server": LOOPBACK, "port": port,
                 "cipher": method, "password": password, "udp": True,

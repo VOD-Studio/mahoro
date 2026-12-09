@@ -110,9 +110,10 @@
 - AES-128-GCM、AES-256-GCM、ChaCha20-IETF-Poly1305 和 XChaCha8-IETF-Poly1305 已接通原生 UDP 出站。[实机对照](app-cases/shadowsocks-udp-parity.py) 使用 mihomo 加密中继验证 IPv4、IPv6、多目标复用、Hosts、空数据报、连接计数与关闭，以及通过 SOCKS5 `dialer-proxy` 转发。
 - Shadowsocks 2022 UDP 出站实机覆盖 AES-128/256-GCM、AES-128/256-CCM、ChaCha8 和 ChaCha20、四种 AES 多用户身份头及 SOCKS5 上游，连同传统 AEAD 共 **16/16**。单元测试覆盖重放窗口、认证失败、时间戳、客户端会话 ID 和服务端会话轮换。
 - Shadowsocks 2022 TCP 出站实机 **11/11**，覆盖六种方法、AES 多用户身份头、服务端先发数据、跨帧转发、TCP 半关闭和 SOCKS5 上游。单元测试验证响应中的请求盐绑定。[实机对照](app-cases/shadowsocks-tcp-parity.py)
-- UDP-over-TCP 实机 **4/4**，覆盖传统 AEAD 和 Shadowsocks 2022 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 出站实机合计 **20/20**。
+- Shadowsocks `cipher: none` 出站已通过明文 TCP、原生 UDP 和 UDP-over-TCP v1/v2 实机对照。配置需要提供 `password` 字段，允许空字符串。测试核对服务端先发数据、TCP 半关闭、IPv6 UDP、空数据报及控制面关闭，独立 Mahoro 和 Front Door 回退日志为空。[TCP 实机对照](app-cases/shadowsocks-tcp-parity.py) · [UDP 实机对照](app-cases/shadowsocks-udp-parity.py)
+- UDP-over-TCP 实机 **6/6**，覆盖传统 AEAD、Shadowsocks 2022 和 `none` 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 出站实机合计 **23/23**。
 - [Shadowsocks `v2ray-plugin` 实机对照](app-cases/shadowsocks-v2ray-plugin-parity.py) **9/9**，覆盖默认单会话 Mux、关闭 Mux、WebSocket 早期数据、HTTPUpgrade 快速开启、内联证书双向 TLS、SIP002 订阅、原生 UDP 和 UDP-over-TCP。通过真实 mihomo Shadowsocks 入站验证传统 AEAD 与 Shadowsocks 2022。
-- Shadowsocks 命名入站的 `simple-obfs` 和出站的 `plugin: obfs` 支持 HTTP 和 TLS。独立 Mahoro 和 Front Door 与参考 mihomo 双向各通过 **6/6**，覆盖传统 AEAD、传统流加密、Shadowsocks 2022、TCP 服务端先发数据、原生 UDP 和 UDP-over-TCP v1/v2。Front Door 回退日志为空。HTTP 响应的 `Date` 统一使用 GMT。[simple-obfs 双向实机对照](app-cases/shadowsocks-simple-obfs-parity.py)
+- Shadowsocks 命名入站的 `simple-obfs` 和出站的 `plugin: obfs` 支持 HTTP 和 TLS。独立 Mahoro 和 Front Door 与参考 mihomo 双向各通过 **8/8**，覆盖传统 AEAD、传统流加密、Shadowsocks 2022、`none`、TCP 服务端先发数据、原生 UDP 和 UDP-over-TCP v1/v2。Front Door 回退日志为空。HTTP 响应的 `Date` 统一使用 GMT。[simple-obfs 双向实机对照](app-cases/shadowsocks-simple-obfs-parity.py)
 - 默认 rustls 后端支持 VMess、VLESS、Trojan 和 Shadowsocks `v2ray-plugin` 出站 ECH。独立 Mahoro、Front Door 和参考 mihomo 各通过 **11/11** 项，覆盖静态配置、通过代理 DNS 的 HTTPS 记录获取混合 ML-KEM-768/X25519 配置、WebSocket Host、TCP/UDP 转发，以及拒绝过期密钥、缺失记录和非法 Base64。Front Door 回退日志为空。[出站 ECH 实机对照](app-cases/proxy-ech-parity.py)
 - 同一脚本新增文件式客户端证书对照 **10/10**。静态节点和文件 provider 的相对路径均以配置目录为根，外部路径沿用 `SAFE_PATHS` 校验。新连接读取当前证书和私钥，验证缺失或不匹配时的拒绝、轮换后使用新证书，以及轮换期间已建立连接继续转发。
 
