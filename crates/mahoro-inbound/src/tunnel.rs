@@ -3,6 +3,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use mahoro_common::constant::MAHORO_NAME;
 use mahoro_common::metadata::{InboundType, Metadata};
@@ -10,8 +11,9 @@ use mahoro_core::config::{RawConfig, split_tunnel_address};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::listener::{configure_transparent_tcp, original_tcp_destination};
 use mahoro_transport::socks5::SocksAddr;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::{Instant, sleep_until};
 
 use crate::socks::socks_addr_to_metadata;
 use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
@@ -46,6 +48,47 @@ pub(crate) fn dial_internal_tcp(
         let _ = tunnel.handle_tcp(server, metadata).await;
     });
     Ok(upstream)
+}
+
+pub(crate) async fn relay_fallback(
+    mut inbound: impl AsyncRead + AsyncWrite + Unpin,
+    mut upstream: impl AsyncRead + AsyncWrite + Unpin,
+    rate_limit: u64,
+) -> io::Result<()> {
+    if rate_limit == 0 {
+        tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await?;
+    } else {
+        let (client_rx, client_tx) = tokio::io::split(inbound);
+        let (upstream_rx, upstream_tx) = tokio::io::split(upstream);
+        tokio::try_join!(
+            copy_limited(client_rx, upstream_tx, rate_limit),
+            copy_limited(upstream_rx, client_tx, rate_limit),
+        )?;
+    }
+    Ok(())
+}
+
+async fn copy_limited(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    bits_per_second: u64,
+) -> io::Result<()> {
+    let burst = (bits_per_second / 800).clamp(1, 64 * 1024) as usize;
+    let mut buffer = vec![0; burst];
+    let mut next = Instant::now();
+    loop {
+        let amount = reader.read(&mut buffer).await?;
+        if amount == 0 {
+            return writer.shutdown().await;
+        }
+        let now = Instant::now();
+        let ready = next.max(now);
+        next = ready + Duration::from_nanos(amount as u64 * 8_000_000_000 / bits_per_second);
+        if ready > now {
+            sleep_until(ready).await;
+        }
+        writer.write_all(&buffer[..amount]).await?;
+    }
 }
 
 #[derive(Debug)]

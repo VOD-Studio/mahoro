@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **56 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **57 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -133,11 +133,13 @@
 
 - Snell 命名入站接入 ShadowTLS v1/v2/v3。独立 Mahoro 和 Front Door 使用参考 mihomo 客户端各通过 **5/5**，每项均检查 TCP 和 UDP。用例覆盖 TLS 1.2/1.3、Snell v3–v6、精确 SNI、两名 v3 用户的独立路由和普通 TLS 回落。Snell 提供客户端 ID 时优先采用该 ID。Front Door 回退日志为空。[ShadowTLS 入站对照](app-cases/snell-shadowtls-parity.py)
 
-- Snell 出站支持 `obfs-opts.mode: shadow-tls`，省略外层版本时使用 v2。独立 Mahoro 和 Front Door 与参考 mihomo 的出站和入站对照均通过 **5/5**，纯 Rust 两端也通过 **5/5**。新增对照覆盖嵌套客户端证书文件、证书指纹、与 SNI 独立的证书名称、显式 ALPN，以及 ShadowTLS 上的 Snell 承载复用。上述实机用例无 Go 回退。ShadowTLS v2/v3 的浏览器指纹配置仍由 Front Door 交给参考 mihomo。Snell 的 Restls 仍待迁移。ShadowTLS v2 与 Snell v6 的入站回归遇到一次首包 EOF，同一组随后通过，原因待确认。[ShadowTLS 双向对照](app-cases/snell-shadowtls-parity.py)
+- Snell 出站支持 `obfs-opts.mode: shadow-tls`，省略外层版本时使用 v2。独立 Mahoro 和 Front Door 与参考 mihomo 的出站和入站对照均通过 **5/5**，纯 Rust 两端也通过 **5/5**。新增对照覆盖嵌套客户端证书文件、证书指纹、与 SNI 独立的证书名称、显式 ALPN，以及 ShadowTLS 上的 Snell 承载复用。上述实机用例无 Go 回退。ShadowTLS v2/v3 的浏览器指纹配置仍由 Front Door 交给参考 mihomo。ShadowTLS v2 与 Snell v6 的入站回归遇到一次首包 EOF，同一组随后通过，原因待确认。[ShadowTLS 双向对照](app-cases/snell-shadowtls-parity.py)
 
 - Snell 命名入站支持 `jls-config`。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **3/3**，包括 Snell v3 与 v6 的 TCP/UDP 用户路由、v6 连接复用，以及普通 TLS 转发和限速。v6 用例使用参考客户端的 Chrome 120 指纹。握手使用固定版本的 `rustls-jls`，回落连接由 Mahoro 隧道路由处理。Front Door 回退日志为空。[JLS 入站对照](app-cases/snell-jls-parity.py) · [Rust JLS 库](https://github.com/spongebob888/rustls-jls)
 
 - Snell 出站支持 `obfs-opts.mode: jls`。独立 Mahoro 和 Front Door 对照参考 mihomo 双向各通过 **3/3**，纯 Rust 两端也通过 **3/3**。实测覆盖默认和显式 ALPN、Snell v3/v6 的 TCP/UDP、v6 连接复用、错误凭据以及普通 TLS 转发限速。单元测试验证客户端即使完成受信任的普通 TLS 握手，也会因未完成 JLS 鉴权而拒绝转发。原生对照回退日志为空。指定 Chrome 120 等浏览器指纹的 JLS 出站仍由 Front Door 交给参考 mihomo。[JLS 双向对照](app-cases/snell-jls-parity.py)
+
+- Snell 命名入站支持 `res-tls`。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **3/3**，覆盖 TLS 1.2 会话恢复、TLS 1.3、TCP/UDP、Snell v6 连接复用、Restls 脚本、普通 TLS 和非 TLS 回落，以及回落速率限制。Front Door 回退日志为空。Snell 监听器单元完成，Restls 出站和其他监听器的 Restls 接入仍待迁移。[Restls 入站对照](app-cases/snell-restls-parity.py) · [Restls 协议](https://github.com/3andne/restls)
 
 ## SOCKS5 UDP
 
@@ -237,7 +239,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**117/117**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**118/118**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。

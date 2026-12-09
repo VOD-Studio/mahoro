@@ -28,8 +28,32 @@ pub struct NamedProxyConfig {
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
+    pub restls: Option<RestlsListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RestlsListener {
+    pub destination: String,
+    pub proxy: String,
+    pub password: String,
+    pub script: String,
+    pub min_record_len: i64,
+    pub rate_limit: u64,
+}
+
+impl std::fmt::Debug for RestlsListener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RestlsListener")
+            .field("destination", &self.destination)
+            .field("proxy", &self.proxy)
+            .field("script", &self.script)
+            .field("min_record_len", &self.min_record_len)
+            .field("rate_limit", &self.rate_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -313,6 +337,7 @@ impl NamedProxyConfig {
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
         let mut jls = None;
+        let mut restls = None;
         let mut shadowsocks = None;
         let mut snell = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
@@ -376,11 +401,13 @@ impl NamedProxyConfig {
             });
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             jls = parse_jls(fields.get("jls-config"));
+            restls = parse_restls(fields.get("res-tls"));
             NamedProxyProtocol::Snell {
                 extra_transport: encrypted_transport_needed(
                     &fields,
                     shadow_tls.is_some(),
                     jls.is_some(),
+                    restls.is_some(),
                 ),
             }
         } else {
@@ -436,6 +463,7 @@ impl NamedProxyConfig {
             mux,
             shadow_tls,
             jls,
+            restls,
             shadowsocks,
             snell,
         })
@@ -503,7 +531,7 @@ fn decode_shadowsocks_users(
 }
 
 fn shadowsocks_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
-    encrypted_transport_needed(fields, false, false)
+    encrypted_transport_needed(fields, false, false, false)
         || !valid_optional_map(fields.get("kcp-tun"), |layer| {
             disabled(layer)
                 && valid_text(layer, &["key", "crypt", "mode"])
@@ -554,7 +582,7 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>,
 }
 
 fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
-    encrypted_transport_needed(fields, native_shadow_tls, false)
+    encrypted_transport_needed(fields, native_shadow_tls, false, false)
         || !valid_optional_map(fields.get("reality-config"), inactive_reality)
 }
 
@@ -562,13 +590,17 @@ fn encrypted_transport_needed(
     fields: &StructureDecoder<'_>,
     native_shadow_tls: bool,
     native_jls: bool,
+    native_restls: bool,
 ) -> bool {
     let unhandled_shadow_tls = !native_shadow_tls
         && !valid_optional_map(fields.get("shadow-tls"), |shadow| {
             disabled(shadow) && valid_shadow_tls(shadow)
         });
     unhandled_shadow_tls
-        || !valid_optional_map(fields.get("res-tls"), inactive_res_tls)
+        || (!native_restls
+            && !valid_optional_map(fields.get("res-tls"), |restls| {
+                disabled(restls) && valid_restls(restls)
+            }))
         || (!native_jls
             && !valid_optional_map(fields.get("jls-config"), |jls| {
                 disabled(jls) && valid_jls(jls)
@@ -675,13 +707,39 @@ fn valid_shadow_tls_handshake(fields: &StructureDecoder<'_>) -> bool {
     fields.get("dest").is_some() && valid_text(fields, &["dest", "proxy"])
 }
 
-fn inactive_res_tls(fields: &StructureDecoder<'_>) -> bool {
-    disabled(fields)
-        && fields.get("dest").is_some()
+fn valid_restls(fields: &StructureDecoder<'_>) -> bool {
+    fields.get("dest").is_some()
         && fields.get("password").is_some()
         && valid_text(fields, &["dest", "password", "restls-script", "proxy"])
         && fields.get_i64_opt("min-record-len").is_ok()
         && fields.get_u64_opt("rate-limit").is_ok()
+}
+
+fn parse_restls(value: Option<&DynValue>) -> Option<RestlsListener> {
+    let Some(DynValue::Map(layer)) = value else {
+        return None;
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(layer);
+    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true))) || !valid_restls(&fields) {
+        return None;
+    }
+    let text = |key| {
+        fields
+            .get_string_opt(key)
+            .ok()
+            .map(Option::unwrap_or_default)
+    };
+    Some(RestlsListener {
+        destination: text("dest")?,
+        proxy: text("proxy")?,
+        password: text("password")?,
+        script: text("restls-script")?,
+        min_record_len: fields
+            .get_i64_opt("min-record-len")
+            .ok()?
+            .unwrap_or_default(),
+        rate_limit: fields.get_u64_opt("rate-limit").ok()?.unwrap_or_default(),
+    })
 }
 
 fn valid_jls(fields: &StructureDecoder<'_>) -> bool {

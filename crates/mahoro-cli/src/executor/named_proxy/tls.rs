@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum_server::tls_rustls::RustlsConfig;
-use mahoro_core::config::{JlsListener, RawTls};
+use mahoro_core::config::{JlsListener, RawTls, RestlsListener};
 use mahoro_inbound::jls::JlsService;
+use mahoro_inbound::restls::RestlsService;
 use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 
 use crate::executor::read_reload_path;
@@ -18,6 +19,7 @@ use crate::tls_files::{CertificateReload, watched_path};
 pub(super) enum Acceptor {
     Rustls(RustlsConfig),
     Jls(Arc<JlsService>),
+    Restls(Arc<RestlsService>),
     #[cfg(feature = "controller-ech")]
     Ech(crate::tls_ech::EchAcceptor),
 }
@@ -55,6 +57,13 @@ impl HttpProtocols {
 }
 
 impl ProxyTls {
+    pub(super) fn restls(options: &RestlsListener) -> Self {
+        Self {
+            acceptor: Acceptor::Restls(Arc::new(RestlsService::new(options))),
+            _reload: None,
+        }
+    }
+
     pub(super) fn jls(options: &JlsListener) -> Result<Self, String> {
         Ok(Self {
             acceptor: Acceptor::Jls(Arc::new(JlsService::new(options)?)),

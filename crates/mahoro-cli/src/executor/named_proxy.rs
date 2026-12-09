@@ -314,10 +314,22 @@ impl Drop for ProxyListeners {
 }
 
 fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
+    let security_modes = [
+        config.shadow_tls.as_ref().map(|_| "shadow-tls"),
+        config.restls.as_ref().map(|_| "res-tls"),
+        config.jls.as_ref().map(|_| "jls"),
+    ];
+    if security_modes.iter().flatten().count() > 1 {
+        let configured: Vec<_> = security_modes.into_iter().flatten().collect();
+        return Err(format!(
+            "security modes are mutually exclusive: {}",
+            configured.join(", ")
+        ));
+    }
+    if let Some(restls) = &config.restls {
+        return Ok(Some(tls::ProxyTls::restls(restls)));
+    }
     if let Some(jls) = &config.jls {
-        if config.shadow_tls.is_some() {
-            return Err("security modes are mutually exclusive: shadow-tls, jls".to_owned());
-        }
         return tls::ProxyTls::jls(jls).map(Some);
     }
     let options = &config.tls;
@@ -413,6 +425,15 @@ async fn serve(
                 .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
             let connection = TrojanConnection::new(peer, local, socket.as_ref());
             match tls {
+                Some(tls::Acceptor::Restls(acceptor)) => {
+                    if let Ok(Some(stream)) = acceptor
+                        .accept(stream, current.running.tunnel.clone())
+                        .await
+                    {
+                        let _ =
+                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
+                    }
+                }
                 Some(tls::Acceptor::Jls(acceptor)) => {
                     if let Ok(Some((stream, user))) = acceptor
                         .accept(stream, current.running.tunnel.clone())
