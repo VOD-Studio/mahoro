@@ -259,6 +259,10 @@ func serveCover(profile string) error {
 		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	case "p384":
 		config.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	case "tls12-cbc-ecdsa128-p256":
+		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	case "tls12-cbc-ecdsa128-p384":
+		config.CurvePreferences = []tls.CurveID{tls.CurveP384}
 	case "p521", "tls12-cbc-ecdsa128-p521":
 		config.CurvePreferences = []tls.CurveID{tls.CurveP521}
 	case "mlkem":
@@ -306,7 +310,7 @@ func serveCover(profile string) error {
 
 func cbcCoverSuite(profile string) (suite uint16, rsaCertificate bool) {
 	switch profile {
-	case "tls12-cbc-ecdsa128", "tls12-cbc-ecdsa128-p521":
+	case "tls12-cbc-ecdsa128", "tls12-cbc-ecdsa128-p256", "tls12-cbc-ecdsa128-p384", "tls12-cbc-ecdsa128-p521":
 		return tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, false
 	case "tls12-cbc-ecdsa256":
 		return tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, false

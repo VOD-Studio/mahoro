@@ -85,7 +85,7 @@ fn connection(
     if wire.groups.contains(&u16::from(NamedGroup::secp521r1)) {
         provider_config.kx_groups.push(crate::p521_kx::GROUP);
     }
-    let versions = if matches!(profile, BrowserProfile::Android11) {
+    let versions = if wire.versions.is_empty() {
         &[&rustls_shaped::version::TLS12]
     } else {
         rustls_shaped::DEFAULT_VERSIONS
@@ -108,8 +108,11 @@ fn connection(
 
 const ALPS: u16 = 0x4469;
 const ALPS_NEW: u16 = 0x44cd;
+const CHANNEL_ID: u16 = 30031;
 const DELEGATED_CREDENTIALS: u16 = 34;
 const ECH: u16 = 0xfe0d;
+const EXTENDED_MASTER_SECRET: u16 = 23;
+const NEXT_PROTOCOL_NEGOTIATION: u16 = 13172;
 const PADDING: u16 = 21;
 const PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const RECORD_SIZE_LIMIT: u16 = 28;
@@ -124,6 +127,7 @@ enum BrowserProfile {
     Chrome133,
     Edge85,
     Qq11,
+    Qihoo36075,
     Firefox120,
     Firefox148,
     Android11,
@@ -139,6 +143,7 @@ impl BrowserProfile {
             "chrome" => Some(Self::Chrome133),
             "edge" => Some(Self::Edge85),
             "qq" => Some(Self::Qq11),
+            "360" => Some(Self::Qihoo36075),
             "firefox120" => Some(Self::Firefox120),
             "firefox" => Some(Self::Firefox148),
             "android" => Some(Self::Android11),
@@ -167,6 +172,7 @@ impl BrowserProfile {
             Self::Chrome133 => &CHROME133,
             Self::Edge85 => &EDGE85,
             Self::Qq11 => &QQ11,
+            Self::Qihoo36075 => &QIHOO36075,
             Self::Firefox120 => &FIREFOX120,
             Self::Firefox148 => &FIREFOX148,
             Self::Android11 => &ANDROID11,
@@ -262,6 +268,32 @@ const QQ11: WireProfile = WireProfile {
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS,
     ],
     ..EDGE85
+};
+
+const QIHOO36075: WireProfile = WireProfile {
+    cipher_suites: &[
+        0xc00a, 0xc014, 0x0039, 0x006b, 0x0035, 0x003d, 0xc007, 0xc009, 0xc023, 0xc011, 0xc013,
+        0xc027, 0x0033, 0x0067, 0x0032, 0x0005, 0x0004, 0x002f, 0x003c, 0x000a,
+    ],
+    signatures: &[
+        0x0401, 0x0501, 0x0201, 0x0403, 0x0503, 0x0203, 0x0402, 0x0202,
+    ],
+    groups: &[23, 24, 25],
+    versions: &[],
+    extension_order: &[
+        0,
+        65281,
+        10,
+        11,
+        35,
+        NEXT_PROTOCOL_NEGOTIATION,
+        16,
+        CHANNEL_ID,
+        5,
+        13,
+    ],
+    cert_decompressors: &[],
+    hybrid_key_exchange: None,
 };
 
 const FIREFOX120: WireProfile = WireProfile {
@@ -431,18 +463,35 @@ impl ClientHelloCustomizer for Fingerprint {
                     )?,
                 ])?);
             }
-            BrowserProfile::Android11 => {
-                // The pinned OkHttp preset uses a random legacy session ID on
-                // each connection, with no session ticket or ALPN extension.
+            BrowserProfile::Android11 | BrowserProfile::Qihoo36075 => {
+                // These TLS 1.2 presets send a fresh 32-byte legacy session ID.
                 let mut session_id = vec![0; 32];
                 getrandom::fill(&mut session_id)
                     .map_err(|error| Error::General(error.to_string()))?;
-                plan = plan
-                    .with_session_id(ClientHelloSessionId::try_from(session_id)?)
-                    .with_extensions(ClientHelloExtensionPlan::try_from(vec![
-                        SUPPORTED_VERSIONS,
-                    ])?)
-                    .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(Vec::new())?);
+                plan = plan.with_session_id(ClientHelloSessionId::try_from(session_id)?);
+                if matches!(self.profile, BrowserProfile::Qihoo36075) {
+                    forced = forced.with_session_ticket_request();
+                    for extension in [NEXT_PROTOCOL_NEGOTIATION, CHANNEL_ID] {
+                        exact.push(ClientHelloExactExtension::new(extension, Vec::new())?);
+                    }
+                    plan = plan
+                        .with_extensions(ClientHelloExtensionPlan::try_from(vec![
+                            EXTENDED_MASTER_SECRET,
+                            SUPPORTED_VERSIONS,
+                        ])?)
+                        .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
+                            b"spdy/2".to_vec(),
+                            b"spdy/3".to_vec(),
+                            b"spdy/3.1".to_vec(),
+                            b"http/1.1".to_vec(),
+                        ])?);
+                } else {
+                    plan = plan
+                        .with_extensions(ClientHelloExtensionPlan::try_from(vec![
+                            SUPPORTED_VERSIONS,
+                        ])?)
+                        .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(Vec::new())?);
+                }
             }
         }
 
@@ -702,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn fingerprints_without_an_ech_extension_reject_before_emitting_a_client_hello() {
-        for profile in ["safari", "ios", "edge", "qq"] {
+        for profile in ["safari", "ios", "edge", "qq", "360"] {
             let options = TlsClientOptions {
                 client_fingerprint: Some(profile.to_owned()),
                 ech: Some(EchSource::Config(Vec::new())),
