@@ -1,0 +1,5 @@
+# Mahoro's shaped-rustls dependency
+
+This directory contains the published `shaped-rustls` 0.23.4600 sources from upstream revision `474a31b7cb158a681970d048734abc7d7b4d1adc`. The upstream license files are included. [Upstream revision](https://github.com/aimalygin/shaped-rustls/tree/474a31b7cb158a681970d048734abc7d7b4d1adc)
+
+The local ECH changes make the inner transcript match the exact extension bytes a peer reconstructs from the outer ClientHello. Outer version overrides stay outside the inner TLS 1.3 offer. Mahoro's browser fingerprint connector opts into uTLS-compatible inner cipher filtering and padding. The VMess TLSMirror ECH replay tests these changes against the pinned Go peer. [Live parity fixture](../../rust/app-cases/vmess-tlsmirror-ech-parity.py)

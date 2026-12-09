@@ -33,7 +33,7 @@ def vector16(body):
     return tuple(grease(value) for value, in struct.iter_unpack("!H", body))
 
 
-def extensions(wire, fingerprint):
+def extensions(wire, fingerprint, real_ech=False):
     entries = []
     while wire:
         kind, size = struct.unpack("!HH", wire[:4])
@@ -61,7 +61,9 @@ def extensions(wire, fingerprint):
             payload = data[8 + key_size:]
             payload_size = int.from_bytes(payload[:2])
             assert len(payload) == payload_size + 2 and any(payload[2:]), data.hex()
-            if fingerprint == "firefox120":
+            if real_ech:
+                data = (data[:6].hex(), key_size, payload_size)
+            elif fingerprint == "firefox120":
                 assert aead in (1, 3) and payload_size == 239, data.hex()
                 data = (data[:3].hex(), key_size, payload_size)
             else:
@@ -76,7 +78,7 @@ def extensions(wire, fingerprint):
     return tuple(entries)
 
 
-def client_hello(header, message, fingerprint):
+def client_hello(header, message, fingerprint, real_ech=False):
     assert header[0] == 22 and message[0] == 1
     assert int.from_bytes(message[1:4]) == len(message) - 4
     offset = 39 + message[38]
@@ -87,7 +89,7 @@ def client_hello(header, message, fingerprint):
     compression = message[offset + 1:offset + 1 + size]
     offset += 1 + size
     assert int.from_bytes(message[offset:offset + 2]) == len(message) - offset - 2
-    entries = extensions(message[offset + 2:], fingerprint)
+    entries = extensions(message[offset + 2:], fingerprint, real_ech)
     order = tuple(kind for kind, _ in entries)
     if fingerprint == "chrome120":
         assert entries[0] == (0x0A0A, ""), entries
@@ -109,7 +111,9 @@ class Capture(socketserver.BaseRequestHandler):
         self.request.settimeout(5)
         header = reader(self.request, 5)
         hello = reader(self.request, int.from_bytes(header[3:]))
-        self.server.hellos.put(client_hello(header, hello, self.server.fingerprint))
+        self.server.hellos.put(client_hello(
+            header, hello, self.server.fingerprint, real_ech=getattr(self.server, "real_ech", False),
+        ))
         with socket.create_connection(self.server.upstream, timeout=5) as cover:
             cover.sendall(header + hello)
             # Propagate half-closes and keep the other direction available for replies.

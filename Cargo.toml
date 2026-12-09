@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/shaped-rustls",
 ]
 members = [
     "crates/mahoro-common",

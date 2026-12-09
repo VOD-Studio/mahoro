@@ -10,17 +10,18 @@ use shaped_rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use shaped_rustls::client::{
-    ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, FinalizesClientHello, Resumption,
+    ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, EchConfig, EchMode,
+    FinalizesClientHello, Resumption,
 };
 use shaped_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use shaped_rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use shaped_rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use shaped_rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ca::{CaError, build_root_store, default_crypto_provider, parse_pem_keypair};
-use crate::client::{TlsClientError, TlsClientOptions, custom_certificate_verifier};
+use crate::client::{EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier};
 
 struct Finalize<F> {
     sign: F,
@@ -117,9 +118,31 @@ pub fn shaped_client_config(
     provider: Arc<CryptoProvider>,
     versions: &[&'static shaped_rustls::SupportedProtocolVersion],
 ) -> Result<ClientConfig, TlsClientError> {
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(versions)
-        .map_err(tls_error)?;
+    shaped_client_config_with_ech(opts, provider, versions, None)
+}
+
+pub(crate) fn shaped_client_config_with_ech(
+    opts: &TlsClientOptions,
+    provider: Arc<CryptoProvider>,
+    versions: &[&'static shaped_rustls::SupportedProtocolVersion],
+    ech: Option<&EchSource>,
+) -> Result<ClientConfig, TlsClientError> {
+    let builder = ClientConfig::builder_with_provider(provider.clone());
+    let builder = match ech {
+        Some(EchSource::Config(bytes)) => {
+            let mode = EchConfig::new(
+                EchConfigListBytes::from(bytes.as_slice()),
+                crate::ech_hpke::shaped_suites(),
+            )
+            .map_err(tls_error)?;
+            builder.with_ech(EchMode::Enable(mode.with_utls_inner_hello()))
+        }
+        Some(EchSource::Dns(_)) => {
+            return Err(CaError::Tls("ECH configuration was not resolved".to_owned()).into());
+        }
+        None => builder.with_protocol_versions(versions),
+    }
+    .map_err(tls_error)?;
     let builder = if let Some(policy) = custom_certificate_verifier(
         opts,
         opts.certificate_name.as_deref(),

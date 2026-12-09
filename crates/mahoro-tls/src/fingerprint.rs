@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::ca::CaError;
 use crate::client::{TlsClientError, TlsClientOptions};
-use crate::client_hello::shaped_client_config;
+use crate::client_hello::shaped_client_config_with_ech;
 pub use crate::shaped_stream::ShapedStream;
 
 #[must_use]
@@ -58,7 +58,8 @@ fn connection(
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     let profile = BrowserProfile::named(name)
         .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
-    if options.ech.is_some() {
+    let real_ech = options.ech.is_some();
+    if real_ech && !matches!(profile, BrowserProfile::Firefox120) {
         return Err(CaError::Tls(format!(
             "ECH with the {name} client fingerprint is unavailable"
         ))
@@ -69,14 +70,19 @@ fn connection(
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
-    let mut config = shaped_client_config(options, provider, rustls_shaped::DEFAULT_VERSIONS)?;
+    let mut config = shaped_client_config_with_ech(
+        options,
+        provider,
+        rustls_shaped::DEFAULT_VERSIONS,
+        options.ech.as_ref(),
+    )?;
     config.cert_decompressors = rustls_shaped::compress::default_cert_decompressors()
         .iter()
         .copied()
         .filter(|decompressor| Some(decompressor.algorithm()) == profile.wire().cert_compression)
         .collect();
     config.resumption = Resumption::disabled();
-    config.client_hello_customizer = Some(Arc::new(profile));
+    config.client_hello_customizer = Some(Arc::new(Fingerprint { profile, real_ech }));
     let name = options
         .server_name
         .as_deref()
@@ -190,12 +196,18 @@ const FIREFOX120: WireProfile = WireProfile {
     cert_compression: None,
 };
 
-impl ClientHelloCustomizer for BrowserProfile {
+#[derive(Debug)]
+struct Fingerprint {
+    profile: BrowserProfile,
+    real_ech: bool,
+}
+
+impl ClientHelloCustomizer for Fingerprint {
     fn build_client_hello_plan(
         &self,
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
-        let wire = self.wire();
+        let wire = self.profile.wire();
         let mut order = wire.extension_order.to_vec();
         let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
         let mut exact = vec![ClientHelloExactExtension::new(
@@ -205,11 +217,11 @@ impl ClientHelloCustomizer for BrowserProfile {
         let mut plan = ClientHelloPlan::new();
         let mut groups = wire.groups.to_vec();
         let mut versions = wire.versions.to_vec();
-        match self {
-            Self::Safari16 => {
+        match self.profile {
+            BrowserProfile::Safari16 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
             }
-            Self::Chrome120 => {
+            BrowserProfile::Chrome120 => {
                 forced = forced
                     .with_session_ticket_request()
                     .with_signed_certificate_timestamp_empty();
@@ -229,12 +241,14 @@ impl ClientHelloCustomizer for BrowserProfile {
                     }
                 }
             }
-            Self::Firefox120 => {
+            BrowserProfile::Firefox120 => {
                 forced = forced.with_session_ticket_request();
-                exact.push(ClientHelloExactExtension::new(
-                    ECH,
-                    grease_ech(1 + 2 * rand::random_range(0..2), 239)?,
-                )?);
+                if !self.real_ech {
+                    exact.push(ClientHelloExactExtension::new(
+                        ECH,
+                        grease_ech(1 + 2 * rand::random_range(0..2), 239)?,
+                    )?);
+                }
                 plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
                     ClientHelloRawExtension::new(
                         DELEGATED_CREDENTIALS,
@@ -265,7 +279,7 @@ impl ClientHelloCustomizer for BrowserProfile {
             }
         }
 
-        if !matches!(self, Self::Firefox120) {
+        if !matches!(self.profile, BrowserProfile::Firefox120) {
             let mut random = [0; 5];
             getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
             let [suite, first, group, version, mut last] = random.map(grease);
