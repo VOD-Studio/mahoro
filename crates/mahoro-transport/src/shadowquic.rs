@@ -3,15 +3,17 @@
 mod datagrams;
 mod server;
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use bytes::{BufMut, BytesMut};
-use quinn_jls::{Connection, Endpoint, RecvStream, SendStream};
+use quinn_jls::{Connection, ConnectionError, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
+use tokio::time::{Instant, timeout_at};
 
 use crate::socks5::SocksAddr;
 pub use datagrams::Association;
@@ -58,6 +60,7 @@ pub struct Session {
     _endpoint: Option<Endpoint>,
     connection: Connection,
     datagrams: Arc<Datagrams>,
+    early: bool,
 }
 
 pub enum Request {
@@ -70,16 +73,48 @@ impl Session {
         Self::new(Some(endpoint), connection)
     }
 
+    pub fn early_client(
+        endpoint: Endpoint,
+        connection: Connection,
+        deadline: Instant,
+        on_authenticated: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let peer = connection.clone();
+        tokio::spawn(async move {
+            let authenticated = timeout_at(deadline, verify_early_peer(&peer)).await;
+            match authenticated {
+                Ok(Ok(())) => on_authenticated(),
+                Err(_) => peer.close(0u32.into(), b"handshake timed out"),
+                Ok(Err(_)) => {}
+            }
+        });
+        let mut session = Self::client(endpoint, connection);
+        session.early = true;
+        session
+    }
+
     fn new(endpoint: Option<Endpoint>, connection: Connection) -> Self {
         Self {
             _endpoint: endpoint,
             datagrams: Datagrams::new(&connection),
             connection,
+            early: false,
         }
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.connection.close_reason().is_some()
+    pub fn close_reason(&self) -> Option<ConnectionError> {
+        self.connection.close_reason()
+    }
+
+    pub fn verify_peer(connection: &Connection) -> io::Result<()> {
+        if connection.is_jls() == Some(true) {
+            return Ok(());
+        }
+        connection.close(0u32.into(), b"JLS authentication failed");
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shadowquic: JLS authentication failed",
+        ))
     }
 
     pub fn peer_ip(&self) -> IpAddr {
@@ -171,8 +206,13 @@ impl Session {
     }
 
     fn stream(self: &Arc<Self>, send: SendStream, receive: RecvStream) -> Stream {
+        let authenticate: Option<VerifyPeer> = (self.early && receive.is_0rtt()).then(|| {
+            let peer = self.connection.clone();
+            Box::pin(async move { verify_early_peer(&peer).await }) as VerifyPeer
+        });
         Stream {
             io: tokio::io::join(receive, send),
+            authenticate,
             _session: self.clone(),
         }
     }
@@ -197,9 +237,17 @@ impl Session {
         let mut header = vec![command];
         target.encode(&mut header)?;
         let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
+        if self.early && !receive.is_0rtt() {
+            Self::verify_peer(&self.connection)?;
+        }
         send.write_all(&header).await.map_err(io::Error::other)?;
         Ok((send, receive))
     }
+}
+
+async fn verify_early_peer(peer: &Connection) -> io::Result<()> {
+    peer.authenticated().await.map_err(io::Error::other)?;
+    Session::verify_peer(peer)
 }
 
 impl Drop for Session {
@@ -210,8 +258,11 @@ impl Drop for Session {
 
 pub struct Stream {
     io: Join<RecvStream, SendStream>,
+    authenticate: Option<VerifyPeer>,
     _session: Arc<Session>,
 }
+
+type VerifyPeer = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 impl AsyncRead for Stream {
     fn poll_read(
@@ -219,6 +270,11 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Some(authenticate) = &mut self.authenticate {
+            let result = ready!(authenticate.as_mut().poll(cx));
+            self.authenticate = None;
+            result?;
+        }
         Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }

@@ -229,9 +229,15 @@ impl Association {
         let session = session.clone();
         tokio::spawn(async move {
             // One task owns writes to each control stream so cancellation cannot split its frames.
+            let read_control = async {
+                if session.early && receive.is_0rtt() {
+                    super::verify_early_peer(&session.connection).await?;
+                }
+                routes.read_control(receive).await
+            };
             tokio::select! {
                 () = send_packets(&session, outgoing, send, over_stream) => {},
-                _ = routes.read_control(receive) => {},
+                _ = read_control => {},
             }
         });
         Self {

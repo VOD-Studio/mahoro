@@ -2,14 +2,16 @@
 """Compare ShadowQUIC listener statistics, fallback routing and reload with pinned mihomo."""
 
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import json
 from pathlib import Path
 import runpy
 import select
 import socketserver
+import ssl
 import subprocess
 import tempfile
+import time
 
 
 carrier = runpy.run_path(str(Path(__file__).resolve().with_name("shadowquic-carrier-parity.py")))
@@ -20,8 +22,8 @@ request, snapshot = (carrier["socks"][name] for name in ("request", "snapshot"))
 
 
 @contextmanager
-def cover_listener(probe, version, certificate):
-    with subprocess.Popen([probe, "cover-listener", version, certificate],
+def cover_listener(probe, version, certificate, *options):
+    with subprocess.Popen([probe, "cover-listener", version, certificate, *options],
                           stdout=subprocess.PIPE, text=True) as process:
         try:
             assert select.select([process.stdout], [], [], 5)[0], "cover listener is not ready"
@@ -190,6 +192,92 @@ def verify_early_data(probe, binary, version, target, scenario):
     print(f"{binary}: {version} 0-RTT {scenario} passed", flush=True)
 
 
+def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
+    command = [probe, "early-listener", version, scenario]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as server:
+        try:
+            assert select.select([server.stdout], [], [], 5)[0], "early listener not ready"
+            port = int(server.stdout.readline())
+            ctl, mixed = free_ports(2)
+            proxy = {"name": "Early", "type": "shadowquic", "server": LOOPBACK, "port": port,
+                     "quic-versions": [version], "zero-rtt": True, "sni": "localhost",
+                     "udp-over-stream": scenario == "udp-stream",
+                     "username": USER, "password": PASSWORD}
+            config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+                      "proxies": [proxy], "rules": ["MATCH,Early"]}
+            target = carrier["socks"]["target"](LOOPBACK, 8080)
+            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-early-client-") as directory, ExitStack() as stack:
+                log = Path(directory, "fallback.log")
+                if hop_binary:
+                    hop_ctl, hop_port = free_ports(2)
+                    hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
+                    stack.enter_context(daemon(hop_binary, json.dumps(hop), hop_ctl, hop_port))
+                    config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
+                                              "port": hop_port, "udp": True})
+                    proxy["dialer-proxy"] = "Hop"
+                with daemon(binary, json.dumps(config), ctl, mixed,
+                            env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+                    with outbound["tunnel"](mixed, target) as stream:
+                        outbound["exchange_tcp"](stream, carrier["MESSAGE"])
+                    assert select.select([server.stdout], [], [], 5)[0], "initial session did not complete"
+                    assert server.stdout.readline().strip() == "initial session complete"
+                    # Allow the loopback CONNECTION_CLOSE to reach the pooled client.
+                    time.sleep(0.05)
+                    if scenario == "reload":
+                        with outbound["tunnel"](mixed, target) as stream:
+                            stream.sendall(carrier["MESSAGE"])
+                            assert stream.recv(len(carrier["MESSAGE"])) == b""
+                    if scenario.startswith("udp-"):
+                        socks = carrier["socks"]
+                        client = socks["start_client"](stack, seconds=5)
+                        assert socks["exchange"](client, mixed, target, carrier["MESSAGE"]) == 8080
+                    else:
+                        with outbound["tunnel"](mixed, target) as stream:
+                            outbound["exchange_tcp"](stream, carrier["MESSAGE"])
+                    assert server.wait(timeout=6) == 0
+                assert not log.exists() or not log.read_bytes(), log
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                server.wait(timeout=5)
+    route = " via SOCKS5" if hop_binary else ""
+    print(f"{binary}: {version} outbound 0-RTT {scenario}{route} passed", flush=True)
+
+
+def verify_unverified_ticket(probe, binary, version):
+    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-cover-ticket-") as directory:
+        certificate = Path(directory, "cover.der")
+        command = [probe, "cover-listener", version, certificate, "no-proxy-traffic"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as server:
+            try:
+                assert select.select([server.stdout], [], [], 5)[0], "cover listener not ready"
+                port = int(server.stdout.readline())
+                ctl, mixed = free_ports(2)
+                proxy = {"name": "Early", "type": "shadowquic", "server": LOOPBACK, "port": port,
+                         "quic-versions": [version], "zero-rtt": True, "sni": "localhost",
+                         "username": USER, "password": PASSWORD}
+                certificate_pem = ssl.DER_cert_to_PEM_cert(certificate.read_bytes())
+                config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+                          "proxies": [proxy], "rules": ["MATCH,Early"],
+                          "tls": {"custom-certifactes": [certificate_pem]}}
+                target = carrier["socks"]["target"](LOOPBACK, 8080)
+                log = Path(directory, "fallback.log")
+                with daemon(binary, json.dumps(config), ctl, mixed,
+                            env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+                    for _ in range(2):
+                        with outbound["tunnel"](mixed, target) as stream:
+                            with suppress(BrokenPipeError, ConnectionResetError):
+                                stream.sendall(carrier["MESSAGE"])
+                                assert stream.recv(len(carrier["MESSAGE"])) == b""
+                    assert server.wait(timeout=6) == 0
+                assert not log.exists() or not log.read_bytes(), log
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    server.wait(timeout=5)
+    print(f"{binary}: {version} ordinary TLS cannot seed ShadowQUIC early data passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -200,6 +288,7 @@ def main():
     test_mode = parser.add_mutually_exclusive_group()
     test_mode.add_argument("--negotiate", action="store_true", help="compare the configured version order and retry")
     test_mode.add_argument("--early-data", action="store_true", help="test 0-RTT and ticket rejection")
+    test_mode.add_argument("--early-outbound", action="store_true", help="verify outbound early streams")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -211,7 +300,16 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), carrier["socks"]["Echo"])))
         for version in ("v1", "v2"):
             for binary in binaries:
-                if args.early_data:
+                if args.early_outbound:
+                    scenarios = ["resume", "disabled", "udp-datagram", "udp-stream"]
+                    if binary != original:
+                        scenarios.append("reload")
+                    for scenario in scenarios:
+                        verify_early_outbound(probe, binary, version, scenario,
+                                              original if args.dialer_proxy else None)
+                    if binary != original and not args.dialer_proxy:
+                        verify_unverified_ticket(probe, binary, version)
+                elif args.early_data:
                     scenarios = ["resume", "disabled", "reload"]
                     if binary != original:
                         scenarios.append("cross-version")

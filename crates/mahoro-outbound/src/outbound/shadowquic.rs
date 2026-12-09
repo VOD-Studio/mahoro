@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,11 +14,13 @@ use mahoro_transport::shadowquic::{Association, Session, parse_versions};
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{CubicConfig, NewRenoConfig};
 use quinn_jls::crypto::rustls::QuicClientConfig;
+use quinn_jls::rustls::client::{ClientSessionMemoryCache, Resumption};
 use quinn_jls::{
     ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
     rustls,
 };
 use tokio::sync::Mutex;
+use tokio::time::{Instant, timeout_at};
 
 use super::metadata_to_socks_addr;
 use crate::adapter::{
@@ -26,7 +29,9 @@ use crate::adapter::{
     resolve_direct_udp_target, resolve_udp_target, with_remote_ip,
 };
 
+mod resumption;
 mod routed_socket;
+use resumption::SessionTickets;
 
 pub(super) struct ShadowQuic {
     name: String,
@@ -37,13 +42,22 @@ pub(super) struct ShadowQuic {
     sni: String,
     alpn: Vec<Vec<u8>>,
     versions: Vec<u32>,
+    zero_rtt: bool,
     udp_over_stream: bool,
     transport: Arc<TransportConfig>,
     interface: Option<String>,
     mark: Option<u32>,
     preference: DirectIpPreference,
-    active: Mutex<Option<(PooledDialContext, Arc<Session>)>>,
+    active: Mutex<Option<Carrier>>,
     delays: DelayStore,
+}
+
+struct Carrier {
+    context: PooledDialContext,
+    custom_roots: Vec<String>,
+    tls: rustls::ClientConfig,
+    tickets: HashMap<u32, Arc<ClientSessionMemoryCache>>,
+    session: Option<(u32, Arc<Session>)>,
 }
 
 impl ShadowQuic {
@@ -83,9 +97,6 @@ impl ShadowQuic {
                 return Err(format!("ShadowQUIC {option} is unsupported"));
             }
         }
-        if flag("zero-rtt")? {
-            return Err("ShadowQUIC zero-rtt is unsupported".into());
-        }
         let versions = parse_versions(&strings("quic-versions")?.unwrap_or_default())?;
         let sni = text("sni")?
             .filter(|sni| !sni.is_empty())
@@ -123,6 +134,7 @@ impl ShadowQuic {
             port,
             sni,
             versions,
+            zero_rtt: flag("zero-rtt")?,
             username: text("username")?.unwrap_or_default(),
             password: text("password")?.unwrap_or_default(),
             alpn: alpn.into_iter().map(String::into_bytes).collect(),
@@ -140,11 +152,30 @@ impl ShadowQuic {
 
     async fn client(&self, context: &DialContext) -> io::Result<Arc<Session>> {
         let mut active = self.active.lock().await;
-        if let Some((previous, client)) = active.as_ref()
-            && previous.matches(context)
-            && !client.is_closed()
-        {
-            return Ok(client.clone());
+        let roots = context.custom_trust_certificates();
+        if active.as_ref().is_none_or(|carrier| {
+            !carrier.context.matches(context) || carrier.custom_roots != roots
+        }) {
+            *active = Some(Carrier {
+                context: PooledDialContext::new(context),
+                custom_roots: roots.to_vec(),
+                tls: self.tls_config(roots)?,
+                tickets: HashMap::new(),
+                session: None,
+            });
+        }
+        let active = active.as_mut().expect("ShadowQUIC carrier initialized");
+        if let Some((version, session)) = &active.session {
+            match session.close_reason() {
+                None => return Ok(session.clone()),
+                Some(ConnectionError::VersionNegotiation(_)) => {
+                    // The peer changed versions while we still had a usable early ticket.
+                    // Start the next dial without that version's tickets.
+                    active.tickets.remove(version);
+                }
+                Some(_) => {}
+            }
+            active.session = None;
         }
         let peer = resolve_direct_udp_target(
             &context.resolver,
@@ -181,39 +212,55 @@ impl ShadowQuic {
                 .into_std()?;
             Endpoint::new(endpoint_config, None, socket, runtime)?
         };
-        let mut config = self.client_config(context.custom_trust_certificates())?;
         let original = self.versions[0];
-        let connection = tokio::time::timeout(options.connect_timeout, async {
-            let initial = endpoint
-                .connect_with(config.clone(), peer, &self.sni)
-                .map_err(io::Error::other)?;
-            let result = match initial.await {
-                Err(ConnectionError::VersionNegotiation(version)) => {
-                    // Both attempts share the same socket and deadline, including dialer-proxy.
-                    config.version(version).negotiated_from(original);
-                    endpoint
-                        .connect_with(config, peer, &self.sni)
-                        .map_err(io::Error::other)?
-                        .await
+        let deadline = Instant::now() + options.connect_timeout;
+        let (version, client) = timeout_at(deadline, async {
+            let mut version = original;
+            loop {
+                let (mut config, tickets) = self.client_config(active, version)?;
+                if version != original {
+                    config.negotiated_from(original);
                 }
-                result => result,
-            };
-            result.map_err(io::Error::other)
+                let connecting = endpoint
+                    .connect_with(config, peer, &self.sni)
+                    .map_err(io::Error::other)?;
+                let (connecting, tickets) = if let Some(tickets) = tickets {
+                    match connecting.into_0rtt() {
+                        Ok(connection) => {
+                            let client =
+                                Session::early_client(endpoint, connection, deadline, move || {
+                                    tickets.verified()
+                                });
+                            return Ok((version, client));
+                        }
+                        Err(connecting) => (connecting, Some(tickets)),
+                    }
+                } else {
+                    (connecting, None)
+                };
+                match connecting.await {
+                    Ok(connection) => {
+                        Session::verify_peer(&connection)?;
+                        if let Some(tickets) = tickets {
+                            tickets.verified();
+                        }
+                        return Ok((version, Session::client(endpoint, connection)));
+                    }
+                    Err(ConnectionError::VersionNegotiation(negotiated)) if version == original => {
+                        // Both attempts share one socket and deadline, including dialer-proxy.
+                        version = negotiated;
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
         })
         .await??;
-        if connection.is_jls() != Some(true) {
-            connection.close(0u32.into(), b"JLS authentication failed");
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "shadowquic: JLS authentication failed",
-            ));
-        }
-        let client = Arc::new(Session::client(endpoint, connection));
-        *active = Some((PooledDialContext::new(context), client.clone()));
+        let client = Arc::new(client);
+        active.session = Some((version, client.clone()));
         Ok(client)
     }
 
-    fn client_config(&self, custom_roots: &[String]) -> io::Result<ClientConfig> {
+    fn tls_config(&self, custom_roots: &[String]) -> io::Result<rustls::ClientConfig> {
         let roots = rustls::RootCertStore {
             roots: client_trust_roots(custom_roots).roots,
         };
@@ -224,14 +271,33 @@ impl ShadowQuic {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.resumption = rustls::client::Resumption::disabled();
+        tls.enable_early_data = self.zero_rtt;
         tls.alpn_protocols = self.alpn.clone();
         tls.jls_config = rustls::jls::JlsClientConfig::new(&self.password, &self.username);
+        Ok(tls)
+    }
+
+    fn client_config(
+        &self,
+        carrier: &mut Carrier,
+        version: u32,
+    ) -> io::Result<(ClientConfig, Option<Arc<SessionTickets>>)> {
+        let mut tls = carrier.tls.clone();
+        let tickets = self.zero_rtt.then(|| {
+            let cache = carrier
+                .tickets
+                .entry(version)
+                .or_insert_with(|| Arc::new(ClientSessionMemoryCache::new(8)));
+            let tickets = Arc::new(SessionTickets::new(cache.clone()));
+            tls.resumption = Resumption::store(tickets.clone());
+            tickets
+        });
         let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = ClientConfig::new(Arc::new(crypto));
         config
-            .version(self.versions[0])
+            .version(version)
             .transport_config(self.transport.clone());
-        Ok(config)
+        Ok((config, tickets))
     }
 }
 

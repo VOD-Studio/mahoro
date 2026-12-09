@@ -170,7 +170,7 @@ async fn connection_stats(conn: &Connection) -> Result<u64> {
     Ok(sent)
 }
 
-async fn listener(version: u32) -> Result<()> {
+fn jls_listener_config(early_data: bool) -> Result<ServerConfig> {
     let identity = rcgen::generate_simple_self_signed(vec![SNI.to_owned()])?;
     let certs = vec![identity.cert.der().clone()];
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
@@ -184,8 +184,16 @@ async fn listener(version: u32) -> Result<()> {
         None,
         Some(SNI.into()),
     ));
-    let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    let endpoint = endpoint(version, Some(server))?;
+    if early_data {
+        tls.max_early_data_size = u32::MAX;
+    }
+    Ok(ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(tls)?,
+    )))
+}
+
+async fn listener(version: u32) -> Result<()> {
+    let endpoint = endpoint(version, Some(jls_listener_config(false)?))?;
     println!("{}", endpoint.local_addr()?.port());
 
     let first = endpoint.accept().await.ok_or("closed before Retry")?;
@@ -196,7 +204,12 @@ async fn listener(version: u32) -> Result<()> {
     let connection = next.await?;
     assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
 
+    serve_echo(&connection, false).await
+}
+
+async fn serve_echo(connection: &Connection, early: bool) -> Result<()> {
     let (mut send, mut receive) = connection.accept_bi().await?;
+    assert_eq!(receive.is_0rtt(), early);
     let mut data = [0; 8 + MESSAGE.len()];
     receive.read_exact(&mut data).await?;
     assert_eq!(&data[..8], &connect_header(8080));
@@ -207,7 +220,97 @@ async fn listener(version: u32) -> Result<()> {
     Ok(())
 }
 
-async fn cover_listener(version: u32, certificate: &str) -> Result<()> {
+async fn serve_early_udp(connection: &Connection, over_stream: bool) -> Result<()> {
+    let (mut control, mut receive) = connection.accept_bi().await?;
+    assert!(receive.is_0rtt());
+    let mut command = [0; 8];
+    receive.read_exact(&mut command).await?;
+    assert_eq!(
+        command,
+        [if over_stream { 4 } else { 3 }, 1, 0, 0, 0, 0, 0, 0]
+    );
+    let mut header = [0; 9];
+    receive.read_exact(&mut header).await?;
+    assert_eq!(&header[..7], &connect_header(8080)[1..]);
+    let id = [header[7], header[8]];
+    if over_stream {
+        let mut packet = connection.accept_uni().await?;
+        let mut frame = [0; 4];
+        packet.read_exact(&mut frame).await?;
+        assert_eq!(frame[..2], id);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([frame[2], frame[3]])),
+            MESSAGE.len()
+        );
+        let mut payload = [0; MESSAGE.len()];
+        packet.read_exact(&mut payload).await?;
+        assert_eq!(payload, MESSAGE);
+    } else {
+        let payload = connection.read_datagram().await?;
+        assert_eq!(&payload[..2], &id);
+        assert_eq!(&payload[2..], MESSAGE);
+    }
+    control.write_all(&header).await?;
+    let mut response = 8080u16.to_be_bytes().to_vec();
+    response.extend_from_slice(MESSAGE);
+    if over_stream {
+        let mut stream = connection.open_uni().await?;
+        stream.write_all(&id).await?;
+        stream
+            .write_all(&(response.len() as u16).to_be_bytes())
+            .await?;
+        stream.write_all(&response).await?;
+        stream.finish()?;
+        stream.stopped().await?;
+    } else {
+        let mut packet = id.to_vec();
+        packet.extend_from_slice(&response);
+        connection.send_datagram(packet.into())?;
+        // Keep the association open while the DATAGRAM and control frame are delivered.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+async fn early_listener(version: u32, scenario: &str) -> Result<()> {
+    let endpoint = endpoint(version, Some(jls_listener_config(scenario != "disabled")?))?;
+    println!("{}", endpoint.local_addr()?.port());
+    let warm = endpoint
+        .accept()
+        .await
+        .ok_or("missing initial session")?
+        .await?;
+    assert_eq!(warm.jls_chosen_user().as_deref(), Some(USER));
+    serve_echo(&warm, false).await?;
+    // Allow the post-handshake TLS ticket flight to reach the client before closing the carrier.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    if scenario == "reload" {
+        endpoint.set_server_config(Some(jls_listener_config(true)?));
+    }
+    warm.close(0u32.into(), b"reconnect");
+    println!("initial session complete");
+
+    let resumed = endpoint.accept().await.ok_or("missing reconnection")?;
+    // Leave time for the client to send its first flight before the server advances TLS.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    let resumed = resumed.accept()?;
+    let early = scenario == "resume" || scenario.starts_with("udp-");
+    let connection = if early {
+        resumed
+            .into_0rtt()
+            .map_err(|_| "server could not accept early data")?
+    } else {
+        resumed.await?
+    };
+    assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
+    match scenario {
+        "udp-datagram" => serve_early_udp(&connection, false).await,
+        "udp-stream" => serve_early_udp(&connection, true).await,
+        _ => serve_echo(&connection, early).await,
+    }
+}
+
+async fn cover_listener(version: u32, certificate: &str, reject_proxy_traffic: bool) -> Result<()> {
     let identity = rcgen::generate_simple_self_signed(vec![SNI.to_owned()])?;
     let cert = identity.cert.der().clone();
     std::fs::write(certificate, &cert)?;
@@ -216,9 +319,27 @@ async fn cover_listener(version: u32, certificate: &str) -> Result<()> {
         .with_no_client_auth()
         .with_single_cert(vec![cert], key.into())?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    if reject_proxy_traffic {
+        tls.max_early_data_size = u32::MAX;
+    }
     let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     let endpoint = endpoint(version, Some(server))?;
     println!("{}", endpoint.local_addr()?.port());
+    if reject_proxy_traffic {
+        for _ in 0..2 {
+            let incoming = endpoint.accept().await.ok_or("missing cover connection")?;
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            let connection = incoming
+                .accept()?
+                .into_0rtt()
+                .map_err(|_| "server could not accept the cover handshake")?;
+            assert!(
+                connection.accept_bi().await.is_err(),
+                "ordinary TLS received proxy data"
+            );
+        }
+        return Ok(());
+    }
     while let Some(incoming) = endpoint.accept().await {
         tokio::spawn(async move {
             let connection = incoming.await?;
@@ -273,7 +394,12 @@ async fn main() -> Result<()> {
         .install_default()
         .map_err(|_| "crypto provider already initialized")?;
     if mode == "cover-listener" {
-        return cover_listener(version, &args.next().ok_or("missing certificate path")?).await;
+        return cover_listener(
+            version,
+            &args.next().ok_or("missing certificate path")?,
+            args.next().as_deref() == Some("no-proxy-traffic"),
+        )
+        .await;
     }
     let run = async {
         match mode.as_str() {
@@ -288,6 +414,9 @@ async fn main() -> Result<()> {
                 .await
             }
             "listener" => listener(version).await,
+            "early-listener" => {
+                early_listener(version, &args.next().ok_or("missing early data scenario")?).await
+            }
             "early-client" => {
                 early_client(
                     version,
@@ -307,7 +436,7 @@ async fn main() -> Result<()> {
                 .await
             }
             _ => Err(
-                "expected client, listener, cover-client, cover-listener, early-client, or stats"
+                "expected client, listener, cover-client, cover-listener, early-client, early-listener, or stats"
                     .into(),
             ),
         }
