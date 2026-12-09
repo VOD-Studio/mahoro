@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named Trojan listeners over Restls with the pinned mihomo client."""
+"""Compare Trojan outbounds and named listeners over Restls with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -29,14 +29,14 @@ INNER = "trojan-restls-fixture"
 SCRIPT = "250?20,350~100,600"
 CARRIERS = [
     ("TLS12", "tls12", "tcp"),
-    ("TCP", "tls13", "tcp"),
+    ("TLS13", "tls13", "tcp"),
     ("WebSocket", "tls13", "ws"),
     ("HTTPUpgrade", "tls13", "httpupgrade"),
     ("gRPC", "tls13", "grpc"),
 ]
 
 
-def verify(client, server, covers, raw_cover, tcp_port, udp_port):
+def verify(client, server, covers, raw_cover, tcp_port, udp_port, *, reference_client):
     ctl, mixed, client_ctl, client_mixed, raw_port, conflict, needs_cert, *ports = (
         free_ports(7 + len(CARRIERS))
     )
@@ -72,6 +72,15 @@ def verify(client, server, covers, raw_cover, tcp_port, udp_port):
                 "client-auth-type": "require-any"},
     ])
     proxies.append(proxies[1] | {"name": "WrongInnerPassword", "password": "wrong-password"})
+    rejected = ["WrongInnerPassword"]
+    if not reference_client:
+        tls13_client = proxies[1]
+        proxies.extend([
+            tls13_client | {"name": "WrongOuterPassword",
+                            "restls-opts": tls13_client["restls-opts"] | {"password": "wrong"}},
+            tls13_client | {"name": "WrongCoverPin", "fingerprint": "00" * 32},
+        ])
+        rejected.extend(("WrongOuterPassword", "WrongCoverPin"))
     server_config = f"""mixed-port: {mixed}
 mode: rule
 find-process-mode: off
@@ -116,7 +125,7 @@ rules: ['MATCH,Choose']
                 cover = covers[hint]
                 seen = [cover.sessions.get(timeout=5) for _ in range(1 if network == "grpc" else 2)]
                 if hint == "tls12":
-                    assert seen == [("TLSv1.2", False), ("TLSv1.2", True)], seen
+                    assert seen == [("TLSv1.2", False), ("TLSv1.2", reference_client)], seen
                 else:
                     assert all(version == "TLSv1.3" for version, _ in seen), seen
                 print(f"{client} -> {server}: Trojan Restls {name} TCP and UDP passed", flush=True)
@@ -132,11 +141,13 @@ rules: ['MATCH,Choose']
                 assert read(stream, 7) == b"not TLS"
             print(f"{server}: Trojan Restls TLS and raw fallback passed", flush=True)
 
-            assert request(client_ctl, "PUT", "/proxies/Choose", {"name": "WrongInnerPassword"})[0] == 204
-            with proxy_client(client_mixed, tcp_port, "socks5") as denied:
-                denied.sendall(b"rejected Trojan credentials")
-                trojan["expect_closed"](denied)
-            assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
+            for name in rejected:
+                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+                with proxy_client(client_mixed, tcp_port, "socks5") as denied:
+                    denied.sendall(b"rejected Trojan credentials")
+                    trojan["expect_closed"](denied)
+                if name == "WrongInnerPassword":
+                    assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
             for port in (conflict, needs_cert):
                 trojan["tunnel"]["closed"](port)
             print(f"{server}: Trojan authentication and incompatible listener security modes passed", flush=True)
@@ -163,9 +174,15 @@ def main():
         raw = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["RawEcho"])))
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        verify(original, original, covers, raw, tcp, datagram, reference_client=True)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), covers, raw, tcp, datagram)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, covers, raw, tcp, datagram, reference_client=True)
+                verify(binary, original, covers, raw, tcp, datagram, reference_client=False)
+        if args.build:
+            build = str(Path(args.build).resolve())
+            verify(build, build, covers, raw, tcp, datagram, reference_client=False)
 
 
 if __name__ == "__main__":

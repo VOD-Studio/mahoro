@@ -28,9 +28,14 @@ use crate::sing_mux::MuxStream;
 pub struct RestlsClient {
     secret: [u8; 32],
     script: Arc<[Line]>,
-    tls: TlsClientOptions,
     tls12_hint: bool,
     force_tls12: bool,
+}
+
+impl std::fmt::Debug for RestlsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestlsClient").finish_non_exhaustive()
+    }
 }
 
 impl RestlsClient {
@@ -39,7 +44,6 @@ impl RestlsClient {
         script: &str,
         version_hint: &str,
         force_tls12: bool,
-        tls: TlsClientOptions,
     ) -> Result<Self, String> {
         let tls12_hint = match version_hint.to_ascii_lowercase().as_str() {
             "tls12" => true,
@@ -49,7 +53,6 @@ impl RestlsClient {
         Ok(Self {
             secret: blake3::derive_key("restls-traffic-key", password.as_bytes()),
             script: server_script(script)?,
-            tls,
             tls12_hint,
             force_tls12,
         })
@@ -58,10 +61,10 @@ impl RestlsClient {
     pub async fn connect(
         &self,
         mut carrier: impl MuxStream + 'static,
+        options: &TlsClientOptions,
         server: &str,
     ) -> io::Result<RestlsStream> {
-        let name = self
-            .tls
+        let name = options
             .server_name
             .as_deref()
             .filter(|name| !name.is_empty())
@@ -81,7 +84,7 @@ impl RestlsClient {
         } else {
             shaped::DEFAULT_VERSIONS
         };
-        let mut config = shaped_client_config(&self.tls, Arc::new(provider), versions)
+        let mut config = shaped_client_config(options, Arc::new(provider), versions)
             .map_err(io::Error::other)?;
         // The backend compares resumed TLS 1.2 sessions against the original ID, while
         // Restls must replace that ID with a tag over the ticket and fresh key shares.

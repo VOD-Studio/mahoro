@@ -27,6 +27,7 @@ use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::packetaddr::{self, PacketAddr};
+use mahoro_transport::restls::RestlsClient;
 use mahoro_transport::shadow_tls::{
     V1ClientStream, V2ClientHandshake, V3ClientHandshake, finalize_client_hello,
 };
@@ -137,14 +138,21 @@ pub enum StreamNetwork {
 #[derive(Clone, Copy)]
 struct StreamTls<'a> {
     options: &'a TlsClientOptions,
-    shadow_tls: Option<&'a ShadowTlsClient>,
+    layer: &'a TlsLayer,
+}
+
+#[derive(Debug)]
+enum TlsLayer {
+    Standard,
+    ShadowTls(ShadowTlsClient),
+    Restls(RestlsClient),
 }
 
 impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
     fn from(options: &'a TlsClientOptions) -> Self {
         Self {
             options,
-            shadow_tls: None,
+            layer: &TlsLayer::Standard,
         }
     }
 }
@@ -264,7 +272,11 @@ async fn dial_server_transport(
     let peer = tcp.as_ref().remote_ip();
 
     let stream: BoxedStream = if let Some(tls) = tls {
-        if let Some(shadow_tls) = tls.shadow_tls {
+        if let TlsLayer::Restls(restls) = tls.layer {
+            let stream = restls.connect(tcp, tls.options, server).await?;
+            return Ok((Box::new(stream), peer));
+        }
+        if let TlsLayer::ShadowTls(shadow_tls) = tls.layer {
             let stream: BoxedStream = match shadow_tls {
                 ShadowTlsClient::V1 => {
                     let client = TlsClient::new_tls12(tls.options).map_err(io::Error::other)?;
@@ -331,7 +343,7 @@ async fn dial_server_stream(
     let alpn = match network {
         StreamNetwork::Http2(_) | StreamNetwork::Grpc { .. } => Some("h2"),
         StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_)
-            if tls.is_some_and(|tls| tls.shadow_tls.is_some()) =>
+            if tls.is_some_and(|tls| !matches!(tls.layer, TlsLayer::Standard)) =>
         {
             Some("http/1.1")
         }
@@ -1512,7 +1524,7 @@ pub struct TrojanAdapter {
     port: u16,
     hex_key: [u8; TROJAN_KEY_LEN],
     tls: TlsClientOptions,
-    shadow_tls: Option<ShadowTlsClient>,
+    tls_layer: TlsLayer,
     client_key_files: Option<ClientKeyFiles>,
     network: StreamNetwork,
     ss_cipher: Option<trojan::TrojanCipher>,
@@ -1537,7 +1549,7 @@ impl TrojanAdapter {
             port,
             hex_key: trojan::key_from_password(password),
             tls,
-            shadow_tls: None,
+            tls_layer: TlsLayer::Standard,
             client_key_files: None,
             network,
             ss_cipher: None,
@@ -1551,7 +1563,7 @@ impl TrojanAdapter {
             ClientKeyFiles::tls_options(&self.tls, self.client_key_files.as_ref()).await?;
         let tls = StreamTls {
             options: &options,
-            shadow_tls: self.shadow_tls.as_ref(),
+            layer: &self.tls_layer,
         };
         let stream =
             dial_server_stream(&self.server, self.port, Some(tls), &self.network, ctx).await?;
@@ -2089,14 +2101,27 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
     }
     let client = ShadowTlsClient::new(if version == 0 { 2 } else { version }, password)?;
     validate_shadow_tls_fingerprint(&client, fields)?;
-    for (layer, keys) in [
-        (
-            "restls-opts",
-            &["password", "version-hint", "restls-script"][..],
-        ),
-        ("jls-opts", &["username", "password"][..]),
-        ("reality-opts", &["public-key"][..]),
-    ] {
+    reject_conflicting_tls_options(
+        fields,
+        "shadow-tls-opts",
+        &[
+            (
+                "restls-opts",
+                &["password", "version-hint", "restls-script"],
+            ),
+            ("jls-opts", &["username", "password"]),
+            ("reality-opts", &["public-key"]),
+        ],
+    )?;
+    Ok(Some(client))
+}
+
+fn reject_conflicting_tls_options(
+    fields: &StructureDecoder<'_>,
+    selected: &str,
+    alternatives: &[(&str, &[&str])],
+) -> Result<(), String> {
+    for &(layer, keys) in alternatives {
         let other = match fields.get(layer) {
             None | Some(DynValue::Null) => continue,
             Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
@@ -2107,11 +2132,56 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
                 .get_string_opt(key)
                 .map_err(|error| error.to_string())?;
             if value.is_some_and(|value| !value.is_empty()) {
-                return Err(format!("shadow-tls-opts cannot be combined with {layer}"));
+                return Err(format!("{selected} cannot be combined with {layer}"));
             }
         }
     }
-    Ok(Some(client))
+    Ok(())
+}
+
+fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, String> {
+    let options = match fields.get("restls-opts") {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
+        Some(_) => return Err("'restls-opts' is not a map".to_owned()),
+    };
+    let text = |key| {
+        options
+            .get_string_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    };
+    let (password, hint, script) = (
+        text("password")?,
+        text("version-hint")?,
+        text("restls-script")?,
+    );
+    if password.is_empty() && hint.is_empty() && script.is_empty() {
+        return Ok(None);
+    }
+    validate_restls_fingerprint(fields)?;
+    reject_conflicting_tls_options(
+        fields,
+        "restls-opts",
+        &[
+            ("jls-opts", &["username", "password"]),
+            ("reality-opts", &["public-key"]),
+        ],
+    )?;
+    RestlsClient::new(&password, &script, &hint, false).map(Some)
+}
+
+fn validate_restls_fingerprint(fields: &StructureDecoder<'_>) -> Result<(), String> {
+    let fingerprint = fields
+        .get_string_opt("client-fingerprint")
+        .map_err(|error| error.to_string())?;
+    if matches!(
+        fingerprint.as_deref(),
+        Some("chrome" | "firefox" | "safari" | "ios")
+    ) {
+        return Err("requested Restls client fingerprint is unavailable".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_shadow_tls_fingerprint(
@@ -2653,8 +2723,8 @@ pub fn parse_proxy_at(
             }
             let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            adapter.shadow_tls = parse_shadow_tls(&fields)?;
-            if adapter.shadow_tls.is_some() {
+            if let Some(shadow_tls) = parse_shadow_tls(&fields)? {
+                adapter.tls_layer = TlsLayer::ShadowTls(shadow_tls);
                 let text = |key| {
                     fields
                         .get_string_opt(key)
@@ -2670,6 +2740,15 @@ pub fn parse_proxy_at(
                     text("private-key")?,
                     "ShadowTLS",
                 )?;
+            } else if let Some(restls) = parse_restls(&fields)? {
+                adapter.tls_layer = TlsLayer::Restls(restls);
+                adapter.tls.server_name = fields
+                    .get_string_opt("sni")
+                    .map_err(|error| error.to_string())?;
+                adapter.tls.certificate_name = fields
+                    .get_string_opt("name-cert-verify")
+                    .map_err(|error| error.to_string())?
+                    .filter(|name| !name.is_empty());
             }
             if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {
                 adapter.ss_cipher = Some(trojan::TrojanCipher::new(&ss.method, &ss.password)?);
