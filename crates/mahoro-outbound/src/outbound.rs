@@ -1320,6 +1320,7 @@ pub struct ShadowsocksAdapter {
     name: String,
     server: String,
     port: u16,
+    proxy_type: ProxyType,
     cipher: ShadowsocksCipher,
     udp: bool,
     udp_transport: ShadowsocksUdpTransport,
@@ -1475,16 +1476,95 @@ impl ShadowsocksAdapter {
                 ShadowsocksCipher::Stream(cipher)
             }
         };
-        Ok(Self {
+        Ok(Self::with_cipher(
             name,
             server,
             port,
+            ProxyType::Shadowsocks,
+            cipher,
+            udp,
+        ))
+    }
+
+    fn new_ssr(
+        name: String,
+        server: String,
+        port: u16,
+        fields: &StructureDecoder<'_>,
+    ) -> Result<Self, String> {
+        let string = |key| fields.get_string(key).map_err(|error| error.to_string());
+        let method = string("cipher")?;
+        let password = string("password")?;
+        let obfs = string("obfs")?;
+        let protocol = string("protocol")?;
+        let udp = fields
+            .get_bool_opt("udp")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let address = || {
+            if server.contains(':') {
+                format!("[{server}]:{port}")
+            } else {
+                format!("{server}:{port}")
+            }
+        };
+        let cipher = if matches!(method.as_str(), "none" | "dummy") {
+            ShadowsocksCipher::Plain
+        } else if let Some(cipher) = LegacyCipher::parse(&method, password) {
+            ShadowsocksCipher::Stream(cipher)
+        } else if method.eq_ignore_ascii_case("dummy")
+            || SsCipherKind::parse_embedded_aead(&method).is_some()
+        {
+            return Err(format!(
+                "{method} is not none or a supported stream cipher in ssr"
+            ));
+        } else {
+            return Err(format!(
+                "ssr {} cipher: {method} initialize error: cipher not supported",
+                address()
+            ));
+        };
+        if obfs != "plain" {
+            return Err(format!(
+                "ssr {} initialize obfs error: Obfs {obfs} not supported",
+                address()
+            ));
+        }
+        if protocol != "origin" {
+            return Err(format!(
+                "ssr {} initialize protocol error: protocol {protocol} not supported",
+                address()
+            ));
+        }
+        Ok(Self::with_cipher(
+            name,
+            server,
+            port,
+            ProxyType::ShadowsocksR,
+            cipher,
+            udp,
+        ))
+    }
+
+    fn with_cipher(
+        name: String,
+        server: String,
+        port: u16,
+        proxy_type: ProxyType,
+        cipher: ShadowsocksCipher,
+        udp: bool,
+    ) -> Self {
+        Self {
+            name,
+            server,
+            port,
+            proxy_type,
             cipher,
             udp,
             udp_transport: ShadowsocksUdpTransport::Datagram,
             plugin: None,
             delays: DelayStore::new(),
-        })
+        }
     }
 
     async fn connect_stream(
@@ -1630,7 +1710,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
         &self.name
     }
     fn proxy_type(&self) -> ProxyType {
-        ProxyType::Shadowsocks
+        self.proxy_type
     }
     fn support_udp(&self) -> bool {
         self.udp
@@ -3244,7 +3324,7 @@ fn parse_base_proxy(
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
-    let port = if proxy_type == "anytls" {
+    let port = if matches!(proxy_type.as_str(), "anytls" | "ssr") {
         decoder
             .get_i64_opt("port")
             .ok()
@@ -3285,6 +3365,7 @@ fn parse_base_proxy(
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             Arc::new(Socks5Adapter::new(name, server, port, user, tls, udp))
         }
+        "ssr" => Arc::new(ShadowsocksAdapter::new_ssr(name, server, port, &decoder)?),
         "ss" => {
             let cipher = get_str(map, "cipher")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `cipher`"))?;

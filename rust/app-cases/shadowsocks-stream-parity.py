@@ -44,22 +44,30 @@ AEAD_METHODS = (
 )
 
 
-def verify(relay_binary, client_binary, endpoint, destinations, methods):
-    ctl, mixed, client_ctl, client_mixed, other, bad, *ports = free_ports(6 + len(methods))
+def verify(relay_binary, client_binary, endpoint, destinations, methods, proxy_type="ss"):
+    ctl, mixed, client_ctl, client_mixed, other, bad, hop_ctl, hop, *ports = free_ports(8 + len(methods))
     base = {"type": "shadowsocks", "listen": LOOPBACK, "proxy": "Relay"}
     listeners = []
     proxies = []
     for index, ((listener_cipher, method), port) in enumerate(zip(methods, ports, strict=True)):
         name = f"ss-{index}"
         listen_port = f"{port}/{other}" if index == 0 else port
-        password = f"stream-{index}"
+        password = "42" if proxy_type == "ssr" and index == 1 else f"stream-{index}"
         listeners.append(base | {"name": name, "port": listen_port, "cipher": listener_cipher,
                                  "password": password})
-        proxies.append({"name": name, "type": "ss", "server": LOOPBACK, "port": port,
-                        "cipher": method, "password": password, "udp": True})
+        proxy = {"name": name, "type": proxy_type, "server": LOOPBACK, "port": port,
+                 "cipher": method, "password": password, "udp": True}
+        if proxy_type == "ssr":
+            proxy.update(protocol="origin", obfs="plain")
+            if index == 1:
+                proxy["password"] = 42
+        proxies.append(proxy)
     listeners.append(base | {"name": "UnsupportedUsers", "port": bad, "cipher": methods[0][0],
                              "users": {"account": "password"}})
     proxies.append(proxies[0] | {"name": "reloaded", "password": "changed"})
+    if proxy_type == "ssr":
+        proxies.append({"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": hop, "udp": True})
+        proxies.append(proxies[0] | {"name": "ssr-via-hop", "dialer-proxy": "Hop"})
 
     def relay_config(entries):
         return f"""mixed-port: {mixed}
@@ -76,23 +84,30 @@ listeners: {json.dumps(entries)}
         wire = start_client(stack)
         proxies.append(proxies[0] | {"name": "wire", "port": wire.getsockname()[1]})
         names = [proxy["name"] for proxy in proxies]
-        client_config = f"""mixed-port: {client_mixed}
+        def client_config(nodes):
+            return f"""mixed-port: {client_mixed}
 mode: rule
 log-level: warning
-proxies: {json.dumps(proxies)}
+proxies: {json.dumps(nodes)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
 rules: ["MATCH,Choose"]
 """
         fallback = Path(directory, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         stack.enter_context(daemon(relay_binary, relay_config(listeners), ctl, mixed, env=env))
-        stack.enter_context(daemon(client_binary, client_config, client_ctl, client_mixed, env=env))
+        if proxy_type == "ssr":
+            hop_config = f"mixed-port: {hop}\nmode: direct\nlog-level: warning\n"
+            stack.enter_context(daemon(relay_binary, hop_config, hop_ctl, hop, env=env))
+        stack.enter_context(daemon(client_binary, client_config(proxies), client_ctl, client_mixed, env=env))
         classic["tunnel"]["closed"](bad)
 
         first, second, ipv6 = destinations
         for index, ((listener_cipher, method), port) in enumerate(zip(methods, ports, strict=True)):
             name = f"ss-{index}"
             select(client_ctl, name)
+            status, _, detail = request(client_ctl, "GET", f"/proxies/{name}")
+            label = "ShadowsocksR" if proxy_type == "ssr" else "Shadowsocks"
+            assert status == 200 and detail["type"] == label and detail["udp"], detail
             with proxy_client(client_mixed, endpoint, "socks5") as client, ExitStack() as streams:
                 assert read(client, len(GREETING)) == GREETING
                 entry = session(ctl, name, "tcp", "", "Relay", "", inbound_port=port)
@@ -111,6 +126,28 @@ rules: ["MATCH,Choose"]
                 assert not client.recv(1)
             print(f"{relay_binary} via {client_binary}: {listener_cipher} / {method} TCP and UDP passed",
                   flush=True)
+
+        if proxy_type == "ssr":
+            addr = f"{LOOPBACK}:{ports[0]}"
+            for fields, message in (
+                ({"cipher": "aes-128-gcm"}, "aes-128-gcm is not none or a supported stream cipher in ssr"),
+                ({"cipher": "DUMMY"}, "DUMMY is not none or a supported stream cipher in ssr"),
+                ({"cipher": "NONE"}, f"ssr {addr} cipher: NONE initialize error: cipher not supported"),
+                ({"cipher": "2022-blake3-aes-128-gcm"},
+                 f"ssr {addr} cipher: 2022-blake3-aes-128-gcm initialize error: cipher not supported"),
+                ({"obfs": "unknown"}, f"ssr {addr} initialize obfs error: Obfs unknown not supported"),
+                ({"protocol": "unknown"}, f"ssr {addr} initialize protocol error: protocol unknown not supported"),
+            ):
+                config = client_config([proxies[0] | fields, *proxies[1:]])
+                status, _, body = request(client_ctl, "PUT", "/configs", {"payload": config})
+                assert status == 400 and body["message"].endswith(message), (fields, status, body)
+
+            select(client_ctl, "ssr-via-hop")
+            with proxy_client(client_mixed, endpoint, "socks5") as client, ExitStack() as packets:
+                assert read(client, len(GREETING)) == GREETING
+                classic["tcp_echo"](client, b"SSR through a named SOCKS5 transport")
+                udp = start_client(packets)
+                socks["exchange"](udp, client_mixed, first, b"chained UDP")
 
         select(client_ctl, "wire")
         with ExitStack() as udp:
@@ -148,10 +185,16 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--embedded-aead", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--embedded-aead", action="store_true")
+    variants.add_argument("--ssr", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    if args.embedded_aead:
+    if args.ssr:
+        methods = [(method, method.upper() if index % 2 == 0 else method)
+                   for index, method in enumerate(METHODS)]
+        methods += [("DUMMY", "none"), ("DUMMY", "dummy")]
+    elif args.embedded_aead:
         methods = [(alias, outbound) for method, registry, outbound in AEAD_METHODS
                    for alias in (method.upper(), registry)]
     else:
@@ -163,12 +206,13 @@ def main():
                for _ in range(2)]
         ipv6 = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
         destinations = [*(target(LOOPBACK, port) for port in udp), target("::1", ipv6)]
-        verify(original, original, endpoint, destinations, methods)
+        proxy_type = "ssr" if args.ssr else "ss"
+        verify(original, original, endpoint, destinations, methods, proxy_type)
         for candidate in (args.build, args.front_door):
             if candidate:
                 candidate = str(Path(candidate).resolve())
-                verify(candidate, original, endpoint, destinations, methods)
-                verify(original, candidate, endpoint, destinations, methods)
+                verify(candidate, original, endpoint, destinations, methods, proxy_type)
+                verify(original, candidate, endpoint, destinations, methods, proxy_type)
 
 
 if __name__ == "__main__":
