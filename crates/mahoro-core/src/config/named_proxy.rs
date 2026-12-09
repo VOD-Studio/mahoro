@@ -361,9 +361,14 @@ impl NamedProxyConfig {
             );
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
+            restls = parse_restls(fields.get("res-tls"));
             NamedProxyProtocol::Trojan {
                 allow_insecure,
-                extra_transport: trojan_needs_extra_transport(&fields, shadow_tls.is_some()),
+                extra_transport: trojan_needs_extra_transport(
+                    &fields,
+                    shadow_tls.is_some(),
+                    restls.is_some(),
+                ),
             }
         } else if is_shadowsocks {
             let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
@@ -581,8 +586,12 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>,
     }
 }
 
-fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
-    encrypted_transport_needed(fields, native_shadow_tls, false, false)
+fn trojan_needs_extra_transport(
+    fields: &StructureDecoder<'_>,
+    native_shadow_tls: bool,
+    native_restls: bool,
+) -> bool {
+    encrypted_transport_needed(fields, native_shadow_tls, false, native_restls)
         || !valid_optional_map(fields.get("reality-config"), inactive_reality)
 }
 
@@ -916,7 +925,7 @@ mod tests {
         for options in [
             r#"{"shadow-tls":{"enable":true}}"#,
             r#"{"shadow-tls":{"enable":false,"handshake":{}}}"#,
-            r#"{"res-tls":{"enable":1,"dest":"localhost:443","password":"local"}}"#,
+            r#"{"res-tls":{"enable":1,"dest":"localhost:443"}}"#,
             r#"{"res-tls":{"enable":false}}"#,
             r#"{"jls-config":{"enable":true,"dest":"localhost:443","users":[]}}"#,
             r#"{"jls-config":{"enable":false,"dest":"localhost:443","users":[{}]}}"#,
@@ -926,8 +935,9 @@ mod tests {
             let entry = serde_json::from_str(options).unwrap();
             let fields = StructureDecoder::new_proxy_or_inbound(&entry);
             let shadow = parse_shadow_tls(fields.get("shadow-tls"));
+            let restls = parse_restls(fields.get("res-tls"));
             assert!(
-                trojan_needs_extra_transport(&fields, shadow.is_some()),
+                trojan_needs_extra_transport(&fields, shadow.is_some(), restls.is_some()),
                 "{options}"
             );
         }

@@ -210,7 +210,7 @@
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | done (Named TCP, UDP, simple-obfs, ShadowTLS v1/v2/v3, JLS with authenticated user routing, Restls over TLS 1.2 and 1.3, multi-port rollback and configuration reload verified.) |
-| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, ShadowTLS v1/v2/v3, sing-mux SMUX, H2Mux and YAMux with padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, packetaddr and VMess Mux verified. Inactive ShadowTLS, ResTLS, JLS and REALITY configurations verified. TCP Brutal on a supporting kernel and enabled ResTLS, JLS and REALITY pending.) |
+| 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, ShadowTLS v1/v2/v3, sing-mux SMUX, H2Mux and YAMux with padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, packetaddr and VMess Mux verified. Named Restls over TCP, WebSocket, HTTPUpgrade and gRPC verified, including TLS 1.2 resumption and fallback. Inactive ShadowTLS, JLS and REALITY configurations verified. TCP Brutal on a supporting kernel and enabled JLS and REALITY pending.) |
 | 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | in_progress (Ten classic AEAD methods, plaintext none and all six Shadowsocks 2022 methods verified over TCP and UDP. AES-GCM and AES-CCM identity headers, replay protection, and UDP session roaming across client and listener ports verified. Legacy stream ciphers, embedded AEAD aliases and simple-obfs HTTP and TLS verified. Other transport wrappers pending.) |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）
@@ -238,7 +238,7 @@
 | 9 | `transport/gost/` | 483 | 14 | 2 (0) | native-rust + app-replay | open |
 | 9 | `transport/trusttunnel/` | 1177 | 0 | 3 (0) | native-rust + app-replay | open |
 | 10 | `listener/jls/` | 41 | 76 | 2 (0) | native-rust + app-replay | in_progress (Named Snell listeners verified. Trojan and Shadowsocks integrations pending.) |
-| 10 | `listener/restls/` | 35 | 79 | 1 (0) | native-rust + app-replay | in_progress (Named Snell with routed TLS and raw fallback and rate limiting verified. Other listener integrations pending.) |
+| 10 | `listener/restls/` | 35 | 79 | 1 (0) | native-rust + app-replay | in_progress (Named Snell and Trojan with routed TLS and raw fallback verified. Snell fallback rate limiting verified. Other listener integrations pending.) |
 | 10 | `listener/shadowquic/` | 219 | 47 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/sudoku/` | 285 | 53 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/trusttunnel/` | 169 | 68 | 1 (0) | native-rust + app-replay | open |

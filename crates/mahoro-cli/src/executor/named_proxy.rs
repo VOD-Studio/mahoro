@@ -314,24 +314,6 @@ impl Drop for ProxyListeners {
 }
 
 fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
-    let security_modes = [
-        config.shadow_tls.as_ref().map(|_| "shadow-tls"),
-        config.restls.as_ref().map(|_| "res-tls"),
-        config.jls.as_ref().map(|_| "jls"),
-    ];
-    if security_modes.iter().flatten().count() > 1 {
-        let configured: Vec<_> = security_modes.into_iter().flatten().collect();
-        return Err(format!(
-            "security modes are mutually exclusive: {}",
-            configured.join(", ")
-        ));
-    }
-    if let Some(restls) = &config.restls {
-        return Ok(Some(tls::ProxyTls::restls(restls)));
-    }
-    if let Some(jls) = &config.jls {
-        return tls::ProxyTls::jls(jls).map(Some);
-    }
     let options = &config.tls;
     if let NamedProxyProtocol::Trojan { allow_insecure, .. } = config.protocol
         && (options.certificate.is_empty() || options.private_key.is_empty())
@@ -343,7 +325,12 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         {
             return Err("client-auth requires certificate".to_owned());
         }
-        if !allow_insecure && config.trojan_ss.is_none() && config.shadow_tls.is_none() {
+        if !allow_insecure
+            && config.trojan_ss.is_none()
+            && config.shadow_tls.is_none()
+            && config.restls.is_none()
+            && config.jls.is_none()
+        {
             return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
         }
     }
@@ -355,12 +342,26 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             grpc: !config.grpc_service_name.is_empty(),
         },
     )?;
+    let security_modes = [
+        tls.as_ref().map(|_| "certificate"),
+        config.shadow_tls.as_ref().map(|_| "shadow-tls"),
+        config.restls.as_ref().map(|_| "res-tls"),
+        config.jls.as_ref().map(|_| "jls"),
+    ];
+    let configured: Vec<_> = security_modes.into_iter().flatten().collect();
+    if configured.len() > 1 {
+        return Err(format!(
+            "security modes are mutually exclusive: {}",
+            configured.join(", ")
+        ));
+    }
+    if let Some(restls) = &config.restls {
+        return Ok(Some(tls::ProxyTls::restls(restls)));
+    }
+    if let Some(jls) = &config.jls {
+        return tls::ProxyTls::jls(jls).map(Some);
+    }
     if let Some(shadow) = &config.shadow_tls {
-        if tls.is_some() {
-            return Err(
-                "security modes are mutually exclusive: certificate, shadow-tls".to_owned(),
-            );
-        }
         shadow.validate()?;
     }
     Ok(tls)
