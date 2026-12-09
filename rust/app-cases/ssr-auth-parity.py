@@ -22,9 +22,10 @@ LOOPBACK, daemon, free_ports, proxy_client = (
 TARGET = 19375
 PASSWORD = "ssr fixture"
 METHODS = ("aes-128-cfb", "aes-256-ctr", "chacha20-ietf", "none")
-PROTOCOLS = ("auth_sha1_v4", "auth_aes128_md5", "auth_aes128_sha1")
-PARAMS = ("4294967295:user secret:ignored", "", "invalid:user", "7:")
+PROTOCOLS = ("auth_sha1_v4", "auth_aes128_md5", "auth_aes128_sha1", "auth_chain_a", "auth_chain_b")
+PARAMS = ("4294967295:a user secret whose length exceeds a stream key:ignored", "", "invalid:user", "7:")
 PAYLOAD = bytes(range(256)) * 139
+CHAIN_FRAME_SIZES = (1, 400, 401, 900, 901, 1300, 1301, 1439, 1440, 1441, 2800, 2801)
 
 
 def verify(binary, peer, method, protocol, param, directory):
@@ -52,6 +53,10 @@ def verify(binary, peer, method, protocol, param, directory):
                     stamp, client_id, sequence = struct.unpack("<I4sI", socks["read"](stream, 12))
                     assert abs(time.time() - stamp) < 10, stamp
                     ids.append((client_id, sequence))
+                    if protocol.startswith("auth_chain"):
+                        for size in CHAIN_FRAME_SIZES:
+                            stream.sendall(PAYLOAD[:size])
+                            assert socks["read"](stream, size) == PAYLOAD[:size], size
                     stream.sendall(PAYLOAD)
                     assert socks["read"](stream, len(PAYLOAD)) == PAYLOAD
                     stream.shutdown(socket.SHUT_WR)
@@ -60,7 +65,7 @@ def verify(binary, peer, method, protocol, param, directory):
 
                 udp = socks["start_client"](stack)
                 address = socks["target"](LOOPBACK, TARGET)
-                for payload in (b"udp payload", b""):
+                for payload in (b"udp payload", b"", PAYLOAD[:1200]):
                     packet = b"\0\0\0" + address + payload
                     udp.sendto(packet, (LOOPBACK, mixed))
                     assert udp.recvfrom(65535) == (packet, (LOOPBACK, mixed))
@@ -79,7 +84,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mahoro-ssr-auth-") as directory:
         peer = str(Path(directory, "peer"))
         subprocess.run(
-            ["go", "build", "-mod=readonly", "-o", peer, CASES / "fixtures/ssr-auth-peer.go"],
+            ["go", "build", "-mod=readonly", "-o", peer, CASES / "fixtures/ssr-auth-peer.go",
+             CASES / "fixtures/ssr-chain-peer.go"],
             cwd=CASES.parents[1] / "reference/mihomo", check=True,
         )
         binaries = [binary for binary in (args.original, args.build, args.front_door) if binary]

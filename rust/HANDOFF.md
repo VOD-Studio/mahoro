@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **69 / 187**。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **70 / 187**。ShadowsocksR 协议单元已完成，六种模式均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -229,7 +229,8 @@
 
 ## Shadowsocks
 
-- ShadowsocksR 出站的 `auth_aes128_md5` 和 `auth_aes128_sha1` 支持 `obfs: plain`。TCP 对照验证首包认证、加密元数据、分片和双向帧序号，UDP 对照验证请求使用用户密钥、回包使用流加密密钥。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组实机对照，覆盖 AES-CFB、AES-CTR、ChaCha20-IETF 和 `none`，以及显式用户 ID、空用户密钥、缺省参数和无效 ID 时的密钥回退。Front Door 回退日志为空。Auth Chain 和非 `plain` 混淆待迁移。[实机对照](app-cases/ssr-auth-parity.py) · [固定版 Auth AES](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/protocol/auth_aes128_sha1.go)
+- ShadowsocksR 出站的 `auth_chain_a` 和 `auth_chain_b` 在 `obfs: plain` 下支持 TCP 和 UDP。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组实机对照，覆盖双向 RC4 状态、加密首包元数据、服务端首帧 MSS 字段、Auth Chain B 的密钥尺寸表、TCP 帧长边界、长用户密钥、空密钥回退和 UDP 空包。Front Door 回退日志为空。非 `plain` 混淆由独立单元跟踪。[实机对照](app-cases/ssr-auth-parity.py) · [固定版 Auth Chain A](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/protocol/auth_chain_a.go) · [固定版 Auth Chain B](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/protocol/auth_chain_b.go)
+- ShadowsocksR 出站的 `auth_aes128_md5` 和 `auth_aes128_sha1` 支持 `obfs: plain`。TCP 对照验证首包认证、加密元数据、分片和双向帧序号，UDP 对照验证请求使用用户密钥、回包使用流加密密钥。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组实机对照，覆盖 AES-CFB、AES-CTR、ChaCha20-IETF 和 `none`，以及显式用户 ID、空用户密钥、缺省参数和无效 ID 时的密钥回退。Front Door 回退日志为空。[实机对照](app-cases/ssr-auth-parity.py) · [固定版 Auth AES](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/protocol/auth_aes128_sha1.go)
 - ShadowsocksR 出站支持 `protocol: auth_sha1_v4` 与 `obfs: plain`。首包使用连接的写入 IV、流加密密钥和 NTP 时间认证，后续 TCP 帧校验 CRC32 和 Adler-32。UDP 沿用流加密的数据报格式。固定版 Mihomo、独立 Mahoro 和 Front Door 分别通过 **4/4** 组实机对照，覆盖 AES-CFB、AES-CTR、ChaCha20-IETF 和 `none`，并核对首包认证、连接编号、服务端先发及分片、跨帧回显、半关闭和空 UDP 数据报。Front Door 回退日志为空。[实机对照](app-cases/ssr-auth-parity.py) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/protocol/auth_sha1_v4.go)
 - `type: ssr` 出站支持 `protocol: origin`、`obfs: plain`、十种传统流加密，以及 `none` 和 `dummy`。独立 Mahoro 和 Front Door 分别与固定版 Mihomo 的 Shadowsocks 中继互通，SSR 出站与中继交叉对照 **48/48**，参考基线 **12/12**。用例覆盖控制面 `ShadowsocksR` 类型、TCP 半关闭、IPv4/IPv6 UDP、空数据报、SOCKS5 `dialer-proxy`、错误配置和凭据热重载。Front Door 回退日志为空。[实机对照](app-cases/shadowsocks-stream-parity.py) · [Mihomo 配置](https://wiki.metacubex.one/en/config/proxies/ssr/)
 - 命名入站支持十种传统 AEAD 加密方法及显式配置的 `none`。参考 mihomo 客户端对照验证了 TCP、原生 UDP、UDP-over-TCP、多用户选路、错误密码、跨端口 UDP 回包、连接统计与凭据热重载。省略 `udp` 时默认启用。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[命名入站实机对照](app-cases/shadowsocks-inbound-parity.py)

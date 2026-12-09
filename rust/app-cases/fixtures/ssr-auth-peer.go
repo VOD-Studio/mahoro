@@ -134,7 +134,7 @@ func sha1Handshake(conn net.Conn, iv, key, target []byte) ([]byte, error) {
 	return frame[start : start+12], nil
 }
 
-func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, key, target []byte) error {
+func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, chain *chainAuth, key, target []byte) error {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(12 * time.Second))
 	encrypted := cipher.StreamConn(conn)
@@ -145,6 +145,9 @@ func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, 
 		if err != nil {
 			return err
 		}
+	}
+	if chain != nil {
+		return chain.echo(encrypted, iv, target)
 	}
 	handshake := sha1Handshake
 	if auth != nil {
@@ -177,12 +180,23 @@ func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, 
 	return err
 }
 
-func udpEcho(conn net.PacketConn, auth *aesAuth, key, target []byte) {
+func udpEcho(conn net.PacketConn, auth *aesAuth, chain *chainAuth, key, target []byte) {
 	packet := make([]byte, 65535)
 	for {
 		n, addr, err := conn.ReadFrom(packet)
 		if err != nil {
 			return
+		}
+		if chain != nil {
+			reply, err := chain.replyPacket(packet[:n], target)
+			if err != nil {
+				log.Println(err)
+				continue
+			}
+			if _, err := conn.WriteTo(reply, addr); err != nil {
+				log.Println(err)
+			}
+			continue
 		}
 		if auth != nil {
 			if n < 8 || !hmac.Equal(auth.mac(auth.userKey, packet[:n-4])[:4], packet[n-4:n]) ||
@@ -216,6 +230,7 @@ func main() {
 	target := socks5.ParseAddr(os.Args[3])
 	name, param := os.Args[4], os.Args[5]
 	auth := newAESAuth(name, param, key)
+	chain := newChainAuth(name, param, key)
 	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
@@ -224,7 +239,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	go udpEcho(cipher.PacketConn(N.NewEnhancePacketConn(udp)), auth, key, target)
+	go udpEcho(cipher.PacketConn(N.NewEnhancePacketConn(udp)), auth, chain, key, target)
 	fmt.Println(tcp.Addr().(*net.TCPAddr).Port)
 	for {
 		conn, err := tcp.Accept()
@@ -232,7 +247,7 @@ func main() {
 			log.Fatal(err)
 		}
 		go func() {
-			if err := echo(conn, cipher, name, param, auth, key, target); err != nil {
+			if err := echo(conn, cipher, name, param, auth, chain, key, target); err != nil {
 				log.Println(err)
 			}
 		}()

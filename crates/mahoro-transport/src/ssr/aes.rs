@@ -53,27 +53,17 @@ pub(super) struct AuthAes128 {
 
 impl AuthAes128 {
     pub(super) fn new(digest: DigestKind, key: &[u8], param: &[u8]) -> Self {
-        let mut fields = param.splitn(3, |&byte| byte == b':');
-        let user = fields
-            .next()
-            .filter(|id| id.iter().all(u8::is_ascii_digit))
-            .and_then(|id| std::str::from_utf8(id).ok()?.parse::<u32>().ok())
-            .zip(fields.next());
-        let (user_id, user_key) = match user {
+        let (user_id, user_key) = match super::user_param(param) {
             Some((id, secret)) => {
                 let key = match digest {
                     DigestKind::Md5 => Md5::digest(secret).to_vec(),
                     DigestKind::Sha1 => Sha1::digest(secret).to_vec(),
                 };
-                (id.to_le_bytes(), key)
+                (id, key)
             }
             None => (rand::random(), key.to_vec()),
         };
-        let mut password = STANDARD.encode(&user_key);
-        password.push_str(digest.salt());
-        let aes_key = evp_bytes_to_key_md5(password.as_bytes(), 16);
-        // INFALLIBLE: the KDF above derives a 16-byte AES-128 key.
-        let metadata_cipher = Aes128::new_from_slice(&aes_key).expect("valid AES-128 key length");
+        let metadata_cipher = metadata_cipher(&user_key, digest.salt());
         Self {
             digest,
             user_id,
@@ -116,6 +106,14 @@ impl AuthAes128 {
         key[self.user_key.len()..end].copy_from_slice(&sequence.to_le_bytes());
         self.digest.tag::<N>(&key[..end], data)
     }
+}
+
+pub(super) fn metadata_cipher(user_key: &[u8], salt: &str) -> Aes128 {
+    let mut password = STANDARD.encode(user_key);
+    password.push_str(salt);
+    let aes_key = evp_bytes_to_key_md5(password.as_bytes(), 16);
+    // INFALLIBLE: the KDF above derives a 16-byte AES-128 key.
+    Aes128::new_from_slice(&aes_key).expect("valid AES-128 key length")
 }
 
 pub(super) fn padding_length(payload: usize, write_len: usize) -> usize {

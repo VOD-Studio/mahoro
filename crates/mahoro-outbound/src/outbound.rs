@@ -1544,6 +1544,8 @@ impl ShadowsocksAdapter {
             "auth_sha1_v4" => Some(AuthProtocol::Sha1V4),
             "auth_aes128_md5" => Some(AuthProtocol::Aes128Md5),
             "auth_aes128_sha1" => Some(AuthProtocol::Aes128Sha1),
+            "auth_chain_a" => Some(AuthProtocol::ChainA),
+            "auth_chain_b" => Some(AuthProtocol::ChainB),
             _ => {
                 return Err(format!(
                     "ssr {} initialize protocol error: protocol {protocol} not supported",
@@ -1716,7 +1718,7 @@ impl DatagramSocket for ShadowsocksDatagram {
                 ShadowsocksUdpCipher::SsrAuth { cipher, auth } => {
                     let mut packet = target.to_bytes()?;
                     packet.extend_from_slice(payload);
-                    auth.append_udp_auth(&mut packet);
+                    auth.encode_udp(&mut packet);
                     match cipher {
                         Some(cipher) => cipher.encrypt_udp_bytes(&packet)?,
                         None => packet,
@@ -1747,14 +1749,14 @@ impl DatagramSocket for ShadowsocksDatagram {
                 ShadowsocksUdpCipher::Stream(cipher) => cipher.decrypt_udp(packet)?,
                 ShadowsocksUdpCipher::Ss2022(session) => session.decrypt(packet)?,
                 ShadowsocksUdpCipher::SsrAuth { cipher, auth } => {
-                    let decrypted;
+                    let mut decrypted;
                     let packet = if let Some(cipher) = cipher {
                         decrypted = cipher.decrypt_udp_bytes(packet)?;
-                        &decrypted
+                        &mut decrypted
                     } else {
-                        packet
+                        &mut buffer[..size]
                     };
-                    let packet = auth.verify_udp(packet)?;
+                    let packet = auth.decode_udp(packet)?;
                     let (source, offset) = SocksAddr::decode_slice(packet)?;
                     (source, packet[offset..].to_vec())
                 }

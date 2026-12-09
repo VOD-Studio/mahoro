@@ -1,6 +1,7 @@
 //! ShadowsocksR authentication and stream framing.
 
 mod aes;
+mod chain;
 
 use std::fmt;
 use std::io;
@@ -20,6 +21,7 @@ use crate::shadowsocks::shadowstream::{LegacyCipher, LegacyStream};
 use crate::socks5::SocksAddr;
 
 use self::aes::{AuthAes128, DigestKind};
+use self::chain::AuthChain;
 
 const MAX_PAYLOAD: usize = 8100;
 const FRAME_LIMIT: usize = 8192;
@@ -29,13 +31,21 @@ pub enum AuthProtocol {
     Sha1V4,
     Aes128Md5,
     Aes128Sha1,
+    ChainA,
+    ChainB,
 }
 
 /// Authentication and connection identifiers shared by one SSR outbound.
 pub struct SsrAuth {
     key: Vec<u8>,
-    aes128: Option<Arc<AuthAes128>>,
+    auth: Authentication,
     identifiers: Mutex<ConnectionIds>,
+}
+
+enum Authentication {
+    Sha1V4,
+    Aes128(Arc<AuthAes128>),
+    Chain(Arc<AuthChain>),
 }
 
 #[derive(Default)]
@@ -61,15 +71,21 @@ impl SsrAuth {
             Some(cipher) => cipher.key().to_vec(),
             None => evp_bytes_to_key_md5(password, 16),
         };
-        let digest = match protocol {
-            AuthProtocol::Sha1V4 => None,
-            AuthProtocol::Aes128Md5 => Some(DigestKind::Md5),
-            AuthProtocol::Aes128Sha1 => Some(DigestKind::Sha1),
+        let auth = match protocol {
+            AuthProtocol::Sha1V4 => Authentication::Sha1V4,
+            AuthProtocol::Aes128Md5 => {
+                Authentication::Aes128(Arc::new(AuthAes128::new(DigestKind::Md5, &key, param)))
+            }
+            AuthProtocol::Aes128Sha1 => {
+                Authentication::Aes128(Arc::new(AuthAes128::new(DigestKind::Sha1, &key, param)))
+            }
+            AuthProtocol::ChainA | AuthProtocol::ChainB => Authentication::Chain(Arc::new(
+                AuthChain::new(matches!(protocol, AuthProtocol::ChainB), &key, param),
+            )),
         };
-        let aes128 = digest.map(|digest| Arc::new(AuthAes128::new(digest, &key, param)));
         Self {
             key,
-            aes128,
+            auth,
             identifiers: Mutex::new(ConnectionIds::default()),
         }
     }
@@ -82,37 +98,71 @@ impl SsrAuth {
         target: &SocksAddr,
     ) -> io::Result<SsrStream<LegacyStream<IO>>> {
         let mut io = cipher.wrap(io);
-        let header = self.header(target, io.prepare_write_iv())?;
-        io.write_all(&header).await?;
-        io.flush().await?;
-        Ok(SsrStream::new(io, self.aes128.clone()))
+        let iv = io.prepare_write_iv();
+        let mut key = Vec::with_capacity(iv.len() + self.key.len());
+        key.extend_from_slice(iv);
+        key.extend_from_slice(&self.key);
+        self.connect(io, target, &key).await
     }
 
     /// Starts a framed stream without an outer cipher.
     pub async fn connect_plain<IO: AsyncWrite + Unpin>(
         &self,
-        mut io: IO,
+        io: IO,
         target: &SocksAddr,
     ) -> io::Result<SsrStream<IO>> {
-        io.write_all(&self.header(target, &[])?).await?;
+        self.connect(io, target, &self.key).await
+    }
+
+    async fn connect<IO: AsyncWrite + Unpin>(
+        &self,
+        mut io: IO,
+        target: &SocksAddr,
+        key: &[u8],
+    ) -> io::Result<SsrStream<IO>> {
+        let target = target.to_bytes()?;
+        let metadata = self.next_metadata();
+        let (header, auth, write_seq) = match &self.auth {
+            Authentication::Sha1V4 => (
+                self.sha1_header(metadata, &target, key),
+                StreamAuth::Sha1V4,
+                1,
+            ),
+            Authentication::Aes128(auth) => (
+                auth.header(metadata, &target, key),
+                StreamAuth::Aes128(auth.clone()),
+                1,
+            ),
+            Authentication::Chain(auth) => {
+                let (header, stream) = auth.start(metadata, &target, key);
+                (header, StreamAuth::Chain(Box::new(stream)), 2)
+            }
+        };
+        io.write_all(&header).await?;
         io.flush().await?;
-        Ok(SsrStream::new(io, self.aes128.clone()))
+        Ok(SsrStream::new(io, auth, write_seq))
     }
 
     pub fn has_udp_auth(&self) -> bool {
-        self.aes128.is_some()
+        !matches!(self.auth, Authentication::Sha1V4)
     }
 
-    pub fn append_udp_auth(&self, packet: &mut Vec<u8>) {
-        if let Some(auth) = &self.aes128 {
-            packet.extend_from_slice(&auth.user_id);
-            packet.extend_from_slice(&auth.digest.tag::<4>(&auth.user_key, packet));
+    pub fn encode_udp(&self, packet: &mut Vec<u8>) {
+        match &self.auth {
+            Authentication::Sha1V4 => {}
+            Authentication::Aes128(auth) => {
+                packet.extend_from_slice(&auth.user_id);
+                packet.extend_from_slice(&auth.digest.tag::<4>(&auth.user_key, packet));
+            }
+            Authentication::Chain(auth) => auth.encode_packet(&self.key, packet),
         }
     }
 
-    pub fn verify_udp<'a>(&self, packet: &'a [u8]) -> io::Result<&'a [u8]> {
-        let Some(auth) = &self.aes128 else {
-            return Ok(packet);
+    pub fn decode_udp<'a>(&self, packet: &'a mut [u8]) -> io::Result<&'a [u8]> {
+        let auth = match &self.auth {
+            Authentication::Sha1V4 => return Ok(packet),
+            Authentication::Aes128(auth) => auth,
+            Authentication::Chain(auth) => return auth.decode_packet(&self.key, packet),
         };
         let split = packet.len().checked_sub(4).ok_or_else(|| {
             io::Error::new(
@@ -130,15 +180,7 @@ impl SsrAuth {
         Ok(data)
     }
 
-    fn header(&self, target: &SocksAddr, iv: &[u8]) -> io::Result<Vec<u8>> {
-        let target = target.to_bytes()?;
-        let metadata = self.next_metadata();
-        let mut key = Vec::with_capacity(iv.len() + self.key.len());
-        key.extend_from_slice(iv);
-        key.extend_from_slice(&self.key);
-        if let Some(auth) = &self.aes128 {
-            return Ok(auth.header(metadata, &target, &key));
-        }
+    fn sha1_header(&self, metadata: [u8; 16], target: &[u8], key: &[u8]) -> Vec<u8> {
         let pad = padding_length(12 + target.len());
         let length = (6 + padding_size(pad) + 12 + target.len() + 10) as u16;
         let length_bytes = length.to_be_bytes();
@@ -151,9 +193,9 @@ impl SsrAuth {
         frame.extend_from_slice(&crc.finalize().to_le_bytes());
         write_padding(&mut frame, pad, false);
         frame.extend_from_slice(&metadata[..12]);
-        frame.extend_from_slice(&target);
-        frame.extend_from_slice(&DigestKind::Sha1.tag::<10>(&key, &frame));
-        Ok(frame)
+        frame.extend_from_slice(target);
+        frame.extend_from_slice(&DigestKind::Sha1.tag::<10>(key, &frame));
+        frame
     }
 
     fn next_metadata(&self) -> [u8; 16] {
@@ -176,6 +218,16 @@ impl SsrAuth {
         metadata[8..12].copy_from_slice(&ids.sequence.to_le_bytes());
         metadata
     }
+}
+
+fn user_param(param: &[u8]) -> Option<([u8; 4], &[u8])> {
+    let mut fields = param.splitn(3, |&byte| byte == b':');
+    let id = fields.next()?;
+    if !id.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let id = std::str::from_utf8(id).ok()?.parse::<u32>().ok()?;
+    Some((id.to_le_bytes(), fields.next()?))
 }
 
 fn padding_length(payload: usize) -> usize {
@@ -298,7 +350,7 @@ fn decode_frame(
 /// Carries framed TCP payload over the selected SSR cipher.
 pub struct SsrStream<IO> {
     io: IO,
-    auth: Option<Arc<AuthAes128>>,
+    auth: StreamAuth,
     read_seq: u32,
     write_seq: u32,
     received: BytesMut,
@@ -307,13 +359,19 @@ pub struct SsrStream<IO> {
     written: usize,
 }
 
+enum StreamAuth {
+    Sha1V4,
+    Aes128(Arc<AuthAes128>),
+    Chain(Box<chain::Stream>),
+}
+
 impl<IO> SsrStream<IO> {
-    fn new(io: IO, auth: Option<Arc<AuthAes128>>) -> Self {
+    fn new(io: IO, auth: StreamAuth, write_seq: u32) -> Self {
         Self {
             io,
             auth,
             read_seq: 1,
-            write_seq: 1,
+            write_seq,
             received: BytesMut::new(),
             decoded: Bytes::new(),
             pending: Vec::new(),
@@ -334,11 +392,14 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsrStream<IO> {
         }
         let mut buffer = [0; 4096];
         while stream.decoded.is_empty() {
-            if let Some(frame) = decode_frame(
-                &mut stream.received,
-                stream.auth.as_deref(),
-                stream.read_seq,
-            )? {
+            let frame = match &mut stream.auth {
+                StreamAuth::Sha1V4 => decode_frame(&mut stream.received, None, stream.read_seq),
+                StreamAuth::Aes128(auth) => {
+                    decode_frame(&mut stream.received, Some(auth), stream.read_seq)
+                }
+                StreamAuth::Chain(auth) => auth.decode(&mut stream.received, stream.read_seq),
+            }?;
+            if let Some(frame) = frame {
                 stream.read_seq = stream.read_seq.wrapping_add(1);
                 stream.decoded = frame;
                 continue;
@@ -389,14 +450,33 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsrStream<IO> {
             return Poll::Ready(Ok(0));
         }
         let count = data.len().min(WRITE_BATCH);
-        for chunk in data[..count].chunks(MAX_PAYLOAD) {
-            encode_frame(
-                &mut stream.pending,
-                chunk,
-                data.len(),
-                stream.auth.as_deref(),
-                stream.write_seq,
-            );
+        let max_payload = if matches!(stream.auth, StreamAuth::Chain(_)) {
+            chain::MAX_PAYLOAD
+        } else {
+            MAX_PAYLOAD
+        };
+        for chunk in data[..count].chunks(max_payload) {
+            match &mut stream.auth {
+                StreamAuth::Sha1V4 => {
+                    encode_frame(
+                        &mut stream.pending,
+                        chunk,
+                        data.len(),
+                        None,
+                        stream.write_seq,
+                    );
+                }
+                StreamAuth::Aes128(auth) => encode_frame(
+                    &mut stream.pending,
+                    chunk,
+                    data.len(),
+                    Some(auth),
+                    stream.write_seq,
+                ),
+                StreamAuth::Chain(auth) => {
+                    auth.encode(&mut stream.pending, chunk, stream.write_seq)
+                }
+            }
             stream.write_seq = stream.write_seq.wrapping_add(1);
         }
         if let Poll::Ready(sent) = stream.poll_send(cx) {
@@ -427,8 +507,8 @@ mod tests {
     async fn round_trip_spans_frames_on_a_backpressured_stream() {
         let payload: Vec<u8> = (0..2 * MAX_PAYLOAD + 17).map(|index| index as u8).collect();
         let (left, right) = tokio::io::duplex(31);
-        let mut client = SsrStream::new(left, None);
-        let mut server = SsrStream::new(right, None);
+        let mut client = SsrStream::new(left, StreamAuth::Sha1V4, 1);
+        let mut server = SsrStream::new(right, StreamAuth::Sha1V4, 1);
         let send = async {
             client.write_all(&payload).await.unwrap();
             client.shutdown().await.unwrap();
