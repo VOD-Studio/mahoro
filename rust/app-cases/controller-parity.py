@@ -5,6 +5,7 @@ import argparse
 import base64
 import contextlib
 import difflib
+import errno
 import hashlib
 import http.client
 import http.server
@@ -71,10 +72,23 @@ def serving(server):
 
 def free_ports(count):
     with contextlib.ExitStack() as stack:
-        reservations = [stack.enter_context(socket.socket()) for _ in range(count)]
-        for sock in reservations:
-            sock.bind((LOOPBACK, 0))
-        return tuple(sock.getsockname()[1] for sock in reservations)
+        ports = []
+        for _ in range(count):
+            udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            while True:
+                tcp = stack.enter_context(socket.socket())
+                tcp.bind((LOOPBACK, 0))
+                address = tcp.getsockname()
+                try:
+                    udp.bind(address)
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    # Keep the rejected TCP port reserved for this allocation.
+                    continue
+                ports.append(address[1])
+                break
+        return tuple(ports)
 
 
 @contextlib.contextmanager
