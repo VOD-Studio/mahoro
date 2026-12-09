@@ -41,6 +41,13 @@ impl<R: Read> Decoder<'static, BufReader<R>> {
 }
 
 impl<R: Read> Decoder<'static, R> {
+    /// Reads a Zstandard stream with a caller-supplied limit on the frame window.
+    pub fn with_window_limit(input: R, max_window_size: u64) -> Self {
+        let mut reader = Self::with_format(input, Format::Archive);
+        reader.decoder.set_max_window_size(max_window_size);
+        reader
+    }
+
     /// Reads MRS data with the reference's frame boundary and error behavior.
     pub fn for_mrs(input: R) -> Self {
         Self::with_format(input, Format::Mrs)

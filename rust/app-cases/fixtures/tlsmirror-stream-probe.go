@@ -241,6 +241,8 @@ func serveCover(profile string) error {
 	switch profile {
 	case "p256":
 		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	case "p384":
+		config.CurvePreferences = []tls.CurveID{tls.CurveP384}
 	case "mlkem":
 		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
 	case "x25519":

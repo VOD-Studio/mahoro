@@ -20,8 +20,9 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
-FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome")
+FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox")
 CHROME_FINGERPRINTS = ("chrome", "chrome120")
+FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
 
 
 def grease(value):
@@ -56,7 +57,7 @@ def extensions(wire, fingerprint, real_ech=False):
                     assert size == 1216, size
                     hybrid_x25519 = data[4 + 1184:4 + size]
                 if group == 29 and hybrid_x25519 is not None:
-                    assert data[4:4 + size] != hybrid_x25519
+                    assert (data[4:4 + size] == hybrid_x25519) == (fingerprint == "firefox")
                 groups.append((grease(group), size, data[4:size + 4].hex() if grease(group) == 0x0A0A else ""))
                 data = data[size + 4:]
             data = tuple(groups)
@@ -70,7 +71,7 @@ def extensions(wire, fingerprint, real_ech=False):
             assert len(payload) == payload_size + 2 and any(payload[2:]), data.hex()
             if real_ech:
                 data = (data[:6].hex(), key_size, payload_size)
-            elif fingerprint == "firefox120":
+            elif fingerprint in FIREFOX_FINGERPRINTS:
                 assert aead in (1, 3) and payload_size == 239, data.hex()
                 data = (data[:3].hex(), key_size, payload_size)
             else:
@@ -243,6 +244,7 @@ def main():
             profiles = {
                 "android": ("tls12", "traffic-h1-tls12-chacha"),
                 "chrome": ("tls12", "mlkem", "x25519"),
+                "firefox": ("tls12", "mlkem", "x25519", "p256", "p384"),
                 "firefox120": ("tls12", "ca", "p256"),
             }.get(fingerprint, ("tls12", "ca"))
             for profile in profiles:

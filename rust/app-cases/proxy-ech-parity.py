@@ -57,10 +57,10 @@ class HttpsHandler(socketserver.BaseRequestHandler):
 
 
 @contextmanager
-def relay(executable, backend, cert, key, ech_keys, secure=False, *, force_p256=False):
+def relay(executable, backend, cert, key, ech_keys, secure=False, *, group=None):
     command = [executable, f"{LOOPBACK}:{backend}", cert, key, ech_keys, "tls" if secure else "raw"]
-    if force_p256:
-        command.append("p256")
+    if group:
+        command.append(group)
     process = subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0)
     try:
         ready = h2["read_event"](process)

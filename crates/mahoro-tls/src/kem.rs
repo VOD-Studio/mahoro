@@ -15,10 +15,16 @@ const CIPHERTEXT_LEN: usize = 1088;
 const X25519_LEN: usize = 32;
 const INVALID_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
 
-pub(crate) static X25519_MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
+pub(crate) static X25519_MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768 {
+    reuse_x25519: false,
+};
+pub(crate) static X25519_MLKEM768_REUSE_X25519: &dyn SupportedKxGroup =
+    &X25519MlKem768 { reuse_x25519: true };
 
 #[derive(Debug)]
-struct X25519MlKem768;
+struct X25519MlKem768 {
+    reuse_x25519: bool,
+}
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
@@ -29,6 +35,7 @@ impl SupportedKxGroup for X25519MlKem768 {
             ml_kem,
             x25519,
             share,
+            reuse_x25519: self.reuse_x25519,
         }))
     }
 
@@ -68,6 +75,7 @@ struct Pending {
     ml_kem: DecapsulationKey,
     x25519: Box<dyn ActiveKeyExchange>,
     share: Vec<u8>,
+    reuse_x25519: bool,
 }
 
 impl ActiveKeyExchange for Pending {
@@ -89,6 +97,18 @@ impl ActiveKeyExchange for Pending {
 
     fn group(&self) -> NamedGroup {
         NamedGroup::X25519MLKEM768
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        self.reuse_x25519
+            .then(|| (NamedGroup::X25519, self.x25519.pub_key()))
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        self.x25519.complete(peer_pub_key)
     }
 
     fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {

@@ -105,8 +105,13 @@ func main() {
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"http/1.1"},
 	}
-	if len(os.Args) > 6 && os.Args[6] == "p256" {
-		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	if len(os.Args) > 6 {
+		switch os.Args[6] {
+		case "p256":
+			config.CurvePreferences = []tls.CurveID{tls.CurveP256}
+		case "p384":
+			config.CurvePreferences = []tls.CurveID{tls.CurveP384}
+		}
 	}
 
 	emit(map[string]any{"event": "ready", "port": listener.Addr().(*net.TCPAddr).Port})

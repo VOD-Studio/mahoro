@@ -13,6 +13,9 @@ use rustls_shaped::client::{
     ClientHelloPaddingPlan, ClientHelloPlan, ClientHelloRawExtension, ClientHelloRawExtensions,
     ClientHelloRawKeyShare, ClientHelloRawKeyShares, ClientHelloSessionId, Resumption,
 };
+use rustls_shaped::compress::{
+    BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR,
+};
 use rustls_shaped::pki_types::ServerName;
 use rustls_shaped::{
     CertificateCompressionAlgorithm, CipherSuite, ClientConnection, Error, NamedGroup,
@@ -62,7 +65,10 @@ fn connection(
     if real_ech
         && !matches!(
             profile,
-            BrowserProfile::Firefox120 | BrowserProfile::Chrome120 | BrowserProfile::Chrome133
+            BrowserProfile::Firefox120
+                | BrowserProfile::Firefox148
+                | BrowserProfile::Chrome120
+                | BrowserProfile::Chrome133
         )
     {
         return Err(CaError::Tls(format!(
@@ -75,10 +81,13 @@ fn connection(
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
-    if matches!(profile, BrowserProfile::Chrome133) {
-        Arc::make_mut(&mut provider)
-            .kx_groups
-            .push(crate::kem::X25519_MLKEM768);
+    let hybrid = match profile {
+        BrowserProfile::Chrome133 => Some(crate::kem::X25519_MLKEM768),
+        BrowserProfile::Firefox148 => Some(crate::kem::X25519_MLKEM768_REUSE_X25519),
+        _ => None,
+    };
+    if let Some(hybrid) = hybrid {
+        Arc::make_mut(&mut provider).kx_groups.push(hybrid);
     }
     let versions = if matches!(profile, BrowserProfile::Android11) {
         &[&rustls_shaped::version::TLS12]
@@ -87,11 +96,7 @@ fn connection(
     };
     let mut config =
         shaped_client_config_with_ech(options, provider, versions, options.ech.as_ref())?;
-    config.cert_decompressors = rustls_shaped::compress::default_cert_decompressors()
-        .iter()
-        .copied()
-        .filter(|decompressor| Some(decompressor.algorithm()) == profile.wire().cert_compression)
-        .collect();
+    config.cert_decompressors = profile.wire().cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
     config.client_hello_customizer = Some(Arc::new(Fingerprint { profile, real_ech }));
     let name = options
@@ -110,6 +115,7 @@ const ALPS_NEW: u16 = 0x44cd;
 const DELEGATED_CREDENTIALS: u16 = 34;
 const ECH: u16 = 0xfe0d;
 const PADDING: u16 = 21;
+const PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const RECORD_SIZE_LIMIT: u16 = 28;
 const SUPPORTED_VERSIONS: u16 = 43;
 
@@ -119,6 +125,7 @@ enum BrowserProfile {
     Chrome120,
     Chrome133,
     Firefox120,
+    Firefox148,
     Android11,
 }
 
@@ -129,6 +136,7 @@ impl BrowserProfile {
             "chrome120" => Some(Self::Chrome120),
             "chrome" => Some(Self::Chrome133),
             "firefox120" => Some(Self::Firefox120),
+            "firefox" => Some(Self::Firefox148),
             "android" => Some(Self::Android11),
             _ => None,
         }
@@ -140,6 +148,7 @@ impl BrowserProfile {
             Self::Chrome120 => &CHROME120,
             Self::Chrome133 => &CHROME133,
             Self::Firefox120 => &FIREFOX120,
+            Self::Firefox148 => &FIREFOX148,
             Self::Android11 => &ANDROID11,
         }
     }
@@ -151,7 +160,7 @@ struct WireProfile {
     groups: &'static [u16],
     versions: &'static [u16],
     extension_order: &'static [u16],
-    cert_compression: Option<CertificateCompressionAlgorithm>,
+    cert_decompressors: &'static [&'static dyn CertDecompressor],
 }
 
 // Wire fields from the browser presets in Mihomo's pinned uTLS.
@@ -166,7 +175,7 @@ const SAFARI16: WireProfile = WireProfile {
     groups: &[29, 23, 24, 25],
     versions: &[0x0304, 0x0303, 0x0302, 0x0301],
     extension_order: &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
-    cert_compression: Some(CertificateCompressionAlgorithm::Zlib),
+    cert_decompressors: &[ZLIB_DECOMPRESSOR],
 };
 
 const CHROME120: WireProfile = WireProfile {
@@ -182,7 +191,7 @@ const CHROME120: WireProfile = WireProfile {
     extension_order: &[
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS, ECH,
     ],
-    cert_compression: Some(CertificateCompressionAlgorithm::Brotli),
+    cert_decompressors: &[BROTLI_DECOMPRESSOR],
 };
 
 const CHROME133: WireProfile = WireProfile {
@@ -220,7 +229,30 @@ const FIREFOX120: WireProfile = WireProfile {
         RECORD_SIZE_LIMIT,
         ECH,
     ],
-    cert_compression: None,
+    cert_decompressors: &[],
+};
+
+const FIREFOX148: WireProfile = WireProfile {
+    groups: &[0x11ec, 29, 23, 24, 25, 256, 257],
+    extension_order: &[
+        0,
+        23,
+        65281,
+        10,
+        11,
+        16,
+        5,
+        DELEGATED_CREDENTIALS,
+        18,
+        51,
+        43,
+        13,
+        RECORD_SIZE_LIMIT,
+        27,
+        ECH,
+    ],
+    cert_decompressors: &[ZLIB_DECOMPRESSOR, BROTLI_DECOMPRESSOR, &ZstdDecompressor],
+    ..FIREFOX120
 };
 
 const ANDROID11: WireProfile = WireProfile {
@@ -234,7 +266,7 @@ const ANDROID11: WireProfile = WireProfile {
     groups: &[29, 23, 24],
     versions: &[],
     extension_order: &[0, 23, 65281, 10, 11, 5, 13],
-    cert_compression: None,
+    cert_decompressors: &[],
 };
 
 #[derive(Debug)]
@@ -291,8 +323,18 @@ impl ClientHelloCustomizer for Fingerprint {
                     }
                 }
             }
-            BrowserProfile::Firefox120 => {
-                forced = forced.with_session_ticket_request();
+            BrowserProfile::Firefox120 | BrowserProfile::Firefox148 => {
+                if matches!(self.profile, BrowserProfile::Firefox148) {
+                    forced = forced.with_signed_certificate_timestamp_empty();
+                    plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![
+                        PSK_KEY_EXCHANGE_MODES,
+                    ])?);
+                    if self.real_ech {
+                        plan = plan.with_utls_ech_retry_key_shares();
+                    }
+                } else {
+                    forced = forced.with_session_ticket_request();
+                }
                 if !self.real_ech {
                     exact.push(ClientHelloExactExtension::new(
                         ECH,
@@ -318,7 +360,7 @@ impl ClientHelloCustomizer for Fingerprint {
                     .iter()
                     .find(|group| group.name() == NamedGroup::secp256r1)
                     .ok_or_else(|| {
-                        Error::General("Firefox 120 requires a P-256 public key share".into())
+                        Error::General("Firefox requires a P-256 public key share".into())
                     })?;
                 plan = plan.with_raw_key_shares(ClientHelloRawKeyShares::try_from(vec![
                     ClientHelloRawKeyShare::new(
@@ -381,7 +423,10 @@ impl ClientHelloCustomizer for Fingerprint {
                 .into_iter()
                 .map(ProtocolVersion::from)
                 .collect::<Vec<_>>();
-            let shares = if matches!(self.profile, BrowserProfile::Chrome133) {
+            let shares = if matches!(
+                self.profile,
+                BrowserProfile::Chrome133 | BrowserProfile::Firefox148
+            ) {
                 vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519]
             } else {
                 vec![NamedGroup::X25519]
@@ -439,6 +484,30 @@ fn grease(byte: u8) -> u16 {
     u16::from_be_bytes([(byte << 4) | 0x0a; 2])
 }
 
+#[derive(Debug)]
+struct ZstdDecompressor;
+
+impl CertDecompressor for ZstdDecompressor {
+    fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
+        use std::io::Read;
+
+        // Bound the frame window independently of the TLS certificate length.
+        const MAX_WINDOW: u64 = 8 * 1024 * 1024;
+        let mut decoder = mahoro_zstd::Decoder::with_window_limit(input, MAX_WINDOW);
+        decoder
+            .read_exact(output)
+            .map_err(|_| DecompressionFailed)?;
+        if decoder.read(&mut [0]).map_err(|_| DecompressionFailed)? != 0 {
+            return Err(DecompressionFailed);
+        }
+        Ok(())
+    }
+
+    fn algorithm(&self) -> CertificateCompressionAlgorithm {
+        CertificateCompressionAlgorithm::Zstd
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +522,10 @@ mod tests {
     struct Brotli;
 
     static BROTLI_USED: AtomicBool = AtomicBool::new(false);
+    static ZSTD_USED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug)]
+    struct Zstd;
 
     #[test]
     fn version_extension_cannot_be_omitted_in_a_tls13_offer() {
@@ -494,21 +567,53 @@ mod tests {
         }
     }
 
+    impl CertCompressor for Zstd {
+        fn compress(
+            &self,
+            input: Vec<u8>,
+            _: CompressionLevel,
+        ) -> Result<Vec<u8>, CompressionFailed> {
+            ZSTD_USED.store(true, Ordering::Relaxed);
+            Ok(ruzstd::encoding::compress_to_vec(
+                input.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ))
+        }
+
+        fn algorithm(&self) -> CertificateCompressionAlgorithm {
+            CertificateCompressionAlgorithm::Zstd
+        }
+    }
+
     #[tokio::test]
     async fn chrome120_decodes_brotli_certificate_after_retry() {
+        // The initial ClientHello has X25519 only, so this exercises a retry.
+        handshake_with_compressed_certificate("chrome120", NamedGroup::secp256r1, &Brotli).await;
+        assert!(BROTLI_USED.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn firefox148_decodes_zstd_certificate_with_the_reused_x25519_share() {
+        handshake_with_compressed_certificate("firefox", NamedGroup::X25519, &Zstd).await;
+        assert!(ZSTD_USED.load(Ordering::Relaxed));
+    }
+
+    async fn handshake_with_compressed_certificate(
+        fingerprint: &str,
+        group: NamedGroup,
+        compressor: &'static dyn CertCompressor,
+    ) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let options = TlsClientOptions {
-            client_fingerprint: Some("chrome120".to_owned()),
+            client_fingerprint: Some(fingerprint.to_owned()),
             custom_ca_pems: vec![cert.cert.pem()],
             disable_embed_ca: true,
             ..Default::default()
         };
         let mut provider = rustls_shaped::crypto::ring::default_provider();
-        // The client initially sends an X25519 share. Force a HelloRetryRequest
-        // for P-256 before the server sends its Brotli-compressed certificate.
         provider
             .kx_groups
-            .retain(|group| group.name() == NamedGroup::secp256r1);
+            .retain(|candidate| candidate.name() == group);
         let mut server = rustls_shaped::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls_shaped::version::TLS13])
             .unwrap()
@@ -518,7 +623,7 @@ mod tests {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
             )
             .unwrap();
-        server.cert_compressors = vec![&Brotli];
+        server.cert_compressors = vec![compressor];
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let peer = tokio::task::spawn_blocking(move || {
@@ -532,7 +637,6 @@ mod tests {
             stream.read_exact(&mut payload).unwrap();
             stream.write_all(&payload).unwrap();
             stream.flush().unwrap();
-            assert!(BROTLI_USED.load(Ordering::Relaxed));
         });
         let socket = tokio::net::TcpStream::connect(address).await.unwrap();
         let mut client = connect(socket, &options, "localhost", false).await.unwrap();

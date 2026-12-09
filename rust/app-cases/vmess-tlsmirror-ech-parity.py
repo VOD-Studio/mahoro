@@ -22,9 +22,9 @@ mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 
 
 def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerprint, active, stale,
-             *, force_p256=False):
+             *, retry_group=None):
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-ech-") as home, ExitStack() as stack:
-        relay, cover = stack.enter_context(ech["relay"](peer, tcp, cert, key, ech_keys, force_p256=force_p256))
+        relay, cover = stack.enter_context(ech["relay"](peer, tcp, cert, key, ech_keys, group=retry_group))
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), wire["Capture"])
         capture.daemon_threads = True
         capture.upstream = LOOPBACK, cover
@@ -52,7 +52,7 @@ def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerpri
         group = {"name": "Route", "type": "select", "proxies": ["ECH", "Stale"]}
         client_config = config(mixed, proxies=[node, expired], rules=["MATCH,Route"], **{"proxy-groups": [group]})
         stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
-        if force_p256:
+        if retry_group:
             ech["h2"]["expect_rejected"](mixed, tcp)
             event = ech["h2"]["read_event"](relay)
             assert event == {
@@ -110,14 +110,18 @@ def main():
                 actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target, args.client_fingerprint, active, stale)
                 assert actual == expected, (actual, expected)
                 print(f"{client}: {args.client_fingerprint} ECH TCP, UDP and stale-key rejection passed", flush=True)
-        if args.client_fingerprint in wire["CHROME_FINGERPRINTS"]:
+        retry_group = (
+            "p256" if args.client_fingerprint in wire["CHROME_FINGERPRINTS"] else
+            "p384" if args.client_fingerprint == "firefox" else None
+        )
+        if retry_group:
             for binary in (original, args.build, args.front_door):
                 if binary:
                     client = str(Path(binary).resolve())
                     actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target,
-                                      args.client_fingerprint, active, stale, force_p256=True)
+                                      args.client_fingerprint, active, stale, retry_group=retry_group)
                     assert actual == expected, (actual, expected)
-                    print(f"{client}: {args.client_fingerprint} ECH P-256 retry rejection passed", flush=True)
+                    print(f"{client}: {args.client_fingerprint} ECH {retry_group} retry rejection passed", flush=True)
 
 
 if __name__ == "__main__":

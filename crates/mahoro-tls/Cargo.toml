@@ -20,6 +20,7 @@ foreign-types = { version = "0.3", optional = true }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
 hpke = { version = "0.15.2", features = ["aes", "nistp"] }
+mahoro-zstd.workspace = true
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 openssl = { version = "0.10.82", optional = true }
 openssl-sys = { version = "0.9.118", optional = true }
@@ -42,4 +43,5 @@ zeroize = "1"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+ruzstd = "0.9.1"
 
