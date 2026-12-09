@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Check Snell v3 datagram relay against live mihomo listeners."""
+
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import tempfile
+
+
+socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
+daemon, free_ports, request, serving, target, exchange, connection, start_client = (
+    socks[name] for name in ("daemon", "free_ports", "request", "serving", "target", "exchange",
+                             "connection", "start_client")
+)
+LOOPBACK = socks["LOOPBACK"]
+
+
+class UdpEndpoint(socketserver.UDPServer):
+    max_packet_size = 65535
+
+
+class UdpEndpointV6(UdpEndpoint):
+    address_family = socket.AF_INET6
+
+
+def verify(binary, original, primary, alternate, ipv6):
+    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(9)
+    listeners = []
+    nodes = []
+    for mode, port in zip(("plain", "http", "tls"), ports, strict=True):
+        options = {"name": mode, "type": "snell", "version": 3, "udp": True,
+                   "psk": "snell-loopback-测试", "port": port}
+        if mode != "plain":
+            options["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
+        nodes.append(options | {"server": LOOPBACK})
+        listeners.append(options | {"listen": LOOPBACK, "proxy": "Relay"})
+    nodes.append(nodes[0] | {"name": "chained", "dialer-proxy": "hop"})
+    names = [node["name"] for node in nodes]
+    nodes.append({"type": "socks5", "name": "hop", "server": LOOPBACK, "port": hop_mixed})
+    relay = f"""mixed-port: {relay_mixed}
+mode: rule
+log-level: warning
+proxies: [{{name: Relay, type: direct}}]
+rules: ['MATCH,REJECT']
+listeners: {json.dumps(listeners)}
+"""
+    config = f"""mixed-port: {mixed}
+mode: rule
+log-level: warning
+hosts: {{udp-target.test: {LOOPBACK}}}
+proxies: {json.dumps(nodes)}
+proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
+rules: ['MATCH,Choose']
+"""
+    hop = f"mixed-port: {hop_mixed}\nmode: direct\nlog-level: warning\n"
+    with tempfile.TemporaryDirectory(prefix="mahoro-snell-udp-") as home, ExitStack() as stack:
+        fallback = Path(home, "fallback")
+        stack.enter_context(daemon(original, relay, relay_ctl, relay_mixed))
+        stack.enter_context(daemon(original, hop, hop_ctl, hop_mixed))
+        stack.enter_context(daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        first, second = target(LOOPBACK, primary), target(LOOPBACK, alternate)
+        max_ipv4_payload = 0x3FFF - 9
+        largest = (bytes(range(256)) * 64)[:max_ipv4_payload]
+        for name in names:
+            status, _, info = request(ctl, "GET", f"/proxies/{name}")
+            assert status == 200 and info["udp"] and info["uot"], info
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with ExitStack() as clients:
+                client = start_client(clients)
+                source = exchange(client, mixed, first, largest)
+                assert exchange(client, mixed, second, b"") == source
+                assert exchange(client, mixed, target("udp-target.test", primary), b"host", origin=first) == source
+                if ipv6 is not None:
+                    assert exchange(client, mixed, target("::1", ipv6), b"v6") == source
+                tracked = connection(ctl, client)
+                assert tracked["chains"] == [name, "Choose"], tracked
+                assert tracked["metadata"]["remoteDestination"] == LOOPBACK, tracked
+                count = 3 + (ipv6 is not None)
+                uploaded = len(largest) + 4 + (2 if ipv6 is not None else 0)
+                assert (tracked["upload"], tracked["download"]) == (uploaded, uploaded + 2 * count), tracked
+                if name == "chained":
+                    status, _, hop_state = request(hop_ctl, "GET", "/connections")
+                    assert status == 200 and any(
+                        row["metadata"]["network"] == "tcp"
+                        and row["metadata"]["destinationPort"] == str(ports[0])
+                        for row in hop_state["connections"]
+                    ), hop_state
+                assert request(ctl, "DELETE", "/connections/" + tracked["id"])[0] == 204
+                connection(ctl, client, wanted=False)
+                exchange(client, mixed, first, b"reopen")
+                assert connection(ctl, client)["id"] != tracked["id"]
+            print(f"{binary}: {name} Snell v3 UDP passed", flush=True)
+        assert not fallback.exists() or not fallback.read_bytes(), fallback
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="")
+    args = parser.parse_args()
+    original = str(Path(args.original).resolve())
+    with ExitStack() as resources:
+        primary, alternate = [resources.enter_context(serving(UdpEndpoint((LOOPBACK, 0), socks["Echo"])))
+                              for _ in range(2)]
+        try:
+            ipv6 = resources.enter_context(serving(UdpEndpointV6(("::1", 0), socks["Echo"])))
+        except OSError:
+            ipv6 = None
+        for binary in (original, args.build, args.front_door):
+            if binary:
+                verify(str(Path(binary).resolve()), original, primary, alternate, ipv6)
+
+
+if __name__ == "__main__":
+    main()

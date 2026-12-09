@@ -59,7 +59,8 @@ rules: ['MATCH,Choose']
             status, _, proxies = request(ctl, "GET", "/proxies")
             assert status == 200
             for name in names:
-                assert proxies["proxies"][name]["type"] == "Snell"
+                info = proxies["proxies"][name]
+                assert info["type"] == "Snell" and not info["udp"] and info["uot"], info
                 assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 with proxy_client(mixed, target_port, "socks5") as stream:
                     assert read(stream, len(GREETING)) == GREETING

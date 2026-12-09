@@ -1,12 +1,13 @@
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_transport::snell::{LegacyClient, LegacyVersion};
+use mahoro_transport::snell::{LegacyClient, LegacyDatagrams, LegacyVersion};
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
+    ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
 };
 
 use super::{SimpleObfsOptions, StreamNetwork, dial_server_stream};
@@ -16,6 +17,7 @@ pub(super) struct SnellAdapter {
     server: String,
     port: u16,
     version: LegacyVersion,
+    udp: bool,
     psk: Vec<u8>,
     obfs: Option<SimpleObfsOptions>,
     delays: DelayStore,
@@ -44,12 +46,12 @@ impl SnellAdapter {
         {
             return Err("Snell mode is only supported on version 6".to_owned());
         }
-        if fields
+        let udp = fields
             .get_bool_opt("udp")
             .map_err(|error| error.to_string())?
-            .unwrap_or_default()
-        {
-            return Err("Snell UDP is unavailable".to_owned());
+            .unwrap_or_default();
+        if udp && matches!(version, LegacyVersion::V1) {
+            return Err("snell version 1 not support UDP".to_owned());
         }
         let psk = fields
             .get_string_opt("psk")
@@ -61,10 +63,24 @@ impl SnellAdapter {
             server,
             port,
             version,
+            udp,
             psk,
             obfs: SimpleObfsOptions::parse_optional(fields.get("obfs-opts"))?,
             delays: DelayStore::new(),
         })
+    }
+
+    async fn connect_transport(
+        &self,
+        ctx: &DialContext,
+    ) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+        let mut stream =
+            dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
+        let peer = stream.as_ref().remote_ip();
+        if let Some(obfs) = &self.obfs {
+            stream = obfs.wrap(stream, self.port)?;
+        }
+        Ok((stream, peer))
     }
 }
 
@@ -78,7 +94,7 @@ impl ProxyAdapter for SnellAdapter {
     }
 
     fn support_udp(&self) -> bool {
-        false
+        self.udp
     }
 
     fn dial_tcp<'a>(
@@ -87,12 +103,7 @@ impl ProxyAdapter for SnellAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let mut stream =
-                dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?;
-            let peer = stream.as_ref().remote_ip();
-            if let Some(obfs) = &self.obfs {
-                stream = obfs.wrap(stream, self.port)?;
-            }
+            let (stream, peer) = self.connect_transport(ctx).await?;
             let stream = LegacyClient::connect(
                 stream,
                 self.version,
@@ -102,6 +113,32 @@ impl ProxyAdapter for SnellAdapter {
             )
             .await?;
             Ok(with_remote_ip(Box::new(stream), peer))
+        })
+    }
+
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            if !self.udp {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Snell UDP is disabled",
+                ));
+            }
+            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let (stream, _) = self.connect_transport(ctx).await?;
+            let socket = LegacyDatagrams::open(stream, self.psk.clone()).await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(socket),
+                destination,
+                direct_ip_preference: None,
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: self.server.clone(),
+            })
         })
     }
 
@@ -115,5 +152,22 @@ impl ProxyAdapter for SnellAdapter {
 
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+impl DatagramSocket for LegacyDatagrams<BoxedStream> {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(LegacyDatagrams::send_to(self, payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(LegacyDatagrams::recv_from(self, buffer))
     }
 }

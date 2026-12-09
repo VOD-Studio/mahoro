@@ -592,6 +592,10 @@ impl<IO> SsStream<IO> {
                             nonce: next_nonce,
                         };
                     }
+                    // Snell uses one authenticated record per UDP datagram.
+                    if matches!(self.format, StreamFormat::Snell) {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -759,6 +763,12 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                 this.eof = true;
                 return Poll::Ready(Err(error));
             }
+            if !this.read_raw.is_empty() {
+                this.read_error = this.process_read_buffer().err();
+                if !this.read_plain.is_empty() || this.read_error.is_some() {
+                    continue;
+                }
+            }
             let mut tmp = [0u8; 4096];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
@@ -779,9 +789,6 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                         return Poll::Ready(Ok(()));
                     }
                     this.read_raw.extend_from_slice(filled);
-                    if let Err(error) = this.process_read_buffer() {
-                        this.read_error = Some(error);
-                    }
                 }
             }
         }

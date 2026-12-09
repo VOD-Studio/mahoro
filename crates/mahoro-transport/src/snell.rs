@@ -1,15 +1,22 @@
-//! Legacy Snell records and TCP requests.
+//! Legacy Snell records, TCP requests and UDP datagrams.
 
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, split,
+};
+use tokio::sync::Mutex;
 
-use crate::shadowsocks::{SsCipherKind, SsStream};
+use crate::shadowsocks::{MAX_CHUNK_SIZE, SsCipherKind, SsStream};
+use crate::socks5::{ATYP_IPV4, ATYP_IPV6, SocksAddr};
 
 const COMMAND_CONNECT: u8 = 1;
+const COMMAND_UDP: u8 = 6;
+const UDP_FORWARD: u8 = 1;
 const COMMAND_TUNNEL: u8 = 0;
 const COMMAND_ERROR: u8 = 2;
 const PROTOCOL_VERSION: u8 = 1;
@@ -60,8 +67,17 @@ impl<IO: AsyncWrite + Unpin> LegacyClient<IO> {
         request.extend_from_slice(&[PROTOCOL_VERSION, COMMAND_CONNECT, 0, host_length]);
         request.extend_from_slice(host.as_bytes());
         request.extend_from_slice(&port.to_be_bytes());
+        Self::start(io, version, psk, &request).await
+    }
+
+    async fn start(
+        io: IO,
+        version: LegacyVersion,
+        psk: Vec<u8>,
+        request: &[u8],
+    ) -> io::Result<Self> {
         let mut stream = SsStream::snell(io, version.cipher(), psk);
-        stream.write_all(&request).await?;
+        stream.write_all(request).await?;
         stream.flush().await?;
         Ok(Self {
             stream,
@@ -142,6 +158,86 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyClient<IO> {
     }
 }
 
+pub struct LegacyDatagrams<IO> {
+    reader: Mutex<LegacyDatagramReader<IO>>,
+    writer: Mutex<WriteHalf<LegacyClient<IO>>>,
+}
+
+struct LegacyDatagramReader<IO> {
+    stream: ReadHalf<LegacyClient<IO>>,
+    packet: Vec<u8>,
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> LegacyDatagrams<IO> {
+    pub async fn open(io: IO, psk: Vec<u8>) -> io::Result<Self> {
+        let request = [PROTOCOL_VERSION, COMMAND_UDP, 0];
+        let stream = LegacyClient::start(io, LegacyVersion::V3, psk, &request).await?;
+        let (reader, writer) = split(stream);
+        Ok(Self {
+            reader: Mutex::new(LegacyDatagramReader {
+                stream: reader,
+                packet: vec![0; MAX_CHUNK_SIZE],
+            }),
+            writer: Mutex::new(writer),
+        })
+    }
+
+    pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let header_len = if target.is_ipv4() { 9 } else { 21 };
+        if payload.len() > MAX_CHUNK_SIZE - header_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snell UDP payload too large",
+            ));
+        }
+        let mut packet = Vec::with_capacity(header_len + payload.len());
+        packet.extend_from_slice(&[UDP_FORWARD, 0]);
+        match target.ip() {
+            IpAddr::V4(ip) => {
+                packet.push(4);
+                packet.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                packet.push(6);
+                packet.extend_from_slice(&ip.octets());
+            }
+        }
+        packet.extend_from_slice(&target.port().to_be_bytes());
+        packet.extend_from_slice(payload);
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&packet).await?;
+        writer.flush().await?;
+        Ok(payload.len())
+    }
+
+    pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut reader = self.reader.lock().await;
+        let LegacyDatagramReader { stream, packet } = &mut *reader;
+        let n = stream.read(packet).await?;
+        let family = match packet[..n].first() {
+            Some(4) => ATYP_IPV4,
+            Some(6) => ATYP_IPV6,
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ip version invalid",
+                ));
+            }
+            None => return Err(io::ErrorKind::UnexpectedEof.into()),
+        };
+        let (source, offset) = SocksAddr::decode_slice_with_family(&packet[..n], family)?;
+        let source = source
+            .to_socket_addr()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "remote address invalid"))?;
+        let length = output.len().min(n - offset);
+        output[..length].copy_from_slice(&packet[offset..offset + length]);
+        Ok((
+            length,
+            SocketAddr::new(source.ip().to_canonical(), source.port()),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -179,5 +275,46 @@ mod tests {
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         };
         tokio::join!(server, client);
+    }
+
+    #[tokio::test]
+    async fn datagram_reads_keep_coalesced_records_separate() {
+        let (client, server) = duplex(4096);
+        let mut server = SsStream::snell(server, LegacyVersion::V3.cipher(), b"test".to_vec());
+        let client = LegacyDatagrams::open(client, b"test".to_vec())
+            .await
+            .unwrap();
+        let mut request = [0; 3];
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [1, 6, 0]);
+
+        let target = "127.0.0.1:53".parse().unwrap();
+        let error = client
+            .send_to(&[0; MAX_CHUNK_SIZE - 8], target)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(client.send_to(b"", target).await.unwrap(), 0);
+        let mut request = [0; 9];
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [1, 0, 4, 127, 0, 0, 1, 0, 53]);
+
+        server.write_all(b"\0").await.unwrap();
+        server
+            .write_all(b"\x04\x7f\0\0\x01\0\x35first")
+            .await
+            .unwrap();
+        server
+            .write_all(b"\x04\x7f\0\0\x01\0\x35next")
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+
+        let mut small = [0; 2];
+        assert_eq!(client.recv_from(&mut small).await.unwrap(), (2, target));
+        assert_eq!(&small, b"fi");
+        let mut full = [0; 4];
+        assert_eq!(client.recv_from(&mut full).await.unwrap(), (4, target));
+        assert_eq!(&full, b"next");
     }
 }
