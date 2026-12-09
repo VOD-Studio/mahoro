@@ -204,6 +204,10 @@
 - UDP 出站支持 `ports` 列表及区间，支持省略 `port`，`hop-interval` 默认为 10 秒。每次成功切换后保留上一套接字接收迟到回包，绑定失败时继续使用当前路径。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **4/4**，覆盖单目标端口换源口、IPv4 多目标端口、IPv6 XPlus 以及 SOCKS5 上游的 XPlus。每组在同一条 QUIC 会话上观察到至少三个源端口的回包，TCP 流与 UDP 关联持续转发。Front Door 回退日志为空。单元测试另核对倒序区间、重复端口、旧路径回包及失效套接字回收。Rust 在配置加载时拒绝非法端口列表和无效跳跃间隔。[实机对照](app-cases/hysteria-outbound-parity.py) · [固定版端口跳跃](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/conns/udp/hop.go)
 - 路径 MTU 探测在 Linux、Android、Windows、macOS 和 iOS 上默认允许，在其他平台默认关闭。`disable-mtu-discovery: true` 在所有平台关闭探测。通过固定版 Go 的选中文件和 Rust 目标配置核对 7 种平台，包括 FreeBSD 与 OpenBSD 的关闭分支。Windows GNU 和 Android ARM64 出站通过交叉检查。[固定版平台开关](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/pmtud_fix)
 
+## Hysteria 2
+
+- Salamander UDP 承载按报文生成 8 字节随机盐，以 BLAKE2b-256 循环掩码处理 QUIC 载荷。Rust 和固定版 Mihomo 所用 `sing-quic` 包装器在 IPv4 和 IPv6 回环均完成 TLS 1.3、`h3` ALPN、双向 128 KiB QUIC 流及 1 KiB QUIC 数据报回显，共 **2/2**。另用固定 Go 向量核对二进制口令、跨掩码边界和短包行为。守护进程的 Hysteria 2 入站和出站仍待接入。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版 Salamander](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/salamander.go)
+
 ## ShadowQUIC
 
 - QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。[复测命令](../vendor/quinn-proto-jls/README.md)
@@ -440,7 +444,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**204/204**，另有 11 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**205/205**，另有 12 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - 控制面实机对照 **123/123**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。[控制面实机对照](app-cases/controller-parity.py)
 - `/dns/query` 的 `SVCB` 和 `HTTPS` 响应与固定版 Mihomo 对照 **6/6**。AliasMode 保留目标名的 ASCII 标签，ServiceMode 核对 ALPN、端口、地址提示、ECH、`dohpath`、`ohttp` 和私用参数。包含非 UTF-8 字节的 ALPN 在三个响应区段中原样转义。UDP 和 TCP DNS 监听器逐字节转发 ALPN，连续通过 UDP、TCP 和 REST 查询每种记录只触发一次上游请求。Hickory Proto 0.26.4 回移上游的字节存储改动，依赖库测试通过 **234/234**。[RFC 9460 §7.1](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1) · [依赖来源](../vendor/hickory-proto/MAHORO.md) · [DNS 转发实机对照](app-cases/dns-upstream-types-parity.py)

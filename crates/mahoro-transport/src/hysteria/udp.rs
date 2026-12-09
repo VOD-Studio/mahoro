@@ -11,12 +11,14 @@ use quinn_jls::{AsyncUdpSocket, UdpSender};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
+use crate::hysteria2::salamander::{SALT_LEN as SALAMANDER_SALT_LEN, Salamander};
+
 use super::obfs::{Dummy, XPLUS_SALT_LEN, XPlus};
 use super::wechat::{HEADER_LEN, Sequence};
 
 const MAX_WIRE_PACKET: usize = u16::MAX as usize;
 
-/// Quinn socket for Hysteria 1's framed UDP transports.
+/// Quinn socket for Hysteria's framed UDP transports.
 pub struct ObfuscatedSocket {
     inner: Arc<Socket>,
     packet: Vec<u8>,
@@ -46,28 +48,47 @@ struct Socket {
 
 /// Hysteria UDP framing for both direct and proxied datagrams.
 pub struct PacketCodec {
-    xplus: Option<XPlus>,
+    payload: PayloadCodec,
     wechat: Option<Sequence>,
+}
+
+enum PayloadCodec {
+    Plain,
+    XPlus(XPlus),
+    Salamander(Salamander),
 }
 
 impl PacketCodec {
     pub fn xplus(key: &[u8]) -> Self {
         Self {
-            xplus: Some(XPlus::new(key)),
+            payload: PayloadCodec::XPlus(XPlus::new(key)),
             wechat: None,
         }
     }
 
     pub fn wechat(key: Option<&[u8]>) -> Self {
         Self {
-            xplus: key.map(XPlus::new),
+            payload: key.map_or(PayloadCodec::Plain, |key| {
+                PayloadCodec::XPlus(XPlus::new(key))
+            }),
             wechat: Some(Sequence::new()),
         }
     }
 
+    pub fn salamander(password: &[u8]) -> Self {
+        Self {
+            payload: PayloadCodec::Salamander(Salamander::new(password)),
+            wechat: None,
+        }
+    }
+
     fn overhead(&self) -> usize {
-        self.wechat.as_ref().map_or(0, |_| HEADER_LEN)
-            + self.xplus.as_ref().map_or(0, |_| XPLUS_SALT_LEN)
+        let salt = match &self.payload {
+            PayloadCodec::Plain => 0,
+            PayloadCodec::XPlus(_) => XPLUS_SALT_LEN,
+            PayloadCodec::Salamander(_) => SALAMANDER_SALT_LEN,
+        };
+        salt + self.wechat.as_ref().map_or(0, |_| HEADER_LEN)
     }
 
     pub fn encode(&self, payload: &[u8], packet: &mut Vec<u8>) -> io::Result<()> {
@@ -85,10 +106,14 @@ impl PacketCodec {
             header.copy_from_slice(&sequence.header());
             output = body;
         }
-        if let Some(codec) = &self.xplus {
-            codec.encode(payload, output).expect("sized packet");
-        } else {
-            Dummy::encode(payload, output);
+        match &self.payload {
+            PayloadCodec::Plain => {
+                Dummy::encode(payload, output);
+            }
+            PayloadCodec::XPlus(codec) => {
+                codec.encode(payload, output).expect("sized packet");
+            }
+            PayloadCodec::Salamander(codec) => codec.encode(payload, output),
         }
         Ok(())
     }
@@ -97,9 +122,11 @@ impl PacketCodec {
         if self.wechat.is_some() {
             packet = packet.get_mut(HEADER_LEN..)?;
         }
-        if let Some(codec) = &self.xplus {
-            packet = codec.decode_in_place(packet)?;
-        }
+        let packet = match &self.payload {
+            PayloadCodec::Plain => packet,
+            PayloadCodec::XPlus(codec) => codec.decode_in_place(packet)?,
+            PayloadCodec::Salamander(codec) => codec.decode_in_place(packet),
+        };
         (!packet.is_empty()).then_some(packet)
     }
 }
@@ -232,6 +259,12 @@ mod tests {
     async fn quic_over_wechat_exchanges_with_the_pinned_go_socket() {
         exchange_with_go("wechat").await;
         exchange_with_go("wechat-xplus").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
+    async fn quic_over_salamander_exchanges_with_the_pinned_go_socket() {
+        exchange_with_go("salamander").await;
     }
 
     async fn exchange_with_go(mode: &str) {

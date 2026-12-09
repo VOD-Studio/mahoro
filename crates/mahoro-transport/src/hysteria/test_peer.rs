@@ -11,7 +11,7 @@ use quinn_jls::{
 use quinn_proto_jls::congestion::ControllerSwitch;
 use tokio::net::UdpSocket;
 
-use super::udp::ObfuscatedSocket;
+use super::udp::{ObfuscatedSocket, PacketCodec};
 
 pub(super) const AUTH: &[u8] = b"h\0\xff";
 pub(super) const SEND_BPS: u64 = 75_000_000;
@@ -42,7 +42,11 @@ impl GoPeer {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls.alpn_protocols = vec![b"hysteria".to_vec()];
+        tls.alpn_protocols = vec![if mode == "salamander" {
+            b"h3".to_vec()
+        } else {
+            b"hysteria".to_vec()
+        }];
         let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let controller = ControllerSwitch::default();
         let mut transport = TransportConfig::default();
@@ -68,6 +72,7 @@ impl GoPeer {
                 "udp-xplus" => ObfuscatedSocket::xplus(socket, key),
                 "wechat" => ObfuscatedSocket::wechat(socket, None),
                 "wechat-xplus" => ObfuscatedSocket::wechat(socket, Some(key)),
+                "salamander" => ObfuscatedSocket::new(socket, PacketCodec::salamander(key)),
                 _ => unreachable!(),
             };
             Endpoint::new_with_abstract_socket(config, None, Box::new(socket), runtime).unwrap()

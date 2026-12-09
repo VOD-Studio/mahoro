@@ -25,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/transport/hysteria/core"
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/quic-go"
+	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/tls"
 )
 
@@ -77,6 +78,8 @@ func wrap(socket net.PacketConn, mode string) net.PacketConn {
 		return wechat.NewObfsWeChatUDPConn(checkWeChatHeader{socket}, obfs.NewDummyObfuscator())
 	case "wechat-xplus":
 		return wechat.NewObfsWeChatUDPConn(checkWeChatHeader{socket}, obfs.NewXPlusObfuscator(key))
+	case "salamander":
+		return hysteria2.NewSalamanderConn(socket, key)
 	default:
 		panic("unknown Hysteria UDP mode " + mode)
 	}
@@ -93,6 +96,9 @@ func main() {
 	cert := certificate()
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert}, NextProtos: []string{"hysteria"}, MinVersion: tls.VersionTLS13,
+	}
+	if os.Args[2] == "salamander" {
+		tlsConfig.NextProtos = []string{"h3"}
 	}
 	if alpn := os.Getenv("MAHORO_HYSTERIA_ALPN"); alpn != "" {
 		tlsConfig.NextProtos = []string{alpn}
