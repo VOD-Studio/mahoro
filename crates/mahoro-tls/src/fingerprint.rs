@@ -112,6 +112,7 @@ const SUPPORTED_VERSIONS: u16 = 43;
 enum BrowserProfile {
     Safari16,
     Safari26,
+    Ios14,
     Chrome120,
     Chrome133,
     Firefox120,
@@ -124,6 +125,7 @@ impl BrowserProfile {
         match name {
             "safari16" => Some(Self::Safari16),
             "safari" => Some(Self::Safari26),
+            "ios" => Some(Self::Ios14),
             "chrome120" => Some(Self::Chrome120),
             "chrome" => Some(Self::Chrome133),
             "firefox120" => Some(Self::Firefox120),
@@ -137,6 +139,7 @@ impl BrowserProfile {
         match self {
             Self::Safari16 => &SAFARI16,
             Self::Safari26 => &SAFARI26,
+            Self::Ios14 => &IOS14,
             Self::Chrome120 => &CHROME120,
             Self::Chrome133 => &CHROME133,
             Self::Firefox120 => &FIREFOX120,
@@ -183,6 +186,17 @@ const SAFARI26: WireProfile = WireProfile {
     groups: &[0x11ec, 29, 23, 24, 25],
     versions: &[0x0304, 0x0303],
     hybrid_key_exchange: Some(crate::kem::X25519_MLKEM768),
+    ..SAFARI16
+};
+
+const IOS14: WireProfile = WireProfile {
+    cipher_suites: &[
+        0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc024, 0xc023,
+        0xc00a, 0xc009, 0xc028, 0xc027, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035,
+        0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    extension_order: &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43],
+    cert_decompressors: &[],
     ..SAFARI16
 };
 
@@ -304,7 +318,7 @@ impl ClientHelloCustomizer for Fingerprint {
         let mut groups = wire.groups.to_vec();
         let mut versions = wire.versions.to_vec();
         match self.profile {
-            BrowserProfile::Safari16 | BrowserProfile::Safari26 => {
+            BrowserProfile::Safari16 | BrowserProfile::Safari26 | BrowserProfile::Ios14 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
             }
             BrowserProfile::Chrome120 | BrowserProfile::Chrome133 => {
@@ -401,6 +415,7 @@ impl ClientHelloCustomizer for Fingerprint {
             self.profile,
             BrowserProfile::Safari16
                 | BrowserProfile::Safari26
+                | BrowserProfile::Ios14
                 | BrowserProfile::Chrome120
                 | BrowserProfile::Chrome133
         ) {
@@ -416,7 +431,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
             if matches!(
                 self.profile,
-                BrowserProfile::Safari16 | BrowserProfile::Chrome120
+                BrowserProfile::Safari16 | BrowserProfile::Ios14 | BrowserProfile::Chrome120
             ) {
                 order.push(PADDING);
                 plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
@@ -616,26 +631,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safari26_rejects_ech_before_emitting_a_client_hello() {
-        let options = TlsClientOptions {
-            client_fingerprint: Some("safari".to_owned()),
-            ech: Some(EchSource::Config(Vec::new())),
-            ..Default::default()
-        };
-        let (carrier, mut peer) = duplex(8 * 1024);
-        let Err((TlsClientError::Ca(CaError::Tls(reason)), carrier)) =
-            connect(carrier, &options, "private.example", false).await
-        else {
-            panic!("Safari ECH should fail during fingerprint selection");
-        };
-        assert_eq!(
-            reason,
-            "ECH with the safari client fingerprint is unavailable"
-        );
-        drop(carrier);
-        let mut received = Vec::new();
-        peer.read_to_end(&mut received).await.unwrap();
-        assert!(received.is_empty());
+    async fn fingerprints_without_an_ech_extension_reject_before_emitting_a_client_hello() {
+        for profile in ["safari", "ios"] {
+            let options = TlsClientOptions {
+                client_fingerprint: Some(profile.to_owned()),
+                ech: Some(EchSource::Config(Vec::new())),
+                ..Default::default()
+            };
+            let (carrier, mut peer) = duplex(8 * 1024);
+            let Err((TlsClientError::Ca(CaError::Tls(reason)), carrier)) =
+                connect(carrier, &options, "private.example", false).await
+            else {
+                panic!("{profile} ECH should fail during fingerprint selection");
+            };
+            assert_eq!(
+                reason,
+                format!("ECH with the {profile} client fingerprint is unavailable")
+            );
+            drop(carrier);
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert!(received.is_empty());
+        }
     }
 
     async fn handshake_with_compressed_certificate(
