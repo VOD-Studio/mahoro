@@ -206,12 +206,12 @@
 | 10 | `listener/sing_tun/` | 1044 | 0 | 2 (1) | cgo-eligible | open |
 | 10 | `listener/tuic/` | 206 | 40 | 1 (0) | native-rust + app-replay | open |
 | 11 | `listener/anytls/` | 234 | 34 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | in_progress (Named and global legacy stream, embedded AEAD and DUMMY listeners verified. Source-based UDP routing and reply updates across listener ports verified. Global `ss-config` lifecycle and status verified. Named JLS verified for legacy streams. Other transport wrappers pending.) |
+| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | in_progress (Named and global legacy stream, embedded AEAD and DUMMY listeners verified. Source-based UDP routing and reply updates across listener ports verified. Global `ss-config` lifecycle and status verified. Named JLS and Restls verified for legacy streams. Other transport wrappers pending.) |
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | done (Named TCP, UDP, simple-obfs, ShadowTLS v1/v2/v3, JLS with authenticated user routing, Restls over TLS 1.2 and 1.3, multi-port rollback and configuration reload verified.) |
 | 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, ShadowTLS v1/v2/v3, sing-mux SMUX, H2Mux and YAMux with padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, packetaddr and VMess Mux verified. Named Restls over TCP, WebSocket, HTTPUpgrade and gRPC verified, including TLS 1.2 resumption and fallback. Named JLS over TCP, WebSocket, HTTPUpgrade and gRPC verified, including distinct outer and Trojan credentials and rate-limited TLS fallback. Inactive ShadowTLS and REALITY configurations verified. TCP Brutal on a supporting kernel and enabled REALITY pending.) |
-| 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | in_progress (Ten classic AEAD methods, plaintext none and all six Shadowsocks 2022 methods verified over TCP and UDP. AES-GCM and AES-CCM identity headers, replay protection, and UDP session roaming across client and listener ports verified. Legacy stream ciphers, embedded AEAD aliases, simple-obfs HTTP and TLS, and named JLS verified. Other transport wrappers pending.) |
+| 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | in_progress (Ten classic AEAD methods, plaintext none and all six Shadowsocks 2022 methods verified over TCP and UDP. AES-GCM and AES-CCM identity headers, replay protection, and UDP session roaming across client and listener ports verified. Legacy stream ciphers, embedded AEAD aliases, simple-obfs HTTP and TLS, and named JLS and Restls verified. Other transport wrappers pending.) |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）
 
@@ -238,7 +238,7 @@
 | 9 | `transport/gost/` | 483 | 14 | 2 (0) | native-rust + app-replay | open |
 | 9 | `transport/trusttunnel/` | 1177 | 0 | 3 (0) | native-rust + app-replay | open |
 | 10 | `listener/jls/` | 41 | 76 | 2 (0) | native-rust + app-replay | in_progress (Named Snell, Trojan and Shadowsocks listeners verified, including authenticated routing and rate-limited fallback. Other listener integrations pending.) |
-| 10 | `listener/restls/` | 35 | 79 | 1 (0) | native-rust + app-replay | in_progress (Named Snell and Trojan with routed TLS and raw fallback verified. Snell fallback rate limiting verified. Other listener integrations pending.) |
+| 10 | `listener/restls/` | 35 | 79 | 1 (0) | native-rust + app-replay | in_progress (Named Snell, Trojan and Shadowsocks with routed TLS and raw fallback verified. Snell and Shadowsocks fallback rate limiting verified. Other listener integrations pending.) |
 | 10 | `listener/shadowquic/` | 219 | 47 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/sudoku/` | 285 | 53 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/trusttunnel/` | 169 | 68 | 1 (0) | native-rust + app-replay | open |

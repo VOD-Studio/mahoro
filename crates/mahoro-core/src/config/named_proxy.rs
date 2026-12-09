@@ -381,10 +381,11 @@ impl NamedProxyConfig {
             let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
             let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
             jls = parse_jls(fields.get("jls-config"));
+            restls = parse_restls(fields.get("res-tls"));
             let extra_transport = !options.is_supported()
                 || mux != MuxOptions::default()
                 || simple_obfs.is_err()
-                || shadowsocks_needs_extra_transport(&fields, jls.is_some());
+                || shadowsocks_needs_extra_transport(&fields, jls.is_some(), restls.is_some());
             options.simple_obfs = simple_obfs.ok().flatten();
             shadowsocks = Some(options);
             NamedProxyProtocol::Shadowsocks {
@@ -538,8 +539,12 @@ fn decode_shadowsocks_users(
         .collect()
 }
 
-fn shadowsocks_needs_extra_transport(fields: &StructureDecoder<'_>, native_jls: bool) -> bool {
-    encrypted_transport_needed(fields, false, native_jls, false)
+fn shadowsocks_needs_extra_transport(
+    fields: &StructureDecoder<'_>,
+    native_jls: bool,
+    native_restls: bool,
+) -> bool {
+    encrypted_transport_needed(fields, false, native_jls, native_restls)
         || !valid_optional_map(fields.get("kcp-tun"), |layer| {
             disabled(layer)
                 && valid_text(layer, &["key", "crypt", "mode"])
