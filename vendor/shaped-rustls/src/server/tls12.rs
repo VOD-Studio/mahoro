@@ -420,7 +420,7 @@ mod client_hello {
                 ClientCertificateType::RSASign,
                 ClientCertificateType::ECDSASign,
             ],
-            sigschemes: verify_schemes,
+            sigschemes: Some(verify_schemes),
             canames: names,
         };
 

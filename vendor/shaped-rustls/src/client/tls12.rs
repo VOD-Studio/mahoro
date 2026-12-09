@@ -17,6 +17,7 @@ use crate::client::{ClientConfig, hs};
 use crate::common_state::{CommonState, HandshakeKind, KxState, Side, State};
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
+use crate::crypto::tls12::LegacyClientAuth;
 use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm, hash};
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
 use crate::error::{Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
@@ -635,6 +636,32 @@ fn emit_certverify(
     Ok(())
 }
 
+fn emit_legacy_certverify(
+    transcript: &mut HandshakeHash,
+    identity: &dyn LegacyClientAuth,
+    common: &mut CommonState,
+) -> Result<(), Error> {
+    let signature = identity
+        .sign_transcript(transcript.current_hash().as_ref())
+        .map_err(|err| {
+            let alert = if matches!(err, Error::PeerIncompatible(_)) {
+                AlertDescription::IllegalParameter
+            } else {
+                AlertDescription::InternalError
+            };
+            common.send_fatal_alert(alert, err)
+        })?;
+    let message = Message {
+        version: common.record_version(),
+        payload: MessagePayload::handshake(HandshakeMessagePayload(
+            HandshakePayload::CertificateVerifyLegacy(PayloadU16::new(signature)),
+        )),
+    };
+    transcript.add_message(&message);
+    common.send_msg(message, false);
+    Ok(())
+}
+
 fn emit_ccs(common: &mut CommonState) {
     let ccs = Message {
         version: common.record_version(),
@@ -780,7 +807,7 @@ struct ExpectCertificateRequest<'a> {
 impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
     fn handle<'m>(
         mut self: Box<Self>,
-        _cx: &mut ClientContext<'_>,
+        cx: &mut ClientContext<'_>,
         m: Message<'m>,
     ) -> hs::NextStateOrError<'m>
     where
@@ -794,32 +821,34 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
         self.transcript.add_message(&m);
         debug!("Got CertificateRequest {certreq:?}");
 
-        // The RFC jovially describes the design here as 'somewhat complicated'
-        // and 'somewhat underspecified'.  So thanks for that.
-        //
-        // We ignore certreq.certtypes as a result, since the information it contains
-        // is entirely duplicated in certreq.sigschemes.
-
-        // Filter out signature schemes that don't have an associated `SignatureAlgorithm`;
-        // we use this to select only signature schemes that are allowed on 1.2.
-        let signature_schemes = certreq
-            .sigschemes
-            .iter()
-            .copied()
-            .filter(|scheme| scheme.algorithm().is_some())
-            .collect::<Vec<_>>();
-
-        const NO_CONTEXT: Option<Vec<u8>> = None; // TLS 1.2 doesn't use a context.
-        let no_compression = None; // or compression
-        let client_auth = ClientAuthDetails::resolve(
-            self.config
-                .client_auth_cert_resolver
-                .as_ref(),
-            Some(&certreq.canames),
-            &signature_schemes,
-            NO_CONTEXT,
-            no_compression,
-        );
+        let client_auth = if cx.common.is_legacy_tls() {
+            // Match explicit Mihomo client credentials independently of CA hints.
+            ClientAuth::Legacy(
+                self.config
+                    .legacy_tls
+                    .as_ref()
+                    .and_then(|legacy| legacy.client_auth.clone()),
+            )
+        } else {
+            // TLS 1.2 signature schemes carry both the certificate key type and algorithm.
+            let signature_schemes = certreq
+                .sigschemes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|scheme| scheme.algorithm().is_some())
+                .collect::<Vec<_>>();
+            ClientAuth::Modern(ClientAuthDetails::resolve(
+                self.config
+                    .client_auth_cert_resolver
+                    .as_ref(),
+                Some(&certreq.canames),
+                &signature_schemes,
+                None,
+                None,
+            ))
+        };
 
         Ok(Box::new(ExpectServerDone {
             config: self.config,
@@ -865,8 +894,13 @@ struct ExpectServerDone<'a> {
     suite: &'static Tls12CipherSuite,
     server_cert: ServerCertDetails<'a>,
     server_kx: Option<ServerKxDetails>,
-    client_auth: Option<ClientAuthDetails>,
+    client_auth: Option<ClientAuth>,
     must_issue_new_ticket: bool,
+}
+
+enum ClientAuth {
+    Legacy(Option<Arc<dyn LegacyClientAuth>>),
+    Modern(ClientAuthDetails),
 }
 
 enum ClientKx {
@@ -1075,8 +1109,13 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         // 3.
         if let Some(client_auth) = &st.client_auth {
             let certs = match client_auth {
-                ClientAuthDetails::Empty { .. } => CertificateChain::default(),
-                ClientAuthDetails::Verify { certkey, .. } => CertificateChain(certkey.cert.clone()),
+                ClientAuth::Legacy(Some(identity)) => CertificateChain(identity.chain().to_vec()),
+                ClientAuth::Modern(ClientAuthDetails::Verify { certkey, .. }) => {
+                    CertificateChain(certkey.cert.clone())
+                }
+                ClientAuth::Legacy(None) | ClientAuth::Modern(ClientAuthDetails::Empty { .. }) => {
+                    CertificateChain::default()
+                }
             };
             emit_certificate(&mut st.transcript, certs, cx.common);
         }
@@ -1134,8 +1173,14 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
             .then(|| transcript.current_hash());
 
         // 4c.
-        if let Some(ClientAuthDetails::Verify { signer, .. }) = &st.client_auth {
-            emit_certverify(&mut transcript, signer.as_ref(), cx.common)?;
+        match &st.client_auth {
+            Some(ClientAuth::Legacy(Some(identity))) => {
+                emit_legacy_certverify(&mut transcript, identity.as_ref(), cx.common)?;
+            }
+            Some(ClientAuth::Modern(ClientAuthDetails::Verify { signer, .. })) => {
+                emit_certverify(&mut transcript, signer.as_ref(), cx.common)?;
+            }
+            _ => {}
         }
 
         // 4d. Derive secrets.

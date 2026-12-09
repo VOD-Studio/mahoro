@@ -13,6 +13,17 @@ pub struct LegacyClientConfig {
     pub tls11: &'static [crate::Tls12CipherSuite],
     /// Verifies the legacy server key exchange signature after certificate validation.
     pub verifier: &'static dyn LegacySignatureVerifier,
+    /// Explicit client identity used when the legacy peer requests authentication.
+    pub client_auth: Option<crate::sync::Arc<dyn LegacyClientAuth>>,
+}
+
+/// A client certificate and signer for TLS 1.0 and 1.1.
+pub trait LegacyClientAuth: core::fmt::Debug + Send + Sync {
+    /// Certificate chain to present to the requesting peer.
+    fn chain(&self) -> &[pki_types::CertificateDer<'static>];
+
+    /// Signs the 36-byte MD5 and SHA-1 transcript digest in the key's legacy format.
+    fn sign_transcript(&self, digest: &[u8]) -> Result<alloc::vec::Vec<u8>, Error>;
 }
 
 /// Verifies a TLS 1.0 or 1.1 signature using the authenticated leaf certificate.

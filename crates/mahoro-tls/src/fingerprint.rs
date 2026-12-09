@@ -132,12 +132,16 @@ fn connection(
     } else {
         &[&rustls_shaped::version::TLS12]
     };
-    let mut config =
-        shaped_client_config_with_ech(options, provider, versions, options.ech.as_ref())?;
+    let mut config = shaped_client_config_with_ech(
+        options,
+        provider,
+        versions,
+        options.ech.as_ref(),
+        legacy_tls,
+    )?;
     config.cert_decompressors = cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
     config.tls12_rsa_encryptor = Some(crate::tls12_rsa::ENCRYPTOR);
-    config.legacy_tls = legacy_tls;
     config.client_hello_customizer = Some(customizer);
     let name = options
         .server_name
@@ -751,6 +755,7 @@ mod tests {
             &TlsClientOptions::default(),
             Arc::new(rustls_shaped::crypto::ring::default_provider()),
             &[&rustls_shaped::version::TLS13],
+            None,
             None,
         )
         .unwrap();

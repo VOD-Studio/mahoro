@@ -13,8 +13,10 @@ use shaped_rustls::client::{
     ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, EchConfig, EchMode,
     FinalizesClientHello, Resumption,
 };
+use shaped_rustls::crypto::tls12::LegacyClientConfig;
 use shaped_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use shaped_rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
+use shaped_rustls::sign::SingleCertAndKey;
 use shaped_rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
 };
@@ -118,7 +120,7 @@ pub fn shaped_client_config(
     provider: Arc<CryptoProvider>,
     versions: &[&'static shaped_rustls::SupportedProtocolVersion],
 ) -> Result<ClientConfig, TlsClientError> {
-    shaped_client_config_with_ech(opts, provider, versions, None)
+    shaped_client_config_with_ech(opts, provider, versions, None, None)
 }
 
 pub(crate) fn shaped_client_config_with_ech(
@@ -126,6 +128,7 @@ pub(crate) fn shaped_client_config_with_ech(
     provider: Arc<CryptoProvider>,
     versions: &[&'static shaped_rustls::SupportedProtocolVersion],
     ech: Option<&EchSource>,
+    mut legacy_tls: Option<LegacyClientConfig>,
 ) -> Result<ClientConfig, TlsClientError> {
     let builder = ClientConfig::builder_with_provider(provider.clone());
     let builder = match ech {
@@ -158,12 +161,26 @@ pub(crate) fn shaped_client_config_with_ech(
     let mut config = match (&opts.client_cert_pem, &opts.client_key_pem) {
         (Some(cert), Some(key)) if !cert.is_empty() && !key.is_empty() => {
             let (certs, key) = parse_pem_keypair(cert.as_bytes(), key.as_bytes())?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(tls_error)?
+            let p521 = crate::legacy_tls::P521ClientKey::from_der(&key);
+            if let Some(legacy) = &mut legacy_tls {
+                legacy.client_auth = Some(crate::legacy_tls::client_identity(
+                    &certs,
+                    &key,
+                    p521.clone(),
+                ));
+            }
+            if let Some(p521) = p521 {
+                let certified = p521.certified(certs).map_err(tls_error)?;
+                builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified)))
+            } else {
+                builder
+                    .with_client_auth_cert(certs, key)
+                    .map_err(tls_error)?
+            }
         }
         _ => builder.with_no_client_auth(),
     };
+    config.legacy_tls = legacy_tls;
     config.alpn_protocols = opts
         .alpn
         .iter()

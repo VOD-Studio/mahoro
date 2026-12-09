@@ -186,7 +186,8 @@ class Capture(socketserver.BaseRequestHandler):
             del records[:end]
 
 
-def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_factory=fixture["cover"]):
+def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_factory=fixture["cover"],
+             client_identity=None, reject_client=False):
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-fingerprint-") as home, ExitStack() as stack:
         address, pin = cover_factory(stack, peer, profile)
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
@@ -210,6 +211,9 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
+        if client_identity:
+            certificate, key = client_identity
+            node.update(certificate=certificate.read_text(), **{"private-key": key.read_text()})
         if profile in (
             "traffic-h1-tls12-chacha", "traffic-h1-tls12-randomized", "tls12-static-rsa-gcm128-http",
         ) or profile.startswith(("tls10-", "tls11-", "tls12-cbc-", "tls12-static-rsa-cbc")):
@@ -236,6 +240,10 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         else:
             client_config = config(mixed, proxies=[node], rules=["MATCH,Mirror"])
         stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
+        if reject_client:
+            vmess["brutal"]["failed_tunnel"](mixed, tcp)
+            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+            return capture.hellos.get(timeout=5)[0]
         if fingerprint in PSK_PRESETS:
             vmess["brutal"]["failed_tunnel"](mixed, tcp)
             sock = udp["start_client"](stack, seconds=0.5)
@@ -294,6 +302,45 @@ def compare_random(original, binaries, peer, tcp, target):
                   flush=True)
 
 
+def legacy_client_auth(original, binaries, peer, tcp, target, home):
+    identities = {}
+    for name, key_type in (("rsa", "rsa:2048"), ("p256", "P-256"), ("p384", "P-384"), ("p521", "P-521")):
+        cert, key = Path(home, f"{name}.crt"), Path(home, f"{name}.key")
+        key_args = ["-newkey", key_type] if name == "rsa" else ["-newkey", "ec", "-pkeyopt", f"ec_paramgen_curve:{key_type}"]
+        subprocess.run(["openssl", "req", "-x509", "-new", "-noenc", *key_args,
+                        "-subj", f"/CN=TLSMirror {name} client", "-days", "1", "-addext", "extendedKeyUsage=clientAuth",
+                        "-out", cert, "-keyout", key], check=True, capture_output=True)
+        identities[name] = cert, key
+
+    legacy_cases = (*identities, "optional-empty", "required-empty", "untrusted")
+    for version, profile, cases in (
+        ("tls10", "tls10-ecdhe-ecdsa", legacy_cases),
+        ("tls11", "tls11-ecdhe-ecdsa", legacy_cases),
+        ("tls12", "tls12", ("p521",)),
+        ("tls13", "x25519", ("p521",)),
+    ):
+        for name in cases:
+            optional = name == "optional-empty"
+            mode = "verify-client-cert-if-given" if optional else "require-client-cert"
+            identity = identities.get(name)
+            authority = identities.get(name, identities["rsa"])[0]
+            if name == "untrusted":
+                identity = identities["p256"]
+
+            def cover_with_auth(stack, peer_binary, cover_profile):
+                return fixture["cover"](stack, peer_binary, cover_profile, mode, authority)
+
+            expected = None
+            for binary in (original, *binaries):
+                actual = exercise(binary, original, peer, tcp, target, profile, "ios",
+                                  cover_factory=cover_with_auth, client_identity=identity,
+                                  reject_client=name in ("required-empty", "untrusted"))
+                if expected is None:
+                    expected = actual
+                assert actual == expected, (binary, version, name, actual, expected)
+                print(f"{binary}: {version} client authentication passed ({name})", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -303,11 +350,14 @@ def main():
     covers = parser.add_mutually_exclusive_group()
     covers.add_argument("--tls12-cbc", action="store_true", help="compare a fixed fingerprint against TLS 1.2 CBC covers")
     covers.add_argument("--legacy-tls", action="store_true", help="compare TLS 1.0 and 1.1 AES-CBC handshakes")
+    covers.add_argument("--legacy-mtls", action="store_true", help="compare TLS 1.0 and 1.1 client authentication")
     args = parser.parse_args()
     if args.tls12_cbc and args.client_fingerprint == "random":
         parser.error("--tls12-cbc requires a fixed fingerprint")
     if args.legacy_tls and args.client_fingerprint and args.client_fingerprint not in LEGACY_COVERS:
         parser.error("--legacy-tls supports android, ios, and 360")
+    if args.legacy_mtls and args.client_fingerprint not in (None, "ios"):
+        parser.error("--legacy-mtls uses the ios fingerprint")
     original = str(Path(args.original).resolve())
     binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
@@ -317,6 +367,9 @@ def main():
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
+        if args.legacy_mtls:
+            legacy_client_auth(original, binaries, peer, tcp, target, home)
+            return
         if args.client_fingerprint == "random":
             compare_random(original, binaries, peer, tcp, target)
             return

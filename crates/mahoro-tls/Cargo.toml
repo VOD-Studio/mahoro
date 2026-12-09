@@ -31,7 +31,7 @@ openssl = { version = "0.10.82", optional = true }
 openssl-sys = { version = "0.9.118", optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
-p521 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "pkcs8"] }
+p521 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"] }
 pem = { version = "4", optional = true }
 rand = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

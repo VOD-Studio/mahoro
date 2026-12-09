@@ -52,7 +52,7 @@ func run(args []string) error {
 		return randomizedHellos(count)
 	}
 	if mode == "cover" {
-		return serveCover(profile)
+		return serveCover(profile, args[2:])
 	}
 	enrolled := profile == "enrolled"
 	extra := 0
@@ -240,7 +240,7 @@ func traffic(role byte) []byte {
 	return body
 }
 
-func serveCover(profile string) error {
+func serveCover(profile string, clientAuth []string) error {
 	cbcSuite, rsaCertificate := cbcCoverSuite(profile)
 	rsaSuite := rsaCoverSuite(profile)
 	legacyVersion, legacySuite := legacyCoverSuite(profile)
@@ -319,6 +319,27 @@ func serveCover(profile string) error {
 		Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: key}},
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
+	}
+	if len(clientAuth) != 0 {
+		if len(clientAuth) != 2 {
+			return fmt.Errorf("cover client authentication requires MODE CA_FILE")
+		}
+		switch clientAuth[0] {
+		case "require-client-cert":
+			config.ClientAuth = tls.RequireAndVerifyClientCert
+		case "verify-client-cert-if-given":
+			config.ClientAuth = tls.VerifyClientCertIfGiven
+		default:
+			return fmt.Errorf("invalid client authentication mode %q", clientAuth[0])
+		}
+		ca, err := os.ReadFile(clientAuth[1])
+		if err != nil {
+			return err
+		}
+		config.ClientCAs = x509.NewCertPool()
+		if !config.ClientCAs.AppendCertsFromPEM(ca) {
+			return fmt.Errorf("invalid client CA certificate")
+		}
 	}
 	if sha512Signature {
 		config.MinVersion, config.MaxVersion = tls.VersionTLS12, tls.VersionTLS12

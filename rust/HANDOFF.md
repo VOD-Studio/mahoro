@@ -80,7 +80,9 @@
 
 - TLSMirror 指纹出站支持 TLS 1.2 静态 RSA 密钥交换。客户端先验证服务端证书，再用证书公钥加密预主密钥，通过服务端 Finished 验证握手。iOS 14 和 360 7.5 与固定版 Mihomo、独立 Mahoro 和 Front Door 的实机对照共 **21/21**。覆盖两种 AES-GCM、三种 AES-CBC、TLSMirror 配置的显式 nonce、内嵌 HTTP/1.1、无 EMS 握手和 TCP、UDP 转发。Front Door 回退日志为空。三种客户端均在发送 ClientKeyExchange 前拒绝错误的证书指纹。该用例 Go 发出 `bad_certificate`，Rust 发出 `handshake_failure`。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 5246](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4.7.1)
 
-- TLSMirror 指纹出站支持 TLS 1.0 和 TLS 1.1 的 AES-CBC/HMAC-SHA1，覆盖 ECDHE-RSA、ECDHE-ECDSA 和静态 RSA。Android、iOS 14 和 360 7.5 在固定版 Mihomo、独立 Mahoro 和 Front Door 共通过 **42/42**。对照覆盖 AES-128/256、P-256/P-384/P-521 服务端证书、ClientHello、内嵌 HTTP/1.1 和 TCP、UDP 转发。Front Door 回退日志为空。TLS 1.0 使用链式 IV 并对应用数据拆分首字节，TLS 1.1 使用每条记录的显式 IV。旧协议的客户端证书认证及其他旧套件仍待迁移。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 4346](https://www.rfc-editor.org/rfc/rfc4346.html)
+- TLSMirror 指纹出站支持 TLS 1.0 和 TLS 1.1 的 AES-CBC/HMAC-SHA1，覆盖 ECDHE-RSA、ECDHE-ECDSA 和静态 RSA。Android、iOS 14 和 360 7.5 在固定版 Mihomo、独立 Mahoro 和 Front Door 共通过 **42/42**。对照覆盖 AES-128/256、P-256/P-384/P-521 服务端证书、ClientHello、内嵌 HTTP/1.1 和 TCP、UDP 转发。Front Door 回退日志为空。TLS 1.0 使用链式 IV 并对应用数据拆分首字节，TLS 1.1 使用每条记录的显式 IV。其他旧套件仍待对照。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 4346](https://www.rfc-editor.org/rfc/rfc4346.html)
+
+- TLSMirror 指纹出站在 TLS 1.0 和 1.1 上支持 RSA、P-256、P-384 和 P-521 客户端证书。固定版 Mihomo、独立 Mahoro 和 Front Door 共通过 **42/42** 项旧版 mTLS 对照，覆盖 ClientHello、内嵌 HTTP/1.1、TCP/UDP、可选空证书、缺少必需证书及不受信证书的拒绝。P-521 客户端证书在 TLS 1.2 和 1.3 上另通过 **6/6**。原生客户端与原生命名监听的 P-521 用例通过 **4/4**。固定版 Mihomo 在 TLS 1.0 P-521 对照中出现一次连接重置，完整重跑通过。Front Door 回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 4346](https://www.rfc-editor.org/rfc/rfc4346.html#section-7.4.8)
 
 - TLSMirror 指纹出站可以验证 ECDSA/SHA-512 握手签名。TLS 1.2 下根据证书公钥选择 P-256、P-384 或 P-521 验证算法。Go 实机对照在三种证书上强制服务端选用该签名，覆盖 Firefox 120 的握手和 TCP、UDP 转发。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 8422](https://www.rfc-editor.org/rfc/rfc8422.html)
 

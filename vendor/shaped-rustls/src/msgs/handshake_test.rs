@@ -1011,7 +1011,7 @@ fn sample_unknown_server_key_exchange_payload() -> ServerKeyExchangePayload {
 fn sample_certificate_request_payload() -> CertificateRequestPayload {
     CertificateRequestPayload {
         certtypes: vec![ClientCertificateType::RSASign],
-        sigschemes: vec![SignatureScheme::ECDSA_NISTP256_SHA256],
+        sigschemes: Some(vec![SignatureScheme::ECDSA_NISTP256_SHA256]),
         canames: vec![DistinguishedName::from(vec![1, 2, 3])],
     }
 }

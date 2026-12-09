@@ -64,8 +64,9 @@ def check_configs(binary):
     print(f"{binary}: {len(variants)} VMess TLSMirror config cases passed", flush=True)
 
 
-def cover(stack, peer, profile):
-    process = subprocess.Popen([peer, "cover", profile], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def cover(stack, peer, profile, *client_auth):
+    process = subprocess.Popen([peer, "cover", profile, *client_auth],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     stack.callback(process.wait, 5)
     stack.callback(process.stdin.close)
     stack.callback(process.stdout.close)

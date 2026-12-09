@@ -2542,32 +2542,43 @@ impl TlsListElement for DistinguishedName {
 #[derive(Debug)]
 pub(crate) struct CertificateRequestPayload {
     pub(crate) certtypes: Vec<ClientCertificateType>,
-    pub(crate) sigschemes: Vec<SignatureScheme>,
+    pub(crate) sigschemes: Option<Vec<SignatureScheme>>,
     pub(crate) canames: Vec<DistinguishedName>,
 }
 
 impl Codec<'_> for CertificateRequestPayload {
     fn encode(&self, bytes: &mut Vec<u8>) {
         self.certtypes.encode(bytes);
-        self.sigschemes.encode(bytes);
+        if let Some(schemes) = &self.sigschemes {
+            schemes.encode(bytes);
+        }
         self.canames.encode(bytes);
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
-        let certtypes = Vec::read(r)?;
-        let sigschemes = Vec::read(r)?;
-        let canames = Vec::read(r)?;
+        Self::read_version(r, ProtocolVersion::TLSv1_2)
+    }
+}
 
-        if sigschemes.is_empty() {
-            warn!("meaningless CertificateRequest message");
-            Err(InvalidMessage::NoSignatureSchemes)
+impl CertificateRequestPayload {
+    fn read_version(r: &mut Reader<'_>, version: ProtocolVersion) -> Result<Self, InvalidMessage> {
+        let certtypes = Vec::read(r)?;
+        let sigschemes = if matches!(version, ProtocolVersion::TLSv1_0 | ProtocolVersion::TLSv1_1) {
+            None
         } else {
-            Ok(Self {
-                certtypes,
-                sigschemes,
-                canames,
-            })
-        }
+            let sigschemes: Vec<SignatureScheme> = Vec::read(r)?;
+            if sigschemes.is_empty() {
+                warn!("meaningless CertificateRequest message");
+                return Err(InvalidMessage::NoSignatureSchemes);
+            }
+            Some(sigschemes)
+        };
+        let canames = Vec::read(r)?;
+        Ok(Self {
+            certtypes,
+            sigschemes,
+            canames,
+        })
     }
 }
 
@@ -2864,6 +2875,7 @@ pub(crate) enum HandshakePayload<'a> {
     CertificateRequest(CertificateRequestPayload),
     CertificateRequestTls13(CertificateRequestPayloadTls13),
     CertificateVerify(DigitallySignedStruct),
+    CertificateVerifyLegacy(PayloadU16<NonEmpty>),
     ServerHelloDone,
     EndOfEarlyData,
     ClientKeyExchange(Payload<'a>),
@@ -2893,6 +2905,7 @@ impl HandshakePayload<'_> {
             CertificateRequest(x) => x.encode(bytes),
             CertificateRequestTls13(x) => x.encode(bytes),
             CertificateVerify(x) => x.encode(bytes),
+            CertificateVerifyLegacy(x) => x.encode(bytes),
             NewSessionTicket(x) => x.encode(bytes),
             NewSessionTicketTls13(x) => x.encode(bytes),
             EncryptedExtensions(x) => x.encode(bytes),
@@ -2915,7 +2928,7 @@ impl HandshakePayload<'_> {
             CompressedCertificate(_) => HandshakeType::CompressedCertificate,
             ServerKeyExchange(_) => HandshakeType::ServerKeyExchange,
             CertificateRequest(_) | CertificateRequestTls13(_) => HandshakeType::CertificateRequest,
-            CertificateVerify(_) => HandshakeType::CertificateVerify,
+            CertificateVerify(_) | CertificateVerifyLegacy(_) => HandshakeType::CertificateVerify,
             ServerHelloDone => HandshakeType::ServerHelloDone,
             EndOfEarlyData => HandshakeType::EndOfEarlyData,
             ClientKeyExchange(_) => HandshakeType::ClientKeyExchange,
@@ -2952,6 +2965,7 @@ impl HandshakePayload<'_> {
             CertificateRequest(x) => CertificateRequest(x),
             CertificateRequestTls13(x) => CertificateRequestTls13(x),
             CertificateVerify(x) => CertificateVerify(x),
+            CertificateVerifyLegacy(x) => CertificateVerifyLegacy(x),
             ServerHelloDone => ServerHelloDone,
             EndOfEarlyData => EndOfEarlyData,
             ClientKeyExchange(x) => ClientKeyExchange(x.into_owned()),
@@ -3032,12 +3046,17 @@ impl<'a> HandshakeMessagePayload<'a> {
                 HandshakePayload::CertificateRequestTls13(p)
             }
             HandshakeType::CertificateRequest => {
-                let p = CertificateRequestPayload::read(&mut sub)?;
+                let p = CertificateRequestPayload::read_version(&mut sub, vers)?;
                 HandshakePayload::CertificateRequest(p)
             }
             HandshakeType::CompressedCertificate => HandshakePayload::CompressedCertificate(
                 CompressedCertificatePayload::read(&mut sub)?,
             ),
+            HandshakeType::CertificateVerify
+                if matches!(vers, ProtocolVersion::TLSv1_0 | ProtocolVersion::TLSv1_1) =>
+            {
+                HandshakePayload::CertificateVerifyLegacy(PayloadU16::read(&mut sub)?)
+            }
             HandshakeType::CertificateVerify => {
                 HandshakePayload::CertificateVerify(DigitallySignedStruct::read(&mut sub)?)
             }
