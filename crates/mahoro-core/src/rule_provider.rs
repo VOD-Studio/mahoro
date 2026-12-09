@@ -250,15 +250,24 @@ impl RuleProvider {
         }
     }
 
-    pub(crate) fn refresh_schedule(&self) -> Option<(Duration, Duration)> {
-        let Source::Http(http) = &self.source else {
-            return None;
-        };
+    pub(crate) fn initial_refresh_delay(&self) -> Option<Duration> {
+        let http = self.http_resource()?;
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        http.refresh_schedule(state.hash.map(|_| state.updated_at))
+        http.initial_refresh_delay(state.hash.map(|_| state.updated_at))
+    }
+
+    pub(crate) fn next_refresh_delay(&self) -> Option<Duration> {
+        self.http_resource()?.next_refresh_delay()
+    }
+
+    fn http_resource(&self) -> Option<&HttpResource> {
+        match &self.source {
+            Source::Http(http) => Some(http),
+            _ => None,
+        }
     }
 
     fn mark_updated(&self) {

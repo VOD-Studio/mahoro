@@ -605,11 +605,12 @@ impl Tunnel {
             if let Some(interval) = provider.health_interval() {
                 self.schedule_proxy_health_check(provider, interval);
             }
-            if let Some(schedule) = provider.refresh_schedule() {
+            if let Some(delay) = provider.initial_refresh_delay() {
                 self.schedule_provider_refresh(
                     provider,
-                    schedule,
+                    delay,
                     format!("proxy provider {name}"),
+                    ProxyProvider::next_refresh_delay,
                     |tunnel, provider| Box::pin(tunnel.refresh_proxy_provider(provider)),
                 );
             }
@@ -664,11 +665,12 @@ impl Tunnel {
         }
 
         for (name, provider) in &self.rule_providers {
-            if let Some(schedule) = provider.refresh_schedule() {
+            if let Some(delay) = provider.initial_refresh_delay() {
                 self.schedule_provider_refresh(
                     provider,
-                    schedule,
+                    delay,
                     format!("rule provider {name}"),
+                    RuleProvider::next_refresh_delay,
                     |tunnel, provider| Box::pin(tunnel.refresh_rule_provider(provider)),
                 );
             }
@@ -717,8 +719,9 @@ impl Tunnel {
     fn schedule_provider_refresh<P: Send + Sync + 'static>(
         self: &Arc<Self>,
         provider: &Arc<P>,
-        (interval, mut delay): (Duration, Duration),
+        mut delay: Duration,
         label: String,
+        next_refresh_delay: fn(&P) -> Option<Duration>,
         update: impl for<'a> Fn(&'a Tunnel, &'a P) -> BoxFuture<'a, Result<(), String>> + Send + 'static,
     ) {
         let tunnel = Arc::downgrade(self);
@@ -727,25 +730,19 @@ impl Tunnel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spawn(async move {
-                let min_backoff = interval.min(Duration::from_secs(10));
-                let mut backoff = min_backoff;
                 loop {
                     tokio::time::sleep(delay).await;
                     let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
                     else {
                         break;
                     };
-                    match update(&tunnel, &provider).await {
-                        Ok(()) => {
-                            delay = interval;
-                            backoff = min_backoff;
-                        }
-                        Err(error) => {
-                            eprintln!("update {label}: {error}");
-                            delay = backoff;
-                            backoff = backoff.saturating_mul(2).min(interval);
-                        }
+                    if let Err(error) = update(&tunnel, &provider).await {
+                        eprintln!("update {label}: {error}");
                     }
+                    let Some(next) = next_refresh_delay(&provider) else {
+                        break;
+                    };
+                    delay = next;
                 }
             });
     }

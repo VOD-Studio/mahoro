@@ -270,6 +270,7 @@
 ## 代理 provider
 
 - `proxy-providers` 接入 inline、文件和 HTTP/HTTPS YAML 订阅，支持名称与类型筛选、基础 override、age 解密、文件热加载、HTTP 验证器、订阅用量缓存和定时刷新。刷新失败时保留最后一次成功加载的节点。文件与 HTTP 更新后的代理组选路会读取新一代节点。
+- HTTP 代理与规则 provider 共享手动和定时刷新的失败计数。启动下载失败且没有可用缓存时立即重试，后续按指数退避，成功后恢复配置的间隔。实机用例核对 23 秒刷新配置下的 20 秒首次退避、手动失败的计数继承、缓存保留和恢复后的 23 秒间隔。[Provider 刷新退避实机对照](app-cases/provider-retry-parity.py)
 - 控制面接通 `/providers/proxies` 的列表、详情、更新和健康检查，以及 provider 内节点查询和单节点探测。代理组的 `use:` 和 `include-all-providers` 接入实际拨号，连接快照记录所用 provider。
 - 自动健康检查支持 `enable`、`interval`、`lazy`、`timeout` 和 `expected-status`。代理组可为 `use:` 注册探测 URL。URLTest、Fallback 和 LoadBalance 根据对应 URL 的健康结果选择节点。
 - LoadBalance 支持一致性哈希、轮询和粘性会话。两种哈希策略支持 `hash-key: in-user`，匿名请求仍按地址选路。一致性哈希使用与参考实现相同的公共后缀数据。粘性会话最多保存 1,000 项并在写入 10 分钟后过期。没有健康节点时回退到首节点。[实机对照](app-cases/load-balance-parity.py) 覆盖域名与用户亲和性、健康状态变化和配置错误，Front Door 回退日志为空。

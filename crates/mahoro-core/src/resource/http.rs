@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,6 +13,7 @@ use hyper::body::Bytes;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use mahoro_common::backoff::Backoff;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_outbound::adapter::BoxedStream;
@@ -54,6 +56,7 @@ pub(crate) struct HttpResource {
     source_url: String,
     pub(crate) file: ResourceFile,
     interval: Duration,
+    refresh_attempts: AtomicU32,
 }
 
 struct HttpRequest {
@@ -108,6 +111,7 @@ impl HttpResource {
             source_url: source_url.to_owned(),
             file,
             interval: Duration::ZERO,
+            refresh_attempts: AtomicU32::new(0),
         })
     }
 
@@ -182,24 +186,35 @@ impl HttpResource {
             source_url,
             file: ResourceFile::new(home, &path)?,
             interval: Duration::from_secs(u64::try_from(interval).unwrap_or(0)),
+            refresh_attempts: AtomicU32::new(0),
         })
     }
 
-    pub(crate) fn refresh_schedule(
+    pub(crate) fn initial_refresh_delay(
         &self,
         updated_at: Option<DateTime<FixedOffset>>,
-    ) -> Option<(Duration, Duration)> {
-        if self.interval.is_zero() {
-            return None;
-        }
-        let delay = updated_at.map_or(self.interval.min(Duration::from_secs(10)), |updated_at| {
+    ) -> Option<Duration> {
+        let delay = self.next_refresh_delay()?;
+        let remaining = updated_at.map_or(Duration::ZERO, |updated_at| {
             let elapsed = Local::now()
                 .signed_duration_since(updated_at)
                 .to_std()
                 .unwrap_or_default();
             self.interval.saturating_sub(elapsed)
         });
-        Some((self.interval, delay))
+        Some(remaining.min(delay))
+    }
+
+    pub(crate) fn next_refresh_delay(&self) -> Option<Duration> {
+        if self.interval.is_zero() {
+            return None;
+        }
+        let attempts = self.refresh_attempts.load(Ordering::Relaxed);
+        if attempts == 0 {
+            return Some(self.interval);
+        }
+        let min = self.interval.min(Duration::from_secs(10));
+        Some(Backoff::new(min, self.interval, false).for_attempt(attempts))
     }
 
     pub(crate) async fn refresh<T: Send + 'static>(
@@ -210,9 +225,19 @@ impl HttpResource {
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
     ) -> Result<Option<(T, [u8; 32])>, String> {
-        self.refresh_file(tunnel, settings, hash, parse, on_response)
-            .await
-            .map_err(RefreshError::message)
+        let result = self
+            .refresh_file(tunnel, settings, hash, parse, on_response)
+            .await;
+        // A parsed or unchanged resource resets backoff even if saving the file fails.
+        match result {
+            Err(RefreshError::Download(_) | RefreshError::Invalid(_)) => {
+                self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) | Err(RefreshError::Save(_)) => {
+                self.refresh_attempts.store(0, Ordering::Relaxed);
+            }
+        }
+        result.map_err(RefreshError::message)
     }
 
     pub(crate) async fn update_geodata(

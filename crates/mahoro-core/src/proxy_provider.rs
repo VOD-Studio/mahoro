@@ -346,12 +346,21 @@ impl ProxyProvider {
         Ok(())
     }
 
-    pub(crate) fn refresh_schedule(&self) -> Option<(Duration, Duration)> {
-        let Source::Http { resource, .. } = &self.source else {
-            return None;
-        };
+    pub(crate) fn initial_refresh_delay(&self) -> Option<Duration> {
+        let resource = self.http_resource()?;
         let state = self.snapshot();
-        resource.refresh_schedule(state.hash.map(|_| state.updated_at))
+        resource.initial_refresh_delay(state.hash.map(|_| state.updated_at))
+    }
+
+    pub(crate) fn next_refresh_delay(&self) -> Option<Duration> {
+        self.http_resource()?.next_refresh_delay()
+    }
+
+    fn http_resource(&self) -> Option<&HttpResource> {
+        match &self.source {
+            Source::Http { resource, .. } => Some(resource),
+            _ => None,
+        }
     }
 
     async fn fetch(
