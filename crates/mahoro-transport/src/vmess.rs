@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::socks5::SocksAddr;
-use crate::{packetaddr, shadowsocks::md5_rfc1321};
+use crate::{fnv1a_32, packetaddr, shadowsocks::md5_rfc1321};
 
 pub use server::VmessServer;
 pub type VmessAeadServer = VmessServer;
@@ -1383,15 +1383,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
             }
         }
     }
-}
-
-fn fnv1a_32(data: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for &b in data {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {

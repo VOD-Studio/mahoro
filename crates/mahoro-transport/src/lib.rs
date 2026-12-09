@@ -4,6 +4,7 @@ pub mod grpc;
 pub mod h2stream;
 pub mod http1stream;
 mod http_path;
+pub mod mkcp;
 pub mod packet_stream;
 pub mod packetaddr;
 mod replay;
@@ -25,6 +26,15 @@ pub mod vless;
 pub mod vmess;
 pub mod ws;
 pub mod xudp;
+
+fn fnv1a_32(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in data {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
 
 /// Returns enabled transport compile-time feature tags (aligned with mihomo build tags).
 #[must_use]
