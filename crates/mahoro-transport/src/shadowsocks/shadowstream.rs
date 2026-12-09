@@ -95,6 +95,10 @@ impl LegacyCipher {
         LegacyStream::new(io, self.clone())
     }
 
+    pub(crate) fn key(&self) -> &[u8] {
+        &self.key
+    }
+
     /// Writes the encrypted Shadowsocks destination and returns the connected stream.
     pub async fn connect<IO: AsyncWrite + Unpin>(
         &self,
@@ -246,6 +250,15 @@ impl<IO> LegacyStream<IO> {
             sent: 0,
         }
     }
+
+    // SSR authenticates the same IV queued for the first encrypted write.
+    pub(crate) fn prepare_write_iv(&mut self) -> &[u8] {
+        debug_assert!(self.writer.is_none() && self.pending.is_empty());
+        self.pending.resize(self.cipher.iv_len(), 0);
+        rand::rng().fill(self.pending.as_mut_slice());
+        self.writer = Some(self.cipher.transform(&self.pending, true));
+        &self.pending
+    }
 }
 
 impl<IO: AsyncRead + Unpin> AsyncRead for LegacyStream<IO> {
@@ -314,9 +327,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyStream<IO> {
             return Poll::Ready(Ok(0));
         }
         if stream.writer.is_none() {
-            stream.pending.resize(stream.cipher.iv_len(), 0);
-            rand::rng().fill(stream.pending.as_mut_slice());
-            stream.writer = Some(stream.cipher.transform(&stream.pending, true));
+            stream.prepare_write_iv();
         }
         let offset = stream.pending.len();
         let len = input.len().min(WRITE_CHUNK_LEN);

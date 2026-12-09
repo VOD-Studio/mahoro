@@ -120,8 +120,7 @@ rules: ["MATCH,Choose"]
                 source = socks["exchange"](udp, client_mixed, first, b"packet")
                 assert socks["exchange"](udp, client_mixed, second, b"") == source
                 assert socks["exchange"](udp, client_mixed, ipv6, b"ipv6") == source
-                entry = session(ctl, name, "udp", "", "Relay", "", inbound_port=port)
-                assert (entry["upload"], entry["download"]) == (10, 16), entry
+                session(ctl, name, "udp", "", "Relay", "", inbound_port=port, counters=(10, 16))
                 client.shutdown(socket.SHUT_WR)
                 assert not client.recv(1)
             print(f"{relay_binary} via {client_binary}: {listener_cipher} / {method} TCP and UDP passed",

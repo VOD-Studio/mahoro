@@ -229,6 +229,7 @@
 
 ## Shadowsocks
 
+- ShadowsocksR 出站支持 `protocol: auth_sha1_v4` 与 `obfs: plain`。首包使用连接的写入 IV、流加密密钥和 NTP 时间认证，后续 TCP 帧校验 CRC32 和 Adler-32。UDP 沿用流加密的数据报格式。固定版 Mihomo、独立 Mahoro 和 Front Door 分别通过 **4/4** 组实机对照，覆盖 AES-CFB、AES-CTR、ChaCha20-IETF 和 `none`，并核对首包认证、连接编号、服务端先发及分片、跨帧回显、半关闭和空 UDP 数据报。Front Door 回退日志为空。[实机对照](app-cases/ssr-auth-sha1-v4-parity.py) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/protocol/auth_sha1_v4.go)
 - `type: ssr` 出站支持 `protocol: origin`、`obfs: plain`、十种传统流加密，以及 `none` 和 `dummy`。独立 Mahoro 和 Front Door 分别与固定版 Mihomo 的 Shadowsocks 中继互通，SSR 出站与中继交叉对照 **48/48**，参考基线 **12/12**。用例覆盖控制面 `ShadowsocksR` 类型、TCP 半关闭、IPv4/IPv6 UDP、空数据报、SOCKS5 `dialer-proxy`、错误配置和凭据热重载。Front Door 回退日志为空。其余 SSR 协议和混淆模式待迁移。[实机对照](app-cases/shadowsocks-stream-parity.py) · [Mihomo 配置](https://wiki.metacubex.one/en/config/proxies/ssr/)
 - 命名入站支持十种传统 AEAD 加密方法及显式配置的 `none`。参考 mihomo 客户端对照验证了 TCP、原生 UDP、UDP-over-TCP、多用户选路、错误密码、跨端口 UDP 回包、连接统计与凭据热重载。省略 `udp` 时默认启用。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[命名入站实机对照](app-cases/shadowsocks-inbound-parity.py)
 - 传统流加密的十种方法已接入 Shadowsocks 命名入站和出站，与 Trojan-SS 共用字节流实现。双向实机对照各 **10/10**，覆盖 AES-CTR、AES-CFB、RC4-MD5 和三种 ChaCha20 方法、TCP 半关闭、IPv6 UDP、空数据报与配置重载。内嵌监听的 UDP 回包从最近收到数据的监听端口发送，使用同一客户端源地址的会话复用出站。Trojan-SS 的 `XChaCha8` 名称仍按内嵌 Go 注册表使用 20 轮算法。[传统流加密双向实机对照](app-cases/shadowsocks-stream-parity.py) · [Trojan-SS 回归](app-cases/trojan-ss-parity.py)
@@ -419,7 +420,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**185/185**，另有 6 项标记为 ignored。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**186/186**，另有 6 项标记为 ignored。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - 控制面实机对照 **123/123**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。[控制面实机对照](app-cases/controller-parity.py)
 - `/dns/query` 的 `SVCB` 和 `HTTPS` 响应与固定版 Mihomo 对照 **6/6**。AliasMode 保留目标名的 ASCII 标签，ServiceMode 核对 ALPN、端口、地址提示、ECH、`dohpath`、`ohttp` 和私用参数。包含非 UTF-8 字节的 ALPN 在三个响应区段中原样转义。UDP 和 TCP DNS 监听器逐字节转发 ALPN，连续通过 UDP、TCP 和 REST 查询每种记录只触发一次上游请求。Hickory Proto 0.26.4 回移上游的字节存储改动，依赖库测试通过 **234/234**。[RFC 9460 §7.1](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1) · [依赖来源](../vendor/hickory-proto/MAHORO.md) · [DNS 转发实机对照](app-cases/dns-upstream-types-parity.py)

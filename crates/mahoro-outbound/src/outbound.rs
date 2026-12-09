@@ -42,6 +42,7 @@ use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
     encode_udp_packet,
 };
+use mahoro_transport::ssr::AuthSha1V4;
 use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
 };
@@ -1325,6 +1326,7 @@ pub struct ShadowsocksAdapter {
     udp: bool,
     udp_transport: ShadowsocksUdpTransport,
     plugin: Option<ShadowsocksPlugin>,
+    ssr_auth: Option<AuthSha1V4>,
     delays: DelayStore,
 }
 
@@ -1513,7 +1515,7 @@ impl ShadowsocksAdapter {
         };
         let cipher = if matches!(method.as_str(), "none" | "dummy") {
             ShadowsocksCipher::Plain
-        } else if let Some(cipher) = LegacyCipher::parse(&method, password) {
+        } else if let Some(cipher) = LegacyCipher::parse(&method, password.as_ref()) {
             ShadowsocksCipher::Stream(cipher)
         } else if method.eq_ignore_ascii_case("dummy")
             || SsCipherKind::parse_embedded_aead(&method).is_some()
@@ -1533,20 +1535,24 @@ impl ShadowsocksAdapter {
                 address()
             ));
         }
-        if protocol != "origin" {
-            return Err(format!(
-                "ssr {} initialize protocol error: protocol {protocol} not supported",
-                address()
-            ));
-        }
-        Ok(Self::with_cipher(
-            name,
-            server,
-            port,
-            ProxyType::ShadowsocksR,
-            cipher,
-            udp,
-        ))
+        let legacy = match &cipher {
+            ShadowsocksCipher::Stream(cipher) => Some(cipher),
+            _ => None,
+        };
+        let ssr_auth = match protocol.as_str() {
+            "origin" => None,
+            "auth_sha1_v4" => Some(AuthSha1V4::new(legacy, password.as_ref())),
+            _ => {
+                return Err(format!(
+                    "ssr {} initialize protocol error: protocol {protocol} not supported",
+                    address()
+                ));
+            }
+        };
+        let mut adapter =
+            Self::with_cipher(name, server, port, ProxyType::ShadowsocksR, cipher, udp);
+        adapter.ssr_auth = ssr_auth;
+        Ok(adapter)
     }
 
     fn with_cipher(
@@ -1566,6 +1572,7 @@ impl ShadowsocksAdapter {
             udp,
             udp_transport: ShadowsocksUdpTransport::Datagram,
             plugin: None,
+            ssr_auth: None,
             delays: DelayStore::new(),
         }
     }
@@ -1613,11 +1620,21 @@ impl ShadowsocksAdapter {
                 key,
                 identities,
             } => Box::new(SsStream::connect(stream, *kind, key.clone(), identities, target).await?),
-            ShadowsocksCipher::Stream(cipher) => Box::new(cipher.connect(stream, target).await?),
+            ShadowsocksCipher::Stream(cipher) => {
+                if let Some(auth) = &self.ssr_auth {
+                    Box::new(auth.connect_encrypted(stream, cipher, target).await?)
+                } else {
+                    Box::new(cipher.connect(stream, target).await?)
+                }
+            }
             ShadowsocksCipher::Plain => {
-                stream.write_all(&target.to_bytes()?).await?;
-                stream.flush().await?;
-                stream
+                if let Some(auth) = &self.ssr_auth {
+                    Box::new(auth.connect_plain(stream, target).await?)
+                } else {
+                    stream.write_all(&target.to_bytes()?).await?;
+                    stream.flush().await?;
+                    stream
+                }
             }
         };
         Ok(with_remote_ip(stream, peer))

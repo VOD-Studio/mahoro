@@ -42,7 +42,7 @@ def select(ctl, name):
     assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
 
 
-def session(ctl, name, network, user, chain, rule, *, inbound_port=None, **extra):
+def session(ctl, name, network, user, chain, rule, *, inbound_port=None, counters=None, **extra):
     for _ in range(100):
         status, _, snapshot = request(ctl, "GET", "/connections")
         assert status == 200, snapshot
@@ -53,6 +53,8 @@ def session(ctl, name, network, user, chain, rule, *, inbound_port=None, **extra
                 assert meta["type"] == "ShadowSocks", meta
                 assert all(meta[key] == value for key, value in extra.items()), meta
                 assert (conn["chains"], conn["rule"]) == ([chain], rule), conn
+                if counters is not None and (conn["upload"], conn["download"]) != counters:
+                    continue
                 return conn
         time.sleep(0.01)
     raise AssertionError((name, network, user, snapshot))
