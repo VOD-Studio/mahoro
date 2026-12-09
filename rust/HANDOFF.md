@@ -98,6 +98,8 @@
 
 - VMess TLSMirror 的 `client-fingerprint: 360` 对应固定版 Mihomo 的 360 7.5。ClientHello 保留参考版的套件、签名算法、NPN、旧 Channel ID 和 SPDY/HTTP 1.1 ALPN 列表。独立 Mahoro 和 Front Door 与参考 Mihomo 完成四种 TLS 1.2 ECDHE AES-CBC/HMAC-SHA1 套件的抓包及转发对照，另强制 P-256、P-384、P-521 分别验证。实机覆盖内嵌 HTTP/1.1、TCP 和 UDP，Front Door 回退日志为空。该预设配置 ECH 时在发送 ClientHello 前拒绝。仅提供静态 RSA、RC4、3DES 或其他 CBC MAC 的服务端仍待适配。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
+- VMess TLSMirror 的 `client-fingerprint: chrome_psk_shuffle` 对应固定版 Mihomo 的 Chrome 106 Shuffle。实机抓包核对 GREASE 位置、扩展乱序、BoringSSL 填充、旧编号的 ALPS 与 Brotli 证书压缩通告。固定版 Mihomo、独立 Mahoro 和 Front Door 在 TLS 1.2 AES-GCM 与 CBC、TLS 1.3 X25519 与 P-384 重试下完成 TCP、UDP 转发，共 **12/12**。内嵌 HTTP/1.1、HTTP/2 和 HTTP/2 后台下载用例 **9/9** 通过，Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [内嵌流量实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
+
 - TLSMirror 支持服务端参与的 TLS 1.3 ALPS 协商。服务端在 EncryptedExtensions 中回送 ALPS 时，Mahoro 检查 ALPN 是否在通告列表内，并在客户端 Finished 前以同一编号提交空设置，与固定版 Mihomo 一致。AWS-LC 服务端实测覆盖 Chrome 120 与 QQ 11.1 的 `0x4469` 和 Chrome 133 的 `0x44cd`，固定版 Go、独立 Mahoro 和 Front Door 均完成 ALPS 握手及 TCP、UDP 转发，回退日志为空。[ALPS 实机对照](app-cases/vmess-tlsmirror-alps-parity.py) · [TLS ALPS 草案](https://vasilvv.github.io/tls-alps/draft-vvv-tls-alps.html)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
@@ -417,6 +419,7 @@ python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --inbound --front-door
 python3 rust/app-cases/vmess-tlsmirror-enrollment-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome_psk_shuffle --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --client-fingerprint 360 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --client-fingerprint random --front-door rust/app/target/debug/mihomo

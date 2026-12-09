@@ -20,8 +20,11 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
-FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox", "safari", "ios", "edge", "qq", "360")
-CHROME_FINGERPRINTS = ("chrome", "chrome120")
+FINGERPRINTS = (
+    "safari16", "chrome120", "firefox120", "android", "chrome", "firefox",
+    "safari", "ios", "edge", "qq", "360", "chrome_psk_shuffle",
+)
+CHROME_FINGERPRINTS = ("chrome", "chrome120", "chrome_psk_shuffle")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
 CBC_COVERS = (
     "tls12-cbc-ecdsa128", "tls12-cbc-ecdsa256", "tls12-cbc-rsa128", "tls12-cbc-rsa256",
@@ -293,6 +296,7 @@ def main():
                 "edge": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "qq": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "360": ("tls12-cbc-ecdsa128-p256", "tls12-cbc-ecdsa128-p384", "tls12-cbc-ecdsa128-p521"),
+                "chrome_psk_shuffle": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
                 "firefox120": ("tls12", "ca", "p256"),
             }.get(fingerprint, ("tls12", "ca"))
             if args.tls12_cbc:
