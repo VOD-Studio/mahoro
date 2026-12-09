@@ -2,6 +2,7 @@
 
 mod aes;
 mod chain;
+pub mod http_obfs;
 
 use std::fmt;
 use std::io;

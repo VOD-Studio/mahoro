@@ -42,6 +42,7 @@ use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
     encode_udp_packet,
 };
+use mahoro_transport::ssr::http_obfs::{HttpMode as SsrHttpMode, HttpObfs as SsrHttpObfs};
 use mahoro_transport::ssr::{AuthProtocol, SsrAuth};
 use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
@@ -1334,6 +1335,7 @@ pub struct ShadowsocksAdapter {
 enum ShadowsocksPlugin {
     V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
     SimpleObfs(SimpleObfsOptions),
+    SsrHttp(Arc<SsrHttpObfs>),
     Jls(JlsTransport),
     Tls(Box<TlsPlugin>),
 }
@@ -1529,15 +1531,33 @@ impl ShadowsocksAdapter {
                 address()
             ));
         };
-        if obfs != "plain" {
+        let legacy = match &cipher {
+            ShadowsocksCipher::Stream(cipher) => Some(cipher),
+            _ => None,
+        };
+        let parameter = |key| match fields.get(key) {
+            Some(DynValue::ByteString(bytes)) => Ok(std::borrow::Cow::Borrowed(bytes.as_slice())),
+            _ => fields
+                .get_string_opt(key)
+                .map(|value| std::borrow::Cow::Owned(value.unwrap_or_default().into_bytes()))
+                .map_err(|error| error.to_string()),
+        };
+        let plugin = if let Some(mode) = SsrHttpMode::parse(&obfs) {
+            let param = parameter("obfs-param")?;
+            Some(ShadowsocksPlugin::SsrHttp(Arc::new(SsrHttpObfs::new(
+                mode,
+                &server,
+                port,
+                param.as_ref(),
+                legacy,
+            ))))
+        } else if obfs == "plain" {
+            None
+        } else {
             return Err(format!(
                 "ssr {} initialize obfs error: Obfs {obfs} not supported",
                 address()
             ));
-        }
-        let legacy = match &cipher {
-            ShadowsocksCipher::Stream(cipher) => Some(cipher),
-            _ => None,
         };
         let protocol = match protocol.as_str() {
             "origin" => None,
@@ -1554,16 +1574,7 @@ impl ShadowsocksAdapter {
             }
         };
         let auth = if let Some(protocol) = protocol {
-            let param = match fields.get("protocol-param") {
-                Some(DynValue::ByteString(bytes)) => std::borrow::Cow::Borrowed(bytes.as_slice()),
-                _ => std::borrow::Cow::Owned(
-                    fields
-                        .get_string_opt("protocol-param")
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or_default()
-                        .into_bytes(),
-                ),
-            };
+            let param = parameter("protocol-param")?;
             Some(Arc::new(SsrAuth::new(
                 protocol,
                 legacy,
@@ -1575,6 +1586,7 @@ impl ShadowsocksAdapter {
         };
         let mut adapter =
             Self::with_cipher(name, server, port, ProxyType::ShadowsocksR, cipher, udp);
+        adapter.plugin = plugin;
         adapter.ssr_auth = auth;
         Ok(adapter)
     }
@@ -1635,6 +1647,7 @@ impl ShadowsocksAdapter {
         let mut stream: BoxedStream = match &self.plugin {
             Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
             Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
+            Some(ShadowsocksPlugin::SsrHttp(obfs)) => Box::new(obfs.wrap(stream)),
             Some(ShadowsocksPlugin::Jls(jls)) => jls.connect(stream, ctx).await?.0,
             _ => stream,
         };

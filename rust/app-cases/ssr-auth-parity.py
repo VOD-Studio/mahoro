@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise SSR authentication against a local peer built from pinned mihomo."""
+"""Exercise SSR authentication and HTTP covers against a local peer built from pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -26,13 +26,20 @@ PROTOCOLS = ("auth_sha1_v4", "auth_aes128_md5", "auth_aes128_sha1", "auth_chain_
 PARAMS = ("4294967295:a user secret whose length exceeds a stream key:ignored", "", "invalid:user", "7:")
 PAYLOAD = bytes(range(256)) * 139
 CHAIN_FRAME_SIZES = (1, 400, 401, 900, 901, 1300, 1301, 1439, 1440, 1441, 2800, 2801)
+HTTP_CASES = (
+    ("none", "origin", "", ""),
+    ("aes-256-ctr", "origin", "", "cover.test"),
+    ("aes-128-cfb", "auth_chain_b", PARAMS[0], ""),
+    ("none", "auth_sha1_v4", "", "cover.test,alternate.test#X-Test: first\\nX-Second: next\nX-Third: last"),
+    ("chacha20-ietf", "auth_aes128_md5", PARAMS[2], "cover.test#"),
+)
 
 
-def verify(binary, peer, method, protocol, param, directory):
+def verify(binary, peer, method, protocol, param, directory, cover="", cover_param=""):
     ctl, mixed = free_ports(2)
     server_method = "dummy" if method == "none" else method
     with subprocess.Popen(
-        [peer, server_method, PASSWORD, f"{LOOPBACK}:{TARGET}", protocol, param],
+        [peer, server_method, PASSWORD, f"{LOOPBACK}:{TARGET}", protocol, param, cover, cover_param],
         stdout=subprocess.PIPE, text=True,
     ) as server:
         try:
@@ -40,7 +47,7 @@ def verify(binary, peer, method, protocol, param, directory):
             node = {
                 "name": "SSR", "type": "ssr", "server": LOOPBACK, "port": port,
                 "cipher": method, "password": PASSWORD, "protocol": protocol, "protocol-param": param,
-                "obfs": "plain", "udp": True,
+                "obfs": cover or "plain", "obfs-param": cover_param, "udp": True,
             }
             config = {"mixed-port": mixed, "log-level": "warning",
                       "proxies": [node], "rules": ["MATCH,SSR"]}
@@ -50,9 +57,10 @@ def verify(binary, peer, method, protocol, param, directory):
                 ids = []
                 for _ in range(2):
                     stream = stack.enter_context(proxy_client(mixed, TARGET, "socks5"))
-                    stamp, client_id, sequence = struct.unpack("<I4sI", socks["read"](stream, 12))
-                    assert abs(time.time() - stamp) < 10, stamp
-                    ids.append((client_id, sequence))
+                    if protocol != "origin":
+                        stamp, client_id, sequence = struct.unpack("<I4sI", socks["read"](stream, 12))
+                        assert abs(time.time() - stamp) < 10, stamp
+                        ids.append((client_id, sequence))
                     if protocol.startswith("auth_chain"):
                         for size in CHAIN_FRAME_SIZES:
                             stream.sendall(PAYLOAD[:size])
@@ -61,7 +69,8 @@ def verify(binary, peer, method, protocol, param, directory):
                     assert socks["read"](stream, len(PAYLOAD)) == PAYLOAD
                     stream.shutdown(socket.SHUT_WR)
                     assert stream.recv(1) == b""
-                assert ids[0][0] == ids[1][0] and ids[0][1] + 1 == ids[1][1], ids
+                if ids:
+                    assert ids[0][0] == ids[1][0] and ids[0][1] + 1 == ids[1][1], ids
 
                 udp = socks["start_client"](stack)
                 address = socks["target"](LOOPBACK, TARGET)
@@ -80,16 +89,23 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=PROTOCOLS)
+    parser.add_argument("--http", action="store_true", help="check SSR HTTP cover against the peer")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-ssr-auth-") as directory:
         peer = str(Path(directory, "peer"))
         subprocess.run(
             ["go", "build", "-mod=readonly", "-o", peer, CASES / "fixtures/ssr-auth-peer.go",
-             CASES / "fixtures/ssr-chain-peer.go"],
+             CASES / "fixtures/ssr-chain-peer.go", CASES / "fixtures/ssr-http-peer.go"],
             cwd=CASES.parents[1] / "reference/mihomo", check=True,
         )
         binaries = [binary for binary in (args.original, args.build, args.front_door) if binary]
         for binary in binaries:
+            if args.http:
+                for cover in ("http_simple", "http_post"):
+                    for method, protocol, param, cover_param in HTTP_CASES:
+                        verify(binary, peer, method, protocol, param, directory, cover, cover_param)
+                    print(f"{binary}: SSR {cover} {len(HTTP_CASES)}/{len(HTTP_CASES)}")
+                continue
             for protocol in (args.protocol,) if args.protocol else PROTOCOLS:
                 params = PARAMS if protocol != "auth_sha1_v4" else ("",) * len(METHODS)
                 for method, param in zip(METHODS, params, strict=True):

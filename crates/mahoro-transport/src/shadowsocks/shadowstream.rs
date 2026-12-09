@@ -168,7 +168,7 @@ impl LegacyCipher {
         Ok(body)
     }
 
-    fn iv_len(&self) -> usize {
+    pub(crate) fn iv_len(&self) -> usize {
         match self.kind {
             Kind::AesCtr(_) | Kind::AesCfb(_) | Kind::Rc4Md5 => 16,
             Kind::ChaCha20Legacy => 8,

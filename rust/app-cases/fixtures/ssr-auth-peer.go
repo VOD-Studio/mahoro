@@ -146,6 +146,17 @@ func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, 
 			return err
 		}
 	}
+	if name == "origin" {
+		data := make([]byte, len(target))
+		if _, err := io.ReadFull(encrypted, data); err != nil {
+			return err
+		}
+		if !bytes.Equal(data, target) {
+			return fmt.Errorf("unexpected origin destination")
+		}
+		_, err := io.Copy(encrypted, encrypted)
+		return err
+	}
 	if chain != nil {
 		return chain.echo(encrypted, iv, target)
 	}
@@ -231,6 +242,14 @@ func main() {
 	name, param := os.Args[4], os.Args[5]
 	auth := newAESAuth(name, param, key)
 	chain := newChainAuth(name, param, key)
+	var coverMode, coverParam string
+	if len(os.Args) > 6 {
+		coverMode, coverParam = os.Args[6], os.Args[7]
+	}
+	ivSize := 0
+	if stream, ok := cipher.(*core.StreamCipher); ok {
+		ivSize = stream.IVSize()
+	}
 	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
@@ -247,6 +266,16 @@ func main() {
 			log.Fatal(err)
 		}
 		go func() {
+			if coverMode != "" {
+				conn.SetDeadline(time.Now().Add(12 * time.Second))
+				covered, err := acceptHTTPCover(conn, coverMode, coverParam, name, ivSize, len(target))
+				if err != nil {
+					log.Println(err)
+					conn.Close()
+					return
+				}
+				conn = covered
+			}
 			if err := echo(conn, cipher, name, param, auth, chain, key, target); err != nil {
 				log.Println(err)
 			}
