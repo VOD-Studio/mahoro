@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare VMess TLSMirror outbounds against named listeners in pinned mihomo."""
+"""Compare VMess TLSMirror clients and named listeners against pinned mihomo."""
 
 import argparse
 import base64
@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -23,6 +24,7 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, request, flows, inspect = (
 )
 mux, udp = vmess["mux"], vmess["udp"]
 KEY = base64.b64encode(bytes(range(32))).decode()
+REPLACEMENT_KEY = base64.b64encode(bytes(reversed(range(32)))).decode()
 KCP = {"tti": 20, "seed": "mahoro-tlsmirror-outbound", "header": "dtls"}
 
 
@@ -134,20 +136,74 @@ def select(ctl, name):
     assert request(ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
 
 
-def exercise(client, original, covers, tcp, target):
-    ctl, mixed, remote_ctl, remote_mixed, hop_ctl, hop_mixed, *ports = free_ports(13)
+def tls_echo(stack, listener, version):
+    raw = stack.enter_context(socket.create_connection((LOOPBACK, listener["port"]), timeout=5))
+    context = ssl._create_unverified_context()
+    context.minimum_version = context.maximum_version = version
+    conn = stack.enter_context(context.wrap_socket(raw, server_hostname="localhost"))
+    assert conn.version() == ("TLSv1.2" if version == ssl.TLSVersion.TLSv1_2 else "TLSv1.3")
+    message = b"ordinary TLS reaches its upstream"
+    conn.sendall(message)
+    assert mux["read"](conn, len(message)) == message
+    return conn
+
+
+def upstream_uses(control, address, proxy):
+    port = address.rsplit(":", 1)[1]
+    return any(row["metadata"]["destinationPort"] == port and row["metadata"]["type"] == "Inner"
+               and row["chains"] == [proxy] for row in flows(control))
+
+
+def assert_closed(conn):
+    conn.settimeout(2)
+    try:
+        conn.sendall(b"after key reload")
+        assert conn.recv(32) == b""
+    except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+        pass
+
+
+def exercise(client, server, covers, tcp, target, *, inbound=False):
+    ctl, mixed, remote_ctl, remote_mixed, hop_ctl, hop_mixed, conflict, *ports = free_ports(14)
     listeners, proxies = profiles(ports, covers, hop_mixed)
-    relay = config(remote_mixed, listeners=listeners, rules=["IN-USER,inside,DIRECT", "MATCH,REJECT"])
+    server_proxies = []
+    relay_rules = ["IN-USER,inside,DIRECT", "MATCH,REJECT"]
+    hop_rules = [f"DST-PORT,{ports[-1]},DIRECT", "MATCH,REJECT"]
+    if inbound:
+        cover_port = covers["ca"][0].rsplit(":", 1)[1]
+        relay_rules.insert(1, f"DST-PORT,{cover_port},DIRECT")
+        listeners[0]["tlsmirror-config"].pop("proxy")
+        listeners[-1]["tlsmirror-config"]["proxy"] = "Cover"
+        server_proxies.append({"name": "Cover", "type": "socks5", "server": LOOPBACK, "port": hop_mixed})
+        hop_rules.insert(1, f'DST-PORT,{covers["modern"][0].rsplit(":", 1)[1]},DIRECT')
+        conflict_listener = listeners[0] | {"name": "Conflict", "port": conflict, "shadow-tls": {
+            "enable": True, "version": 1, "handshake": {"dest": covers["ca"][0]},
+        }}
+        replacement = proxies[0] | {"name": "Replacement", "tlsmirror-opts": {"primary-key": REPLACEMENT_KEY}}
+        proxies.insert(-1, replacement)
+    else:
+        conflict_listener = None
+
+    def relay():
+        active = listeners + ([conflict_listener] if conflict_listener else [])
+        return config(remote_mixed, listeners=active, proxies=server_proxies, rules=relay_rules)
+
     outgoing = config(mixed, proxies=proxies, rules=["MATCH,Route"], **{
         "proxy-groups": [{"name": "Route", "type": "select", "proxies": [proxy["name"] for proxy in proxies[:-1]]}],
     })
-    hop = config(hop_mixed, rules=[f"DST-PORT,{ports[-1]},DIRECT", "MATCH,REJECT"])
+    hop = config(hop_mixed, rules=hop_rules)
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-") as home, ExitStack() as stack:
         fallback = Path(home, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        stack.enter_context(daemon(original, relay, remote_ctl, remote_mixed, env=env))
-        stack.enter_context(daemon(original, hop, hop_ctl, hop_mixed, env=env))
+        remote_home = stack.enter_context(daemon(server, relay(), remote_ctl, remote_mixed, env=env))
+        stack.enter_context(daemon(server, hop, hop_ctl, hop_mixed, env=env))
         stack.enter_context(daemon(client, outgoing, ctl, mixed, env=env))
+        if conflict_listener:
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                assert probe.connect_ex((LOOPBACK, conflict)) != 0
+            log = (remote_home / "process.log").read_text()
+            assert "security modes are mutually exclusive: tlsmirror, shadow-tls" in log, log
         for listener in listeners:
             name = listener["name"]
             select(ctl, name)
@@ -163,12 +219,31 @@ def exercise(client, original, covers, tcp, target):
                 inspect(remote_ctl, "udp", name, "inside", target)
                 if name == "Chained":
                     assert any(row["metadata"]["destinationPort"] == str(ports[-1]) for row in flows(hop_ctl))
+                    if inbound:
+                        assert upstream_uses(remote_ctl, covers["modern"][0], "Cover")
             assert request(remote_ctl, "DELETE", "/connections")[0] == 204
-            print(f"{client} -> pinned mihomo: {name} TCP and UDP passed", flush=True)
+            print(f"{client} -> {server}: {name} TCP and UDP passed", flush=True)
         for name in ("WrongCertificate", "WrongFingerprint", "InvalidKey"):
             select(ctl, name)
             vmess["brutal"]["failed_tunnel"](mixed, tcp)
-        print(f"{client} -> pinned mihomo: 3 TLSMirror rejection cases passed", flush=True)
+        print(f"{client} -> {server}: 3 TLSMirror rejection cases passed", flush=True)
+        if inbound:
+            with ExitStack() as open_connections:
+                tls_echo(open_connections, listeners[2], ssl.TLSVersion.TLSv1_2)
+                cover_connection = tls_echo(open_connections, listeners[0], ssl.TLSVersion.TLSv1_3)
+                assert upstream_uses(remote_ctl, covers["ca"][0], "DIRECT")
+                assert not any(row["metadata"]["type"] == "Vmess" for row in flows(remote_ctl))
+                select(ctl, "TCP")
+                wire = open_connections.enter_context(mux["grpc"]["tunnel"](mixed, tcp, b"before key reload"))
+                listeners[0]["tlsmirror-config"]["primary-key"] = REPLACEMENT_KEY
+                assert request(remote_ctl, "PUT", "/configs", {"payload": relay()})[0] == 204
+                assert_closed(wire)
+                assert_closed(cover_connection)
+                select(ctl, "Replacement")
+                with mux["grpc"]["tunnel"](mixed, tcp, b"after key reload"):
+                    inspect(remote_ctl, "tcp", "TCP", "inside", tcp)
+                tls_echo(open_connections, listeners[0], ssl.TLSVersion.TLSv1_3)
+            print(f"{client} -> {server}: ordinary TLS forwarding, conflicts and key reload passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), client
 
 
@@ -177,6 +252,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--inbound", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     clients = [str(Path(binary).resolve()) for binary in (args.original, args.build, args.front_door) if binary]
@@ -188,9 +264,16 @@ def main():
         covers = {profile: cover(stack, peer, profile) for profile in ("modern", "tls12", "ca")}
         echo = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         datagrams = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for binary in clients:
-            check_configs(binary)
-            exercise(binary, original, covers, echo, datagrams)
+        if args.inbound:
+            for binary in clients:
+                exercise(original, binary, covers, echo, datagrams, inbound=True)
+            if args.build:
+                native = str(Path(args.build).resolve())
+                exercise(native, native, covers, echo, datagrams, inbound=True)
+        else:
+            for binary in clients:
+                check_configs(binary)
+                exercise(binary, original, covers, echo, datagrams)
 
 
 if __name__ == "__main__":

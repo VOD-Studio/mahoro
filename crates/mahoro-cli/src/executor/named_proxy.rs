@@ -382,13 +382,22 @@ impl ProxyListeners {
                             closing,
                         ))
                     }
-                    (BoundListener::Tcp(listener), _, None) => tokio::spawn(serve(
-                        listener,
-                        active.config.clone(),
-                        auth.clone(),
-                        live.clone(),
-                        active.tls.as_ref().map(|tls| tls.acceptor.clone()),
-                    )),
+                    (BoundListener::Tcp(listener), _, None) => {
+                        // Replacing a TLSMirror listener closes its active carrier streams.
+                        let closing = active.config.tlsmirror.as_ref().map(|_| {
+                            let (close, closing) = oneshot::channel();
+                            stop = Some(close);
+                            closing
+                        });
+                        tokio::spawn(serve(
+                            listener,
+                            active.config.clone(),
+                            auth.clone(),
+                            live.clone(),
+                            active.tls.as_ref().map(|tls| tls.acceptor.clone()),
+                            closing,
+                        ))
+                    }
                     (BoundListener::Udp(socket), Some(options), _) => {
                         let listener = match mkcp::Listener::bind(socket, options.clone()) {
                             Ok(listener) => listener,
@@ -501,6 +510,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     )?;
     let security_modes = [
         tls.as_ref().map(|_| "certificate"),
+        config.tlsmirror.as_ref().map(|_| "tlsmirror"),
         config.shadow_tls.as_ref().map(|_| "shadow-tls"),
         config.restls.as_ref().map(|_| "res-tls"),
         config.jls.as_ref().map(|_| "jls"),
@@ -525,6 +535,9 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     }
     if let Some(restls) = &config.restls {
         return Ok(Some(tls::ProxyTls::restls(restls)));
+    }
+    if let Some(mirror) = &config.tlsmirror {
+        return Ok(Some(tls::ProxyTls::tlsmirror(mirror)));
     }
     if let Some(jls) = &config.jls {
         return tls::ProxyTls::jls(jls).map(Some);
@@ -596,25 +609,41 @@ async fn serve(
     auth: Authentication,
     live: watch::Receiver<Arc<Live>>,
     tls: Option<tls::Acceptor>,
+    mut stop: Option<oneshot::Receiver<()>>,
 ) {
+    let managed = stop.is_some();
+    let mut connections = JoinSet::new();
     loop {
-        let (stream, peer, local) = next_connection(&listener, &config.listener.name).await;
-        let current = live.borrow().clone();
-        if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
-            continue;
+        tokio::select! {
+            _ = async {
+                if let Some(stop) = &mut stop {
+                    let _ = stop.await;
+                }
+            }, if managed => break,
+            (stream, peer, local) = next_connection(&listener, &config.listener.name) => {
+                let current = live.borrow().clone();
+                if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
+                    continue;
+                }
+                let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
+                let connection = async move {
+                    let socket = config
+                        .mux
+                        .brutal
+                        .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
+                    let connection = ProxyConnection::new(peer, local, socket.as_ref());
+                    serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
+                };
+                if managed {
+                    connections.spawn(connection);
+                } else {
+                    tokio::spawn(connection);
+                }
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
         }
-        let config = config.clone();
-        let auth = auth.clone();
-        let tls = tls.clone();
-        tokio::spawn(async move {
-            let socket = config
-                .mux
-                .brutal
-                .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
-            let connection = ProxyConnection::new(peer, local, socket.as_ref());
-            serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
-        });
     }
+    connections.shutdown().await;
 }
 
 async fn serve_mkcp(
@@ -694,6 +723,18 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     sessions: Option<&mekya::Sessions>,
 ) {
     match tls {
+        Some(tls::Acceptor::TlsMirror(options)) => {
+            if let Ok(stream) = mahoro_inbound::tlsmirror::accept_routed(
+                stream,
+                &options,
+                current.running.tunnel.clone(),
+            )
+            .await
+            {
+                let _ =
+                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
+            }
+        }
         Some(tls::Acceptor::Restls(acceptor)) => {
             if let Ok(Some(stream)) = acceptor
                 .accept(stream, current.running.tunnel.clone())

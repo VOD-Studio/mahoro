@@ -6,6 +6,7 @@ use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
+use mahoro_transport::tlsmirror::CarrierOptions;
 use mahoro_transport::vless::map_uuid;
 use mahoro_transport::{mekya, mkcp};
 
@@ -35,6 +36,7 @@ pub struct NamedProxyConfig {
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
     pub restls: Option<RestlsListener>,
+    pub tlsmirror: Option<TlsMirrorListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
 }
@@ -44,6 +46,14 @@ pub struct NamedVmessUser {
     pub uuid: [u8; 16],
     pub username: String,
     pub alter_id: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsMirrorListener {
+    pub carrier: CarrierOptions,
+    pub destination: String,
+    pub proxy: String,
+    pub connection_enrolment: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -366,6 +376,7 @@ impl NamedProxyConfig {
         let mut shadow_tls = None;
         let mut jls = None;
         let mut restls = None;
+        let mut tlsmirror = None;
         let mut shadowsocks = None;
         let mut snell = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
@@ -457,13 +468,14 @@ impl NamedProxyConfig {
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             jls = parse_jls(fields.get("jls-config"));
             restls = parse_restls(fields.get("res-tls"));
-            let extra_options = match fields.get("tlsmirror-config") {
-                None | Some(DynValue::Null) => false,
-                Some(DynValue::Map(map)) => !map.is_empty(),
-                Some(_) => true,
-            };
+            tlsmirror = collect_error(
+                &mut errors,
+                decode_tlsmirror(fields.get("tlsmirror-config")),
+            );
             NamedProxyProtocol::Vmess {
-                extra_transport: extra_options
+                extra_transport: tlsmirror
+                    .as_ref()
+                    .is_some_and(|layer| layer.connection_enrolment)
                     || tls_proxy_needs_extra_transport(
                         &fields,
                         shadow_tls.is_some(),
@@ -581,10 +593,53 @@ impl NamedProxyConfig {
             shadow_tls,
             jls,
             restls,
+            tlsmirror,
             shadowsocks,
             snell,
         })
     }
+}
+
+fn decode_tlsmirror(value: Option<&DynValue>) -> Result<Option<TlsMirrorListener>, String> {
+    let options = match value {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
+        value => {
+            return Err(format!(
+                "'tlsmirror-config' expected a map, got '{}'",
+                go_kind(value)
+            ));
+        }
+    };
+    let carrier =
+        CarrierOptions::decode(&options).map_err(|error| format!("tlsmirror-config: {error}"))?;
+    let destination = decode_text(&options, "dest", "tlsmirror-config.Dest")?;
+    let proxy = decode_text(&options, "proxy", "tlsmirror-config.Proxy")?;
+    let connection_enrolment = match options.get("connection-enrolment") {
+        None | Some(DynValue::Null) => false,
+        Some(DynValue::Map(map)) => {
+            let enrolment = StructureDecoder::new_proxy_or_inbound(map);
+            enrolment
+                .get_string_opt("primary-ingress-outbound")
+                .map_err(|error| error.to_string())?;
+            enrolment
+                .get_string_opt("primary-egress-outbound")
+                .map_err(|error| error.to_string())?;
+            true
+        }
+        value => {
+            return Err(format!(
+                "'connection-enrolment' expected a map, got '{}'",
+                go_kind(value)
+            ));
+        }
+    };
+    Ok(carrier.enabled().then_some(TlsMirrorListener {
+        carrier,
+        destination,
+        proxy,
+        connection_enrolment,
+    }))
 }
 
 fn decode_snell_obfs(value: Option<&DynValue>) -> Result<String, String> {

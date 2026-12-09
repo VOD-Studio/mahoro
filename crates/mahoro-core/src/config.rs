@@ -34,7 +34,7 @@ pub use global_vmess::GlobalVmessConfig;
 pub use named_proxy::{
     JlsListener, NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, NamedSnell,
     NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2,
-    ShadowTlsV3, ShadowTlsWildcard,
+    ShadowTlsV3, ShadowTlsWildcard, TlsMirrorListener,
 };
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,

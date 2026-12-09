@@ -11,6 +11,7 @@ pub mod shadow_tls;
 pub mod shadowsocks;
 pub mod snell;
 pub mod socks;
+pub mod tlsmirror;
 pub mod trojan;
 pub mod tunnel;
 pub mod udp;

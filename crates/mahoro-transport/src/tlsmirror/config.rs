@@ -6,7 +6,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 
 use super::{MirrorConfig, decode_primary_key};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CarrierOptions {
     primary_key: String,
     explicit_nonce_cipher_suites: Vec<u16>,
