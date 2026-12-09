@@ -192,26 +192,12 @@ impl UdpSender for ObfuscatedSender {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     use bytes::Bytes;
-    use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
-    use quinn_jls::rustls::{self, pki_types::CertificateDer};
-    use quinn_jls::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime};
     use tokio::time::timeout;
 
-    use super::*;
-
-    struct GoPeer(Child);
-
-    impl Drop for GoPeer {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
+    use crate::hysteria::test_peer::GoPeer;
 
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
@@ -227,49 +213,10 @@ mod tests {
     }
 
     async fn exchange_with_go(mode: &str) {
-        let key = b"\0fixture\xff";
-        let executable = std::env::var_os("MAHORO_HYSTERIA_UDP_PEER").unwrap();
         for bind in ["127.0.0.1:0", "[::1]:0"] {
-            let mut peer = GoPeer(
-                Command::new(&executable)
-                    .arg(bind)
-                    .arg(mode)
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
-            let mut lines = BufReader::new(peer.0.stdout.take().unwrap()).lines();
-            let address: SocketAddr = lines.next().unwrap().unwrap().parse().unwrap();
-            let certificate = hex::decode(lines.next().unwrap().unwrap()).unwrap();
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(CertificateDer::from(certificate)).unwrap();
-            let mut tls = rustls::ClientConfig::builder_with_provider(mihomo_quic_provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            tls.alpn_protocols = vec![b"hysteria".to_vec()];
-            let client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-            let socket = UdpSocket::bind(bind).await.unwrap();
-            let socket = match mode {
-                "udp-xplus" => ObfuscatedSocket::xplus(socket, key),
-                "wechat" => ObfuscatedSocket::wechat(socket, None),
-                "wechat-xplus" => ObfuscatedSocket::wechat(socket, Some(key)),
-                _ => unreachable!(),
-            };
-            let endpoint = Endpoint::new_with_abstract_socket(
-                EndpointConfig::default(),
-                None,
-                Box::new(socket),
-                Arc::new(TokioRuntime),
-            )
-            .unwrap();
+            let mut peer = GoPeer::start(bind, mode, "transport");
             timeout(Duration::from_secs(8), async {
-                let connection = endpoint
-                    .connect_with(client, address, "localhost")
-                    .unwrap()
-                    .await
-                    .unwrap();
+                let (endpoint, connection) = peer.connect(bind, mode).await;
                 let (mut send, mut recv) = connection.open_bi().await.unwrap();
                 let payload: Vec<u8> = (0_u32..128 * 1024)
                     .map(|index| (index ^ (index >> 8)) as u8)
@@ -291,8 +238,11 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(peer.0.wait().unwrap().success());
-            println!("{address}: TLS QUIC stream and datagram over {mode} passed");
+            peer.wait();
+            println!(
+                "{}: TLS QUIC stream and datagram over {mode} passed",
+                peer.address
+            );
         }
     }
 }
