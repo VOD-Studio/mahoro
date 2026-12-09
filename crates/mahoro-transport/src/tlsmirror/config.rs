@@ -6,6 +6,30 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 
 use super::{MirrorConfig, decode_primary_key};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentOptions {
+    pub primary_ingress_outbound: String,
+    pub primary_egress_outbound: String,
+}
+
+impl EnrollmentOptions {
+    pub fn decode(fields: &StructureDecoder<'_>) -> Result<Option<Self>, String> {
+        let Some(options) = map_field(fields, "connection-enrolment")? else {
+            return Ok(None);
+        };
+        let text = |key| {
+            options
+                .get_string_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        Ok(Some(Self {
+            primary_ingress_outbound: text("primary-ingress-outbound")?,
+            primary_egress_outbound: text("primary-egress-outbound")?,
+        }))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct CarrierOptions {
     primary_key: String,
@@ -69,7 +93,7 @@ impl CarrierOptions {
     }
 
     pub fn connection_config(&self) -> io::Result<MirrorConfig> {
-        let primary_key = decode_primary_key(&self.primary_key)?;
+        let primary_key = self.primary_key()?;
         let random = if self.delay_range == 0 {
             0
         } else {
@@ -83,6 +107,10 @@ impl CarrierOptions {
             sequence_watermark: self.sequence_watermark,
             first_write_delay: Duration::from_nanos(delay.max(0) as u64),
         })
+    }
+
+    pub fn primary_key(&self) -> io::Result<[u8; 32]> {
+        decode_primary_key(&self.primary_key)
     }
 }
 

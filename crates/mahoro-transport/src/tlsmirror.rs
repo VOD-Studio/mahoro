@@ -7,7 +7,7 @@ mod mirror;
 mod record;
 
 pub use codec::{Direction, HandshakeKeys, OpenedRecord, Receiver, RecordOptions, Sender};
-pub use config::CarrierOptions;
+pub use config::{CarrierOptions, EnrollmentOptions};
 pub use mirror::{
     MirrorConfig, MirrorStream, RECOMMENDED_EXPLICIT_NONCE_SUITES, accept, accept_with_enrollment,
     dial,

@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **59 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **60 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -77,7 +77,7 @@
 - TLSMirror 已迁移主密钥生成与解码、TLS 记录读写、双向 AEAD、显式 nonce、填充及序列水印，通过 **168/168** 项固定版本 Go 线格式对照。真实承载连接通过 Rust↔Go **6/6** 种组合和普通 TLS 转发 **2/2** 种组合。覆盖 TLS 1.3、TLS 1.2 AES-GCM、证书校验、填充、序列水印和首次写入延时配置，每个方向发送 128 KiB。TLS 1.2 显式 nonce 模式使用记录序号作为 AES-GCM nonce 的显式部分。原生测试验证分段握手和回退字节各转发一次。[参考向量](app-cases/fixtures/tlsmirror-wire-vectors.txt) · [Go 互通探针](app-cases/fixtures/tlsmirror-stream-probe.go)
 - VMess 出站支持 `tlsmirror-opts`。独立二进制和 Front Door 各通过 **30/30** 项对照，涵盖 TCP、WebSocket、HTTPUpgrade、gRPC、mKCP、Mekya 和经 SOCKS5 拨号代理的 TCP 与 UDP 转发，以及证书指纹、证书名称覆盖和无效主密钥。Front Door 回退日志为空。[出站实机对照](app-cases/vmess-tlsmirror-outbound-parity.py)
 - 命名 VMess 入站支持 `tlsmirror-config`。Go 到独立 Rust、Go 到 Front Door、Rust 到 Rust 均通过七种配置的 TCP 与 UDP 实机对照。普通 TLS 1.2 和 1.3 通过 `dest` 转发，目标由规则或显式 SOCKS5 `proxy` 选择。重载主密钥会关闭就绪会话及普通 TLS 转发，同端口随后接受新密钥。与 ShadowTLS 同时启用时拒绝绑定。内嵌流量生成器和浏览器指纹仍待迁移。
-- TLSMirror 连接注册的承载层通过 **28/28** 项固定版本 Go 对照，覆盖服务器标识、请求密钥、Protobuf 编解码及错误输入。HTTP/2 确认通过 Rust↔Go **2/2** 种组合，并验证错误握手随机数、重复登记和连接关闭后的登记清理。VMess 配置中的注册路由仍待接入。[线格式向量](app-cases/fixtures/tlsmirror-wire-vectors.txt) · [Go 互通探针](app-cases/fixtures/tlsmirror-stream-probe.go)
+- TLSMirror 连接注册的承载层通过 **28/28** 项固定版本 Go 对照，覆盖服务器标识、请求密钥、Protobuf 编解码及错误输入。HTTP/2 确认通过 Rust↔Go **2/2** 种组合，并验证错误握手随机数、重复登记和连接关闭后的登记清理。VMess 入出站已接入 `connection-enrolment`。确认请求经同一 VMess 出站发往该监听器的注册目标，支持 SOCKS5 拨号代理。实机覆盖自拨保护、服务端未启用注册、普通 TLS 转发和同端口换密钥。固定版 Go 客户端在 gRPC 和 Mekya 注册用例中等待转发超时。Rust 客户端经独立控制连接对接 Go 服务端和 Rust 服务端均通过。[线格式向量](app-cases/fixtures/tlsmirror-wire-vectors.txt) · [Go 互通探针](app-cases/fixtures/tlsmirror-stream-probe.go)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -379,6 +379,7 @@ cargo test -p mahoro-transport tlsmirror
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-enrollment-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo

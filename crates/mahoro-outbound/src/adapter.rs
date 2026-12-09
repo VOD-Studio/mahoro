@@ -408,6 +408,13 @@ pub struct DialContext {
     upstream_proxy: Option<Arc<str>>,
     visited_proxies: Vec<Arc<str>>,
     pub(crate) brutal_socket: Option<Arc<Mutex<Option<BrutalSocket>>>>,
+    pub(crate) enrollment: Option<EnrollmentDial>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnrollmentDial {
+    pub identifier: [u8; 16],
+    pub block_loopback: bool,
 }
 
 /// The routing context retained by a connection pool. The runtime itself owns the
@@ -429,6 +436,7 @@ impl PooledDialContext {
         if self.context.dialer != context.dialer
             || !Arc::ptr_eq(&self.context.resolver, &context.resolver)
             || self.context.upstream_proxy != context.upstream_proxy
+            || self.context.enrollment != context.enrollment
         {
             return false;
         }
@@ -491,6 +499,7 @@ impl DialContext {
             upstream_proxy: None,
             visited_proxies: Vec::new(),
             brutal_socket: None,
+            enrollment: None,
         }
     }
 

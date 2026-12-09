@@ -6,7 +6,7 @@ use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
-use mahoro_transport::tlsmirror::CarrierOptions;
+use mahoro_transport::tlsmirror::{CarrierOptions, EnrollmentOptions};
 use mahoro_transport::vless::map_uuid;
 use mahoro_transport::{mekya, mkcp};
 
@@ -53,7 +53,7 @@ pub struct TlsMirrorListener {
     pub carrier: CarrierOptions,
     pub destination: String,
     pub proxy: String,
-    pub connection_enrolment: bool,
+    pub connection_enrolment: Option<EnrollmentOptions>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -473,15 +473,12 @@ impl NamedProxyConfig {
                 decode_tlsmirror(fields.get("tlsmirror-config")),
             );
             NamedProxyProtocol::Vmess {
-                extra_transport: tlsmirror
-                    .as_ref()
-                    .is_some_and(|layer| layer.connection_enrolment)
-                    || tls_proxy_needs_extra_transport(
-                        &fields,
-                        shadow_tls.is_some(),
-                        jls.is_some(),
-                        restls.is_some(),
-                    ),
+                extra_transport: tls_proxy_needs_extra_transport(
+                    &fields,
+                    shadow_tls.is_some(),
+                    jls.is_some(),
+                    restls.is_some(),
+                ),
             }
         } else if is_shadowsocks {
             let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
@@ -615,25 +612,8 @@ fn decode_tlsmirror(value: Option<&DynValue>) -> Result<Option<TlsMirrorListener
         CarrierOptions::decode(&options).map_err(|error| format!("tlsmirror-config: {error}"))?;
     let destination = decode_text(&options, "dest", "tlsmirror-config.Dest")?;
     let proxy = decode_text(&options, "proxy", "tlsmirror-config.Proxy")?;
-    let connection_enrolment = match options.get("connection-enrolment") {
-        None | Some(DynValue::Null) => false,
-        Some(DynValue::Map(map)) => {
-            let enrolment = StructureDecoder::new_proxy_or_inbound(map);
-            enrolment
-                .get_string_opt("primary-ingress-outbound")
-                .map_err(|error| error.to_string())?;
-            enrolment
-                .get_string_opt("primary-egress-outbound")
-                .map_err(|error| error.to_string())?;
-            true
-        }
-        value => {
-            return Err(format!(
-                "'connection-enrolment' expected a map, got '{}'",
-                go_kind(value)
-            ));
-        }
-    };
+    let connection_enrolment = EnrollmentOptions::decode(&options)
+        .map_err(|error| format!("tlsmirror-config: {error}"))?;
     Ok(carrier.enabled().then_some(TlsMirrorListener {
         carrier,
         destination,

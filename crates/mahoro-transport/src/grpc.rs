@@ -23,7 +23,7 @@ use crate::h2stream::pool::{H2Pool, Lease, PendingStream};
 use crate::h2stream::{ReceiveBody, WRITE_CHUNK, poll_send_capacity};
 use crate::stream_limits::StreamLimits;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GrpcOptions {
     pub service_name: String,
     pub user_agent: String,
@@ -57,6 +57,11 @@ impl GrpcClient {
             false,
         );
         Self { options, pool }
+    }
+
+    /// Uses the same gRPC settings with a separate connection pool.
+    pub fn independent(&self) -> Self {
+        Self::new(self.options.clone())
     }
 
     pub async fn open<IO, Dial, Connect>(

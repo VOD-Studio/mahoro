@@ -444,6 +444,9 @@ async fn dial_server_stream(
         ..tls
     });
     if let StreamNetwork::Grpc { client, authority } = network {
+        // The control dial can run while the main pool is opening its TLS carrier.
+        let control = ctx.enrollment.map(|_| client.independent());
+        let client = control.as_ref().unwrap_or(client);
         let (stream, peer) = tokio::time::timeout(
             DEFAULT_TCP_TIMEOUT,
             client.open(authority, || {
@@ -3377,7 +3380,11 @@ fn parse_base_proxy(
                 } else {
                     VmessUdpMode::Fixed
                 };
-            Arc::new(adapter)
+            let adapter = Arc::new(adapter);
+            if let TlsLayer::TlsMirror(client) = adapter.tls_layer.as_ref() {
+                client.bind_adapter(&adapter);
+            }
+            adapter
         }
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };

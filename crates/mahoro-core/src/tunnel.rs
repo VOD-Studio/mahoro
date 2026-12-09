@@ -29,12 +29,13 @@ use mahoro_outbound::provider::ProxySource;
 use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
+use mahoro_transport::tlsmirror::enrollment;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
 use crate::cache::CacheStore;
-use crate::config::{RawConfig, StringOrVec, ValidatedConfig};
+use crate::config::{NamedProxyConfig, RawConfig, StringOrVec, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
 use crate::dns_config::Geodata;
 use crate::geo_rules::GeoRuleLists;
@@ -120,6 +121,7 @@ pub struct Tunnel {
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
     cache: Option<Arc<CacheStore>>,
+    enrollment_routes: HashMap<String, (String, [u8; 32])>,
 }
 
 impl Tunnel {
@@ -170,6 +172,7 @@ impl Tunnel {
             resolver,
             dialer: RwLock::new(dialer),
             cache,
+            enrollment_routes: HashMap::new(),
         }
     }
 
@@ -187,6 +190,7 @@ impl Tunnel {
             raw,
             rules,
             None,
+            &[],
             cache,
             ConnectionManager::new(),
             Path::new("."),
@@ -212,6 +216,7 @@ impl Tunnel {
             &config.raw,
             config.rules.clone(),
             Some(&config.sub_rules),
+            &config.named_proxy,
             cache,
             stats,
             home,
@@ -243,6 +248,7 @@ impl Tunnel {
         raw: &RawConfig,
         rules: Vec<RuleRef>,
         sub_rules: Option<&SubRulesMap>,
+        named_proxy: &[NamedProxyConfig],
         cache: Option<Arc<CacheStore>>,
         stats: Arc<ConnectionManager>,
         home: &Path,
@@ -384,6 +390,16 @@ impl Tunnel {
         tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
         tunnel.rule_providers = rule_providers;
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
+        tunnel.enrollment_routes = named_proxy
+            .iter()
+            .filter_map(|proxy| {
+                let mirror = proxy.tlsmirror.as_ref()?;
+                mirror.connection_enrolment.as_ref()?;
+                let key = mirror.carrier.primary_key().ok()?;
+                let host = enrollment::server_host(&enrollment::server_identifier(&key));
+                Some((proxy.listener.name.clone(), (host, key)))
+            })
+            .collect();
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
 
         // Parse proxies and proxy-groups
@@ -1135,6 +1151,14 @@ impl Tunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        if metadata.inbound_type == InboundType::Vmess
+            && metadata.network == Network::Tcp
+            && metadata.dst_port == 80
+            && let Some((host, key)) = self.enrollment_routes.get(&metadata.in_name)
+            && metadata.host.eq_ignore_ascii_case(host)
+        {
+            return enrollment::serve(inbound, enrollment::Registry::shared(), *key).await;
+        }
         Self::apply_dns_mapping(&self.resolver, &mut metadata);
         let missing_fakeip = metadata.host.is_empty()
             && metadata

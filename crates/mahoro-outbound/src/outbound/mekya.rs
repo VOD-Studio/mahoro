@@ -113,7 +113,9 @@ impl Client {
         adapter: &VmessAdapter,
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
-        let pool = {
+        let pool = if ctx.enrollment.is_some() {
+            self.new_pool(adapter, ctx)
+        } else {
             let mut cached = self.pool.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(pool) = cached
                 .as_ref()
@@ -121,25 +123,7 @@ impl Client {
             {
                 pool.clone()
             } else {
-                let pool = Arc::new(HttpPool {
-                    connector: Connector {
-                        route: PooledDialContext::new(ctx),
-                        server: Arc::from(adapter.server.as_str()),
-                        port: adapter.port,
-                        tls: adapter.tls.as_ref().map(|options| {
-                            Arc::new(CarrierTls {
-                                options: options.clone(),
-                                layer: adapter.tls_layer.clone(),
-                                files: adapter.client_key_files.clone(),
-                            })
-                        }),
-                        peer: Arc::new(Mutex::new(adapter.server.parse().ok())),
-                        h2: Arc::new(AtomicBool::new(true)),
-                    },
-                    clients: Mutex::new(HashMap::new()),
-                    next: AtomicUsize::new(0),
-                    h2_pool_size: self.h2_pool_size,
-                });
+                let pool = self.new_pool(adapter, ctx);
                 *cached = Some(pool.clone());
                 pool
             }
@@ -160,6 +144,28 @@ impl Client {
                 async move { response.await.map_err(io::Error::other) }
             })?;
         Ok(with_remote_ip(Box::new(stream), peer))
+    }
+
+    fn new_pool(&self, adapter: &VmessAdapter, ctx: &DialContext) -> Arc<HttpPool> {
+        Arc::new(HttpPool {
+            connector: Connector {
+                route: PooledDialContext::new(ctx),
+                server: Arc::from(adapter.server.as_str()),
+                port: adapter.port,
+                tls: adapter.tls.as_ref().map(|options| {
+                    Arc::new(CarrierTls {
+                        options: options.clone(),
+                        layer: adapter.tls_layer.clone(),
+                        files: adapter.client_key_files.clone(),
+                    })
+                }),
+                peer: Arc::new(Mutex::new(adapter.server.parse().ok())),
+                h2: Arc::new(AtomicBool::new(true)),
+            },
+            clients: Mutex::new(HashMap::new()),
+            next: AtomicUsize::new(0),
+            h2_pool_size: self.h2_pool_size,
+        })
     }
 }
 

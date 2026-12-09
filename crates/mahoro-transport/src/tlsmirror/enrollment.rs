@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use hkdf::Hkdf;
@@ -69,6 +69,11 @@ pub struct Registry(Mutex<HashSet<RegistrationKey>>);
 type RegistrationKey = ([u8; 32], [u8; 16]);
 
 impl Registry {
+    pub fn shared() -> Arc<Self> {
+        static REGISTRY: OnceLock<Arc<Registry>> = OnceLock::new();
+        REGISTRY.get_or_init(Arc::default).clone()
+    }
+
     pub(super) fn register(
         self: &Arc<Self>,
         key: &[u8; 32],
@@ -157,7 +162,7 @@ pub async fn verify(
 
 /// Serves HTTP/2 confirmations for live carrier handshakes.
 pub async fn serve(
-    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    io: impl AsyncRead + AsyncWrite + Unpin + Send,
     registry: Arc<Registry>,
     key: [u8; 32],
 ) -> io::Result<()> {
