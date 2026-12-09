@@ -16,13 +16,15 @@ use rustls_shaped::crypto::cipher::{
 };
 use rustls_shaped::crypto::ring::cipher_suite;
 use rustls_shaped::{
-    CipherSuite, CipherSuiteCommon, ConnectionTrafficSecrets, Error, SignatureScheme,
-    SupportedCipherSuite, Tls12CipherSuite,
+    CipherSuite, ConnectionTrafficSecrets, Error, SignatureScheme, SupportedCipherSuite,
+    Tls12CipherSuite,
 };
 use sha1::block_api::compress as compress_sha1;
 use sha2::block_api::compress256 as compress_sha256;
 use subtle::{ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::legacy_tls::suite;
 
 const BLOCK_LEN: usize = 16;
 const MAX_MAC_LEN: usize = 32;
@@ -47,27 +49,6 @@ static AES256_SHA1: CbcSuite<Aes256, 5> = CbcSuite::new(&SHA1);
 static AES128_SHA256: CbcSuite<Aes128, 8> = CbcSuite::new(&SHA256);
 static AES128_SHA1_CHAINED: CbcSuite<Aes128, 5> = CbcSuite::new(&SHA1).with_chained_iv();
 static AES256_SHA1_CHAINED: CbcSuite<Aes256, 5> = CbcSuite::new(&SHA1).with_chained_iv();
-
-const fn suite(
-    template: SupportedCipherSuite,
-    suite: CipherSuite,
-    algorithm: &'static dyn Tls12AeadAlgorithm,
-) -> Tls12CipherSuite {
-    let SupportedCipherSuite::Tls12(template) = template else {
-        panic!("TLS 1.2 suite required");
-    };
-    Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite,
-            hash_provider: template.common.hash_provider,
-            confidentiality_limit: u64::MAX,
-        },
-        prf_provider: template.prf_provider,
-        kx: template.kx,
-        sign: template.sign,
-        aead_alg: algorithm,
-    }
-}
 
 pub(crate) const SUITES: &[SupportedCipherSuite] = &[
     SupportedCipherSuite::Tls12(&suite(

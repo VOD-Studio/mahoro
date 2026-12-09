@@ -566,6 +566,15 @@ impl CommonState {
 
     #[cfg(feature = "tls12")]
     pub(crate) fn start_encryption_tls12(&mut self, secrets: &ConnectionSecrets, side: Side) {
+        self.message_fragmenter
+            .split_first_application_record = self.negotiated_version
+            == Some(ProtocolVersion::TLSv1_0)
+            && secrets
+                .suite()
+                .aead_alg
+                .key_block_shape()
+                .fixed_iv_len
+                != 0;
         let (dec, enc) = secrets.make_cipher_pair(side);
         self.record_layer
             .prepare_message_encrypter(

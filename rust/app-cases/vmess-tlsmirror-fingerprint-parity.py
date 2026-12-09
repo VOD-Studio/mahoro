@@ -216,7 +216,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             node.update(certificate=certificate.read_text(), **{"private-key": key.read_text()})
         if profile in (
             "traffic-h1-tls12-chacha", "traffic-h1-tls12-randomized", "tls12-static-rsa-gcm128-http",
-        ) or profile.startswith(("tls10-", "tls11-", "tls12-cbc-", "tls12-static-rsa-cbc")):
+        ) or profile.startswith(("tls10-", "tls11-", "tls12-cbc-", "tls12-static-rsa-cbc", "tls12-rc4-")):
             # A carrier without an explicit nonce needs application
             # records in both directions before TLSMirror can carry data.
             node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
@@ -351,6 +351,7 @@ def main():
     covers.add_argument("--tls12-cbc", action="store_true", help="compare a fixed fingerprint against TLS 1.2 CBC covers")
     covers.add_argument("--legacy-tls", action="store_true", help="compare TLS 1.0 and 1.1 AES-CBC handshakes")
     covers.add_argument("--legacy-mtls", action="store_true", help="compare TLS 1.0 and 1.1 client authentication")
+    covers.add_argument("--rc4", action="store_true", help="compare the 360 fingerprint on RC4/HMAC-SHA1 covers")
     args = parser.parse_args()
     if args.tls12_cbc and args.client_fingerprint == "random":
         parser.error("--tls12-cbc requires a fixed fingerprint")
@@ -358,6 +359,8 @@ def main():
         parser.error("--legacy-tls supports android, ios, and 360")
     if args.legacy_mtls and args.client_fingerprint not in (None, "ios"):
         parser.error("--legacy-mtls uses the ios fingerprint")
+    if args.rc4 and args.client_fingerprint not in (None, "360"):
+        parser.error("--rc4 uses the 360 fingerprint")
     original = str(Path(args.original).resolve())
     binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
@@ -379,6 +382,8 @@ def main():
             fingerprints = ("ios",)
         elif args.legacy_tls:
             fingerprints = tuple(LEGACY_COVERS)
+        elif args.rc4:
+            fingerprints = ("360",)
         else:
             fingerprints = FINGERPRINTS
         for fingerprint in fingerprints:
@@ -420,6 +425,9 @@ def main():
             }.get(fingerprint, ("tls12", "ca"))
             if args.tls12_cbc:
                 profiles = CBC_COVERS
+            elif args.rc4:
+                profiles = tuple(f"{version}-rc4-{key_exchange}" for version in ("tls10", "tls11", "tls12")
+                                 for key_exchange in ("rsa", "ecdhe-rsa", "ecdhe-ecdsa"))
             else:
                 legacy = tuple(f"{version}-{cover}" for version in ("tls10", "tls11")
                                for cover in LEGACY_COVERS.get(fingerprint, ()))

@@ -84,6 +84,9 @@ fn connection(
         .extend_from_slice(crate::tls12_cbc::RSA_SUITES);
     provider_config
         .cipher_suites
+        .extend_from_slice(crate::tls12_rc4::SUITES);
+    provider_config
+        .cipher_suites
         .extend_from_slice(crate::tls12_rsa::gcm_suites(sequence_nonces));
     crate::ecdsa_sha512::configure(provider_config);
     let unsupported_ech = || {

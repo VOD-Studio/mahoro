@@ -245,9 +245,11 @@ func serveCover(profile string, clientAuth []string) error {
 	rsaSuite := rsaCoverSuite(profile)
 	legacyVersion, legacySuite := legacyCoverSuite(profile)
 	switch legacySuite {
-	case tls.TLS_RSA_WITH_AES_128_CBC_SHA, tls.TLS_RSA_WITH_AES_256_CBC_SHA:
+	case tls.TLS_RSA_WITH_AES_128_CBC_SHA, tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+		tls.TLS_RSA_WITH_RC4_128_SHA:
 		rsaSuite = legacySuite
-	case tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:
+	case tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+		tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA:
 		rsaCertificate = true
 	}
 	certificateCurves := map[string]elliptic.Curve{
@@ -440,6 +442,8 @@ func serveCover(profile string, clientAuth []string) error {
 
 func legacyCoverSuite(profile string) (version, suite uint16) {
 	switch {
+	case strings.HasPrefix(profile, "tls12-"):
+		version = tls.VersionTLS12
 	case strings.HasPrefix(profile, "tls11-"):
 		version = tls.VersionTLS11
 	case strings.HasPrefix(profile, "tls10-"):
@@ -448,6 +452,12 @@ func legacyCoverSuite(profile string) (version, suite uint16) {
 		return
 	}
 	switch profile[6:] {
+	case "rc4-rsa":
+		return version, tls.TLS_RSA_WITH_RC4_128_SHA
+	case "rc4-ecdhe-rsa":
+		return version, tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA
+	case "rc4-ecdhe-ecdsa":
+		return version, tls.TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
 	case "ecdhe-rsa":
 		return version, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
 	case "ecdhe-rsa256":

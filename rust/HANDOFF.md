@@ -84,6 +84,8 @@
 
 - TLSMirror 指纹出站在 TLS 1.0 和 1.1 上支持 RSA、P-256、P-384 和 P-521 客户端证书。固定版 Mihomo、独立 Mahoro 和 Front Door 共通过 **42/42** 项旧版 mTLS 对照，覆盖 ClientHello、内嵌 HTTP/1.1、TCP/UDP、可选空证书、缺少必需证书及不受信证书的拒绝。P-521 客户端证书在 TLS 1.2 和 1.3 上另通过 **6/6**。原生客户端与原生命名监听的 P-521 用例通过 **4/4**。固定版 Mihomo 在 TLS 1.0 P-521 对照中出现一次连接重置，完整重跑通过。Front Door 回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 4346](https://www.rfc-editor.org/rfc/rfc4346.html#section-7.4.8)
 
+- TLSMirror 的 360 7.5 指纹可在 TLS 1.0、1.1 和 1.2 上协商 RC4/HMAC-SHA1，覆盖静态 RSA、ECDHE-RSA 和 ECDHE-ECDSA。固定版 Mihomo、独立 Mahoro 和 Front Door 实机对照 **27/27**，包括 ClientHello、内嵌 HTTP/1.1 及 TCP/UDP。Front Door 回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
+
 - TLSMirror 指纹出站可以验证 ECDSA/SHA-512 握手签名。TLS 1.2 下根据证书公钥选择 P-256、P-384 或 P-521 验证算法。Go 实机对照在三种证书上强制服务端选用该签名，覆盖 Firefox 120 的握手和 TCP、UDP 转发。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 8422](https://www.rfc-editor.org/rfc/rfc8422.html)
 
 - TLSMirror 在通告 `secp521r1` 的指纹上可实际协商 P-521。iOS 14 对照使用强制 P-521 的 Go 服务端，覆盖 TLS 1.2 CBC 和 TLS 1.3 握手重试，以及独立 Mahoro 与 Front Door 的 TCP、UDP 转发。单元测试确认非压缩点的编码、66 字节共享密钥，以及对无效对端点的拒绝。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 8422](https://www.rfc-editor.org/rfc/rfc8422)
@@ -106,7 +108,7 @@
 
 - VMess TLSMirror 的 `client-fingerprint: qq` 对应 QQ 11.1。实机抓包核对了固定顺序的 ClientHello，以及旧编号 `0x4469` 的 `h2` ALPS 通告。独立 Mahoro 和 Front Door 均通过 TLS 1.2 AES-GCM 与 ChaCha20-Poly1305、TLS 1.3 X25519 与 P-384 重试、TCP、UDP 和三组内嵌 HTTP 流量对照。握手测试验证 P-256 重试后的 Brotli 证书解码，以及配置 ECH 时在发送 ClientHello 前拒绝。Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 
-- VMess TLSMirror 的 `client-fingerprint: 360` 对应固定版 Mihomo 的 360 7.5。ClientHello 保留参考版的套件、签名算法、NPN、旧 Channel ID 和 SPDY/HTTP 1.1 ALPN 列表。独立 Mahoro 和 Front Door 与参考 Mihomo 完成四种 TLS 1.2 ECDHE AES-CBC/HMAC-SHA1 套件的抓包及转发对照，另强制 P-256、P-384、P-521 分别验证。实机覆盖内嵌 HTTP/1.1、TCP 和 UDP，Front Door 回退日志为空。该预设配置 ECH 时在发送 ClientHello 前拒绝。仅提供 RC4、3DES 或其他 CBC MAC 的服务端仍待适配。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
+- VMess TLSMirror 的 `client-fingerprint: 360` 对应固定版 Mihomo 的 360 7.5。ClientHello 保留参考版的套件、签名算法、NPN、旧 Channel ID 和 SPDY/HTTP 1.1 ALPN 列表。独立 Mahoro 和 Front Door 与参考 Mihomo 完成四种 TLS 1.2 ECDHE AES-CBC/HMAC-SHA1 套件的抓包及转发对照，另强制 P-256、P-384、P-521 分别验证。实机覆盖内嵌 HTTP/1.1、TCP 和 UDP，Front Door 回退日志为空。该预设配置 ECH 时在发送 ClientHello 前拒绝。仅提供 3DES 或其他 CBC MAC 的服务端仍待对照。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
 - VMess TLSMirror 的 `client-fingerprint: chrome_psk_shuffle` 对应固定版 Mihomo 的 Chrome 106 Shuffle。实机抓包核对 GREASE 位置、扩展乱序、BoringSSL 填充、旧编号的 ALPS 与 Brotli 证书压缩通告。固定版 Mihomo、独立 Mahoro 和 Front Door 在 TLS 1.2 AES-GCM 与 CBC、TLS 1.3 X25519 与 P-384 重试下完成 TCP、UDP 转发，共 **12/12**。内嵌 HTTP/1.1、HTTP/2 和 HTTP/2 后台下载用例 **9/9** 通过，Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [内嵌流量实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 

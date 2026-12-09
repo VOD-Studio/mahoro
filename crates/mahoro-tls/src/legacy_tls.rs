@@ -10,6 +10,7 @@ use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use rustls_shaped::client::danger::HandshakeSignatureValid;
 use rustls_shaped::crypto::ActiveKeyExchange;
+use rustls_shaped::crypto::cipher::Tls12AeadAlgorithm;
 use rustls_shaped::crypto::hash::{self, Context, Hash, HashAlgorithm};
 use rustls_shaped::crypto::tls12::{
     LegacyClientAuth, LegacyClientConfig, LegacySignatureVerifier, Prf,
@@ -18,26 +19,57 @@ use rustls_shaped::pki_types::{CertificateDer, PrivateKeyDer, SubjectPublicKeyIn
 use rustls_shaped::server::ParsedCertificate;
 use rustls_shaped::sign::{CertifiedKey, Signer, SigningKey};
 use rustls_shaped::{
-    CertificateError, DigitallySignedStruct, Error, PeerIncompatible, SignatureAlgorithm,
-    SignatureScheme,
+    CertificateError, CipherSuite, CipherSuiteCommon, DigitallySignedStruct, Error,
+    PeerIncompatible, SignatureAlgorithm, SignatureScheme, SupportedCipherSuite, Tls12CipherSuite,
 };
 use sha1::{Digest, Sha1};
 
 pub(crate) fn config(tls10: bool, tls11: bool) -> Option<LegacyClientConfig> {
+    static TLS10: &[&[Tls12CipherSuite]] = &[
+        &crate::tls12_cbc::TLS10_SUITES,
+        crate::tls12_rc4::LEGACY_SUITES,
+    ];
+    static TLS11: &[&[Tls12CipherSuite]] = &[
+        &crate::tls12_cbc::TLS11_SUITES,
+        crate::tls12_rc4::LEGACY_SUITES,
+    ];
     (tls10 || tls11).then_some(LegacyClientConfig {
-        tls10: if tls10 {
-            &crate::tls12_cbc::TLS10_SUITES
-        } else {
-            &[]
-        },
-        tls11: if tls11 {
-            &crate::tls12_cbc::TLS11_SUITES
-        } else {
-            &[]
-        },
+        tls10: if tls10 { TLS10 } else { &[] },
+        tls11: if tls11 { TLS11 } else { &[] },
         verifier: &ServerSignature,
         client_auth: None,
     })
+}
+
+pub(crate) const fn suite(
+    template: SupportedCipherSuite,
+    suite: CipherSuite,
+    algorithm: &'static dyn Tls12AeadAlgorithm,
+) -> Tls12CipherSuite {
+    let SupportedCipherSuite::Tls12(template) = template else {
+        panic!("TLS 1.2 suite required");
+    };
+    Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite,
+            hash_provider: template.common.hash_provider,
+            confidentiality_limit: u64::MAX,
+        },
+        prf_provider: template.prf_provider,
+        kx: template.kx,
+        sign: template.sign,
+        aead_alg: algorithm,
+    }
+}
+
+pub(crate) const fn with_legacy_prf(
+    mut suite: Tls12CipherSuite,
+    sign: &'static [SignatureScheme],
+) -> Tls12CipherSuite {
+    suite.common.hash_provider = &LegacyHash;
+    suite.prf_provider = &LegacyPrf;
+    suite.sign = sign;
+    suite
 }
 
 #[derive(Debug)]

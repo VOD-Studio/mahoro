@@ -7,12 +7,14 @@ pub(crate) const MAX_FRAGMENT_SIZE: usize = MAX_FRAGMENT_LEN + PACKET_OVERHEAD;
 
 pub struct MessageFragmenter {
     max_frag: usize,
+    pub(crate) split_first_application_record: bool,
 }
 
 impl Default for MessageFragmenter {
     fn default() -> Self {
         Self {
             max_frag: MAX_FRAGMENT_LEN,
+            split_first_application_record: false,
         }
     }
 }
@@ -47,8 +49,8 @@ impl MessageFragmenter {
     ) -> impl ExactSizeIterator<Item = OutboundPlainMessage<'a>> {
         // For TLS 1.0 CBC, a one-byte record changes the chained IV before
         // encrypting the remaining application data.
-        let split_first = typ == ContentType::ApplicationData
-            && version == ProtocolVersion::TLSv1_0
+        let split_first = self.split_first_application_record
+            && typ == ContentType::ApplicationData
             && payload.len() > 1;
         Chunker {
             payload,

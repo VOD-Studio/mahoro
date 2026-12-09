@@ -1792,6 +1792,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
                     };
                     suites
                         .iter()
+                        .flat_map(|group| group.iter())
                         .find(|suite| suite.common.suite == server_hello.cipher_suite)
                         .map(SupportedCipherSuite::Tls12)
                 })
