@@ -6,12 +6,44 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use mahoro_net::datagram_queue::{ConnectedDatagram, DatagramIo, DatagramQueue, wildcard_addr};
-use mahoro_transport::hysteria::udp::PacketCodec;
+use mahoro_net::dialer::DialOptions;
+use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketCodec};
 use quinn_jls::udp::{RecvMeta, Transmit};
-use quinn_jls::{AsyncUdpSocket, UdpSender};
+use quinn_jls::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpSender};
 use tokio_util::sync::PollSender;
 
-use crate::adapter::DatagramSocket;
+use crate::adapter::{DatagramSocket, DialContext};
+
+pub(super) async fn open_endpoint(
+    context: &DialContext,
+    peer: SocketAddr,
+    options: &DialOptions,
+    codec: Option<PacketCodec>,
+) -> io::Result<Endpoint> {
+    let config = EndpointConfig::default();
+    let runtime = Arc::new(TokioRuntime);
+    if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
+        return Endpoint::new_with_abstract_socket(
+            config,
+            None,
+            Box::new(RoutedSocket::with_codec(socket, peer, codec)),
+            runtime,
+        );
+    }
+    let socket = context
+        .dialer
+        .bind_udp(wildcard_addr(peer), Some(options))?;
+    if let Some(codec) = codec {
+        Endpoint::new_with_abstract_socket(
+            config,
+            None,
+            Box::new(ObfuscatedSocket::new(socket, codec)),
+            runtime,
+        )
+    } else {
+        Endpoint::new(config, None, socket.into_std()?, runtime)
+    }
+}
 
 pub(super) struct ConnectedProxy {
     socket: Box<dyn DatagramSocket>,

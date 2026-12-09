@@ -1,7 +1,8 @@
+use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use quinn_jls::{RecvStream, SendStream, VarInt};
 use quinn_proto_jls::coding::Codec;
@@ -71,23 +72,53 @@ async fn read_field(
 pub struct Stream {
     _session: Arc<Session>,
     send: SendStream,
-    receive: RecvStream,
+    receive: Response,
+}
+
+type PendingResponse = Pin<Box<dyn Future<Output = io::Result<RecvStream>> + Send>>;
+
+enum Response {
+    Pending(PendingResponse),
+    Ready(RecvStream),
+    Failed,
 }
 
 impl Stream {
-    pub(super) async fn connect(
+    pub(super) async fn open(
         session: Arc<Session>,
         mut send: SendStream,
         mut receive: RecvStream,
         request: &[u8],
     ) -> io::Result<Self> {
         send.write_all(request).await.map_err(io::Error::other)?;
-        response(&mut receive).await?;
         Ok(Self {
             _session: session,
             send,
-            receive,
+            receive: Response::Pending(Box::pin(async move {
+                response(&mut receive).await?;
+                Ok(receive)
+            })),
         })
+    }
+
+    pub(super) async fn await_response(&mut self) -> io::Result<()> {
+        poll_fn(|cx| self.poll_response(cx)).await
+    }
+
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.receive {
+            Response::Pending(response) => match ready!(response.as_mut().poll(cx)) {
+                Ok(receive) => self.receive = Response::Ready(receive),
+                Err(error) => {
+                    self.receive = Response::Failed;
+                    let _ = self.send.finish();
+                    return Poll::Ready(Err(error));
+                }
+            },
+            Response::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Response::Ready(_) => {}
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -97,7 +128,15 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().receive).poll_read(cx, buffer)
+        let stream = self.get_mut();
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(stream.poll_response(cx))?;
+        let Response::Ready(receive) = &mut stream.receive else {
+            unreachable!("response is ready");
+        };
+        Pin::new(receive).poll_read(cx, buffer)
     }
 }
 

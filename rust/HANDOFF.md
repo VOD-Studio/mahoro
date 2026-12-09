@@ -206,11 +206,13 @@
 
 ## Hysteria 2
 
-- Salamander UDP 承载按报文生成 8 字节随机盐，以 BLAKE2b-256 循环掩码处理 QUIC 载荷。Rust 和固定版 Mihomo 所用 `sing-quic` 包装器在 IPv4 和 IPv6 回环均完成 TLS 1.3、`h3` ALPN、双向 128 KiB QUIC 流及 1 KiB QUIC 数据报回显，共 **2/2**。另用固定 Go 向量核对二进制口令、跨掩码边界和短包行为。守护进程的 Hysteria 2 入站和出站仍待接入。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版 Salamander](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/salamander.go)
+- Salamander UDP 承载按报文生成 8 字节随机盐，以 BLAKE2b-256 循环掩码处理 QUIC 载荷。Rust 和固定版 Mihomo 所用 `sing-quic` 包装器在 IPv4 和 IPv6 回环均完成 TLS 1.3、`h3` ALPN、双向 128 KiB QUIC 流及 1 KiB QUIC 数据报回显，共 **2/2**。另用固定 Go 向量核对二进制口令、跨掩码边界和短包行为。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版 Salamander](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/salamander.go)
 
-- Hysteria 2 客户端通过 HTTP/3 `POST /auth` 校验状态码 233，读取 UDP 开关及定速或自动模式。通过鉴权后，同一 QUIC 连接可以并发打开 TCP 流。固定版 `sing-quic` 服务实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，覆盖域名和 IPv6 目标、每流 128 KiB 双向传输、半关闭、错误口令返回 404，以及单个目标拒绝后连接继续服务。TCP 应答的长度检查和首段数据保留另有单元测试。守护进程配置仍待接入。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [协议规范](https://v2.hysteria.network/docs/developers/Protocol/)
+- Hysteria 2 客户端通过 HTTP/3 `POST /auth` 校验状态码 233，读取 UDP 开关及定速或自动模式。通过鉴权后，同一 QUIC 连接可以并发打开 TCP 流。固定版 `sing-quic` 服务实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，覆盖域名和 IPv6 目标、每流 128 KiB 双向传输、半关闭、错误口令返回 404，以及单个目标拒绝后连接继续服务。TCP 应答的长度检查和首段数据保留另有单元测试。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [协议规范](https://v2.hysteria.network/docs/developers/Protocol/)
 
 - Hysteria 2 UDP 业务使用客户端分配的会话 ID，通过同一条 QUIC 连接收发。固定版 `sing-quic` 服务实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，覆盖两条并发关联、空数据报、4 KiB 分片与重组、域名和 IPv6 目标、服务端停用 UDP、超限拒绝及连接关闭。单元测试核对两组交错 ID、乱序和重复分片。Rust 每条关联最多缓存 64 组未完成的分片，十秒未活动的分片状态失效。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
+
+- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。端口跳跃、Gecko、Realm 和命名入站仍待迁移。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
 
 ## ShadowQUIC
 

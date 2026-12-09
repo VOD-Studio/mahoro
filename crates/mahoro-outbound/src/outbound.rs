@@ -77,6 +77,7 @@ use crate::adapter::{
 mod anytls;
 mod ech;
 mod hysteria;
+mod hysteria2;
 mod mekya;
 mod quic_socket;
 mod rematch;
@@ -3478,7 +3479,10 @@ fn parse_base_proxy(
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
-    let port = if matches!(proxy_type.as_str(), "anytls" | "ssr" | "hysteria") {
+    let port = if matches!(
+        proxy_type.as_str(),
+        "anytls" | "ssr" | "hysteria" | "hysteria2"
+    ) {
         decoder
             .get_i64_opt("port")
             .ok()
@@ -3488,8 +3492,9 @@ fn parse_base_proxy(
         get_u16(map, "port")
     }
     .or_else(|| {
-        (proxy_type == "hysteria" && matches!(decoder.get("port"), None | Some(DynValue::Null)))
-            .then_some(0)
+        (matches!(proxy_type.as_str(), "hysteria" | "hysteria2")
+            && matches!(decoder.get("port"), None | Some(DynValue::Null)))
+        .then_some(0)
     })
     .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
@@ -3499,6 +3504,9 @@ fn parse_base_proxy(
             name, server, port, map, home,
         )?),
         "hysteria" => Arc::new(hysteria::Hysteria::from_config(
+            name, server, port, &decoder, home,
+        )?),
+        "hysteria2" => Arc::new(hysteria2::Hysteria2::from_config(
             name, server, port, &decoder, home,
         )?),
         "snell" => Arc::new(snell::SnellAdapter::from_config(

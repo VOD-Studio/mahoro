@@ -43,22 +43,30 @@ impl Session {
         password: &str,
         receive_bps: u64,
     ) -> io::Result<Arc<Self>> {
-        let (driver, authentication) = match timeout(
-            AUTH_TIMEOUT,
-            authenticate(&connection, password, receive_bps),
-        )
-        .await
-        {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
-                connection.close(0u32.into(), b"");
-                return Err(error);
-            }
-            Err(error) => {
-                connection.close(0u32.into(), b"");
-                return Err(error.into());
-            }
-        };
+        Self::authenticate_with_timeout(endpoint, connection, password, receive_bps, AUTH_TIMEOUT)
+            .await
+    }
+
+    /// Authenticate with the caller's deadline for the HTTP/3 exchange.
+    pub async fn authenticate_with_timeout(
+        endpoint: Endpoint,
+        connection: Connection,
+        password: &str,
+        receive_bps: u64,
+        deadline: Duration,
+    ) -> io::Result<Arc<Self>> {
+        let (driver, authentication) =
+            match timeout(deadline, authenticate(&connection, password, receive_bps)).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => {
+                    connection.close(0u32.into(), b"");
+                    return Err(error);
+                }
+                Err(error) => {
+                    connection.close(0u32.into(), b"");
+                    return Err(error.into());
+                }
+            };
         Ok(Arc::new(Self {
             _endpoint: endpoint,
             connection,
@@ -84,9 +92,16 @@ impl Session {
     }
 
     pub async fn connect(self: &Arc<Self>, target: &str) -> io::Result<Stream> {
+        let mut stream = self.open_tcp(target).await?;
+        stream.await_response().await?;
+        Ok(stream)
+    }
+
+    /// Open a stream that can forward client bytes before the proxy acknowledges the target.
+    pub async fn open_tcp(self: &Arc<Self>, target: &str) -> io::Result<Stream> {
         let request = super::tcp::request(target)?;
         let (send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
-        Stream::connect(self.clone(), send, receive, &request).await
+        Stream::open(self.clone(), send, receive, &request).await
     }
 
     pub fn associate(self: &Arc<Self>, udp_mtu: usize) -> io::Result<Association> {
@@ -113,7 +128,7 @@ async fn authenticate(
     password: &str,
     receive_bps: u64,
 ) -> io::Result<(JoinSet<()>, Authentication)> {
-    let mut password = HeaderValue::from_str(password)
+    let mut password = HeaderValue::from_bytes(password.as_bytes())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     password.set_sensitive(true);
     let request = http::Request::post("https://hysteria/auth")

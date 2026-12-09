@@ -13,7 +13,7 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::{ConnectedDatagram, DatagramIo, wildcard_addr};
 use mahoro_tls::client::{EchSource, TlsClientOptions};
 use mahoro_transport::hysteria::hopping::{self, Ports};
-use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketCodec};
+use mahoro_transport::hysteria::udp::PacketCodec;
 use mahoro_transport::hysteria::{Association, PATH_MTU_DISCOVERY_AVAILABLE, Session};
 use mahoro_transport::shadowquic::configure_receive_windows;
 use mahoro_transport::socks5::SocksAddr;
@@ -25,7 +25,7 @@ use quinn_jls::{
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use super::quic_socket::{ConnectedProxy, RoutedSocket};
+use super::quic_socket::{ConnectedProxy, RoutedSocket, open_endpoint};
 use super::{ClientKeyFiles, ech};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
@@ -273,8 +273,6 @@ impl Hysteria {
             let mut config = ClientConfig::new(Arc::new(crypto));
             config.transport_config(Arc::new(transport));
 
-            let endpoint_config = EndpointConfig::default();
-            let runtime = Arc::new(TokioRuntime);
             let codec = self.codec();
             let endpoint = if let Some((ports, interval)) = &self.hopping {
                 let route = PooledDialContext::new(context);
@@ -299,32 +297,13 @@ impl Hysteria {
                 })
                 .await?;
                 Endpoint::new_with_abstract_socket(
-                    endpoint_config,
+                    EndpointConfig::default(),
                     None,
                     Box::new(RoutedSocket::from_queue(queue, codec)),
-                    runtime,
-                )?
-            } else if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
-                Endpoint::new_with_abstract_socket(
-                    endpoint_config,
-                    None,
-                    Box::new(RoutedSocket::with_codec(socket, peer, codec)),
-                    runtime,
+                    Arc::new(TokioRuntime),
                 )?
             } else {
-                let socket = context
-                    .dialer
-                    .bind_udp(wildcard_addr(peer), Some(&options))?;
-                if let Some(codec) = codec {
-                    Endpoint::new_with_abstract_socket(
-                        endpoint_config,
-                        None,
-                        Box::new(ObfuscatedSocket::new(socket, codec)),
-                        runtime,
-                    )?
-                } else {
-                    Endpoint::new(endpoint_config, None, socket.into_std()?, runtime)?
-                }
+                open_endpoint(context, peer, &options, codec).await?
             };
             let connection = endpoint
                 .connect_with(config, peer, sni)
