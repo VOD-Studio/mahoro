@@ -2404,20 +2404,54 @@ fn parse_vmess_jls(
             return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
         }
     }
-    let host = match network {
-        StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => &ws.host,
-        _ => server,
-    };
+    let host = vmess_tls_host(server, network);
     let Some(jls) = parse_proxy_jls(fields, host, network, "servername")? else {
         return Ok(None);
     };
     parse_shadow_tls(fields)?;
-    parse_restls(fields)?;
     reject_conflicting_tls_options(fields, "jls-opts", &[("tlsmirror-opts", &["primary-key"])])?;
     if !tls_enabled {
         return Err("JLS requires TLS".to_owned());
     }
     Ok(Some(jls))
+}
+
+fn vmess_tls_host<'a>(server: &'a str, network: &'a StreamNetwork) -> &'a str {
+    match network {
+        StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => &ws.host,
+        _ => server,
+    }
+}
+
+fn parse_vmess_restls(
+    fields: &StructureDecoder<'_>,
+    server: &str,
+    network: &StreamNetwork,
+    tls: Option<&mut TlsClientOptions>,
+) -> Result<Option<RestlsClient>, String> {
+    let Some(restls) = parse_restls(fields)? else {
+        return Ok(None);
+    };
+    parse_shadow_tls(fields)?;
+    reject_conflicting_tls_options(
+        fields,
+        "restls-opts",
+        &[("tlsmirror-opts", &["primary-key"])],
+    )?;
+    let tls = tls.ok_or_else(|| "Restls requires TLS".to_owned())?;
+    let text = |key| {
+        fields
+            .get_string_opt(key)
+            .map(|value| value.filter(|text| !text.is_empty()))
+            .map_err(|error| error.to_string())
+    };
+    if text("network")?.is_some_and(|value| matches!(value.as_str(), "mkcp" | "kcp")) {
+        return Err("Restls only supports TCP transports".to_owned());
+    }
+    tls.server_name =
+        text("servername")?.or_else(|| Some(vmess_tls_host(server, network).to_owned()));
+    tls.certificate_name = text("name-cert-verify")?;
+    Ok(Some(restls))
 }
 
 fn parse_jls_plugin(
@@ -3130,7 +3164,14 @@ fn parse_base_proxy(
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            if let Some(jls) = parse_vmess_jls(
+            if let Some(restls) = parse_vmess_restls(
+                &fields,
+                &adapter.server,
+                &adapter.network,
+                adapter.tls.as_mut(),
+            )? {
+                adapter.tls_layer = TlsLayer::Restls(restls);
+            } else if let Some(jls) = parse_vmess_jls(
                 &fields,
                 &adapter.server,
                 &adapter.network,

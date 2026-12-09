@@ -385,42 +385,39 @@ impl Drop for ProxyListeners {
 
 fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
     let options = &config.tls;
-    if let NamedProxyProtocol::Trojan { allow_insecure, .. } = config.protocol
-        && (options.certificate.is_empty() || options.private_key.is_empty())
-    {
-        if ClientAuthMode::from_config(
+    let missing_cert = options.certificate.is_empty() || options.private_key.is_empty();
+    if missing_cert
+        && matches!(
+            config.protocol,
+            NamedProxyProtocol::Trojan { .. }
+                | NamedProxyProtocol::Vless { .. }
+                | NamedProxyProtocol::Vmess { .. }
+        )
+        && ClientAuthMode::from_config(
             &options.client_auth_type,
             !options.client_auth_cert.is_empty(),
         ) != ClientAuthMode::None
-        {
-            return Err("client-auth requires certificate".to_owned());
-        }
-        if !allow_insecure
-            && config.trojan_ss.is_none()
-            && config.shadow_tls.is_none()
-            && config.restls.is_none()
-            && config.jls.is_none()
-        {
-            return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
-        }
+    {
+        return Err("client-auth requires certificate".to_owned());
+    }
+    if let NamedProxyProtocol::Trojan { allow_insecure, .. } = config.protocol
+        && missing_cert
+        && !allow_insecure
+        && config.trojan_ss.is_none()
+        && config.shadow_tls.is_none()
+        && config.restls.is_none()
+        && config.jls.is_none()
+    {
+        return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
     }
     if let NamedProxyProtocol::Vless { allow_insecure, .. } = config.protocol
-        && (options.certificate.is_empty() || options.private_key.is_empty())
+        && missing_cert
+        && !allow_insecure
+        && config.shadow_tls.is_none()
+        && config.restls.is_none()
+        && config.jls.is_none()
     {
-        if ClientAuthMode::from_config(
-            &options.client_auth_type,
-            !options.client_auth_cert.is_empty(),
-        ) != ClientAuthMode::None
-        {
-            return Err("client-auth requires certificate".to_owned());
-        }
-        if !allow_insecure
-            && config.shadow_tls.is_none()
-            && config.restls.is_none()
-            && config.jls.is_none()
-        {
-            return Err("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".to_owned());
-        }
+        return Err("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".to_owned());
     }
     let tls = tls::ProxyTls::load(
         home,
