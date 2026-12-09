@@ -242,7 +242,7 @@ impl Signer for P521ClientKey {
     }
 }
 
-pub(crate) struct LegacyHash;
+struct LegacyHash;
 
 #[derive(Clone, Default)]
 struct LegacyTranscript {
@@ -299,7 +299,7 @@ impl Context for LegacyTranscript {
     }
 }
 
-pub(crate) struct LegacyPrf;
+struct LegacyPrf;
 
 impl Prf for LegacyPrf {
     fn for_key_exchange(

@@ -1,14 +1,15 @@
-//! AES-CBC suites for ClientHello profiles that offer them.
+//! AES and 3DES CBC suites for ClientHello profiles that offer them.
 
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 
-use aes::cipher::consts::U16;
+use aes::cipher::typenum::Unsigned;
 use aes::cipher::{
-    BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, InnerIvInit,
-    KeyInit, block_padding::NoPadding,
+    Block, BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt,
+    BlockSizeUser, InnerIvInit, KeyInit, block_padding::NoPadding,
 };
 use aes::{Aes128, Aes256};
+use des::TdesEde3;
 use rustls_shaped::crypto::cipher::{
     AeadKey, InboundOpaqueMessage, InboundPlainMessage, KeyBlockShape, MessageDecrypter,
     MessageEncrypter, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
@@ -24,9 +25,9 @@ use sha2::block_api::compress256 as compress_sha256;
 use subtle::{ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::legacy_tls::suite;
+use crate::legacy_tls::{suite, with_legacy_prf};
+use crate::tls12_rsa::with_rsa_key_transport;
 
-const BLOCK_LEN: usize = 16;
 const MAX_MAC_LEN: usize = 32;
 const MAX_PADDING: usize = 256;
 const MAX_CONTENT: usize = 16 * 1024;
@@ -49,8 +50,27 @@ static AES256_SHA1: CbcSuite<Aes256, 5> = CbcSuite::new(&SHA1);
 static AES128_SHA256: CbcSuite<Aes128, 8> = CbcSuite::new(&SHA256);
 static AES128_SHA1_CHAINED: CbcSuite<Aes128, 5> = CbcSuite::new(&SHA1).with_chained_iv();
 static AES256_SHA1_CHAINED: CbcSuite<Aes256, 5> = CbcSuite::new(&SHA1).with_chained_iv();
+static TDES_SHA1: CbcSuite<TdesEde3, 5> = CbcSuite::new(&SHA1);
+static TDES_SHA1_CHAINED: CbcSuite<TdesEde3, 5> = CbcSuite::new(&SHA1).with_chained_iv();
+
+const fn tdes_ecdhe(algorithm: &'static dyn Tls12AeadAlgorithm) -> Tls12CipherSuite {
+    suite(
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+        algorithm,
+    )
+}
+
+const fn tdes_rsa(algorithm: &'static dyn Tls12AeadAlgorithm) -> Tls12CipherSuite {
+    with_rsa_key_transport(suite(
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+        algorithm,
+    ))
+}
 
 pub(crate) const SUITES: &[SupportedCipherSuite] = &[
+    SupportedCipherSuite::Tls12(&tdes_ecdhe(&TDES_SHA1)),
     SupportedCipherSuite::Tls12(&suite(
         cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
@@ -84,6 +104,7 @@ pub(crate) const SUITES: &[SupportedCipherSuite] = &[
 ];
 
 pub(crate) const RSA_SUITES: &[SupportedCipherSuite] = &[
+    SupportedCipherSuite::Tls12(&tdes_rsa(&TDES_SHA1)),
     SupportedCipherSuite::Tls12(&crate::tls12_rsa::with_rsa_key_transport(suite(
         cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
@@ -104,49 +125,65 @@ pub(crate) const RSA_SUITES: &[SupportedCipherSuite] = &[
 const fn legacy_suites(
     aes128: &'static dyn Tls12AeadAlgorithm,
     aes256: &'static dyn Tls12AeadAlgorithm,
-) -> [Tls12CipherSuite; 6] {
+    tdes: &'static dyn Tls12AeadAlgorithm,
+) -> [Tls12CipherSuite; 8] {
     let ecdsa = cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
     let rsa = cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
-    let mut suites = [
-        suite(
-            ecdsa,
-            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
-            aes128,
+    let ecdsa_sign = &[SignatureScheme::ECDSA_SHA1_Legacy];
+    let rsa_sign = &[SignatureScheme::RSA_PKCS1_SHA1];
+    [
+        with_legacy_prf(
+            suite(
+                ecdsa,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+                aes128,
+            ),
+            ecdsa_sign,
         ),
-        suite(
-            ecdsa,
-            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-            aes256,
+        with_legacy_prf(
+            suite(
+                ecdsa,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+                aes256,
+            ),
+            ecdsa_sign,
         ),
-        suite(rsa, CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, aes128),
-        suite(rsa, CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA, aes256),
-        crate::tls12_rsa::with_rsa_key_transport(suite(
-            rsa,
-            CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
-            aes128,
-        )),
-        crate::tls12_rsa::with_rsa_key_transport(suite(
-            rsa,
-            CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
-            aes256,
-        )),
-    ];
-    suites[0].sign = &[SignatureScheme::ECDSA_SHA1_Legacy];
-    suites[1].sign = suites[0].sign;
-    suites[2].sign = &[SignatureScheme::RSA_PKCS1_SHA1];
-    suites[3].sign = suites[2].sign;
-    let mut index = 0;
-    while index < suites.len() {
-        suites[index].common.hash_provider = &crate::legacy_tls::LegacyHash;
-        suites[index].prf_provider = &crate::legacy_tls::LegacyPrf;
-        index += 1;
-    }
-    suites
+        with_legacy_prf(
+            suite(rsa, CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, aes128),
+            rsa_sign,
+        ),
+        with_legacy_prf(
+            suite(rsa, CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA, aes256),
+            rsa_sign,
+        ),
+        with_legacy_prf(
+            with_rsa_key_transport(suite(
+                rsa,
+                CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
+                aes128,
+            )),
+            &[],
+        ),
+        with_legacy_prf(
+            with_rsa_key_transport(suite(
+                rsa,
+                CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
+                aes256,
+            )),
+            &[],
+        ),
+        with_legacy_prf(tdes_ecdhe(tdes), rsa_sign),
+        with_legacy_prf(tdes_rsa(tdes), &[]),
+    ]
 }
 
-pub(crate) static TLS10_SUITES: [Tls12CipherSuite; 6] =
-    legacy_suites(&AES128_SHA1_CHAINED, &AES256_SHA1_CHAINED);
-pub(crate) static TLS11_SUITES: [Tls12CipherSuite; 6] = legacy_suites(&AES128_SHA1, &AES256_SHA1);
+pub(crate) static TLS10_SUITES: [Tls12CipherSuite; 8] = legacy_suites(
+    &AES128_SHA1_CHAINED,
+    &AES256_SHA1_CHAINED,
+    &TDES_SHA1_CHAINED,
+);
+pub(crate) static TLS11_SUITES: [Tls12CipherSuite; 8] =
+    legacy_suites(&AES128_SHA1, &AES256_SHA1, &TDES_SHA1);
 
 struct CbcSuite<C, const WORDS: usize> {
     hash: &'static ShaParameters<WORDS>,
@@ -154,7 +191,7 @@ struct CbcSuite<C, const WORDS: usize> {
     chained_iv: bool,
 }
 
-impl<C: KeyInit, const WORDS: usize> CbcSuite<C, WORDS> {
+impl<C: KeyInit + BlockSizeUser, const WORDS: usize> CbcSuite<C, WORDS> {
     const fn new(hash: &'static ShaParameters<WORDS>) -> Self {
         Self {
             hash,
@@ -170,7 +207,7 @@ impl<C: KeyInit, const WORDS: usize> CbcSuite<C, WORDS> {
 
     fn record(&self, key: &AeadKey, iv: &[u8], mac_key: &[u8]) -> CbcRecord<C, WORDS> {
         CbcRecord {
-            aes: C::new_from_slice(key.as_ref()).expect("TLS suite's AES key size"),
+            cipher: C::new_from_slice(key.as_ref()).expect("TLS CBC suite's key size"),
             mac: CbcMac::new(self.hash, mac_key),
             chained_iv: self
                 .chained_iv
@@ -181,13 +218,7 @@ impl<C: KeyInit, const WORDS: usize> CbcSuite<C, WORDS> {
 
 impl<C, const WORDS: usize> Tls12AeadAlgorithm for CbcSuite<C, WORDS>
 where
-    C: KeyInit
-        + BlockCipherEncrypt<BlockSize = U16>
-        + BlockCipherDecrypt<BlockSize = U16>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
+    C: KeyInit + BlockCipherEncrypt + BlockCipherDecrypt + Clone + Send + Sync + 'static,
 {
     fn mac_key_len(&self) -> usize {
         CbcMac::<WORDS>::LEN
@@ -196,7 +227,11 @@ where
     fn key_block_shape(&self) -> KeyBlockShape {
         KeyBlockShape {
             enc_key_len: C::key_size(),
-            fixed_iv_len: if self.chained_iv { BLOCK_LEN } else { 0 },
+            fixed_iv_len: if self.chained_iv {
+                C::BlockSize::USIZE
+            } else {
+                0
+            },
             explicit_nonce_len: 0,
         }
     }
@@ -238,27 +273,28 @@ where
     }
 }
 
-struct CbcRecord<C, const WORDS: usize> {
-    aes: C,
+struct CbcRecord<C: BlockSizeUser, const WORDS: usize> {
+    cipher: C,
     mac: CbcMac<WORDS>,
-    chained_iv: Option<[u8; BLOCK_LEN]>,
+    chained_iv: Option<Block<C>>,
 }
 
-impl<C, const WORDS: usize> CbcRecord<C, WORDS> {
+impl<C: BlockSizeUser, const WORDS: usize> CbcRecord<C, WORDS> {
     fn explicit_iv_len(&self) -> usize {
         if self.chained_iv.is_some() {
             0
         } else {
-            BLOCK_LEN
+            C::BlockSize::USIZE
         }
     }
 }
 
-impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: usize>
-    MessageEncrypter for CbcRecord<C, WORDS>
+impl<C: BlockCipherEncrypt + Clone + Send + Sync, const WORDS: usize> MessageEncrypter
+    for CbcRecord<C, WORDS>
 {
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        self.explicit_iv_len() + ((payload_len + CbcMac::<WORDS>::LEN) / BLOCK_LEN + 1) * BLOCK_LEN
+        let block_len = C::BlockSize::USIZE;
+        self.explicit_iv_len() + ((payload_len + CbcMac::<WORDS>::LEN) / block_len + 1) * block_len
     }
 
     fn encrypt(
@@ -270,10 +306,10 @@ impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: 
         let encrypted_len = self.encrypted_payload_len(content_len);
         let prefix_len = self.explicit_iv_len();
         let mut payload = PrefixedPayload::with_capacity(encrypted_len);
-        let iv = match self.chained_iv {
+        let iv = match self.chained_iv.clone() {
             Some(iv) => iv,
             None => {
-                let mut iv = [0; BLOCK_LEN];
+                let mut iv = Block::<C>::default();
                 getrandom::fill(&mut iv).map_err(|_| Error::FailedToGetRandomBytes)?;
                 payload.extend_from_slice(&iv);
                 iv
@@ -292,13 +328,15 @@ impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: 
         );
         payload.extend_from_slice(tag);
         let padding_len = encrypted_len - prefix_len - content_len - tag.len();
-        payload.extend_from_slice(&[(padding_len - 1) as u8; BLOCK_LEN][..padding_len]);
+        let mut padding = Block::<C>::default();
+        padding[..padding_len].fill((padding_len - 1) as u8);
+        payload.extend_from_slice(&padding[..padding_len]);
         let ciphertext = &mut payload.as_mut()[prefix_len..];
-        cbc::Encryptor::inner_iv_init(self.aes.clone(), &iv.into())
+        cbc::Encryptor::inner_iv_init(self.cipher.clone(), &iv)
             .encrypt_padded::<NoPadding>(ciphertext, ciphertext.len())
             .map_err(|_| Error::EncryptError)?;
         if let Some(iv) = self.chained_iv.as_mut() {
-            *iv = *ciphertext.last_chunk::<BLOCK_LEN>().unwrap();
+            iv.copy_from_slice(&ciphertext[ciphertext.len() - C::BlockSize::USIZE..]);
         }
         Ok(OutboundOpaqueMessage::new(
             message.typ,
@@ -308,8 +346,8 @@ impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: 
     }
 }
 
-impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: usize>
-    MessageDecrypter for CbcRecord<C, WORDS>
+impl<C: BlockCipherDecrypt + Clone + Send + Sync, const WORDS: usize> MessageDecrypter
+    for CbcRecord<C, WORDS>
 {
     fn decrypt<'a>(
         &mut self,
@@ -317,24 +355,32 @@ impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: 
         seq: u64,
     ) -> Result<InboundPlainMessage<'a>, Error> {
         let prefix_len = self.explicit_iv_len();
-        let (iv, ciphertext) = match self.chained_iv {
-            Some(iv) => (iv, &mut *message.payload),
-            None => {
-                let (iv, ciphertext) = message
-                    .payload
-                    .split_first_chunk_mut::<BLOCK_LEN>()
-                    .ok_or(Error::DecryptError)?;
-                (*iv, ciphertext)
-            }
+        let Some((explicit_iv, ciphertext)) = message.payload.split_at_mut_checked(prefix_len)
+        else {
+            return Err(Error::DecryptError);
         };
+        let block_len = C::BlockSize::USIZE;
         let mac_len = CbcMac::<WORDS>::LEN;
-        if ciphertext.len() <= mac_len || ciphertext.len() > MAX_CONTENT + mac_len + MAX_PADDING {
+        if ciphertext.len() <= mac_len
+            || ciphertext.len() > MAX_CONTENT + mac_len + MAX_PADDING
+            || !ciphertext.len().is_multiple_of(block_len)
+        {
             return Err(Error::DecryptError);
         }
-        let next_iv = self
-            .chained_iv
-            .map(|_| *ciphertext.last_chunk::<BLOCK_LEN>().unwrap());
-        let plaintext = cbc::Decryptor::inner_iv_init(self.aes.clone(), &iv.into())
+        let (iv, next_iv) = match self.chained_iv.clone() {
+            Some(iv) => (
+                iv,
+                Some(
+                    Block::<C>::try_from(&ciphertext[ciphertext.len() - block_len..])
+                        .expect("last CBC block"),
+                ),
+            ),
+            None => (
+                Block::<C>::try_from(&*explicit_iv).expect("explicit CBC IV length"),
+                None,
+            ),
+        };
+        let plaintext = cbc::Decryptor::inner_iv_init(self.cipher.clone(), &iv)
             .decrypt_padded::<NoPadding>(ciphertext)
             .map_err(|_| Error::DecryptError)?;
 
@@ -540,38 +586,48 @@ mod tests {
 
     #[test]
     fn cbc_accepts_long_padding_and_rejects_invalid_records() {
-        assert_cbc_record::<Hmac<Sha1>, 5>(&SHA1, &SHA1_KEY);
-        assert_cbc_record::<Hmac<Sha256>, 8>(&SHA256, &SHA256_KEY);
+        let aes = Aes128::new(&[0x17; 16].into());
+        let tdes = TdesEde3::new(&std::array::from_fn(|index| index as u8).into());
+        assert_cbc_record::<_, Hmac<Sha1>, 5>(aes.clone(), &SHA1, &SHA1_KEY);
+        assert_cbc_record::<_, Hmac<Sha256>, 8>(aes, &SHA256, &SHA256_KEY);
+        assert_cbc_record::<_, Hmac<Sha1>, 5>(tdes, &SHA1, &SHA1_KEY);
     }
 
-    fn assert_cbc_record<H: Mac + hmac::KeyInit, const WORDS: usize>(
+    fn assert_cbc_record<C, H, const WORDS: usize>(
+        block_cipher: C,
         hash: &'static ShaParameters<WORDS>,
         key: &[u8],
-    ) {
+    ) where
+        C: BlockCipherEncrypt + BlockCipherDecrypt + Clone + Send + Sync,
+        H: Mac + hmac::KeyInit,
+    {
         let typ = ContentType::ApplicationData;
         let version = ProtocolVersion::TLSv1_2;
-        let aes = Aes128::new(&[0x17; 16].into());
+        let block_len = C::BlockSize::USIZE;
         let mut cipher = CbcRecord {
-            aes: aes.clone(),
+            cipher: block_cipher.clone(),
             mac: CbcMac::new(hash, key),
             chained_iv: None,
         };
-        let plaintext = &([42; BLOCK_LEN * 3])[..BLOCK_LEN * 3 - CbcMac::<WORDS>::LEN];
+        let plaintext = &([42; 48])[..48 - CbcMac::<WORDS>::LEN];
         let tag = reference_mac::<H>(
             key,
             &make_tls12_aad(7, typ, version, plaintext.len()),
             plaintext,
         );
-        let mut record = vec![0x28; BLOCK_LEN];
+        let mut record = vec![0x28; block_len];
         record.extend_from_slice(plaintext);
         record.extend_from_slice(&tag);
         record.extend_from_slice(&[255; MAX_PADDING]);
 
         let seal = |mut record: Vec<u8>| {
-            let (iv, body) = record.split_first_chunk_mut::<BLOCK_LEN>().unwrap();
-            cbc::Encryptor::inner_iv_init(aes.clone(), &(*iv).into())
-                .encrypt_padded::<NoPadding>(body, body.len())
-                .unwrap();
+            let (iv, body) = record.split_at_mut(block_len);
+            cbc::Encryptor::inner_iv_init(
+                block_cipher.clone(),
+                &Block::<C>::try_from(&*iv).unwrap(),
+            )
+            .encrypt_padded::<NoPadding>(body, body.len())
+            .unwrap();
             record
         };
         let valid = &mut seal(record.clone());
@@ -582,7 +638,7 @@ mod tests {
                 .payload,
             plaintext,
         );
-        for offset in [BLOCK_LEN + plaintext.len(), record.len() - 2] {
+        for offset in [block_len + plaintext.len(), record.len() - 2] {
             let mut invalid = record.clone();
             invalid[offset] ^= 1;
             let mut invalid = seal(invalid);

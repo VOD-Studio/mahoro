@@ -37,6 +37,7 @@ LEGACY_COVERS = {
     "ios": ("ecdhe-ecdsa", "ecdhe-ecdsa256-p384", "ecdhe-ecdsa-p521"),
     "360": ("rsa", "rsa256"),
 }
+TDES_COVERS = {"360": "3des-rsa", "ios": "3des-ecdhe-rsa"}
 RANDOM_FINGERPRINTS = {
     (0x0A0A, 0x1301, 0x1302, 0x1303, 0xC02B): "chrome",
     (0x0A0A, 0x1302, 0x1303, 0x1301, 0xC02C): "safari",
@@ -216,7 +217,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             node.update(certificate=certificate.read_text(), **{"private-key": key.read_text()})
         if profile in (
             "traffic-h1-tls12-chacha", "traffic-h1-tls12-randomized", "tls12-static-rsa-gcm128-http",
-        ) or profile.startswith(("tls10-", "tls11-", "tls12-cbc-", "tls12-static-rsa-cbc", "tls12-rc4-")):
+        ) or profile.startswith(("tls10-", "tls11-", "tls12-cbc-", "tls12-static-rsa-cbc", "tls12-rc4-", "tls12-3des-")):
             # A carrier without an explicit nonce needs application
             # records in both directions before TLSMirror can carry data.
             node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
@@ -352,6 +353,7 @@ def main():
     covers.add_argument("--legacy-tls", action="store_true", help="compare TLS 1.0 and 1.1 AES-CBC handshakes")
     covers.add_argument("--legacy-mtls", action="store_true", help="compare TLS 1.0 and 1.1 client authentication")
     covers.add_argument("--rc4", action="store_true", help="compare the 360 fingerprint on RC4/HMAC-SHA1 covers")
+    covers.add_argument("--3des", dest="triple_des", action="store_true", help="compare 3DES-CBC/HMAC-SHA1 carriers")
     args = parser.parse_args()
     if args.tls12_cbc and args.client_fingerprint == "random":
         parser.error("--tls12-cbc requires a fixed fingerprint")
@@ -361,6 +363,8 @@ def main():
         parser.error("--legacy-mtls uses the ios fingerprint")
     if args.rc4 and args.client_fingerprint not in (None, "360"):
         parser.error("--rc4 uses the 360 fingerprint")
+    if args.triple_des and args.client_fingerprint and args.client_fingerprint not in TDES_COVERS:
+        parser.error("--3des uses the ios and 360 fingerprints")
     original = str(Path(args.original).resolve())
     binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
@@ -384,6 +388,8 @@ def main():
             fingerprints = tuple(LEGACY_COVERS)
         elif args.rc4:
             fingerprints = ("360",)
+        elif args.triple_des:
+            fingerprints = tuple(TDES_COVERS)
         else:
             fingerprints = FINGERPRINTS
         for fingerprint in fingerprints:
@@ -428,6 +434,8 @@ def main():
             elif args.rc4:
                 profiles = tuple(f"{version}-rc4-{key_exchange}" for version in ("tls10", "tls11", "tls12")
                                  for key_exchange in ("rsa", "ecdhe-rsa", "ecdhe-ecdsa"))
+            elif args.triple_des:
+                profiles = tuple(f"{version}-{TDES_COVERS[fingerprint]}" for version in ("tls10", "tls11", "tls12"))
             else:
                 legacy = tuple(f"{version}-{cover}" for version in ("tls10", "tls11")
                                for cover in LEGACY_COVERS.get(fingerprint, ()))

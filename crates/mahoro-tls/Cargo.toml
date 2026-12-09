@@ -18,6 +18,7 @@ openssl-ech = ["dep:foreign-types", "dep:openssl", "dep:openssl-sys", "dep:pem"]
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", features = ["zeroize"] }
+des = { version = "0.9", features = ["zeroize"] }
 foreign-types = { version = "0.3", optional = true }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
