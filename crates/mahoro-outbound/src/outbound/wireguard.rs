@@ -1,5 +1,6 @@
 //! Userspace WireGuard outbound, with the normal Mahoro routing and socket options.
 
+mod awg;
 mod dns;
 mod socket;
 
@@ -40,6 +41,7 @@ pub(super) struct WireGuard {
     keepalive: Option<u16>,
     mtu: u16,
     congestion: Option<TcpCongestion>,
+    awg: Option<awg::Config>,
     udp: bool,
     preference: DirectIpPreference,
     nameservers: Vec<NameServer>,
@@ -62,10 +64,6 @@ struct PeerConfig {
 
 impl WireGuard {
     pub(super) fn from_config(name: String, config: &StructureDecoder<'_>) -> Result<Self, String> {
-        if matches!(config.get("amnezia-wg-option"), Some(value) if !matches!(value, DynValue::Null))
-        {
-            return Err("AmneziaWG is not available in this build".to_owned());
-        }
         let nameservers = if flag(config, "remote-dns-resolve")? {
             list(config, "dns")?
                 .iter()
@@ -133,6 +131,7 @@ impl WireGuard {
             peers,
             mtu,
             congestion,
+            awg: awg::Config::parse(config, mtu)?,
             keepalive: (keepalive != 0).then_some(keepalive),
             udp: flag(config, "udp")?,
             preference: DirectIpPreference::from_config(&string(config, "ip-version")?),
@@ -205,18 +204,20 @@ impl WireGuard {
         let runtime = runtime.clone();
         // Finish the peer and socket update together if the initiating connection is cancelled.
         tokio::spawn(async move {
-            runtime
-                .device
-                .write(async |device| {
-                    for (public_key, endpoint) in changed {
-                        device
-                            .modify_peer(&public_key, |peer| peer.set_endpoint(Some(endpoint)))
-                            .await;
-                    }
-                    runtime.transport.install(binding);
-                })
-                .await
-                .map_err(io::Error::other)?;
+            match &runtime.device {
+                RuntimeDevice::WireGuard(device) => device
+                    .write(async |device| {
+                        for (public_key, endpoint) in changed {
+                            device
+                                .modify_peer(&public_key, |peer| peer.set_endpoint(Some(endpoint)))
+                                .await;
+                        }
+                        runtime.transport.install(binding);
+                    })
+                    .await
+                    .map_err(io::Error::other)?,
+                RuntimeDevice::Amnezia { .. } => runtime.transport.install(binding),
+            }
             *updated_at = Instant::now();
             Ok(())
         })
@@ -225,23 +226,7 @@ impl WireGuard {
     }
 
     async fn start(&self, context: &DialContext) -> io::Result<Arc<Runtime>> {
-        let mut peers = Vec::with_capacity(self.peers.len());
         let endpoints = self.resolve_endpoints(context).await?;
-        for (config, &(endpoint, _)) in self.peers.iter().zip(&endpoints) {
-            let mut peer = Peer::new(config.public_key).with_endpoint(endpoint);
-            peer.preshared_key = config.preshared_key;
-            peer.keepalive = self.keepalive;
-            for network in &config.allowed {
-                peer.allowed_ips.push(
-                    network
-                        .trunc()
-                        .to_string()
-                        .parse()
-                        .map_err(io::Error::other)?,
-                );
-            }
-            peers.push(peer);
-        }
         let (stack, input, output) =
             IpStack::open(&self.local_addresses, self.mtu, self.congestion)?;
         let mut options: DialOptions = context.dialer.default_options().clone();
@@ -251,21 +236,59 @@ impl WireGuard {
         if self.routing_mark.is_some() {
             options.routing_mark = self.routing_mark;
         }
-        let transport = Transport::new(context, endpoints, options, self.backoff.clone());
-        let device = DeviceBuilder::new()
-            .with_udp(transport.clone())
-            .with_ip_pair(
-                IpWrite(input),
-                IpRead {
-                    output,
-                    mtu: self.mtu,
-                },
-            )
-            .with_private_key(self.private_key.clone())
-            .with_peers(peers)
-            .build()
-            .await
-            .map_err(io::Error::other)?;
+        let transport = Transport::new(
+            context,
+            endpoints.clone(),
+            options,
+            self.backoff.clone(),
+            self.awg.is_none(),
+        );
+        let device = if let Some(awg) = &self.awg {
+            RuntimeDevice::Amnezia {
+                _worker: awg
+                    .start(
+                        &self.private_key,
+                        &self.peers,
+                        self.keepalive,
+                        transport.clone(),
+                        input,
+                        output,
+                    )
+                    .await?,
+            }
+        } else {
+            let mut peers = Vec::with_capacity(self.peers.len());
+            for (config, (endpoint, _)) in self.peers.iter().zip(endpoints) {
+                let mut peer = Peer::new(config.public_key).with_endpoint(endpoint);
+                peer.preshared_key = config.preshared_key;
+                peer.keepalive = self.keepalive;
+                for network in &config.allowed {
+                    peer.allowed_ips.push(
+                        network
+                            .trunc()
+                            .to_string()
+                            .parse()
+                            .map_err(io::Error::other)?,
+                    );
+                }
+                peers.push(peer);
+            }
+            let device = DeviceBuilder::new()
+                .with_udp(transport.clone())
+                .with_ip_pair(
+                    IpWrite(input),
+                    IpRead {
+                        output,
+                        mtu: self.mtu,
+                    },
+                )
+                .with_private_key(self.private_key.clone())
+                .with_peers(peers)
+                .build()
+                .await
+                .map_err(io::Error::other)?;
+            RuntimeDevice::WireGuard(device)
+        };
         let ipv6 = self
             .local_addresses
             .iter()
@@ -532,11 +555,16 @@ impl ProxyAdapter for WireGuard {
 
 struct Runtime {
     // Dropping the device stops its workers before closing the link.
-    device: Device<(Transport, IpWrite, IpRead)>,
+    device: RuntimeDevice,
     stack: IpStack,
     transport: Transport,
     endpoints_updated_at: Arc<Mutex<Instant>>,
     dns: Option<dns::RemoteDns>,
+}
+
+enum RuntimeDevice {
+    WireGuard(Device<(Transport, IpWrite, IpRead)>),
+    Amnezia { _worker: tokio::task::JoinSet<()> },
 }
 
 struct IpWrite(IpInput);

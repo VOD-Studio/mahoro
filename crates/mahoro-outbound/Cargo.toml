@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
-proto-wireguard = ["dep:gotatun", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
+proto-wireguard = ["dep:boringtun-awg", "dep:gotatun", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = []
 proto-openvpn = []
 proto-tailscale = []
@@ -23,6 +23,7 @@ proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 base64 = "0.22"
+boringtun-awg = { package = "boringtun", git = "https://github.com/Wiresock-Foundation/wiresock-boringtun", rev = "93ee37da7f4a25a6813aace9d46c287b77cfce43", default-features = false, optional = true }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 fancy-regex = "0.21"

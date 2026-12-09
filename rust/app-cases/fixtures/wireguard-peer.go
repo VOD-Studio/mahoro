@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	amneziav3 "github.com/metacubex/amneziawg-go/device"
+	amnezia "github.com/metacubex/amneziawg-go/device_v1"
 	stack "github.com/metacubex/sing-wireguard"
 	"github.com/metacubex/wireguard-go/conn"
 	"github.com/metacubex/wireguard-go/device"
@@ -293,10 +295,24 @@ func main() {
 	}, 1408)
 	check(err)
 	bind := &loopbackBind{}
-	peer := device.NewDevice(stack, bind, device.NewLogger(device.LogLevelSilent, ""), 1)
+	var peer interface {
+		Close()
+		IpcSet(string) error
+		Up() error
+	}
+	logger := device.NewLogger(device.LogLevelSilent, "")
+	awg := os.Getenv("MAHORO_AWG_PEER")
+	switch os.Getenv("MAHORO_AWG_VERSION") {
+	case "legacy":
+		peer = amnezia.NewDevice(stack, bind, logger, 1)
+	case "3":
+		peer = amneziav3.NewDevice(stack, bind, logger, 1)
+	default:
+		peer = device.NewDevice(stack, bind, logger, 1)
+	}
 	defer peer.Close()
-	config := fmt.Sprintf("private_key=%x\npublic_key=%x\npreshared_key=%x\nallowed_ip=10.173.0.2/32\nallowed_ip=fd73::2/128\n",
-		serverKey.Bytes(), clientPublic, psk)
+	config := fmt.Sprintf("private_key=%x\n%spublic_key=%x\npreshared_key=%x\nallowed_ip=10.173.0.2/32\nallowed_ip=fd73::2/128\n",
+		serverKey.Bytes(), awg, clientPublic, psk)
 	check(peer.IpcSet(config))
 	check(peer.Up())
 	bind.RLock()

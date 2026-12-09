@@ -2,6 +2,7 @@
 """Exercise native WireGuard against peers built from Mihomo's pinned Go dependencies."""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import os
@@ -31,10 +32,14 @@ target = socks["target"]
 
 
 @contextmanager
-def peer(binary, v4, v6, client_public=None, log=None):
+def peer(binary, v4, v6, client_public=None, log=None, awg=None):
     args = [str(binary), v4, v6] + ([client_public] if client_public else [])
+    env = dict(os.environ)
+    if awg is not None:
+        env.update(awg_peer_env(awg))
     with (log.open("w") if log else nullcontext()) as stderr, subprocess.Popen(
-            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True) as process:
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True,
+            env=env) as process:
         try:
             assert select.select([process.stdout], [], [], 5)[0], "WireGuard peer startup timed out"
             yield json.loads(process.stdout.readline())
@@ -63,7 +68,10 @@ class WireGuardRelay(socketserver.BaseRequestHandler):
             if data.startswith(header):
                 state.peers[peer] = self.client_address
                 state.forwarded += 1
-                udp.sendto(data[len(header):], peer)
+                payload = data[len(header):]
+                if len(state.first_datagrams) < 4:
+                    state.first_datagrams.append(payload)
+                udp.sendto(payload, peer)
                 return
 
 
@@ -84,6 +92,7 @@ def relay_socket(peers):
     udp = socketserver.UDPServer((LOOPBACK, 0), WireGuardRelay)
     udp.peers = dict.fromkeys(peers)
     udp.forwarded = 0
+    udp.first_datagrams = []
     udp.forwarding = True
     return udp
 
@@ -93,13 +102,14 @@ def node(peer):
             "pre-shared-key": peer["psk"]}
 
 
-def config(mixed, first, second=None, upstream=None, ip_stack=None):
+def config(mixed, first, second=None, upstream=None, ip_stack=None, awg=None):
     wg = {"name": "wg", "type": "wireguard", "private-key": first["private"],
           "ip": "10.173.0.2/32", "ipv6": "fd73::2/128", "udp": True, "mtu": 1408,
           "persistent-keepalive": 1}
     proxies = [wg]
     if second:
-        wg["peers"] = [dict(node(first), **{"allowed-ips": ["10.173.0.1/32"]}),
+        first_allowed = ["0.0.0.0/0", "::/0"] if awg is not None else ["10.173.0.1/32"]
+        wg["peers"] = [dict(node(first), **{"allowed-ips": first_allowed}),
                        dict(node(second), **{"allowed-ips": ["fd73::3/128"]})]
     else:
         wg.update(node(first))
@@ -108,6 +118,8 @@ def config(mixed, first, second=None, upstream=None, ip_stack=None):
         proxies.append(upstream)
     if ip_stack is not None:
         wg["ip-stack"] = ip_stack
+    if awg is not None:
+        wg["amnezia-wg-option"] = awg
     return json.dumps({"mixed-port": mixed, "ipv6": True, "proxies": proxies,
                        "log-level": "debug", "rules": ["MATCH,wg"]})
 
@@ -142,15 +154,19 @@ def check_udp(mixed, services):
             assert client.recvfrom(4096) == (response, (LOOPBACK, mixed))
 
 
-def verify(binary, first, fallback_log, second=None, upstream=None, ip_stack=None):
+def verify(binary, first, fallback_log, second=None, upstream=None, ip_stack=None, awg=None):
     mixed, controller_port = free_ports(2)
     if ip_stack:
         name = f"congestion {ip_stack['congestion-controller']} ({ip_stack.get('mode', 'auto')})"
+    elif awg is not None:
+        name = f"AmneziaWG version {awg['version']}" + (" via SOCKS5" if upstream else "")
+        if second:
+            name += " with multiple peers"
     else:
         name = "multi-peer" if second else "SOCKS5 upstream" if upstream else "single peer"
     print(f"{binary.name}: testing {name}", flush=True)
     services = [first["echo"][0], second["echo"][1]] if second else first["echo"]
-    with daemon(str(binary), config(mixed, first, second, upstream, ip_stack), controller_port, mixed,
+    with daemon(str(binary), config(mixed, first, second, upstream, ip_stack, awg), controller_port, mixed,
                 env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}):
         status, _, description = request(controller_port, "GET", "/proxies/wg")
         assert status == 200 and description["type"] == "WireGuard" and description["udp"] is True
@@ -192,6 +208,42 @@ def verify_bbr_v1_trace(directory):
                    env=dict(os.environ, MAHORO_BBR_V1_TRACE=str(trace)), check=True)
 
 
+def awg_peer_env(awg):
+    options = {key.replace("-", "_"): value for key, value in awg.items() if key != "version"}
+    if key := options.get("header_protection_key"):
+        options["header_protection_key"] = base64.b64decode(key).hex()
+    return {
+        "MAHORO_AWG_VERSION": "3" if awg["version"] == 3 else "legacy",
+        "MAHORO_AWG_PEER": "".join(f"{key}={str(value).lower()}\n" for key, value in options.items()),
+    }
+
+
+def verify_awg(binary, fixture, fallback_log):
+    fixed = {"version": 1, "s1": 21, "s2": 29, "jc": 3, "jmin": 48, "jmax": 64,
+             "h1": 100001, "h2": 200002, "h3": 300003, "h4": 400004}
+    ranged = dict(fixed, version=2, s3=20, s4=11,
+                  h1="100000-100019", h2="200000-200019", h3="300000-300019", h4="400000-400019")
+    protected = {"version": 3, "s1": 12, "s2": 12, "s3": 12, "s4": 12,
+                 "jc": 3, "jmin": 48, "jmax": 64, "content-padding-addition": "8-20",
+                 "header-protection-key": base64.b64encode(bytes(range(1, 33))).decode(),
+                 "rekey-timeout": "2-3", "random-trailers": True, "disable-cookies": True}
+    for options in (fixed, ranged, protected):
+        with peer(fixture, "10.173.0.1", "fd73::1", awg=options) as first:
+            verify(binary, first, fallback_log, awg=options)
+            if options is ranged:
+                with peer(fixture, "10.173.0.3", "fd73::3", first["client-public"], awg=options) as second:
+                    verify(binary, first, fallback_log, second=second, awg=options)
+                with relay((LOOPBACK, first["port"])) as (udp, upstream):
+                    verify(binary, first, fallback_log, upstream=upstream, awg=options)
+                    assert len(udp.first_datagrams) == 4, "AmneziaWG traffic bypassed the named upstream"
+                    *junk, initiation = udp.first_datagrams
+                    assert all(options["jmin"] <= len(packet) <= options["jmax"] for packet in junk)
+                    assert len(initiation) == 148 + options["s1"]
+                    header = struct.unpack_from("<I", initiation, options["s1"])[0]
+                    assert 100000 <= header <= 100019
+    verify_refresh(binary, fixture, fallback_log, use_relay=False, awg=ranged)
+
+
 class EndpointForwarder(socketserver.BaseRequestHandler):
     def handle(self):
         data, udp = self.request
@@ -226,9 +278,9 @@ class EndpointDns(socketserver.BaseRequestHandler):
         udp.sendto(response, self.client_address)
 
 
-def verify_refresh(binary, fixture, fallback_log, use_relay):
+def verify_refresh(binary, fixture, fallback_log, use_relay, awg=None):
     with ExitStack() as stack:
-        first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1"))
+        first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1", awg=awg))
         addresses = ["127.0.0.2", "127.0.0.3"]
         forwarders = []
         port = 0
@@ -248,7 +300,7 @@ def verify_refresh(binary, fixture, fallback_log, use_relay):
         dns_port = stack.enter_context(serving(dns))
         nameserver = f"{LOOPBACK}:{dns_port}"
         mixed, controller_port = free_ports(2)
-        body = json.loads(config(mixed, first, upstream=upstream))
+        body = json.loads(config(mixed, first, upstream=upstream, awg=awg))
         body["dns"] = {"enable": True, "nameserver": [nameserver], "proxy-server-nameserver": [nameserver]}
         body["proxies"][0].update(server=ENDPOINT_HOST, port=port,
                                   **{"ip-version": "ipv4", "refresh-server-ip-interval": 1})
@@ -461,6 +513,7 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
     selection.add_argument("--only-congestion", action="store_true", help="only run congestion control cases")
+    selection.add_argument("--only-awg", action="store_true", help="only run AmneziaWG cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -468,9 +521,12 @@ def main():
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
-        if not args.only_dns:
+        if not (args.only_dns or args.only_awg):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+            if args.only_awg:
+                verify_awg(binary, fixture, fallback_log)
+                continue
             if args.only_congestion:
                 verify_congestion(binary, fixture, fallback_log)
                 continue
@@ -486,6 +542,7 @@ def main():
                     verify_refresh(binary, fixture, fallback_log, use_relay)
                 verify_reconnect(binary, fixture, fallback_log)
                 verify_congestion(binary, fixture, fallback_log)
+                verify_awg(binary, fixture, fallback_log)
             for protocol in ("udp", "tcp", "tls"):
                 verify_remote_dns(binary, fixture, fallback_log, protocol)
 

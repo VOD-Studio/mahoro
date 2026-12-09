@@ -55,6 +55,7 @@ struct TransportState {
     initial_endpoints: Vec<Endpoint>,
     options: DialOptions,
     backoff: Arc<BindBackoff>,
+    wireguard_reserved: bool,
     binding: RwLock<Option<Arc<Binding>>>,
     next_generation: AtomicU64,
 }
@@ -65,6 +66,7 @@ impl Transport {
         endpoints: Vec<Endpoint>,
         options: DialOptions,
         backoff: Arc<BindBackoff>,
+        wireguard_reserved: bool,
     ) -> Self {
         Self {
             state: Arc::new(TransportState {
@@ -72,13 +74,14 @@ impl Transport {
                 initial_endpoints: endpoints,
                 options,
                 backoff,
+                wireguard_reserved,
                 binding: RwLock::default(),
                 next_generation: AtomicU64::default(),
             }),
         }
     }
 
-    fn current(&self) -> io::Result<Arc<Binding>> {
+    pub(super) fn current(&self) -> io::Result<Arc<Binding>> {
         self.state
             .binding
             .read()
@@ -101,6 +104,40 @@ impl Transport {
         *self.state.binding.write().unwrap() = Some(Arc::new(binding));
     }
 
+    pub(super) async fn open(&self, port: u16) -> io::Result<[Receiver; 2]> {
+        let endpoints = self
+            .endpoints()
+            .unwrap_or_else(|_| self.state.initial_endpoints.clone());
+        let (tx4, rx4) = mpsc::channel(QUEUE);
+        let (tx6, rx6) = mpsc::channel(QUEUE);
+        let binding = self.prepare(endpoints, [tx4, tx6], port).await?;
+        self.install(binding);
+        Ok([rx4, rx6].map(|input| Receiver {
+            transport: self.clone(),
+            input,
+        }))
+    }
+
+    pub(super) async fn rebind(&self) -> io::Result<()> {
+        let current = self.current()?;
+        let replacement = self
+            .prepare(
+                current.endpoints.clone(),
+                current.input.clone(),
+                current.port,
+            )
+            .await?;
+        // An endpoint refresh may have installed a new binding during the dial.
+        let mut active = self.state.binding.write().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|binding| Arc::ptr_eq(binding, &current))
+        {
+            *active = Some(Arc::new(replacement));
+        }
+        Ok(())
+    }
+
     async fn prepare(
         &self,
         endpoints: Vec<Endpoint>,
@@ -113,6 +150,7 @@ impl Transport {
             let mut workers = JoinSet::new();
             let mut sides = [Sockets::default(), Sockets::default()];
             let context = self.state.context.context();
+            let wireguard_reserved = self.state.wireguard_reserved;
             for (index, ip) in [
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -141,7 +179,13 @@ impl Transport {
                             retired: Notify::new(),
                             backoff: BindBackoff::default(),
                         });
-                        workers.spawn(receive(relay.clone(), out.clone(), generation, Some(peer)));
+                        workers.spawn(receive(
+                            relay.clone(),
+                            out.clone(),
+                            generation,
+                            Some(peer),
+                            wireguard_reserved,
+                        ));
                         side.relays.push((peer, relay));
                     }
                 } else {
@@ -153,7 +197,13 @@ impl Transport {
                         _registration: None,
                     });
                     let peer = (endpoints.len() == 1).then_some(peers[0]);
-                    workers.spawn(receive(socket.clone(), out.clone(), generation, peer));
+                    workers.spawn(receive(
+                        socket.clone(),
+                        out.clone(),
+                        generation,
+                        peer,
+                        wireguard_reserved,
+                    ));
                     side.direct = Some(socket);
                 }
             }
@@ -181,6 +231,23 @@ pub(super) struct Binding {
     _workers: JoinSet<()>,
 }
 
+impl Binding {
+    pub(super) fn endpoint(&self, index: usize) -> SocketAddr {
+        self.endpoints[index].0
+    }
+
+    pub(super) async fn send(&self, packet: &[u8], destination: SocketAddr) -> io::Result<()> {
+        let side = &self.sides[usize::from(destination.is_ipv6())];
+        if let Some(socket) = &side.direct {
+            socket.send_to(packet, destination).await?;
+        } else if let Some((_, socket)) = side.relays.iter().find(|(peer, _)| *peer == destination)
+        {
+            socket.send_to(packet, destination).await?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Sockets {
     direct: Option<Arc<DirectDatagram>>,
@@ -197,23 +264,14 @@ impl UdpTransportFactory for Transport {
     type RecvV6 = Receiver;
 
     async fn bind(&mut self, params: &UdpTransportFactoryParams) -> io::Result<Sides> {
-        let endpoints = self
-            .endpoints()
-            .unwrap_or_else(|_| self.state.initial_endpoints.clone());
-        let (tx4, rx4) = mpsc::channel(QUEUE);
-        let (tx6, rx6) = mpsc::channel(QUEUE);
-        let binding = self.prepare(endpoints, [tx4, tx6], params.port).await?;
-        self.install(binding);
-        let side = |index, input| {
+        let [rx4, rx6] = self.open(params.port).await?;
+        let side = |index, recv| {
             (
                 Sender {
                     transport: self.clone(),
                     index,
                 },
-                Receiver {
-                    transport: self.clone(),
-                    input,
-                },
+                recv,
             )
         };
         Ok((side(0, rx4), side(1, rx6)))
@@ -231,7 +289,6 @@ impl UdpSend for Sender {
 
     async fn send_to(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
         let binding = self.transport.current()?;
-        let side = &binding.sides[self.index];
         if let Some((_, reserved)) = binding
             .endpoints
             .iter()
@@ -240,13 +297,7 @@ impl UdpSend for Sender {
         {
             field.copy_from_slice(reserved);
         }
-        if let Some(socket) = &side.direct {
-            socket.send_to(&packet, destination).await?;
-        } else if let Some((_, socket)) = side.relays.iter().find(|(peer, _)| *peer == destination)
-        {
-            socket.send_to(&packet, destination).await?;
-        }
-        Ok(())
+        binding.send(&packet, destination).await
     }
 
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
@@ -356,10 +407,8 @@ pub(super) struct Receiver {
     input: mpsc::Receiver<Incoming>,
 }
 
-impl UdpRecv for Receiver {
-    type RecvManyBuf = ();
-
-    async fn recv_from(&mut self, _: &mut PacketBufPool) -> Received {
+impl Receiver {
+    pub(super) async fn receive(&mut self) -> Received {
         while let Some((generation, received)) = self.input.recv().await {
             if self.transport.current()?.generation == generation {
                 return received;
@@ -369,20 +418,31 @@ impl UdpRecv for Receiver {
     }
 }
 
+impl UdpRecv for Receiver {
+    type RecvManyBuf = ();
+
+    async fn recv_from(&mut self, _: &mut PacketBufPool) -> Received {
+        self.receive().await
+    }
+}
+
 async fn receive(
     socket: Arc<dyn DatagramSocket>,
     out: mpsc::Sender<Incoming>,
     generation: u64,
     endpoint: Option<SocketAddr>,
+    wireguard_reserved: bool,
 ) {
     let mut buffer = vec![0; 65_535];
     loop {
         match socket.recv_from(&mut buffer).await {
             Ok((size, source)) if endpoint.is_none_or(|endpoint| endpoint == source) => {
-                let Some(field) = buffer[..size].get_mut(1..4) else {
-                    continue;
-                };
-                field.fill(0);
+                if wireguard_reserved {
+                    let Some(field) = buffer[..size].get_mut(1..4) else {
+                        continue;
+                    };
+                    field.fill(0);
+                }
                 if out
                     .send((generation, Ok((Packet::copy_from(&buffer[..size]), source))))
                     .await
