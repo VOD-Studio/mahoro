@@ -10,7 +10,9 @@ use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
 use crate::check::inappropriate_handshake_message;
 use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
 use crate::client::ech::{self, EchState, EchStatus};
-use crate::client::{ClientConfig, ClientHelloPlan, ClientSessionStore, hs};
+use crate::client::{
+    ClientConfig, ClientHelloExactExtensions, ClientHelloPlan, ClientSessionStore, hs,
+};
 use crate::common_state::{
     CommonState, HandshakeFlightTls13, HandshakeKind, KxState, Protocol, Side, State,
 };
@@ -31,7 +33,7 @@ use crate::msgs::enums::{ExtensionType, KeyUpdateRequest, NamedGroup};
 use crate::msgs::handshake::{
     CERTIFICATE_MAX_SIZE_LIMIT, CertificatePayloadTls13, ClientExtensions, EchConfigPayload,
     HandshakeMessagePayload, HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13,
-    PresharedKeyBinder, PresharedKeyIdentity, PresharedKeyOffer, ServerExtensions,
+    PresharedKeyBinder, PresharedKeyIdentity, PresharedKeyOffer, ProtocolName, ServerExtensions,
     ServerHelloPayload,
 };
 use crate::msgs::message::{Message, MessagePayload};
@@ -97,6 +99,7 @@ pub(super) fn handle_server_hello(
         mut sent_tls13_fake_ccs,
         mut hello,
         mut server_name,
+        plan,
         ..
     } = input;
 
@@ -242,6 +245,7 @@ pub(super) fn handle_server_hello(
         key_schedule,
         kx_group: their_key_share.group,
         hello,
+        exact_extensions: plan.and_then(|plan| plan.exact_extensions),
     }))
 }
 
@@ -736,6 +740,67 @@ fn validate_encrypted_extensions(
     Ok(())
 }
 
+fn negotiate_application_settings(
+    common: &mut CommonState,
+    offered: Option<&ClientHelloExactExtensions>,
+    received: &ServerExtensions<'_>,
+) -> Result<Option<ExtensionType>, Error> {
+    let extension = match (
+        received
+            .application_settings_old
+            .is_some(),
+        received.application_settings.is_some(),
+    ) {
+        (false, false) => return Ok(None),
+        (true, false) => ExtensionType::ApplicationSettingsOld,
+        (false, true) => ExtensionType::ApplicationSettings,
+        (true, true) => {
+            return Err(common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                PeerMisbehaved::DuplicateEncryptedExtensions,
+            ));
+        }
+    };
+    if received.early_data_ack.is_some() {
+        return Err(common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            PeerMisbehaved::DisallowedEncryptedExtension,
+        ));
+    }
+
+    let offered = offered
+        .and_then(|extensions| {
+            extensions
+                .as_slice()
+                .iter()
+                .find(|offer| offer.extension_type().0 == u16::from(extension))
+        })
+        .ok_or_else(|| {
+            common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                PeerMisbehaved::UnsolicitedEncryptedExtension,
+            )
+        })?;
+    let mut payload = Reader::init(offered.payload());
+    let protocols = Vec::<ProtocolName>::read(&mut payload)?;
+    payload.expect_empty("ApplicationSettingsSupport")?;
+    if !common
+        .alpn_protocol()
+        .is_some_and(|alpn| {
+            protocols
+                .iter()
+                .any(|protocol| protocol.as_ref() == alpn)
+        })
+    {
+        return Err(common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            PeerMisbehaved::SelectedUnofferedApplicationProtocol,
+        ));
+    }
+
+    Ok(Some(extension))
+}
+
 struct ExpectEncryptedExtensions {
     config: Arc<ClientConfig>,
     resuming_session: Option<persist::Tls13ClientSessionValue>,
@@ -746,6 +811,7 @@ struct ExpectEncryptedExtensions {
     key_schedule: KeyScheduleHandshake,
     kx_group: NamedGroup,
     hello: ClientHelloDetails,
+    exact_extensions: Option<ClientHelloExactExtensions>,
 }
 
 impl State<ClientConnectionData> for ExpectEncryptedExtensions {
@@ -774,6 +840,8 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                 .map(|protocol| protocol.as_ref()),
             self.config.check_selected_alpn,
         )?;
+        cx.data.alps_response =
+            negotiate_application_settings(cx.common, self.exact_extensions.as_ref(), exts)?;
         hs::process_client_cert_type_extension(
             cx.common,
             &self.config,
@@ -1649,6 +1717,23 @@ impl State<ClientConnectionData> for ExpectFinished {
             cx.data.early_data.finished();
             st.key_schedule
                 .set_handshake_encrypter(cx.common);
+        }
+
+        if let Some(extension) = cx.data.alps_response.take() {
+            // Mihomo offers empty client settings. Send them under handshake
+            // keys before client authentication and include them in Finished.
+            let mut settings = HandshakeFlightTls13::new(&mut st.transcript);
+            let extensions = ServerExtensions {
+                application_settings_old: (extension == ExtensionType::ApplicationSettingsOld)
+                    .then(Payload::empty),
+                application_settings: (extension == ExtensionType::ApplicationSettings)
+                    .then(Payload::empty),
+                ..Default::default()
+            };
+            settings.add(HandshakeMessagePayload(
+                HandshakePayload::EncryptedExtensions(Box::new(extensions)),
+            ));
+            settings.finish(cx.common);
         }
 
         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);

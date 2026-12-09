@@ -1457,6 +1457,12 @@ extension_struct! {
         ExtensionType::ALProtocolNegotiation =>
             pub(crate) selected_protocol: Option<SingleProtocolName>,
 
+        ExtensionType::ApplicationSettingsOld =>
+            pub(crate) application_settings_old: Option<Payload<'a>>,
+
+        ExtensionType::ApplicationSettings =>
+            pub(crate) application_settings: Option<Payload<'a>>,
+
         /// Key exchange server share (RFC8446)
         ExtensionType::KeyShare =>
             pub(crate) key_share: Option<KeyShareEntry>,
@@ -1517,6 +1523,8 @@ impl ServerExtensions<'_> {
             session_ticket_ack,
             renegotiation_info,
             selected_protocol,
+            application_settings_old,
+            application_settings,
             key_share,
             preshared_key,
             client_certificate_type,
@@ -1537,6 +1545,9 @@ impl ServerExtensions<'_> {
             session_ticket_ack,
             renegotiation_info,
             selected_protocol,
+            application_settings_old: application_settings_old
+                .map(|settings| settings.into_owned()),
+            application_settings: application_settings.map(|settings| settings.into_owned()),
             key_share,
             preshared_key,
             client_certificate_type,

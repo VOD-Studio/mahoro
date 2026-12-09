@@ -523,6 +523,8 @@ fn apply_extension_plan(
             | ExtensionType::OIDFilters
             | ExtensionType::PostHandshakeAuth
             | ExtensionType::NextProtocolNegotiation
+            | ExtensionType::ApplicationSettingsOld
+            | ExtensionType::ApplicationSettings
             | ExtensionType::ChannelId
             | ExtensionType::Unknown(_) => {}
         }
@@ -1813,10 +1815,16 @@ impl State<ClientConnectionData> for ExpectServerHello {
         }
 
         let allowed_unsolicited = [ExtensionType::RenegotiationInfo];
-        if self
-            .input
-            .hello
-            .server_sent_unsolicited_extensions(server_hello, &allowed_unsolicited)
+        if server_hello
+            .application_settings_old
+            .is_some()
+            || server_hello
+                .application_settings
+                .is_some()
+            || self
+                .input
+                .hello
+                .server_sent_unsolicited_extensions(server_hello, &allowed_unsolicited)
         {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::UnsupportedExtension,

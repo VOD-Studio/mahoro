@@ -90,7 +90,9 @@
 
 - VMess TLSMirror 的 `client-fingerprint: edge` 对应 Edge 85，保留固定的 ClientHello 扩展顺序、GREASE 和填充。独立 Mahoro 和 Front Door 均与固定版 Mihomo 完成 TLS 1.2 AES-GCM、ChaCha20-Poly1305、TLS 1.3 X25519 与 P-384 重试的握手及 TCP、UDP 对照，三组内嵌 HTTP 流量同样通过。Rust 握手测试验证 P-256 重试后可解码 Brotli 压缩证书。该预设缺少外层 ECH 扩展，配置 ECH 时在发送 ClientHello 前拒绝。Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 
-- VMess TLSMirror 的 `client-fingerprint: qq` 对应 QQ 11.1。实机抓包核对了固定顺序的 ClientHello，以及旧编号 `0x4469` 的 `h2` ALPS 通告。独立 Mahoro 和 Front Door 均通过 TLS 1.2 AES-GCM 与 ChaCha20-Poly1305、TLS 1.3 X25519 与 P-384 重试、TCP、UDP 和三组内嵌 HTTP 流量对照。握手测试验证 P-256 重试后的 Brotli 证书解码，以及配置 ECH 时在发送 ClientHello 前拒绝。Front Door 回退日志为空。服务端参与的 ALPS 协商仍待迁移。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
+- VMess TLSMirror 的 `client-fingerprint: qq` 对应 QQ 11.1。实机抓包核对了固定顺序的 ClientHello，以及旧编号 `0x4469` 的 `h2` ALPS 通告。独立 Mahoro 和 Front Door 均通过 TLS 1.2 AES-GCM 与 ChaCha20-Poly1305、TLS 1.3 X25519 与 P-384 重试、TCP、UDP 和三组内嵌 HTTP 流量对照。握手测试验证 P-256 重试后的 Brotli 证书解码，以及配置 ECH 时在发送 ClientHello 前拒绝。Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
+
+- TLSMirror 支持服务端参与的 TLS 1.3 ALPS 协商。服务端在 EncryptedExtensions 中回送 ALPS 时，Mahoro 检查 ALPN 是否在通告列表内，并在客户端 Finished 前以同一编号提交空设置，与固定版 Mihomo 一致。AWS-LC 服务端实测覆盖 Chrome 120 与 QQ 11.1 的 `0x4469` 和 Chrome 133 的 `0x44cd`，固定版 Go、独立 Mahoro 和 Front Door 均完成 ALPS 握手及 TCP、UDP 转发，回退日志为空。[ALPS 实机对照](app-cases/vmess-tlsmirror-alps-parity.py) · [TLS ALPS 草案](https://vasilvv.github.io/tls-alps/draft-vvv-tls-alps.html)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
@@ -457,6 +459,24 @@ python3 rust/app-cases/shadowsocks-stream-parity.py --front-door rust/app/target
 python3 rust/app-cases/shadowsocks-stream-parity.py --embedded-aead --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-global-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mihomo
+```
+
+### TLSMirror ALPS 握手复验
+
+用本地 AWS-LC 源码目录编译测试服务端。实测使用 `aws-lc-sys 0.47.0` 所附的 AWS-LC 源码。
+
+```bash
+tlsmirror_aws_lc_source=/path/to/aws-lc
+tlsmirror_alps_build=$(mktemp -d)
+cmake -S "$tlsmirror_aws_lc_source" -B "$tlsmirror_alps_build" \
+  -DBUILD_TESTING=OFF -DBUILD_TOOL=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build "$tlsmirror_alps_build" --target ssl --parallel
+cc -std=c11 -Wall -Wextra -Werror -I"$tlsmirror_aws_lc_source/include" \
+  rust/app-cases/fixtures/tlsmirror-alps-peer.c \
+  "$tlsmirror_alps_build/ssl/libssl.a" "$tlsmirror_alps_build/crypto/libcrypto.a" \
+  -lstdc++ -lpthread -ldl -o "$tlsmirror_alps_build/tlsmirror-alps-peer"
+python3 rust/app-cases/vmess-tlsmirror-alps-parity.py \
+  --peer "$tlsmirror_alps_build/tlsmirror-alps-peer" --front-door rust/app/target/debug/mihomo
 ```
 
 ### TLSMirror Go 线格式与承载连接复验

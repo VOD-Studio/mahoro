@@ -164,9 +164,9 @@ class Capture(socketserver.BaseRequestHandler):
             del records[:end]
 
 
-def exercise(client, server, peer, tcp, target, profile, fingerprint):
+def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_factory=fixture["cover"]):
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-fingerprint-") as home, ExitStack() as stack:
-        address, pin = fixture["cover"](stack, peer, profile)
+        address, pin = cover_factory(stack, peer, profile)
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
         capture.daemon_threads = True
         host, port = address.rsplit(":", 1)

@@ -443,9 +443,10 @@ impl ClientHelloCustomizer for Fingerprint {
             .into_iter()
             .find(|extension| wire.extension_order.contains(extension))
         {
-            plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
-                ClientHelloRawExtension::new(alps, b"\x00\x03\x02h2".to_vec())?,
-            ])?);
+            exact.push(ClientHelloExactExtension::new(
+                alps,
+                b"\x00\x03\x02h2".to_vec(),
+            )?);
         }
 
         if matches!(
