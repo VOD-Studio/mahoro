@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,7 +15,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/hysteria/conns/udp"
+	"github.com/metacubex/mihomo/transport/hysteria/conns/wechat"
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
@@ -43,7 +46,34 @@ func certificate() tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
+type checkWeChatHeader struct{ net.PacketConn }
+
+func (c checkWeChatHeader) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil && (n <= 13 ||
+		!bytes.Equal(p[:2], []byte{0xa1, 0x08}) ||
+		!bytes.Equal(p[6:13], []byte{0, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30})) {
+		panic("Rust UDP datagram did not include the expected WeChat header")
+	}
+	return n, addr, err
+}
+
+func wrap(socket net.PacketConn, mode string) net.PacketConn {
+	key := []byte{0, 'f', 'i', 'x', 't', 'u', 'r', 'e', 255}
+	switch mode {
+	case "udp-xplus":
+		return udp.NewObfsUDPConn(socket, obfs.NewXPlusObfuscator(key))
+	case "wechat":
+		return wechat.NewObfsWeChatUDPConn(checkWeChatHeader{socket}, obfs.NewDummyObfuscator())
+	case "wechat-xplus":
+		return wechat.NewObfsWeChatUDPConn(checkWeChatHeader{socket}, obfs.NewXPlusObfuscator(key))
+	default:
+		panic("unknown Hysteria UDP mode " + mode)
+	}
+}
+
 func main() {
+	log.SetLevel(log.ERROR)
 	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
 	check(err)
 	socket, err := net.ListenUDP("udp", addr)
@@ -52,7 +82,7 @@ func main() {
 
 	cert := certificate()
 	listener, err := quic.Listen(
-		udp.NewObfsUDPConn(socket, obfs.NewXPlusObfuscator([]byte{0, 'f', 'i', 'x', 't', 'u', 'r', 'e', 255})),
+		wrap(socket, os.Args[2]),
 		&tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"hysteria"}},
 		&quic.Config{EnableDatagrams: true, DisablePathMTUDiscovery: true},
 	)

@@ -2,3 +2,4 @@
 
 pub mod obfs;
 pub mod udp;
+mod wechat;

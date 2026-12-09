@@ -11,41 +11,87 @@ use quinn_jls::{AsyncUdpSocket, UdpSender};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
-use super::obfs::{XPLUS_SALT_LEN, XPlus};
+use super::obfs::{Dummy, XPLUS_SALT_LEN, XPlus};
+use super::wechat::{HEADER_LEN, Sequence};
 
 const MAX_WIRE_PACKET: usize = u16::MAX as usize;
 
-/// Quinn socket for Hysteria 1 UDP with XPlus obfuscation.
-pub struct XPlusSocket {
-    socket: Arc<UdpSocket>,
-    codec: XPlus,
+/// Quinn socket for Hysteria 1's framed UDP transports.
+pub struct ObfuscatedSocket {
+    inner: Arc<Socket>,
     packet: Vec<u8>,
 }
 
-impl XPlusSocket {
-    pub fn new(socket: UdpSocket, codec: XPlus) -> Self {
+impl ObfuscatedSocket {
+    pub fn xplus(socket: UdpSocket, key: &[u8]) -> Self {
+        Self::new(socket, Some(key), None)
+    }
+
+    pub fn wechat(socket: UdpSocket, key: Option<&[u8]>) -> Self {
+        Self::new(socket, key, Some(Sequence::new()))
+    }
+
+    fn new(socket: UdpSocket, key: Option<&[u8]>, wechat: Option<Sequence>) -> Self {
         Self {
-            socket: Arc::new(socket),
-            codec,
+            inner: Arc::new(Socket {
+                udp: socket,
+                xplus: key.map(XPlus::new),
+                wechat,
+            }),
             packet: vec![0; MAX_WIRE_PACKET],
         }
     }
 }
 
-impl fmt::Debug for XPlusSocket {
+struct Socket {
+    udp: UdpSocket,
+    xplus: Option<XPlus>,
+    wechat: Option<Sequence>,
+}
+
+impl Socket {
+    fn overhead(&self) -> usize {
+        self.wechat.as_ref().map_or(0, |_| HEADER_LEN)
+            + self.xplus.as_ref().map_or(0, |_| XPLUS_SALT_LEN)
+    }
+
+    fn encode(&self, payload: &[u8], mut output: &mut [u8]) {
+        if let Some(sequence) = &self.wechat {
+            let (header, body) = output.split_at_mut(HEADER_LEN);
+            header.copy_from_slice(&sequence.header());
+            output = body;
+        }
+        if let Some(codec) = &self.xplus {
+            codec.encode(payload, output).expect("sized packet");
+        } else {
+            Dummy::encode(payload, output);
+        }
+    }
+
+    fn decode<'a>(&self, mut packet: &'a mut [u8]) -> Option<&'a [u8]> {
+        if self.wechat.is_some() {
+            packet = packet.get_mut(HEADER_LEN..)?;
+        }
+        if let Some(codec) = &self.xplus {
+            packet = codec.decode_in_place(packet)?;
+        }
+        (!packet.is_empty()).then_some(packet)
+    }
+}
+
+impl fmt::Debug for ObfuscatedSocket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("XPlusSocket")
-            .field("socket", &self.socket)
+            .debug_struct("ObfuscatedSocket")
+            .field("socket", &self.inner.udp)
             .finish_non_exhaustive()
     }
 }
 
-impl AsyncUdpSocket for XPlusSocket {
+impl AsyncUdpSocket for ObfuscatedSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
-        Box::pin(XPlusSender {
-            socket: self.socket.clone(),
-            codec: self.codec.clone(),
+        Box::pin(ObfuscatedSender {
+            socket: self.inner.clone(),
             packet: Vec::new(),
             writable: None,
         })
@@ -63,8 +109,8 @@ impl AsyncUdpSocket for XPlusSocket {
         // Yield after a burst of discarded packets so the endpoint can service other work.
         for _ in 0..32 {
             let mut buffer = ReadBuf::new(&mut self.packet);
-            let addr = ready!(self.socket.poll_recv_from(cx, &mut buffer))?;
-            if let Some(payload) = self.codec.decode_in_place(buffer.filled_mut())
+            let addr = ready!(self.inner.udp.poll_recv_from(cx, &mut buffer))?;
+            if let Some(payload) = self.inner.decode(buffer.filled_mut())
                 && let Some(output) = output.get_mut(..payload.len())
             {
                 output.copy_from_slice(payload);
@@ -81,27 +127,26 @@ impl AsyncUdpSocket for XPlusSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+        self.inner.udp.local_addr()
     }
 }
 
-struct XPlusSender {
-    socket: Arc<UdpSocket>,
-    codec: XPlus,
+struct ObfuscatedSender {
+    socket: Arc<Socket>,
     packet: Vec<u8>,
     writable: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
 }
 
-impl fmt::Debug for XPlusSender {
+impl fmt::Debug for ObfuscatedSender {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("XPlusSender")
-            .field("socket", &self.socket)
+            .debug_struct("ObfuscatedSender")
+            .field("socket", &self.socket.udp)
             .finish_non_exhaustive()
     }
 }
 
-impl UdpSender for XPlusSender {
+impl UdpSender for ObfuscatedSender {
     fn poll_send(
         self: Pin<&mut Self>,
         transmit: &Transmit<'_>,
@@ -109,36 +154,35 @@ impl UdpSender for XPlusSender {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let payload = transmit.contents;
+        let overhead = this.socket.overhead();
         if transmit
             .segment_size
             .is_some_and(|size| size < payload.len())
-            || payload.len() > MAX_WIRE_PACKET - XPLUS_SALT_LEN
+            || payload.len() > MAX_WIRE_PACKET - overhead
         {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "XPlus transmit must fit in one UDP datagram",
+                "Hysteria transmit must fit in one UDP datagram",
             )));
         }
 
-        this.packet.resize(payload.len() + XPLUS_SALT_LEN, 0);
-        let len = this
-            .codec
-            .encode(payload, &mut this.packet)
-            .expect("sized packet");
+        this.packet.resize(payload.len() + overhead, 0);
         loop {
             if let Some(writable) = this.writable.as_mut() {
                 let result = ready!(writable.as_mut().poll(cx));
                 this.writable = None;
                 result?;
             }
+            this.socket.encode(payload, &mut this.packet);
             match this
                 .socket
-                .try_send_to(&this.packet[..len], transmit.destination)
+                .udp
+                .try_send_to(&this.packet, transmit.destination)
             {
                 Ok(_) => return Poll::Ready(Ok(())),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let socket = this.socket.clone();
-                    this.writable = Some(Box::pin(async move { socket.writable().await }));
+                    this.writable = Some(Box::pin(async move { socket.udp.writable().await }));
                 }
                 Err(error) => return Poll::Ready(Err(error)),
             }
@@ -172,11 +216,24 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
     async fn quic_over_xplus_exchanges_with_the_pinned_go_socket() {
+        exchange_with_go("udp-xplus").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
+    async fn quic_over_wechat_exchanges_with_the_pinned_go_socket() {
+        exchange_with_go("wechat").await;
+        exchange_with_go("wechat-xplus").await;
+    }
+
+    async fn exchange_with_go(mode: &str) {
+        let key = b"\0fixture\xff";
         let executable = std::env::var_os("MAHORO_HYSTERIA_UDP_PEER").unwrap();
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             let mut peer = GoPeer(
                 Command::new(&executable)
                     .arg(bind)
+                    .arg(mode)
                     .stdout(Stdio::piped())
                     .spawn()
                     .unwrap(),
@@ -194,7 +251,12 @@ mod tests {
             tls.alpn_protocols = vec![b"hysteria".to_vec()];
             let client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
             let socket = UdpSocket::bind(bind).await.unwrap();
-            let socket = XPlusSocket::new(socket, XPlus::new(b"\0fixture\xff"));
+            let socket = match mode {
+                "udp-xplus" => ObfuscatedSocket::xplus(socket, key),
+                "wechat" => ObfuscatedSocket::wechat(socket, None),
+                "wechat-xplus" => ObfuscatedSocket::wechat(socket, Some(key)),
+                _ => unreachable!(),
+            };
             let endpoint = Endpoint::new_with_abstract_socket(
                 EndpointConfig::default(),
                 None,
@@ -230,7 +292,7 @@ mod tests {
             .await
             .unwrap();
             assert!(peer.0.wait().unwrap().success());
-            println!("{address}: TLS QUIC stream and datagram over XPlus passed");
+            println!("{address}: TLS QUIC stream and datagram over {mode} passed");
         }
     }
 }
