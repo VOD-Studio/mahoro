@@ -1,6 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::header::HeaderValue;
@@ -12,6 +12,7 @@ use rand::{
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use super::datagrams::{Association, Datagrams};
 use super::http3::Http3Connection;
 use super::tcp::Stream;
 
@@ -28,9 +29,10 @@ pub struct Authentication {
 /// A Hysteria 2 client session sharing one QUIC connection for all streams.
 pub struct Session {
     _endpoint: Endpoint,
-    connection: Connection,
+    pub(super) connection: Connection,
     _driver: JoinSet<()>,
     authentication: Authentication,
+    datagrams: OnceLock<Arc<Datagrams>>,
 }
 
 impl Session {
@@ -62,6 +64,7 @@ impl Session {
             connection,
             _driver: driver,
             authentication,
+            datagrams: OnceLock::new(),
         }))
     }
 
@@ -84,6 +87,18 @@ impl Session {
         let request = super::tcp::request(target)?;
         let (send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
         Stream::connect(self.clone(), send, receive, &request).await
+    }
+
+    pub fn associate(self: &Arc<Self>, udp_mtu: usize) -> io::Result<Association> {
+        if !self.authentication.udp_enabled || self.connection.max_datagram_size().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Hysteria 2 UDP disabled by peer",
+            ));
+        }
+        self.datagrams
+            .get_or_init(|| Datagrams::new(&self.connection))
+            .register(self, udp_mtu)
     }
 }
 
@@ -202,6 +217,12 @@ mod tests {
                         .unwrap();
                 assert_eq!(session.authentication(), expected);
                 assert_eq!(session.remote_addr(), peer.address);
+                if !expected.udp_enabled {
+                    let Err(error) = session.associate(0) else {
+                        panic!("server disabled UDP but association was created");
+                    };
+                    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                }
 
                 let (one, two, rejected) = tokio::join!(
                     tcp_echo(&session, "example.test:443"),

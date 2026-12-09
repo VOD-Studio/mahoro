@@ -27,6 +27,7 @@ import (
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/sing-quic/hysteria2"
+	"github.com/metacubex/sing/common/bufio"
 	"github.com/metacubex/sing/common/logger"
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
@@ -155,6 +156,7 @@ func serveHysteria2(socket net.PacketConn, tlsConfig *tls.Config, mode, scenario
 	options := hysteria2.ServiceOptions{
 		Context: context.Background(), Logger: logger.NOP(), TLSConfig: tlsConfig,
 		Handler: hysteria2Echo{}, ReceiveBPS: 64_000_000, UDPTimeout: time.Minute,
+		UdpMTU: 1197,
 	}
 	if scenario == "hysteria2-auto" {
 		options.ReceiveBPS = 0
@@ -192,7 +194,21 @@ func (hysteria2Echo) NewConnection(_ context.Context, conn net.Conn, metadata M.
 }
 
 func (hysteria2Echo) NewPacketConnection(_ context.Context, conn N.PacketConn, _ M.Metadata) error {
-	return conn.Close()
+	defer conn.Close()
+	waiter, ok := bufio.CreatePacketReadWaiter(conn)
+	if !ok {
+		return errors.New("Hysteria 2 service did not provide a packet reader")
+	}
+	waiter.InitializeReadWaiter(N.ReadWaitOptions{})
+	for {
+		packet, destination, err := waiter.WaitReadPacket()
+		if err != nil {
+			return err
+		}
+		if err := conn.WritePacket(packet, destination); err != nil {
+			return err
+		}
+	}
 }
 
 func serveTransport(ctx context.Context, conn *quic.Conn) {
