@@ -102,6 +102,8 @@
 
 - VMess TLSMirror 复现 `chrome_psk`、`chrome_padding_psk_shuffle`、`chrome_pq_psk` 的空 PSK 失败。固定版 Mihomo 的 TLSMirror 不配置客户端会话缓存，uTLS 在发送 ClientHello 前以空 PSK 拒绝连接。固定版 Mihomo、独立 Mahoro 和 Front Door 的 TCP、UDP 拒绝实测共 **9/9**，上游未收到 ClientHello，Front Door 回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
+- VMess TLSMirror 的 `client-fingerprint: chrome_pq` 对应 Chrome 115 PQ，通告 X25519Kyber768Draft00 和独立的 X25519 份额。Rust 复用 ML-KEM-768 原语，按草案调整份额顺序和共享密钥派生。固定版 Mihomo、独立 Mahoro 和 Front Door 通过强制选择旧组的实机对照。强制用例使用隔离的 uTLS 测试服务端，仅将旧组加入允许的组列表。Rust 握手测试也强制协商该组并读取 Brotli 压缩证书。TLS 1.2 GCM/CBC、TLS 1.3 X25519/P-384 重试实测 **12/12**，内嵌 HTTP 流量 **9/9**，Front Door 回退日志为空。[常规承载实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [Kyber v3 密钥派生](https://words.filippo.io/mlkem768/#bonus-track-using-a-ml-kem-implementation-as-kyber-v3)
+
 - TLSMirror 支持服务端参与的 TLS 1.3 ALPS 协商。服务端在 EncryptedExtensions 中回送 ALPS 时，Mahoro 检查 ALPN 是否在通告列表内，并在客户端 Finished 前以同一编号提交空设置，与固定版 Mihomo 一致。AWS-LC 服务端实测覆盖 Chrome 120 与 QQ 11.1 的 `0x4469` 和 Chrome 133 的 `0x44cd`，固定版 Go、独立 Mahoro 和 Front Door 均完成 ALPS 握手及 TCP、UDP 转发，回退日志为空。[ALPS 实机对照](app-cases/vmess-tlsmirror-alps-parity.py) · [TLS ALPS 草案](https://vasilvv.github.io/tls-alps/draft-vvv-tls-alps.html)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
@@ -422,6 +424,7 @@ python3 rust/app-cases/vmess-tlsmirror-enrollment-parity.py --front-door rust/ap
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome_psk_shuffle --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome_pq --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --client-fingerprint 360 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --client-fingerprint random --front-door rust/app/target/debug/mihomo

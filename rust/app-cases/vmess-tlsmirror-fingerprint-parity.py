@@ -23,10 +23,10 @@ mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 PSK_PRESETS = ("chrome_psk", "chrome_padding_psk_shuffle", "chrome_pq_psk")
 FINGERPRINTS = (
     "safari16", "chrome120", "firefox120", "android", "chrome", "firefox",
-    "safari", "ios", "edge", "qq", "360", "chrome_psk_shuffle",
+    "safari", "ios", "edge", "qq", "360", "chrome_psk_shuffle", "chrome_pq",
     *PSK_PRESETS,
 )
-CHROME_FINGERPRINTS = ("chrome", "chrome120", "chrome_psk_shuffle")
+CHROME_FINGERPRINTS = ("chrome", "chrome120", "chrome_psk_shuffle", "chrome_pq")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
 CBC_COVERS = (
     "tls12-cbc-ecdsa128", "tls12-cbc-ecdsa256", "tls12-cbc-rsa128", "tls12-cbc-rsa256",
@@ -71,6 +71,9 @@ def extensions(wire, fingerprint, real_ech=False):
                 if group == 0x11EC:
                     assert size == 1216, size
                     hybrid_x25519 = data[4 + 1184:4 + size]
+                if group == 0x6399:
+                    assert size == 1216, size
+                    hybrid_x25519 = data[4:4 + 32]
                 if group == 29 and hybrid_x25519 is not None:
                     assert (data[4:4 + size] == hybrid_x25519) == (fingerprint == "firefox")
                 groups.append((grease(group), size, data[4:size + 4].hex() if grease(group) == 0x0A0A else ""))
@@ -321,6 +324,7 @@ def main():
                 "qq": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "360": ("tls12-cbc-ecdsa128-p256", "tls12-cbc-ecdsa128-p384", "tls12-cbc-ecdsa128-p521"),
                 "chrome_psk_shuffle": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
+                "chrome_pq": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
                 "firefox120": ("tls12", "ca", "p256"),
             }.get(fingerprint, ("tls12", "ca"))
             if args.tls12_cbc:

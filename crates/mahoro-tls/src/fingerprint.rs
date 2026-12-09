@@ -131,6 +131,7 @@ enum BrowserProfile {
     Safari26,
     Ios14,
     Chrome106,
+    Chrome115Pq,
     Chrome120,
     Chrome133,
     Edge85,
@@ -148,6 +149,7 @@ impl BrowserProfile {
             "safari" => Some(Self::Safari26),
             "ios" => Some(Self::Ios14),
             "chrome_psk_shuffle" => Some(Self::Chrome106),
+            "chrome_pq" => Some(Self::Chrome115Pq),
             "chrome120" => Some(Self::Chrome120),
             "chrome" => Some(Self::Chrome133),
             "edge" => Some(Self::Edge85),
@@ -178,6 +180,7 @@ impl BrowserProfile {
             Self::Safari26 => &SAFARI26,
             Self::Ios14 => &IOS14,
             Self::Chrome106 => &CHROME106,
+            Self::Chrome115Pq => &CHROME115_PQ,
             Self::Chrome120 => &CHROME120,
             Self::Chrome133 => &CHROME133,
             Self::Edge85 => &EDGE85,
@@ -262,6 +265,12 @@ const CHROME120: WireProfile = WireProfile {
     extension_order: &[
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS, ECH,
     ],
+    ..CHROME106
+};
+
+const CHROME115_PQ: WireProfile = WireProfile {
+    groups: &[crate::kem::KYBER_DRAFT00_GROUP_ID, 29, 23, 24],
+    hybrid_key_exchange: Some(crate::kem::X25519_KYBER768_DRAFT00),
     ..CHROME106
 };
 
@@ -413,7 +422,10 @@ impl ClientHelloCustomizer for Fingerprint {
                     .with_session_ticket_request()
                     .with_signed_certificate_timestamp_empty();
             }
-            BrowserProfile::Chrome106 | BrowserProfile::Chrome120 | BrowserProfile::Chrome133 => {
+            BrowserProfile::Chrome106
+            | BrowserProfile::Chrome115Pq
+            | BrowserProfile::Chrome120
+            | BrowserProfile::Chrome133 => {
                 forced = forced
                     .with_session_ticket_request()
                     .with_signed_certificate_timestamp_empty();
@@ -528,6 +540,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 | BrowserProfile::Safari26
                 | BrowserProfile::Ios14
                 | BrowserProfile::Chrome106
+                | BrowserProfile::Chrome115Pq
                 | BrowserProfile::Chrome120
                 | BrowserProfile::Chrome133
                 | BrowserProfile::Edge85
@@ -548,6 +561,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 BrowserProfile::Safari16
                     | BrowserProfile::Ios14
                     | BrowserProfile::Chrome106
+                    | BrowserProfile::Chrome115Pq
                     | BrowserProfile::Chrome120
                     | BrowserProfile::Edge85
                     | BrowserProfile::Qq11
@@ -576,8 +590,8 @@ impl ClientHelloCustomizer for Fingerprint {
                 .into_iter()
                 .map(ProtocolVersion::from)
                 .collect::<Vec<_>>();
-            let shares = if wire.hybrid_key_exchange.is_some() {
-                vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+            let shares = if let Some(hybrid) = wire.hybrid_key_exchange {
+                vec![hybrid.name(), NamedGroup::X25519]
             } else {
                 vec![NamedGroup::X25519]
             };
@@ -663,6 +677,7 @@ mod tests {
     use super::*;
     use crate::client::EchSource;
     use rustls_shaped::compress::{CertCompressor, CompressionFailed, CompressionLevel};
+    use rustls_shaped::crypto::ring::kx_group::{SECP256R1, X25519};
     use rustls_shaped::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -752,19 +767,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brotli_profiles_decode_certificates_after_retry() {
-        // The initial ClientHello has X25519 only, so this exercises a retry.
-        for fingerprint in ["chrome_psk_shuffle", "chrome120", "edge", "qq"] {
+    async fn brotli_profiles_decode_certificates() {
+        // The P-256 covers force a retry. Chrome 115 offers the draft share initially.
+        for (fingerprint, group) in [
+            ("chrome_psk_shuffle", SECP256R1),
+            ("chrome120", SECP256R1),
+            ("edge", SECP256R1),
+            ("qq", SECP256R1),
+            ("chrome_pq", crate::kem::X25519_KYBER768_DRAFT00),
+        ] {
             BROTLI_USED.store(false, Ordering::Relaxed);
-            handshake_with_compressed_certificate(fingerprint, NamedGroup::secp256r1, &Brotli)
-                .await;
+            handshake_with_compressed_certificate(fingerprint, group, &Brotli).await;
             assert!(BROTLI_USED.load(Ordering::Relaxed), "{fingerprint}");
         }
     }
 
     #[tokio::test]
     async fn firefox148_decodes_zstd_certificate_with_the_reused_x25519_share() {
-        handshake_with_compressed_certificate("firefox", NamedGroup::X25519, &Zstd).await;
+        handshake_with_compressed_certificate("firefox", X25519, &Zstd).await;
         assert!(ZSTD_USED.load(Ordering::Relaxed));
     }
 
@@ -790,7 +810,15 @@ mod tests {
 
     #[tokio::test]
     async fn fingerprints_without_an_ech_extension_reject_before_emitting_a_client_hello() {
-        for profile in ["safari", "ios", "edge", "qq", "360", "chrome_psk_shuffle"] {
+        for profile in [
+            "safari",
+            "ios",
+            "edge",
+            "qq",
+            "360",
+            "chrome_psk_shuffle",
+            "chrome_pq",
+        ] {
             let options = TlsClientOptions {
                 client_fingerprint: Some(profile.to_owned()),
                 ech: Some(EchSource::Config(Vec::new())),
@@ -815,7 +843,7 @@ mod tests {
 
     async fn handshake_with_compressed_certificate(
         fingerprint: &str,
-        group: NamedGroup,
+        group: &'static dyn SupportedKxGroup,
         compressor: &'static dyn CertCompressor,
     ) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -826,9 +854,7 @@ mod tests {
             ..Default::default()
         };
         let mut provider = rustls_shaped::crypto::ring::default_provider();
-        provider
-            .kx_groups
-            .retain(|candidate| candidate.name() == group);
+        provider.kx_groups = vec![group];
         let mut server = rustls_shaped::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls_shaped::version::TLS13])
             .unwrap()
@@ -850,6 +876,10 @@ mod tests {
             let mut stream = rustls_shaped::StreamOwned::new(connection, socket);
             let mut payload = [0];
             stream.read_exact(&mut payload).unwrap();
+            assert_eq!(
+                stream.conn.negotiated_key_exchange_group().unwrap().name(),
+                group.name()
+            );
             stream.write_all(&payload).unwrap();
             stream.flush().unwrap();
         });

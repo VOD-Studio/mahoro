@@ -37,6 +37,8 @@ rustls-pemfile = "2"
 rustls-shaped = { package = "shaped-rustls", version = "=0.23.4600", path = "../../vendor/shaped-rustls", default-features = false, features = ["brotli", "ring", "std", "tls12", "zlib"] }
 sha1 = "0.11"
 sha2 = "0.11"
+sha3 = "0.12"
+shake = { version = "0.1", features = ["zeroize"] }
 subtle = "2"
 time = "0.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
