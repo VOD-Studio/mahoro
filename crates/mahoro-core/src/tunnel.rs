@@ -979,6 +979,7 @@ impl Tunnel {
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
         let mut process_pending = mahoro_net::process::SUPPORTED
+            && !cfg!(feature = "android-cmfa")
             && metadata.inbound_type != InboundType::Inner
             && process_mode != FindProcessMode::Off as u8;
         if process_pending && process_mode == FindProcessMode::Always as u8 {
@@ -1528,11 +1529,14 @@ async fn find_process(metadata: &mut Metadata) {
     .await;
     if let Ok(Ok((uid, path))) = result {
         metadata.uid = uid;
-        metadata.process = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
         metadata.process_path = path.to_string_lossy().into_owned();
+        metadata.process = if cfg!(target_os = "android") {
+            metadata.process_path.clone()
+        } else {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
     }
 }
 

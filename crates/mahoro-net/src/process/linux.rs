@@ -20,9 +20,9 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SEQUENCE: u32 = 1;
 
 #[derive(Clone, Copy)]
-struct SocketOwner {
-    uid: u32,
-    inode: u32,
+pub(super) struct SocketOwner {
+    pub(super) uid: u32,
+    pub(super) inode: u32,
 }
 
 pub(super) fn find_process(
@@ -30,9 +30,20 @@ pub(super) fn find_process(
     address: IpAddr,
     port: u16,
 ) -> io::Result<(u32, PathBuf)> {
-    let owner = socket_owner(network, address, port)?;
-    let executable = process_executable(owner)?;
-    Ok((owner.uid, executable))
+    let owner = socket_owner(network, address, port);
+    #[cfg(target_os = "android")]
+    let owner = super::android::prefer_socket_owner(owner, network, address, port);
+    let owner = owner?;
+    let path = process_executable(owner);
+    #[cfg(target_os = "android")]
+    let path = path.or_else(|error| {
+        if owner.uid == 0 {
+            Err(error)
+        } else {
+            super::android::process_by_uid(owner.uid)
+        }
+    });
+    Ok((owner.uid, path?))
 }
 
 fn socket_owner(network: &str, address: IpAddr, port: u16) -> io::Result<SocketOwner> {
@@ -177,18 +188,7 @@ fn check_status(payload: &[u8]) -> io::Result<()> {
 
 fn process_executable(owner: SocketOwner) -> io::Result<PathBuf> {
     let socket = format!("socket:[{}]", owner.inode);
-    let mut processes = fs::read_dir("/proc")?.collect::<io::Result<Vec<_>>>()?;
-    processes.sort_unstable_by_key(fs::DirEntry::file_name);
-    for process in processes {
-        if !process.file_type()?.is_dir()
-            || !process
-                .file_name()
-                .as_encoded_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-        {
-            continue;
-        }
+    for process in processes()? {
         let info = match process.metadata() {
             Ok(info) => info,
             // /proc can lose a PID between the directory read and this stat.
@@ -204,6 +204,9 @@ fn process_executable(owner: SocketOwner) -> io::Result<PathBuf> {
         };
         for fd in descriptors.flatten() {
             if fs::read_link(fd.path()).is_ok_and(|target| target.as_os_str() == socket.as_str()) {
+                #[cfg(target_os = "android")]
+                return super::android::read_process_name(&path);
+                #[cfg(not(target_os = "android"))]
                 return fs::read_link(path.join("exe"));
             }
         }
@@ -215,4 +218,22 @@ fn process_executable(owner: SocketOwner) -> io::Result<PathBuf> {
             owner.uid, owner.inode
         ),
     ))
+}
+
+pub(super) fn processes() -> io::Result<Vec<fs::DirEntry>> {
+    let mut processes = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+            && entry.file_type()?.is_dir()
+        {
+            processes.push(entry);
+        }
+    }
+    processes.sort_unstable_by_key(fs::DirEntry::file_name);
+    Ok(processes)
 }

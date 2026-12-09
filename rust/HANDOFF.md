@@ -64,7 +64,8 @@
 - Linux 上，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **28/28**，覆盖逻辑规则短路、UID 零值、直连模式和控制面热切换。[Linux 进程规则实机对照](app-cases/process-routing-parity.py)
 - Windows 使用系统 TCP、UDP 连接表查询所属进程，再读取可执行文件路径。支持 IPv4/IPv6、UDP 通配地址、`PROCESS-NAME` 和 `PROCESS-PATH`。顶层规则和子规则使用 `UID` 时，`-t` 返回与参考版一致的配置诊断。[Windows TCP 连接表](https://learn.microsoft.com/windows/win32/api/tcpmib/ns-tcpmib-mib_tcp6row_owner_pid) · [Windows UDP 连接表](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedudptable)
 - Windows x86_64 GNU 目标通过严格 Clippy。固定版 Mihomo、独立 Mahoro 和 Front Door 在 Wine 11.23 中各通过 **34/34**，Front Door 回退日志为空。原生 Windows 实机验证待完成。[Windows 进程规则对照](app-cases/process-routing-windows-parity.py)
-- Android、macOS 和 FreeBSD 的进程查询后端待迁移。
+- Android 命令行构建支持 IPv4/IPv6 的 TCP 和 UDP 进程归属。套接字诊断失败或返回 UID 0 时尝试 `/proc/net`，按端口匹配并优先使用同地址的记录。进程名从 `/proc/PID/cmdline` 读取，按套接字 inode 查找失败且 UID 已知时按 UID 查找。Android 的 `process` 和 `processPath` 均返回进程名。
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 在 Android API 37 x86_64 模拟器的 ADB shell 中各通过 **40/40**，Front Door 回退日志为空。独立测试模拟诊断失败和 UID 0 返回，用真实 IPv4/IPv6 套接字验证 `/proc/net` 回退及仅按端口匹配。Android x86_64 和 ARM64 目标通过严格 Clippy。普通 Android 应用沙箱的 `/proc/net` 访问受系统限制，CMFA 包名回调以及 macOS 和 FreeBSD 后端待迁移。[Android 进程规则对照](app-cases/process-routing-android-parity.py) · [Android 应用沙箱的 `/proc/net` 限制](https://developer.android.com/about/versions/10/privacy/changes#proc-net-filesystem)
 
 ## VMess
 

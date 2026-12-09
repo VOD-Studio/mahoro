@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +23,10 @@ func check(err error) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "echo" {
+		serveEcho()
+		return
+	}
 	proxy, tcpTarget, udpTarget, controller, secret, udpBind := os.Args[1], os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6]
 	tcp, err := net.DialTimeout("tcp", proxy, timeout)
 	check(err)
@@ -65,6 +70,43 @@ func main() {
 
 	ports := map[string]int{"tcp": tcp.LocalAddr().(*net.TCPAddr).Port, "udp": udp.LocalAddr().(*net.UDPAddr).Port}
 	check(json.NewEncoder(os.Stdout).Encode(connections(controller, secret, ports)))
+}
+
+func serveEcho() {
+	local := net.IPv4(127, 0, 0, 1)
+	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
+	check(err)
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: local})
+	check(err)
+	// Reserve ports on the device before selecting daemon endpoints.
+	mixed, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
+	check(err)
+	controller, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
+	check(err)
+	check(json.NewEncoder(os.Stdout).Encode(map[string]int{
+		"tcp": tcp.Addr().(*net.TCPAddr).Port, "udp": udp.LocalAddr().(*net.UDPAddr).Port,
+		"mixed": mixed.Addr().(*net.TCPAddr).Port, "controller": controller.Addr().(*net.TCPAddr).Port,
+	}))
+	check(mixed.Close())
+	check(controller.Close())
+	go func() {
+		for {
+			stream, err := tcp.Accept()
+			check(err)
+			go func() {
+				defer stream.Close()
+				_, _ = io.Copy(stream, stream)
+			}()
+		}
+	}()
+	packet := make([]byte, 65537)
+	for {
+		n, from, err := udp.ReadFromUDP(packet[2:])
+		check(err)
+		binary.BigEndian.PutUint16(packet[:2], uint16(from.Port))
+		_, err = udp.WriteToUDP(packet[:n+2], from)
+		check(err)
+	}
 }
 
 func connections(controller, secret string, ports map[string]int) map[string]json.RawMessage {
