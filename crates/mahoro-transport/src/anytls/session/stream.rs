@@ -13,8 +13,8 @@ use tokio::time::timeout;
 use tokio_util::sync::PollSender;
 
 use super::{
-    ClientInner, DATA, FIN, HEADER_LEN, MAX_PAYLOAD, Outgoing, SYN_ACK, Session, WRITE_TIMEOUT,
-    append_frame, broken_pipe, frame,
+    ClientInner, DATA, FIN, HEADER_LEN, MAX_PAYLOAD, Outgoing, Peer, SYN_ACK, Session,
+    WRITE_TIMEOUT, append_frame, broken_pipe, frame, pool::Lease,
 };
 
 /// One logical stream of an authenticated AnyTLS session.
@@ -27,6 +27,7 @@ pub struct Stream {
     error: Arc<Mutex<Option<String>>>,
     output: PollSender<Outgoing>,
     flush: Option<oneshot::Receiver<()>>,
+    closing_lease: Option<Lease>,
     dirty: bool,
     reported: bool,
     pub(super) opened: bool,
@@ -50,6 +51,7 @@ impl Stream {
             error,
             client,
             flush: None,
+            closing_lease: None,
             dirty: false,
             reported: false,
         }
@@ -70,16 +72,24 @@ impl Stream {
         Ok(())
     }
 
-    fn remove_peer(&self) -> bool {
+    pub(super) fn attach_lease(&mut self, lease: Lease) {
+        let mut peers = self.session.peers.lock().unwrap();
+        if let Some(peer) = peers.get_mut(&self.id)
+            && Arc::ptr_eq(&peer.error, &self.error)
+        {
+            peer.lease = Some(lease);
+        }
+    }
+
+    fn remove_peer(&self) -> Option<Peer> {
         let mut peers = self.session.peers.lock().unwrap();
         if peers
             .get(&self.id)
             .is_some_and(|peer| Arc::ptr_eq(&peer.error, &self.error))
         {
-            peers.remove(&self.id);
-            true
+            peers.remove(&self.id)
         } else {
-            false
+            None
         }
     }
 }
@@ -161,11 +171,15 @@ impl AsyncWrite for Stream {
         if self.opened {
             if !self.input.is_closed() {
                 ready!(self.output.poll_reserve(cx)).map_err(broken_pipe)?;
-                if self.remove_peer() {
+                if let Some(mut peer) = self.remove_peer() {
+                    self.closing_lease = peer.lease.take();
                     let end = frame(FIN, self.id, &[])?;
-                    self.output
-                        .send_item(Outgoing::Record(end))
-                        .map_err(broken_pipe)?;
+                    let sent = self.output.send_item(Outgoing::Record(end));
+                    if sent.is_err() {
+                        self.session.closed.cancel();
+                    }
+                    drop(peer);
+                    sent.map_err(broken_pipe)?;
                     self.dirty = true;
                 } else {
                     self.output.abort_send();
@@ -173,26 +187,48 @@ impl AsyncWrite for Stream {
             }
             self.opened = false;
         }
-        self.poll_flush(cx)
+        let result = ready!(self.as_mut().poll_flush(cx));
+        if result.is_err() {
+            self.session.closed.cancel();
+        }
+        self.closing_lease.take();
+        Poll::Ready(result)
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if !self.remove_peer() || !self.opened {
+        let Some(peer) = self.remove_peer() else {
+            return;
+        };
+        if !self.opened {
             return;
         }
         let Ok(end) = frame(FIN, self.id, &[]) else {
             return;
         };
-        if let Err(mpsc::error::TrySendError::Full(record)) =
-            self.session.outgoing.try_send(Outgoing::Record(end))
-            && let Ok(runtime) = Handle::try_current()
-        {
-            let output = self.session.outgoing.clone();
-            runtime.spawn(async move {
-                let _ = timeout(WRITE_TIMEOUT, output.send(record)).await;
-            });
+        match self.session.outgoing.try_send(Outgoing::Record(end)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(record)) => {
+                if let Ok(runtime) = Handle::try_current() {
+                    let output = self.session.outgoing.clone();
+                    let closed = self.session.closed.clone();
+                    // Keep the lease until FIN is queued, even when this drop
+                    // has to wait for writer capacity on another task.
+                    runtime.spawn(async move {
+                        if !matches!(
+                            timeout(WRITE_TIMEOUT, output.send(record)).await,
+                            Ok(Ok(()))
+                        ) {
+                            closed.cancel();
+                        }
+                        drop(peer);
+                    });
+                } else {
+                    self.session.closed.cancel();
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => self.session.closed.cancel(),
         }
     }
 }

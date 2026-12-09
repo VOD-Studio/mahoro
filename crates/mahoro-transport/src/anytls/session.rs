@@ -1,3 +1,4 @@
+mod pool;
 mod stream;
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{PaddingScheme, read_authentication};
 use crate::socks5::SocksAddr;
 
+pub use pool::{PoolOptions, SessionPool};
 pub use stream::Stream;
 
 const SYN: u8 = 1;
@@ -51,6 +53,7 @@ impl ClientPadding {
 }
 
 /// A client-side carrier that can open multiple logical streams.
+#[derive(Clone)]
 pub struct ClientSession(Arc<ClientInner>);
 
 struct ClientInner {
@@ -200,6 +203,7 @@ struct Peer {
     input: mpsc::Sender<Bytes>,
     error: Arc<Mutex<Option<String>>>,
     ack: Option<oneshot::Sender<()>>,
+    lease: Option<pool::Lease>,
 }
 
 struct Session {
@@ -249,6 +253,7 @@ impl Session {
             input,
             error: error.clone(),
             ack,
+            lease: None,
         });
         Some(Stream::new(id, self.clone(), reader, error, client))
     }
@@ -403,10 +408,19 @@ async fn receive(
                                 Some(format!("remote: {}", String::from_utf8_lossy(&data)));
                         }
                     }
-                    !data.is_empty() && peers.remove(&id).is_some()
+                    if data.is_empty() {
+                        None
+                    } else {
+                        peers.remove(&id)
+                    }
                 };
-                if rejected {
-                    session.control(FIN, id, &[]).await?;
+                if let Some(peer) = rejected {
+                    let result = session.control(FIN, id, &[]).await;
+                    if result.is_err() {
+                        session.closed.cancel();
+                    }
+                    drop(peer);
+                    result?;
                 }
             }
             (HEART_REQUEST, _) => session.control(HEART_RESPONSE, id, &[]).await?,

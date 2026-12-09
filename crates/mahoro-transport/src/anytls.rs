@@ -8,7 +8,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub use padding::{DEFAULT_PADDING_SCHEME, PaddingScheme};
-pub use session::{ClientPadding, ClientSession, Stream, serve};
+pub use session::{ClientPadding, ClientSession, PoolOptions, SessionPool, Stream, serve};
 
 /// Checks the password digest before consuming padding and leaves session data unread.
 pub async fn read_authentication<User>(

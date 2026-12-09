@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **65 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **66 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -271,7 +271,8 @@
 ## AnyTLS
 
 - Rust 已实现 AnyTLS 认证首包、填充方案与 MD5 摘要、会话记录分包及 `cmdWaste`。固定版 Mihomo 两次录制与 Rust **26/26** 逐字节匹配，覆盖缺省方案、重复键、无效条目、结束计数、分包边界、纯填充及 `c` 检查标记。另验证了随机区间上界、分片读取和长度字段边界。[对照脚本](app-cases/anytls-padding-parity.py) · [Go 录制](app-cases/fixtures/anytls-padding-vectors.txt)
-- Rust 客户端和服务端会话均在回环 TCP 上与固定版 Mihomo 互通。成功的逻辑流同时双向各传输 128 KiB，覆盖单会话连续流、拨号拒绝后继续开流、填充更新及新会话复用协商结果。Rust 回归额外覆盖并发流、心跳、缺少客户端设置或密码错误时拒绝，以及后续流等待 SYNACK 超时后关闭会话。空闲连接池与守护进程的 TLS、TCP 和 UDP 入口待接通。[会话实机对照](app-cases/anytls-session-parity.py)
+- Rust 客户端和服务端会话均在回环 TCP 上与固定版 Mihomo 互通。成功的逻辑流同时双向各传输 128 KiB，覆盖单会话连续流、拨号拒绝后继续开流、填充更新及新会话复用协商结果。Rust 回归额外覆盖并发流、心跳、缺少客户端设置或密码错误时拒绝，以及后续流等待 SYNACK 超时后关闭会话。[会话实机对照](app-cases/anytls-session-parity.py)
+- 客户端空闲池按载体创建顺序优先复用最新会话。固定版 Mihomo 和 Rust 均验证了恰好达到空闲期限时保留，以及优先保留较新的载体以满足最少空闲数。Rust 回归还覆盖定时回收、远端 FIN 后立即归还载体、`disable-reuse`、关闭活跃和空闲载体及取消待完成拨号。守护进程的 TLS、TCP 和 UDP 入口待接通。[空闲池对照](app-cases/anytls-session-parity.py)
 
 ## 隧道拨号重试
 
