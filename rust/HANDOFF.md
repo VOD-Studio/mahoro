@@ -131,7 +131,9 @@
 
 - Go mihomo 客户端连接独立 Mahoro 和 Front Door 的 Snell v1–v6 命名入站，各通过 TCP **15/15**、UDP **16/16** 和复用 **12/12**。用例覆盖默认 v4、v1–v5 HTTP/TLS obfs、v6 三种模式、IPv4 最大载荷和 IPv6、跨目标复用及控制面取消。额外实测覆盖 **15/15** 配置校验、端口占用时回滚、释放端口后重试，以及移动端口和更换 PSK 后存量 TCP 连接继续转发。单元测试覆盖 Ping/Pong、客户端 ID、认证结束帧和域名 UDP 请求。Front Door 回退日志为空。[TCP 对照](app-cases/snell-tcp-parity.py) [UDP 对照](app-cases/snell-udp-parity.py) [复用对照](app-cases/snell-reuse-parity.py)
 
-- Snell 命名入站接入 ShadowTLS v1/v2/v3。独立 Mahoro 和 Front Door 使用参考 mihomo 客户端各通过 **5/5**，每项均检查 TCP 和 UDP。用例覆盖 TLS 1.2/1.3、Snell v3–v6、精确 SNI、两名 v3 用户的独立路由和普通 TLS 回落。Snell 提供客户端 ID 时优先采用该 ID。Front Door 回退日志为空。Snell 出站的 ShadowTLS 以及双向 Restls 和 JLS 仍待迁移。[ShadowTLS 入站对照](app-cases/snell-shadowtls-parity.py)
+- Snell 命名入站接入 ShadowTLS v1/v2/v3。独立 Mahoro 和 Front Door 使用参考 mihomo 客户端各通过 **5/5**，每项均检查 TCP 和 UDP。用例覆盖 TLS 1.2/1.3、Snell v3–v6、精确 SNI、两名 v3 用户的独立路由和普通 TLS 回落。Snell 提供客户端 ID 时优先采用该 ID。Front Door 回退日志为空。[ShadowTLS 入站对照](app-cases/snell-shadowtls-parity.py)
+
+- Snell 出站支持 `obfs-opts.mode: shadow-tls`，省略外层版本时使用 v2。独立 Mahoro 和 Front Door 与参考 mihomo 的出站和入站对照均通过 **5/5**，纯 Rust 两端也通过 **5/5**。新增对照覆盖嵌套客户端证书文件、证书指纹、与 SNI 独立的证书名称、显式 ALPN，以及 ShadowTLS 上的 Snell 承载复用。上述实机用例无 Go 回退。ShadowTLS v2/v3 的浏览器指纹配置仍由 Front Door 交给参考 mihomo。Snell 的 Restls 和 JLS 仍待迁移。[ShadowTLS 双向对照](app-cases/snell-shadowtls-parity.py)
 
 ## SOCKS5 UDP
 

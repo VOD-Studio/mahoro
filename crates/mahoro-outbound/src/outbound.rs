@@ -155,6 +155,17 @@ enum ShadowTlsClient {
     V3(String),
 }
 
+impl ShadowTlsClient {
+    fn new(version: i64, password: String) -> Result<Self, String> {
+        match version {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2(password)),
+            3 => Ok(Self::V3(password)),
+            _ => Err(format!("shadow-tls: unknown protocol version: {version}")),
+        }
+    }
+}
+
 impl std::fmt::Debug for ShadowTlsClient {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fmt.write_str(match self {
@@ -2073,13 +2084,40 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
         .get_string_opt("password")
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let client = match version {
-        0 if password.is_empty() => return Ok(None),
-        1 => ShadowTlsClient::V1,
-        0 | 2 => ShadowTlsClient::V2(password),
-        3 => ShadowTlsClient::V3(password),
-        _ => return Err(format!("shadow-tls: unknown protocol version: {version}")),
-    };
+    if version == 0 && password.is_empty() {
+        return Ok(None);
+    }
+    let client = ShadowTlsClient::new(if version == 0 { 2 } else { version }, password)?;
+    validate_shadow_tls_fingerprint(&client, fields)?;
+    for (layer, keys) in [
+        (
+            "restls-opts",
+            &["password", "version-hint", "restls-script"][..],
+        ),
+        ("jls-opts", &["username", "password"][..]),
+        ("reality-opts", &["public-key"][..]),
+    ] {
+        let other = match fields.get(layer) {
+            None | Some(DynValue::Null) => continue,
+            Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
+            Some(_) => return Err(format!("'{layer}' is not a map")),
+        };
+        for key in keys {
+            let value = other
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())?;
+            if value.is_some_and(|value| !value.is_empty()) {
+                return Err(format!("shadow-tls-opts cannot be combined with {layer}"));
+            }
+        }
+    }
+    Ok(Some(client))
+}
+
+fn validate_shadow_tls_fingerprint(
+    client: &ShadowTlsClient,
+    fields: &StructureDecoder<'_>,
+) -> Result<(), String> {
     if matches!(client, ShadowTlsClient::V2(_) | ShadowTlsClient::V3(_))
         && matches!(
             fields
@@ -2110,29 +2148,7 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
     {
         return Err("requested ShadowTLS client fingerprint is unavailable".to_owned());
     }
-    for (layer, keys) in [
-        (
-            "restls-opts",
-            &["password", "version-hint", "restls-script"][..],
-        ),
-        ("jls-opts", &["username", "password"][..]),
-        ("reality-opts", &["public-key"][..]),
-    ] {
-        let other = match fields.get(layer) {
-            None | Some(DynValue::Null) => continue,
-            Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
-            Some(_) => return Err(format!("'{layer}' is not a map")),
-        };
-        for key in keys {
-            let value = other
-                .get_string_opt(key)
-                .map_err(|error| error.to_string())?;
-            if value.is_some_and(|value| !value.is_empty()) {
-                return Err(format!("shadow-tls-opts cannot be combined with {layer}"));
-            }
-        }
-    }
-    Ok(Some(client))
+    Ok(())
 }
 
 fn parse_v2ray_tls_opts(
@@ -2538,7 +2554,7 @@ pub fn parse_proxy_at(
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "snell" => Arc::new(snell::SnellAdapter::from_config(
-            name, server, port, &decoder,
+            name, server, port, &decoder, home,
         )?),
         "http" => {
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));

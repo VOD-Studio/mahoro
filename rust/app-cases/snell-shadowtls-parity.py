@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare named Snell listeners over ShadowTLS with a live mihomo client."""
+"""Compare Snell over ShadowTLS in both directions with live mihomo."""
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -14,6 +15,7 @@ import tempfile
 
 CASES = Path(__file__).resolve().parent
 tcp = runpy.run_path(str(CASES / "snell-tcp-parity.py"))
+reuse = runpy.run_path(str(CASES / "snell-reuse-parity.py"))
 udp = runpy.run_path(str(CASES / "socks-udp-parity.py"))
 shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v2-parity.py"))
 daemon, free_ports, proxy_client, read, request, serving, snapshot = (
@@ -25,7 +27,7 @@ PSK = "snell-shadowtls-fixture"
 PASSWORD = "outer-credential"
 
 
-def verify(client, server, legacy_tls, modern_tls, tcp_port, udp_port):
+def verify(client, server, covers, client_identity, tcp_port, udp_port):
     cases = [
         ("V1-Snell3", 1, 3, "", False),
         ("V2-Snell4", 2, 4, "", False),
@@ -34,18 +36,30 @@ def verify(client, server, legacy_tls, modern_tls, tcp_port, udp_port):
         ("V3-Snell6", 3, 6, "unsafe-raw", True),
     ]
     ctl, mixed, client_ctl, client_mixed, *ports = free_ports(4 + len(cases))
-    legacy = {"dest": f"{LOOPBACK}:{legacy_tls}", "proxy": "Cover"}
-    modern = {"dest": f"{LOOPBACK}:{modern_tls}", "proxy": "Cover"}
+    upstreams = [
+        {"dest": f"{LOOPBACK}:{cover.server_address[1]}", "proxy": "Cover"}
+        for cover in covers
+    ]
+    legacy, modern, mutual = upstreams
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(covers[1].identity[0].read_text())).hexdigest()
+    client_cert, client_key = client_identity
+    credentials = {"client.pem": client_cert.read_bytes(), "client.key": client_key.read_bytes()}
     listeners, proxies = [], []
     for (name, outer, snell, mode, tls13), port in zip(cases, ports, strict=True):
         password = PASSWORD if outer != 3 or tls13 else "another-credential"
-        camouflage = {"mode": "shadow-tls", "host": "localhost", "password": password,
-                      "skip-cert-verify": True}
+        obfs = {"mode": "shadow-tls", "host": "localhost", "password": password,
+                "skip-cert-verify": True}
         if name != "V2-Snell4":
-            camouflage["version"] = outer
+            obfs["version"] = outer
         layer = {"enable": True, "version": outer, "password": PASSWORD, "handshake": legacy}
+        if outer == 1:
+            layer["handshake"] = mutual
+            obfs.update({"certificate": "client.pem", "private-key": "client.key"})
+        if name == "V2-Snell6":
+            obfs.update({"host": "cover.test", "name-cert-verify": "localhost",
+                         "skip-cert-verify": False, "fingerprint": pin, "alpn": ["http/1.1"]})
         if tls13:
-            layer["handshake-for-server-name"] = {"localhost": modern}
+            layer["handshake-for-server-name"] = {obfs["host"]: modern}
         if outer == 3:
             layer["strict-mode"] = tls13
             layer["users"] = [
@@ -60,7 +74,8 @@ def verify(client, server, legacy_tls, modern_tls, tcp_port, udp_port):
         if outer < 3:
             listener["proxy"] = "Unauthenticated"
         listeners.append(listener)
-        proxies.append(options | {"server": LOOPBACK, "obfs-opts": camouflage})
+        proxies.append(options | {"server": LOOPBACK, "obfs-opts": obfs,
+                                  "reuse": name == "V2-Snell4"})
 
     names = [case[0] for case in cases]
     relay_config = f"""mixed-port: {mixed}
@@ -81,7 +96,7 @@ rules: ['MATCH,Choose']
         fallback = Path(home, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with (daemon(server, relay_config, ctl, mixed, env=env),
-              daemon(client, client_config, client_ctl, client_mixed, env=env)):
+              daemon(client, client_config, client_ctl, client_mixed, credentials, env=env)):
             for name, outer, _, _, tls13 in cases:
                 user = ("alice" if tls13 else "bob") if outer == 3 else ""
                 chain = [user.capitalize() if user else "Unauthenticated"]
@@ -103,7 +118,16 @@ rules: ['MATCH,Choose']
                         port = tcp_port if network == "tcp" else udp_port
                         assert metadata["type"] == "Snell" and metadata["destinationPort"] == str(port), row
                         assert metadata["inboundUser"] == user and row["chains"] == chain, row
-                print(f"{server}: {name} TCP and UDP passed", flush=True)
+                    if name == "V2-Snell4":
+                        carrier_port = ingress["tcp"]["metadata"]["sourcePort"]
+                        client_port = str(stream.getsockname()[1])
+                        reuse["finish"](stream)
+                        reuse["wait_for_close"](client_ctl, client_port)
+                        with proxy_client(client_mixed, tcp_port, "socks5") as reused:
+                            reuse["exchange"](reused, b"reused through ShadowTLS")
+                            assert reuse["ingress"](ctl, name, tcp_port) == carrier_port
+                            reuse["finish"](reused)
+                print(f"{client} -> {server}: {name} TCP and UDP passed", flush=True)
 
             # A regular TLS connection to the v3 listener reaches the exact SNI upstream.
             context = ssl._create_unverified_context()
@@ -129,12 +153,20 @@ def main():
         modern = shadow["handshake_server"](stack, identity, handler=shadow["TLSEcho"])
         modern.context.minimum_version = ssl.TLSVersion.TLSv1_3
         modern.context.num_tickets = 1
+        credential_home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-snell-ca-")))
+        ca, client_identity, _ = shadow["v1"]["trojan"]["mtls"]["credentials"](credential_home)
+        mutual = shadow["handshake_server"](stack, identity, ca=ca, handler=shadow["TLSHandshake"])
+        mutual.context.maximum_version = ssl.TLSVersion.TLSv1_2
         echo_tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["tcp"]["Echo"])))
         echo_udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        case = ((legacy, modern, mutual), client_identity, echo_tcp, echo_udp)
+        verify(original, original, *case)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), legacy.server_address[1],
-                       modern.server_address[1], echo_tcp, echo_udp)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, *case)
+                verify(binary, original, *case)
+                verify(binary, binary, *case)
 
 
 if __name__ == "__main__":
