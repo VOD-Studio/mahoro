@@ -20,6 +20,8 @@ use super::super::socket::Transport;
 use super::{MAX_DATAGRAM, number, send, string};
 
 const INITIATION_LEN: usize = 148;
+const LEGACY_REKEY_TIMEOUT: Duration = Duration::from_secs(5);
+const LEGACY_REKEY_JITTER_MS: u64 = 334;
 
 pub(super) struct Config {
     special: Vec<Template>,
@@ -117,6 +119,13 @@ impl Config {
         };
         mac.chain_update(body).verify_slice(&macs[..16]).is_ok()
     }
+
+    pub(super) fn has_wait(&self) -> bool {
+        self.special
+            .iter()
+            .chain(&self.controlled)
+            .any(|template| !template.delay.is_zero())
+    }
 }
 
 pub(super) fn mac_key(public_key: &[u8; 32]) -> [u8; 32] {
@@ -138,15 +147,22 @@ pub(super) struct Sender {
     config: Arc<Config>,
     next_special: Option<Instant>,
     counter: Arc<AtomicU64>,
-    pub(super) tasks: JoinSet<()>,
+    persistent_keepalive: Option<Duration>,
+    pub(super) tasks: JoinSet<Completion>,
+}
+
+pub(super) struct Completion {
+    pub(super) peer: usize,
+    pub(super) retry_not_before: Option<Instant>,
 }
 
 impl Sender {
-    pub(super) fn new(config: Arc<Config>) -> Self {
+    pub(super) fn new(config: Arc<Config>, keepalive: Option<u16>) -> Self {
         Self {
             config,
             next_special: None,
             counter: Arc::new(AtomicU64::new(0)),
+            persistent_keepalive: keepalive.map(|seconds| Duration::from_secs(u64::from(seconds))),
             tasks: JoinSet::new(),
         }
     }
@@ -169,6 +185,7 @@ impl Sender {
     ) -> AbortHandle {
         let config = self.config.clone();
         let counter = self.counter.clone();
+        let persistent_keepalive = self.persistent_keepalive;
         let now = Instant::now();
         let special = !config.special.is_empty() && self.next_special.is_none_or(|next| now > next);
         if special {
@@ -176,6 +193,10 @@ impl Sender {
             self.next_special = now.checked_add(delay + config.interval);
         }
         self.tasks.spawn(async move {
+            let mut completion = Completion {
+                peer: index,
+                retry_not_before: None,
+            };
             let templates = if special {
                 &config.special
             } else {
@@ -192,7 +213,7 @@ impl Sender {
                 counter.fetch_add(u64::from(config.junk_count), Ordering::Relaxed);
             }
             let Ok(binding) = transport.current() else {
-                return;
+                return completion;
             };
             let updated = binding.endpoint(index);
             let destination = if updated == configured {
@@ -202,7 +223,7 @@ impl Sender {
             };
             for packet in packets {
                 if !send(&binding, &packet, destination).await {
-                    return;
+                    return completion;
                 }
             }
             let mut junk = Vec::with_capacity(config.junk_max);
@@ -215,12 +236,36 @@ impl Sender {
                 junk.resize(len, 0);
                 rand::rng().fill(junk.as_mut_slice());
                 if !send(&binding, &junk, destination).await {
-                    return;
+                    return completion;
                 }
             }
             if send(&binding, &initiation, destination).await {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
+            if templates.iter().any(|template| !template.delay.is_zero()) {
+                let sent = Instant::now();
+                // For a delay longer than the backend's jitter window its
+                // deadline is always earlier, so draw the jitter at egress.
+                // Short waits keep the backend's draw with a wire-time floor.
+                let jitter =
+                    if sent.duration_since(now) >= Duration::from_millis(LEGACY_REKEY_JITTER_MS) {
+                        Duration::from_millis(rand::random_range(0..LEGACY_REKEY_JITTER_MS))
+                    } else {
+                        Duration::ZERO
+                    };
+                let mut deadline = sent + LEGACY_REKEY_TIMEOUT + jitter;
+                // Persistent keepalive is armed when the initiation is sent.
+                // It can trigger a handshake itself once the five-second
+                // minimum since formatting the last initiation has passed.
+                if let Some(interval) = persistent_keepalive {
+                    let keepalive = sent + interval;
+                    if keepalive >= now + LEGACY_REKEY_TIMEOUT {
+                        deadline = deadline.min(keepalive);
+                    }
+                }
+                completion.retry_not_before = Some(deadline);
+            }
+            completion
         })
     }
 }

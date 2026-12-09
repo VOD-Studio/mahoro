@@ -10,19 +10,20 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boringtun_awg::noise::amnezia::{AmneziaConfig, AwgTimers};
 use boringtun_awg::noise::handshake::ObfuscationRanges;
-use boringtun_awg::noise::{Tunn, TunnResult};
+use boringtun_awg::noise::{AuthenticatedPacketKind, Tunn, TunnResult};
 use gotatun::x25519::StaticSecret;
 use ipnet::IpNet;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tun::ip_stack::IpInput;
 use tokio::sync::mpsc;
-use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{self, MissedTickBehavior};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+use tokio::time::{self, Instant, MissedTickBehavior};
 
 use super::socket::{Binding, Transport};
 use super::{PeerConfig, flag, number, string};
 
 const MAX_DATAGRAM: usize = 65_507;
+const LEGACY_MAX_HANDSHAKE_ATTEMPTS: u32 = 90 / 5;
 
 pub(super) struct Config {
     framing: AmneziaConfig,
@@ -55,7 +56,7 @@ impl Config {
             size(&config, "s4")?,
         );
 
-        let timer = AwgTimers {
+        let mut timer = AwgTimers {
             rekey_after_time: range(&config, "rekey-after-time")?,
             rekey_timeout: range(&config, "rekey-timeout")?,
             reject_after_time: range(&config, "reject-after-time")?,
@@ -97,9 +98,18 @@ impl Config {
         // Validate the wire layout separately. Mihomo admits a zero lower
         // bound on a timer range and the tunnel supports such draws.
         framing.validate()?;
-        framing = framing.with_tunable_timers(timer);
         let preamble =
             preamble::Config::parse(&config, version == 3, s1, trailers, header_key, headers)?;
+        if preamble
+            .as_ref()
+            .is_some_and(|preamble| preamble.has_wait())
+        {
+            // Template waits can put the Go attempt count beyond the
+            // backend's untuned 90-second handshake window.
+            timer.max_handshake_attempts =
+                (LEGACY_MAX_HANDSHAKE_ATTEMPTS, LEGACY_MAX_HANDSHAKE_ATTEMPTS);
+        }
+        framing = framing.with_tunable_timers(timer);
         Ok(Some(Self {
             framing,
             headers,
@@ -138,6 +148,7 @@ impl Config {
                     .as_ref()
                     .map(|_| preamble::mac_key(config.public_key.as_bytes())),
                 pending_initiation: None,
+                retry_not_before: None,
             });
         }
         let [mut ipv4, mut ipv6] = transport.open(0).await?;
@@ -146,7 +157,10 @@ impl Config {
             transport,
             input,
             output,
-            preamble: self.preamble.clone().map(preamble::Sender::new),
+            preamble: self
+                .preamble
+                .clone()
+                .map(|config| preamble::Sender::new(config, keepalive)),
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
@@ -166,11 +180,18 @@ impl Config {
                         worker.tick(&mut buffer).await;
                         continue;
                     }
-                    _ = async {
+                    completion = async {
                         if let Some(preamble) = &mut worker.preamble {
-                            preamble.tasks.join_next().await;
+                            preamble.tasks.join_next_with_id().await
+                        } else {
+                            None
                         }
-                    }, if worker.preamble.as_ref().is_some_and(|preamble| !preamble.tasks.is_empty()) => continue,
+                    }, if worker.preamble.as_ref().is_some_and(|preamble| !preamble.tasks.is_empty()) => {
+                        if let Some(completion) = completion {
+                            worker.complete_initiation(completion);
+                        }
+                        continue;
+                    }
                 };
                 match received {
                     Ok((packet, source)) => worker.receive(&packet, source, &mut buffer).await,
@@ -215,6 +236,7 @@ struct Session {
     roaming: Option<(SocketAddr, SocketAddr)>,
     initiation_mac_key: Option<[u8; 32]>,
     pending_initiation: Option<AbortHandle>,
+    retry_not_before: Option<Instant>,
 }
 
 impl Session {
@@ -223,12 +245,6 @@ impl Session {
             Some((old, current)) if configured == old => current,
             _ => configured,
         }
-    }
-
-    fn waiting_to_send_initiation(&self) -> bool {
-        self.pending_initiation
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
     }
 }
 
@@ -262,13 +278,47 @@ impl Worker {
         let Ok(binding) = self.transport.current() else {
             return;
         };
+        let now = Instant::now();
         for index in 0..self.sessions.len() {
             let session = &mut self.sessions[index];
-            if !session.waiting_to_send_initiation()
-                && let TunnResult::WriteToNetwork(packet) = session.tunnel.update_timers(buffer)
+            if session.pending_initiation.is_some()
+                || session
+                    .retry_not_before
+                    .is_some_and(|deadline| now < deadline)
             {
+                continue;
+            }
+            session.retry_not_before = None;
+            if let TunnResult::WriteToNetwork(packet) = session.tunnel.update_timers(buffer) {
                 let endpoint = session.endpoint(binding.endpoint(index));
                 self.send_wire(&binding, index, endpoint, packet).await;
+            }
+        }
+    }
+
+    fn complete_initiation(&mut self, result: Result<(Id, preamble::Completion), JoinError>) {
+        match result {
+            Ok((id, completion)) => {
+                let session = &mut self.sessions[completion.peer];
+                if session
+                    .pending_initiation
+                    .as_ref()
+                    .is_some_and(|task| task.id() == id)
+                {
+                    session.pending_initiation = None;
+                    session.retry_not_before = completion.retry_not_before;
+                }
+            }
+            Err(error) => {
+                if let Some(session) = self.sessions.iter_mut().find(|session| {
+                    session
+                        .pending_initiation
+                        .as_ref()
+                        .is_some_and(|task| task.id() == error.id())
+                }) {
+                    session.pending_initiation = None;
+                }
+                tracing::debug!(%error, "AmneziaWG initiation task stopped");
             }
         }
     }
@@ -300,13 +350,16 @@ impl Worker {
             && let Some(key) = &session.initiation_mac_key
             && preamble.is_initiation(packet, key)
         {
-            session.pending_initiation = Some(preamble.schedule(
+            let task = preamble.schedule(
                 self.transport.clone(),
                 index,
                 binding.endpoint(index),
                 endpoint,
                 packet.to_vec(),
-            ));
+            );
+            if let Some(previous) = session.pending_initiation.replace(task) {
+                previous.abort();
+            }
             return;
         }
         if send(binding, packet, endpoint).await
@@ -340,6 +393,10 @@ impl Worker {
             }
             if received.is_some_and(|kind| kind.moves_endpoint()) {
                 session.roaming = (source != configured).then_some((configured, source));
+            }
+            if matches!(received, Some(AuthenticatedPacketKind::HandshakeResponse)) {
+                session.pending_initiation = None;
+                session.retry_not_before = None;
             }
             match result {
                 TunnResult::WriteToNetwork(packet) if received.is_some() || matching_endpoint => {
