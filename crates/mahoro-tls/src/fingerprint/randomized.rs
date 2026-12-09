@@ -76,6 +76,17 @@ impl Randomized {
         }
     }
 
+    pub(super) fn configure_jls_alpn(&mut self, alpn: &[String]) {
+        if !alpn.iter().any(|protocol| protocol == "h2") {
+            self.extensions.retain(|extension| *extension != ALPS);
+        }
+        if alpn.is_empty() {
+            self.extensions.retain(|extension| *extension != ALPN);
+        } else if !self.extensions.contains(&ALPN) {
+            self.extensions.push(ALPN);
+        }
+    }
+
     pub(super) fn process() -> Result<Arc<Self>, Error> {
         static PROFILE: OnceLock<Result<Arc<Randomized>, Error>> = OnceLock::new();
         PROFILE

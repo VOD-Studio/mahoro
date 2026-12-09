@@ -25,7 +25,7 @@ use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration, LoopbackRejec
 use mahoro_tls::ca::parse_fingerprint;
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
 use mahoro_tls::fingerprint;
-use mahoro_tls::jls::JlsClient;
+use mahoro_tls::jls::{FingerprintedJlsClient, JlsClient};
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
@@ -157,6 +157,7 @@ enum TlsLayer {
     ShadowTls(ShadowTlsClient),
     Restls(RestlsClient),
     Jls(JlsClient),
+    FingerprintedJls(FingerprintedJlsClient),
     TlsMirror(tlsmirror::Client),
 }
 
@@ -313,6 +314,18 @@ async fn wrap_server_tls(
     let peer = tcp.as_ref().remote_ip();
 
     let (stream, tls_h2): (BoxedStream, _) = if let Some(tls) = tls {
+        if let TlsLayer::FingerprintedJls(jls) = tls.layer {
+            let stream = jls.connect(tcp, ctx.custom_trust_certificates()).await?;
+            let h2 = stream.alpn_protocol() == Some(b"h2");
+            if require_h2_alpn && !h2 {
+                return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
+            }
+            return Ok(ServerTransport {
+                stream: Box::new(stream),
+                peer,
+                tls_h2: Some(h2),
+            });
+        }
         if let TlsLayer::Jls(jls) = tls.layer {
             let stream = jls.connect(tcp).await?;
             let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
@@ -2117,7 +2130,7 @@ impl VmessAdapter {
         } else if let Some(restls) = parse_restls(fields, false)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
         } else if let Some(jls) = parse_vmess_jls(fields, host, &self.network)? {
-            (TlsLayer::Jls(jls), "JLS", "jls-opts")
+            (jls, "JLS", "jls-opts")
         } else if let Some(mirror) = mirror {
             (TlsLayer::TlsMirror(mirror), "TLSMirror", "tlsmirror-opts")
         } else {
@@ -2611,7 +2624,8 @@ fn parse_proxy_jls(
     server: &str,
     network: &StreamNetwork,
     sni_key: &str,
-) -> Result<Option<JlsClient>, String> {
+    fingerprinted: bool,
+) -> Result<Option<TlsLayer>, String> {
     let options = match fields.get("jls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
@@ -2627,7 +2641,7 @@ fn parse_proxy_jls(
     if username.is_empty() && password.is_empty() {
         return Ok(None);
     }
-    if configured_browser_fingerprint(fields)? {
+    if !fingerprinted && configured_browser_fingerprint(fields)? {
         return Err("requested JLS client fingerprint is unavailable".to_owned());
     }
     reject_conflicting_tls_options(fields, "jls-opts", &[("reality-opts", &["public-key"])])?;
@@ -2642,14 +2656,27 @@ fn parse_proxy_jls(
     let alpn = stream_alpn(network, true)
         .map(|protocol| vec![protocol.to_owned()])
         .or(configured_alpn);
-    JlsClient::new(sni, &username, &password, alpn).map(Some)
+    if fingerprinted
+        && let Some(profile) = fields
+            .get_string_opt("client-fingerprint")
+            .map_err(|error| error.to_string())?
+            .filter(|profile| mahoro_tls::fingerprint::supported(profile))
+    {
+        FingerprintedJlsClient::new(&sni, &username, &password, alpn, profile)
+            .map(TlsLayer::FingerprintedJls)
+            .map(Some)
+    } else {
+        JlsClient::new(sni, &username, &password, alpn)
+            .map(TlsLayer::Jls)
+            .map(Some)
+    }
 }
 
 fn parse_vmess_jls(
     fields: &StructureDecoder<'_>,
     host: &str,
     network: &StreamNetwork,
-) -> Result<Option<JlsClient>, String> {
+) -> Result<Option<TlsLayer>, String> {
     if let Some(DynValue::Map(options)) = fields.get("jls-opts") {
         let options = StructureDecoder::new_proxy_or_inbound(options);
         let unset: Vec<_> = ["password", "username"]
@@ -2660,7 +2687,7 @@ fn parse_vmess_jls(
             return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
         }
     }
-    parse_proxy_jls(fields, host, network, "servername")
+    parse_proxy_jls(fields, host, network, "servername", false)
 }
 
 fn parse_jls_plugin(
@@ -3353,9 +3380,9 @@ fn parse_base_proxy(
                     .map_err(|error| error.to_string())?
                     .filter(|name| !name.is_empty());
             } else if let Some(jls) =
-                parse_proxy_jls(&fields, &adapter.server, &adapter.network, "sni")?
+                parse_proxy_jls(&fields, &adapter.server, &adapter.network, "sni", false)?
             {
-                adapter.tls_layer = TlsLayer::Jls(jls);
+                adapter.tls_layer = jls;
             }
             if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {
                 adapter.ss_cipher = Some(trojan::TrojanCipher::new(&ss.method, &ss.password)?);

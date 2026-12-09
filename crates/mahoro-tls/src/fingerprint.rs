@@ -39,6 +39,20 @@ pub fn supported(name: &str) -> bool {
     name == "randomized" || PSK_PRESETS.contains(&name) || BrowserProfile::named(name).is_some()
 }
 
+pub(crate) fn jls_user_agent(name: &str) -> &'static str {
+    match BrowserProfile::named(name) {
+        Some(BrowserProfile::Safari16 | BrowserProfile::Safari26) => "Safari",
+        Some(BrowserProfile::Ios14) => "iOS",
+        Some(BrowserProfile::Edge85) => "Edge",
+        Some(BrowserProfile::Qq11) => "QQBrowser",
+        Some(
+            BrowserProfile::Firefox105 | BrowserProfile::Firefox120 | BrowserProfile::Firefox148,
+        ) => "Firefox",
+        Some(_) => "Chrome",
+        None => "Randomized",
+    }
+}
+
 /// Connects with the selected browser preset. On failure, returns the carrier
 /// so the caller can drain any TLS alert that was queued during the handshake.
 pub async fn connect<IO>(
@@ -193,6 +207,12 @@ fn configure_client(
         if encoding == HelloEncoding::ShadowTlsV2 {
             Arc::make_mut(&mut randomized).configure_shadow_tls_v2(options.alpn == ["http/1.1"]);
         }
+        if let HelloEncoding::Jls {
+            explicit_alpn: true,
+        } = encoding
+        {
+            Arc::make_mut(&mut randomized).configure_jls_alpn(&options.alpn);
+        }
         randomized.configure_groups(provider_config);
         let tls13 = randomized.tls13();
         let legacy_tls = randomized.legacy_tls();
@@ -273,6 +293,7 @@ pub(crate) enum HelloEncoding {
     ShadowTlsV2,
     Standard,
     Restls,
+    Jls { explicit_alpn: bool },
 }
 
 impl HelloEncoding {
@@ -603,6 +624,12 @@ impl ClientHelloCustomizer for Fingerprint {
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.profile.wire();
+        let jls_explicit_alpn = self.encoding
+            == (HelloEncoding::Jls {
+                explicit_alpn: true,
+            });
+        let jls_without_h2 =
+            jls_explicit_alpn && !context.alpn_protocols.iter().any(|alpn| alpn == b"h2");
         let restls_ticket = self.encoding == HelloEncoding::Restls && context.offers_tls12_ticket;
         let standard = self.encoding == HelloEncoding::Standard || restls_ticket;
         let http1_only = matches!(
@@ -610,6 +637,14 @@ impl ClientHelloCustomizer for Fingerprint {
             HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard
         ) && context.alpn_protocols == [b"http/1.1"];
         let mut order = wire.extension_order.to_vec();
+        if jls_without_h2 {
+            order.retain(|kind| ![ALPS, ALPS_NEW].contains(kind));
+        }
+        if jls_explicit_alpn && context.alpn_protocols.is_empty() {
+            order.retain(|kind| *kind != 16);
+        } else if jls_explicit_alpn && !order.contains(&16) {
+            order.push(16);
+        }
         let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
         let mut exact = vec![ClientHelloExactExtension::new(
             13,
@@ -766,7 +801,7 @@ impl ClientHelloCustomizer for Fingerprint {
             }
         } else if let Some(alps) = [ALPS, ALPS_NEW]
             .into_iter()
-            .find(|extension| wire.extension_order.contains(extension))
+            .find(|extension| order.contains(extension))
         {
             exact.push(ClientHelloExactExtension::new(
                 alps,
@@ -859,6 +894,11 @@ impl ClientHelloCustomizer for Fingerprint {
             plan = plan.with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
                 b"http/1.1".to_vec(),
             ])?);
+        }
+        if jls_explicit_alpn {
+            plan = plan.with_alpn_protocols(ClientHelloAlpnProtocols::try_from(
+                context.alpn_protocols.to_vec(),
+            )?);
         }
         Ok(Some(
             plan.with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(

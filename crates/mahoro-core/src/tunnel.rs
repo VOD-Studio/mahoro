@@ -179,6 +179,7 @@ impl Tunnel {
                 proxies: RwLock::new(proxies),
                 providers: Default::default(),
                 stats,
+                custom_trust_certificates: Default::default(),
             }),
             resolver,
             dialer: RwLock::new(dialer),
@@ -401,6 +402,10 @@ impl Tunnel {
             .store(raw.find_process_mode as u8, Ordering::Release);
         tunnel.geo = Some(geo.clone());
         tunnel.provider_http = HttpSettings::from(raw);
+        tunnel
+            .proxy_dialer
+            .custom_trust_certificates
+            .get_or_init(|| raw.tls.custom_certificates.clone());
         tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
         tunnel.rule_providers = rule_providers;
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();

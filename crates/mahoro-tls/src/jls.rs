@@ -1,5 +1,7 @@
 //! JLS clients and servers over TLS.
 
+mod fingerprinted;
+
 use std::io;
 use std::sync::Arc;
 
@@ -12,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio_rustls_jls::server::StartHandshake;
 use tokio_rustls_jls::{TlsConnector, client};
 
+pub use self::fingerprinted::FingerprintedJlsClient;
 pub use tokio_rustls_jls::server::TlsStream;
 
 pub struct JlsClient {
@@ -34,17 +37,7 @@ impl JlsClient {
         password: &str,
         alpn: Option<Vec<String>>,
     ) -> Result<Self, String> {
-        if server_name.is_empty() {
-            return Err("jls: server name is required".to_owned());
-        }
-        if username.is_empty() {
-            return Err("jls: username is required".to_owned());
-        }
-        if password.is_empty() {
-            return Err("jls: password is required".to_owned());
-        }
-        let server_name = ServerName::try_from(server_name)
-            .map_err(|error| format!("jls: invalid server name: {error}"))?;
+        let server_name = validate_client(&server_name, username, password)?;
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut config = ClientConfig::builder_with_details(
             Arc::new(rustls_jls::crypto::ring::default_provider()),
@@ -82,6 +75,24 @@ impl JlsClient {
         }
         Ok(stream)
     }
+}
+
+fn validate_client(
+    server_name: &str,
+    username: &str,
+    password: &str,
+) -> Result<ServerName<'static>, String> {
+    for (field, value) in [
+        ("server name", server_name),
+        ("username", username),
+        ("password", password),
+    ] {
+        if value.is_empty() {
+            return Err(format!("jls: {field} is required"));
+        }
+    }
+    ServerName::try_from(server_name.to_owned())
+        .map_err(|error| format!("jls: invalid server name: {error}"))
 }
 
 pub struct JlsServer(Arc<ServerConfig>);

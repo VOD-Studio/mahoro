@@ -25,6 +25,7 @@ pub(crate) struct RuntimeProxyDialer {
     pub(crate) proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     pub(crate) providers: OnceLock<Arc<ProxyProviders>>,
     pub(crate) stats: Arc<ConnectionManager>,
+    pub(crate) custom_trust_certificates: OnceLock<Vec<String>>,
 }
 
 pub(crate) fn validate_upstreams(
@@ -64,6 +65,12 @@ pub(crate) fn validate_upstreams(
 impl ProxyDialer for RuntimeProxyDialer {
     fn track_tcp(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
         self.track(dial, metadata)
+    }
+
+    fn custom_trust_certificates(&self) -> &[String] {
+        self.custom_trust_certificates
+            .get()
+            .map_or(&[], Vec::as_slice)
     }
 
     fn dial<'a>(

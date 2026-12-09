@@ -473,6 +473,10 @@ pub trait ProxyDialer: Send + Sync {
         dial.stream
     }
 
+    fn custom_trust_certificates(&self) -> &[String] {
+        &[]
+    }
+
     fn dial<'a>(
         &'a self,
         name: &'a str,
@@ -515,6 +519,12 @@ impl DialContext {
     pub fn with_proxy_dialer(mut self, dialer: Arc<dyn ProxyDialer>) -> Self {
         self.proxy_dialer = Some(dialer);
         self
+    }
+
+    pub(crate) fn custom_trust_certificates(&self) -> &[String] {
+        self.proxy_dialer
+            .as_deref()
+            .map_or(&[], ProxyDialer::custom_trust_certificates)
     }
 
     pub(crate) fn via_proxy(&self, name: &Arc<str>) -> Self {

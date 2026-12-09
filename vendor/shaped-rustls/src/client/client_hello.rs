@@ -117,15 +117,23 @@ pub trait CapturesClientHello: fmt::Debug + Send + Sync {
 /// Applies a final length-preserving edit to an encoded ClientHello.
 ///
 /// The input bytes are the encoded TLS handshake message, including its
-/// handshake header and excluding any record-layer header. The first
-/// implementation only permits changing the legacy session id bytes; all other
-/// ClientHello bytes must remain unchanged. This mirrors the uTLS/Xray REALITY
-/// flow without exposing rustls key exchange internals or allowing arbitrary
-/// ClientHello rewrites.
+/// handshake header and excluding any record-layer header. The only permitted
+/// edit is the legacy session id, or the client random when explicitly enabled.
 pub trait FinalizesClientHello: fmt::Debug + Send + Sync {
     /// Finalize the encoded ClientHello before it is captured, added to the
     /// transcript, or written to the peer.
     fn finalize_client_hello(&self, bytes: &mut Vec<u8>) -> Result<(), Error>;
+
+    /// Return true to edit only the client random instead of the legacy session id.
+    fn edits_random(&self) -> bool {
+        false
+    }
+}
+
+/// Receives a complete, encoded ServerHello handshake message.
+pub trait CapturesServerHello: fmt::Debug + Send + Sync {
+    /// Observe the ServerHello or HelloRetryRequest before certificate verification.
+    fn capture_server_hello(&self, bytes: &[u8], is_retry: bool) -> Result<(), Error>;
 }
 
 /// Receives the X25519 key share material used in the ClientHello.
@@ -1211,6 +1219,7 @@ pub struct ClientHelloPlan {
     pub(crate) random: Option<[u8; 32]>,
     pub(crate) session_id: Option<ClientHelloSessionId>,
     pub(crate) capture: Option<Arc<dyn CapturesClientHello>>,
+    pub(crate) server_hello_capture: Option<Arc<dyn CapturesServerHello>>,
     pub(crate) finalizer: Option<Arc<dyn FinalizesClientHello>>,
     pub(crate) fixed_x25519: Option<FixedX25519KeyShare>,
     pub(crate) extension_order: Option<ClientHelloExtensionOrder>,
@@ -1259,6 +1268,12 @@ impl ClientHelloPlan {
     /// Capture the final encoded ClientHello.
     pub fn with_capture(mut self, capture: Arc<dyn CapturesClientHello>) -> Self {
         self.capture = Some(capture);
+        self
+    }
+
+    /// Capture the encoded server hello messages sent in response to this ClientHello.
+    pub fn with_server_hello_capture(mut self, capture: Arc<dyn CapturesServerHello>) -> Self {
+        self.server_hello_capture = Some(capture);
         self
     }
 

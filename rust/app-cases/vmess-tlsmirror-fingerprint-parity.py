@@ -151,7 +151,7 @@ class Capture(socketserver.BaseRequestHandler):
     def handle(self):
         reader = mux["read"]
         self.request.settimeout(5)
-        if self.server.fingerprint in PSK_PRESETS:
+        if self.server.fingerprint in PSK_PRESETS or getattr(self.server, "reject_before_hello", False):
             data = self.request.recv(1)
             if data:
                 self.server.hellos.put(data)

@@ -87,6 +87,18 @@ pub(super) struct ClientHelloInput {
 }
 
 impl ClientHelloInput {
+    fn capture_server_hello(&self, message: &Message<'_>, is_retry: bool) -> Result<(), Error> {
+        if let (Some(capture), MessagePayload::Handshake { encoded, .. }) = (
+            self.plan
+                .as_ref()
+                .and_then(|plan| plan.server_hello_capture.as_ref()),
+            &message.payload,
+        ) {
+            capture.capture_server_hello(encoded.bytes(), is_retry)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         server_name: ServerName<'static>,
         extra_exts: &ClientExtensionsInput<'_>,
@@ -1444,8 +1456,9 @@ fn emit_client_hello_for_retry(
     };
     let ch = match client_hello_finalizer.as_deref() {
         Some(finalizer) => {
-            let (ch, session_id) = finalize_client_hello(ch, finalizer)?;
+            let (ch, session_id, random) = finalize_client_hello(ch, finalizer)?;
             input.session_id = session_id;
+            input.random = random;
             // An abbreviated TLS 1.2 handshake echoes the ID actually sent with the ticket.
             #[cfg(feature = "tls12")]
             if let (
@@ -1535,7 +1548,7 @@ fn emit_client_hello_for_retry(
 fn finalize_client_hello(
     ch: Message<'static>,
     finalizer: &dyn FinalizesClientHello,
-) -> Result<(Message<'static>, SessionId), Error> {
+) -> Result<(Message<'static>, SessionId, Random), Error> {
     let Message { version, payload } = ch;
     let MessagePayload::Handshake { encoded, .. } = payload else {
         return Err(Error::General(
@@ -1545,11 +1558,24 @@ fn finalize_client_hello(
 
     let original = encoded.into_vec();
     let session_id_range = client_hello_session_id_range(&original)?;
+    let edited_range = if finalizer.edits_random() {
+        6..38
+    } else {
+        session_id_range.clone()
+    };
     let mut finalized = original.clone();
     finalizer.finalize_client_hello(&mut finalized)?;
-    let session_id = SessionId::from_bytes(&finalized[session_id_range.clone()])
+    let parsed = validate_finalized_client_hello(
+        &original,
+        &finalized,
+        edited_range,
+        finalizer.edits_random(),
+    )?;
+    let session_id = SessionId::from_bytes(&finalized[session_id_range])
         .map_err(|_| Error::General("finalized ClientHello session id is invalid".into()))?;
-    let parsed = validate_finalized_client_hello(&original, &finalized, session_id_range)?;
+    let random = Random::from(
+        <[u8; 32]>::try_from(&finalized[6..38]).expect("validated ClientHello random"),
+    );
 
     Ok((
         Message {
@@ -1560,13 +1586,15 @@ fn finalize_client_hello(
             },
         },
         session_id,
+        random,
     ))
 }
 
 fn validate_finalized_client_hello(
     original: &[u8],
     finalized: &[u8],
-    session_id_range: core::ops::Range<usize>,
+    edited_range: core::ops::Range<usize>,
+    edits_random: bool,
 ) -> Result<HandshakeMessagePayload<'static>, Error> {
     if finalized.len() != original.len() {
         return Err(Error::General(
@@ -1574,12 +1602,15 @@ fn validate_finalized_client_hello(
         ));
     }
 
-    if original[..session_id_range.start] != finalized[..session_id_range.start]
-        || original[session_id_range.end..] != finalized[session_id_range.end..]
+    if original[..edited_range.start] != finalized[..edited_range.start]
+        || original[edited_range.end..] != finalized[edited_range.end..]
     {
-        return Err(Error::General(
-            "ClientHello finalizer may only change legacy session id bytes".into(),
-        ));
+        let detail = if edits_random {
+            "ClientHello finalizer may only change random bytes"
+        } else {
+            "ClientHello finalizer may only change legacy session id bytes"
+        };
+        return Err(Error::General(detail.into()));
     }
 
     let mut reader = Reader::init(finalized);
@@ -1794,6 +1825,8 @@ impl State<ClientConnectionData> for ExpectServerHello {
     {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
+        self.input
+            .capture_server_hello(&m, false)?;
         trace!("We got ServerHello {server_hello:#?}");
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -2019,6 +2052,9 @@ impl ExpectServerHelloOrHelloRetryRequest {
             HandshakeType::HelloRetryRequest,
             HandshakePayload::HelloRetryRequest
         )?;
+        self.next
+            .input
+            .capture_server_hello(&m, true)?;
         trace!("Got HRR {hrr:?}");
 
         cx.common.check_aligned_handshake()?;

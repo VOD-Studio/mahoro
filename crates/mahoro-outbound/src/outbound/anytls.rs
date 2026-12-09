@@ -99,8 +99,10 @@ impl AnyTlsAdapter {
             TlsLayer::ShadowTls(layer)
         } else if let Some(layer) = parse_restls(&fields, true)? {
             TlsLayer::Restls(layer.with_browser_profile(&tls)?)
-        } else if let Some(layer) = parse_proxy_jls(&fields, &server, &StreamNetwork::Tcp, "sni")? {
-            TlsLayer::Jls(layer)
+        } else if let Some(layer) =
+            parse_proxy_jls(&fields, &server, &StreamNetwork::Tcp, "sni", true)?
+        {
+            layer
         } else {
             tls.ech = ech;
             TlsLayer::Standard
@@ -109,6 +111,7 @@ impl AnyTlsAdapter {
         let native_fingerprint = match tls_layer {
             TlsLayer::Standard
             | TlsLayer::Restls(_)
+            | TlsLayer::FingerprintedJls(_)
             | TlsLayer::ShadowTls(ShadowTlsClient::V1 | ShadowTlsClient::V2(_)) => true,
             TlsLayer::ShadowTls(ShadowTlsClient::V3(_)) => profile != Some("randomized"),
             _ => false,

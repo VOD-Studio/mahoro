@@ -197,7 +197,10 @@ def main():
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
     scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
     scope.add_argument("--fingerprints-only", action="store_true", help="compare only fingerprinted TLS")
-    parser.add_argument("--fingerprint-carrier", choices=("TLS", "ShadowTLS2", "ShadowTLS3", "RestlsTLS12", "RestlsTLS13"))
+    scope.add_argument("--jls-fallback-only", action="store_true", help="check ordinary TLS through fingerprinted JLS")
+    parser.add_argument("--fingerprint-carrier",
+                        choices=("TLS", "ShadowTLS2", "ShadowTLS3", "JLS", "RestlsTLS12", "RestlsTLS13"))
+    parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -205,12 +208,16 @@ def main():
         first, second = [stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
                          for _ in range(2)]
         echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door) if binary]
+        binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door)
+                    if binary and (not args.reference_only or binary == original)]
+        if args.jls_fallback_only:
+            verify_jls_fallbacks(binaries, (cert, key), first)
+            return
         include_restls = args.restls or (args.fingerprint_carrier or "").startswith("Restls")
         security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), include_restls)
         if not args.base_only:
             fingerprint_modes = [case for case in security[0]
-                                 if case[0] in ("ShadowTLS2", "ShadowTLS3") or case[0].startswith("Restls")]
+                                 if case[0] in ("ShadowTLS2", "ShadowTLS3", "JLS") or case[0].startswith("Restls")]
             shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
             cover = shadow["handshake_server"](stack, (cert, key), handler=Cover)
             # Go can deliver late TLS 1.3 tickets as inner data after its handoff.
@@ -229,6 +236,8 @@ def main():
                 verify(binary, original, cert, key, first, second, echo, echo_v6, security)
         if not args.base_only:
             compare_fingerprints(binaries, original, cert, key, first, echo, fingerprint_modes, args.fingerprint_carrier)
+            if args.fingerprint_carrier in (None, "JLS"):
+                verify_jls_fallbacks(binaries, (cert, key), first)
 
 
 def compare_fingerprints(binaries, original, cert, key, target, echo, modes, selected):
@@ -245,6 +254,8 @@ def compare_fingerprints(binaries, original, cert, key, target, echo, modes, sel
             # The pinned randomized client can fail its own reference handshake,
             # including a mismatched legacy session ID.
             cases = [(profile, options) for profile, options in cases if profile != "randomized"]
+        if carrier == "JLS":
+            cases.extend(("chrome", {"alpn": alpn}) for alpn in (["http/1.1"], ["h2"], []))
         for profile, options in cases:
             expected = None
             inbound = server_options
@@ -267,6 +278,10 @@ def compare_fingerprints(binaries, original, cert, key, target, echo, modes, sel
                     expected = hello
                 elif profile not in ("random", "randomized"):
                     assert hello == expected, (carrier, profile, expected, hello)
+                if carrier == "JLS" and profile == "chrome" and not options and binary != original:
+                    native_hello = verify_fingerprint(binary, binary, cert, key, target, echo, tls, profile,
+                                                      inbound, client_options)
+                    assert native_hello == expected, (carrier, profile, expected, native_hello)
         print(f"AnyTLS {carrier} fingerprint parity passed for {len(cases)} cases per binary",
               flush=True)
 
@@ -276,7 +291,8 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     inbound = listener(port) | server_options
     restls = "res-tls" in inbound
-    if "shadow-tls" in inbound or restls:
+    jls = "jls-config" in inbound
+    if "shadow-tls" in inbound or restls or jls:
         del inbound["certificate"], inbound["private-key"]
     relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [inbound]}
     with ExitStack() as flows:
@@ -289,6 +305,7 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
                                .get(profile, "chrome_psk_shuffle") if restls else profile)
         capture.hellos, capture.alerts = queue.Queue(), None
         capture.standard_order = inbound.get("shadow-tls", {}).get("version") == 3
+        capture.reject_before_hello = jls and profile in ("android", "360")
         capture_port = flows.enter_context(serving(capture))
         proxy = node("Browser", capture_port, fingerprint,
                      **(client_options | {"client-fingerprint": profile, "disable-reuse": True}))
@@ -302,22 +319,109 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
         flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
-        if profile in tls["PSK_PRESETS"]:
+        if profile in tls["PSK_PRESETS"] or capture.reject_before_hello:
             tls["vmess"]["brutal"]["failed_tunnel"](mixed, target)
             sock = udp["start_client"](flows, seconds=0.6)
             udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"empty PSK")
-            assert capture.hellos.empty(), "empty PSK sent a ClientHello"
+            assert capture.hellos.empty(), "rejected fingerprint sent a ClientHello"
             hello = None
         else:
             stream = flows.enter_context(proxy_client(mixed, target, "socks5"))
+            hello = None
+            if jls and profile == "randomized":
+                hello, _ = capture.hellos.get(timeout=5)
+                extensions = dict(hello[-1])
+                # uTLS chooses the advertised hybrid group and its key share independently.
+                # The pinned JLS server picks the hybrid group first and forbids retry.
+                needs_retry = 0x11EC in extensions[10] and not any(
+                    group == 0x11EC for group, _, _ in extensions[51]
+                )
+                if needs_retry:
+                    assert stream.recv(1) == b"", "JLS accepted a handshake requiring HelloRetryRequest"
+                    sock = udp["start_client"](flows, seconds=0.6)
+                    udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"JLS rejects retry")
+                    assert not fallback.exists() or not fallback.read_bytes(), fallback
+                    print(f"{binary}: randomized JLS correctly rejected a missing hybrid share", flush=True)
+                    return hello
             reuse["exchange"](stream, b"fingerprinted AnyTLS TCP")
-            hello, _ = capture.hellos.get(timeout=5)
+            if hello is None:
+                hello, _ = capture.hellos.get(timeout=5)
             sock = udp["start_client"](flows, seconds=5)
             udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"fingerprinted AnyTLS UDP")
             udp_hello, _ = capture.hellos.get(timeout=5)
             assert hello == udp_hello, (hello, udp_hello)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
         return hello
+
+
+class JlsHttpCover(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(5)
+        try:
+            with self.server.context.wrap_socket(self.request, server_side=True) as stream:
+                if stream.selected_alpn_protocol() == "h2":
+                    self.verify_h2(stream)
+                else:
+                    with stream.makefile("rb") as reader:
+                        assert reader.readline() == b"GET / HTTP/1.1\r\n"
+                        headers = {}
+                        while (line := reader.readline()) and line != b"\r\n":
+                            name, value = line.strip().split(b": ", 1)
+                            headers[name.lower()] = value.lower()
+                    assert headers[b"host"] == CERTIFICATE_NAME.encode(), headers
+                    assert headers[b"user-agent"] == b"chrome", headers
+                    padding = headers[b"cookie"].removeprefix(b"padding=")
+                    assert 30 <= len(padding) <= 61 and set(padding) == {48}, headers
+                    stream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                self.server.gets.put(stream.selected_alpn_protocol())
+        except (EOFError, TimeoutError, ssl.SSLError):
+            return
+
+    @staticmethod
+    def verify_h2(stream):
+        assert read(stream, 24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+        stream.sendall(bytes.fromhex("000000040000000000"))  # SETTINGS
+        while True:
+            header = read(stream, 9)
+            payload = read(stream, int.from_bytes(header[:3]))
+            if header[3] == 1:
+                assert header[5:] == b"\0\0\0\1" and payload, (header, payload)
+                stream.sendall(bytes.fromhex("00000101050000000188"))  # HEADERS, :status 200
+                return
+
+
+def verify_jls_fallbacks(binaries, identity, target):
+    shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
+    for binary in binaries:
+        for protocol, trusted, retry in (("http/1.1", True, False), ("h2", True, False),
+                                         ("http/1.1", False, False), ("http/1.1", True, True)):
+            with ExitStack() as stack:
+                cover = shadow["handshake_server"](stack, identity, handler=JlsHttpCover)
+                cover.context.set_alpn_protocols([protocol])
+                cover.context.num_tickets = 0
+                if retry:
+                    cover.context.set_ecdh_curve("prime256v1")
+                cover.gets = queue.Queue()
+                ctl, mixed = free_ports(2)
+                proxy = node("TLS", cover.server_address[1], "", **{
+                    "sni": CERTIFICATE_NAME, "alpn": [protocol], "client-fingerprint": "chrome",
+                    "disable-reuse": True, "jls-opts": {"username": "user", "password": "fixture"},
+                })
+                config = {"mixed-port": mixed, "mode": "rule", "proxies": [proxy], "rules": ["MATCH,TLS"]}
+                if trusted:
+                    config["tls"] = {"custom-certifactes": [identity[0].read_text()]}
+                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-jls-fallback-"))
+                fallback = Path(directory, "fallback.log")
+                stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                          env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+                with proxy_client(mixed, target, "socks5") as stream:
+                    assert stream.recv(1) == b"", "ordinary TLS unexpectedly passed JLS authentication"
+                if trusted:
+                    assert cover.gets.get(timeout=5) == protocol
+                else:
+                    assert cover.gets.empty(), "untrusted TLS received an HTTP request"
+                assert not fallback.exists() or not fallback.read_bytes(), fallback
+        print(f"{binary}: JLS HTTP/1.1, HTTP/2, untrusted certificate and HelloRetryRequest passed", flush=True)
 
 
 if __name__ == "__main__":

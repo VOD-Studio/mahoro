@@ -601,7 +601,7 @@ pub mod client {
     #[cfg(feature = "std")]
     pub use client_conn::{ClientConnection, WriteEarlyData};
     pub use client_hello::{
-        CapturesClientHello, ClientHelloAdvertisedCipherSuites,
+        CapturesClientHello, CapturesServerHello, ClientHelloAdvertisedCipherSuites,
         ClientHelloAdvertisedSupportedGroups, ClientHelloAdvertisedSupportedVersions,
         ClientHelloAlpnProtocols, ClientHelloCertificateCompressionAlgorithms,
         ClientHelloCipherSuites, ClientHelloContext, ClientHelloCustomizer,

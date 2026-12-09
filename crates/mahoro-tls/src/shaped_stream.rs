@@ -47,6 +47,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> ShapedStream<IO> {
         self.connection.alpn_protocol()
     }
 
+    pub(crate) fn protocol_version(&self) -> Option<rustls_shaped::ProtocolVersion> {
+        self.connection.protocol_version()
+    }
+
     /// Returns the carrier and TLS state for protocols that switch record formats.
     pub fn into_inner(self) -> (IO, ClientConnection) {
         (self.carrier, self.connection)
