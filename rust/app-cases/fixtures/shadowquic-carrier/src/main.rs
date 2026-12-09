@@ -19,6 +19,8 @@ const USER: &str = "loopback-user";
 const PASSWORD: &str = "loopback-password";
 const MESSAGE: &[u8] = b"shadowquic roundtrip";
 
+mod brutal_peer;
+
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn endpoint(version: u32, server: Option<ServerConfig>) -> Result<Endpoint> {
@@ -703,6 +705,20 @@ async fn main() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| "crypto provider already initialized")?;
+    if mode == "brutal-peer" {
+        return brutal_peer::run(
+            version,
+            args.next()
+                .ok_or("missing expected receive rate")?
+                .parse()?,
+            args.next()
+                .ok_or("missing advertised receive rate")?
+                .parse()?,
+            &args.next().ok_or("missing reply type")?,
+            args.next().ok_or("missing session count")?.parse()?,
+        )
+        .await;
+    }
     if mode == "cover-listener" {
         return cover_listener(
             version,

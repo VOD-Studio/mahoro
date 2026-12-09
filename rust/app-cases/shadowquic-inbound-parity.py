@@ -112,6 +112,83 @@ def verify_brutal(probe, binary, version, target):
         print(f"{binary}: {version} {name} Brutal negotiation passed", flush=True)
 
 
+def verify_brutal_outbound(probe, binary, original, version, via_socks, timeout_only):
+    cases = (
+        # name, up, down, wire request, peer rx, reply, expected upload rate, connections
+        ("local cap and reconnect", "250 KBps", "2 Mbps", 250_000, 600_000, "fixed", 250_000, 2),
+        ("lower peer cap", "1 MBps", "", 0, 200_000, "fixed", 200_000, 1),
+        ("unspecified peer cap", "250 KBps", "", 0, 0, "fixed", 250_000, 1),
+        ("download only", "", "2 Mbps", 250_000, 128_000, "fixed", 0, 1),
+        ("automatic", "128 KBps", "2 Mbps", 250_000, 128_000, "auto", 0, 1),
+        ("rejected", "128 KBps", "", 0, 0, "rejected", 0, 1),
+        ("unknown version", "128 KBps", "", 0, 128_000, "bad-version", 0, 1),
+        ("truncated response", "128 KBps", "", 0, 128_000, "short", 0, 1),
+        ("oversized response", "128 KBps", "", 0, 128_000, "oversized", 0, 1),
+        ("disabled", "0 Mbps", "invalid", 0, 0, "disabled", 0, 1),
+    )
+    if timeout_only:
+        cases = (("timeout", "128 KBps", "", 0, 128_000, "stall", 0, 1),)
+    payload = b"B" * (128 * 1024)
+    for name, up, down, expected, advertised, reply, fixed, count in cases:
+        args = [probe, "brutal-peer", version, str(expected), str(advertised), reply, str(count)]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, bufsize=0) as peer:
+            def event(seconds=5):
+                assert select.select([peer.stdout], [], [], seconds)[0], (binary, name, "no peer event")
+                message = peer.stdout.readline().strip()
+                assert message, (binary, name, "peer exited", peer.poll())
+                return message
+
+            try:
+                port = int(event())
+                ctl, mixed = free_ports(2)
+                proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": port,
+                         "username": USER, "password": PASSWORD, "quic-versions": [version],
+                         "up": up, "down": down, "bbr-profile": "conservative", "cwnd": 8,
+                         "zero-rtt": count > 1}
+                config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+                          "proxies": [proxy], "rules": ["MATCH,Peer"]}
+                with tempfile.TemporaryDirectory(prefix="shadowquic-brutal-outbound-") as directory, ExitStack() as stack:
+                    if via_socks:
+                        hop_ctl, hop_port = free_ports(2)
+                        hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
+                        stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_port))
+                        config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
+                                                  "port": hop_port, "udp": True})
+                        proxy["dialer-proxy"] = "Hop"
+                    log = Path(directory, "fallback.log")
+                    stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                               env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+                    target = carrier["socks"]["target"](LOOPBACK, 8080)
+                    read = carrier["socks"]["read"]
+                    for _ in range(count):
+                        with outbound["tunnel"](mixed, target) as stream:
+                            outbound["exchange_tcp"](stream, b"warmup")
+                            assert event() == b"ready", name
+                            time.sleep(0.05)  # Let the negotiated controller take over before timing the upload.
+                            started = time.monotonic()
+                            stream.sendall(payload)
+                            assert read(stream, 1) == b"+", name
+                            elapsed = time.monotonic() - started
+                            if fixed:
+                                assert elapsed >= (len(payload) - 14_000) / fixed * 0.65, (name, elapsed, fixed)
+                            else:
+                                assert elapsed < 0.55, (name, elapsed)
+                            if timeout_only:
+                                assert event(13) == b"expired", name
+                                assert time.monotonic() - started >= 8.0, name
+                                outbound["exchange_tcp"](stream, b"after")
+                        assert event() == b"closed", name
+                        time.sleep(0.05)  # Let CONNECTION_CLOSE reach the pool before redialing.
+                    assert peer.wait(timeout=5) == 0, name
+                    assert not log.exists() or not log.read_bytes(), log
+            finally:
+                if peer.poll() is None:
+                    peer.terminate()
+                    peer.wait(timeout=5)
+        route = " via SOCKS5" if via_socks else ""
+        print(f"{binary}: {version} outbound Brutal {name}{route} passed", flush=True)
+
+
 def verify_key_updates(probe, binary, binaries, version, target):
     original = binaries[0]
     ctl, mixed, listener_port = free_ports(3)
@@ -505,6 +582,8 @@ def main():
     test_mode.add_argument("--early-data", action="store_true", help="test 0-RTT and ticket rejection")
     test_mode.add_argument("--early-outbound", action="store_true", help="verify outbound early streams")
     test_mode.add_argument("--brutal", action="store_true", help="verify fixed and automatic negotiation on named listeners")
+    test_mode.add_argument("--brutal-outbound", action="store_true", help="verify outbound negotiation and pacing")
+    test_mode.add_argument("--brutal-timeout", action="store_true", help="verify the outbound negotiation deadline")
     test_mode.add_argument("--key-updates", action="store_true", help="verify long streams across QUIC key changes")
     test_mode.add_argument("--fragmented-initials", action="store_true", help="verify ClientHello across several datagrams")
     test_mode.add_argument("--path-migration", action="store_true", help="verify two UDP path changes on a live stream")
@@ -526,6 +605,8 @@ def main():
                         verify_path_migration(probe, binary, original, version, via_socks)
                 elif args.brutal:
                     verify_brutal(probe, binary, version, tcp)
+                elif args.brutal_outbound or args.brutal_timeout:
+                    verify_brutal_outbound(probe, binary, original, version, args.dialer_proxy, args.brutal_timeout)
                 elif args.key_updates:
                     verify_key_updates(probe, binary, binaries, version, tcp)
                 elif args.early_outbound:

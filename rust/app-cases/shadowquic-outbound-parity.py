@@ -33,7 +33,7 @@ def exchange_tcp(stream, payload):
     assert socks["read"](stream, len(payload)) == payload
 
 
-def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=None, profile=None):
+def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=None, profile=None, bandwidth=False):
     for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
         for over_stream in (False, True):
             server_ctl, server_mixed, inbound = free_ports(3)
@@ -51,6 +51,10 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                                                "cwnd": 8 if over_stream else 0})
                 if profile:
                     relay["listeners"][0]["bbr-profile"] = profile
+            if bandwidth:
+                relay["listeners"][0].update({"ignore-client-bandwidth": True, "up": "2 MBps",
+                                               "down": "16 Mbps" if over_stream else "0 Mbps",
+                                               "cwnd": 8, "bbr-profile": "conservative"})
             with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-listener-") as directory, ExitStack() as servers:
                 listener_log = Path(directory, "fallback.log")
                 servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
@@ -71,6 +75,9 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                                       "cwnd": 8 if over_stream else 0})
                         if profile:
                             proxy["bbr-profile"] = profile
+                    if bandwidth:
+                        proxy.update({"up": "2 MBps", "down": "16 Mbps", "cwnd": 8,
+                                      "bbr-profile": "conservative"})
                     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                               "proxies": [proxy], "rules": ["MATCH,Peer"]}
                     with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory, ExitStack() as proxies:
@@ -92,6 +99,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                             if bbr:
                                 for value in (b"a", b"b", b"c"):
                                     exchange_tcp(first, value * (256 * 1024))
+                            if bandwidth:
+                                exchange_tcp(first, b"a" * (256 * 1024))
                             second = flows.enter_context(tunnel(mixed, socks["target"](LOOPBACK, tcp)))
                             exchange_tcp(second, b"second CONNECT")
                             tcp_rows = [row["metadata"] for row in snapshot(server_ctl)["connections"] or []
@@ -130,6 +139,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                     congestion = f" {bbr}" if bbr else ""
                     if profile:
                         congestion += f" {profile}"
+                    if bandwidth:
+                        congestion = " fixed bandwidth" if over_stream else " automatic bandwidth"
                     print(f"{binary} -> {listener}: {version}{congestion} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
                 assert not listener_log.exists() or not listener_log.read_bytes(), listener_log
@@ -146,6 +157,7 @@ def main():
     congestion.add_argument("--bbr-meta-v1", action="store_true", help="exercise BBR Meta v1 with default and explicit cwnd")
     congestion.add_argument("--bbr-meta-v2", nargs="?", const="all", choices=("all", "conservative", "standard", "aggressive"),
                             help="exercise one or all BBR Meta v2 profiles")
+    congestion.add_argument("--brutal-bandwidth", action="store_true", help="negotiate fixed and automatic bandwidth")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -159,7 +171,8 @@ def main():
         profiles = ("conservative", "standard", "aggressive") if args.bbr_meta_v2 == "all" else (args.bbr_meta_v2,)
         for profile in profiles:
             for listener in listeners:
-                verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy, controller, profile)
+                verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy,
+                       controller, profile, args.brutal_bandwidth)
 
 
 if __name__ == "__main__":

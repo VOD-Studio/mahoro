@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::socks5::SocksAddr;
 use brutal::BrutalServer;
-pub use brutal::ServerBandwidth;
+pub use brutal::{ClientBandwidth, ServerBandwidth};
 pub use datagrams::Association;
 use datagrams::Datagrams;
 pub use server::{
@@ -139,6 +139,16 @@ impl Session {
 
     pub fn close_reason(&self) -> Option<ConnectionError> {
         self.connection.close_reason()
+    }
+
+    /// Start the optional bandwidth extension alongside application streams.
+    pub fn negotiate_bandwidth(&self, bandwidth: ClientBandwidth, control: ControllerSwitch) {
+        if bandwidth.enabled() {
+            let (connection, early) = (self.connection.clone(), self.early);
+            tokio::spawn(async move {
+                let _ = bandwidth.negotiate(connection, early, control).await;
+            });
+        }
     }
 
     pub fn verify_peer(connection: &Connection) -> io::Result<()> {

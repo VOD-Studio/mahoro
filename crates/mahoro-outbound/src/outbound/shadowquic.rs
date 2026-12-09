@@ -10,7 +10,9 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
-use mahoro_transport::shadowquic::{Association, BbrOptions, Session, parse_versions};
+use mahoro_transport::shadowquic::{
+    Association, BbrOptions, ClientBandwidth, Session, parse_versions,
+};
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{ControllerSwitch, CubicConfig, NewRenoConfig};
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
@@ -46,6 +48,7 @@ pub(super) struct ShadowQuic {
     udp_over_stream: bool,
     transport: Arc<TransportConfig>,
     bbr: Option<BbrOptions>,
+    bandwidth: ClientBandwidth,
     interface: Option<String>,
     mark: Option<u32>,
     preference: DirectIpPreference,
@@ -93,11 +96,14 @@ impl ShadowQuic {
                 .ok_or_else(|| format!("invalid ShadowQUIC {key}: {value}"))
         };
 
-        for option in ["up", "down"] {
-            if text(option)?.is_some_and(|value| !value.is_empty() && value != "0") {
-                return Err(format!("ShadowQUIC {option} is unsupported"));
-            }
-        }
+        let cwnd = integer("cwnd")?.unwrap_or_default();
+        let profile = text("bbr-profile")?.unwrap_or_default();
+        let bandwidth = ClientBandwidth::from_config(
+            &text("up")?.unwrap_or_default(),
+            &text("down")?.unwrap_or_default(),
+            cwnd,
+            &profile,
+        );
         let versions = parse_versions(&strings("quic-versions")?.unwrap_or_default())?;
         let sni = text("sni")?
             .filter(|sni| !sni.is_empty())
@@ -117,21 +123,19 @@ impl ShadowQuic {
         if flag("disable-mtu-discovery")? {
             transport.mtu_discovery_config(None);
         }
-        let mut bbr = None;
-        match text("congestion-controller")?.as_deref() {
-            None | Some("" | "cubic") => {
+        let controller = text("congestion-controller")?.unwrap_or_default();
+        let bbr = BbrOptions::from_config(&controller, cwnd, &profile);
+        match controller.as_str() {
+            "" | "cubic" => {
                 transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
             }
-            Some("new_reno") => {
+            "new_reno" => {
                 transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
             }
-            Some(controller @ ("bbr" | "bbr_meta_v1" | "bbr_meta_v2")) => {
-                let cwnd = integer("cwnd")?.unwrap_or_default();
-                let profile = text("bbr-profile")?.unwrap_or_default();
-                bbr = BbrOptions::from_config(controller, cwnd, &profile);
-                transport.initial_mtu(1280);
-            }
             _ => {} // The reference leaves its default controller in place for other names.
+        }
+        if bbr.is_some() || bandwidth.enabled() {
+            transport.initial_mtu(1280);
         }
         Ok(Self {
             name,
@@ -146,6 +150,7 @@ impl ShadowQuic {
             udp_over_stream: flag("udp-over-stream")?,
             transport: Arc::new(transport),
             bbr,
+            bandwidth,
             interface: text("interface-name")?.filter(|name| !name.is_empty()),
             mark: integer("routing-mark")?
                 .map(|value| value as u32)
@@ -221,10 +226,10 @@ impl ShadowQuic {
         let original = self.versions[0];
         let deadline = Instant::now() + options.connect_timeout;
         let mut transport = self.transport.clone();
-        let controller = self.bbr.map(|bbr| {
+        let controller = (self.bbr.is_some() || self.bandwidth.enabled()).then(|| {
             let control = ControllerSwitch::default();
             Arc::make_mut(&mut transport).congestion_controller_switch(control.clone());
-            (control, bbr)
+            control
         });
         let (version, client) = timeout_at(deadline, async {
             let mut version = original;
@@ -268,8 +273,11 @@ impl ShadowQuic {
             }
         })
         .await??;
-        if let Some((control, bbr)) = controller {
-            bbr.select(&control);
+        if let Some(control) = controller {
+            if let Some(bbr) = self.bbr {
+                bbr.select(&control);
+            }
+            client.negotiate_bandwidth(self.bandwidth, control);
         }
         let client = Arc::new(client);
         active.session = Some((version, client.clone()));
