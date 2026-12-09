@@ -20,4 +20,4 @@ pub const PATH_MTU_DISCOVERY_AVAILABLE: bool = cfg!(any(
 ));
 
 #[cfg(test)]
-mod test_peer;
+pub(crate) mod test_peer;

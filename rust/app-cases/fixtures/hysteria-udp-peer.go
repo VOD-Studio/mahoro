@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,9 @@ import (
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/sing-quic/hysteria2"
+	"github.com/metacubex/sing/common/logger"
+	M "github.com/metacubex/sing/common/metadata"
+	N "github.com/metacubex/sing/common/network"
 	"github.com/metacubex/tls"
 )
 
@@ -97,7 +101,7 @@ func main() {
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert}, NextProtos: []string{"hysteria"}, MinVersion: tls.VersionTLS13,
 	}
-	if os.Args[2] == "salamander" {
+	if os.Args[2] == "salamander" || strings.HasPrefix(os.Args[3], "hysteria2") {
 		tlsConfig.NextProtos = []string{"h3"}
 	}
 	if alpn := os.Getenv("MAHORO_HYSTERIA_ALPN"); alpn != "" {
@@ -112,6 +116,10 @@ func main() {
 			panic("invalid Hysteria fixture client CA")
 		}
 		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	if strings.HasPrefix(os.Args[3], "hysteria2") {
+		serveHysteria2(socket, tlsConfig, os.Args[2], os.Args[3])
+		return
 	}
 	listener, err := quic.Listen(
 		wrap(socket, os.Args[2]),
@@ -141,6 +149,50 @@ func main() {
 	default:
 		panic("unknown Hysteria fixture scenario")
 	}
+}
+
+func serveHysteria2(socket net.PacketConn, tlsConfig *tls.Config, mode, scenario string) {
+	options := hysteria2.ServiceOptions{
+		Context: context.Background(), Logger: logger.NOP(), TLSConfig: tlsConfig,
+		Handler: hysteria2Echo{}, ReceiveBPS: 64_000_000, UDPTimeout: time.Minute,
+	}
+	if scenario == "hysteria2-auto" {
+		options.ReceiveBPS = 0
+		options.IgnoreClientBandwidth = true
+		options.UDPDisabled = true
+	}
+	if mode == "salamander" {
+		options.SalamanderPassword = "\x00fixture\xff"
+	}
+	service, err := hysteria2.NewService[string](options)
+	check(err)
+	service.UpdateUsers([]string{"fixture"}, []string{"fixture-password"})
+	check(service.Start(socket))
+	defer service.Close()
+	fmt.Println(socket.LocalAddr())
+	fmt.Println(hex.EncodeToString(tlsConfig.Certificates[0].Certificate[0]))
+	<-time.After(time.Minute)
+}
+
+type hysteria2Echo struct{}
+
+func (hysteria2Echo) NewConnection(_ context.Context, conn net.Conn, metadata M.Metadata) error {
+	target := metadata.Destination.String()
+	if target == "reject.invalid:443" {
+		return N.ReportHandshakeFailure(conn, errors.New("fixture rejected destination"))
+	}
+	if err := N.ReportHandshakeSuccess(conn); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(conn, target); err != nil {
+		return err
+	}
+	_, err := io.Copy(conn, conn)
+	return err
+}
+
+func (hysteria2Echo) NewPacketConnection(_ context.Context, conn N.PacketConn, _ M.Metadata) error {
+	return conn.Close()
 }
 
 func serveTransport(ctx context.Context, conn *quic.Conn) {

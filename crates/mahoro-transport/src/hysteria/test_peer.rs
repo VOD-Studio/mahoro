@@ -17,7 +17,7 @@ pub(super) const AUTH: &[u8] = b"h\0\xff";
 pub(super) const SEND_BPS: u64 = 75_000_000;
 pub(super) const RECEIVE_BPS: u64 = 120_000_000;
 
-pub(super) struct GoPeer {
+pub(crate) struct GoPeer {
     child: Child,
     pub address: SocketAddr,
     client: ClientConfig,
@@ -42,11 +42,13 @@ impl GoPeer {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls.alpn_protocols = vec![if mode == "salamander" {
-            b"h3".to_vec()
-        } else {
-            b"hysteria".to_vec()
-        }];
+        tls.alpn_protocols = vec![
+            if mode == "salamander" || protocol.starts_with("hysteria2") {
+                b"h3".to_vec()
+            } else {
+                b"hysteria".to_vec()
+            },
+        ];
         let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let controller = ControllerSwitch::default();
         let mut transport = TransportConfig::default();
