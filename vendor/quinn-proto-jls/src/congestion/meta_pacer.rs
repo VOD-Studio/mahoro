@@ -10,6 +10,7 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 pub(super) struct MetaPacer {
     mtu: u16,
     burst_interval: Duration,
+    jls_scale_limit: bool,
     last_sent: Option<(Instant, u64)>,
 }
 
@@ -22,8 +23,15 @@ impl MetaPacer {
         Self {
             mtu,
             burst_interval,
+            jls_scale_limit: false,
             last_sent: None,
         }
+    }
+
+    pub(super) fn for_jls(mtu: u16) -> Self {
+        let mut pacer = Self::with_burst_interval(mtu, 2 * MIN_PACING_DELAY);
+        pacer.jls_scale_limit = true;
+        pacer
     }
 
     pub(super) fn update_mtu(&mut self, mtu: u16) {
@@ -31,15 +39,21 @@ impl MetaPacer {
     }
 
     fn budget(&self, now: Instant, rate: u64) -> u64 {
-        let rate = u128::from(rate);
-        let burst = rate * self.burst_interval.as_nanos() / NANOS_PER_SECOND;
+        let burst = self.scale(self.burst_interval, rate);
         let capacity = burst.max(10 * u128::from(self.mtu));
         let Some((sent_at, after_send)) = self.last_sent else {
             return capacity as u64;
         };
-        let elapsed = now.saturating_duration_since(sent_at).as_nanos();
-        let refill = rate.saturating_mul(elapsed) / NANOS_PER_SECOND;
+        let refill = self.scale(now.saturating_duration_since(sent_at), rate);
         capacity.min(u128::from(after_send) + refill) as u64
+    }
+
+    fn scale(&self, duration: Duration, rate: u64) -> u128 {
+        let product = u128::from(rate).saturating_mul(duration.as_nanos());
+        if self.jls_scale_limit && product > u128::from(u64::MAX) {
+            return 10 * u128::from(self.mtu);
+        }
+        product / NANOS_PER_SECOND
     }
 
     pub(super) fn pacing(&self, now: Instant, needed: u64, rate: u64) -> Pacing {

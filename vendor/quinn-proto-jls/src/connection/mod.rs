@@ -1635,8 +1635,8 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
+            let sent = self.spaces[space].largest_acked_packet_sent;
+            self.path.rtt.update_from_ack(sent, now, ack_delay);
             if self.path.challenge.is_none() {
                 self.path.congestion.on_rtt_sample(&self.path.rtt);
             }
@@ -2017,7 +2017,14 @@ impl Connection {
 
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+        let duration = |space| {
+            let pto = self.pto(space).saturating_mul(backoff);
+            if self.config.jls_recovery {
+                pto.min(Duration::from_secs(60))
+            } else {
+                pto
+            }
+        };
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -2025,7 +2032,7 @@ impl Connection {
                 SpaceId::Handshake => SpaceId::Handshake,
                 _ => SpaceId::Initial,
             };
-            return Some((now + duration, space));
+            return Some((now + duration(space), space));
         }
 
         let mut result = None;
@@ -2033,19 +2040,14 @@ impl Connection {
             if !self.spaces[space].has_in_flight() {
                 continue;
             }
-            if space == SpaceId::Data {
-                // Skip ApplicationData until handshake completes.
-                if self.is_handshaking() {
-                    return result;
-                }
-                // Include max_ack_delay and backoff for ApplicationData.
-                duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
+            if space == SpaceId::Data && self.is_handshaking() {
+                return result;
             }
             let Some(last_ack_eliciting) = self.spaces[space].time_of_last_ack_eliciting_packet
             else {
                 continue;
             };
-            let pto = last_ack_eliciting + duration;
+            let pto = last_ack_eliciting + duration(space);
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 result = Some((pto, space));
             }
@@ -2109,7 +2111,7 @@ impl Connection {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
-        self.path.rtt.pto_base() + max_ack_delay
+        self.path.rtt.pto_with_ack_delay(max_ack_delay)
     }
 
     fn on_packet_authenticated(
@@ -2816,6 +2818,17 @@ impl Connection {
                 self.rem_handshake_cid = rem_cid;
 
                 let space = &mut self.spaces[SpaceId::Initial];
+                if self.config.jls_recovery {
+                    if self.pto_count == 0
+                        && let Some((_, first)) = space.sent_packets.range(..).next()
+                    {
+                        self.path
+                            .rtt
+                            .update_from_retry(now.saturating_duration_since(first.time_sent));
+                        self.path.congestion.on_path_takeover(&self.path.rtt);
+                    }
+                    self.pto_count = 0;
+                }
                 if let Some(info) = space.take(0) {
                     self.on_packet_acked(now, info);
                 };

@@ -558,6 +558,8 @@ def verify_unverified_ticket(probe, binary, version):
                             env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
                     for _ in range(2):
                         with outbound["tunnel"](mixed, target) as stream:
+                            # Let the proxy's five-second outbound retry deadline expire first.
+                            stream.settimeout(6)
                             with suppress(BrokenPipeError, ConnectionResetError):
                                 stream.sendall(carrier["MESSAGE"])
                                 assert stream.recv(len(carrier["MESSAGE"])) == b""

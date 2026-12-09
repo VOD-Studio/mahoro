@@ -68,7 +68,7 @@ impl PathData {
         let congestion = build_controller(config, &mut controller_revision, now);
         Self {
             remote,
-            rtt: RttEstimator::new(config.initial_rtt),
+            rtt: RttEstimator::from_config(config),
             sending_ecn: true,
             pacing: Pacer::new(
                 config.initial_rtt,
@@ -151,7 +151,7 @@ impl PathData {
     ///
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
-        self.rtt = RttEstimator::new(config.initial_rtt);
+        self.rtt = RttEstimator::from_config(config);
         self.controller_revision = 0;
         self.congestion = build_controller(config, &mut self.controller_revision, now);
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
@@ -357,15 +357,27 @@ pub struct RttEstimator {
     var: Duration,
     /// The minimum RTT seen in the connection, ignoring ack delay.
     min: Duration,
+    jls: bool,
+    last_acked_send_time: Option<Instant>,
 }
 
 impl RttEstimator {
+    pub(crate) const JLS_INITIAL_RTT: Duration = Duration::from_millis(100);
+
+    pub(crate) fn from_config(config: &TransportConfig) -> Self {
+        let mut rtt = Self::new(config.initial_rtt);
+        rtt.jls = config.jls_recovery;
+        rtt
+    }
+
     pub(crate) fn new(initial_rtt: Duration) -> Self {
         Self {
             latest: initial_rtt,
             smoothed: None,
             var: initial_rtt / 2,
             min: initial_rtt,
+            jls: false,
+            last_acked_send_time: None,
         }
     }
 
@@ -378,9 +390,9 @@ impl RttEstimator {
         self.latest
     }
 
-    /// The smoothed RTT, once an RTT sample has been collected.
+    /// The smoothed RTT once measured, or the initial RTT on a JLS QUIC path.
     pub fn smoothed(&self) -> Option<Duration> {
-        self.smoothed
+        self.smoothed.or_else(|| self.jls.then_some(self.latest))
     }
 
     /// Conservative estimate of RTT
@@ -398,10 +410,43 @@ impl RttEstimator {
 
     // PTO computed as described in RFC9002#6.2.1
     pub(crate) fn pto_base(&self) -> Duration {
+        if self.jls && self.smoothed.is_none() {
+            return 2 * Self::JLS_INITIAL_RTT;
+        }
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
     }
 
+    pub(crate) fn pto_with_ack_delay(&self, max_ack_delay: Duration) -> Duration {
+        if self.jls && self.smoothed.is_none() {
+            return self.pto_base();
+        }
+        self.pto_base() + max_ack_delay
+    }
+
+    pub(crate) fn update_from_ack(
+        &mut self,
+        sent: Instant,
+        received: Instant,
+        ack_delay: Duration,
+    ) {
+        if self.jls {
+            if self.last_acked_send_time.is_some_and(|last| sent < last) {
+                return;
+            }
+            self.last_acked_send_time = Some(sent);
+        }
+        self.update(ack_delay, received.saturating_duration_since(sent));
+    }
+
+    pub(crate) fn update_from_retry(&mut self, elapsed: Duration) {
+        self.update(Duration::ZERO, elapsed.max(Duration::from_millis(5)));
+    }
+
     pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
+        if self.jls {
+            self.update_jls(ack_delay, rtt);
+            return;
+        }
         self.latest = rtt;
         // min_rtt ignores ack delay.
         self.min = cmp::min(self.min, self.latest);
@@ -419,6 +464,32 @@ impl RttEstimator {
             self.smoothed = Some(self.latest);
             self.var = self.latest / 2;
             self.min = self.latest;
+        }
+    }
+
+    fn update_jls(&mut self, ack_delay: Duration, rtt: Duration) {
+        if rtt.is_zero() {
+            return;
+        }
+        self.min = self.smoothed.map_or(rtt, |_| self.min.min(rtt));
+        self.latest = if rtt - self.min >= ack_delay {
+            rtt - ack_delay
+        } else {
+            rtt
+        };
+        if let Some(smoothed) = self.smoothed {
+            // The Go estimator truncates to microseconds before applying float32 weights.
+            let variation = smoothed.abs_diff(self.latest).as_micros() as f32;
+            self.var = Duration::from_micros(
+                (0.75 * self.var.as_micros() as f32 + 0.25 * variation) as u64,
+            );
+            self.smoothed = Some(Duration::from_micros(
+                (0.875 * smoothed.as_micros() as f32 + 0.125 * self.latest.as_micros() as f32)
+                    as u64,
+            ));
+        } else {
+            self.smoothed = Some(self.latest);
+            self.var = self.latest / 2;
         }
     }
 }

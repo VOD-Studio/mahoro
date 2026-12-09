@@ -113,6 +113,7 @@ impl ShadowQuic {
         let mut transport = TransportConfig::default();
         let streams = size("max-open-streams", 1024)?;
         transport
+            .jls_recovery()
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(streams)
             .max_datagram_frame_size(size("max-datagram-frame-size", 1400)?);
@@ -132,9 +133,6 @@ impl ShadowQuic {
             cwnd,
             &profile,
         );
-        if congestion.is_some() || bandwidth.enabled() {
-            transport.initial_mtu(1280);
-        }
         Ok(Self {
             name,
             server,

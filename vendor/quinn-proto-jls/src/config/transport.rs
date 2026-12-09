@@ -38,6 +38,7 @@ pub struct TransportConfig {
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
     pub(crate) initial_rtt: Duration,
+    pub(crate) jls_recovery: bool,
     pub(crate) initial_mtu: u16,
     pub(crate) min_mtu: u16,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
@@ -191,6 +192,16 @@ impl TransportConfig {
     pub fn initial_rtt(&mut self, value: Duration) -> &mut Self {
         self.initial_rtt = value;
         self
+    }
+
+    /// Use the JLS QUIC handshake and recovery timing and its default NewReno sender.
+    ///
+    /// An application can still replace this sender after authentication using a controller switch.
+    pub fn jls_recovery(&mut self) -> &mut Self {
+        self.jls_recovery = true;
+        self.initial_rtt(crate::connection::RttEstimator::JLS_INITIAL_RTT)
+            .initial_mtu(1280)
+            .congestion_controller_factory(Arc::new(congestion::MetaCubicConfig::JlsNewReno))
     }
 
     /// The initial value to be used as the maximum UDP payload size before running MTU discovery
@@ -420,6 +431,7 @@ impl Default for TransportConfig {
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
             initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+            jls_recovery: false,
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
@@ -461,6 +473,7 @@ impl fmt::Debug for TransportConfig {
             packet_threshold,
             time_threshold,
             initial_rtt,
+            jls_recovery,
             initial_mtu,
             min_mtu,
             mtu_discovery_config,
@@ -494,6 +507,7 @@ impl fmt::Debug for TransportConfig {
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
             .field("initial_rtt", initial_rtt)
+            .field("jls_recovery", jls_recovery)
             .field("initial_mtu", initial_mtu)
             .field("min_mtu", min_mtu)
             .field("mtu_discovery_config", mtu_discovery_config)

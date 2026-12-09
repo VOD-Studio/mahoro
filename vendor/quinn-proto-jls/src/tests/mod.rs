@@ -901,6 +901,77 @@ fn brutal_paces_quic_with_packet_loss_feedback() {
 }
 
 #[test]
+fn jls_newreno_probes_without_an_rtt_sample() {
+    let mut transport = TransportConfig::default();
+    transport.jls_recovery();
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let client = pair.begin_connect(config);
+    assert_eq!(
+        pair.client_conn_mut(client).rtt(),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        pair.client_conn_mut(client).congestion_state().window(),
+        40960
+    );
+
+    // Drop the initial flight and the first retransmission. The next probe can finish the handshake.
+    for timeout_ms in [200, 400] {
+        pair.client.drive(pair.time, pair.server.addr);
+        assert!(!pair.client.outbound.is_empty());
+        pair.client.outbound.clear();
+        let timeout = pair.time + Duration::from_millis(timeout_ms);
+        assert_eq!(pair.client.next_wakeup(), Some(timeout));
+        pair.time = timeout;
+    }
+
+    pair.drive();
+    let server = pair.server.assert_accept();
+    pair.finish_connect(client, server);
+}
+
+#[test]
+fn jls_newreno_samples_retry_before_the_handshake_ack() {
+    for lost_initial in [false, true] {
+        let mut transport = TransportConfig::default();
+        transport.jls_recovery();
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(1);
+        pair.server.handle_incoming = Box::new(|incoming| {
+            if incoming.remote_address_validated() {
+                IncomingConnectionBehavior::Accept
+            } else {
+                IncomingConnectionBehavior::Retry
+            }
+        });
+        let client = pair.begin_connect(config);
+        if lost_initial {
+            pair.client.drive(pair.time, pair.server.addr);
+            assert!(!pair.client.outbound.is_empty());
+            pair.client.outbound.clear();
+            pair.time = pair.client.next_wakeup().unwrap();
+        }
+        pair.drive_client();
+        pair.time += pair.latency;
+        pair.drive_server();
+        pair.time += pair.latency;
+        pair.drive_client();
+        let connection = pair.client_conn_mut(client);
+        let expected_ms = if lost_initial { 100 } else { 5 };
+        assert_eq!(connection.rtt(), Duration::from_millis(expected_ms));
+        assert_eq!(connection.congestion_state().window(), 40960);
+
+        pair.drive();
+        let server = pair.server.assert_accept();
+        pair.finish_connect(client, server);
+    }
+}
+
+#[test]
 fn meta_cubic_and_reno_recover_after_packet_loss() {
     let _guard = subscribe();
     for mode in [

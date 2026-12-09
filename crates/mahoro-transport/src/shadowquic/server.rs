@@ -75,7 +75,7 @@ impl Server {
         let mut transport = TransportConfig::default();
         let max_streams = u32::MAX.into();
         transport
-            .initial_mtu(1280)
+            .jls_recovery()
             .max_idle_timeout(Some(
                 options.max_idle_time.try_into().map_err(io::Error::other)?,
             ))

@@ -9,29 +9,31 @@ use super::{
 };
 
 const INITIAL_MTU: u16 = 1280;
-const INITIAL_WINDOW: u64 = 32 * INITIAL_MTU as u64;
 const MAX_WINDOW_PACKETS: u64 = 20_000;
 const MIN_WINDOW_PACKETS: u64 = 2;
 const NO_SLOW_START_THRESHOLD: u64 = (1 << 62) - 1;
 
-/// Explicit CUBIC and NewReno modes from Mihomo's QUIC transport.
+/// CUBIC and NewReno modes from Mihomo's QUIC transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaCubicConfig {
     /// Use Mihomo's CUBIC window growth after slow start.
     Cubic,
     /// Use NewReno's per-packet ACK counter after slow start.
     NewReno,
+    /// Use the JLS QUIC default sender and its handshake pacing.
+    JlsNewReno,
 }
 
 impl ControllerFactory for MetaCubicConfig {
-    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(MetaCubic::new(*self))
+    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(MetaCubic::new(*self, current_mtu))
     }
 }
 
 #[derive(Clone)]
 struct MetaCubic {
     mode: MetaCubicConfig,
+    initial_window: u64,
     window: u64,
     threshold: u64,
     mtu: u16,
@@ -47,12 +49,16 @@ struct MetaCubic {
 }
 
 impl MetaCubic {
-    fn new(mode: MetaCubicConfig) -> Self {
+    fn new(mode: MetaCubicConfig, current_mtu: u16) -> Self {
+        let jls = mode == MetaCubicConfig::JlsNewReno;
+        let mtu = if jls { current_mtu } else { INITIAL_MTU };
+        let initial_window = 32 * u64::from(mtu);
         Self {
             mode,
-            window: INITIAL_WINDOW,
+            initial_window,
+            window: initial_window,
             threshold: NO_SLOW_START_THRESHOLD,
-            mtu: INITIAL_MTU,
+            mtu,
             hybrid: HybridSlowStart::default(),
             curve: CubicCurve::default(),
             reno_acks: 0,
@@ -60,8 +66,12 @@ impl MetaCubic {
             largest_acked: None,
             recovery_end: None,
             acked: Vec::new(),
-            smoothed_rtt: None,
-            pacer: MetaPacer::with_burst_interval(1252, Duration::from_millis(2)),
+            smoothed_rtt: jls.then_some(RttEstimator::JLS_INITIAL_RTT),
+            pacer: if jls {
+                MetaPacer::for_jls(INITIAL_MTU)
+            } else {
+                MetaPacer::with_burst_interval(1252, Duration::from_millis(2))
+            },
         }
     }
 
@@ -108,7 +118,7 @@ impl MetaCubic {
                             .after_ack(self.window, bytes, now, min_rtt)
                             .min(max_window);
                     }
-                    MetaCubicConfig::NewReno => {
+                    MetaCubicConfig::NewReno | MetaCubicConfig::JlsNewReno => {
                         self.reno_acks += 1;
                         if self.reno_acks >= self.window / mtu {
                             self.window += mtu;
@@ -161,7 +171,9 @@ impl Controller for MetaCubic {
         }
         let reduced = match self.mode {
             MetaCubicConfig::Cubic => self.curve.after_loss(self.window),
-            MetaCubicConfig::NewReno => (self.window as f64 * 0.7) as u64,
+            MetaCubicConfig::NewReno | MetaCubicConfig::JlsNewReno => {
+                (self.window as f64 * 0.7) as u64
+            }
         };
         self.window = reduced.max(MIN_WINDOW_PACKETS * u64::from(self.mtu));
         self.threshold = self.window;
@@ -226,7 +238,7 @@ impl Controller for MetaCubic {
     }
 
     fn initial_window(&self) -> u64 {
-        INITIAL_WINDOW
+        self.initial_window
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -329,32 +341,55 @@ impl CubicCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::SpaceId;
+    use crate::{TransportConfig, packet::SpaceId};
 
     #[test]
     fn matches_pinned_mihomo_cubic_and_reno_trace() {
+        replay(
+            include_str!("../../../../rust/app-cases/fixtures/shadowquic-cubic-trace.txt"),
+            1000,
+            108,
+        );
+    }
+
+    #[test]
+    fn matches_pinned_jls_default_congestion() {
+        replay(
+            include_str!(
+                "../../../../rust/app-cases/fixtures/shadowquic-default-congestion-trace.txt"
+            ),
+            1,
+            18,
+        );
+    }
+
+    fn replay(trace: &str, ns_per_tick: u64, expected_checks: usize) {
         let start = Instant::now();
-        let mut model = MetaCubic::new(MetaCubicConfig::Cubic);
+        let mut model = MetaCubic::new(MetaCubicConfig::Cubic, INITIAL_MTU);
         let mut rtt = RttEstimator::new(Duration::from_millis(20));
         let number = |word: &str| word.parse::<u64>().unwrap();
-        let time = |word| start + Duration::from_micros(number(word));
+        let time = |word| start + Duration::from_nanos(number(word) * ns_per_tick);
         let packet = |word| TrackedPacket::new(SpaceId::Data, number(word));
         let flag = |word: &str| word.parse::<bool>().unwrap();
         let mut checks = 0;
 
-        for line in
-            include_str!("../../../../rust/app-cases/fixtures/shadowquic-cubic-trace.txt").lines()
-        {
+        for line in trace.lines() {
             let words: Vec<_> = line.split_ascii_whitespace().collect();
             match words.as_slice() {
-                ["start", reno] => {
-                    model = MetaCubic::new(if flag(reno) {
-                        MetaCubicConfig::NewReno
+                ["start", mode] => {
+                    let mode = match *mode {
+                        "default" => MetaCubicConfig::JlsNewReno,
+                        "true" => MetaCubicConfig::NewReno,
+                        "false" => MetaCubicConfig::Cubic,
+                        _ => panic!("unknown congestion mode {mode}"),
+                    };
+                    model = MetaCubic::new(mode, INITIAL_MTU);
+                    if mode == MetaCubicConfig::JlsNewReno {
+                        rtt = RttEstimator::from_config(TransportConfig::default().jls_recovery());
                     } else {
-                        MetaCubicConfig::Cubic
-                    });
-                    rtt = RttEstimator::new(Duration::from_millis(20));
-                    rtt.update(Duration::ZERO, Duration::from_millis(20));
+                        rtt = RttEstimator::new(Duration::from_millis(20));
+                        rtt.update(Duration::ZERO, Duration::from_millis(20));
+                    }
                     model.on_path_takeover(&rtt);
                 }
                 ["send", now, pn, bytes, tracked] => {
@@ -370,6 +405,32 @@ mod tests {
                 ["rtt", ms] => {
                     rtt.update(Duration::ZERO, Duration::from_millis(number(ms)));
                     model.on_rtt_sample(&rtt);
+                }
+                ["retry", ns] => {
+                    rtt.update_from_retry(Duration::from_nanos(number(ns)));
+                    model.on_path_takeover(&rtt);
+                }
+                ["sample", sent, received, ack_delay] => {
+                    rtt.update_from_ack(
+                        time(sent),
+                        time(received),
+                        Duration::from_nanos(number(ack_delay)),
+                    );
+                    model.on_rtt_sample(&rtt);
+                }
+                ["check-rtt", latest, min, smoothed, pto, delayed_pto] => {
+                    let actual = [
+                        rtt.latest(),
+                        rtt.min(),
+                        rtt.get(),
+                        rtt.pto_base(),
+                        rtt.pto_with_ack_delay(Duration::from_millis(25)),
+                    ];
+                    let expected = [latest, min, smoothed, pto, delayed_pto];
+                    for (value, expected) in actual.into_iter().zip(expected) {
+                        assert_eq!(value, Duration::from_nanos(number(expected)), "{line}");
+                    }
+                    checks += 1;
                 }
                 ["congestion", pn] => model.on_tracked_congestion(packet(pn)),
                 ["mtu", mtu] => model.on_mtu_update(mtu.parse().unwrap()),
@@ -411,6 +472,6 @@ mod tests {
                 _ => panic!("invalid congestion trace row {line}"),
             }
         }
-        assert_eq!(checks, 108);
+        assert_eq!(checks, expected_checks);
     }
 }
