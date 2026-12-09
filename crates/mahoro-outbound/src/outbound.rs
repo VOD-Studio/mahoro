@@ -43,6 +43,7 @@ use mahoro_transport::socks5::{
     encode_udp_packet,
 };
 use mahoro_transport::ssr::http_obfs::{HttpMode as SsrHttpMode, HttpObfs as SsrHttpObfs};
+use mahoro_transport::ssr::random_head as ssr_random_head;
 use mahoro_transport::ssr::{AuthProtocol, SsrAuth};
 use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
@@ -1336,6 +1337,7 @@ enum ShadowsocksPlugin {
     V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
     SimpleObfs(SimpleObfsOptions),
     SsrHttp(Arc<SsrHttpObfs>),
+    SsrRandomHead,
     Jls(JlsTransport),
     Tls(Box<TlsPlugin>),
 }
@@ -1551,13 +1553,17 @@ impl ShadowsocksAdapter {
                 param.as_ref(),
                 legacy,
             ))))
-        } else if obfs == "plain" {
-            None
         } else {
-            return Err(format!(
-                "ssr {} initialize obfs error: Obfs {obfs} not supported",
-                address()
-            ));
+            match obfs.as_str() {
+                "plain" => None,
+                "random_head" => Some(ShadowsocksPlugin::SsrRandomHead),
+                _ => {
+                    return Err(format!(
+                        "ssr {} initialize obfs error: Obfs {obfs} not supported",
+                        address()
+                    ));
+                }
+            }
         };
         let protocol = match protocol.as_str() {
             "origin" => None,
@@ -1648,6 +1654,9 @@ impl ShadowsocksAdapter {
             Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
             Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
             Some(ShadowsocksPlugin::SsrHttp(obfs)) => Box::new(obfs.wrap(stream)),
+            Some(ShadowsocksPlugin::SsrRandomHead) => {
+                Box::new(ssr_random_head::connect(stream).await?)
+            }
             Some(ShadowsocksPlugin::Jls(jls)) => jls.connect(stream, ctx).await?.0,
             _ => stream,
         };

@@ -3,6 +3,7 @@
 mod aes;
 mod chain;
 pub mod http_obfs;
+pub mod random_head;
 
 use std::fmt;
 use std::io;

@@ -229,6 +229,35 @@ func udpEcho(conn net.PacketConn, auth *aesAuth, chain *chainAuth, key, target [
 	}
 }
 
+func acceptRandomHead(conn net.Conn) error {
+	var header [103]byte
+	for length := 1; length <= len(header); length++ {
+		if _, err := io.ReadFull(conn, header[length-1:length]); err != nil {
+			return err
+		}
+		if length < 8 {
+			continue
+		}
+		tail := length - 4
+		crc := crc32.ChecksumIEEE(header[:tail])
+		if binary.LittleEndian.Uint32(header[tail:length]) != ^crc {
+			continue
+		}
+		// No part of the destination or encrypted payload may precede the cover reply.
+		conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		var unexpected [1]byte
+		n, err := conn.Read(unexpected[:])
+		timeout, ok := err.(net.Error)
+		if n != 0 || !ok || !timeout.Timeout() {
+			return fmt.Errorf("SSR sent bytes before the Random Head reply")
+		}
+		conn.SetReadDeadline(time.Now().Add(12 * time.Second))
+		_, err = conn.Write([]byte("loopback Random Head reply"))
+		return err
+	}
+	return fmt.Errorf("invalid Random Head length or checksum")
+}
+
 func main() {
 	cipher, err := core.PickCipher(os.Args[1], nil, os.Args[2])
 	if err != nil {
@@ -268,13 +297,21 @@ func main() {
 		go func() {
 			if coverMode != "" {
 				conn.SetDeadline(time.Now().Add(12 * time.Second))
-				covered, err := acceptHTTPCover(conn, coverMode, coverParam, name, ivSize, len(target))
+				var err error
+				if coverMode == "random_head" {
+					err = acceptRandomHead(conn)
+				} else {
+					var covered net.Conn
+					covered, err = acceptHTTPCover(conn, coverMode, coverParam, name, ivSize, len(target))
+					if err == nil {
+						conn = covered
+					}
+				}
 				if err != nil {
 					log.Println(err)
 					conn.Close()
 					return
 				}
-				conn = covered
 			}
 			if err := echo(conn, cipher, name, param, auth, chain, key, target); err != nil {
 				log.Println(err)
