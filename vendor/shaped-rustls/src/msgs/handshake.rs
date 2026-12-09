@@ -2464,14 +2464,25 @@ impl Codec<'_> for ServerKeyExchangePayload {
 
 impl ServerKeyExchangePayload {
     #[cfg(feature = "tls12")]
-    pub(crate) fn unwrap_given_kxa(&self, kxa: KeyExchangeAlgorithm) -> Option<ServerKeyExchange> {
+    pub(crate) fn unwrap_given_kxa(
+        &self,
+        kxa: KeyExchangeAlgorithm,
+        legacy_signature: Option<SignatureScheme>,
+    ) -> Option<ServerKeyExchange> {
         if let Self::Unknown(unk) = self {
             let mut rd = Reader::init(unk.bytes());
 
-            let result = ServerKeyExchange {
-                params: ServerKeyExchangeParams::decode(&mut rd, kxa).ok()?,
-                dss: DigitallySignedStruct::read(&mut rd).ok()?,
+            let params = ServerKeyExchangeParams::decode(&mut rd, kxa).ok()?;
+            let dss = match legacy_signature {
+                Some(scheme) => DigitallySignedStruct::new(
+                    scheme,
+                    PayloadU16::<NonEmpty>::read(&mut rd)
+                        .ok()?
+                        .0,
+                ),
+                None => DigitallySignedStruct::read(&mut rd).ok()?,
             };
+            let result = ServerKeyExchange { params, dss };
 
             if !rd.any_left() {
                 return Some(result);

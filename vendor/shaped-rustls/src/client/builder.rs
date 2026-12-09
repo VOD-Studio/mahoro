@@ -168,6 +168,8 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
         ClientConfig {
             #[cfg(feature = "tls12")]
             tls12_rsa_encryptor: None,
+            #[cfg(feature = "tls12")]
+            legacy_tls: None,
             provider: self.provider,
             alpn_protocols: Vec::new(),
             client_hello_customizer: None,

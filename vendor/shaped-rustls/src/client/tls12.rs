@@ -65,7 +65,9 @@ mod server_hello {
             // both the server random and TLS12_DOWNGRADE_SENTINEL are
             // public values and don't require constant time comparison
             let has_downgrade_marker = self.randoms.server[24..] == tls12::DOWNGRADE_SENTINEL;
-            if tls13_supported && has_downgrade_marker {
+            let legacy_downgrade =
+                cx.common.is_legacy_tls() && self.randoms.server[24..] == *b"DOWNGRD\0";
+            if (tls13_supported && has_downgrade_marker) || legacy_downgrade {
                 return Err({
                     cx.common.send_fatal_alert(
                         AlertDescription::IllegalParameter,
@@ -100,6 +102,7 @@ mod server_hello {
             let resuming_session = self
                 .input
                 .resuming
+                .filter(|_| !cx.common.is_legacy_tls())
                 .and_then(|resuming| match resuming.value {
                     ClientSessionValue::Tls12(inner) => Some(inner),
                     ClientSessionValue::Tls13(_) => None,
@@ -505,8 +508,18 @@ impl State<ClientConnectionData> for ExpectServerKx<'_> {
         )?;
         self.transcript.add_message(&m);
 
+        let legacy_signature = if cx.common.is_legacy_tls() {
+            Some(*self.suite.sign.first().ok_or_else(|| {
+                cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    PeerMisbehaved::SignedKxWithWrongAlgorithm,
+                )
+            })?)
+        } else {
+            None
+        };
         let kx = opaque_kx
-            .unwrap_given_kxa(self.suite.kx)
+            .unwrap_given_kxa(self.suite.kx, legacy_signature)
             .ok_or_else(|| {
                 cx.common.send_fatal_alert(
                     AlertDescription::DecodeError,
@@ -556,7 +569,7 @@ fn emit_certificate(
     common: &mut CommonState,
 ) {
     let cert = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: common.record_version(),
         payload: MessagePayload::handshake(HandshakeMessagePayload(HandshakePayload::Certificate(
             cert_chain,
         ))),
@@ -587,7 +600,7 @@ fn emit_client_kx(
     let pubkey = Payload::new(buf);
 
     let ckx = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: common.record_version(),
         payload: MessagePayload::handshake(HandshakeMessagePayload(
             HandshakePayload::ClientKeyExchange(pubkey),
         )),
@@ -611,7 +624,7 @@ fn emit_certverify(
     let body = DigitallySignedStruct::new(scheme, sig);
 
     let m = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: common.record_version(),
         payload: MessagePayload::handshake(HandshakeMessagePayload(
             HandshakePayload::CertificateVerify(body),
         )),
@@ -624,7 +637,7 @@ fn emit_certverify(
 
 fn emit_ccs(common: &mut CommonState) {
     let ccs = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: common.record_version(),
         payload: MessagePayload::ChangeCipherSpec(ChangeCipherSpecPayload {}),
     };
 
@@ -641,7 +654,7 @@ fn emit_finished(
     let verify_data_payload = Payload::new(verify_data);
 
     let f = Message {
-        version: ProtocolVersion::TLSv1_2,
+        version: common.record_version(),
         payload: MessagePayload::handshake(HandshakeMessagePayload(HandshakePayload::Finished(
             verify_data_payload,
         ))),
@@ -1038,15 +1051,22 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
                 ));
             }
 
-            Some(
+            let verified = if cx.common.is_legacy_tls() {
+                st.config
+                    .legacy_tls
+                    .as_ref()
+                    .unwrap()
+                    .verifier
+                    .verify(&message, end_entity, sig)
+            } else {
                 st.config
                     .verifier
                     .verify_tls12_signature(&message, end_entity, sig)
-                    .map_err(|err| {
-                        cx.common
-                            .send_cert_verify_error_alert(err)
-                    })?,
-            )
+            };
+            Some(verified.map_err(|err| {
+                cx.common
+                    .send_cert_verify_error_alert(err)
+            })?)
         } else {
             // The server proves possession of the RSA private key with Finished.
             None
@@ -1318,6 +1338,9 @@ struct ExpectFinished {
 impl ExpectFinished {
     // -- Waiting for their finished --
     fn save_session(&mut self, cx: &ClientContext<'_>) {
+        if cx.common.is_legacy_tls() {
+            return;
+        }
         // Save a ticket.  If we got a new ticket, save that.  Otherwise, save the
         // original ticket again.
         let (mut ticket, lifetime) = match self.ticket.take() {

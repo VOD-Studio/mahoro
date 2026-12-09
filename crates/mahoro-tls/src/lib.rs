@@ -7,6 +7,7 @@ mod client_hello;
 mod ecdsa_sha512;
 pub mod fingerprint;
 mod kem;
+mod legacy_tls;
 mod p521_kx;
 mod shaped_stream;
 mod tls12_cbc;

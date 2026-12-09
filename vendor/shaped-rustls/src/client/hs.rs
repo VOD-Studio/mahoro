@@ -1774,9 +1774,38 @@ impl State<ClientConnectionData> for ExpectServerHello {
             server_hello.legacy_version
         };
 
+        #[cfg(not(feature = "tls12"))]
+        let legacy_suite: Option<SupportedCipherSuite> = None;
+        #[cfg(feature = "tls12")]
+        let legacy_suite = if cx.common.protocol == Protocol::Tcp
+            && self.ech_state.is_none()
+            && self.suite.is_none()
+        {
+            config
+                .legacy_tls
+                .as_ref()
+                .and_then(|legacy| {
+                    let suites = match server_version {
+                        ProtocolVersion::TLSv1_0 => legacy.tls10,
+                        ProtocolVersion::TLSv1_1 => legacy.tls11,
+                        _ => return None,
+                    };
+                    suites
+                        .iter()
+                        .find(|suite| suite.common.suite == server_hello.cipher_suite)
+                        .map(SupportedCipherSuite::Tls12)
+                })
+        } else {
+            None
+        };
+
         let version = match server_version {
             TLSv1_3 if tls13_supported => TLSv1_3,
-            TLSv1_2 if config.supports_version(TLSv1_2, cx.common.protocol) => {
+            TLSv1_2 | ProtocolVersion::TLSv1_1 | ProtocolVersion::TLSv1_0
+                if legacy_suite.is_some()
+                    || (server_version == TLSv1_2
+                        && config.supports_version(TLSv1_2, cx.common.protocol)) =>
+            {
                 if cx.data.early_data.is_enabled() && cx.common.early_traffic {
                     // The client must fail with a dedicated error code if the server
                     // responds with TLS 1.2 when offering 0-RTT.
@@ -1792,7 +1821,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
                     });
                 }
 
-                TLSv1_2
+                server_version
             }
             _ => {
                 let reason = match server_version {
@@ -1863,7 +1892,11 @@ impl State<ClientConnectionData> for ExpectServerHello {
             .hello
             .offered_cipher_suites
             .contains(&server_hello.cipher_suite)
-            .then(|| config.find_cipher_suite(server_hello.cipher_suite, cx.common.protocol))
+            .then(|| {
+                legacy_suite.or_else(|| {
+                    config.find_cipher_suite(server_hello.cipher_suite, cx.common.protocol)
+                })
+            })
         else {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::HandshakeFailure,
@@ -1871,7 +1904,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
             ));
         };
 
-        if version != suite.version().version {
+        if legacy_suite.is_none() && version != suite.version().version {
             return Err({
                 cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,

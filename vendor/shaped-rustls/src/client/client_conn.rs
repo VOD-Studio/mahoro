@@ -216,6 +216,10 @@ pub struct ClientConfig {
     #[cfg(feature = "tls12")]
     pub tls12_rsa_encryptor: Option<&'static dyn crate::crypto::tls12::RsaPremasterEncryptor>,
 
+    /// Optional legacy TLS support for explicit ClientHello fingerprints.
+    #[cfg(feature = "tls12")]
+    pub legacy_tls: Option<crate::crypto::tls12::LegacyClientConfig>,
+
     /// Whether to send the Server Name Indication (SNI) extension
     /// during the client handshake.
     ///

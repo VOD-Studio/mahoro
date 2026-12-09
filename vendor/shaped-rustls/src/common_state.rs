@@ -193,6 +193,17 @@ impl CommonState {
         matches!(self.negotiated_version, Some(ProtocolVersion::TLSv1_3))
     }
 
+    pub(crate) fn is_legacy_tls(&self) -> bool {
+        self.record_version() != ProtocolVersion::TLSv1_2
+    }
+
+    pub(crate) fn record_version(&self) -> ProtocolVersion {
+        match self.negotiated_version {
+            Some(version @ (ProtocolVersion::TLSv1_0 | ProtocolVersion::TLSv1_1)) => version,
+            _ => ProtocolVersion::TLSv1_2,
+        }
+    }
+
     pub(crate) fn process_main_protocol<Data>(
         &mut self,
         msg: Message<'_>,
@@ -273,7 +284,7 @@ impl CommonState {
             .message_fragmenter
             .fragment_payload(
                 ContentType::ApplicationData,
-                ProtocolVersion::TLSv1_2,
+                self.record_version(),
                 payload.clone(),
             );
 
@@ -308,11 +319,7 @@ impl CommonState {
 
         let fragments = self
             .message_fragmenter
-            .fragment_payload(
-                ContentType::ApplicationData,
-                ProtocolVersion::TLSv1_2,
-                payload,
-            );
+            .fragment_payload(ContentType::ApplicationData, self.record_version(), payload);
 
         Ok(self.write_fragments(outgoing_tls, fragments))
     }
@@ -371,7 +378,7 @@ impl CommonState {
             .message_fragmenter
             .fragment_payload(
                 ContentType::ApplicationData,
-                ProtocolVersion::TLSv1_2,
+                self.record_version(),
                 payload.split_at(len).0,
             );
 
@@ -636,7 +643,8 @@ impl CommonState {
         err: impl Into<Error>,
     ) -> Error {
         debug_assert!(!self.sent_fatal_alert);
-        let m = Message::build_alert(AlertLevel::Fatal, desc);
+        let mut m = Message::build_alert(AlertLevel::Fatal, desc);
+        m.version = self.record_version();
         self.send_msg(m, self.record_layer.is_encrypting());
         self.sent_fatal_alert = true;
         err.into()
@@ -669,7 +677,8 @@ impl CommonState {
     }
 
     fn send_warning_alert_no_log(&mut self, desc: AlertDescription) {
-        let m = Message::build_alert(AlertLevel::Warning, desc);
+        let mut m = Message::build_alert(AlertLevel::Warning, desc);
+        m.version = self.record_version();
         self.send_msg(m, self.record_layer.is_encrypting());
     }
 

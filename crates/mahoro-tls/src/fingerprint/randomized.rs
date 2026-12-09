@@ -81,6 +81,13 @@ impl Randomized {
         !self.versions.is_empty()
     }
 
+    pub(super) fn legacy_tls(&self) -> Option<rustls_shaped::crypto::tls12::LegacyClientConfig> {
+        crate::legacy_tls::config(
+            self.versions.is_empty() || self.versions.contains(&ProtocolVersion::TLSv1_0),
+            self.versions.is_empty() || self.versions.contains(&ProtocolVersion::TLSv1_1),
+        )
+    }
+
     pub(super) fn configure_groups(&self, provider: &mut CryptoProvider) {
         if self.groups.contains(&NamedGroup::X25519MLKEM768)
             || self.shares.contains(&NamedGroup::X25519MLKEM768)

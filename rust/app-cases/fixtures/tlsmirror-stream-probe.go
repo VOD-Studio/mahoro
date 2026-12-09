@@ -243,18 +243,30 @@ func traffic(role byte) []byte {
 func serveCover(profile string) error {
 	cbcSuite, rsaCertificate := cbcCoverSuite(profile)
 	rsaSuite := rsaCoverSuite(profile)
-	sha512Curves := map[string]elliptic.Curve{
-		"tls12-ecdsa-sha512-p256": elliptic.P256(),
-		"tls12-ecdsa-sha512-p384": elliptic.P384(),
-		"tls12-ecdsa-sha512-p521": elliptic.P521(),
+	legacyVersion, legacySuite := legacyCoverSuite(profile)
+	switch legacySuite {
+	case tls.TLS_RSA_WITH_AES_128_CBC_SHA, tls.TLS_RSA_WITH_AES_256_CBC_SHA:
+		rsaSuite = legacySuite
+	case tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:
+		rsaCertificate = true
 	}
-	sha512Curve := sha512Curves[profile]
+	certificateCurves := map[string]elliptic.Curve{
+		"tls12-ecdsa-sha512-p256":   elliptic.P256(),
+		"tls12-ecdsa-sha512-p384":   elliptic.P384(),
+		"tls12-ecdsa-sha512-p521":   elliptic.P521(),
+		"tls10-ecdhe-ecdsa256-p384": elliptic.P384(),
+		"tls11-ecdhe-ecdsa256-p384": elliptic.P384(),
+		"tls10-ecdhe-ecdsa-p521":    elliptic.P521(),
+		"tls11-ecdhe-ecdsa-p521":    elliptic.P521(),
+	}
+	certificateCurve := certificateCurves[profile]
+	sha512Signature := strings.HasPrefix(profile, "tls12-ecdsa-sha512-")
 	var key crypto.Signer
 	var err error
 	if rsaCertificate || rsaSuite != 0 {
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
-	} else if sha512Curve != nil {
-		key, err = ecdsa.GenerateKey(sha512Curve, rand.Reader)
+	} else if certificateCurve != nil {
+		key, err = ecdsa.GenerateKey(certificateCurve, rand.Reader)
 	} else {
 		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	}
@@ -308,7 +320,7 @@ func serveCover(profile string) error {
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
 	}
-	if sha512Curve != nil {
+	if sha512Signature {
 		config.MinVersion, config.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
 		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
 		config.Certificates[0].SupportedSignatureAlgorithms = []tls.SignatureScheme{tls.ECDSAWithP521AndSHA512}
@@ -329,6 +341,13 @@ func serveCover(profile string) error {
 		if rsaSuite != 0 {
 			config.CipherSuites[0] = rsaSuite
 		}
+		httpProfile = "traffic-h1"
+		config.NextProtos = []string{"http/1.1"}
+	}
+	if legacyVersion != 0 {
+		config.MinVersion, config.MaxVersion = legacyVersion, legacyVersion
+		config.CipherSuites = []uint16{legacySuite}
+		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
 		httpProfile = "traffic-h1"
 		config.NextProtos = []string{"http/1.1"}
 	}
@@ -396,6 +415,33 @@ func serveCover(profile string) error {
 	}()
 	_, err = io.Copy(io.Discard, os.Stdin)
 	return err
+}
+
+func legacyCoverSuite(profile string) (version, suite uint16) {
+	switch {
+	case strings.HasPrefix(profile, "tls11-"):
+		version = tls.VersionTLS11
+	case strings.HasPrefix(profile, "tls10-"):
+		version = tls.VersionTLS10
+	default:
+		return
+	}
+	switch profile[6:] {
+	case "ecdhe-rsa":
+		return version, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+	case "ecdhe-rsa256":
+		return version, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+	case "ecdhe-ecdsa", "ecdhe-ecdsa-p521":
+		return version, tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+	case "ecdhe-ecdsa256-p384":
+		return version, tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+	case "rsa":
+		return version, tls.TLS_RSA_WITH_AES_128_CBC_SHA
+	case "rsa256":
+		return version, tls.TLS_RSA_WITH_AES_256_CBC_SHA
+	default:
+		return 0, 0
+	}
 }
 
 func rsaCoverSuite(profile string) uint16 {

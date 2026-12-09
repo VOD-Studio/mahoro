@@ -92,7 +92,7 @@ fn connection(
         ))
     };
     let customizer: Arc<dyn ClientHelloCustomizer>;
-    let (tls13, cert_decompressors) = if name == "randomized" {
+    let (tls13, legacy_tls, cert_decompressors) = if name == "randomized" {
         if real_ech {
             return Err(unsupported_ech().into());
         }
@@ -100,8 +100,9 @@ fn connection(
             randomized::Randomized::process().map_err(|error| CaError::Tls(error.to_string()))?;
         randomized.configure_groups(provider_config);
         let tls13 = randomized.tls13();
+        let legacy_tls = randomized.legacy_tls();
         customizer = randomized;
-        (tls13, &[][..])
+        (tls13, legacy_tls, &[][..])
     } else {
         let profile = BrowserProfile::named(name).ok_or_else(|| {
             CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable"))
@@ -117,7 +118,14 @@ fn connection(
             provider_config.kx_groups.push(crate::p521_kx::GROUP);
         }
         customizer = Arc::new(Fingerprint { profile, real_ech });
-        (!wire.versions.is_empty(), wire.cert_decompressors)
+        (
+            !wire.versions.is_empty(),
+            crate::legacy_tls::config(
+                !real_ech && (wire.versions.is_empty() || wire.versions.contains(&0x0301)),
+                !real_ech && (wire.versions.is_empty() || wire.versions.contains(&0x0302)),
+            ),
+            wire.cert_decompressors,
+        )
     };
     let versions = if tls13 {
         rustls_shaped::DEFAULT_VERSIONS
@@ -129,6 +137,7 @@ fn connection(
     config.cert_decompressors = cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
     config.tls12_rsa_encryptor = Some(crate::tls12_rsa::ENCRYPTOR);
+    config.legacy_tls = legacy_tls;
     config.client_hello_customizer = Some(customizer);
     let name = options
         .server_name

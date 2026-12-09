@@ -45,7 +45,17 @@ impl MessageFragmenter {
         version: ProtocolVersion,
         payload: OutboundChunks<'a>,
     ) -> impl ExactSizeIterator<Item = OutboundPlainMessage<'a>> {
-        Chunker::new(payload, self.max_frag).map(move |payload| OutboundPlainMessage {
+        // For TLS 1.0 CBC, a one-byte record changes the chained IV before
+        // encrypting the remaining application data.
+        let split_first = typ == ContentType::ApplicationData
+            && version == ProtocolVersion::TLSv1_0
+            && payload.len() > 1;
+        Chunker {
+            payload,
+            limit: self.max_frag,
+            split_first,
+        }
+        .map(move |payload| OutboundPlainMessage {
             typ,
             version,
             payload,
@@ -74,12 +84,7 @@ impl MessageFragmenter {
 struct Chunker<'a> {
     payload: OutboundChunks<'a>,
     limit: usize,
-}
-
-impl<'a> Chunker<'a> {
-    fn new(payload: OutboundChunks<'a>, limit: usize) -> Self {
-        Self { payload, limit }
-    }
+    split_first: bool,
 }
 
 impl<'a> Iterator for Chunker<'a> {
@@ -90,7 +95,12 @@ impl<'a> Iterator for Chunker<'a> {
             return None;
         }
 
-        let (before, after) = self.payload.split_at(self.limit);
+        let limit = if core::mem::take(&mut self.split_first) {
+            1
+        } else {
+            self.limit
+        };
+        let (before, after) = self.payload.split_at(limit);
         self.payload = after;
         Some(before)
     }
@@ -98,7 +108,8 @@ impl<'a> Iterator for Chunker<'a> {
 
 impl ExactSizeIterator for Chunker<'_> {
     fn len(&self) -> usize {
-        (self.payload.len() + self.limit - 1) / self.limit
+        let prefix = usize::from(self.split_first);
+        prefix + (self.payload.len() - prefix).div_ceil(self.limit)
     }
 }
 

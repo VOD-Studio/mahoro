@@ -4,6 +4,28 @@ use super::{ActiveKeyExchange, hmac};
 use crate::error::Error;
 use crate::version::TLS12;
 
+/// Explicit client opt-in to legacy CBC suites for fingerprinted TLS peers.
+#[derive(Clone, Debug)]
+pub struct LegacyClientConfig {
+    /// TLS 1.0 suites with implicit CBC IVs and the legacy PRF.
+    pub tls10: &'static [crate::Tls12CipherSuite],
+    /// TLS 1.1 suites with explicit CBC IVs and the legacy PRF.
+    pub tls11: &'static [crate::Tls12CipherSuite],
+    /// Verifies the legacy server key exchange signature after certificate validation.
+    pub verifier: &'static dyn LegacySignatureVerifier,
+}
+
+/// Verifies a TLS 1.0 or 1.1 signature using the authenticated leaf certificate.
+pub trait LegacySignatureVerifier: core::fmt::Debug + Send + Sync {
+    /// Verify the server's signature over both randoms and its key exchange parameters.
+    fn verify(
+        &self,
+        message: &[u8],
+        cert: &pki_types::CertificateDer<'_>,
+        signature: &crate::DigitallySignedStruct,
+    ) -> Result<crate::client::danger::HandshakeSignatureValid, Error>;
+}
+
 /// Client-side key transport for TLS 1.2 static RSA suites.
 pub trait RsaPremasterEncryptor: core::fmt::Debug + Send + Sync {
     /// Encrypt a fresh premaster secret using RSAES-PKCS1-v1_5 (RFC 5246).
