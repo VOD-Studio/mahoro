@@ -8,6 +8,7 @@ mod executor;
 #[cfg(target_os = "linux")]
 mod firewall;
 mod flags;
+mod ntp;
 #[cfg(feature = "controller-ech")]
 mod tls_ech;
 mod tls_files;
@@ -515,6 +516,9 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         let controller = controller.clone();
         background_tasks.spawn(async move { executor.run_geo_updater(&controller).await });
     }
+    let ntp_executor = executor.clone();
+    let ntp_controller = controller.clone();
+    background_tasks.spawn(async move { ntp_executor.run_ntp(&ntp_controller).await });
     run_script(settings.flags.value("post-up")).await?;
 
     let restart = loop {

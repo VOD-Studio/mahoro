@@ -48,7 +48,11 @@ where
             .clone();
         let timeout = self.handshake_timeout;
         Box::pin(async move {
-            let ssl = Ssl::new(&context).map_err(io::Error::other)?;
+            let mut ssl = Ssl::new(&context).map_err(io::Error::other)?;
+            if mahoro_common::ntp::offset() != 0 {
+                let time = chrono::DateTime::<chrono::Utc>::from(mahoro_common::ntp::now());
+                ssl.param_mut().set_time(time.timestamp() as _);
+            }
             let mut stream = SslStream::new(ssl, transport).map_err(io::Error::other)?;
             let handshake = Pin::new(&mut stream).accept();
             let result = if let Some(timeout) = timeout {

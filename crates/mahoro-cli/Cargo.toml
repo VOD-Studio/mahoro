@@ -39,6 +39,7 @@ mahoro-outbound.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+getrandom = "0.4"
 mahoro-api = { path = "../mahoro-api" }
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
@@ -54,7 +55,10 @@ tokio-openssl = { version = "0.6.5", optional = true }
 tokio-rustls = { version = "0.26", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_SystemInformation"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 serde_json = "1"

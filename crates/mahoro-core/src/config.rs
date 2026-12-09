@@ -474,8 +474,8 @@ impl Default for RawFallbackFilter {
 pub struct RawNtp {
     pub enable: bool,
     pub server: String,
-    pub port: u16,
-    pub interval: i32,
+    pub port: i64,
+    pub interval: i64,
     pub dialer_proxy: String,
     pub write_to_system: bool,
 }

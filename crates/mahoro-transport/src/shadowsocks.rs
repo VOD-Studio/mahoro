@@ -7,7 +7,7 @@ use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, typenum::Unsigned};
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
@@ -179,7 +179,7 @@ fn derive_2022_key(context: &str, key: &[u8], salt: &[u8]) -> Vec<u8> {
 }
 
 fn unix_timestamp() -> io::Result<u64> {
-    Ok(SystemTime::now()
+    Ok(mahoro_common::ntp::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs())

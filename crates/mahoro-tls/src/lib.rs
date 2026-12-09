@@ -20,6 +20,7 @@ mod ech_hpke;
 pub mod jls;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_ech;
+pub mod time;
 
 /// Compile-time feature tags exposed for `-v` and `/version`.
 #[must_use]

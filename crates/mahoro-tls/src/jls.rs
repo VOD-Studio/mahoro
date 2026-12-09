@@ -46,9 +46,10 @@ impl JlsClient {
         let server_name = ServerName::try_from(server_name)
             .map_err(|error| format!("jls: invalid server name: {error}"))?;
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = ClientConfig::builder_with_provider(Arc::new(
-            rustls_jls::crypto::ring::default_provider(),
-        ))
+        let mut config = ClientConfig::builder_with_details(
+            Arc::new(rustls_jls::crypto::ring::default_provider()),
+            Arc::new(crate::time::NtpTime),
+        )
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
         .with_root_certificates(roots)
@@ -102,9 +103,10 @@ impl JlsServer {
         let certificate = rcgen::CertificateParams::default()
             .self_signed(&key)
             .map_err(io::Error::other)?;
-        let mut config = ServerConfig::builder_with_provider(Arc::new(
-            rustls_jls::crypto::ring::default_provider(),
-        ))
+        let mut config = ServerConfig::builder_with_details(
+            Arc::new(rustls_jls::crypto::ring::default_provider()),
+            Arc::new(crate::time::NtpTime),
+        )
         .with_protocol_versions(&[&TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()

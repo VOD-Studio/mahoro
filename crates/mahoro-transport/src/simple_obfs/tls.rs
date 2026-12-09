@@ -265,8 +265,8 @@ fn append_length(out: &mut Vec<u8>, length: usize) {
     out.extend_from_slice(&(length as u16).to_be_bytes());
 }
 
-fn append_random_and_session(out: &mut Vec<u8>) {
-    let timestamp = SystemTime::now()
+fn append_random_and_session(out: &mut Vec<u8>, time: SystemTime) {
+    let timestamp = time
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as u32);
     let mut random = [0u8; 60];
@@ -284,7 +284,7 @@ fn client_hello(out: &mut Vec<u8>, host: &str, payload: &[u8]) {
     out.extend_from_slice(&[0x01, 0x00]);
     append_length(out, CLIENT_HELLO_BODY - 4 + variable_len);
     out.extend_from_slice(&[0x03, 0x03]);
-    append_random_and_session(out);
+    append_random_and_session(out, mahoro_common::ntp::now());
     append_length(out, CIPHER_SUITES.len());
     out.extend_from_slice(CIPHER_SUITES);
     out.extend_from_slice(&[0x01, 0x00]);
@@ -307,7 +307,7 @@ fn server_hello(out: &mut Vec<u8>, payload: &[u8]) {
         0x0b, 0x00, 0x02, 0x01, 0x00,
     ];
     out.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 91, 0x02, 0x00, 0x00, 87, 0x03, 0x03]);
-    append_random_and_session(out);
+    append_random_and_session(out, SystemTime::now());
     out.extend_from_slice(SUITE_AND_EXTENSIONS);
     out.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x16, 0x03, 0x03]);
     append_length(out, payload.len());

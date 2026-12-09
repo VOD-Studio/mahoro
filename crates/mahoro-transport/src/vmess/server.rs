@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, UNIX_EPOCH};
 
 use aes::Aes128;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -105,7 +105,7 @@ impl VmessServer {
         &self,
         auth_id: &[u8; 16],
     ) -> io::Result<(usize, Option<(&legacy::LegacyCredentials, u64)>)> {
-        let now = SystemTime::now()
+        let now = mahoro_common::ntp::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs();
@@ -152,7 +152,7 @@ mod tests {
     fn rejects_expired_and_reused_ids_for_known_users() {
         let uuid = Uuid::from_bytes([42; 16]);
         let server = VmessServer::new([*uuid.as_bytes()]);
-        let now = SystemTime::now()
+        let now = mahoro_common::ntp::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;

@@ -1125,6 +1125,39 @@ impl Executor {
         current.tunnel.update_geodata().await
     }
 
+    pub(crate) async fn run_ntp(&self, controller: &Controller) {
+        let mut configs = self.live.subscribe();
+        let log = |level: LogLevel, message: String| {
+            if level as u8 >= self.live.borrow().running.raw.log_level as u8 {
+                crate::log_line(level.as_str(), &message);
+            }
+            controller.log(level, message);
+        };
+        loop {
+            let current = configs.borrow_and_update().running.clone();
+            let reloaded = async {
+                while configs.changed().await.is_ok() {
+                    if !Arc::ptr_eq(&configs.borrow_and_update().running.tunnel, &current.tunnel) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let active = if let Some(service) = crate::ntp::Service::new(&current, &log) {
+                tokio::select! {
+                    biased;
+                    active = reloaded => active,
+                    () = service.run() => false,
+                }
+            } else {
+                reloaded.await
+            };
+            if !active {
+                break;
+            }
+        }
+    }
+
     pub(crate) async fn run_geo_updater(&self, controller: &Controller) {
         let interval = self.current().raw.geo_update_interval;
         if interval <= 0 {

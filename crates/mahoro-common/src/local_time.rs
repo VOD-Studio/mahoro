@@ -1,11 +1,11 @@
 //! On Android, use the fixed offset Bionic reports at application startup.
 
-use chrono::{DateTime, SecondsFormat, TimeZone};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 
 #[cfg(not(target_os = "android"))]
 use chrono::Local;
 #[cfg(target_os = "android")]
-use chrono::{TimeDelta, Utc};
+use chrono::TimeDelta;
 
 /// Capture the Android process's local offset before starting work.
 pub fn initialize() {
@@ -43,6 +43,25 @@ pub fn clock_now() -> String {
     #[cfg(not(target_os = "android"))]
     let now = Local::now();
     now.format("%H:%M:%S").to_string()
+}
+
+pub fn system_time_log(time: DateTime<Utc>) -> String {
+    #[cfg(target_os = "android")]
+    {
+        let offset = android_offset();
+        let local = time + TimeDelta::seconds(i64::from(offset));
+        let (sign, hours, minutes) = offset_minutes(offset);
+        format!(
+            "{} {sign}{hours:02}{minutes:02}",
+            local.format("%Y-%m-%d %H:%M:%S")
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        time.with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S %z")
+            .to_string()
+    }
 }
 
 pub fn wire_timestamp<Tz: TimeZone>(time: &DateTime<Tz>) -> Result<String, &'static str> {
@@ -126,10 +145,16 @@ fn android_rfc3339(time: DateTime<Utc>, offset: i32, fraction: Fraction) -> Stri
         result.push('Z');
     } else {
         // The local clock includes offset seconds. RFC 3339 prints whole minutes.
-        let minutes = offset / 60;
-        let sign = if minutes < 0 { '-' } else { '+' };
-        let minutes = minutes.unsigned_abs();
-        let _ = write!(result, "{sign}{:02}:{:02}", minutes / 60, minutes % 60);
+        let (sign, hours, minutes) = offset_minutes(offset);
+        let _ = write!(result, "{sign}{hours:02}:{minutes:02}");
     }
     result
+}
+
+#[cfg(target_os = "android")]
+fn offset_minutes(offset: i32) -> (char, u32, u32) {
+    let minutes = offset / 60;
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    (sign, minutes / 60, minutes % 60)
 }

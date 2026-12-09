@@ -156,7 +156,10 @@ impl TlsClient {
         tls12_only: bool,
         provider: Arc<CryptoProvider>,
     ) -> Result<ClientConfig, TlsClientError> {
-        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
+        let builder = ClientConfig::builder_with_details(
+            Arc::clone(&provider),
+            Arc::new(crate::time::NtpTime),
+        );
         let builder = match &opts.ech {
             Some(_) if tls12_only => {
                 return Err(CaError::Tls("ECH requires TLS 1.3".to_owned()).into());

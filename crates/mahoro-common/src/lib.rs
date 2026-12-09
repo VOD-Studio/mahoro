@@ -5,6 +5,7 @@ pub mod constant;
 pub mod local_time;
 pub mod metadata;
 pub mod murmur3;
+pub mod ntp;
 pub mod safe_path;
 pub mod structure;
 pub mod trojan_ss;

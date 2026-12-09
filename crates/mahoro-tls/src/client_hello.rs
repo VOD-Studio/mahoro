@@ -130,7 +130,8 @@ pub(crate) fn shaped_client_config_with_ech(
     ech: Option<&EchSource>,
     mut legacy_tls: Option<LegacyClientConfig>,
 ) -> Result<ClientConfig, TlsClientError> {
-    let builder = ClientConfig::builder_with_provider(provider.clone());
+    let builder =
+        ClientConfig::builder_with_details(provider.clone(), Arc::new(crate::time::NtpTime));
     let builder = match ech {
         Some(EchSource::Config(bytes)) => {
             let mode = EchConfig::new(

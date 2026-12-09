@@ -338,7 +338,7 @@ fn server_config(
 ) -> Result<Arc<ServerConfig>, CaError> {
     let provider = default_crypto_provider();
     let verifier = mode.verifier(client_ca_pem, provider.clone())?;
-    let mut cfg = ServerConfig::builder_with_provider(provider)
+    let mut cfg = ServerConfig::builder_with_details(provider, Arc::new(crate::time::NtpTime))
         .with_safe_default_protocol_versions()
         .map_err(|e| CaError::Tls(e.to_string()))?
         .with_client_cert_verifier(verifier)

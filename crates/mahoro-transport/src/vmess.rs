@@ -11,7 +11,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, KeyIvInit};
@@ -838,7 +838,7 @@ impl<IO> VmessStream<IO> {
         hdr.extend_from_slice(&checksum.to_be_bytes());
 
         let cmd_key = command_key(uuid);
-        let now_secs = SystemTime::now()
+        let now_secs = mahoro_common::ntp::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);

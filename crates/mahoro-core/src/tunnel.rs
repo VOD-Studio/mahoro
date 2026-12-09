@@ -952,6 +952,37 @@ impl Tunnel {
             .with_proxy_dialer(self.proxy_dialer.clone())
     }
 
+    /// Dials a daemon-owned UDP service, optionally through a tracked named outbound.
+    pub async fn dial_service_udp(
+        &self,
+        name: &str,
+        mut metadata: Metadata,
+    ) -> io::Result<(Box<dyn DatagramSocket>, SocketAddr)> {
+        let context = self.dial_context();
+        if name.is_empty() {
+            DnsRoute::resolve_destination(&mut metadata, &context.resolver).await?;
+            let dial = DirectAdapter::new()
+                .dial_datagram(&metadata, &context)
+                .await?;
+            return Ok((dial.socket, dial.destination));
+        }
+        let proxy = self.get_proxy(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("proxyName[{name}] not found"),
+            )
+        })?;
+        if !proxy.support_udp() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("proxy adapter [{name}] UDP is not supported"),
+            ));
+        }
+        let dial = proxy.dial_datagram(&metadata, &context).await?;
+        let target = dial.destination;
+        Ok((self.proxy_dialer.track_datagram(dial, metadata), target))
+    }
+
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
     pub async fn match_proxy(&self, metadata: &mut Metadata) -> MatchOutcome {
         Self::apply_dns_mapping(&self.resolver, metadata);

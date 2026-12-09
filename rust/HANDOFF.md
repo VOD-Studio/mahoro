@@ -1,6 +1,11 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **61 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **63 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## NTP 时间同步
+
+- 支持 `ntp:` 即时查询、分钟级轮询、三次重试、命名出站和配置重载。停用服务或替换配置会清除旧偏移。TLS 证书验证、VMess、Shadowsocks 2022 和 Simple Obfs 出站使用同步后的协议时间。系统校时由 `write-to-system` 开启，写入失败后本轮服务继续更新进程内偏移。[NTPv4 时间戳](https://www.rfc-editor.org/rfc/rfc5905#section-8)
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 IPv4、IPv6、主机名、命名出站跟踪、60 秒轮询及 TLS 和 Simple Obfs 时间差分。另在回环 SOCKS5 转发中观察到固定版 Mihomo 和 Mahoro 的三次尝试均以同步失败结束。Linux 系统校时覆盖权限拒绝，并通过模拟系统调用验证成功分支的参数和日志。Android x86_64、ARM64 与 Windows GNU 通过严格 Clippy。[NTP 实机对照](app-cases/ntp-parity.py)
 
 ## DNS 监听
 
