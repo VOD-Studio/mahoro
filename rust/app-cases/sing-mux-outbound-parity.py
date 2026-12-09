@@ -2,6 +2,7 @@
 """Compare outbound sing-mux pooling, framing and tracking against live mihomo."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -81,6 +82,12 @@ def verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_siz
             large = bytes(range(256)) * 389
             streams[0].sendall(large)
             assert read(streams[0], len(large)) == large
+        elif protocol == "yamux":
+            large = bytes(range(256)) * 4096
+            with ThreadPoolExecutor(max_workers=1) as upload:
+                sent = upload.submit(streams[0].sendall, large)
+                assert read(streams[0], len(large)) == large
+                sent.result()
 
         transport_flows = [row for row in flows(client_ctl) if row["metadata"]["host"] == "sp.mux.sing-box.arpa"]
         if statistic:
@@ -156,7 +163,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--protocol", choices=("h2mux", "smux"), default="h2mux")
+    parser.add_argument("--protocol", choices=("h2mux", "smux", "yamux"), default="h2mux")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:

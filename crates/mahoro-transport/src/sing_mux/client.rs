@@ -15,12 +15,13 @@ use tokio::time::timeout;
 use crate::h2stream::Http2Stream;
 use crate::h2stream::pool::H2Pool;
 use crate::packet_stream::{PacketMode, PacketReader};
-use crate::smux::ClientSession;
+use crate::smux::ClientSession as SmuxSession;
 use crate::socks5::SocksAddr;
 use crate::stream_limits::StreamLimits;
 
 use super::padding::PaddingStream;
-use super::{H2MUX_ID, MuxStream, Protocol, SMUX_ID};
+use super::yamux_client::ClientSession as YamuxSession;
+use super::{H2MUX_ID, MuxStream, Protocol, SMUX_ID, YAMUX_ID};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -32,7 +33,8 @@ pub struct MuxClient {
 
 enum SessionPool {
     H2(H2Pool),
-    Smux(SmuxPool),
+    Smux(StreamPool<SmuxSession>),
+    Yamux(StreamPool<YamuxSession>),
 }
 
 type BoxedMux = Box<dyn MuxStream>;
@@ -45,7 +47,7 @@ impl MuxClient {
         min_streams: i64,
         max_streams: i64,
         padding: bool,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let limits = StreamLimits {
             max_connections,
             min_streams,
@@ -57,13 +59,10 @@ impl MuxClient {
                 builder.max_frame_size(32 * 1024);
                 SessionPool::H2(H2Pool::new(limits, Duration::from_secs(30), builder, true))
             }
-            Protocol::Smux => SessionPool::Smux(SmuxPool {
-                limits,
-                sessions: Mutex::default(),
-            }),
-            Protocol::Yamux => return Err("sing-mux protocol yamux is unavailable".to_owned()),
+            Protocol::Smux => SessionPool::Smux(StreamPool::new(limits)),
+            Protocol::Yamux => SessionPool::Yamux(StreamPool::new(limits)),
         };
-        Ok(Self { pool, padding })
+        Self { pool, padding }
     }
 
     async fn dial_session<IO, Connect>(
@@ -119,13 +118,26 @@ impl MuxClient {
                     peer,
                 ))
             }
-            SessionPool::Smux(pool) => {
-                let dial = || self.dial_session(SMUX_ID, &dial);
-                match pool.open(&dial).await {
-                    Ok(stream) => Ok(stream),
-                    Err(_) => pool.open(&dial).await,
-                }
-            }
+            SessionPool::Smux(pool) => self.open_from(pool, dial).await,
+            SessionPool::Yamux(pool) => self.open_from(pool, dial).await,
+        }
+    }
+
+    async fn open_from<S, IO, Dial, Connect>(
+        &self,
+        pool: &StreamPool<S>,
+        dial: Dial,
+    ) -> io::Result<(BoxedMux, Option<IpAddr>)>
+    where
+        S: StreamSession,
+        IO: MuxStream + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let dial = || self.dial_session(S::PROTOCOL, &dial);
+        match pool.open(&dial).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => pool.open(&dial).await,
         }
     }
 
@@ -160,41 +172,125 @@ impl MuxClient {
     }
 }
 
-struct SmuxPool {
+struct StreamPool<S> {
     limits: StreamLimits,
-    sessions: Mutex<Vec<SmuxCarrier>>,
+    sessions: Mutex<Vec<Carrier<S>>>,
 }
 
-struct SmuxCarrier {
-    session: Arc<ClientSession>,
+struct Carrier<S> {
+    session: Arc<S>,
     peer: Option<IpAddr>,
 }
 
-impl SmuxPool {
+trait StreamSession: Sized + Send + Sync + 'static {
+    const PROTOCOL: u8;
+
+    fn start(io: BoxedMux) -> Arc<Self>;
+    fn is_closed(&self) -> bool;
+    fn has_capacity(&self, _active: usize) -> bool {
+        true
+    }
+    fn active_streams(&self) -> usize;
+    fn reserve(
+        self: &Arc<Self>,
+    ) -> io::Result<impl Future<Output = io::Result<BoxedMux>> + Send + 'static>;
+}
+
+impl StreamSession for SmuxSession {
+    const PROTOCOL: u8 = SMUX_ID;
+
+    fn start(io: BoxedMux) -> Arc<Self> {
+        Self::start(io)
+    }
+
+    fn is_closed(&self) -> bool {
+        !self.accepts_new_streams()
+    }
+
+    fn active_streams(&self) -> usize {
+        self.active_streams()
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+    ) -> io::Result<impl Future<Output = io::Result<BoxedMux>> + Send + 'static> {
+        let stream = self.reserve()?;
+        Ok(async move { Ok(Box::new(stream.open().await?) as BoxedMux) })
+    }
+}
+
+impl StreamSession for YamuxSession {
+    const PROTOCOL: u8 = YAMUX_ID;
+
+    fn start(io: BoxedMux) -> Arc<Self> {
+        Self::start(io)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.is_closed()
+    }
+
+    fn has_capacity(&self, active: usize) -> bool {
+        self.has_capacity(active)
+    }
+
+    fn active_streams(&self) -> usize {
+        self.active_streams()
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+    ) -> io::Result<impl Future<Output = io::Result<BoxedMux>> + Send + 'static> {
+        let stream = self.reserve();
+        Ok(async move { Ok(Box::new(stream.open(TCP_TIMEOUT).await?) as BoxedMux) })
+    }
+}
+
+impl<S: StreamSession> StreamPool<S> {
+    fn new(limits: StreamLimits) -> Self {
+        Self {
+            limits,
+            sessions: Mutex::default(),
+        }
+    }
+
     async fn open<Dial, Connect>(&self, dial: &Dial) -> io::Result<(BoxedMux, Option<IpAddr>)>
     where
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(BoxedMux, Option<IpAddr>)>>,
     {
-        let (stream, peer) = {
+        let (opening, peer) = {
             let mut sessions = self.sessions.lock().await;
-            sessions.retain(|carrier| carrier.session.accepts_new_streams());
+            sessions.retain(|carrier| !carrier.session.is_closed());
             let existing = sessions
                 .iter()
-                .map(|carrier| (carrier.session.active_streams(), carrier))
+                .filter_map(|carrier| {
+                    let active = carrier.session.active_streams();
+                    carrier
+                        .session
+                        .has_capacity(active)
+                        .then_some((active, carrier))
+                })
                 .min_by_key(|&(active, _)| active)
                 .filter(|&(active, _)| self.limits.reuse(active, sessions.len()));
             if let Some((_, carrier)) = existing {
                 (carrier.session.reserve()?, carrier.peer)
             } else {
+                if self.limits.max_connections > 0
+                    && sessions.len() as i64 >= self.limits.max_connections
+                {
+                    return Err(io::Error::other(
+                        "all sing-mux sessions are at stream capacity",
+                    ));
+                }
                 let (io, peer) = dial().await?;
-                let session = ClientSession::start(io);
-                let stream = session.reserve()?;
-                sessions.push(SmuxCarrier { session, peer });
-                (stream, peer)
+                let session = S::start(io);
+                let opening = session.reserve()?;
+                sessions.push(Carrier { session, peer });
+                (opening, peer)
             }
         };
-        Ok((Box::new(stream.open().await?), peer))
+        Ok((opening.await?, peer))
     }
 }
 

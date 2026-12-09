@@ -93,7 +93,7 @@ impl SingMuxAdapter {
             .unwrap_or_default();
         Ok(Arc::new(Self {
             adapter,
-            client: MuxClient::new(protocol, max_connections, min_streams, max_streams, padding)?,
+            client: MuxClient::new(protocol, max_connections, min_streams, max_streams, padding),
             only_tcp,
             statistic,
             ip_preference: DirectIpPreference::from_config(&ip_version),

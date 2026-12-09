@@ -3,6 +3,7 @@
 mod brutal;
 mod client;
 mod padding;
+mod yamux_client;
 mod yamux_keepalive;
 
 use std::future::{Future, poll_fn};
@@ -32,6 +33,7 @@ pub const DESTINATION_PORT: u16 = 444;
 pub const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 const H2MUX_ID: u8 = 2;
 const SMUX_ID: u8 = 0;
+const YAMUX_ID: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -119,7 +121,7 @@ where
             })
             .await
         }
-        1 => {
+        YAMUX_ID => {
             serve_yamux(io, |stream| {
                 handle(
                     stream,

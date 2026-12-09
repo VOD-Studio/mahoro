@@ -64,7 +64,8 @@
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
-- 出站 `smux.protocol: smux` 复用 Rust 的 SMUX v1 帧处理。实机对照 **35/35** 覆盖 Shadowsocks、Trojan 和 inline provider、同一会话内的 TCP/UDP、填充、流数限制、跨帧大包传输及底层连接断开后的重连。本地关闭写端会结束该子流，其余子流继续传输。线协议测试核对奇数流 ID、两端 FIN 及缓冲数据的读取。Front Door 回退日志为空。出站 YAMux 和 TCP Brutal 仍待迁移。[出站 SMUX 实机对照](app-cases/sing-mux-outbound-parity.py) · [参考 SMUX 实现](https://github.com/MetaCubeX/smux/tree/d0c8756d3141)
+- 出站 `smux.protocol: smux` 复用 Rust 的 SMUX v1 帧处理。实机对照 **35/35** 覆盖 Shadowsocks、Trojan 和 inline provider、同一会话内的 TCP/UDP、填充、流数限制、跨帧大包传输及底层连接断开后的重连。本地关闭写端会结束该子流，其余子流继续传输。线协议测试核对奇数流 ID、两端 FIN 及缓冲数据的读取。Front Door 回退日志为空。[出站 SMUX 实机对照](app-cases/sing-mux-outbound-parity.py) · [参考 SMUX 实现](https://github.com/MetaCubeX/smux/tree/d0c8756d3141)
+- 出站 `smux.protocol: yamux` 支持 TCP 半关闭、UDP、填充、连接池及统计。独立 Mahoro 和 Front Door 与参考 mihomo 的互通矩阵 **35/35**，覆盖 1 MiB 双向传输及关闭底层连接后的重连。独立协议端实测初始探测、应答对端 PING、约 30 秒空闲探测、忽略错误应答、约 10 秒超时和恢复连接，三种客户端均通过。单元测试同时打开 **513** 个子流。客户端沿用 Rust yamux 每连接 **1 GiB** 总接收窗口预算，本地单个载体的子流容量为 **4096**。Front Door 回退日志为空。出站 TCP Brutal 待迁移。[出站 YAMux 实机对照](app-cases/sing-mux-outbound-parity.py) · [出站空闲探测对照](app-cases/yamux-outbound-keepalive-parity.py) · [参考 YAMux 实现](https://github.com/MetaCubeX/yamux/tree/dd5f17c0be49)
 - [VMess 和 VLESS HTTP/1.1 实机对照](app-cases/proxy-http1-parity.py) **11/11**。明文和 TLS 均验证实际 TCP、UDP 与首包的 HTTP 封装。覆盖默认 GET、`http-opts` 自定义方法、路径转义、Host 列表与国际化域名、请求头和 `dialer-proxy`，以及分片响应头和无效配置。读取响应头后原样转发后续字节。
 - [WebSocket 出站早期数据实机对照](app-cases/proxy-ws-early-data-parity.py) **13/13**。VMess、VLESS 和 Trojan 验证路径后缀、自定义请求头、旧版 `ed` 查询参数、关闭早期数据及无效配置。明文、TLS 和 HTTPUpgrade 均通过实际 TCP、UDP 转发验证，剩余首包字节在同一连接继续发送。无效配置由原生 CLI 拒绝，Front Door 的 `-t` 使用 Go 输出兼容诊断。
 - 同一脚本的 HTTPUpgrade 快速开启实机对照 **11/11**。中继收到请求头外的代理字节后才返回 `101`，覆盖 VMess、VLESS、Trojan 及来自 `ed` 订阅链接的 VLESS 节点。已验证快速开启可与早期数据共用，状态码或升级响应头错误时读取失败。
@@ -254,7 +255,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**120/120**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**121/121**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 配置加载按参考 mihomo 处理 IPv6 FakeIP 地址池和 TUN 的 `inet6-address`。全局 `ipv6` 开启时，非回环的 IPv6 单播地址（含 ULA）或有效的 `SKIP_SYSTEM_IPV6_CHECK` 可保留这两项。只有 IPv6 回环及链路本地地址时，FakeIP 的 AAAA 返回空应答，常规 AAAA 解析仍可用，控制面省略空的 TUN 地址字段。启动、PATCH 后状态、重载和无效地址池验证实机 **24/24**，Front Door 无回退。仅有回环地址的隔离环境中，独立 Mahoro 和 Front Door 的控制面对照各通过 **78/78**。[IPv6 配置实机对照](app-cases/ipv6-config-parity.py) · [Go 单播地址定义](https://pkg.go.dev/net/netip#Addr.IsGlobalUnicast)
@@ -339,6 +340,8 @@ python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sing-mux-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sing-mux-outbound-parity.py --protocol smux --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/sing-mux-outbound-parity.py --protocol yamux --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/yamux-outbound-keepalive-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http1-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/snell-tcp-parity.py --front-door rust/app/target/debug/mihomo
