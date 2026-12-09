@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes, BytesMut};
+use mahoro_crypto::legacy_digest::DigestKind;
 use rand::RngExt;
 use rand::seq::IndexedRandom;
 use subtle::ConstantTimeEq;
@@ -14,9 +15,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::shadowsocks::shadowstream::LegacyCipher;
 
-use super::aes::DigestKind;
 use super::exchange::{self, Reply, ReplyStream, send_all};
-use super::{append_random, master_key, timestamp};
+use super::tools::append_random;
+use super::{master_key, timestamp};
 
 pub const OVERHEAD: u16 = 5;
 const HEADER_LEN: usize = OVERHEAD as usize;

@@ -1,0 +1,15 @@
+{
+  "unit": "transport/ssr/tools/",
+  "files": 3,
+  "fingerprint": "ed92a61e269201fa",
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false
+  },
+  "cases": 241,
+  "cases_hash": "6196517ac437d505",
+  "generated": 849,
+  "dropped": 0,
+  "inapplicable": 608
+}

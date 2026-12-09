@@ -1,0 +1,118 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../../../reference/mihomo",
+  "unit": "transport/ssr/tools/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "ssr-tools-rs",
+  "exports": [
+    {
+      "name": "HmacMD5",
+      "file": "transport/ssr/tools/crypto.go",
+      "line": 11,
+      "params": [
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "data",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte)",
+      "prototype": "func HmacMD5(key, data []byte) []byte"
+    },
+    {
+      "name": "HmacSHA1",
+      "file": "transport/ssr/tools/crypto.go",
+      "line": 17,
+      "params": [
+        {
+          "name": "key",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        },
+        {
+          "name": "data",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte)",
+      "prototype": "func HmacSHA1(key, data []byte) []byte"
+    },
+    {
+      "name": "MD5Sum",
+      "file": "transport/ssr/tools/crypto.go",
+      "line": 23,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte)",
+      "prototype": "func MD5Sum(b []byte) []byte"
+    },
+    {
+      "name": "SHA1Sum",
+      "file": "transport/ssr/tools/crypto.go",
+      "line": 29,
+      "params": [
+        {
+          "name": "b",
+          "ts_type": "int[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]byte"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte)",
+      "prototype": "func SHA1Sum(b []byte) []byte"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "AppendRandBytes",
+      "file": "transport/ssr/tools/bufPool.go",
+      "line": 9,
+      "reason": "takes or returns a pointer (`*bytes.Buffer`)"
+    }
+  ],
+  "end_state": "scaffold"
+}

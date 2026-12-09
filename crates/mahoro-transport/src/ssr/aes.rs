@@ -1,48 +1,13 @@
 use aes::Aes128;
-use aes::cipher::BlockCipherEncrypt;
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use hmac::{Hmac, KeyInit, Mac};
-use md5::{Digest, Md5};
+use mahoro_crypto::legacy_digest::DigestKind;
 use rand::RngExt;
-use sha1::Sha1;
 
 use crate::shadowsocks::evp_bytes_to_key_md5;
 
-#[derive(Clone, Copy)]
-pub(super) enum DigestKind {
-    Md5,
-    Sha1,
-}
-
-impl DigestKind {
-    fn salt(self) -> &'static str {
-        match self {
-            Self::Md5 => "auth_aes128_md5",
-            Self::Sha1 => "auth_aes128_sha1",
-        }
-    }
-
-    pub(super) fn tag<const N: usize>(self, key: &[u8], data: &[u8]) -> [u8; N] {
-        const MAX_TAG: usize = 16;
-        debug_assert!(N <= MAX_TAG);
-        let mut tag = [0; N];
-        // INFALLIBLE: HMAC accepts any key length.
-        match self {
-            Self::Md5 => {
-                let mut mac = Hmac::<Md5>::new_from_slice(key).expect("valid HMAC key");
-                mac.update(data);
-                tag.copy_from_slice(&mac.finalize().into_bytes()[..N]);
-            }
-            Self::Sha1 => {
-                let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("valid HMAC key");
-                mac.update(data);
-                tag.copy_from_slice(&mac.finalize().into_bytes()[..N]);
-            }
-        }
-        tag
-    }
-}
+use super::tools::append_random;
 
 pub(super) struct AuthAes128 {
     pub(super) digest: DigestKind,
@@ -55,16 +20,14 @@ pub(super) struct AuthAes128 {
 impl AuthAes128 {
     pub(super) fn new(digest: DigestKind, key: &[u8], param: &[u8], obfs_overhead: u16) -> Self {
         let (user_id, user_key) = match super::user_param(param) {
-            Some((id, secret)) => {
-                let key = match digest {
-                    DigestKind::Md5 => Md5::digest(secret).to_vec(),
-                    DigestKind::Sha1 => Sha1::digest(secret).to_vec(),
-                };
-                (id, key)
-            }
+            Some((id, secret)) => (id, digest.sum(secret)),
             None => (rand::random(), key.to_vec()),
         };
-        let metadata_cipher = metadata_cipher(&user_key, digest.salt());
+        let salt = match digest {
+            DigestKind::Md5 => "auth_aes128_md5",
+            DigestKind::Sha1 => "auth_aes128_sha1",
+        };
+        let metadata_cipher = metadata_cipher(&user_key, salt);
         Self {
             digest,
             user_id,
@@ -93,7 +56,7 @@ impl AuthAes128 {
         frame.extend_from_slice(&self.user_id);
         frame.extend_from_slice(&metadata);
         frame.extend_from_slice(&self.digest.tag::<4>(iv_and_key, &frame[7..]));
-        super::append_random(&mut frame, pad);
+        append_random(&mut frame, pad);
         frame.extend_from_slice(target);
         frame.extend_from_slice(&self.digest.tag::<4>(&self.user_key, &frame));
         frame

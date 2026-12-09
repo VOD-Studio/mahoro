@@ -44,6 +44,7 @@ hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 idna = "1"
 mahoro-common.workspace = true
+mahoro-crypto.workspace = true
 mahoro-net.workspace = true
 mahoro-tls.workspace = true
 md-5 = "0.11"

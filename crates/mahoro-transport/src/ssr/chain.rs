@@ -6,13 +6,14 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit, StreamCipher};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Bytes, BytesMut};
+use mahoro_crypto::legacy_digest::DigestKind;
 use rc4::Rc4;
 use subtle::ConstantTimeEq;
 
 use crate::shadowsocks::evp_bytes_to_key_md5;
 
-use super::aes::{DigestKind, metadata_cipher};
-use super::append_random;
+use super::aes::metadata_cipher;
+use super::tools::{XorShift128Plus, append_random};
 
 pub(super) const MAX_PAYLOAD: usize = 2800;
 const FRAME_LIMIT: usize = 4096;
@@ -209,9 +210,8 @@ enum Padding {
 
 impl Padding {
     fn from_key(key: &[u8]) -> Self {
-        let mut seed = [0; 16];
-        let length = key.len().min(seed.len());
-        seed[..length].copy_from_slice(&key[..length]);
+        // INFALLIBLE: the SSR master key is at least 16 bytes for every carrier.
+        let seed = key.first_chunk().expect("16-byte SSR key prefix");
         let mut random = XorShift128Plus::from_seed(seed);
         Self::B([(8, 4), (16, 8)].map(|(range, minimum)| {
             let length = random.next() % range + minimum;
@@ -227,12 +227,7 @@ impl Padding {
         if length > 1440 || (length == 1440 && matches!(self, Self::B(_))) {
             return (0, 0);
         }
-        let mut seed = *hash;
-        seed[..2].copy_from_slice(&(length as u16).to_le_bytes());
-        let mut random = XorShift128Plus::from_seed(seed);
-        for _ in 0..4 {
-            random.next();
-        }
+        let mut random = XorShift128Plus::for_payload(hash, length as u16);
         let padding = self.length(length, overhead, &mut random);
         let offset = if length == 0 || padding == 0 {
             0
@@ -266,28 +261,8 @@ impl Padding {
     }
 }
 
-struct XorShift128Plus([u64; 2]);
-
-impl XorShift128Plus {
-    fn from_seed(seed: [u8; 16]) -> Self {
-        let (left, right) = seed.split_at(8);
-        Self([
-            u64::from_le_bytes(left.try_into().expect("eight-byte seed half")),
-            u64::from_le_bytes(right.try_into().expect("eight-byte seed half")),
-        ])
-    }
-
-    fn next(&mut self) -> u64 {
-        let [mut left, right] = self.0;
-        left ^= left << 23;
-        left ^= right ^ (left >> 17) ^ (right >> 26);
-        self.0 = [right, left];
-        left.wrapping_add(right)
-    }
-}
-
 fn datagram_padding(hash: &[u8; 16]) -> usize {
-    (XorShift128Plus::from_seed(*hash).next() % 127) as usize
+    (XorShift128Plus::from_seed(hash).next() % 127) as usize
 }
 
 fn new_cipher(key: &[u8]) -> Rc4 {

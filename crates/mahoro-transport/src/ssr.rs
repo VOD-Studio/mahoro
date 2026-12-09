@@ -6,6 +6,7 @@ mod exchange;
 pub mod http_obfs;
 pub mod random_head;
 pub mod tls_ticket;
+mod tools;
 
 use std::fmt;
 use std::io;
@@ -16,6 +17,7 @@ use std::time::UNIX_EPOCH;
 
 use adler2::adler32_slice;
 use bytes::{Buf, Bytes, BytesMut};
+use mahoro_crypto::legacy_digest::DigestKind;
 use rand::RngExt;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -24,8 +26,9 @@ use crate::shadowsocks::evp_bytes_to_key_md5;
 use crate::shadowsocks::shadowstream::{LegacyCipher, LegacyStream};
 use crate::socks5::SocksAddr;
 
-use self::aes::{AuthAes128, DigestKind};
+use self::aes::AuthAes128;
 use self::chain::AuthChain;
+use self::tools::append_random;
 
 const MAX_PAYLOAD: usize = 8100;
 const FRAME_LIMIT: usize = 8192;
@@ -250,12 +253,6 @@ fn timestamp() -> u32 {
         Ok(duration) => duration.as_secs() as u32,
         Err(error) => 0u32.wrapping_sub(error.duration().as_secs() as u32),
     }
-}
-
-fn append_random(out: &mut Vec<u8>, count: usize) {
-    let start = out.len();
-    out.resize(start + count, 0);
-    rand::rng().fill(&mut out[start..]);
 }
 
 fn user_param(param: &[u8]) -> Option<([u8; 4], &[u8])> {
