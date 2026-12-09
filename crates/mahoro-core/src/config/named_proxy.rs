@@ -459,7 +459,6 @@ impl NamedProxyConfig {
                 });
             NamedProxyProtocol::Vmess {
                 extra_transport: !websocket_path.is_empty()
-                    || !grpc_service_name.is_empty()
                     || extra_options
                     || tls_proxy_needs_extra_transport(
                         &fields,

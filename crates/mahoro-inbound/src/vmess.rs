@@ -9,6 +9,7 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::config::NamedVmessUser;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::UDP_QUEUE_CAPACITY;
+use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::packetaddr::MAGIC_ADDRESS;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
@@ -17,6 +18,7 @@ use mahoro_transport::vmess::{
 };
 use tokio::sync::mpsc;
 
+use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, relay_sing_tcp, relay_vmess_mux, route_datagrams};
 use crate::{ProxyConnection, ProxyRoute};
@@ -52,6 +54,33 @@ impl VmessService {
             auth: VmessServer::with_alter_ids(uuids),
             mux,
         }
+    }
+
+    pub async fn handle_grpc(
+        self: &Arc<Self>,
+        stream: impl MuxStream,
+        mut connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        service: &str,
+    ) -> io::Result<()> {
+        let name: Arc<str> = Arc::from(route.name);
+        let rule: Arc<str> = Arc::from(route.rule);
+        let proxy: Arc<str> = Arc::from(route.proxy);
+        connection.brutal = Carrier::grpc();
+        serve_grpc(stream, service, move |stream| {
+            let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
+            let (listener, tunnel, connection) = (self.clone(), tunnel.clone(), connection.clone());
+            async move {
+                let route = ProxyRoute {
+                    name: &name,
+                    rule: &rule,
+                    proxy: &proxy,
+                };
+                let _ = listener.handle_tcp(stream, connection, route, tunnel).await;
+            }
+        })
+        .await
     }
 
     pub async fn handle_tcp(
