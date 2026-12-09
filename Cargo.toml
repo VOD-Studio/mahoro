@@ -50,6 +50,7 @@ mahoro-transport = { path = "crates/mahoro-transport" }
 mahoro-outbound = { path = "crates/mahoro-outbound", default-features = false }
 mahoro-tun = { path = "crates/mahoro-tun", default-features = false }
 mahoro-core = { path = "crates/mahoro-core" }
+quinn-jls = { version = "=0.4.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
 [profile.release]
 lto = "thin"
@@ -60,3 +61,4 @@ panic = "abort"
 [patch.crates-io]
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.
 zstd = { path = "crates/mahoro-zstd" }
+quinn-proto-jls = { path = "vendor/quinn-proto-jls" }

@@ -48,6 +48,7 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
+    pub(crate) max_datagram_frame_size: Option<VarInt>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
@@ -305,6 +306,12 @@ impl TransportConfig {
         self
     }
 
+    /// Set the advertised maximum DATAGRAM frame size independently of the receive queue.
+    pub fn max_datagram_frame_size(&mut self, value: VarInt) -> &mut Self {
+        self.max_datagram_frame_size = Some(value);
+        self
+    }
+
     /// Maximum number of outgoing application datagram bytes to buffer
     ///
     /// While datagrams are sent ASAP, it is possible for an application to generate data faster
@@ -403,6 +410,7 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            max_datagram_frame_size: None,
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
             deterministic_packet_numbers: false,
@@ -440,6 +448,7 @@ impl fmt::Debug for TransportConfig {
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
+            max_datagram_frame_size,
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
@@ -476,6 +485,7 @@ impl fmt::Debug for TransportConfig {
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+            .field("max_datagram_frame_size", max_datagram_frame_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);

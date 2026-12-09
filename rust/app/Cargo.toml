@@ -26,3 +26,4 @@ mahoro-rules = { path = "../../crates/mahoro-rules" }
 
 [patch.crates-io]
 zstd = { path = "../../crates/mahoro-zstd" }
+quinn-proto-jls = { path = "../../vendor/quinn-proto-jls" }

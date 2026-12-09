@@ -13,6 +13,7 @@ mod replay;
 pub mod response_prefix;
 pub mod restls;
 pub mod shadow_tls;
+pub mod shadowquic;
 pub mod shadowsocks;
 pub mod simple_obfs;
 pub mod sing_mux;

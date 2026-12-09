@@ -46,6 +46,7 @@ mahoro-net.workspace = true
 mahoro-tls.workspace = true
 md-5 = "0.11"
 percent-encoding = "2"
+quinn-jls.workspace = true
 rand = "0.10"
 rc4 = { version = "0.2", features = ["zeroize"] }
 sha1 = "0.11"

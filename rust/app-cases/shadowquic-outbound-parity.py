@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Exercise ShadowQUIC outbounds against a pinned mihomo listener on loopback."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import json
+from pathlib import Path
+import runpy
+import socket
+import socketserver
+import tempfile
+
+
+CASES = Path(__file__).resolve().parent
+carrier = runpy.run_path(str(CASES / "shadowquic-carrier-parity.py"))
+daemon, serving, free_ports, socks = (carrier[name] for name in ("daemon", "serving", "free_ports", "socks"))
+LOOPBACK, USER, PASSWORD = (carrier[name] for name in ("LOOPBACK", "USER", "PASSWORD"))
+request, snapshot = socks["request"], socks["snapshot"]
+
+
+@contextmanager
+def tunnel(port, target):
+    with socket.create_connection((LOOPBACK, port), timeout=5) as client:
+        client.sendall(b"\x05\x01\x00")
+        assert socks["read"](client, 2) == b"\x05\x00"
+        client.sendall(b"\x05\x01\x00" + target)
+        assert socks["read"](client, 10).startswith(b"\x05\x00")
+        yield client
+
+
+def exchange_tcp(stream, payload):
+    stream.sendall(payload)
+    assert socks["read"](stream, len(payload)) == payload
+
+
+def verify(original, binaries, tcp, udp, alternate):
+    for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
+        for over_stream in (False, True):
+            server_ctl, server_mixed, inbound = free_ports(3)
+            alpn = ["shadowquic-test"] if over_stream else ["h3"]
+            relay = {
+                "mixed-port": server_mixed, "mode": "rule", "log-level": "warning",
+                "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"],
+                "listeners": [{"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                               "quic-versions": [version], "alpn": alpn, "max-datagram-frame-size": 1350,
+                               "users": [{"username": USER, "password": PASSWORD}],
+                               "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}],
+            }
+            with daemon(original, json.dumps(relay), server_ctl, server_mixed):
+                for binary in binaries:
+                    ctl, mixed = free_ports(2)
+                    proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": inbound,
+                             "username": USER, "password": PASSWORD, "sni": "localhost",
+                             "udp-over-stream": over_stream, "keep-alive-interval": 150,
+                             "max-datagram-frame-size": 1350, "max-open-streams": 16,
+                             "recv-window-conn": 524288, "recv-window": 1048576,
+                             "congestion-controller": "new_reno" if over_stream else "cubic"}
+                    if version == "v2" or over_stream:
+                        proxy.update({"quic-versions": [version_label, version], "alpn": alpn})
+                    config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+                              "proxies": [proxy], "rules": ["MATCH,Peer"]}
+                    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory:
+                        log = Path(directory, "fallback.log")
+                        with (daemon(binary, json.dumps(config), ctl, mixed,
+                                     env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}),
+                              ExitStack() as flows):
+                            status, _, info = request(ctl, "GET", "/proxies/Peer")
+                            assert status == 200 and info["type"] == "ShadowQuic" and info["udp"], info
+                            first = flows.enter_context(tunnel(mixed, socks["target"]("localhost", tcp)))
+                            exchange_tcp(first, b"first CONNECT")
+                            second = flows.enter_context(tunnel(mixed, socks["target"](LOOPBACK, tcp)))
+                            exchange_tcp(second, b"second CONNECT")
+                            tcp_rows = [row["metadata"] for row in snapshot(server_ctl)["connections"] or []
+                                        if row["metadata"]["network"] == "tcp"]
+                            assert len(tcp_rows) == 2, tcp_rows
+                            assert {row["inboundUser"] for row in tcp_rows} == {USER}, tcp_rows
+                            assert len({row["sourcePort"] for row in tcp_rows}) == 1, tcp_rows
+
+                            left = socks["start_client"](flows, seconds=5)
+                            right = socks["start_client"](flows, seconds=5)
+                            target = socks["target"](LOOPBACK, udp)
+                            second_target = socks["target"]("::1", alternate)
+                            payload = b"a" * (4096 if over_stream else 900)
+                            left_port = socks["exchange"](left, mixed, target, payload)
+                            right_port = socks["exchange"](right, mixed, target, b"separate UDP context")
+                            assert left_port != right_port
+                            assert socks["exchange"](left, mixed, second_target, b"IPv6") > 0
+                            assert socks["exchange"](left, mixed, target, b"") == left_port
+                            assert socks["exchange"](right, mixed, target, b"still separate") == right_port
+                            entry = socks["connection"](ctl, left)
+                            assert entry["chains"] == ["Peer"], entry
+                            assert request(ctl, "DELETE", "/connections/" + entry["id"])[0] == 204
+                            socks["connection"](ctl, left, wanted=False)
+                            assert socks["exchange"](right, mixed, target, b"survives closed context") == right_port
+                            exchange_tcp(first, b"TCP survives closed context")
+                            socks["exchange"](left, mixed, target, b"reopened")
+                            assert socks["connection"](ctl, left)["id"] != entry["id"]
+                        assert not log.exists() or not log.read_bytes(), log
+                    print(f"{binary}: {version} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'} passed",
+                          flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="target/debug/mihomo")
+    args = parser.parse_args()
+    original = str(Path(args.original).resolve())
+    binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
+    with ExitStack() as stack:
+        tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(
+            (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))
+        udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
+        alternate = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
+        verify(original, binaries, tcp, udp, alternate)
+
+
+if __name__ == "__main__":
+    main()

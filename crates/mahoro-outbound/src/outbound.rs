@@ -73,6 +73,7 @@ mod anytls;
 mod ech;
 mod mekya;
 mod rematch;
+mod shadowquic;
 mod shadowsocks_plugin;
 mod sing_mux;
 mod snell;
@@ -3551,6 +3552,9 @@ fn parse_base_proxy(
             }
             adapter
         }
+        "shadowquic" => Arc::new(shadowquic::ShadowQuic::from_config(
+            name, server, port, &decoder,
+        )?),
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };
     let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());

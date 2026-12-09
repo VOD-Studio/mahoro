@@ -3,7 +3,7 @@
 mod fingerprinted;
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls_jls::client::Resumption;
 use rustls_jls::jls::{JlsClientConfig, JlsServerConfig, JlsUser};
@@ -16,6 +16,32 @@ use tokio_rustls_jls::{TlsConnector, client};
 
 pub use self::fingerprinted::FingerprintedJlsClient;
 pub use tokio_rustls_jls::server::TlsStream;
+
+/// Trust roots used when a JLS peer presents ordinary TLS instead of authenticating.
+pub fn client_trust_roots(certificates: &[String]) -> rustls::RootCertStore {
+    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    let mut roots = ROOTS
+        .get_or_init(|| {
+            let disabled = |name| {
+                std::env::var(name).is_ok_and(|value| {
+                    matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
+                })
+            };
+            let mut roots = rustls::RootCertStore::empty();
+            if !disabled("DISABLE_SYSTEM_CA") {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            }
+            if !disabled("DISABLE_EMBED_CA") {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
+            roots
+        })
+        .clone();
+    for certificate in certificates {
+        let _ = crate::ca::add_certificates_to_store(&mut roots, certificate.as_bytes());
+    }
+    roots
+}
 
 pub struct JlsClient {
     connector: TlsConnector,

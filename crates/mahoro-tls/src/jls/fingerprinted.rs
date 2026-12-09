@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use rand::RngExt;
 use rustls_jls::jls::JlsUser;
@@ -20,7 +20,6 @@ use rustls_shaped::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::ca::add_certificates_to_store;
 use crate::client::TlsClientOptions;
 use crate::fingerprint::{self, HelloEncoding};
 use crate::shaped_stream::ShapedStream;
@@ -79,7 +78,9 @@ impl FingerprintedJlsClient {
         )
         .map_err(io::Error::other)?;
         let provider = config.crypto_provider().clone();
-        let roots = fallback_roots(custom_trust_certificates);
+        let roots = RootCertStore {
+            roots: super::client_trust_roots(custom_trust_certificates).roots,
+        };
         let fallback = if roots.roots.is_empty() {
             None
         } else {
@@ -130,31 +131,6 @@ impl FingerprintedJlsClient {
             "JLS authentication failed",
         ))
     }
-}
-
-fn fallback_roots(certificates: &[String]) -> RootCertStore {
-    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
-    let mut roots = ROOTS
-        .get_or_init(|| {
-            let disabled = |name| {
-                std::env::var(name).is_ok_and(|value| {
-                    matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
-                })
-            };
-            let mut roots = rustls::RootCertStore::empty();
-            if !disabled("DISABLE_SYSTEM_CA") {
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            }
-            if !disabled("DISABLE_EMBED_CA") {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            }
-            roots
-        })
-        .clone();
-    for certificate in certificates {
-        let _ = add_certificates_to_store(&mut roots, certificate.as_bytes());
-    }
-    RootCertStore { roots: roots.roots }
 }
 
 #[derive(Debug)]
