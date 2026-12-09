@@ -80,14 +80,14 @@ impl LegacyCipher {
     }
 
     #[must_use]
-    pub fn parse(method: &str, password: &str) -> Option<Self> {
+    pub fn parse(method: &str, password: impl AsRef<[u8]>) -> Option<Self> {
         let kind = Kind::parse(method)?;
         let key_len = match kind {
             Kind::AesCtr(AesSize::Aes128) | Kind::AesCfb(AesSize::Aes128) | Kind::Rc4Md5 => 16,
             Kind::AesCtr(AesSize::Aes192) | Kind::AesCfb(AesSize::Aes192) => 24,
             _ => 32,
         };
-        let key = evp_bytes_to_key_md5(password.as_bytes(), key_len);
+        let key = evp_bytes_to_key_md5(password.as_ref(), key_len);
         Some(Self { kind, key })
     }
 

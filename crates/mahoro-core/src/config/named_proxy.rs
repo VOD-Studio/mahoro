@@ -32,7 +32,7 @@ pub struct NamedProxyConfig {
 pub struct NamedShadowsocks {
     pub method: String,
     pub cipher: Option<SsCipherKind>,
-    pub password: String,
+    pub password: Vec<u8>,
     pub users: Vec<(String, String)>,
 }
 
@@ -47,7 +47,7 @@ impl std::fmt::Debug for NamedShadowsocks {
 }
 
 impl NamedShadowsocks {
-    pub(super) fn new(method: String, password: String, users: Vec<(String, String)>) -> Self {
+    pub(super) fn new(method: String, password: Vec<u8>, users: Vec<(String, String)>) -> Self {
         let cipher = match method.as_str() {
             "aes-128-gcm"
             | "aes-192-gcm"
@@ -241,7 +241,7 @@ impl NamedProxyConfig {
             let users = collect_error(&mut errors, decode_shadowsocks_users(&fields));
             let udp = collect_error(&mut errors, decode_udp(&fields));
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            let options = NamedShadowsocks::new(method, password, users);
+            let options = NamedShadowsocks::new(method, password.into_bytes(), users);
             let extra_transport = !options.is_supported()
                 || mux != MuxOptions::default()
                 || shadowsocks_needs_extra_transport(&fields);

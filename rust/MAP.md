@@ -206,7 +206,7 @@
 | 10 | `listener/sing_tun/` | 1044 | 0 | 2 (1) | cgo-eligible | open |
 | 10 | `listener/tuic/` | 206 | 40 | 1 (0) | native-rust + app-replay | open |
 | 11 | `listener/anytls/` | 234 | 34 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | in_progress (Named and global legacy stream and DUMMY listeners verified, including source-based UDP routing and reply updates across listener ports. Global `ss-config` startup, control schema, PATCH and forced reload verified. Embedded AEAD aliases, byte-valued credentials and transport wrappers pending.) |
+| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | in_progress (Named and global legacy stream and DUMMY listeners verified, including source-based UDP routing and reply updates across listener ports. Global `ss-config` startup, byte-valued credentials, control schema, PATCH and forced reload verified. Embedded AEAD aliases and transport wrappers pending.) |
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |

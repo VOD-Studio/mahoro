@@ -11,6 +11,7 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{
     Ss2022TcpServer, Ss2022UdpServer, SsCipherKind, SsStream, decrypt_udp_packet,
+    evp_bytes_to_key_md5,
 };
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::socks5::SocksAddr;
@@ -55,14 +56,11 @@ impl ShadowsocksService {
             let udp = Box::new(service.udp_server());
             Protocol::Aead2022 { tcp: service, udp }
         } else if let Some(cipher) = options.cipher {
-            let derive = |password: &str| {
+            let derive = |password: &[u8]| {
                 if password.is_empty() {
                     return Err("shadowsocks: missing password".to_owned());
                 }
-                cipher
-                    .derive_master_key(password)
-                    .map(Arc::from)
-                    .map_err(|error| error.to_string())
+                Ok(Arc::from(evp_bytes_to_key_md5(password, cipher.key_len())))
             };
             if options.users.is_empty() {
                 keys.push(derive(&options.password)?);
@@ -75,7 +73,7 @@ impl ShadowsocksService {
                     ));
                 }
                 for (name, password) in &options.users {
-                    keys.push(derive(password)?);
+                    keys.push(derive(password.as_bytes())?);
                     users.push(name.clone());
                 }
             }

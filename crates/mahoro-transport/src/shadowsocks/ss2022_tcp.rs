@@ -59,7 +59,7 @@ impl Replay {
 impl Ss2022TcpServer {
     pub fn new<'a>(
         kind: SsCipherKind,
-        password: &str,
+        password: &[u8],
         passwords: impl ExactSizeIterator<Item = &'a str>,
     ) -> Result<Self, String> {
         if !kind.is_ss2022() {
@@ -84,7 +84,7 @@ impl Ss2022TcpServer {
             if password.is_empty() {
                 return Err("missing password".to_owned());
             }
-            let key = decode_key(password, key_len)?;
+            let key = decode_key(password.as_bytes(), key_len)?;
             let hash = blake3::hash(&key);
             users.insert(
                 hash.as_bytes()[..IDENTITY_LEN].try_into().unwrap(),
@@ -189,9 +189,14 @@ impl Ss2022TcpServer {
     }
 }
 
-fn decode_key(password: &str, key_len: usize) -> Result<Vec<u8>, String> {
+fn decode_key(password: &[u8], key_len: usize) -> Result<Vec<u8>, String> {
+    let password: Vec<_> = password
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+        .collect();
     let key = PSK_BASE64
-        .decode(password.replace(['\r', '\n'], ""))
+        .decode(password)
         .map_err(|error| format!("decode psk: {error}"))?;
     match key.len().cmp(&key_len) {
         std::cmp::Ordering::Less => Err("bad key".to_owned()),

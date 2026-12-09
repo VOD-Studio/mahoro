@@ -3,13 +3,15 @@
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import runpy
 import socket
 import socketserver
+import subprocess
 import tempfile
-from urllib.parse import quote
+from urllib.parse import quote, quote_from_bytes
 
 
 cases = Path(__file__).resolve().parent
@@ -25,10 +27,38 @@ proxy_client, select, session, tcp_echo = (
 )
 START_PASSWORD = "fixture:@<>＋"
 SS2022_KEY = udp_suite["PSK16"]
+BINARY_PASSWORD = b"binary:\xe2\x82\xff@\x00"
 
 
 def profile(method, password, listen):
     return f"ss://{quote(method, safe='')}:{quote(password, safe='')}@{listen}"
+
+
+def binary_traffic(port, tcp, udp):
+    key = hashlib.md5(BINARY_PASSWORD).hexdigest()
+    payload = b"packet with a binary password"
+
+    def crypt(iv, data):
+        return subprocess.run(
+            ["openssl", "enc", "-aes-128-ctr", "-K", key, "-iv", iv.hex()],
+            input=data, capture_output=True, check=True,
+        ).stdout
+
+    with socket.create_connection((LOOPBACK, port), timeout=3) as stream:
+        iv = bytes(range(16))
+        stream.sendall(iv + crypt(iv, target(LOOPBACK, tcp) + payload))
+        reply = socks["read"](stream, 16 + len(payload))
+        assert crypt(reply[:16], reply[16:]) == payload
+
+    with ExitStack() as clients:
+        client = start_client(clients)
+        iv = bytes(range(16, 32))
+        address = target(LOOPBACK, udp)
+        client.sendto(iv + crypt(iv, address + payload), (LOOPBACK, port))
+        reply, peer = client.recvfrom(65535)
+        assert peer == (LOOPBACK, port), peer
+        data = crypt(reply[:16], reply[16:])
+        assert data.startswith(address) and data[len(address) + 2:] == payload, data
 
 
 def verify(binary, original, ports, tcp, udp, blocked):
@@ -147,6 +177,12 @@ rules: ["MATCH,Choose"]
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unused:
                     unused.bind((LOOPBACK, blocked))
             traffic("named-b", named_b, "Named")
+
+            encoded = quote_from_bytes(BINARY_PASSWORD, safe="")
+            binary_config = f"ss://aes-128-ctr:{encoded}@{LOOPBACK}:{legacy}"
+            assert request(ctl, "PATCH", "/configs", {"ss-config": binary_config})[0] == 204
+            active("aes-128-ctr", "binary:\ufffd\ufffd\ufffd@\x00", f"{LOOPBACK}:{legacy}")
+            binary_traffic(legacy, tcp, udp)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: global ss-config TCP/UDP, PATCH, reload, and exact status passed", flush=True)
     return snapshots

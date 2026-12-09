@@ -60,10 +60,7 @@ impl GlobalShadowsocksConfig {
         if method.is_empty() {
             return None;
         }
-        let password = percent_decode_str(password)
-            .decode_utf8()
-            .ok()?
-            .into_owned();
+        let password = percent_decode_str(password).collect();
         let listen = hosts
             .split(',')
             .map(parse_host)
@@ -86,10 +83,20 @@ impl GlobalShadowsocksConfig {
         format!(
             r#"{{"Enable":true,"Listen":{},"Password":{},"Cipher":{}{DEFAULT_OPTIONS}}}"#,
             go_json_string(&self.listen),
-            go_json_string(&self.options.password),
+            go_json_string(&go_utf8(&self.options.password)),
             go_json_string(&self.options.method),
         )
     }
+}
+
+fn go_utf8(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        // encoding/json consumes one byte for each UTF-8 decoding error.
+        text.extend(std::iter::repeat_n('\u{fffd}', chunk.invalid().len()));
+    }
+    text
 }
 
 fn parse_host(value: &str) -> Option<String> {
@@ -195,7 +202,7 @@ mod tests {
             let config = GlobalShadowsocksConfig::parse(value).unwrap();
             assert_eq!(config.listen, ":1080,localhost:1081,[::1]:1082");
             assert_eq!(config.options.method, "AES-128-CFB");
-            assert_eq!(config.options.password, "secret:plus+@last");
+            assert_eq!(config.options.password, b"secret:plus+@last");
             assert!(config.is_supported());
             assert!(!format!("{config:?}").contains("secret"));
         }

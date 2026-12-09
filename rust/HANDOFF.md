@@ -103,7 +103,7 @@
 
 - 命名入站支持十种传统 AEAD 加密方法及显式配置的 `none`。参考 mihomo 客户端对照验证了 TCP、原生 UDP、UDP-over-TCP、多用户选路、错误密码、跨端口 UDP 回包、连接统计与凭据热重载。省略 `udp` 时默认启用。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[命名入站实机对照](app-cases/shadowsocks-inbound-parity.py)
 - 传统流加密的十种方法已接入 Shadowsocks 命名入站和出站，与 Trojan-SS 共用字节流实现。双向实机对照各 **10/10**，覆盖 AES-CTR、AES-CFB、RC4-MD5 和三种 ChaCha20 方法、TCP 半关闭、IPv6 UDP、空数据报与配置重载。内嵌监听的 UDP 回包从最近收到数据的监听端口发送，使用同一客户端源地址的会话复用出站。Trojan-SS 的 `XChaCha8` 名称仍按内嵌 Go 注册表使用 20 轮算法。[传统流加密双向实机对照](app-cases/shadowsocks-stream-parity.py) · [Trojan-SS 回归](app-cases/trojan-ss-parity.py)
-- 顶层 `ss-config` 支持多地址 TCP/UDP 启动、百分号解码、显式 PATCH、强制重载和控制面返回逐字节一致的配置字符串。实测非强制重载保留顶层监听，省略 `ss-config` 的 PATCH 与显式 `null` 都关闭它。命名和顶层监听支持内嵌 `DUMMY`。绑定中途失败时 Rust 释放本次已绑定的套接字。解码为非 UTF-8 字节的凭据和内嵌 AEAD 别名仍待迁移。[顶层监听实机对照](app-cases/shadowsocks-global-parity.py)
+- 顶层 `ss-config` 支持多地址 TCP/UDP 启动、百分号解码、显式 PATCH、强制重载和控制面返回逐字节一致的配置字符串。密码按解码后的原始字节派生密钥，控制面沿用 Go 对无效 UTF-8 的逐字节替换。实测非强制重载保留顶层监听，省略 `ss-config` 的 PATCH 与显式 `null` 都关闭它。命名和顶层监听支持内嵌 `DUMMY`。绑定中途失败时 Rust 释放本次已绑定的套接字。内嵌 AEAD 别名仍待迁移。[顶层监听实机对照](app-cases/shadowsocks-global-parity.py)
 - Shadowsocks 2022 命名入站支持参考 mihomo 的六种 TCP 加密方法。实机对照 **11/11**，覆盖 AES-GCM 和 AES-CCM 多用户身份、长 PSK 归一化、跨端口拒绝重复请求、服务端先发数据、跨帧转发、TCP 半关闭和配置重载。[Shadowsocks 2022 TCP 入站实机对照](app-cases/shadowsocks-2022-inbound-parity.py)
 - Shadowsocks 2022 原生 UDP 入站实机 **10/10**，覆盖六种加密方法及四种 AES 多用户配置。用例验证同一会话换源端口和监听端口时继续转发、从首次接收端口回包、同源不同会话隔离、认证失败、重复数据报、控制面关闭后重建转发及计数。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[Shadowsocks 2022 UDP 入站实机对照](app-cases/shadowsocks-2022-udp-inbound-parity.py)
 - AES-128-GCM、AES-256-GCM、ChaCha20-IETF-Poly1305 和 XChaCha8-IETF-Poly1305 已接通原生 UDP 出站。[实机对照](app-cases/shadowsocks-udp-parity.py) 使用 mihomo 加密中继验证 IPv4、IPv6、多目标复用、Hosts、空数据报、连接计数与关闭，以及通过 SOCKS5 `dialer-proxy` 转发。
