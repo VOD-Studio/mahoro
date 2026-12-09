@@ -603,9 +603,18 @@ where
             return service.handle_tcp(stream, connection, route, tunnel).await;
         }
         Authentication::Vmess(service) => {
-            if !config.grpc_service_name.is_empty() {
+            if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return service
-                    .handle_grpc(stream, connection, route, tunnel, &config.grpc_service_name)
+                    .handle_http(
+                        stream,
+                        connection,
+                        route,
+                        tunnel,
+                        ProxyHttpOptions {
+                            websocket_path: &config.websocket_path,
+                            grpc_service: &config.grpc_service_name,
+                        },
+                    )
                     .await;
             }
             return service.handle_tcp(stream, connection, route, tunnel).await;

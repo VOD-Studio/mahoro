@@ -21,7 +21,8 @@ use tokio::sync::mpsc;
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, relay_sing_tcp, relay_vmess_mux, route_datagrams};
-use crate::{ProxyConnection, ProxyRoute};
+use crate::web_upgrade::{self, ProxyHttp};
+use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
 pub struct VmessService {
     users: Vec<String>,
@@ -81,6 +82,30 @@ impl VmessService {
             }
         })
         .await
+    }
+
+    pub async fn handle_http(
+        self: &Arc<Self>,
+        stream: impl MuxStream + 'static,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        options: ProxyHttpOptions<'_>,
+    ) -> io::Result<()> {
+        match web_upgrade::accept(stream, &options).await? {
+            Some(ProxyHttp::Grpc(stream)) => {
+                self.handle_grpc(stream, connection, route, tunnel, options.grpc_service)
+                    .await
+            }
+            Some(ProxyHttp::Upgrade(mut stream)) => {
+                let result = self
+                    .handle_tcp(&mut stream, connection, route, tunnel)
+                    .await;
+                stream.finish().await;
+                result
+            }
+            None => Ok(()),
+        }
     }
 
     pub async fn handle_tcp(

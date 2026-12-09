@@ -61,8 +61,9 @@
 ## VMess
 
 - [VMess 握手与分帧实机对照](app-cases/vmess-framing-parity.py) **28/28**，读取实际请求头区分 AEAD 和旧版 `alterId` 握手，通过 mihomo 中继验证双向 TCP 和 UDP。覆盖 AES-GCM、ChaCha20-Poly1305 的长度掩码、`global-padding` 和 `authenticated-length`，以及 AES-128-CFB 的流加密和分块校验、`none` 的 TCP 透明字节流和 UDP 分帧。
-- 命名 VMess 入站在同一监听器接受 AEAD 和旧版 `alterId` 握手，支持 UUID 与字符串凭据映射。参考 mihomo、独立 Mahoro 和 Front Door 的 **93/93** 实机矩阵覆盖明文和 TLS、四种载荷模式、认证长度、全局填充、固定目标 UDP、packetaddr、XUDP、用户路由和凭据热重载。Front Door 回退日志为空。Rust 额外校验旧版请求头的 FNV-1a 校验和，并在 240 秒内拒绝同一监听器重复使用的请求密钥与 IV 组合。WebSocket 入站仍待迁移。[VMess 入站实机对照](app-cases/vmess-inbound-parity.py) · [参考 VMess 服务端](https://github.com/MetaCubeX/sing-vmess/blob/v0.2.5/service.go)
+- 命名 VMess 入站在同一监听器接受 AEAD 和旧版 `alterId` 握手，支持 UUID 与字符串凭据映射。参考 mihomo、独立 Mahoro 和 Front Door 的 **93/93** 实机矩阵覆盖明文和 TLS、四种载荷模式、认证长度、全局填充、固定目标 UDP、packetaddr、XUDP、用户路由和凭据热重载。Front Door 回退日志为空。Rust 额外校验旧版请求头的 FNV-1a 校验和，并在 240 秒内拒绝同一监听器重复使用的请求密钥与 IV 组合。[VMess 入站实机对照](app-cases/vmess-inbound-parity.py) · [参考 VMess 服务端](https://github.com/MetaCubeX/sing-vmess/blob/v0.2.5/service.go)
 - 命名 VMess 支持 `grpc-service-name`，默认构建与 Linux `controller-ech` 构建各通过 **93/93** 实机对照，Front Door 回退日志均为空。明文 HTTP/2 和 TLS 上验证了 AEAD 与旧版握手、同一 HTTP/2 连接中的 TCP 和独立 UDP 会话、packetaddr 和 XUDP、用户路由及错误身份拒绝。自定义服务路径支持查询参数，错误方法、路径和内容类型均返回 404。服务路径与凭据热重载保留现有流，新连接使用更新后的配置。[VMess gRPC 实机对照](app-cases/vmess-inbound-parity.py) · [参考 gRPC 接入](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/sing_vmess/server.go)
+- 命名 VMess 的 `ws-path` 支持 WebSocket 和 HTTPUpgrade，两种载体在默认构建和 Linux `controller-ech` 构建各通过 **93/93** 实机对照。覆盖 Xray 早期数据、HTTPUpgrade 首包预发送、AEAD 和旧版握手、TCP/UDP、单独监听及与 gRPC 共用端口、Host 和方法匹配、重定向、路径和凭据热重载。Front Door 回退日志为空。普通 HTTP GET 命中升级路径但缺少 `Upgrade` 头时，Rust 返回 400，参考版返回 101。[VMess 实机对照](app-cases/vmess-inbound-parity.py) · [参考 HTTP 升级](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/vmess/websocket.go)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -330,6 +331,8 @@ python3 rust/app-cases/named-http-ech-parity.py --front-door rust/app/target/deb
 python3 rust/app-cases/trojan-grpc-inbound-parity.py --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-grpc-inbound-parity.py --protocol vless --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --grpc --legacy --ech --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-inbound-parity.py --web-transport ws --legacy --ech --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-inbound-parity.py --web-transport httpupgrade --legacy --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-websocket-inbound-parity.py --protocol vless --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-websocket-inbound-parity.py --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-socks-parity.py --front-door rust/app/target/debug/mihomo
@@ -347,6 +350,8 @@ python3 rust/app-cases/sniffer-quic-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/vmess-framing-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --grpc --legacy --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-inbound-parity.py --web-transport ws --legacy --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-inbound-parity.py --web-transport httpupgrade --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sing-mux-outbound-parity.py --front-door rust/app/target/debug/mihomo
@@ -382,7 +387,7 @@ python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mi
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。VMess 的 WebSocket 入站仍待迁移。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。顶层 `vmess-config` 仍待迁移。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
