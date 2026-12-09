@@ -13,6 +13,7 @@ mod brutal;
 mod cubic;
 mod meta_bbr_v1;
 mod meta_bbr_v2;
+mod meta_cubic;
 mod meta_pacer;
 mod new_reno;
 
@@ -21,6 +22,7 @@ pub use brutal::{Brutal, BrutalConfig};
 pub use cubic::{Cubic, CubicConfig};
 pub use meta_bbr_v1::MetaBbrV1Config;
 pub use meta_bbr_v2::{BbrProfile, MetaBbrV2Config};
+pub use meta_cubic::MetaCubicConfig;
 pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers
@@ -41,6 +43,14 @@ pub trait Controller: Send + Sync {
     /// Record loss of an individual congestion-controlled packet.
     #[allow(unused_variables)]
     fn on_tracked_loss(&mut self, packet: TrackedPacket, bytes: u64) {}
+
+    /// Report a packet loss or ECN mark that contributes to congestion control.
+    #[allow(unused_variables)]
+    fn on_tracked_congestion(&mut self, packet: TrackedPacket) {}
+
+    /// Report a new RTT sample before processing losses and acknowledgements from the ACK frame.
+    #[allow(unused_variables)]
+    fn on_rtt_sample(&mut self, rtt: &RttEstimator) {}
 
     /// Discard tracked sends when a packet number space is reset or retired.
     #[allow(unused_variables)]

@@ -9,7 +9,7 @@ use quinn_proto_jls::congestion::{BrutalConfig, ControllerSwitch};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
-use super::{BbrOptions, EXTENSION, EXTENSION_BRUTAL, verify_early_peer};
+use super::{CongestionOptions, EXTENSION, EXTENSION_BRUTAL, verify_early_peer};
 
 const VERSION: u8 = 1;
 const RX_AUTO: u8 = 1;
@@ -22,7 +22,7 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ClientBandwidth {
     send: u64,
     receive: u64,
-    automatic: BbrOptions,
+    automatic: CongestionOptions,
 }
 
 impl ClientBandwidth {
@@ -30,7 +30,7 @@ impl ClientBandwidth {
         Self {
             send: parse_bandwidth(up),
             receive: parse_bandwidth(down),
-            automatic: BbrOptions::automatic(cwnd, profile),
+            automatic: CongestionOptions::automatic_bbr(cwnd, profile),
         }
     }
 
@@ -86,7 +86,7 @@ pub struct ServerBandwidth {
     send: u64,
     receive: u64,
     ignore_client_bandwidth: bool,
-    automatic: BbrOptions,
+    automatic: CongestionOptions,
 }
 
 impl ServerBandwidth {
@@ -101,7 +101,7 @@ impl ServerBandwidth {
             send: parse_bandwidth(up),
             receive: parse_bandwidth(down),
             ignore_client_bandwidth,
-            automatic: BbrOptions::automatic(cwnd, profile),
+            automatic: CongestionOptions::automatic_bbr(cwnd, profile),
         }
     }
 

@@ -56,11 +56,12 @@ def exchange_large_streams(*streams):
 
 
 def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
-           bbr=None, profile=None, bandwidth=False, receive_windows=False):
+           bbr=None, profile=None, bandwidth=False, receive_windows=False, cubic_reno=False):
     for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
         for over_stream in (False, True):
             server_ctl, server_mixed, inbound = free_ports(3)
             alpn = ["shadowquic-test"] if over_stream else ["h3"]
+            standard_controller = "new_reno" if over_stream else "cubic"
             relay = {
                 "mixed-port": server_mixed, "mode": "rule", "log-level": "warning",
                 "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"],
@@ -80,6 +81,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                                                "cwnd": 8, "bbr-profile": "conservative"})
             if receive_windows and over_stream:
                 relay["listeners"][0].update({"recv-window-conn": 524288, "recv-window": 1048576})
+            if cubic_reno:
+                relay["listeners"][0].update({"congestion-controller": standard_controller, "cwnd": 8})
             with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-listener-") as directory, ExitStack() as servers:
                 listener_log = Path(directory, "fallback.log")
                 servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
@@ -92,7 +95,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                              "udp-over-stream": over_stream, "keep-alive-interval": 150,
                              "max-datagram-frame-size": 1350, "max-open-streams": 16,
                              "recv-window-conn": 524288, "recv-window": 1048576,
-                             "congestion-controller": "new_reno" if over_stream else "cubic"}
+                             "congestion-controller": standard_controller}
                     if version == "v2" or over_stream:
                         proxy.update({"quic-versions": [version_label, version], "alpn": alpn})
                     if bbr:
@@ -105,6 +108,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                                       "bbr-profile": "conservative"})
                     if receive_windows and not over_stream:
                         del proxy["recv-window-conn"], proxy["recv-window"]
+                    if cubic_reno:
+                        proxy["cwnd"] = 8
                     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                               "proxies": [proxy], "rules": ["MATCH,Peer"]}
                     with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory, ExitStack() as proxies:
@@ -130,7 +135,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                                 exchange_tcp(first, b"a" * (256 * 1024))
                             second = flows.enter_context(tunnel(mixed, socks["target"](LOOPBACK, tcp)))
                             exchange_tcp(second, b"second CONNECT")
-                            if receive_windows:
+                            if receive_windows or cubic_reno:
                                 exchange_large_streams(first, second)
                             tcp_rows = [row["metadata"] for row in snapshot(server_ctl)["connections"] or []
                                         if row["id"] not in existing and row["metadata"]["network"] == "tcp"]
@@ -172,6 +177,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                         congestion = " fixed bandwidth" if over_stream else " automatic bandwidth"
                     if receive_windows:
                         congestion = " fixed receive windows" if over_stream else " default receive windows"
+                    if cubic_reno:
+                        congestion = f" {standard_controller}"
                     print(f"{binary} -> {listener}: {version}{congestion} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
                 assert not listener_log.exists() or not listener_log.read_bytes(), listener_log
@@ -190,6 +197,7 @@ def main():
                             help="exercise one or all BBR Meta v2 profiles")
     congestion.add_argument("--brutal-bandwidth", action="store_true", help="negotiate fixed and automatic bandwidth")
     congestion.add_argument("--receive-windows", action="store_true", help="transfer 20 MiB across two concurrent streams")
+    congestion.add_argument("--cubic-reno", action="store_true", help="test explicit CUBIC and NewReno in both directions")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -204,7 +212,7 @@ def main():
         for profile in profiles:
             for listener in listeners:
                 verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy,
-                       controller, profile, args.brutal_bandwidth, args.receive_windows)
+                       controller, profile, args.brutal_bandwidth, args.receive_windows, args.cubic_reno)
 
 
 if __name__ == "__main__":

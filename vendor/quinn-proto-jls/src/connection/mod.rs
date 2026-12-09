@@ -1637,6 +1637,9 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            if self.path.challenge.is_none() {
+                self.path.congestion.on_rtt_sample(&self.path.rtt);
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
@@ -1645,13 +1648,13 @@ impl Connection {
 
         // Must be called before crypto/pto_count are clobbered
         let lost_on_path = self.detect_lost_packets(now, space, true);
-        self.report_packet_feedback(now, acked_on_path, lost_on_path, prior_in_flight);
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
 
         // Explicit congestion notification
+        let mut ecn_congestion = false;
         if self.path.sending_ecn {
             if let Some(ecn) = ack.ecn {
                 // We only examine ECN counters from ACKs that we are certain we received in transmit
@@ -1659,14 +1662,26 @@ impl Connection {
                 // of newly acked packets that remains well-defined in the presence of arbitrary packet
                 // reordering.
                 if new_largest {
-                    let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    ecn_congestion = self.process_ecn(space, newly_acked.len() as u64, ecn);
+                    if ecn_congestion && self.path.challenge.is_none() {
+                        self.path
+                            .congestion
+                            .on_tracked_congestion(TrackedPacket::new(space, ack.largest));
+                    }
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
                 debug!("ECN not acknowledged by peer");
                 self.path.sending_ecn = false;
             }
+        }
+        self.report_packet_feedback(now, acked_on_path, lost_on_path, prior_in_flight);
+        if ecn_congestion {
+            self.stats.path.congestion_events += 1;
+            let sent = self.spaces[space].largest_acked_packet_sent;
+            self.path
+                .congestion
+                .on_congestion_event(now, sent, false, true, 0);
         }
 
         self.set_loss_detection_timer(now);
@@ -1711,14 +1726,7 @@ impl Connection {
     }
 
     /// Process a new ECN block from an in-order ACK
-    fn process_ecn(
-        &mut self,
-        now: Instant,
-        space: SpaceId,
-        newly_acked: u64,
-        ecn: frame::EcnCounts,
-        largest_sent_time: Instant,
-    ) {
+    fn process_ecn(&mut self, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) -> bool {
         match self.spaces[space].detect_ecn(newly_acked, ecn) {
             Err(e) => {
                 debug!("halting ECN due to verification failure: {}", e);
@@ -1726,14 +1734,9 @@ impl Connection {
                 // Wipe out the existing value because it might be garbage and could interfere with
                 // future attempts to use ECN on new paths.
                 self.spaces[space].ecn_feedback = frame::EcnCounts::ZERO;
+                false
             }
-            Ok(false) => {}
-            Ok(true) => {
-                self.stats.path.congestion_events += 1;
-                self.path
-                    .congestion
-                    .on_congestion_event(now, largest_sent_time, false, true, 0);
-            }
+            Ok(congested) => congested,
         }
     }
 
@@ -1944,10 +1947,9 @@ impl Connection {
                 if in_flight && info.ack_eliciting {
                     lost_on_path += 1;
                     if self.path.challenge.is_none() {
-                        self.path.congestion.on_tracked_loss(
-                            TrackedPacket::new(pn_space, packet),
-                            info.size.into(),
-                        );
+                        let tracked = TrackedPacket::new(pn_space, packet);
+                        self.path.congestion.on_tracked_loss(tracked, info.size.into());
+                        self.path.congestion.on_tracked_congestion(tracked);
                     }
                 }
                 self.remove_in_flight(&info);

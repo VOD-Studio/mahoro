@@ -2,7 +2,9 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::shadowquic::{BbrOptions, ServerBandwidth, ServerOptions, parse_versions};
+use mahoro_transport::shadowquic::{
+    CongestionOptions, ServerBandwidth, ServerOptions, parse_versions,
+};
 
 use super::named_tunnel::{decode_flag, decode_text, go_kind};
 use super::split_tunnel_address;
@@ -78,8 +80,7 @@ impl NamedShadowQuic {
                 connection_window: unsigned("recv-window", 0)?,
                 max_datagram_size: unsigned("max-datagram-frame-size", 1400)?,
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
-                new_reno: congestion == "new_reno",
-                bbr: BbrOptions::from_config(&congestion, cwnd, &profile),
+                congestion: CongestionOptions::from_config(&congestion, cwnd, &profile),
                 bandwidth,
                 upstream_sni,
                 rate_limit,

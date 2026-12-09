@@ -196,6 +196,7 @@
 ## ShadowQUIC
 
 - QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。[复测命令](../vendor/quinn-proto-jls/README.md)
+- ShadowQUIC 入站和出站显式选择 `cubic` 或 `new_reno` 时，在 JLS 建连后启用 Mihomo 对应的发送器。两种模式的初始拥塞窗口均为 32 个 1280 字节包。固定版 Go 的 **108/108** 个检查点与 Rust 一致，覆盖混合慢启动、应用受限、拥塞恢复、MTU 增长和长 RTT 下的发包等待。模拟链路丢包后，两种控制器均缩小窗口并传完 192 KiB。QUIC v1/v2 的本机互通直连与 SOCKS5 各 **36/36**，每组两个并发 TCP 流各回显 10 MiB，并验证 DATAGRAM 或可靠流 UDP。带宽协商回归 **36/36**，Front Door 回退日志为空。[固定版发送器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/congestion/cubic_sender.go) · [Go 轨迹](app-cases/fixtures/shadowquic-cubic-trace.txt) · [实机对照](app-cases/shadowquic-outbound-parity.py)
 - ShadowQUIC 入站和出站支持 `bbr_meta_v1`，在已建立的 JLS 连接上应用控制器。未设置或将 `cwnd` 设为零时采用 32 个 1280 字节包的初始窗口。固定版 Mihomo 的 **48/48** 个轨迹点精确匹配，覆盖初始窗口、发包时机、丢包恢复、RTT 探测和退出启动阶段。三套二进制交叉互通，QUIC v1/v2 和两种 UDP 模式在直连与 SOCKS5 各通过 **36/36** 组，单条流双向回显 768 KiB。Front Door 回退日志为空。[固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/congestion/bbr_sender.go) · [实机对照](app-cases/shadowquic-outbound-parity.py)
 - ShadowQUIC 入站和出站支持 `bbr_meta_v2` 及 `bbr` 别名，接受 `conservative`、`standard` 和 `aggressive`，未知 profile 沿用 `standard`。**120/120** 个固定版 Go 轨迹点核对窗口、发包时机、速率、丢包恢复、MTU 变化和 RTT 探测。三套二进制在 QUIC v1/v2 下交叉验证，直连与 SOCKS5 各 **108/108** 组通过，涵盖三种 profile、两种 UDP 模式及同一条 TCP 流的 768 KiB 回显。Front Door 回退日志为空。[固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/congestion_v2/bbr_sender.go) · [实机对照](app-cases/shadowquic-outbound-parity.py)
 - QUIC 可按连接切换拥塞控制器，切换时保留流、RTT 和在途数据。QUIC v1/v2 的 JLS 回环在同一条已认证流上从 CUBIC 切到 Brutal 并完成双向传输。依赖测试 **367/367**，文档测试 **3/3**。[复测命令](../vendor/quinn-proto-jls/README.md)
@@ -479,6 +480,11 @@ python3 rust/app-cases/group-options-parity.py --front-door rust/app/target/debu
 python3 rust/app-cases/fallback-selection-parity.py --front-door rust/app/target/debug/mihomo
 cargo build -p mahoro-cli --features controller-ech
 cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/shadowquic-cubic-trace.go | cmp rust/app-cases/fixtures/shadowquic-cubic-trace.txt -
+cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml matches_pinned_mihomo_cubic_and_reno_trace
+cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml meta_cubic_and_reno_recover_after_packet_loss
+python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --cubic-reno --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --cubic-reno --dialer-proxy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/fixtures/shadowquic-window-trace.py | cmp rust/app-cases/fixtures/shadowquic-window-trace.txt -
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml matches_pinned_jls_quic_receive_window_trace
 python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --receive-windows --front-door rust/app/target/debug/mihomo

@@ -901,6 +901,55 @@ fn brutal_paces_quic_with_packet_loss_feedback() {
 }
 
 #[test]
+fn meta_cubic_and_reno_recover_after_packet_loss() {
+    let _guard = subscribe();
+    for mode in [
+        congestion::MetaCubicConfig::Cubic,
+        congestion::MetaCubicConfig::NewReno,
+    ] {
+        let switch = congestion::ControllerSwitch::default();
+        let mut transport = TransportConfig::default();
+        transport
+            .initial_mtu(1280)
+            .mtu_discovery_config(None)
+            .congestion_controller_switch(switch.clone());
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(10);
+        let (client, server) = pair.connect_with(config);
+        pair.time += Duration::from_millis(25);
+        switch.select(Arc::new(mode));
+        pair.client.drive_outgoing(pair.time);
+        assert_eq!(pair.client_conn_mut(client).congestion_window(), 32 * 1280);
+
+        let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+        let payload = vec![0x42; 192 * 1024];
+        let mut send = pair.client_send(client, stream);
+        assert_eq!(send.write(&payload).unwrap(), payload.len());
+        send.finish().unwrap();
+        pair.client.drive(pair.time, pair.server.addr);
+        assert!(pair.client.outbound.len() >= 8);
+        let _ = pair.client.outbound.pop_front().unwrap();
+        pair.drive();
+
+        let conn = pair.client_conn_mut(client);
+        assert_eq!(conn.stats().path.lost_packets, 1);
+        assert_eq!(conn.stats().path.congestion_events, 1);
+        assert!(conn.congestion_state().metrics().ssthresh.unwrap() < 32 * 1280);
+
+        assert_eq!(pair.server_streams(server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.server_recv(server, stream);
+        let mut chunks = recv.read(true).unwrap();
+        let mut received = Vec::new();
+        while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+            received.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(received, payload);
+    }
+}
+
+#[test]
 fn switching_controller_preserves_an_active_path() {
     use std::num::NonZeroU64;
 

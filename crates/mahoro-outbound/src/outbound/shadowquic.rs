@@ -11,10 +11,11 @@ use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
 use mahoro_transport::shadowquic::{
-    Association, BbrOptions, ClientBandwidth, Session, configure_receive_windows, parse_versions,
+    Association, ClientBandwidth, CongestionOptions, Session, configure_receive_windows,
+    parse_versions,
 };
 use mahoro_transport::socks5::SocksAddr;
-use quinn_jls::congestion::{ControllerSwitch, CubicConfig, NewRenoConfig};
+use quinn_jls::congestion::ControllerSwitch;
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::client::{ClientSessionMemoryCache, Resumption};
 use quinn_jls::{
@@ -47,7 +48,7 @@ pub(super) struct ShadowQuic {
     zero_rtt: bool,
     udp_over_stream: bool,
     transport: Arc<TransportConfig>,
-    bbr: Option<BbrOptions>,
+    congestion: Option<CongestionOptions>,
     bandwidth: ClientBandwidth,
     interface: Option<String>,
     mark: Option<u32>,
@@ -126,18 +127,12 @@ impl ShadowQuic {
         if flag("disable-mtu-discovery")? {
             transport.mtu_discovery_config(None);
         }
-        let controller = text("congestion-controller")?.unwrap_or_default();
-        let bbr = BbrOptions::from_config(&controller, cwnd, &profile);
-        match controller.as_str() {
-            "" | "cubic" => {
-                transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
-            }
-            "new_reno" => {
-                transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
-            }
-            _ => {} // The reference leaves its default controller in place for other names.
-        }
-        if bbr.is_some() || bandwidth.enabled() {
+        let congestion = CongestionOptions::from_config(
+            &text("congestion-controller")?.unwrap_or_default(),
+            cwnd,
+            &profile,
+        );
+        if congestion.is_some() || bandwidth.enabled() {
             transport.initial_mtu(1280);
         }
         Ok(Self {
@@ -152,7 +147,7 @@ impl ShadowQuic {
             alpn: alpn.into_iter().map(String::into_bytes).collect(),
             udp_over_stream: flag("udp-over-stream")?,
             transport: Arc::new(transport),
-            bbr,
+            congestion,
             bandwidth,
             interface: text("interface-name")?.filter(|name| !name.is_empty()),
             mark: integer("routing-mark")?
@@ -229,7 +224,7 @@ impl ShadowQuic {
         let original = self.versions[0];
         let deadline = Instant::now() + options.connect_timeout;
         let mut transport = self.transport.clone();
-        let controller = (self.bbr.is_some() || self.bandwidth.enabled()).then(|| {
+        let controller = (self.congestion.is_some() || self.bandwidth.enabled()).then(|| {
             let control = ControllerSwitch::default();
             Arc::make_mut(&mut transport).congestion_controller_switch(control.clone());
             control
@@ -277,8 +272,8 @@ impl ShadowQuic {
         })
         .await??;
         if let Some(control) = controller {
-            if let Some(bbr) = self.bbr {
-                bbr.select(&control);
+            if let Some(congestion) = self.congestion {
+                congestion.select(&control);
             }
             client.negotiate_bandwidth(self.bandwidth, control);
         }

@@ -1,0 +1,410 @@
+start false
+check 0 40959 40960 true false true true 0
+check 0 40960 40960 true false false true 0
+send 0 1 1280 true
+send 0 2 1280 true
+send 0 3 1280 true
+send 0 4 1280 true
+send 0 5 1280 true
+send 0 6 1280 true
+send 0 7 1280 true
+send 0 8 1280 true
+send 0 9 1280 true
+send 0 10 1200 false
+check 0 11520 40960 true false true false 1000000
+check 450 11520 40960 true false true false 550000
+check 1000 11520 40960 true false true true 0
+ack 20000 1 1276 12800
+check 20000 12800 40960 true false true true 0
+send 21000 11 1280 true
+send 21000 12 1280 true
+send 21000 13 1280 true
+send 21000 14 1280 true
+send 21000 15 1280 true
+send 21000 16 1280 true
+send 21000 17 1280 true
+send 21000 18 1280 true
+send 21000 19 1280 true
+send 21000 20 1280 true
+send 21000 21 1280 true
+send 21000 22 1280 true
+send 21000 23 1280 true
+send 21000 24 1280 true
+send 21000 25 1280 true
+send 21000 26 1280 true
+send 21000 27 1280 true
+send 21000 28 1280 true
+send 21000 29 1280 true
+send 21000 30 1280 true
+send 21000 31 1280 true
+send 21000 32 1280 true
+send 21000 33 1280 true
+send 21000 34 1280 true
+send 21000 35 1280 true
+send 21000 36 1280 true
+send 21000 37 1280 true
+send 21000 38 1280 true
+send 21000 39 1280 true
+send 21000 40 1280 true
+send 21000 41 1280 true
+send 21000 42 1280 true
+send 21000 43 1280 true
+send 21000 44 1280 true
+send 21000 45 1280 true
+send 21000 46 1280 true
+rtt 36
+ack 70000 11 1140 53000
+check 70000 53000 42240 true false false true 0
+rtt 36
+ack 71000 12 1140 53000
+check 71000 53000 43520 true false false true 0
+rtt 36
+ack 72000 13 1140 53000
+check 72000 53000 44800 true false false true 0
+rtt 36
+ack 73000 14 1140 53000
+check 73000 53000 46080 true false false true 0
+rtt 36
+ack 74000 15 1140 53000
+check 74000 53000 47360 true false false true 0
+rtt 36
+ack 75000 16 1140 53000
+check 75000 53000 48640 true false false true 0
+rtt 36
+ack 76000 17 1140 53000
+check 76000 53000 49920 true false false true 0
+rtt 36
+ack 77000 18 1140 53000
+check 77000 53000 49935 false false false true 0
+congestion 19
+congestion 22
+ack 80000 21 1280 35000
+check 80000 35000 34954 false true false true 0
+send 85000 47 1200 true
+send 86000 48 1200 true
+send 87000 49 1200 true
+send 88000 50 1200 true
+send 89000 51 1200 true
+send 90000 52 1200 true
+send 91000 53 1200 true
+send 92000 54 1200 true
+send 93000 55 1200 true
+send 94000 56 1200 true
+send 95000 57 1200 true
+send 96000 58 1200 true
+send 97000 59 1200 true
+send 98000 60 1200 true
+send 99000 61 1200 true
+send 100000 62 1200 true
+send 101000 63 1200 true
+send 102000 64 1200 true
+send 103000 65 1200 true
+send 104000 66 1200 true
+send 105000 67 1200 true
+send 106000 68 1200 true
+send 107000 69 1200 true
+send 108000 70 1200 true
+send 109000 71 1200 true
+send 110000 72 1200 true
+send 111000 73 1200 true
+send 112000 74 1200 true
+send 113000 75 1200 true
+send 114000 76 1200 true
+send 115000 77 1200 true
+send 116000 78 1200 true
+send 117000 79 1200 true
+send 118000 80 1200 true
+ack 121000 47 1200 60000
+check 121000 29000 35243 false false true true 0
+ack 122000 48 1200 60000
+check 122000 29000 35257 false false true true 0
+ack 123000 49 1200 60000
+check 123000 29000 35271 false false true true 0
+ack 124000 50 1200 60000
+check 124000 29000 35285 false false true true 0
+ack 125000 51 1200 60000
+check 125000 29000 35299 false false true true 0
+ack 126000 52 1200 60000
+check 126000 29000 35313 false false true true 0
+ack 127000 53 1200 60000
+check 127000 29000 35327 false false true true 0
+ack 128000 54 1200 60000
+check 128000 29000 35341 false false true true 0
+ack 129000 55 1200 60000
+check 129000 29000 35355 false false true true 0
+ack 130000 56 1200 60000
+check 130000 29000 35369 false false true true 0
+ack 131000 57 1200 60000
+check 131000 29000 35383 false false true true 0
+ack 132000 58 1200 60000
+check 132000 29000 35397 false false true true 0
+ack 133000 59 1200 60000
+check 133000 29000 35411 false false true true 0
+ack 134000 60 1200 60000
+check 134000 29000 35425 false false true true 0
+ack 135000 61 1200 60000
+check 135000 29000 35439 false false true true 0
+ack 136000 62 1200 60000
+check 136000 29000 35453 false false true true 0
+ack 137000 63 1200 60000
+check 137000 29000 35467 false false true true 0
+ack 138000 64 1200 60000
+check 138000 29000 35481 false false true true 0
+ack 139000 65 1200 60000
+check 139000 29000 35495 false false true true 0
+ack 140000 66 1200 60000
+check 140000 29000 35509 false false true true 0
+ack 141000 67 1200 60000
+check 141000 29000 35523 false false true true 0
+ack 142000 68 1200 60000
+check 142000 29000 35537 false false true true 0
+ack 143000 69 1200 60000
+check 143000 29000 35564 false false true true 0
+ack 144000 70 1200 60000
+check 144000 29000 35578 false false true true 0
+ack 145000 71 1200 60000
+check 145000 29000 35592 false false true true 0
+ack 146000 72 1200 60000
+check 146000 29000 35606 false false true true 0
+ack 147000 73 1200 60000
+check 147000 29000 35620 false false true true 0
+ack 148000 74 1200 60000
+check 148000 29000 35633 false false true true 0
+ack 149000 75 1200 60000
+check 149000 29000 35647 false false true true 0
+ack 150000 76 1200 60000
+check 150000 29000 35661 false false true true 0
+ack 151000 77 1200 60000
+check 151000 29000 35675 false false true true 0
+ack 152000 78 1200 60000
+check 152000 29000 35689 false false true true 0
+ack 153000 79 1200 60000
+check 153000 29000 35702 false false true true 0
+ack 154000 80 1200 60000
+check 154000 29000 35720 false false true true 0
+congestion 80
+check 155000 20000 25004 false true true true 0
+rtt 1000
+send 165000 81 1280 true
+send 165000 82 1280 true
+send 165000 83 1280 true
+send 165000 84 1280 true
+send 165000 85 1280 true
+send 165000 86 1280 true
+send 165000 87 1280 true
+send 165000 88 1280 true
+send 165000 89 1280 true
+send 165000 90 1280 true
+check 165000 12800 25004 false true true false 6076343
+check 166000 12800 25004 false true true false 5076343
+mtu 1400
+ack 175000 90 1200 750
+check 175000 750 25004 false false true true 0
+send 190000 91 1400 true
+ack 220000 91 1400 65000
+check 220000 65000 25147 false false false true 0
+start true
+check 0 40959 40960 true false true true 0
+check 0 40960 40960 true false false true 0
+send 0 1 1280 true
+send 0 2 1280 true
+send 0 3 1280 true
+send 0 4 1280 true
+send 0 5 1280 true
+send 0 6 1280 true
+send 0 7 1280 true
+send 0 8 1280 true
+send 0 9 1280 true
+send 0 10 1200 false
+check 0 11520 40960 true false true false 1000000
+check 450 11520 40960 true false true false 550000
+check 1000 11520 40960 true false true true 0
+ack 20000 1 1276 12800
+check 20000 12800 40960 true false true true 0
+send 21000 11 1280 true
+send 21000 12 1280 true
+send 21000 13 1280 true
+send 21000 14 1280 true
+send 21000 15 1280 true
+send 21000 16 1280 true
+send 21000 17 1280 true
+send 21000 18 1280 true
+send 21000 19 1280 true
+send 21000 20 1280 true
+send 21000 21 1280 true
+send 21000 22 1280 true
+send 21000 23 1280 true
+send 21000 24 1280 true
+send 21000 25 1280 true
+send 21000 26 1280 true
+send 21000 27 1280 true
+send 21000 28 1280 true
+send 21000 29 1280 true
+send 21000 30 1280 true
+send 21000 31 1280 true
+send 21000 32 1280 true
+send 21000 33 1280 true
+send 21000 34 1280 true
+send 21000 35 1280 true
+send 21000 36 1280 true
+send 21000 37 1280 true
+send 21000 38 1280 true
+send 21000 39 1280 true
+send 21000 40 1280 true
+send 21000 41 1280 true
+send 21000 42 1280 true
+send 21000 43 1280 true
+send 21000 44 1280 true
+send 21000 45 1280 true
+send 21000 46 1280 true
+rtt 36
+ack 70000 11 1140 53000
+check 70000 53000 42240 true false false true 0
+rtt 36
+ack 71000 12 1140 53000
+check 71000 53000 43520 true false false true 0
+rtt 36
+ack 72000 13 1140 53000
+check 72000 53000 44800 true false false true 0
+rtt 36
+ack 73000 14 1140 53000
+check 73000 53000 46080 true false false true 0
+rtt 36
+ack 74000 15 1140 53000
+check 74000 53000 47360 true false false true 0
+rtt 36
+ack 75000 16 1140 53000
+check 75000 53000 48640 true false false true 0
+rtt 36
+ack 76000 17 1140 53000
+check 76000 53000 49920 true false false true 0
+rtt 36
+ack 77000 18 1140 53000
+check 77000 53000 49920 false false false true 0
+congestion 19
+congestion 22
+ack 80000 21 1280 35000
+check 80000 35000 34944 false true false true 0
+send 85000 47 1200 true
+send 86000 48 1200 true
+send 87000 49 1200 true
+send 88000 50 1200 true
+send 89000 51 1200 true
+send 90000 52 1200 true
+send 91000 53 1200 true
+send 92000 54 1200 true
+send 93000 55 1200 true
+send 94000 56 1200 true
+send 95000 57 1200 true
+send 96000 58 1200 true
+send 97000 59 1200 true
+send 98000 60 1200 true
+send 99000 61 1200 true
+send 100000 62 1200 true
+send 101000 63 1200 true
+send 102000 64 1200 true
+send 103000 65 1200 true
+send 104000 66 1200 true
+send 105000 67 1200 true
+send 106000 68 1200 true
+send 107000 69 1200 true
+send 108000 70 1200 true
+send 109000 71 1200 true
+send 110000 72 1200 true
+send 111000 73 1200 true
+send 112000 74 1200 true
+send 113000 75 1200 true
+send 114000 76 1200 true
+send 115000 77 1200 true
+send 116000 78 1200 true
+send 117000 79 1200 true
+send 118000 80 1200 true
+ack 121000 47 1200 60000
+check 121000 29000 34944 false false true true 0
+ack 122000 48 1200 60000
+check 122000 29000 34944 false false true true 0
+ack 123000 49 1200 60000
+check 123000 29000 34944 false false true true 0
+ack 124000 50 1200 60000
+check 124000 29000 34944 false false true true 0
+ack 125000 51 1200 60000
+check 125000 29000 34944 false false true true 0
+ack 126000 52 1200 60000
+check 126000 29000 34944 false false true true 0
+ack 127000 53 1200 60000
+check 127000 29000 34944 false false true true 0
+ack 128000 54 1200 60000
+check 128000 29000 34944 false false true true 0
+ack 129000 55 1200 60000
+check 129000 29000 34944 false false true true 0
+ack 130000 56 1200 60000
+check 130000 29000 34944 false false true true 0
+ack 131000 57 1200 60000
+check 131000 29000 34944 false false true true 0
+ack 132000 58 1200 60000
+check 132000 29000 34944 false false true true 0
+ack 133000 59 1200 60000
+check 133000 29000 34944 false false true true 0
+ack 134000 60 1200 60000
+check 134000 29000 34944 false false true true 0
+ack 135000 61 1200 60000
+check 135000 29000 34944 false false true true 0
+ack 136000 62 1200 60000
+check 136000 29000 34944 false false true true 0
+ack 137000 63 1200 60000
+check 137000 29000 34944 false false true true 0
+ack 138000 64 1200 60000
+check 138000 29000 34944 false false true true 0
+ack 139000 65 1200 60000
+check 139000 29000 34944 false false true true 0
+ack 140000 66 1200 60000
+check 140000 29000 34944 false false true true 0
+ack 141000 67 1200 60000
+check 141000 29000 34944 false false true true 0
+ack 142000 68 1200 60000
+check 142000 29000 34944 false false true true 0
+ack 143000 69 1200 60000
+check 143000 29000 34944 false false true true 0
+ack 144000 70 1200 60000
+check 144000 29000 34944 false false true true 0
+ack 145000 71 1200 60000
+check 145000 29000 34944 false false true true 0
+ack 146000 72 1200 60000
+check 146000 29000 34944 false false true true 0
+ack 147000 73 1200 60000
+check 147000 29000 36224 false false true true 0
+ack 148000 74 1200 60000
+check 148000 29000 36224 false false true true 0
+ack 149000 75 1200 60000
+check 149000 29000 36224 false false true true 0
+ack 150000 76 1200 60000
+check 150000 29000 36224 false false true true 0
+ack 151000 77 1200 60000
+check 151000 29000 36224 false false true true 0
+ack 152000 78 1200 60000
+check 152000 29000 36224 false false true true 0
+ack 153000 79 1200 60000
+check 153000 29000 36224 false false true true 0
+ack 154000 80 1200 60000
+check 154000 29000 36224 false false true true 0
+congestion 80
+check 155000 20000 25356 false true true true 0
+rtt 1000
+send 165000 81 1280 true
+send 165000 82 1280 true
+send 165000 83 1280 true
+send 165000 84 1280 true
+send 165000 85 1280 true
+send 165000 86 1280 true
+send 165000 87 1280 true
+send 165000 88 1280 true
+send 165000 89 1280 true
+send 165000 90 1280 true
+check 165000 12800 25356 false true true false 5991979
+check 166000 12800 25356 false true true false 4991979
+mtu 1400
+ack 175000 90 1200 750
+check 175000 750 25356 false false true true 0
+send 190000 91 1400 true
+ack 220000 91 1400 65000
+check 220000 65000 25356 false false false true 0

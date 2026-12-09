@@ -15,7 +15,9 @@ use bytes::{BufMut, BytesMut};
 use quinn_jls::{
     Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportConfig, VarInt,
 };
-use quinn_proto_jls::congestion::{BbrProfile, ControllerSwitch, MetaBbrV1Config, MetaBbrV2Config};
+use quinn_proto_jls::congestion::{
+    BbrProfile, ControllerSwitch, MetaBbrV1Config, MetaBbrV2Config, MetaCubicConfig,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 
@@ -58,28 +60,32 @@ pub fn configure_receive_windows(config: &mut TransportConfig, stream: VarInt, c
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BbrOptions {
-    MetaV1(i64),
-    MetaV2(MetaBbrV2Config),
+pub enum CongestionOptions {
+    Cubic(MetaCubicConfig),
+    BbrV1(i64),
+    BbrV2(MetaBbrV2Config),
 }
 
-impl BbrOptions {
+impl CongestionOptions {
     pub fn from_config(controller: &str, cwnd: i64, profile: &str) -> Option<Self> {
         match controller {
-            "bbr_meta_v1" => Some(Self::MetaV1(cwnd)),
-            "bbr" | "bbr_meta_v2" => Some(Self::automatic(cwnd, profile)),
+            "cubic" => Some(Self::Cubic(MetaCubicConfig::Cubic)),
+            "new_reno" => Some(Self::Cubic(MetaCubicConfig::NewReno)),
+            "bbr_meta_v1" => Some(Self::BbrV1(cwnd)),
+            "bbr" | "bbr_meta_v2" => Some(Self::automatic_bbr(cwnd, profile)),
             _ => None,
         }
     }
 
-    pub(super) fn automatic(cwnd: i64, profile: &str) -> Self {
-        Self::MetaV2(MetaBbrV2Config::new(cwnd, BbrProfile::from_name(profile)))
+    pub(super) fn automatic_bbr(cwnd: i64, profile: &str) -> Self {
+        Self::BbrV2(MetaBbrV2Config::new(cwnd, BbrProfile::from_name(profile)))
     }
 
     pub fn select(self, control: &ControllerSwitch) {
         match self {
-            Self::MetaV1(cwnd) => control.select(Arc::new(MetaBbrV1Config::new(cwnd))),
-            Self::MetaV2(config) => control.select(Arc::new(config)),
+            Self::Cubic(config) => control.select(Arc::new(config)),
+            Self::BbrV1(cwnd) => control.select(Arc::new(MetaBbrV1Config::new(cwnd))),
+            Self::BbrV2(config) => control.select(Arc::new(config)),
         }
     }
 }

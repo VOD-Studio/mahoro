@@ -5,17 +5,23 @@ use super::Pacing;
 const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
-/// Mihomo's shared QUIC token bucket for BBR Meta v2 and Brutal.
+/// Mihomo's QUIC token bucket.
 #[derive(Debug, Clone)]
 pub(super) struct MetaPacer {
     mtu: u16,
+    burst_interval: Duration,
     last_sent: Option<(Instant, u64)>,
 }
 
 impl MetaPacer {
     pub(super) fn new(mtu: u16) -> Self {
+        Self::with_burst_interval(mtu, 4 * MIN_PACING_DELAY)
+    }
+
+    pub(super) fn with_burst_interval(mtu: u16, burst_interval: Duration) -> Self {
         Self {
             mtu,
+            burst_interval,
             last_sent: None,
         }
     }
@@ -26,7 +32,7 @@ impl MetaPacer {
 
     fn budget(&self, now: Instant, rate: u64) -> u64 {
         let rate = u128::from(rate);
-        let burst = rate * (4 * MIN_PACING_DELAY).as_nanos() / NANOS_PER_SECOND;
+        let burst = rate * self.burst_interval.as_nanos() / NANOS_PER_SECOND;
         let capacity = burst.max(10 * u128::from(self.mtu));
         let Some((sent_at, after_send)) = self.last_sent else {
             return capacity as u64;
@@ -47,6 +53,20 @@ impl MetaPacer {
         let nanos = (u128::from(missing) * NANOS_PER_SECOND).div_ceil(u128::from(rate));
         let wait = MIN_PACING_DELAY.max(Duration::from_nanos(nanos as u64));
         Pacing::WaitUntil(sent_at + wait)
+    }
+
+    pub(super) fn pacing_at_mtu(&self, now: Instant, pending: u64, mtu: u16, rate: u64) -> Pacing {
+        let pacing = self.pacing(now, pending + u64::from(mtu), rate);
+        // The sender may require a full 1280-byte packet while its pacer still uses 1252 bytes.
+        // Wake at the pacer's deadline first, then wait for the full packet if necessary.
+        if self.mtu != mtu
+            && matches!(pacing, Pacing::WaitUntil(_))
+            && let Pacing::WaitUntil(deadline) =
+                self.pacing(now, pending + u64::from(self.mtu), rate)
+        {
+            return Pacing::WaitUntil(deadline);
+        }
+        pacing
     }
 
     pub(super) fn sent(&mut self, now: Instant, bytes: u64, rate: u64) {

@@ -374,6 +374,10 @@ impl RttEstimator {
         self.smoothed.unwrap_or(self.latest)
     }
 
+    pub(crate) fn latest(&self) -> Duration {
+        self.latest
+    }
+
     /// The smoothed RTT, once an RTT sample has been collected.
     pub fn smoothed(&self) -> Option<Duration> {
         self.smoothed

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahoro_tls::jls::JlsServer;
-use quinn_jls::congestion::NewRenoConfig;
 use quinn_jls::crypto::rustls::{QuicServerConfig, mihomo_quic_provider};
 use quinn_jls::{
     Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
@@ -14,7 +13,7 @@ use quinn_proto_jls::congestion::ControllerSwitch;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::{BbrOptions, BrutalServer, ServerBandwidth, Session, configure_receive_windows};
+use super::{BrutalServer, CongestionOptions, ServerBandwidth, Session, configure_receive_windows};
 
 mod forward;
 use forward::Forwarder;
@@ -30,8 +29,7 @@ pub struct ServerOptions {
     pub connection_window: u64,
     pub max_datagram_size: u64,
     pub disable_mtu_discovery: bool,
-    pub new_reno: bool,
-    pub bbr: Option<BbrOptions>,
+    pub congestion: Option<CongestionOptions>,
     pub bandwidth: ServerBandwidth,
     pub upstream_sni: String,
     pub rate_limit: u64,
@@ -42,7 +40,7 @@ pub struct Server {
     endpoint: Endpoint,
     config: Arc<ServerConfig>,
     bandwidth: ServerBandwidth,
-    bbr: Option<BbrOptions>,
+    congestion: Option<CongestionOptions>,
     zero_rtt: bool,
     _replies: JoinSet<()>,
 }
@@ -51,7 +49,7 @@ pub struct Incoming {
     inner: quinn_jls::Incoming,
     config: Arc<ServerConfig>,
     bandwidth: ServerBandwidth,
-    bbr: Option<BbrOptions>,
+    congestion: Option<CongestionOptions>,
     zero_rtt: bool,
 }
 
@@ -94,9 +92,6 @@ impl Server {
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
-        if options.new_reno {
-            transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
-        }
         let mut server = ServerConfig::with_crypto(Arc::new(crypto));
         server.transport_config(Arc::new(transport));
 
@@ -122,7 +117,7 @@ impl Server {
                 endpoint,
                 config: Arc::new(server),
                 bandwidth: options.bandwidth,
-                bbr: options.bbr,
+                congestion: options.congestion,
                 zero_rtt: options.zero_rtt,
                 _replies: replies,
             },
@@ -135,7 +130,7 @@ impl Server {
             inner: self.endpoint.accept().await?,
             config: self.config.clone(),
             bandwidth: self.bandwidth,
-            bbr: self.bbr,
+            congestion: self.congestion,
             zero_rtt: self.zero_rtt,
         })
     }
@@ -173,8 +168,8 @@ impl Incoming {
             connection.close(0u32.into(), b"JLS authentication failed");
             return None;
         };
-        if let Some(bbr) = self.bbr {
-            bbr.select(&control);
+        if let Some(congestion) = self.congestion {
+            congestion.select(&control);
         }
         let mut session = Session::new(None, connection);
         session.brutal = Some(BrutalServer {
