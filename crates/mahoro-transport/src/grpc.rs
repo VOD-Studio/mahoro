@@ -4,24 +4,22 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use h2::client::{ResponseFuture, SendRequest};
-use h2::{Ping, PingPong, SendStream, server};
+use h2::client::ResponseFuture;
+use h2::{SendStream, server};
 use http::header::{CONTENT_TYPE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response as HttpResponse, StatusCode, Uri, Version,
 };
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{sleep, timeout};
 
+use crate::h2stream::pool::{H2Pool, Lease, PendingStream, StreamLimits};
 use crate::h2stream::{ReceiveBody, WRITE_CHUNK, poll_send_capacity};
 
 #[derive(Debug, Default)]
@@ -38,24 +36,7 @@ pub struct GrpcOptions {
 #[derive(Debug)]
 pub struct GrpcClient {
     options: GrpcOptions,
-    connections: Mutex<Vec<Arc<Connection>>>,
-}
-
-#[derive(Debug)]
-struct Connection {
-    client: SendRequest<Bytes>,
-    active: AtomicUsize,
-    closed: Arc<AtomicBool>,
-    peer: Option<IpAddr>,
-    _driver: JoinSet<()>,
-}
-
-struct Lease(Arc<Connection>);
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Relaxed);
-    }
+    pool: H2Pool,
 }
 
 impl GrpcClient {
@@ -63,10 +44,14 @@ impl GrpcClient {
         if options.max_connections == 0 && options.min_streams == 0 && options.max_streams == 0 {
             options.max_connections = 1;
         }
-        Self {
-            options,
-            connections: Mutex::new(Vec::new()),
-        }
+        let limits = StreamLimits {
+            max_connections: options.max_connections,
+            min_streams: options.min_streams,
+            max_streams: options.max_streams,
+            respect_peer_capacity: false,
+        };
+        let pool = H2Pool::new(limits, options.ping_interval, h2::client::Builder::new());
+        Self { options, pool }
     }
 
     pub async fn open<IO, Dial, Connect>(
@@ -79,64 +64,16 @@ impl GrpcClient {
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
-        let request = self.request(authority)?;
-        for retry in [true, false] {
-            let lease = self.reserve(&dial).await?;
-            let peer = lease.0.peer;
-            let result = match lease.0.client.clone().ready().await {
-                Ok(mut client) => client.send_request(request.clone(), false),
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok((response, send)) => {
-                    return Ok((
-                        GrpcStream::new(send, Response::Waiting(response), Some(lease)),
-                        peer,
-                    ));
-                }
-                Err(error) => {
-                    lease.0.closed.store(true, Relaxed);
-                    if !retry {
-                        return Err(io::Error::other(error));
-                    }
-                }
-            }
-        }
-        unreachable!()
-    }
-
-    async fn reserve<IO, Dial, Connect>(&self, dial: &Dial) -> io::Result<Lease>
-    where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
-    {
-        let mut connections = self.connections.lock().await;
-        connections.retain(|connection| !connection.closed.load(Relaxed));
-        let existing = connections
-            .iter()
-            .map(|connection| (connection.active.load(Relaxed), connection))
-            .min_by_key(|(active, _)| *active);
-        let reuse = existing.filter(|&(active, _)| {
-            let active = active as i64;
-            active == 0
-                || if self.options.max_connections <= 0 {
-                    active < self.options.max_streams
-                } else {
-                    active < self.options.min_streams
-                        || connections.len() as i64 >= self.options.max_connections
-                }
-        });
-        let connection = if let Some((_, connection)) = reuse {
-            Arc::clone(connection)
-        } else {
-            let (io, peer) = dial().await?;
-            let connection = Arc::new(Connection::new(io, peer, self.options.ping_interval).await?);
-            connections.push(Arc::clone(&connection));
-            connection
-        };
-        connection.active.fetch_add(1, Relaxed);
-        Ok(Lease(connection))
+        let PendingStream {
+            lease,
+            response,
+            send,
+        } = self.pool.open(self.request(authority)?, dial).await?;
+        let peer = lease.peer();
+        Ok((
+            GrpcStream::new(send, Response::Waiting(response), Some(lease)),
+            peer,
+        ))
     }
 
     fn request(&self, authority: &str) -> io::Result<Request<()>> {
@@ -275,99 +212,6 @@ where
     // Let the proxy handlers observe the connection ending and unregister their statistics.
     streams.detach_all();
     result
-}
-
-impl Connection {
-    async fn new(
-        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        peer: Option<IpAddr>,
-        ping_interval: Duration,
-    ) -> io::Result<Self> {
-        let activity =
-            (!ping_interval.is_zero()).then(|| Arc::new(std::sync::Mutex::new(Instant::now())));
-        let (client, mut connection) = h2::client::handshake(TrackReads {
-            io,
-            activity: activity.clone(),
-        })
-        .await
-        .map_err(io::Error::other)?;
-        let closed = Arc::new(AtomicBool::new(false));
-        let is_closed = Arc::clone(&closed);
-        let mut driver = JoinSet::new();
-        driver.spawn(async move {
-            if let Some((ping, activity)) = connection.ping_pong().zip(activity) {
-                tokio::select! {
-                    _ = connection => {}
-                    () = keepalive(ping, &activity, ping_interval) => {}
-                }
-            } else {
-                let _ = connection.await;
-            }
-            is_closed.store(true, Relaxed);
-        });
-        Ok(Self {
-            client,
-            active: AtomicUsize::new(0),
-            closed,
-            peer,
-            _driver: driver,
-        })
-    }
-}
-
-struct TrackReads<IO> {
-    io: IO,
-    activity: Option<Arc<std::sync::Mutex<Instant>>>,
-}
-
-impl<IO: AsyncRead + Unpin> AsyncRead for TrackReads<IO> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let start = output.filled().len();
-        ready!(Pin::new(&mut self.io).poll_read(cx, output))?;
-        if output.filled().len() != start
-            && let Some(activity) = &self.activity
-        {
-            *activity.lock().unwrap() = Instant::now();
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> AsyncWrite for TrackReads<IO> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        input: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, input)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-}
-
-async fn keepalive(ping: PingPong, activity: &std::sync::Mutex<Instant>, interval: Duration) {
-    let mut ping = ping;
-    loop {
-        let last = *activity.lock().unwrap();
-        sleep_until(last + interval).await;
-        if activity.lock().unwrap().elapsed() < interval {
-            continue;
-        }
-        let pong = timeout(Duration::from_secs(15), ping.ping(Ping::opaque())).await;
-        if !matches!(pong, Ok(Ok(_))) {
-            return;
-        }
-    }
 }
 
 enum Response {

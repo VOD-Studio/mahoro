@@ -1,0 +1,316 @@
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use http::{Method, Request, Version};
+use rand::RngExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+use crate::h2stream::Http2Stream;
+use crate::h2stream::pool::{H2Pool, StreamLimits};
+use crate::packet_stream::{PacketMode, PacketReader};
+use crate::socks5::SocksAddr;
+
+use super::padding::PaddingStream;
+use super::{H2MUX_ID, MuxStream};
+
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Client for sing-mux's HTTP/2 CONNECT sessions.
+pub struct H2MuxClient {
+    pool: H2Pool,
+    padding: bool,
+}
+
+impl H2MuxClient {
+    pub fn new(max_connections: i64, min_streams: i64, max_streams: i64, padding: bool) -> Self {
+        let limits = StreamLimits {
+            max_connections,
+            min_streams,
+            max_streams,
+            respect_peer_capacity: true,
+        };
+        let mut builder = h2::client::Builder::new();
+        builder.max_frame_size(32 * 1024);
+        Self {
+            pool: H2Pool::new(limits, Duration::from_secs(30), builder),
+            padding,
+        }
+    }
+
+    async fn open<IO, Dial, Connect>(&self, dial: Dial) -> io::Result<(Http2Stream, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_2)
+            .uri("localhost")
+            .body(())
+            .map_err(io::Error::other)?;
+        let stream = self
+            .pool
+            .open(request, || async {
+                timeout(TCP_TIMEOUT, async {
+                    let (mut io, peer) = dial().await?;
+                    let mut header = vec![u8::from(self.padding), H2MUX_ID];
+                    if self.padding {
+                        let padding = rand::rng().random_range(256u16..768);
+                        header.push(1);
+                        header.extend_from_slice(&padding.to_be_bytes());
+                        header.resize(header.len() + usize::from(padding), 0);
+                    }
+                    io.write_all(&header).await?;
+                    io.flush().await?;
+                    let io: Box<dyn MuxStream> = if self.padding {
+                        Box::new(PaddingStream::new(io))
+                    } else {
+                        Box::new(io)
+                    };
+                    Ok((io, peer))
+                })
+                .await?
+            })
+            .await?;
+        let peer = stream.lease.peer();
+        Ok((Http2Stream::from_pending(stream, TCP_TIMEOUT), peer))
+    }
+
+    pub async fn connect_tcp<IO, Dial, Connect>(
+        &self,
+        destination: &SocksAddr,
+        dial: Dial,
+    ) -> io::Result<(ClientStream<Http2Stream>, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let (stream, peer) = self.open(dial).await?;
+        Ok((ClientStream::new(stream, 0, destination).await?, peer))
+    }
+
+    pub async fn connect_udp<IO, Dial, Connect>(
+        &self,
+        destination: SocketAddr,
+        dial: Dial,
+    ) -> io::Result<(MuxDatagrams, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let (stream, peer) = self.open(dial).await?;
+        let destination = SocksAddr::from_socket_addr(destination);
+        let stream = ClientStream::new(stream, 3, &destination).await?;
+        Ok((MuxDatagrams::new(Box::new(stream), &destination), peer))
+    }
+}
+
+pub struct MuxDatagrams {
+    mode: PacketMode,
+    reader: Mutex<PacketReader<ReadHalf<Box<dyn MuxStream>>>>,
+    writer: Mutex<WriteHalf<Box<dyn MuxStream>>>,
+}
+
+impl MuxDatagrams {
+    fn new(stream: Box<dyn MuxStream>, destination: &SocksAddr) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            mode: PacketMode::socks5(destination),
+            reader: Mutex::new(PacketReader::new(reader)),
+            writer: Mutex::new(writer),
+        }
+    }
+
+    pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let target = SocksAddr::from_socket_addr(target);
+        let mut writer = self.writer.lock().await;
+        self.mode.write(&mut *writer, &target, payload).await?;
+        writer.flush().await?;
+        Ok(payload.len())
+    }
+
+    pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let (size, source) = self
+            .reader
+            .lock()
+            .await
+            .receive(output, |data| self.mode.decode(data))
+            .await?;
+        let source = source.to_socket_addr().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sing-mux UDP source is not an IP address",
+            )
+        })?;
+        Ok((size, source))
+    }
+}
+
+pub struct ClientStream<IO> {
+    inner: IO,
+    response: Response,
+}
+
+enum Response {
+    Status,
+    ErrorLength { length: u64, shift: u32 },
+    ErrorMessage { text: Vec<u8>, remaining: u64 },
+    Ready,
+    Failed,
+}
+
+impl<IO: AsyncWrite + Unpin> ClientStream<IO> {
+    async fn new(mut inner: IO, flags: u16, destination: &SocksAddr) -> io::Result<Self> {
+        let mut header = flags.to_be_bytes().to_vec();
+        destination.encode(&mut header)?;
+        inner.write_all(&header).await?;
+        inner.flush().await?;
+        Ok(Self {
+            inner,
+            response: Response::Status,
+        })
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for ClientStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let stream = self.get_mut();
+        loop {
+            match &mut stream.response {
+                Response::Ready => return Pin::new(&mut stream.inner).poll_read(cx, output),
+                Response::Failed => return Poll::Ready(Ok(())),
+                Response::Status => {
+                    let status = ready!(read_byte(&mut stream.inner, cx))?;
+                    stream.response = if status == 1 {
+                        Response::ErrorLength {
+                            length: 0,
+                            shift: 0,
+                        }
+                    } else {
+                        Response::Ready
+                    };
+                }
+                Response::ErrorLength { length, shift } => {
+                    let byte = ready!(read_byte(&mut stream.inner, cx))?;
+                    if *shift == 63 && byte > 1 {
+                        stream.response = Response::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid sing-mux error length",
+                        )));
+                    }
+                    *length |= u64::from(byte & 0x7f) << *shift;
+                    if byte < 128 {
+                        stream.response = Response::ErrorMessage {
+                            text: Vec::new(),
+                            remaining: *length,
+                        };
+                    } else {
+                        *shift += 7;
+                    }
+                }
+                Response::ErrorMessage { text, remaining } => {
+                    if *remaining > 0 {
+                        let mut chunk = [0; 1024];
+                        let length = (*remaining).min(chunk.len() as u64) as usize;
+                        let mut message = ReadBuf::new(&mut chunk[..length]);
+                        ready!(Pin::new(&mut stream.inner).poll_read(cx, &mut message))?;
+                        if message.filled().is_empty() {
+                            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        text.extend_from_slice(message.filled());
+                        *remaining -= message.filled().len() as u64;
+                        continue;
+                    }
+                    let error = io::Error::other(format!(
+                        "remote error: {}",
+                        String::from_utf8_lossy(text)
+                    ));
+                    stream.response = Response::Failed;
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+    }
+}
+
+fn read_byte(io: &mut (impl AsyncRead + Unpin), cx: &mut Context<'_>) -> Poll<io::Result<u8>> {
+    let mut byte = [0];
+    let mut buffer = ReadBuf::new(&mut byte);
+    ready!(Pin::new(io).poll_read(cx, &mut buffer))?;
+    Poll::Ready(
+        buffer
+            .filled()
+            .first()
+            .copied()
+            .ok_or(io::ErrorKind::UnexpectedEof.into()),
+    )
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for ClientStream<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn resumes_the_remote_error_after_a_partial_response() {
+        let (io, mut peer) = tokio::io::duplex(512);
+        let target = SocksAddr::from_socket_addr("127.0.0.1:443".parse().unwrap());
+        let mut stream = ClientStream::new(io, 0, &target).await.unwrap();
+        let mut header = [0; 9];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header, [0, 0, 1, 127, 0, 0, 1, 1, 187]);
+
+        peer.write_all(&[1, 128]).await.unwrap();
+        let mut data = [0; 8];
+        tokio::select! {
+            biased;
+            result = stream.read(&mut data) => panic!("incomplete response: {result:?}"),
+            () = ready(()) => {}
+        }
+        peer.write_u8(1).await.unwrap();
+        peer.write_all(&[b'x'; 128]).await.unwrap();
+        let error = stream.read(&mut data).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("remote error: {}", "x".repeat(128))
+        );
+    }
+}

@@ -63,6 +63,7 @@
 - [VMess 握手与分帧实机对照](app-cases/vmess-framing-parity.py) **28/28**，读取实际请求头区分 AEAD 和旧版 `alterId` 握手，通过 mihomo 中继验证双向 TCP 和 UDP。覆盖 AES-GCM、ChaCha20-Poly1305 的长度掩码、`global-padding` 和 `authenticated-length`，以及 AES-128-CFB 的流加密和分块校验、`none` 的 TCP 透明字节流和 UDP 分帧。
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
+- 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。出站显式 SMUX、YAMux 和 TCP Brutal 仍待迁移。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
 - [VMess 和 VLESS HTTP/1.1 实机对照](app-cases/proxy-http1-parity.py) **11/11**。明文和 TLS 均验证实际 TCP、UDP 与首包的 HTTP 封装。覆盖默认 GET、`http-opts` 自定义方法、路径转义、Host 列表与国际化域名、请求头和 `dialer-proxy`，以及分片响应头和无效配置。读取响应头后原样转发后续字节。
 - [WebSocket 出站早期数据实机对照](app-cases/proxy-ws-early-data-parity.py) **13/13**。VMess、VLESS 和 Trojan 验证路径后缀、自定义请求头、旧版 `ed` 查询参数、关闭早期数据及无效配置。明文、TLS 和 HTTPUpgrade 均通过实际 TCP、UDP 转发验证，剩余首包字节在同一连接继续发送。无效配置由原生 CLI 拒绝，Front Door 的 `-t` 使用 Go 输出兼容诊断。
 - 同一脚本的 HTTPUpgrade 快速开启实机对照 **11/11**。中继收到请求头外的代理字节后才返回 `101`，覆盖 VMess、VLESS、Trojan 及来自 `ed` 订阅链接的 VLESS 节点。已验证快速开启可与早期数据共用，状态码或升级响应头错误时读取失败。
@@ -252,7 +253,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**118/118**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**119/119**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
@@ -332,6 +333,7 @@ python3 rust/app-cases/sniffer-quic-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/vmess-framing-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/sing-mux-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http1-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/snell-tcp-parity.py --front-door rust/app/target/debug/mihomo
@@ -357,6 +359,7 @@ python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mi
 
 ## 后续兼容范围
 
+- 控制面对照在具有非回环 IPv6 单播地址的隔离环境通过 **78/78**。仅有 IPv6 回环地址时，参考 mihomo 清除 TUN 的默认 `inet6-address`，Mahoro 仍返回该字段，`GET /configs` 及 PATCH、重载后的共 **3 项**对照待对齐。[IPv6 配置基线](research/yaml-and-structure.md)
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。VMess 和 VLESS 的 gRPC 入站仍待迁移。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。

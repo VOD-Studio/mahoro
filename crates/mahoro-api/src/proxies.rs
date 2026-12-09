@@ -63,7 +63,8 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
         .map(|store| store.url_history())
         .unwrap_or_default();
     let alive = proxy.delay_store().is_none_or(|store| store.alive());
-    let uot = (!group && flag("udp-over-tcp"))
+    let uot = info.uot
+        || (!group && flag("udp-over-tcp"))
         || matches!(
             info.proxy_type,
             ProxyType::Snell | ProxyType::Trojan | ProxyType::Vless | ProxyType::Vmess
@@ -79,7 +80,7 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
     let mut result = json!({
         "type": info.proxy_type, "name": info.name, "udp": info.udp && !flag("disable-udp"),
         "uot": uot, "xudp": xudp, "tfo": info.tfo, "mptcp": info.mptcp,
-        "smux": false, "interface": if group { "" } else { string("interface-name") },
+        "smux": info.smux, "interface": if group { "" } else { string("interface-name") },
         "routing-mark": match definition.filter(|_| !group).and_then(|def| def.get("routing-mark")) {
             Some(DynValue::Int(value)) => *value,
             Some(DynValue::Uint(value)) => *value as i64,

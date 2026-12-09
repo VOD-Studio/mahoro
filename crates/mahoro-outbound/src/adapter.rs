@@ -381,6 +381,10 @@ pub struct ProxyInfo {
     pub tfo: bool,
     pub mptcp: bool,
     pub xudp: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smux: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uot: bool,
     pub alive: bool,
     pub history: Vec<DelayHistory>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,6 +409,10 @@ pub struct DialContext {
 
 /// Dials through a named proxy in the active configuration.
 pub trait ProxyDialer: Send + Sync {
+    fn track_tcp(&self, dial: TrackedStream, _metadata: Metadata) -> BoxedStream {
+        dial.stream
+    }
+
     fn dial<'a>(
         &'a self,
         name: &'a str,
@@ -458,6 +466,13 @@ impl DialContext {
             let context = Self::new(self.dialer.clone(), self.resolver.clone())
                 .with_proxy_dialer(runtime.clone());
             runtime.check_provider_health(providers, &context).await;
+        }
+    }
+
+    pub(crate) fn track_tcp(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
+        match &self.proxy_dialer {
+            Some(runtime) => runtime.track_tcp(dial, metadata),
+            None => dial.stream,
         }
     }
 
@@ -847,6 +862,8 @@ pub trait ProxyAdapter: Send + Sync {
             tfo: false,
             mptcp: false,
             xudp: false,
+            smux: false,
+            uot: false,
             alive: self.alive(),
             history: self.delay_history(),
             now: self.now(),

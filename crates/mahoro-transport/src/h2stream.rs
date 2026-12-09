@@ -1,18 +1,25 @@
-//! HTTP/2 duplex streams for VMess and VLESS use a PUT request.
+//! HTTP/2 request and response bodies used as bidirectional byte streams.
 
+pub(crate) mod pool;
+
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
+use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream};
 use http::header::{ACCEPT_ENCODING, USER_AGENT};
-use http::{Method, Request, Uri, Version};
+use http::{Method, Request, StatusCode, Uri, Version};
 use rand::seq::IndexedRandom;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
+use tokio::time::{Sleep, sleep};
 
 use crate::http_path::request_path;
+use pool::{Lease, PendingStream};
 
 pub(crate) const WRITE_CHUNK: usize = 16 * 1024;
 
@@ -75,27 +82,52 @@ pub async fn connect_http2(
     }
     Ok(Http2Stream {
         send,
-        read: ReceiveBody::new(response.into_body()),
+        read: ResponseBody::Reading(ReceiveBody::new(response.into_body())),
         shutdown: false,
         _driver: Some(driver),
+        _lease: None,
     })
 }
 
 /// An open request body (writes) and response body (reads) on one HTTP/2 connection.
 pub struct Http2Stream {
     send: SendStream<Bytes>,
-    read: ReceiveBody,
+    read: ResponseBody,
     shutdown: bool,
     _driver: Option<JoinSet<()>>,
+    _lease: Option<Lease>,
+}
+
+enum ResponseBody {
+    Waiting {
+        response: ResponseFuture,
+        deadline: Pin<Box<Sleep>>,
+    },
+    Reading(ReceiveBody),
+    Ended,
 }
 
 impl Http2Stream {
     pub(crate) fn from_bodies(send: SendStream<Bytes>, receive: RecvStream) -> Self {
         Self {
             send,
-            read: ReceiveBody::new(receive),
+            read: ResponseBody::Reading(ReceiveBody::new(receive)),
             shutdown: false,
             _driver: None,
+            _lease: None,
+        }
+    }
+
+    pub(crate) fn from_pending(stream: PendingStream, timeout: Duration) -> Self {
+        Self {
+            send: stream.send,
+            read: ResponseBody::Waiting {
+                response: stream.response,
+                deadline: Box::pin(sleep(timeout)),
+            },
+            shutdown: false,
+            _driver: None,
+            _lease: Some(stream.lease),
         }
     }
 }
@@ -180,7 +212,33 @@ impl AsyncRead for Http2Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.read.poll_read(cx, out)
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let ResponseBody::Waiting { response, deadline } = &mut self.read {
+            let result = match Pin::new(response).poll(cx) {
+                Poll::Ready(response) => response.map_err(io::Error::other),
+                Poll::Pending if deadline.as_mut().poll(cx).is_ready() => {
+                    self.send.send_reset(h2::Reason::CANCEL);
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            self.read = ResponseBody::Ended;
+            let response = result?;
+            if response.status() != StatusCode::OK {
+                return Poll::Ready(Err(io::Error::other(format!(
+                    "unexpected status: {} {}",
+                    response.status().as_u16(),
+                    response.status(),
+                ))));
+            }
+            self.read = ResponseBody::Reading(ReceiveBody::new(response.into_body()));
+        }
+        match &mut self.read {
+            ResponseBody::Reading(body) => body.poll_read(cx, out),
+            _ => Poll::Ready(Ok(())),
+        }
     }
 }
 

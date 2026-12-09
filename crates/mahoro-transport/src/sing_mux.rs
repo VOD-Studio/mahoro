@@ -1,6 +1,7 @@
 //! sing-mux session negotiation and per-stream framing.
 
 mod brutal;
+mod client;
 mod padding;
 mod yamux_keepalive;
 
@@ -24,9 +25,12 @@ use crate::socks5::SocksAddr;
 use padding::PaddingStream;
 
 pub use brutal::{BrutalRates, exchange_brutal};
+pub use client::{ClientStream, H2MuxClient, MuxDatagrams};
 
 pub const DESTINATION: &str = "sp.mux.sing-box.arpa";
+pub const DESTINATION_PORT: u16 = 444;
 pub const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
+const H2MUX_ID: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -126,7 +130,7 @@ where
             })
             .await
         }
-        2 => {
+        H2MUX_ID => {
             serve_h2mux(io, |stream| {
                 handle(
                     Box::new(stream),

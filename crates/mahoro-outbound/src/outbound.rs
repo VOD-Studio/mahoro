@@ -70,6 +70,7 @@ use crate::adapter::{
 mod ech;
 mod rematch;
 mod shadowsocks_plugin;
+mod sing_mux;
 mod snell;
 mod websocket;
 
@@ -2783,6 +2784,25 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 
 /// Parses a proxy whose relative file references use the configuration home.
 pub fn parse_proxy_at(
+    map: &IndexMap<String, DynValue>,
+    home: &Path,
+) -> Result<Arc<dyn ProxyAdapter>, String> {
+    parse_proxy_from_provider(map, home, "")
+}
+
+pub fn parse_proxy_from_provider(
+    map: &IndexMap<String, DynValue>,
+    home: &Path,
+    provider_name: &str,
+) -> Result<Arc<dyn ProxyAdapter>, String> {
+    sing_mux::SingMuxAdapter::wrap(
+        parse_base_proxy(map, home)?,
+        &StructureDecoder::new_proxy_or_inbound(map),
+        provider_name,
+    )
+}
+
+fn parse_base_proxy(
     map: &IndexMap<String, DynValue>,
     home: &Path,
 ) -> Result<Arc<dyn ProxyAdapter>, String> {

@@ -62,6 +62,10 @@ pub(crate) fn validate_upstreams(
 }
 
 impl ProxyDialer for RuntimeProxyDialer {
+    fn track_tcp(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
+        self.track(dial, metadata)
+    }
+
     fn dial<'a>(
         &'a self,
         name: &'a str,

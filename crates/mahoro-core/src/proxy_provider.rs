@@ -19,7 +19,7 @@ use mahoro_outbound::adapter::{
     RematchTarget, TrackedDatagram, url_test_delay_expected,
 };
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
-use mahoro_outbound::outbound::parse_proxy_at;
+use mahoro_outbound::outbound::parse_proxy_from_provider;
 use mahoro_outbound::provider::{
     NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
 };
@@ -685,7 +685,7 @@ impl ProxyParser {
                 self.overrides
                     .apply(&mut definition, original)
                     .map_err(|error| format!("proxy {index} override error: {error}"))?;
-                let adapter = parse_proxy_at(&definition, &self.home)
+                let adapter = parse_proxy_from_provider(&definition, &self.home, name)
                     .map_err(|error| format!("proxy {index} error: {error}"))?;
                 Ok(Arc::new(ProviderProxy {
                     provider_name: name.to_owned(),

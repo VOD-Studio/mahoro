@@ -1,0 +1,233 @@
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use mahoro_common::metadata::{InboundType, Metadata};
+use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_transport::sing_mux::{DESTINATION, DESTINATION_PORT, H2MuxClient, MuxDatagrams};
+
+use crate::adapter::{
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
+    DirectIpPreference, ProxyAdapter, ProxyInfo, ProxyType, RematchTarget, TrackedDatagram,
+    resolve_direct_udp_target, with_remote_ip,
+};
+
+pub(super) struct SingMuxAdapter {
+    adapter: Arc<dyn ProxyAdapter>,
+    client: H2MuxClient,
+    only_tcp: bool,
+    statistic: bool,
+    ip_preference: DirectIpPreference,
+    server: String,
+    provider_name: String,
+}
+
+impl SingMuxAdapter {
+    pub(super) fn wrap(
+        adapter: Arc<dyn ProxyAdapter>,
+        definition: &StructureDecoder<'_>,
+        provider_name: &str,
+    ) -> Result<Arc<dyn ProxyAdapter>, String> {
+        // mihomo only inspects smux when it is a mapping.
+        let Some(DynValue::Map(fields)) = definition.get("smux") else {
+            return Ok(adapter);
+        };
+        let options = StructureDecoder::new_proxy_or_inbound(fields);
+        let flag = |field| {
+            options
+                .get_bool_opt(field)
+                .map(|value| value.unwrap_or_default())
+                .map_err(|err| err.to_string())
+        };
+        let integer = |field| {
+            options
+                .get_i64_opt(field)
+                .map(|value| value.unwrap_or_default())
+                .map_err(|err| err.to_string())
+        };
+        let protocol = options
+            .get_string_opt("protocol")
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        let only_tcp = flag("only-tcp")?;
+        let statistic = flag("statistic")?;
+        let padding = flag("padding")?;
+        let max_connections = integer("max-connections")?;
+        let min_streams = integer("min-streams")?;
+        let max_streams = integer("max-streams")?;
+        let brutal = match options.get("brutal-opts") {
+            Some(DynValue::Map(fields)) => {
+                let options = StructureDecoder::new_proxy_or_inbound(fields);
+                for key in ["up", "down"] {
+                    options.get_string_opt(key).map_err(|err| err.to_string())?;
+                }
+                options
+                    .get_bool_opt("enabled")
+                    .map_err(|err| err.to_string())?
+                    .unwrap_or_default()
+            }
+            Some(DynValue::Null) | None => false,
+            Some(_) => return Err("'brutal-opts' is not a map".to_owned()),
+        };
+        if !flag("enabled")? {
+            return Ok(adapter);
+        }
+        match protocol.as_str() {
+            "" | "h2mux" => {}
+            "smux" | "yamux" => return Err(format!("sing-mux protocol {protocol} is unavailable")),
+            _ => return Err(format!("unknown protocol: {protocol}")),
+        }
+        if brutal {
+            return Err("outbound sing-mux TCP Brutal is unavailable".to_owned());
+        }
+        let ip_version = definition
+            .get_string_opt("ip-version")
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        let server = definition
+            .get_string_opt("server")
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        Ok(Arc::new(Self {
+            adapter,
+            client: H2MuxClient::new(max_connections, min_streams, max_streams, padding),
+            only_tcp,
+            statistic,
+            ip_preference: DirectIpPreference::from_config(&ip_version),
+            server,
+            provider_name: provider_name.to_owned(),
+        }))
+    }
+
+    async fn dial_carrier(&self, ctx: &DialContext) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+        let metadata = Metadata {
+            inbound_type: InboundType::Inner,
+            host: DESTINATION.to_owned(),
+            dst_port: DESTINATION_PORT,
+            ..Default::default()
+        };
+        let stream = if self.statistic {
+            let mut dial = self.adapter.dial_tracked(&metadata, ctx).await?;
+            if let Some(provider) = dial.provider_chain.first_mut() {
+                self.provider_name().clone_into(provider);
+            }
+            ctx.track_tcp(dial, metadata)
+        } else {
+            self.adapter.dial_tcp(&metadata, ctx).await?
+        };
+        let peer = stream.as_ref().remote_ip();
+        Ok((stream, peer))
+    }
+}
+
+impl ProxyAdapter for SingMuxAdapter {
+    fn name(&self) -> &str {
+        self.adapter.name()
+    }
+
+    fn proxy_type(&self) -> ProxyType {
+        self.adapter.proxy_type()
+    }
+
+    fn support_udp(&self) -> bool {
+        !self.only_tcp || self.adapter.support_udp()
+    }
+
+    fn provider_name(&self) -> &str {
+        &self.provider_name
+    }
+
+    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+        self.adapter.is_l3_protocol(metadata)
+    }
+
+    fn dialer_proxy(&self) -> Option<&str> {
+        self.adapter.dialer_proxy()
+    }
+
+    fn rematch_target(&self) -> Option<&RematchTarget> {
+        self.adapter.rematch_target()
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let target = super::metadata_to_socks_addr(metadata)?;
+            let (stream, peer) = self
+                .client
+                .connect_tcp(&target, || self.dial_carrier(ctx))
+                .await?;
+            let remote = target
+                .to_socket_addr()
+                .map(|addr| addr.ip().to_canonical())
+                .or(peer);
+            Ok(with_remote_ip(Box::new(stream), remote))
+        })
+    }
+
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        if self.only_tcp {
+            return self.adapter.dial_datagram(metadata, ctx);
+        }
+        Box::pin(async move {
+            let destination =
+                resolve_direct_udp_target(&ctx.resolver, metadata, self.ip_preference).await?;
+            let (socket, _) = self
+                .client
+                .connect_udp(destination, || self.dial_carrier(ctx))
+                .await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(socket),
+                destination,
+                direct_ip_preference: None,
+                chain: vec![self.name().to_owned()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: self.server.clone(),
+            })
+        })
+    }
+
+    fn record_delay(&self, delay_ms: u16) {
+        self.adapter.record_delay(delay_ms);
+    }
+
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.adapter.delay_history()
+    }
+
+    fn delay_store(&self) -> Option<&DelayStore> {
+        self.adapter.delay_store()
+    }
+
+    fn info(&self) -> ProxyInfo {
+        let mut info = self.adapter.info();
+        info.smux = true;
+        info.udp = self.support_udp();
+        info.uot |= !self.only_tcp;
+        info
+    }
+}
+
+impl DatagramSocket for MuxDatagrams {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(self.send_to(payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(self.recv_from(buffer))
+    }
+}
