@@ -20,7 +20,7 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
-FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox")
+FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox", "safari")
 CHROME_FINGERPRINTS = ("chrome", "chrome120")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
 
@@ -245,6 +245,7 @@ def main():
                 "android": ("tls12", "traffic-h1-tls12-chacha"),
                 "chrome": ("tls12", "mlkem", "x25519"),
                 "firefox": ("tls12", "mlkem", "x25519", "p256", "p384"),
+                "safari": ("tls12", "mlkem", "x25519", "p384"),
                 "firefox120": ("tls12", "ca", "p256"),
             }.get(fingerprint, ("tls12", "ca"))
             for profile in profiles:

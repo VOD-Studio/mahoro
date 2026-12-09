@@ -16,6 +16,7 @@ use rustls_shaped::client::{
 use rustls_shaped::compress::{
     BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR,
 };
+use rustls_shaped::crypto::SupportedKxGroup;
 use rustls_shaped::pki_types::ServerName;
 use rustls_shaped::{
     CertificateCompressionAlgorithm, CipherSuite, ClientConnection, Error, NamedGroup,
@@ -61,16 +62,9 @@ fn connection(
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     let profile = BrowserProfile::named(name)
         .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
+    let wire = profile.wire();
     let real_ech = options.ech.is_some();
-    if real_ech
-        && !matches!(
-            profile,
-            BrowserProfile::Firefox120
-                | BrowserProfile::Firefox148
-                | BrowserProfile::Chrome120
-                | BrowserProfile::Chrome133
-        )
-    {
+    if real_ech && !wire.extension_order.contains(&ECH) {
         return Err(CaError::Tls(format!(
             "ECH with the {name} client fingerprint is unavailable"
         ))
@@ -81,12 +75,7 @@ fn connection(
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
-    let hybrid = match profile {
-        BrowserProfile::Chrome133 => Some(crate::kem::X25519_MLKEM768),
-        BrowserProfile::Firefox148 => Some(crate::kem::X25519_MLKEM768_REUSE_X25519),
-        _ => None,
-    };
-    if let Some(hybrid) = hybrid {
+    if let Some(hybrid) = wire.hybrid_key_exchange {
         Arc::make_mut(&mut provider).kx_groups.push(hybrid);
     }
     let versions = if matches!(profile, BrowserProfile::Android11) {
@@ -96,7 +85,7 @@ fn connection(
     };
     let mut config =
         shaped_client_config_with_ech(options, provider, versions, options.ech.as_ref())?;
-    config.cert_decompressors = profile.wire().cert_decompressors.to_vec();
+    config.cert_decompressors = wire.cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
     config.client_hello_customizer = Some(Arc::new(Fingerprint { profile, real_ech }));
     let name = options
@@ -122,6 +111,7 @@ const SUPPORTED_VERSIONS: u16 = 43;
 #[derive(Clone, Copy, Debug)]
 enum BrowserProfile {
     Safari16,
+    Safari26,
     Chrome120,
     Chrome133,
     Firefox120,
@@ -133,6 +123,7 @@ impl BrowserProfile {
     fn named(name: &str) -> Option<Self> {
         match name {
             "safari16" => Some(Self::Safari16),
+            "safari" => Some(Self::Safari26),
             "chrome120" => Some(Self::Chrome120),
             "chrome" => Some(Self::Chrome133),
             "firefox120" => Some(Self::Firefox120),
@@ -145,6 +136,7 @@ impl BrowserProfile {
     fn wire(self) -> &'static WireProfile {
         match self {
             Self::Safari16 => &SAFARI16,
+            Self::Safari26 => &SAFARI26,
             Self::Chrome120 => &CHROME120,
             Self::Chrome133 => &CHROME133,
             Self::Firefox120 => &FIREFOX120,
@@ -161,6 +153,7 @@ struct WireProfile {
     versions: &'static [u16],
     extension_order: &'static [u16],
     cert_decompressors: &'static [&'static dyn CertDecompressor],
+    hybrid_key_exchange: Option<&'static dyn SupportedKxGroup>,
 }
 
 // Wire fields from the browser presets in Mihomo's pinned uTLS.
@@ -176,6 +169,21 @@ const SAFARI16: WireProfile = WireProfile {
     versions: &[0x0304, 0x0303, 0x0302, 0x0301],
     extension_order: &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
     cert_decompressors: &[ZLIB_DECOMPRESSOR],
+    hybrid_key_exchange: None,
+};
+
+const SAFARI26: WireProfile = WireProfile {
+    cipher_suites: &[
+        0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
+        0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    signatures: &[
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+    ],
+    groups: &[0x11ec, 29, 23, 24, 25],
+    versions: &[0x0304, 0x0303],
+    hybrid_key_exchange: Some(crate::kem::X25519_MLKEM768),
+    ..SAFARI16
 };
 
 const CHROME120: WireProfile = WireProfile {
@@ -192,6 +200,7 @@ const CHROME120: WireProfile = WireProfile {
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS, ECH,
     ],
     cert_decompressors: &[BROTLI_DECOMPRESSOR],
+    hybrid_key_exchange: None,
 };
 
 const CHROME133: WireProfile = WireProfile {
@@ -199,6 +208,7 @@ const CHROME133: WireProfile = WireProfile {
     extension_order: &[
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS_NEW, ECH,
     ],
+    hybrid_key_exchange: Some(crate::kem::X25519_MLKEM768),
     ..CHROME120
 };
 
@@ -230,6 +240,7 @@ const FIREFOX120: WireProfile = WireProfile {
         ECH,
     ],
     cert_decompressors: &[],
+    hybrid_key_exchange: None,
 };
 
 const FIREFOX148: WireProfile = WireProfile {
@@ -252,6 +263,7 @@ const FIREFOX148: WireProfile = WireProfile {
         ECH,
     ],
     cert_decompressors: &[ZLIB_DECOMPRESSOR, BROTLI_DECOMPRESSOR, &ZstdDecompressor],
+    hybrid_key_exchange: Some(crate::kem::X25519_MLKEM768_REUSE_X25519),
     ..FIREFOX120
 };
 
@@ -267,6 +279,7 @@ const ANDROID11: WireProfile = WireProfile {
     versions: &[],
     extension_order: &[0, 23, 65281, 10, 11, 5, 13],
     cert_decompressors: &[],
+    hybrid_key_exchange: None,
 };
 
 #[derive(Debug)]
@@ -291,7 +304,7 @@ impl ClientHelloCustomizer for Fingerprint {
         let mut groups = wire.groups.to_vec();
         let mut versions = wire.versions.to_vec();
         match self.profile {
-            BrowserProfile::Safari16 => {
+            BrowserProfile::Safari16 | BrowserProfile::Safari26 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
             }
             BrowserProfile::Chrome120 | BrowserProfile::Chrome133 => {
@@ -386,7 +399,10 @@ impl ClientHelloCustomizer for Fingerprint {
 
         if matches!(
             self.profile,
-            BrowserProfile::Safari16 | BrowserProfile::Chrome120 | BrowserProfile::Chrome133
+            BrowserProfile::Safari16
+                | BrowserProfile::Safari26
+                | BrowserProfile::Chrome120
+                | BrowserProfile::Chrome133
         ) {
             let mut random = [0; 5];
             getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
@@ -398,7 +414,10 @@ impl ClientHelloCustomizer for Fingerprint {
                 .with_cipher_suite_position(0)
                 .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
                 .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
-            if !matches!(self.profile, BrowserProfile::Chrome133) {
+            if matches!(
+                self.profile,
+                BrowserProfile::Safari16 | BrowserProfile::Chrome120
+            ) {
                 order.push(PADDING);
                 plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
             }
@@ -423,10 +442,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 .into_iter()
                 .map(ProtocolVersion::from)
                 .collect::<Vec<_>>();
-            let shares = if matches!(
-                self.profile,
-                BrowserProfile::Chrome133 | BrowserProfile::Firefox148
-            ) {
+            let shares = if wire.hybrid_key_exchange.is_some() {
                 vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519]
             } else {
                 vec![NamedGroup::X25519]
@@ -511,6 +527,7 @@ impl CertDecompressor for ZstdDecompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::EchSource;
     use rustls_shaped::compress::{CertCompressor, CompressionFailed, CompressionLevel};
     use rustls_shaped::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::{Read, Write};
@@ -596,6 +613,29 @@ mod tests {
     async fn firefox148_decodes_zstd_certificate_with_the_reused_x25519_share() {
         handshake_with_compressed_certificate("firefox", NamedGroup::X25519, &Zstd).await;
         assert!(ZSTD_USED.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn safari26_rejects_ech_before_emitting_a_client_hello() {
+        let options = TlsClientOptions {
+            client_fingerprint: Some("safari".to_owned()),
+            ech: Some(EchSource::Config(Vec::new())),
+            ..Default::default()
+        };
+        let (carrier, mut peer) = duplex(8 * 1024);
+        let Err((TlsClientError::Ca(CaError::Tls(reason)), carrier)) =
+            connect(carrier, &options, "private.example", false).await
+        else {
+            panic!("Safari ECH should fail during fingerprint selection");
+        };
+        assert_eq!(
+            reason,
+            "ECH with the safari client fingerprint is unavailable"
+        );
+        drop(carrier);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert!(received.is_empty());
     }
 
     async fn handshake_with_compressed_certificate(

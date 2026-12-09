@@ -82,6 +82,8 @@
 
 - VMess TLSMirror 出站支持 `client-fingerprint: safari16`。独立 Mahoro 和 Front Door 在 TLS 1.2 AES-GCM 与 TLS 1.3 上均通过固定版 Mihomo 的 ClientHello 实机对照。对照归一化随机值与临时密钥，对比密码套件及扩展的顺序与内容。TCP、UDP 转发和三种内嵌 HTTP 流量用例均通过，Front Door 回退日志为空。[Safari 16 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
+- VMess TLSMirror 的 `client-fingerprint: safari` 对应 Safari 26.3。独立 Mahoro 和 Front Door 均与固定版 Mihomo 完成 ClientHello 和 TCP、UDP 对照，覆盖 TLS 1.2 AES-GCM、TLS 1.3 的 X25519MLKEM768 与独立 X25519 份额、P-384 握手重试，以及三组内嵌 HTTP 流量。Front Door 回退日志为空。固定版 Safari 26.3 预设缺少外层 ECH 扩展槽。配置 ECH 时，Mahoro 在发送 ClientHello 前拒绝该组合，独立二进制和 Front Door 均通过有效 ECH 配置的实机拒绝检查。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
+
 - VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: firefox120`。TLS 1.2 AES-GCM 和 TLS 1.3 实机对照覆盖 ClientHello 扩展顺序、委托凭据通告、记录大小限制、双密钥份额，以及占位 ECH 的 AEAD 选项和 239 字节密文。参考 Mihomo 只保留首个 X25519 份额的私钥，服务端选择首包中的 P-256 时，独立 Mahoro 和 Front Door 均发送相同的 `illegal_parameter` 告警。TCP、UDP 和三组内嵌 HTTP 流量用例均通过，回退日志为空。[Firefox 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
@@ -400,6 +402,7 @@ python3 rust/app-cases/vmess-tlsmirror-enrollment-parity.py --front-door rust/ap
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari16 --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint firefox120 --front-door rust/app/target/debug/mihomo
