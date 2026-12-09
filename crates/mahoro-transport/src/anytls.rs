@@ -1,12 +1,14 @@
-//! AnyTLS authentication and session record padding.
+//! AnyTLS authentication, record padding and multiplexed sessions.
 
 mod padding;
+mod session;
 
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub use padding::{DEFAULT_PADDING_SCHEME, PaddingScheme};
+pub use session::{ClientPadding, ClientSession, Stream, serve};
 
 /// Checks the password digest before consuming padding and leaves session data unread.
 pub async fn read_authentication<User>(
