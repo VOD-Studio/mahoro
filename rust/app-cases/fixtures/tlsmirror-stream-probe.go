@@ -229,15 +229,22 @@ func serveCover(profile string) error {
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
 	}
-	if profile == "tls12" {
+	if profile == "tls12" || profile == "traffic-h1-tls12" || profile == "traffic-h1-tls12-chacha" {
 		config.MinVersion = tls.VersionTLS12
 		config.MaxVersion = tls.VersionTLS12
 		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+		if profile == "traffic-h1-tls12-chacha" {
+			config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256}
+		}
 	}
+	httpProfile := profile
 	switch profile {
 	case "p256":
 		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	case "traffic-h1":
+		config.NextProtos = []string{"http/1.1"}
+	case "traffic-h1-tls12", "traffic-h1-tls12-chacha":
+		httpProfile = "traffic-h1"
 		config.NextProtos = []string{"http/1.1"}
 	case "traffic-h2":
 		config.NextProtos = []string{"h2"}
@@ -250,8 +257,8 @@ func serveCover(profile string) error {
 	fmt.Println(listener.Addr())
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: trust})
 	fmt.Println(base64.StdEncoding.EncodeToString(certPEM))
-	if profile == "traffic-h1" || profile == "traffic-h2" {
-		server := coverHTTPServer(profile)
+	if httpProfile == "traffic-h1" || httpProfile == "traffic-h2" {
+		server := coverHTTPServer(httpProfile)
 		defer server.Close()
 		go func() { _ = server.Serve(listener) }()
 		_, err = io.Copy(io.Discard, os.Stdin)

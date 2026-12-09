@@ -105,7 +105,10 @@ def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False,
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-traffic-") as home, ExitStack() as stack:
         fallback = Path(home, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        address, fingerprint, events = cover(stack, peer, "traffic-h2" if h2 else "traffic-h1")
+        profile = "traffic-h2" if h2 else "traffic-h1"
+        if client_fingerprint == "android":
+            profile = "traffic-h1-tls12"
+        address, fingerprint, events = cover(stack, peer, profile)
         listener = {
             "name": "TLSMirror", "type": "vmess", "listen": LOOPBACK, "port": port,
             "users": [{"uuid": UUID, "username": "inside"}],
@@ -114,6 +117,10 @@ def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False,
         node = fixture["node"]("Traffic", port) | {"fingerprint": fingerprint}
         if client_fingerprint:
             node["client-fingerprint"] = client_fingerprint
+        if client_fingerprint == "android":
+            for options in (listener["tlsmirror-config"], node["tlsmirror-opts"]):
+                options["explicit-nonce-ciphersuites"] = [49195]
+            node["alpn"] = ["h2"]
         if h2:
             node["alpn"] = ["h2"]
         node["tlsmirror-opts"]["embedded-traffic-generator"] = {"steps": steps(background)}
@@ -177,7 +184,10 @@ def main():
         for binary in (args.original, args.build, args.front_door):
             if binary:
                 client = str(Path(binary).resolve())
-                for h2, background in ((False, False), (True, False), (True, True)):
+                modes = ((False, False),) if args.client_fingerprint == "android" else (
+                    (False, False), (True, False), (True, True),
+                )
+                for h2, background in modes:
                     exercise(client, original, peer, tcp, datagram, h2=h2, background=background,
                              client_fingerprint=args.client_fingerprint)
 

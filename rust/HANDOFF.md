@@ -88,7 +88,7 @@
 
 - Firefox 120 指纹可以和 VMess TLSMirror 的真实 ECH 一起使用。TCP 和 UDP 客户端均通过固定版 Mihomo 的 ECH 服务端校验，测试检查公开与私有 SNI、外层 ClientHello 扩展顺序和 ECH 密文长度，以及客户端拒绝失效密钥。TLS 后端保留压缩扩展的准确字节，使内层握手记录与服务端重建一致。uTLS 的内层加密套件过滤和填充仅在指纹连接启用。[真实 ECH 实机对照](app-cases/vmess-tlsmirror-ech-parity.py) · [本地后端改动](../vendor/shaped-rustls/MAHORO.md)
 
-- Android OkHttp 的参考 ClientHello 已在 TLS 1.2 AES-GCM 承载上抓包确认，包含 32 字节会话 ID，省略 `supported_versions` 和 ALPN。当前 shaped-rustls 扩展控制拒绝省略 `supported_versions`，Android 预设仍待迁移。
+- VMess TLSMirror 的 `client-fingerprint: android` 在 TLS 1.2 AES-GCM 和 ChaCha20-Poly1305 承载上与固定版 Mihomo 完成抓包和 TCP/UDP 对照。ClientHello 包含 32 字节会话 ID，省略 `supported_versions` 和 ALPN。ChaCha20-Poly1305 用例先通过内嵌 HTTP/1.1 产生双向应用数据。单元测试确认 TLS 1.3 握手仍要求 `supported_versions`。Go 基线另验证了 TLS 1.1 ECDHE-RSA CBC 转发，旧版 TLS 与仅提供旧 CBC 或 RSA 密钥交换套件的上游仍待迁移。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -397,6 +397,7 @@ python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint sa
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint firefox120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-ech-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint android --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo

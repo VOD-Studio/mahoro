@@ -443,14 +443,14 @@ fn apply_extension_plan(
 
     for extension in extensions.disabled_extensions() {
         match ExtensionType::from(extension.0) {
-            ExtensionType::SupportedVersions
-            | ExtensionType::SignatureAlgorithms
-            | ExtensionType::KeyShare => {
+            ExtensionType::SignatureAlgorithms | ExtensionType::KeyShare => {
                 return Err(Error::General(
                     "ClientHello extension plan cannot disable a required extension".into(),
                 ));
             }
-            ExtensionType::EllipticCurves if supported_versions.tls13 => {
+            ExtensionType::SupportedVersions | ExtensionType::EllipticCurves
+                if supported_versions.tls13 =>
+            {
                 return Err(Error::General(
                     "ClientHello extension plan cannot disable a required extension".into(),
                 ));
@@ -468,6 +468,7 @@ fn apply_extension_plan(
                     "ClientHello extension plan cannot disable extended_master_secret when it is required".into(),
                 ));
             }
+            ExtensionType::SupportedVersions => exts.supported_versions = None,
             ExtensionType::ServerName => exts.server_name = None,
             ExtensionType::StatusRequest => exts.certificate_status_request = None,
             ExtensionType::EllipticCurves => exts.named_groups = None,

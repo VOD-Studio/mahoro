@@ -8,10 +8,10 @@ use rustls_shaped::client::{
     ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
     ClientHelloAdvertisedSupportedVersions, ClientHelloAlpnProtocols, ClientHelloContext,
     ClientHelloCustomizer, ClientHelloExactExtension, ClientHelloExactExtensions,
-    ClientHelloExtensionOrder, ClientHelloForcedExtensions, ClientHelloGreaseExtension,
-    ClientHelloGreasePlan, ClientHelloKeySharePlan, ClientHelloPaddingPlan, ClientHelloPlan,
-    ClientHelloRawExtension, ClientHelloRawExtensions, ClientHelloRawKeyShare,
-    ClientHelloRawKeyShares, Resumption,
+    ClientHelloExtensionOrder, ClientHelloExtensionPlan, ClientHelloForcedExtensions,
+    ClientHelloGreaseExtension, ClientHelloGreasePlan, ClientHelloKeySharePlan,
+    ClientHelloPaddingPlan, ClientHelloPlan, ClientHelloRawExtension, ClientHelloRawExtensions,
+    ClientHelloRawKeyShare, ClientHelloRawKeyShares, ClientHelloSessionId, Resumption,
 };
 use rustls_shaped::pki_types::ServerName;
 use rustls_shaped::{
@@ -70,12 +70,13 @@ fn connection(
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
-    let mut config = shaped_client_config_with_ech(
-        options,
-        provider,
-        rustls_shaped::DEFAULT_VERSIONS,
-        options.ech.as_ref(),
-    )?;
+    let versions = if matches!(profile, BrowserProfile::Android11) {
+        &[&rustls_shaped::version::TLS12]
+    } else {
+        rustls_shaped::DEFAULT_VERSIONS
+    };
+    let mut config =
+        shaped_client_config_with_ech(options, provider, versions, options.ech.as_ref())?;
     config.cert_decompressors = rustls_shaped::compress::default_cert_decompressors()
         .iter()
         .copied()
@@ -99,12 +100,14 @@ const DELEGATED_CREDENTIALS: u16 = 34;
 const ECH: u16 = 0xfe0d;
 const PADDING: u16 = 21;
 const RECORD_SIZE_LIMIT: u16 = 28;
+const SUPPORTED_VERSIONS: u16 = 43;
 
 #[derive(Clone, Copy, Debug)]
 enum BrowserProfile {
     Safari16,
     Chrome120,
     Firefox120,
+    Android11,
 }
 
 impl BrowserProfile {
@@ -113,6 +116,7 @@ impl BrowserProfile {
             "safari16" => Some(Self::Safari16),
             "chrome120" => Some(Self::Chrome120),
             "firefox120" => Some(Self::Firefox120),
+            "android" => Some(Self::Android11),
             _ => None,
         }
     }
@@ -122,6 +126,7 @@ impl BrowserProfile {
             Self::Safari16 => &SAFARI16,
             Self::Chrome120 => &CHROME120,
             Self::Firefox120 => &FIREFOX120,
+            Self::Android11 => &ANDROID11,
         }
     }
 }
@@ -193,6 +198,20 @@ const FIREFOX120: WireProfile = WireProfile {
         RECORD_SIZE_LIMIT,
         ECH,
     ],
+    cert_compression: None,
+};
+
+const ANDROID11: WireProfile = WireProfile {
+    cipher_suites: &[
+        0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f,
+        0x0035,
+    ],
+    signatures: &[
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+    ],
+    groups: &[29, 23, 24],
+    versions: &[],
+    extension_order: &[0, 23, 65281, 10, 11, 5, 13],
     cert_compression: None,
 };
 
@@ -277,9 +296,25 @@ impl ClientHelloCustomizer for Fingerprint {
                     )?,
                 ])?);
             }
+            BrowserProfile::Android11 => {
+                // The pinned OkHttp preset uses a random legacy session ID on
+                // each connection, with no session ticket or ALPN extension.
+                let mut session_id = vec![0; 32];
+                getrandom::fill(&mut session_id)
+                    .map_err(|error| Error::General(error.to_string()))?;
+                plan = plan
+                    .with_session_id(ClientHelloSessionId::try_from(session_id)?)
+                    .with_extensions(ClientHelloExtensionPlan::try_from(vec![
+                        SUPPORTED_VERSIONS,
+                    ])?)
+                    .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(Vec::new())?);
+            }
         }
 
-        if !matches!(self.profile, BrowserProfile::Firefox120) {
+        if matches!(
+            self.profile,
+            BrowserProfile::Safari16 | BrowserProfile::Chrome120
+        ) {
             let mut random = [0; 5];
             getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
             let [suite, first, group, version, mut last] = random.map(grease);
@@ -310,10 +345,21 @@ impl ClientHelloCustomizer for Fingerprint {
             .map(CipherSuite::from)
             .collect::<Vec<_>>();
         let groups = groups.into_iter().map(NamedGroup::from).collect::<Vec<_>>();
-        let versions = versions
-            .into_iter()
-            .map(ProtocolVersion::from)
-            .collect::<Vec<_>>();
+        if !versions.is_empty() {
+            let versions = versions
+                .into_iter()
+                .map(ProtocolVersion::from)
+                .collect::<Vec<_>>();
+            plan = plan
+                .with_advertised_supported_versions(
+                    ClientHelloAdvertisedSupportedVersions::try_from(versions)?,
+                )
+                .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?)
+                .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
+                    b"h2".to_vec(),
+                    b"http/1.1".to_vec(),
+                ])?);
+        }
         Ok(Some(
             plan.with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(
                 cipher_suites,
@@ -321,17 +367,9 @@ impl ClientHelloCustomizer for Fingerprint {
             .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?)
             .with_extension_order(ClientHelloExtensionOrder::try_from(order)?)
             .with_forced_extensions(forced)
-            .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
-                b"h2".to_vec(),
-                b"http/1.1".to_vec(),
-            ])?)
-            .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
-                groups,
-            )?)
-            .with_advertised_supported_versions(ClientHelloAdvertisedSupportedVersions::try_from(
-                versions,
-            )?)
-            .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?),
+            .with_advertised_supported_groups(
+                ClientHelloAdvertisedSupportedGroups::try_from(groups)?,
+            ),
         ))
     }
 }
@@ -379,6 +417,26 @@ mod tests {
     struct Brotli;
 
     static BROTLI_USED: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn version_extension_cannot_be_omitted_in_a_tls13_offer() {
+        let mut config = shaped_client_config_with_ech(
+            &TlsClientOptions::default(),
+            Arc::new(rustls_shaped::crypto::ring::default_provider()),
+            &[&rustls_shaped::version::TLS13],
+            None,
+        )
+        .unwrap();
+        config.client_hello_customizer = Some(Arc::new(Fingerprint {
+            profile: BrowserProfile::Android11,
+            real_ech: false,
+        }));
+        let connection =
+            ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap());
+        assert!(
+            matches!(connection, Err(Error::General(message)) if message.contains("cannot disable a required extension"))
+        );
+    }
 
     impl CertCompressor for Brotli {
         fn compress(

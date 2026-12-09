@@ -20,7 +20,7 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
-FINGERPRINTS = ("safari16", "chrome120", "firefox120")
+FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android")
 
 
 def grease(value):
@@ -91,7 +91,10 @@ def client_hello(header, message, fingerprint, real_ech=False):
     assert int.from_bytes(message[offset:offset + 2]) == len(message) - offset - 2
     entries = extensions(message[offset + 2:], fingerprint, real_ech)
     order = tuple(kind for kind, _ in entries)
-    if fingerprint == "chrome120":
+    if fingerprint == "android":
+        assert order == (0, 23, 65281, 10, 11, 5, 13), entries
+        assert message[38] == 32, message[38]
+    elif fingerprint == "chrome120":
         assert entries[0] == (0x0A0A, ""), entries
         padding = entries[-1][1] if entries[-1][0] == 21 else 0
         tail = -2 if padding else -1
@@ -163,6 +166,14 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
+        if profile == "traffic-h1-tls12-chacha":
+            # A TLS 1.2 carrier without an explicit nonce needs application
+            # records in both directions before TLSMirror can carry data.
+            node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
+                "method": "GET", "host": "localhost", "path": "/", "connection-ready": True,
+                "wait-time": {"base-nanoseconds": 80_000_000},
+                "next-step": [{"weight": 1, "goto-location": 0}],
+            }]}}
         listener = {"type": "vmess", "name": "Mirror", "listen": LOOPBACK, "port": port,
                     "users": [{"username": "inside", "uuid": UUID}],
                     "tlsmirror-config": options | {"dest": f"{LOOPBACK}:{capture_port}", "proxy": "DIRECT"}}
@@ -220,7 +231,10 @@ def main():
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS:
-            profiles = ("tls12", "ca", "p256") if fingerprint == "firefox120" else ("tls12", "ca")
+            profiles = {
+                "android": ("tls12", "traffic-h1-tls12-chacha"),
+                "firefox120": ("tls12", "ca", "p256"),
+            }.get(fingerprint, ("tls12", "ca"))
             for profile in profiles:
                 expectation = "P-256 rejection" if profile == "p256" else "TCP and UDP"
                 expected = exercise(original, original, peer, tcp, target, profile, fingerprint)
