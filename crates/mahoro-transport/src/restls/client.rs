@@ -1,0 +1,456 @@
+mod key_exchange;
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use mahoro_tls::client::{TlsClientOptions, shaped_client_config};
+use mahoro_tls::shaped;
+use rand::RngExt;
+use shaped::client::{
+    ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, ClientHelloSessionId,
+    FinalizesClientHello, Resumption,
+};
+use shaped::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::PollSender;
+
+use self::key_exchange::{PreparedKeys, supported_groups};
+use super::hello::{ClientHello, RETRY_RANDOM, ServerHello};
+use super::records::{self, Direction, MAX_PLAINTEXT, PAYLOAD_OFFSET, Reader};
+use super::script::{Command, Line, server_script};
+use super::{ALERT, APPLICATION, CCS, HANDSHAKE, HEADER_LEN, Session, invalid, send};
+use crate::sing_mux::MuxStream;
+
+pub struct RestlsClient {
+    secret: [u8; 32],
+    script: Arc<[Line]>,
+    tls: TlsClientOptions,
+    tls12_hint: bool,
+    force_tls12: bool,
+}
+
+impl RestlsClient {
+    pub fn new(
+        password: &str,
+        script: &str,
+        version_hint: &str,
+        force_tls12: bool,
+        tls: TlsClientOptions,
+    ) -> Result<Self, String> {
+        let tls12_hint = match version_hint.to_ascii_lowercase().as_str() {
+            "tls12" => true,
+            "tls13" => false,
+            _ => return Err("invalid version hint: should be either tls12 or tls13".to_owned()),
+        };
+        Ok(Self {
+            secret: blake3::derive_key("restls-traffic-key", password.as_bytes()),
+            script: server_script(script)?,
+            tls,
+            tls12_hint,
+            force_tls12,
+        })
+    }
+
+    pub async fn connect(
+        &self,
+        mut carrier: impl MuxStream + 'static,
+        server: &str,
+    ) -> io::Result<RestlsStream> {
+        let name = self
+            .tls
+            .server_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(server);
+        let name = ServerName::try_from(name.to_owned())
+            .map_err(|_| invalid("restls: invalid TLS server name"))?;
+        let mut provider = shaped::crypto::ring::default_provider();
+        let (mut keys, signer) = if self.tls12_hint || self.force_tls12 {
+            provider.kx_groups = supported_groups();
+            let (keys, id) = PreparedKeys::generate(&self.secret).map_err(io::Error::other)?;
+            (keys, SignHello::Tls12(id))
+        } else {
+            (PreparedKeys::default(), SignHello::Tls13(self.secret))
+        };
+        let versions: &[_] = if self.force_tls12 {
+            &[&shaped::version::TLS12]
+        } else {
+            shaped::DEFAULT_VERSIONS
+        };
+        let mut config = shaped_client_config(&self.tls, Arc::new(provider), versions)
+            .map_err(io::Error::other)?;
+        // The backend compares resumed TLS 1.2 sessions against the original ID, while
+        // Restls must replace that ID with a tag over the ticket and fresh key shares.
+        config.resumption = Resumption::disabled();
+        config.client_hello_customizer = Some(Arc::new(signer));
+        let mut tls =
+            shaped::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+
+        let mut reader = Reader::default();
+        let mut outgoing = Vec::new();
+        tls.write_tls(&mut outgoing)?;
+        send(&mut carrier, &outgoing).await?;
+
+        let first = reader.next(&mut carrier).await?;
+        let reply = ServerHello::parse(&first)
+            .filter(|hello| hello.random != RETRY_RANDOM)
+            .ok_or_else(|| invalid("restls: expected a ServerHello"))?;
+        let mut session = Session {
+            secret: self.secret,
+            server_random: reply.random,
+            tls12_gcm: reply.tls12_gcm,
+            parrot_gcm: false,
+        };
+        receive_tls(&mut tls, &first)?;
+        let mut authenticated = false;
+        let mut peer_ccs = false;
+        while tls.is_handshaking() {
+            let mut record = reader.next(&mut carrier).await?;
+            if record[0] == CCS {
+                peer_ccs = true;
+            }
+            let server_auth = if reply.tls13 {
+                record[0] == APPLICATION
+            } else {
+                peer_ccs && record[0] == HANDSHAKE
+            };
+            if !authenticated && server_auth {
+                session.mask_server_auth(&mut record);
+                authenticated = true;
+            }
+            keys.with(|| receive_tls(&mut tls, &record))?;
+            if tls.is_handshaking() && tls.wants_write() {
+                outgoing.clear();
+                tls.write_tls(&mut outgoing)?;
+                send(&mut carrier, &outgoing).await?;
+            }
+        }
+        if !authenticated {
+            return Err(invalid("restls: server authentication missing"));
+        }
+
+        outgoing.clear();
+        tls.write_tls(&mut outgoing)?;
+        let finished = if reply.tls13 {
+            client_finished(&outgoing)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        if !outgoing.is_empty() {
+            send(&mut carrier, &outgoing).await?;
+        }
+        Ok(relay(
+            carrier,
+            reader,
+            tls,
+            session,
+            finished,
+            self.script.clone(),
+        ))
+    }
+}
+
+#[derive(Clone)]
+enum SignHello {
+    Tls12([u8; 32]),
+    Tls13([u8; 32]),
+}
+
+impl std::fmt::Debug for SignHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Restls ClientHello signer")
+    }
+}
+
+impl ClientHelloCustomizer for SignHello {
+    fn build_client_hello_plan(
+        &self,
+        _: ClientHelloContext<'_>,
+    ) -> Result<Option<ClientHelloPlan>, shaped::Error> {
+        let plan = match self {
+            Self::Tls12(id) => {
+                ClientHelloPlan::new().with_session_id(ClientHelloSessionId::try_from(id.to_vec())?)
+            }
+            Self::Tls13(_) => ClientHelloPlan::new().with_finalizer(Arc::new(self.clone())),
+        };
+        Ok(Some(plan))
+    }
+}
+
+impl FinalizesClientHello for SignHello {
+    fn finalize_client_hello(&self, message: &mut Vec<u8>) -> Result<(), shaped::Error> {
+        let Self::Tls13(secret) = self else {
+            return Ok(());
+        };
+        let error = || shaped::Error::General("restls: invalid ClientHello".to_owned());
+        let hello = ClientHello::parse_body(message.get(4..).ok_or_else(error)?)
+            .filter(|hello| hello.id.len() == 32)
+            .ok_or_else(error)?;
+        let digest = hello.client_auth(secret).ok_or_else(error)?;
+        message[39..55].copy_from_slice(&digest.as_bytes()[..16]);
+        Ok(())
+    }
+}
+
+fn receive_tls(
+    tls: &mut shaped::ClientConnection,
+    mut record: &[u8],
+) -> io::Result<shaped::IoState> {
+    loop {
+        if tls.read_tls(&mut record)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let state = tls.process_new_packets().map_err(io::Error::other)?;
+        if record.is_empty() || state.peer_has_closed() {
+            return Ok(state);
+        }
+    }
+}
+
+fn client_finished(mut flight: &[u8]) -> io::Result<&[u8]> {
+    while let Some(header) = flight.first_chunk::<HEADER_LEN>() {
+        let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        let (record, next) = flight
+            .split_at_checked(HEADER_LEN + len)
+            .ok_or_else(|| invalid("restls: invalid client TLS flight"))?;
+        match header[0] {
+            CCS => flight = next,
+            APPLICATION if next.is_empty() => return Ok(record),
+            _ => break,
+        }
+    }
+    Err(invalid("restls: encrypted ClientFinished missing"))
+}
+
+pub struct RestlsStream {
+    input: DuplexStream,
+    writes: PollSender<Vec<u8>>,
+}
+
+impl AsyncRead for RestlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.input).poll_read(cx, output)
+    }
+}
+
+impl AsyncWrite for RestlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let length = bytes.len().min(32 * 1024);
+        let closed = |_| io::Error::from(io::ErrorKind::BrokenPipe);
+        ready!(self.writes.poll_reserve(cx)).map_err(closed)?;
+        self.writes
+            .send_item(bytes[..length].to_vec())
+            .map_err(closed)?;
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.writes.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn relay(
+    carrier: impl MuxStream + 'static,
+    reader: Reader,
+    tls: shaped::ClientConnection,
+    session: Session,
+    finished: Vec<u8>,
+    script: Arc<[Line]>,
+) -> RestlsStream {
+    let (input, plain_write) = tokio::io::duplex(32 * 1024);
+    // Retain the upper layer's write boundaries for the opening script records.
+    let (writes, plain_read) = mpsc::channel(4);
+    let (wire_read, wire_write) = tokio::io::split(carrier);
+    let (sequence, incoming) = watch::channel(0);
+    let (respond, responses) = mpsc::channel(8);
+    tokio::spawn(async move {
+        let read = Receive {
+            reader,
+            tls,
+            session: session.clone(),
+            sequence,
+            respond,
+        }
+        .run(wire_read, plain_write);
+        let write = Transmit {
+            session,
+            finished,
+            script,
+            counter: 0,
+            incoming,
+            responses,
+        }
+        .run(plain_read, wire_write);
+        tokio::pin!(read, write);
+        tokio::select! {
+            _ = &mut read => {}
+            result = &mut write => {
+                if result.is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
+                }
+            }
+        }
+    });
+    RestlsStream {
+        input,
+        writes: PollSender::new(writes),
+    }
+}
+
+struct Receive {
+    reader: Reader,
+    tls: shaped::ClientConnection,
+    session: Session,
+    sequence: watch::Sender<u64>,
+    respond: mpsc::Sender<u8>,
+}
+
+impl Receive {
+    async fn run(
+        mut self,
+        mut input: impl AsyncRead + Unpin,
+        mut plain: impl AsyncWrite + Unpin,
+    ) -> io::Result<()> {
+        let mut counter = 0_u64;
+        let mut cover_counter = 0_u64;
+        loop {
+            let mut record = match self.reader.next(&mut input).await {
+                Ok(record) if record[0] != ALERT => record,
+                Ok(_) => return plain.shutdown().await,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return plain.shutdown().await;
+                }
+                Err(error) => return Err(error),
+            };
+            let sequence = counter.wrapping_add(1);
+            let frame = records::open(&self.session, Direction::ToClient, counter, &record, &[]);
+            counter = sequence;
+            if let Ok((data, command)) = frame {
+                self.sequence.send_replace(sequence);
+                let responses = command.responses();
+                if responses != 0 && self.respond.send(responses).await.is_err() {
+                    return Ok(());
+                }
+                plain.write_all(&data).await?;
+            } else {
+                if self.session.parrot_gcm {
+                    cover_counter = cover_counter.wrapping_add(1);
+                    let nonce = record
+                        .get_mut(HEADER_LEN..HEADER_LEN + 8)
+                        .ok_or_else(|| invalid("restls: missing explicit TLS nonce"))?;
+                    nonce.copy_from_slice(&cover_counter.to_be_bytes());
+                }
+                let status = receive_tls(&mut self.tls, &record)?;
+                if status.peer_has_closed() {
+                    return plain.shutdown().await;
+                }
+                // The cover may send TLS tickets or application records after the handshake.
+                io::copy(&mut self.tls.reader(), &mut io::sink()).or_else(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        Ok(0)
+                    } else {
+                        Err(error)
+                    }
+                })?;
+            }
+        }
+    }
+}
+
+struct Transmit {
+    session: Session,
+    finished: Vec<u8>,
+    script: Arc<[Line]>,
+    counter: u64,
+    incoming: watch::Receiver<u64>,
+    responses: mpsc::Receiver<u8>,
+}
+
+impl Transmit {
+    async fn run(
+        mut self,
+        mut plain: mpsc::Receiver<Vec<u8>>,
+        mut output: impl AsyncWrite + Unpin,
+    ) -> io::Result<()> {
+        let mut consumed = 0;
+        let mut buffer = Vec::new();
+        let mut awaiting = None;
+        loop {
+            let sequence = *self.incoming.borrow_and_update();
+            let paused = awaiting == Some(sequence) && self.incoming.has_changed().is_ok();
+            if !paused && consumed < buffer.len() {
+                let (count, command) = self.write(&mut output, &buffer[consumed..]).await?;
+                consumed += count;
+                awaiting = (command.responses() != 0).then_some(sequence);
+                continue;
+            }
+            tokio::select! {
+                Some(count) = self.responses.recv() => {
+                    for _ in 0..count {
+                        self.write(&mut output, &[]).await?;
+                    }
+                }
+                _ = self.incoming.changed(), if paused => {}
+                next = plain.recv(), if consumed == buffer.len() => {
+                    let Some(next) = next else { return output.shutdown().await; };
+                    buffer = next;
+                    consumed = 0;
+                }
+            }
+        }
+    }
+
+    async fn write(
+        &mut self,
+        output: &mut (impl AsyncWrite + Unpin),
+        data: &[u8],
+    ) -> io::Result<(usize, Command)> {
+        let (target, command) = self
+            .script
+            .get(self.counter as usize)
+            .map_or((data.len(), Command::None), |line| {
+                (line.length(), line.command)
+            });
+        let max = MAX_PLAINTEXT - PAYLOAD_OFFSET - if self.session.tls12_gcm { 8 } else { 0 };
+        let target = target.min(max);
+        let length = target.min(data.len());
+        let padding = if target == 0 {
+            rand::rng().random_range(19..119)
+        } else {
+            target - length
+        };
+        let record = records::seal(
+            &self.session,
+            Direction::ToServer,
+            self.counter,
+            &data[..length],
+            padding,
+            command,
+            &self.finished,
+        );
+        send(output, &record).await?;
+        self.counter = self.counter.wrapping_add(1);
+        self.finished.clear();
+        Ok((length, command))
+    }
+}

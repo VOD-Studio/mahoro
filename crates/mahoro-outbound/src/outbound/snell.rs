@@ -7,6 +7,7 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_tls::jls::JlsClient;
+use mahoro_transport::restls::RestlsClient;
 use mahoro_transport::snell::{
     SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
 };
@@ -37,6 +38,7 @@ enum SnellObfs {
     Simple(SimpleObfsOptions),
     ShadowTls(Box<SnellShadowTls>),
     Jls(JlsClient),
+    Restls(Box<RestlsClient>),
 }
 
 struct SnellShadowTls {
@@ -77,10 +79,55 @@ impl SnellObfs {
                     )
                     .map(|client| Some(Self::Jls(client)));
                 }
+                Some("restls") => {
+                    return Self::restls(&options, fields)
+                        .map(|client| Some(Self::Restls(Box::new(client))));
+                }
                 _ => {}
             }
         }
         Ok(SimpleObfsOptions::parse_optional(value)?.map(Self::Simple))
+    }
+
+    fn restls(
+        options: &StructureDecoder<'_>,
+        fields: &StructureDecoder<'_>,
+    ) -> Result<RestlsClient, String> {
+        let text = |key| {
+            options
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())
+        };
+        let flag = |key| {
+            options
+                .get_bool_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        let fingerprint = fields
+            .get_string_opt("client-fingerprint")
+            .map_err(|error| error.to_string())?;
+        if matches!(
+            fingerprint.as_deref(),
+            Some("chrome" | "firefox" | "safari" | "ios")
+        ) {
+            return Err("requested Restls client fingerprint is unavailable".to_owned());
+        }
+        let tls = TlsClientOptions {
+            server_name: text("host")?,
+            certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
+            alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+            skip_cert_verify: flag("skip-cert-verify")?,
+            fingerprint: text("fingerprint")?,
+            ..TlsClientOptions::default()
+        };
+        RestlsClient::new(
+            &text("password")?.unwrap_or_default(),
+            &text("restls-script")?.unwrap_or_default(),
+            &text("version-hint")?.unwrap_or_default(),
+            flag("force-tls12")?,
+            tls,
+        )
     }
 }
 
@@ -233,6 +280,9 @@ impl SnellAdapter {
         let stream = match &self.obfs {
             Some(SnellObfs::Simple(obfs)) => obfs.wrap(stream, self.port)?,
             Some(SnellObfs::Jls(jls)) => Box::new(jls.connect(stream).await?),
+            Some(SnellObfs::Restls(restls)) => {
+                Box::new(restls.connect(stream, &self.server).await?)
+            }
             _ => stream,
         };
         Ok((stream, peer))

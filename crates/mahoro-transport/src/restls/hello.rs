@@ -59,7 +59,11 @@ pub(super) struct ClientHello<'a> {
 
 impl<'a> ClientHello<'a> {
     pub(super) fn parse(record: &'a [u8]) -> Option<Self> {
-        let mut body = handshake(record, 1)?.get(34..)?;
+        Self::parse_body(handshake(record, 1)?)
+    }
+
+    pub(super) fn parse_body(body: &'a [u8]) -> Option<Self> {
+        let mut body = body.get(34..)?;
         let id = vector(&mut body, 1)?;
         vector(&mut body, 2)?; // Cipher suites.
         vector(&mut body, 1)?; // Compression methods.

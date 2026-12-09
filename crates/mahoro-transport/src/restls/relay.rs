@@ -6,7 +6,7 @@ use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, watch};
 
-use super::records::{self, MAX_PLAINTEXT, Reader};
+use super::records::{self, Direction, MAX_PLAINTEXT, Reader};
 use super::script::{Command, Line};
 use super::{ALERT, Established, HEADER_LEN, Session, send};
 use crate::sing_mux::MuxStream;
@@ -90,7 +90,13 @@ impl Upload {
                     }
                     Err(error) => return Err(error),
                 };
-                let data = records::open(&self.session, counter, &record, &self.finished)?;
+                let data = records::open(
+                    &self.session,
+                    Direction::ToServer,
+                    counter,
+                    &record,
+                    &self.finished,
+                )?;
                 self.finished.clear();
                 data
             };
@@ -198,10 +204,12 @@ impl Download {
         };
         let record = records::seal(
             &self.session,
+            Direction::ToClient,
             self.counter,
             &data[..length],
             padding,
             command,
+            &[],
         );
         send(client, &record).await?;
         self.counter = self.counter.wrapping_add(1);

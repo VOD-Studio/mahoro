@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare Snell listeners over Restls with live mihomo clients."""
+"""Compare Snell outbounds and listeners over Restls with live mihomo."""
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import queue
@@ -31,7 +32,11 @@ RATE_LIMIT = 512_000
 
 class Cover(socketserver.BaseRequestHandler):
     def handle(self):
-        with self.server.context.wrap_socket(self.request, server_side=True) as stream:
+        try:
+            stream = self.server.context.wrap_socket(self.request, server_side=True)
+        except ssl.SSLError:
+            return
+        with stream:
             self.server.sessions.put((stream.version(), stream.session_reused))
             try:
                 while data := stream.recv(4096):
@@ -46,36 +51,64 @@ class RawEcho(socketserver.BaseRequestHandler):
             self.request.sendall(data)
 
 
-def verify(client, server, covers, raw_cover, tcp_port, udp_port):
+class ConnectEcho(socketserver.StreamRequestHandler):
+    def handle(self):
+        target = f"{LOOPBACK}:{self.server.server_address[1]}"
+        assert self.rfile.readline().startswith(f"CONNECT {target} ".encode())
+        for line in iter(self.rfile.readline, b"\r\n"):
+            if not line:
+                return
+        # Let mihomo's 200 ms inbound peek finish before the upstream dial completes.
+        time.sleep(0.25)
+        self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n" + GREETING)
+        while data := self.request.recv(32768):
+            self.request.sendall(data)
+
+
+def verify(client, server, covers, raw_cover, tcp_port, udp_port, reference_client):
     ctl, mixed, client_ctl, client_mixed, raw_port, *ports = free_ports(5 + len(covers))
     listeners, proxies = [], []
     for cover, port in zip(covers, ports, strict=True):
-        hint, version, script = cover.hint
-        shared = {"type": "snell", "name": hint, "port": port, "psk": PSK,
+        name, hint, version, script = cover.settings
+        shared = {"type": "snell", "name": name, "port": port, "psk": PSK,
                   "version": version, "udp": True}
         config = {"enable": True, "dest": f"{LOOPBACK}:{cover.server_address[1]}",
                   "password": PASSWORD, "proxy": "Cover"}
         if script:
             config.update({"restls-script": script, "min-record-len": 64, "rate-limit": RATE_LIMIT})
         obfs = {"mode": "restls", "host": "localhost", "password": PASSWORD, "version-hint": hint,
-                "skip-cert-verify": True}
-        listeners.append(shared | {"listen": LOOPBACK, "res-tls": config, "proxy": "Relay"})
+                "skip-cert-verify": hint == "tls12"}
+        if name == "tls12-forced":
+            obfs["force-tls12"] = True
+        if hint == "tls13":
+            obfs["fingerprint"] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cover.identity[0].read_text())).hexdigest()
+            if not reference_client:
+                obfs["restls-script"] = script
+        listeners.append(shared | {"listen": LOOPBACK, "res-tls": config})
         proxies.append(shared | {"server": LOOPBACK, "obfs-opts": obfs, "reuse": version == 6})
+    failures = {"WrongPassword": {"password": "wrong-password"}, "WrongPin": {"fingerprint": "00" * 32}}
+    if not reference_client:
+        tls13 = proxies[-1]
+        for name, values in failures.items():
+            proxies.append(tls13 | {"name": name, "obfs-opts": tls13["obfs-opts"] | values})
     listeners.append({"name": "raw", "type": "snell", "port": raw_port, "listen": LOOPBACK, "psk": PSK,
                       "res-tls": {"enable": True, "password": PASSWORD,
                                   "dest": f"{LOOPBACK}:{raw_cover}", "proxy": "Cover"}})
     relay_config = f"""mixed-port: {mixed}
 mode: rule
 log-level: warning
-proxies: [{{name: Cover, type: direct}}, {{name: Relay, type: direct}}]
-rules: ['MATCH,REJECT']
+proxies:
+  - {{name: Cover, type: direct}}
+  - {{name: Relay, type: http, server: {LOOPBACK}, port: {tcp_port}}}
+  - {{name: Datagram, type: direct}}
+rules: ['DST-PORT,{tcp_port},Relay', 'DST-PORT,{udp_port},Datagram', 'MATCH,REJECT']
 listeners: {json.dumps(listeners)}
 """
     client_config = f"""mixed-port: {client_mixed}
 mode: rule
 log-level: warning
 proxies: {json.dumps(proxies)}
-proxy-groups: [{{name: Choose, type: select, proxies: [tls12, tls13]}}]
+proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([proxy['name'] for proxy in proxies])}}}]
 rules: ['MATCH,Choose']
 """
     with tempfile.TemporaryDirectory(prefix="mahoro-snell-restls-") as home:
@@ -84,8 +117,8 @@ rules: ['MATCH,Choose']
         with (daemon(server, relay_config, ctl, mixed, env=env),
               daemon(client, client_config, client_ctl, client_mixed, env=env)):
             for cover, port in zip(covers, ports, strict=True):
-                hint = cover.hint[0]
-                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": hint})[0] == 204
+                name, hint, _, _ = cover.settings
+                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 with ExitStack() as flows:
                     stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
                     assert read(stream, len(GREETING)) == GREETING
@@ -94,15 +127,15 @@ rules: ['MATCH,Choose']
                     sock = udp["start_client"](flows, seconds=5)
                     udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"restls datagram")
                     ingress = {row["metadata"]["network"]: row for row in snapshot(ctl)["connections"]
-                               if row["metadata"]["inboundName"] == hint}
+                               if row["metadata"]["inboundName"] == name}
                     assert set(ingress) == {"tcp", "udp"}, ingress
-                    for row in ingress.values():
-                        assert row["metadata"]["type"] == "Snell" and row["chains"] == ["Relay"], row
+                    assert all(row["metadata"]["type"] == "Snell" for row in ingress.values()), ingress
+                    assert ingress["tcp"]["chains"] == ["Relay"] and ingress["udp"]["chains"] == ["Datagram"], ingress
                     seen = [cover.sessions.get(timeout=5) for _ in range(2)]
                     expected_tls = "TLSv1.2" if hint == "tls12" else "TLSv1.3"
                     assert all(version == expected_tls for version, _ in seen), seen
                     if hint == "tls12":
-                        assert [resumed for _, resumed in seen] == [False, True], seen
+                        assert [resumed for _, resumed in seen] == [False, reference_client], seen
                     else:
                         source = ingress["tcp"]["metadata"]["sourcePort"]
                         local = str(stream.getsockname()[1])
@@ -110,7 +143,7 @@ rules: ['MATCH,Choose']
                         reuse["wait_for_close"](client_ctl, local)
                         with proxy_client(client_mixed, tcp_port, "socks5") as reused:
                             reuse["exchange"](reused, b"reused through Restls")
-                            assert reuse["ingress"](ctl, hint, tcp_port) == source
+                            assert reuse["ingress"](ctl, name, tcp_port) == source
                             reuse["finish"](reused)
                 context = ssl._create_unverified_context()
                 if hint == "tls12":
@@ -124,7 +157,13 @@ rules: ['MATCH,Choose']
                     if hint == "tls13":
                         assert time.monotonic() - start >= 0.65
                 assert cover.sessions.get(timeout=5)[0] == expected_tls
-                print(f"{client} -> {server}: {hint} Restls TCP, UDP, and TLS fallback passed", flush=True)
+                print(f"{client} -> {server}: {name} Restls TCP, UDP, and TLS fallback passed", flush=True)
+            if not reference_client:
+                for name in failures:
+                    assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+                    with proxy_client(client_mixed, tcp_port, "socks5") as rejected:
+                        assert rejected.recv(1) == b""
+                    print(f"{client} -> {server}: {name} rejected", flush=True)
             with socket.create_connection((LOOPBACK, raw_port), timeout=5) as stream:
                 stream.sendall(b"non-TLS fallback")
                 assert read(stream, 16) == b"non-TLS fallback"
@@ -143,21 +182,31 @@ def main():
         cert = tls["v1"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(cert("localhost"))
         covers = []
-        for hint, snell, tls_version, script in (
-            ("tls12", 3, ssl.TLSVersion.TLSv1_2, ""),
-            ("tls13", 6, ssl.TLSVersion.TLSv1_3, "250<2,450?1<1,600~100,300,300"),
+        for name, hint, snell, tls_version, script in (
+            ("tls12", "tls12", 3, ssl.TLSVersion.TLSv1_2, ""),
+            ("tls12-forced", "tls12", 3, ssl.TLSVersion.TLSv1_2, ""),
+            ("tls13", "tls13", 6, ssl.TLSVersion.TLSv1_3, "250<2,450?1<1,600~100,300,300"),
         ):
             cover = tls["handshake_server"](stack, identity, handler=Cover)
             cover.context.minimum_version = cover.context.maximum_version = tls_version
+            if name == "tls12-forced":
+                cover.context.set_ecdh_curve("secp384r1")
+                cover.context.set_ciphers("ECDHE-RSA-CHACHA20-POLY1305")
             cover.sessions = queue.Queue()
-            cover.hint = (hint, snell, script)
+            cover.settings = (name, hint, snell, script)
             covers.append(cover)
-        echo_tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["tcp"]["Echo"])))
+        echo_tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), ConnectEcho)))
         echo_udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         raw_cover = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), RawEcho)))
-        for binary in (original, args.build, args.front_door):
+        verify(original, original, covers, raw_cover, echo_tcp, echo_udp, reference_client=True)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), covers, raw_cover, echo_tcp, echo_udp)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, covers, raw_cover, echo_tcp, echo_udp, reference_client=True)
+                verify(binary, original, covers, raw_cover, echo_tcp, echo_udp, reference_client=False)
+        if args.build:
+            build = str(Path(args.build).resolve())
+            verify(build, build, covers, raw_cover, echo_tcp, echo_udp, reference_client=False)
 
 
 if __name__ == "__main__":

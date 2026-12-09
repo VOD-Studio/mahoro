@@ -1411,6 +1411,7 @@ where
             }
             b_wr.write_all(&buf[..n]).await?;
             tracker.record_upload(n as i64);
+            b_wr.flush().await?;
         }
     };
 
@@ -1424,6 +1425,7 @@ where
             }
             a_wr.write_all(&buf[..n]).await?;
             tracker.record_download(n as i64);
+            a_wr.flush().await?;
         }
     };
 

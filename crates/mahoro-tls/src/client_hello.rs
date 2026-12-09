@@ -111,20 +111,14 @@ impl ServerCertVerifier for CertificatePolicy {
     }
 }
 
-/// Completes a TLS handshake with a finalized ClientHello and returns the carrier.
-/// The carrier must return bytes from at most one TLS record per read.
-pub async fn connect_with_finalized_hello<IO>(
-    mut carrier: IO,
+/// Builds a shaped TLS client with the same certificate policy as the standard client.
+pub fn shaped_client_config(
     opts: &TlsClientOptions,
-    server: &str,
-    sign: impl Fn(&mut [u8]) -> io::Result<()> + Send + Sync + 'static,
-) -> Result<IO, TlsClientError>
-where
-    IO: AsyncRead + AsyncWrite + Unpin,
-{
-    let provider = Arc::new(shaped_rustls::crypto::ring::default_provider());
+    provider: Arc<CryptoProvider>,
+    versions: &[&'static shaped_rustls::SupportedProtocolVersion],
+) -> Result<ClientConfig, TlsClientError> {
     let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(tls_error)?;
     let builder = if let Some(policy) = custom_certificate_verifier(
         opts,
@@ -147,12 +141,28 @@ where
         }
         _ => builder.with_no_client_auth(),
     };
-    config.resumption = Resumption::disabled();
     config.alpn_protocols = opts
         .alpn
         .iter()
         .map(|protocol| protocol.as_bytes().to_vec())
         .collect();
+    Ok(config)
+}
+
+/// Completes a TLS handshake with a finalized ClientHello and returns the carrier.
+/// The carrier must return bytes from at most one TLS record per read.
+pub async fn connect_with_finalized_hello<IO>(
+    mut carrier: IO,
+    opts: &TlsClientOptions,
+    server: &str,
+    sign: impl Fn(&mut [u8]) -> io::Result<()> + Send + Sync + 'static,
+) -> Result<IO, TlsClientError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let provider = Arc::new(shaped_rustls::crypto::ring::default_provider());
+    let mut config = shaped_client_config(opts, provider, shaped_rustls::DEFAULT_VERSIONS)?;
+    config.resumption = Resumption::disabled();
     config.client_hello_customizer = Some(Arc::new(SessionIdPlan(Arc::new(Finalize {
         sign,
         signed: AtomicBool::new(false),

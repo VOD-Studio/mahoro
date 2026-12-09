@@ -1,5 +1,6 @@
-//! Restls server handshakes and authenticated records.
+//! Restls handshakes and authenticated records.
 
+mod client;
 mod hello;
 mod records;
 mod relay;
@@ -11,8 +12,9 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncWrite, AsyncWriteExt, DuplexStream};
 
+pub use client::{RestlsClient, RestlsStream};
 use hello::{ClientHello, Messages, RETRY_RANDOM, ServerHello};
-use records::Reader;
+use records::{Direction, Reader};
 use script::{Command, Line, server_script};
 
 use crate::sing_mux::MuxStream;
@@ -249,7 +251,8 @@ impl Handshake<'_> {
                 ));
             }
             if !previous.is_empty()
-                && let Ok(first) = records::open(session, 0, &record, &previous)
+                && let Ok(first) =
+                    records::open(session, Direction::ToServer, 0, &record, &previous)
             {
                 let expected = if resumed {
                     1

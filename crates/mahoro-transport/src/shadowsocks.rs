@@ -831,6 +831,13 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
     }
 }
 
+impl<IO: AsyncWrite + Unpin> SsStream<IO> {
+    pub(crate) async fn write_initial_salt(&mut self) -> io::Result<()> {
+        self.init_writer()?;
+        self.flush().await
+    }
+}
+
 impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
     fn poll_write(
         self: Pin<&mut Self>,

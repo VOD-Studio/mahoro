@@ -10,8 +10,23 @@ use super::{ALERT, APPLICATION, CCS, HANDSHAKE, HEADER_LEN, Session, invalid};
 const MAX_CIPHERTEXT: usize = 16_384 + 2048;
 const AUTH_LEN: usize = 8;
 const METADATA_LEN: usize = 4;
-const PAYLOAD_OFFSET: usize = AUTH_LEN + METADATA_LEN;
+pub(super) const PAYLOAD_OFFSET: usize = AUTH_LEN + METADATA_LEN;
 pub(super) const MAX_PLAINTEXT: usize = 16_384;
+
+#[derive(Clone, Copy)]
+pub(super) enum Direction {
+    ToClient,
+    ToServer,
+}
+
+impl Direction {
+    pub(super) fn explicit_nonce(self, session: &Session) -> bool {
+        match self {
+            Self::ToClient => session.parrot_gcm,
+            Self::ToServer => session.tls12_gcm,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -66,21 +81,22 @@ impl Reader {
 
 pub(super) fn open(
     session: &Session,
+    direction: Direction,
     counter: u64,
     record: &[u8],
     finished: &[u8],
 ) -> io::Result<(Vec<u8>, Command)> {
     let error = || invalid("restls: bad record MAC");
-    let offset = HEADER_LEN + if session.tls12_gcm { 8 } else { 0 };
+    let explicit_nonce = direction.explicit_nonce(session);
+    let offset = HEADER_LEN + if explicit_nonce { 8 } else { 0 };
     if record.len() < offset + PAYLOAD_OFFSET
         || record[..3] != [APPLICATION, 3, 3]
-        || (session.tls12_gcm
-            && record[HEADER_LEN..offset] != counter.wrapping_add(1).to_be_bytes())
+        || (explicit_nonce && record[HEADER_LEN..offset] != counter.wrapping_add(1).to_be_bytes())
     {
         return Err(error());
     }
     let (header, payload) = record.split_at(offset);
-    let mac = session.record_auth(false, counter);
+    let mac = session.record_auth(matches!(direction, Direction::ToClient), counter);
     let tag = mac
         .clone()
         .update(finished)
@@ -102,17 +118,20 @@ pub(super) fn open(
 
 pub(super) fn seal(
     session: &Session,
+    direction: Direction,
     counter: u64,
     data: &[u8],
     padding: usize,
     command: Command,
+    finished: &[u8],
 ) -> Vec<u8> {
-    let offset = HEADER_LEN + if session.parrot_gcm { 8 } else { 0 };
+    let explicit_nonce = direction.explicit_nonce(session);
+    let offset = HEADER_LEN + if explicit_nonce { 8 } else { 0 };
     let mut record = vec![0; offset + PAYLOAD_OFFSET + data.len() + padding];
     let wire_length = (record.len() - HEADER_LEN) as u16;
     record[..3].copy_from_slice(&[APPLICATION, 3, 3]);
     record[3..HEADER_LEN].copy_from_slice(&wire_length.to_be_bytes());
-    if session.parrot_gcm {
+    if explicit_nonce {
         record[HEADER_LEN..offset].copy_from_slice(&counter.wrapping_add(1).to_be_bytes());
     }
     let (header, payload) = record.split_at_mut(offset);
@@ -122,9 +141,14 @@ pub(super) fn seal(
     rand::rng().fill(&mut bytes[data.len()..]);
     fields[..2].copy_from_slice(&(data.len() as u16).to_be_bytes());
     fields[2..].copy_from_slice(&command.bytes());
-    let mac = session.record_auth(true, counter);
+    let mac = session.record_auth(matches!(direction, Direction::ToClient), counter);
     mask_fields(mac.clone(), fields, bytes);
-    let tag = mac.clone().update(header).update(body).finalize();
+    let tag = mac
+        .clone()
+        .update(finished)
+        .update(header)
+        .update(body)
+        .finalize();
     auth.copy_from_slice(&tag.as_bytes()[..AUTH_LEN]);
     record
 }

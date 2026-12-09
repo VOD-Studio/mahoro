@@ -162,6 +162,9 @@ impl<IO: AsyncWrite + Unpin> SnellClient<IO> {
         request: &[u8],
     ) -> io::Result<Self> {
         let mut stream = Records::new(io, version, psk);
+        if let Records::Legacy(carrier) = &mut stream {
+            carrier.write_initial_salt().await?;
+        }
         stream.write_all(request).await?;
         stream.flush().await?;
         Ok(Self {

@@ -22,7 +22,7 @@ use crate::ca::{
     default_crypto_provider, parse_pem_keypair,
 };
 
-pub use crate::client_hello::connect_with_finalized_hello;
+pub use crate::client_hello::{connect_with_finalized_hello, shaped_client_config};
 
 /// Options configuring an outbound TLS connection (`component/tls`).
 #[derive(Debug, Clone, Default)]
