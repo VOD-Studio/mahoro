@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise SSR auth_sha1_v4 against a local peer built from pinned mihomo."""
+"""Exercise SSR authentication against a local peer built from pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -22,20 +22,23 @@ LOOPBACK, daemon, free_ports, proxy_client = (
 TARGET = 19375
 PASSWORD = "ssr fixture"
 METHODS = ("aes-128-cfb", "aes-256-ctr", "chacha20-ietf", "none")
+PROTOCOLS = ("auth_sha1_v4", "auth_aes128_md5", "auth_aes128_sha1")
+PARAMS = ("4294967295:user secret:ignored", "", "invalid:user", "7:")
 PAYLOAD = bytes(range(256)) * 139
 
 
-def verify(binary, peer, method, directory):
+def verify(binary, peer, method, protocol, param, directory):
     ctl, mixed = free_ports(2)
     server_method = "dummy" if method == "none" else method
     with subprocess.Popen(
-        [peer, server_method, PASSWORD, f"{LOOPBACK}:{TARGET}"], stdout=subprocess.PIPE, text=True,
+        [peer, server_method, PASSWORD, f"{LOOPBACK}:{TARGET}", protocol, param],
+        stdout=subprocess.PIPE, text=True,
     ) as server:
         try:
             port = int(server.stdout.readline())
             node = {
                 "name": "SSR", "type": "ssr", "server": LOOPBACK, "port": port,
-                "cipher": method, "password": PASSWORD, "protocol": "auth_sha1_v4",
+                "cipher": method, "password": PASSWORD, "protocol": protocol, "protocol-param": param,
                 "obfs": "plain", "udp": True,
             }
             config = {"mixed-port": mixed, "log-level": "warning",
@@ -71,18 +74,21 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--protocol", choices=PROTOCOLS)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="mahoro-ssr-sha1-") as directory:
+    with tempfile.TemporaryDirectory(prefix="mahoro-ssr-auth-") as directory:
         peer = str(Path(directory, "peer"))
         subprocess.run(
-            ["go", "build", "-mod=readonly", "-o", peer, CASES / "fixtures/ssr-auth-sha1-v4-peer.go"],
+            ["go", "build", "-mod=readonly", "-o", peer, CASES / "fixtures/ssr-auth-peer.go"],
             cwd=CASES.parents[1] / "reference/mihomo", check=True,
         )
         binaries = [binary for binary in (args.original, args.build, args.front_door) if binary]
         for binary in binaries:
-            for method in METHODS:
-                verify(binary, peer, method, directory)
-            print(f"{binary}: SSR auth_sha1_v4 {len(METHODS)}/{len(METHODS)}")
+            for protocol in (args.protocol,) if args.protocol else PROTOCOLS:
+                params = PARAMS if protocol != "auth_sha1_v4" else ("",) * len(METHODS)
+                for method, param in zip(METHODS, params, strict=True):
+                    verify(binary, peer, method, protocol, param, directory)
+                print(f"{binary}: SSR {protocol} {len(METHODS)}/{len(METHODS)}")
 
 
 if __name__ == "__main__":

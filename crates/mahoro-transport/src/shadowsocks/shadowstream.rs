@@ -122,17 +122,41 @@ impl LegacyCipher {
     }
 
     pub fn encrypt_udp(&self, target: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let iv_len = self.iv_len();
-        let mut packet = vec![0; iv_len];
-        rand::rng().fill(packet.as_mut_slice());
+        let mut packet = self.udp_iv();
         target.encode(&mut packet)?;
         packet.extend_from_slice(payload);
+        self.seal_udp(packet)
+    }
+
+    /// Encrypts an already framed SSR datagram.
+    pub fn encrypt_udp_bytes(&self, body: &[u8]) -> io::Result<Vec<u8>> {
+        let mut packet = self.udp_iv();
+        packet.extend_from_slice(body);
+        self.seal_udp(packet)
+    }
+
+    fn udp_iv(&self) -> Vec<u8> {
+        let mut packet = vec![0; self.iv_len()];
+        rand::rng().fill(packet.as_mut_slice());
+        packet
+    }
+
+    fn seal_udp(&self, mut packet: Vec<u8>) -> io::Result<Vec<u8>> {
+        let iv_len = self.iv_len();
         let (iv, plaintext) = packet.split_at_mut(iv_len);
         self.transform(iv, true)(plaintext)?;
         Ok(packet)
     }
 
     pub fn decrypt_udp(&self, packet: &[u8]) -> io::Result<(SocksAddr, Vec<u8>)> {
+        let mut body = self.decrypt_udp_bytes(packet)?;
+        let (target, consumed) = SocksAddr::decode_slice(&body)?;
+        body.drain(..consumed);
+        Ok((target, body))
+    }
+
+    /// Decrypts the complete datagram body for SSR authentication.
+    pub fn decrypt_udp_bytes(&self, packet: &[u8]) -> io::Result<Vec<u8>> {
         let (iv, ciphertext) = packet.split_at_checked(self.iv_len()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -141,9 +165,7 @@ impl LegacyCipher {
         })?;
         let mut body = ciphertext.to_vec();
         self.transform(iv, false)(&mut body)?;
-        let (target, consumed) = SocksAddr::decode_slice(&body)?;
-        body.drain(..consumed);
-        Ok((target, body))
+        Ok(body)
     }
 
     fn iv_len(&self) -> usize {
