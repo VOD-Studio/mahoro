@@ -61,7 +61,10 @@
 ## 进程规则
 
 - Linux 上已接入源套接字的 UID 和可执行文件查询。IPv4 和 IPv6 的 TCP、UDP 连接可使用 `PROCESS-NAME`、`PROCESS-PATH` 和 `UID` 选路，查询结果显示在 `/connections`。`strict` 在规则实际请求时查询，`always` 在选路前查询，`off` 关闭查询。控制面可热切换，进程查询在阻塞任务中运行，也会跳过扫描期间退出的进程。
-- 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **28/28**，覆盖逻辑规则短路、UID 零值、直连模式和控制面热切换。Android、macOS、FreeBSD 和 Windows 后端待迁移。[进程规则实机对照](app-cases/process-routing-parity.py)
+- Linux 上，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **28/28**，覆盖逻辑规则短路、UID 零值、直连模式和控制面热切换。[Linux 进程规则实机对照](app-cases/process-routing-parity.py)
+- Windows 使用系统 TCP、UDP 连接表查询所属进程，再读取可执行文件路径。支持 IPv4/IPv6、UDP 通配地址、`PROCESS-NAME` 和 `PROCESS-PATH`。顶层规则和子规则使用 `UID` 时，`-t` 返回与参考版一致的配置诊断。[Windows TCP 连接表](https://learn.microsoft.com/windows/win32/api/tcpmib/ns-tcpmib-mib_tcp6row_owner_pid) · [Windows UDP 连接表](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedudptable)
+- Windows x86_64 GNU 目标通过严格 Clippy。固定版 Mihomo、独立 Mahoro 和 Front Door 在 Wine 11.23 中各通过 **34/34**，Front Door 回退日志为空。原生 Windows 实机验证待完成。[Windows 进程规则对照](app-cases/process-routing-windows-parity.py)
+- Android、macOS 和 FreeBSD 的进程查询后端待迁移。
 
 ## VMess
 

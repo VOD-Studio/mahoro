@@ -92,7 +92,8 @@ def free_ports(count):
 
 
 @contextlib.contextmanager
-def daemon(binary, body, controller_port, mixed_port, fixtures=None, *, home=None, env=None):
+def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
+           home=None, env=None, prefix=(), native_path=os.fspath):
     directory = (tempfile.TemporaryDirectory(prefix="mahoro-controller-")
                  if home is None else contextlib.nullcontext(str(home)))
     with directory as home:
@@ -104,7 +105,8 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *, home=Non
             fixture.write_bytes(contents)
         with open(Path(home, "process.log"), "w+") as log:
             process = subprocess.Popen(
-                [binary, "-d", home, "-f", str(config), "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET],
+                [*prefix, binary, "-d", native_path(home), "-f", native_path(config),
+                 "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET],
                 stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **(env or {}), "TZ": "UTC"},
             )
             try:

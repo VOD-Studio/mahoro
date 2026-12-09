@@ -181,6 +181,10 @@ mod tests {
             ],
         );
         let sub_rules = Arc::new(sub_map);
+        assert_eq!(
+            parse_rule_line("UID,1000-2000,DIRECT", None).is_ok(),
+            cfg!(any(target_os = "linux", target_os = "android"))
+        );
 
         let rules = [
             parse_rule_line("DOMAIN,exact.example.com,PROXY", None).unwrap(),
@@ -197,7 +201,6 @@ mod tests {
             parse_rule_line("IN-NAME,mixed-in,PROXY", None).unwrap(),
             parse_rule_line("PROCESS-NAME,curl,DIRECT", None).unwrap(),
             parse_rule_line("NETWORK,UDP,DIRECT", None).unwrap(),
-            parse_rule_line("UID,1000-2000,DIRECT", None).unwrap(),
             parse_rule_line(
                 "AND,((DOMAIN-SUFFIX,github.com),(NOT,((DST-PORT,22)))),PROXY",
                 None,
@@ -236,11 +239,11 @@ mod tests {
             ..Metadata::default()
         };
         assert_eq!(
-            rules[15].matches(&mut m3, &mut helper),
+            rules[14].matches(&mut m3, &mut helper),
             (true, "PROXY".into())
         );
         m3.dst_port = 22;
-        assert!(!rules[15].matches(&mut m3, &mut helper).0);
+        assert!(!rules[14].matches(&mut m3, &mut helper).0);
 
         // SUB-RULE dispatch
         let mut m4 = Metadata {
@@ -249,12 +252,12 @@ mod tests {
             ..Metadata::default()
         };
         assert_eq!(
-            rules[16].matches(&mut m4, &mut helper),
+            rules[15].matches(&mut m4, &mut helper),
             (true, "PROXY".into())
         );
         m4.dst_port = 80;
         assert_eq!(
-            rules[16].matches(&mut m4, &mut helper),
+            rules[15].matches(&mut m4, &mut helper),
             (true, "DIRECT".into())
         );
 

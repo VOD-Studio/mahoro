@@ -132,7 +132,7 @@
 | 6 | `component/ca/` | 385 | 13 | 12 (2) | cgo-eligible | done (webpki-roots, custom PEM/DER CA, SHA-256 leaf and issuer fingerprint pins and default RSA controller certificate) |
 | 6 | `component/ech/` | 194 | 35 | 3 (1) | native-rust + app-replay | in_progress (Outbound ECH with inline configuration and proxy DNS HTTPS records verified on rustls. Linux `controller-ech` verifies key bundles and rotation. Default-backend server integration pending.) |
 | 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
-| 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | in_progress (Linux IPv4/IPv6 socket UID and executable lookup verified for TCP/UDP, nested rules, direct mode and live mode changes. Android, macOS, FreeBSD and Windows backends pending.) |
+| 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | in_progress (IPv4/IPv6 TCP and UDP executable lookup, direct mode and live mode changes verified on Linux and Windows under Wine. Linux UID and nested rules verified. Native Windows validation and Android, macOS and FreeBSD backends pending.) |
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo; FakeIP restart and transactional allocation verified) |
 | 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
 | 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | in_progress (TCP plus SOCKS5, Shadowsocks, Trojan, VLESS and VMess UDP tracking, nested counters and API close verified) |

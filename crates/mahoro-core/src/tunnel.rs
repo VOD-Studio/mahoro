@@ -978,7 +978,7 @@ impl Tunnel {
             metadata.dst_ip = Some(ip.to_canonical());
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
-        let mut process_pending = cfg!(target_os = "linux")
+        let mut process_pending = mahoro_net::process::SUPPORTED
             && metadata.inbound_type != InboundType::Inner
             && process_mode != FindProcessMode::Off as u8;
         if process_pending && process_mode == FindProcessMode::Always as u8 {

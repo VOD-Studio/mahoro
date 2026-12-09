@@ -991,6 +991,9 @@ pub struct UidRule {
 
 impl UidRule {
     pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return Err(RuleError::UidUnsupported);
+        }
         let ranges = parse_u64_ranges(payload, u64::from(u32::MAX))?;
         Ok(Self {
             raw: payload.to_owned(),
