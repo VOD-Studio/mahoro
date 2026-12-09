@@ -580,6 +580,8 @@ pub enum Tls12Resumption {
     Disabled,
     /// Support 1.2 resumption using session ids only.
     SessionIdOnly,
+    /// Support 1.2 resumption using RFC 5077 tickets only.
+    TicketsOnly,
     /// Support 1.2 resumption using session ids or RFC 5077 tickets.
     ///
     /// See[^1] for why you might like to disable RFC 5077 by instead choosing the `SessionIdOnly`
@@ -587,6 +589,12 @@ pub enum Tls12Resumption {
     ///
     /// [^1]: <https://words.filippo.io/we-need-to-talk-about-session-tickets/>
     SessionIdOrTickets,
+}
+
+impl Tls12Resumption {
+    pub(super) fn allows_tickets(self) -> bool {
+        matches!(self, Self::TicketsOnly | Self::SessionIdOrTickets)
+    }
 }
 
 /// Container for unsafe APIs

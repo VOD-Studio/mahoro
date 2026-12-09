@@ -31,7 +31,7 @@ pub struct RestlsClient {
     script: Arc<[Line]>,
     tls12_hint: bool,
     force_tls12: bool,
-    browser_profile: bool,
+    browser_config: Option<Arc<shaped::ClientConfig>>,
 }
 
 impl std::fmt::Debug for RestlsClient {
@@ -57,13 +57,19 @@ impl RestlsClient {
             script: server_script(script)?,
             tls12_hint,
             force_tls12,
-            browser_profile: false,
+            browser_config: None,
         })
     }
 
-    pub fn with_browser_profile(mut self) -> Self {
-        self.browser_profile = true;
-        self
+    pub fn with_browser_profile(mut self, options: &TlsClientOptions) -> Result<Self, String> {
+        let mut provider = shaped::crypto::ring::default_provider();
+        if self.tls12_hint {
+            provider.kx_groups = supported_groups();
+        }
+        let config = fingerprint::restls_client_config(options, provider, self.tls12_hint)
+            .map_err(|error| error.to_string())?;
+        self.browser_config = Some(Arc::new(config));
+        Ok(self)
     }
 
     pub async fn connect(
@@ -79,28 +85,36 @@ impl RestlsClient {
             .unwrap_or(server);
         let name = ServerName::try_from(name.to_owned())
             .map_err(|_| invalid("restls: invalid TLS server name"))?;
-        let mut provider = shaped::crypto::ring::default_provider();
         let (mut keys, signer) = if self.tls12_hint || self.force_tls12 {
-            provider.kx_groups = supported_groups();
             let (keys, id) = PreparedKeys::generate(&self.secret).map_err(io::Error::other)?;
-            (keys, SignHello::Tls12(id))
+            (
+                keys,
+                SignHello::Tls12 {
+                    id,
+                    secret: self.secret,
+                },
+            )
         } else {
             (PreparedKeys::default(), SignHello::Tls13(self.secret))
         };
-        let versions: &[_] = if self.force_tls12 {
-            &[&shaped::version::TLS12]
+        let mut config = if let Some(config) = &self.browser_config {
+            // Keep the ticket cache and verifier shared across carriers for this proxy.
+            config.as_ref().clone()
         } else {
-            shaped::DEFAULT_VERSIONS
+            let mut provider = shaped::crypto::ring::default_provider();
+            if self.tls12_hint || self.force_tls12 {
+                provider.kx_groups = supported_groups();
+            }
+            let versions: &[_] = if self.force_tls12 {
+                &[&shaped::version::TLS12]
+            } else {
+                shaped::DEFAULT_VERSIONS
+            };
+            let mut config = shaped_client_config(options, Arc::new(provider), versions)
+                .map_err(io::Error::other)?;
+            config.resumption = Resumption::disabled();
+            config
         };
-        let mut config = if self.browser_profile && !self.force_tls12 {
-            fingerprint::restls_client_config(options, provider)
-        } else {
-            shaped_client_config(options, Arc::new(provider), versions)
-        }
-        .map_err(io::Error::other)?;
-        // The backend compares resumed TLS 1.2 sessions against the original ID, while
-        // Restls must replace that ID with a tag over the ticket and fresh key shares.
-        config.resumption = Resumption::disabled();
         config.client_hello_customizer = Some(Arc::new(RestlsHello {
             profile: config.client_hello_customizer.take(),
             signer,
@@ -153,8 +167,11 @@ impl RestlsClient {
 
         outgoing.clear();
         tls.write_tls(&mut outgoing)?;
+        // Restls authenticates its first data record with the abbreviated handshake's Finished.
         let finished = if reply.tls13 {
-            client_finished(&outgoing)?.to_vec()
+            client_finished(&outgoing, APPLICATION)?.to_vec()
+        } else if tls.handshake_kind() == Some(shaped::HandshakeKind::Resumed) {
+            client_finished(&outgoing, HANDSHAKE)?.to_vec()
         } else {
             Vec::new()
         };
@@ -174,7 +191,7 @@ impl RestlsClient {
 
 #[derive(Clone)]
 enum SignHello {
-    Tls12([u8; 32]),
+    Tls12 { id: [u8; 32], secret: [u8; 32] },
     Tls13([u8; 32]),
 }
 
@@ -201,8 +218,13 @@ impl ClientHelloCustomizer for RestlsHello {
         }
         .unwrap_or_else(ClientHelloPlan::new);
         let plan = match &self.signer {
-            SignHello::Tls12(id) => {
-                plan.with_session_id(ClientHelloSessionId::try_from(id.to_vec())?)
+            SignHello::Tls12 { id, .. } => {
+                let plan = plan.with_session_id(ClientHelloSessionId::try_from(id.to_vec())?);
+                if context.offers_tls12_ticket {
+                    plan.with_finalizer(Arc::new(self.signer.clone()))
+                } else {
+                    plan
+                }
             }
             SignHello::Tls13(_) => plan.with_finalizer(Arc::new(self.signer.clone())),
         };
@@ -212,15 +234,28 @@ impl ClientHelloCustomizer for RestlsHello {
 
 impl FinalizesClientHello for SignHello {
     fn finalize_client_hello(&self, message: &mut Vec<u8>) -> Result<(), shaped::Error> {
-        let Self::Tls13(secret) = self else {
-            return Ok(());
-        };
         let error = || shaped::Error::General("restls: invalid ClientHello".to_owned());
         let hello = ClientHello::parse_body(message.get(4..).ok_or_else(error)?)
             .filter(|hello| hello.id.len() == 32)
             .ok_or_else(error)?;
-        let digest = hello.client_auth(secret).ok_or_else(error)?;
-        message[39..55].copy_from_slice(&digest.as_bytes()[..16]);
+        match self {
+            Self::Tls12 { id, secret } => {
+                if hello.ticket.is_empty() {
+                    return Err(error());
+                }
+                let digest = blake3::keyed_hash(secret, hello.ticket);
+                // An offered ticket adds a fourth authentication tag. Each tag then uses
+                // eight bytes, including the first eight of the existing key-share tags.
+                message[39..47].copy_from_slice(&id[..8]);
+                message[47..55].copy_from_slice(&id[11..19]);
+                message[55..63].copy_from_slice(&id[22..30]);
+                message[63..71].copy_from_slice(&digest.as_bytes()[..8]);
+            }
+            Self::Tls13(secret) => {
+                let digest = hello.client_auth(secret).ok_or_else(error)?;
+                message[39..55].copy_from_slice(&digest.as_bytes()[..16]);
+            }
+        }
         Ok(())
     }
 }
@@ -240,7 +275,7 @@ fn receive_tls(
     }
 }
 
-fn client_finished(mut flight: &[u8]) -> io::Result<&[u8]> {
+fn client_finished(mut flight: &[u8], record_type: u8) -> io::Result<&[u8]> {
     while let Some(header) = flight.first_chunk::<HEADER_LEN>() {
         let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
         let (record, next) = flight
@@ -248,7 +283,7 @@ fn client_finished(mut flight: &[u8]) -> io::Result<&[u8]> {
             .ok_or_else(|| invalid("restls: invalid client TLS flight"))?;
         match header[0] {
             CCS => flight = next,
-            APPLICATION if next.is_empty() => return Ok(record),
+            kind if kind == record_type && next.is_empty() => return Ok(record),
             _ => break,
         }
     }

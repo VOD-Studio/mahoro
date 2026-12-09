@@ -14,6 +14,7 @@ use rustls_shaped::client::{
     ClientHelloGreaseExtension, ClientHelloGreasePlan, ClientHelloKeySharePlan,
     ClientHelloPaddingPlan, ClientHelloPlan, ClientHelloRawExtension, ClientHelloRawExtensions,
     ClientHelloRawKeyShare, ClientHelloRawKeyShares, ClientHelloSessionId, Resumption,
+    Tls12Resumption,
 };
 use rustls_shaped::compress::{
     BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR,
@@ -125,8 +126,21 @@ pub(crate) fn client_config(
 pub fn restls_client_config(
     options: &TlsClientOptions,
     provider: CryptoProvider,
+    tls12_hint: bool,
 ) -> Result<ClientConfig, TlsClientError> {
-    configure_client(options, Arc::new(provider), false, HelloEncoding::Restls)
+    let mut config = configure_client(options, Arc::new(provider), false, HelloEncoding::Restls)?;
+    let name = options.client_fingerprint.as_deref().unwrap_or_default();
+    if tls12_hint
+        && matches!(
+            BrowserProfile::restls(name),
+            BrowserProfile::Chrome106 | BrowserProfile::Firefox105
+        )
+    {
+        // Only these two Restls presets include a session-ticket extension.
+        config.resumption =
+            Resumption::in_memory_sessions(1).tls12_resumption(Tls12Resumption::TicketsOnly);
+    }
+    Ok(config)
 }
 
 fn configure_client(
@@ -242,6 +256,7 @@ fn configure_client(
 
 const ALPS: u16 = 0x4469;
 const ALPS_NEW: u16 = 0x44cd;
+const CERTIFICATE_COMPRESSION: u16 = 27;
 const CHANNEL_ID: u16 = 30031;
 const DELEGATED_CREDENTIALS: u16 = 34;
 const ECH: u16 = 0xfe0d;
@@ -271,6 +286,8 @@ impl HelloEncoding {
 // Its standard serializer keeps the resolved extension state in this order.
 const STANDARD_EXTENSION_ORDER: &[u16] =
     &[0, 11, 35, 65281, 23, 18, 5, 10, 13, 50, 16, 43, 44, 51, 45];
+const RESTLS_TICKET_EXTENSION_ORDER: &[u16] =
+    &[0, 5, 10, 11, 35, 13, 65281, 23, 16, 18, 43, 51, 45];
 const CERT_SIGNATURES: &[u16] = &[
     0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603, 0x0201, 0x0203,
 ];
@@ -586,7 +603,8 @@ impl ClientHelloCustomizer for Fingerprint {
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.profile.wire();
-        let standard = self.encoding == HelloEncoding::Standard;
+        let restls_ticket = self.encoding == HelloEncoding::Restls && context.offers_tls12_ticket;
+        let standard = self.encoding == HelloEncoding::Standard || restls_ticket;
         let http1_only = matches!(
             self.encoding,
             HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard
@@ -614,9 +632,10 @@ impl ClientHelloCustomizer for Fingerprint {
             | BrowserProfile::Chrome115Pq
             | BrowserProfile::Chrome120
             | BrowserProfile::Chrome133 => {
-                forced = forced
-                    .with_session_ticket_request()
-                    .with_signed_certificate_timestamp_empty();
+                forced = forced.with_signed_certificate_timestamp_empty();
+                if !restls_ticket {
+                    forced = forced.with_session_ticket_request();
+                }
                 if self.real_ech {
                     plan = plan.with_utls_ech_retry_key_shares();
                 } else if !standard && wire.extension_order.contains(&ECH) {
@@ -647,7 +666,7 @@ impl ClientHelloCustomizer for Fingerprint {
                     if self.real_ech {
                         plan = plan.with_utls_ech_retry_key_shares();
                     }
-                } else {
+                } else if !restls_ticket {
                     forced = forced.with_session_ticket_request();
                 }
                 if !self.real_ech && !standard && wire.extension_order.contains(&ECH) {
@@ -668,7 +687,7 @@ impl ClientHelloCustomizer for Fingerprint {
                         )?,
                     ])?);
                 }
-                if self.profile == BrowserProfile::Firefox105 {
+                if self.profile == BrowserProfile::Firefox105 && !restls_ticket {
                     plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
                 }
                 // The pinned uTLS keeps only the first classical private key
@@ -722,7 +741,14 @@ impl ClientHelloCustomizer for Fingerprint {
             }
         }
 
-        if standard {
+        if restls_ticket {
+            // Restls re-encodes the populated hello when adding a ticket.
+            order = RESTLS_TICKET_EXTENSION_ORDER.to_vec();
+            forced = forced.with_signed_certificate_timestamp_empty();
+            plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![
+                CERTIFICATE_COMPRESSION,
+            ])?);
+        } else if standard {
             order = STANDARD_EXTENSION_ORDER.to_vec();
             forced = forced.with_signed_certificate_timestamp_empty();
             exact.push(ClientHelloExactExtension::new(

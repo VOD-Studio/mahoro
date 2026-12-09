@@ -278,7 +278,8 @@
 - 普通 AnyTLS TLS 的十八个 `client-fingerprint` 选项均通过原生实机验证。十三种固定预设的 ClientHello 经归一化后与固定版 Mihomo 一致，`random` 和 `randomized` 验证了进程内一致性，三种空 PSK 预设均在发出 ClientHello 前拒绝连接。Chrome 与 ECH、mTLS 组合的 TCP 和 UDP 均通过，ShadowTLS v1 继续采用参考版的 TLS 1.2 握手行为。测试中 Front Door 无回退。[指纹实机对照](app-cases/anytls-outbound-parity.py)
 - AnyTLS 的 ShadowTLS v2 出站通过十九组指纹实机对照。ClientHello 的 `supported_groups` 和 `key_share` 按参考版移除 X25519MLKEM768，并保留 `chrome_pq` 的旧版 Kyber。固定预设核对了归一化线格式，测试还覆盖 `random`、`randomized`、三种空 PSK 拒绝、HTTP/1.1 ALPN 和 TCP/UDP 转发。指纹矩阵关闭了握手服务端的 TLS 1.3 票据，现有无指纹回归仍运行带票据的覆盖。Front Door 专项无回退。[指纹实机对照](app-cases/anytls-outbound-parity.py)
 - AnyTLS 的 ShadowTLS v3 出站按固定版 uTLS 的标准扩展顺序序列化带认证 Session ID 的 ClientHello。固定版 Mihomo、独立 Mahoro 和 Front Door 各对照十八组用例，覆盖十三种固定预设、`random`、三种空 PSK 拒绝和 Chrome 的 HTTP/1.1 ALPN。成功用例验证了 TCP 和 UDP，Android 与 360 使用支持 TLS 1.2 的非严格服务端。`randomized` 在参考版回环测试中出现 TLS 参数和 Session ID 错误，仍由 Front Door 调用 Go。带指纹的 JLS 待迁移。[指纹实机对照](app-cases/anytls-outbound-parity.py)
-- AnyTLS 的 Restls 出站对照了 Chrome 106、Firefox 105、Safari 16 和 iOS 14。未指定或 Restls 无法识别的 `client-fingerprint` 按参考版使用 Chrome 106。TLS 1.2 和 1.3 各六组均通过归一化首个 ClientHello 和 TCP/UDP 实机对照，Front Door 无回退。客户端 TLS 1.2 票据恢复待迁移。[指纹实机对照](app-cases/anytls-outbound-parity.py)
+- AnyTLS 的 Restls 出站对照了 Chrome 106、Firefox 105、Safari 16 和 iOS 14。未指定或 Restls 无法识别的 `client-fingerprint` 按参考版使用 Chrome 106。TLS 1.2 和 1.3 各六组均通过归一化首个 ClientHello 和 TCP/UDP 实机对照，Front Door 无回退。[指纹实机对照](app-cases/anytls-outbound-parity.py)
+- AnyTLS 的 Restls 出站按代理节点缓存 TLS 1.2 票据。Chrome 和 Firefox 支持独立载体的恢复握手，服务端轮换票据密钥后完成完整握手并采用新票据。Safari 和 iOS 继续使用完整握手。四种预设通过参考 Mihomo、独立 Mahoro 与 Front Door 的 **20 组**回环对照，涵盖归一化 ClientHello、TCP、UDP 和票据轮换。Front Door 无回退。[票据实机对照](app-cases/anytls-restls-resumption-parity.py)
 - 命名 AnyTLS 入站支持 `users` 映射、`IN-USER` 路由、明文显式启用和自定义填充方案。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过独立客户端的 TCP、传统 UDP-over-TCP、v2 已连接 UDP、错误密码和凭据重载检查。重载保留已认证的载体及其逻辑流，新建载体采用更新后的凭据。固定版 Mihomo 客户端与三种服务端各通过十一组 TCP/UDP 场景，含 TLS、mTLS、ECH、ShadowTLS v1–v3、JLS 和 Restls TLS 1.2/1.3。Front Door 无回退。[入站实机对照](app-cases/anytls-inbound-parity.py)
 
 ## 隧道拨号重试
@@ -387,7 +388,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**169/169**，另有 5 项标记为 ignored。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**180/180**，另有 6 项标记为 ignored。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 配置加载按参考 mihomo 处理 IPv6 FakeIP 地址池和 TUN 的 `inet6-address`。全局 `ipv6` 开启时，非回环的 IPv6 单播地址（含 ULA）或有效的 `SKIP_SYSTEM_IPV6_CHECK` 可保留这两项。只有 IPv6 回环及链路本地地址时，FakeIP 的 AAAA 返回空应答，常规 AAAA 解析仍可用，控制面省略空的 TUN 地址字段。启动、PATCH 后状态、重载和无效地址池验证实机 **24/24**，Front Door 无回退。仅有回环地址的隔离环境中，独立 Mahoro 和 Front Door 的控制面对照各通过 **78/78**。[IPv6 配置实机对照](app-cases/ipv6-config-parity.py) · [Go 单播地址定义](https://pkg.go.dev/net/netip#Addr.IsGlobalUnicast)

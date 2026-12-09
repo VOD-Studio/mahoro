@@ -98,6 +98,8 @@ pub struct ClientHelloContext<'a> {
     pub crypto_provider: &'a Arc<CryptoProvider>,
     /// Whether this connection is using QUIC.
     pub is_quic: bool,
+    /// Whether the client has a TLS 1.2 ticket to offer in this handshake.
+    pub offers_tls12_ticket: bool,
 }
 
 /// Receives the final encoded ClientHello handshake message.

@@ -2510,12 +2510,7 @@ fn parse_restls(
             ("reality-opts", &["public-key"]),
         ],
     )?;
-    let client = RestlsClient::new(&password, &script, &hint, false)?;
-    Ok(Some(if browser_profile {
-        client.with_browser_profile()
-    } else {
-        client
-    }))
+    RestlsClient::new(&password, &script, &hint, false).map(Some)
 }
 
 fn parse_restls_plugin(

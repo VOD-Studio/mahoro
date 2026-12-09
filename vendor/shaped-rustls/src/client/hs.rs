@@ -169,6 +169,17 @@ impl ClientHelloInput {
                     versions: &versions,
                     crypto_provider: &config.provider,
                     is_quic: cx.common.is_quic(),
+                    offers_tls12_ticket: !forbids_tls12
+                        && config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
+                        && config
+                            .resumption
+                            .tls12_resumption
+                            .allows_tickets()
+                        && resuming
+                            .as_ref()
+                            .is_some_and(|session| {
+                                session.tls13().is_none() && !session.ticket().is_empty()
+                            }),
                 })?
             }
             None => None,
@@ -1390,6 +1401,11 @@ fn emit_client_hello_for_retry(
         .collect_used_with_raw();
     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
 
+    #[cfg(feature = "tls12")]
+    let offers_tls12_ticket = matches!(
+        chp_payload.session_ticket,
+        Some(ClientSessionTicket::Offer(_))
+    );
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
 
     let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
@@ -1430,6 +1446,18 @@ fn emit_client_hello_for_retry(
         Some(finalizer) => {
             let (ch, session_id) = finalize_client_hello(ch, finalizer)?;
             input.session_id = session_id;
+            // An abbreviated TLS 1.2 handshake echoes the ID actually sent with the ticket.
+            #[cfg(feature = "tls12")]
+            if let (
+                true,
+                Some(persist::Retrieved {
+                    value: ClientSessionValue::Tls12(session),
+                    ..
+                }),
+            ) = (offers_tls12_ticket, &mut input.resuming)
+            {
+                session.session_id = session_id;
+            }
             ch
         }
         None => ch,
@@ -1639,7 +1667,10 @@ fn prepare_resumption<'a>(
         Some(resuming) if !resuming.ticket().is_empty() => resuming,
         _ => {
             if config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
-                && config.resumption.tls12_resumption == Tls12Resumption::SessionIdOrTickets
+                && config
+                    .resumption
+                    .tls12_resumption
+                    .allows_tickets()
             {
                 // If we don't have a ticket, request one.
                 exts.session_ticket = Some(ClientSessionTicket::Request);
@@ -1651,7 +1682,10 @@ fn prepare_resumption<'a>(
     let Some(tls13) = resuming.map(|csv| csv.tls13()) else {
         // TLS 1.2; send the ticket if we have support this protocol version
         if config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
-            && config.resumption.tls12_resumption == Tls12Resumption::SessionIdOrTickets
+            && config
+                .resumption
+                .tls12_resumption
+                .allows_tickets()
         {
             exts.session_ticket = Some(ClientSessionTicket::Offer(Payload::new(resuming.ticket())));
         }
@@ -2254,6 +2288,10 @@ impl ClientSessionValue {
                         .resumption
                         .store
                         .tls12_session(server_name)
+                        .filter(|session| {
+                            config.resumption.tls12_resumption != Tls12Resumption::TicketsOnly
+                                || !session.common.ticket().is_empty()
+                        })
                         .map(ClientSessionValue::Tls12)
                 }
 
