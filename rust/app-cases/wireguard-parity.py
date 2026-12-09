@@ -49,6 +49,8 @@ class WireGuardRelay(socketserver.BaseRequestHandler):
     def handle(self):
         data, udp = self.request
         state = self.server
+        if not state.forwarding:
+            return
         if self.client_address in state.peers:
             client = state.peers[self.client_address]
             if client is not None:
@@ -65,18 +67,23 @@ class WireGuardRelay(socketserver.BaseRequestHandler):
 
 @contextmanager
 def relay(*peers):
-    udp = socketserver.UDPServer((LOOPBACK, 0), WireGuardRelay)
-    udp.peers = dict.fromkeys(peers)
-    udp.forwarded = 0
-    control = socketserver.ThreadingTCPServer((LOOPBACK, 0), socks["RelayControl"])
-    control.relay_port = udp.server_address[1]
-    control.retire_control = threading.Event()
+    udp = relay_socket(peers)
+    retired = threading.Event()
+    control = relay_control(udp, retired)
     with serving(udp), serving(control):
         try:
             yield udp, dict(name="upstream", type="socks5", server=LOOPBACK,
                             port=control.server_address[1], udp=True, username="user", password="pass")
         finally:
-            control.retire_control.set()
+            retired.set()
+
+
+def relay_socket(peers):
+    udp = socketserver.UDPServer((LOOPBACK, 0), WireGuardRelay)
+    udp.peers = dict.fromkeys(peers)
+    udp.forwarded = 0
+    udp.forwarding = True
+    return udp
 
 
 def node(peer):
@@ -236,6 +243,106 @@ def verify_refresh(binary, fixture, fallback_log, use_relay):
         print(f"{binary.name}: endpoint refreshed with {'SOCKS5 relay' if use_relay else 'direct UDP'}", flush=True)
 
 
+class WireGuardRelayControl(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            self.associate()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def associate(self):
+        control = self.request
+        control.settimeout(3)
+        with control.makefile("rb") as reader:
+            greeting = reader.read(2)
+            if len(greeting) < 2:
+                return
+            version, count = greeting
+            methods = reader.read(count)
+            if len(methods) < count:
+                return
+            assert version == 5 and 2 in methods
+            control.sendall(b"\x05\x02")
+            credentials = reader.read(11)
+            if len(credentials) < 11:
+                return
+            assert credentials == b"\x01\x04user\x04pass"
+            control.sendall(b"\x01\x00")
+            command = reader.read(10)
+            if len(command) < 10:
+                return
+            assert command == b"\x05\x03\x00" + target("0.0.0.0", 0)
+        with self.server.lock:
+            binding = self.server.binding
+            if binding is None:
+                self.server.refused.append(time.monotonic())
+        if binding is None:
+            # Closing before the response exercises failed dials on both implementations.
+            return
+        port, retired = binding
+        control.sendall(b"\x05\x00\x00" + target("0.0.0.0", port))
+        retired.wait()
+
+
+def relay_control(udp, retired):
+    control = socketserver.ThreadingTCPServer((LOOPBACK, 0), WireGuardRelayControl)
+    control.lock = threading.Lock()
+    control.binding = (udp.server_address[1], retired)
+    control.refused = []
+    return control
+
+
+def verify_reconnect(binary, fixture, fallback_log):
+    with ExitStack() as stack:
+        first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1"))
+        upstream_address = (LOOPBACK, first["port"])
+        old = relay_socket([upstream_address])
+        replacement = relay_socket([upstream_address])
+        stack.enter_context(serving(old))
+        stack.enter_context(serving(replacement))
+        old_retired = threading.Event()
+        new_retired = threading.Event()
+        control = relay_control(old, old_retired)
+        control_port = stack.enter_context(serving(control))
+        stack.callback(old_retired.set)
+        stack.callback(new_retired.set)
+        upstream = dict(name="upstream", type="socks5", server=LOOPBACK, port=control_port,
+                        udp=True, username="user", password="pass")
+        mixed, controller_port = free_ports(2)
+        body = json.loads(config(mixed, first, upstream=upstream))
+        body["log-level"] = "error"
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        service = first["echo"][0]
+        with connect_tcp(mixed, service) as stream:
+            payload = b"same WireGuard stream after UDP relay reopens"
+            stream.sendall(payload)
+            assert read(stream, len(payload)) == payload
+            assert old.forwarded > 0
+            with control.lock:
+                control.binding = None
+            old.forwarding = False
+            old_retired.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with control.lock:
+                    if len(control.refused) >= 16:
+                        assert control.refused[15] - control.refused[10] >= 0.03, control.refused
+                        control.binding = (replacement.server_address[1], new_retired)
+                        break
+                time.sleep(0.005)
+            else:
+                raise AssertionError(f"expected relay reconnect after EOF, got {len(control.refused)} attempts")
+
+            stream.sendall(payload)
+            assert read(stream, len(payload)) == payload
+            assert replacement.forwarded > 0
+            check_tcp(mixed, service)
+            check_udp(mixed, [service])
+        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+        print(f"{binary.name}: WireGuard recovered after sustained SOCKS5 UDP relay failures", flush=True)
+
+
 class GlobalDns(socketserver.BaseRequestHandler):
     def handle(self):
         packet, udp = self.request
@@ -319,6 +426,7 @@ def main():
                         assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
                 for use_relay in (False, True):
                     verify_refresh(binary, fixture, fallback_log, use_relay)
+                verify_reconnect(binary, fixture, fallback_log)
             for protocol in ("udp", "tcp", "tls"):
                 verify_remote_dns(binary, fixture, fallback_log, protocol)
 

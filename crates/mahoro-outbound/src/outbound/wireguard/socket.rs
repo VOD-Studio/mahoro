@@ -10,10 +10,10 @@ use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
 use mahoro_common::backoff::Backoff;
 use mahoro_net::dialer::DialOptions;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
-use crate::adapter::{DatagramSocket, DialContext, PooledDialContext};
+use crate::adapter::{BoxFuture, DatagramSocket, DialContext, PooledDialContext};
 use crate::outbound::DirectDatagram;
 
 const QUEUE: usize = 128;
@@ -133,14 +133,14 @@ impl Transport {
                 }
                 if context.has_upstream_proxy() {
                     for peer in peers {
-                        let relay =
-                            context
-                                .dial_datagram_via_proxy(peer)
-                                .await?
-                                .ok_or_else(|| {
-                                    io::Error::other("WireGuard upstream did not open a UDP relay")
-                                })?;
-                        let relay = Arc::<dyn DatagramSocket>::from(relay);
+                        let socket = open_relay(&context, peer).await?;
+                        let relay = Arc::new(NamedRelay {
+                            context: self.state.context.clone(),
+                            peer,
+                            socket: RwLock::new(Some(socket)),
+                            retired: Notify::new(),
+                            backoff: BindBackoff::default(),
+                        });
                         workers.spawn(receive(relay.clone(), out.clone(), generation, Some(peer)));
                         side.relays.push((peer, relay));
                     }
@@ -184,7 +184,7 @@ pub(super) struct Binding {
 #[derive(Default)]
 struct Sockets {
     direct: Option<Arc<DirectDatagram>>,
-    relays: Vec<(SocketAddr, Arc<dyn DatagramSocket>)>,
+    relays: Vec<(SocketAddr, Arc<NamedRelay>)>,
     local: Option<SocketAddr>,
 }
 
@@ -242,17 +242,8 @@ impl UdpSend for Sender {
         }
         if let Some(socket) = &side.direct {
             socket.send_to(&packet, destination).await?;
-        } else {
-            let (_, socket) = side
-                .relays
-                .iter()
-                .find(|(peer, _)| *peer == destination)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "WireGuard relay has no route to peer",
-                    )
-                })?;
+        } else if let Some((_, socket)) = side.relays.iter().find(|(peer, _)| *peer == destination)
+        {
             socket.send_to(&packet, destination).await?;
         }
         Ok(())
@@ -260,6 +251,100 @@ impl UdpSend for Sender {
 
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
         Ok(self.transport.current()?.sides[self.index].local)
+    }
+}
+
+async fn open_relay(
+    context: &DialContext,
+    peer: SocketAddr,
+) -> io::Result<Arc<dyn DatagramSocket>> {
+    context
+        .dial_datagram_via_proxy(peer)
+        .await?
+        .map(Arc::from)
+        .ok_or_else(|| io::Error::other("WireGuard upstream did not open a UDP relay"))
+}
+
+struct NamedRelay {
+    context: PooledDialContext,
+    peer: SocketAddr,
+    socket: RwLock<Option<Arc<dyn DatagramSocket>>>,
+    retired: Notify,
+    backoff: BindBackoff,
+}
+
+impl NamedRelay {
+    fn socket(&self) -> Option<Arc<dyn DatagramSocket>> {
+        self.socket.read().unwrap().clone()
+    }
+
+    fn retire(&self, old: &Arc<dyn DatagramSocket>) {
+        let mut current = self.socket.write().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|socket| Arc::ptr_eq(socket, old))
+        {
+            *current = None;
+            self.retired.notify_one();
+        }
+    }
+
+    // Only the receive worker establishes replacements, so at most one association is opened.
+    async fn reconnect(&self) -> Arc<dyn DatagramSocket> {
+        loop {
+            self.backoff.wait().await;
+            match open_relay(&self.context.context(), self.peer).await {
+                Ok(socket) => {
+                    self.backoff.record(true);
+                    *self.socket.write().unwrap() = Some(socket.clone());
+                    return socket;
+                }
+                Err(error) => {
+                    self.backoff.record(false);
+                    tracing::debug!(peer = %self.peer, %error, "WireGuard upstream reconnect failed");
+                }
+            }
+        }
+    }
+}
+
+impl DatagramSocket for NamedRelay {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            if let Some(socket) = self.socket()
+                && socket.send_to(payload, target).await.is_err()
+            {
+                self.retire(&socket);
+            }
+            // A packet lost during recovery must not stop GotaTun's device send loop.
+            Ok(payload.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            loop {
+                let socket = match self.socket() {
+                    Some(socket) => socket,
+                    None => self.reconnect().await,
+                };
+                tokio::select! {
+                    biased;
+                    () = self.retired.notified() => {},
+                    received = socket.recv_from(buffer) => match received {
+                        Ok(received) => return Ok(received),
+                        Err(_) => self.retire(&socket),
+                    },
+                }
+            }
+        })
     }
 }
 

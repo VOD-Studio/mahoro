@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **63 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **64 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -257,7 +257,8 @@
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 3 组回环互通用例，覆盖控制面出站类型、单对端、双对端和带鉴权的 SOCKS5 上游。每组都验证了 IPv4/IPv6 TCP 和 UDP，Front Door 回退日志为空。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - `refresh-server-ip-interval` 到期后由下一次拨号触发对端重新解析，继续使用 `proxy-server-nameserver`。只有地址实际变化并且新 UDP 路径建立成功后才切换，解析失败时继续走原路径。直连与 SOCKS5 上游各通过一组地址切换用例，覆盖现有 TCP 流、切换后的新连接和 DNS 失败时的继续转发。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - `remote-dns-resolve` 将目的域名交给节点的 `dns` 解析。配置的网络 DNS 请求沿 WireGuard 链路发送，对端自身仍通过 `proxy-server-nameserver` 解析。实机覆盖 UDP、TCP、DoT、自定义 CA、UDP 截断后改用 TCP、独立 DNS 缓存、IPv4/IPv6 以及同一 UDP 会话中的多个域名。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过。[WireGuard 实机对照](app-cases/wireguard-parity.py)
-- `ip-stack.mode` 接受已有配置值，原生出站统一使用 smoltcp。AmneziaWG、拥塞控制配置和命名上游断线后重连仍待迁移。
+- 命名 SOCKS5 上游的 UDP 关联断开后会自动重建。实机让连续 16 次关联协商失败，确认持续失败后进入退避，并验证旧 TCP 流和新 TCP、UDP 流量经新的 UDP 中继恢复。[WireGuard 实机对照](app-cases/wireguard-parity.py)
+- `ip-stack.mode` 接受已有配置值，原生出站统一使用 smoltcp。AmneziaWG 和拥塞控制配置仍待迁移。
 
 ## 隧道拨号重试
 
