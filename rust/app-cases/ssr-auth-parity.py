@@ -33,6 +33,14 @@ COVER_CASES = (
     ("none", "auth_sha1_v4", "", "cover.test,alternate.test#X-Test: first\\nX-Second: next\nX-Third: last"),
     ("chacha20-ietf", "auth_aes128_md5", PARAMS[2], "cover.test#"),
 )
+TICKET_CASES = (
+    ("none", "origin", "", ""),
+    ("aes-256-ctr", "origin", "", "cover.test"),
+    ("aes-128-cfb", "auth_chain_b", PARAMS[0], "cover.test,alternate.test"),
+    ("none", "auth_chain_a", PARAMS[3], "cover.test,ignored7"),
+    ("none", "auth_sha1_v4", "", "cover.test"),
+    ("chacha20-ietf", "auth_aes128_md5", PARAMS[2], ""),
+)
 
 
 def verify(binary, peer, method, protocol, param, directory, cover="", cover_param=""):
@@ -65,7 +73,7 @@ def verify(binary, peer, method, protocol, param, directory, cover="", cover_par
                         for size in CHAIN_FRAME_SIZES:
                             stream.sendall(PAYLOAD[:size])
                             assert socks["read"](stream, size) == PAYLOAD[:size], size
-                    payload = PAYLOAD * 4 if cover == "random_head" else PAYLOAD
+                    payload = PAYLOAD * 4 if cover == "random_head" or cover.startswith("tls1.2_ticket_") else PAYLOAD
                     stream.sendall(payload)
                     assert socks["read"](stream, len(payload)) == payload
                     stream.shutdown(socket.SHUT_WR)
@@ -93,22 +101,28 @@ def main():
     group.add_argument("--protocol", choices=PROTOCOLS)
     group.add_argument("--http", action="store_true", help="check SSR HTTP cover against the peer")
     group.add_argument("--random-head", action="store_true", help="check the Random Head exchange")
+    group.add_argument("--tls-ticket", action="store_true", help="check both TLS ticket aliases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-ssr-auth-") as directory:
         peer = str(Path(directory, "peer"))
         subprocess.run(
             ["go", "build", "-mod=readonly", "-o", peer, CASES / "fixtures/ssr-auth-peer.go",
-             CASES / "fixtures/ssr-chain-peer.go", CASES / "fixtures/ssr-http-peer.go"],
+             CASES / "fixtures/ssr-chain-peer.go", CASES / "fixtures/ssr-http-peer.go",
+             CASES / "fixtures/ssr-ticket-peer.go"],
             cwd=CASES.parents[1] / "reference/mihomo", check=True,
         )
         binaries = [binary for binary in (args.original, args.build, args.front_door) if binary]
         for binary in binaries:
-            if args.http or args.random_head:
-                covers = ("http_simple", "http_post") if args.http else ("random_head",)
+            if args.http or args.random_head or args.tls_ticket:
+                if args.tls_ticket:
+                    covers = ("tls1.2_ticket_auth", "tls1.2_ticket_fastauth")
+                else:
+                    covers = ("http_simple", "http_post") if args.http else ("random_head",)
+                cases = TICKET_CASES if args.tls_ticket else COVER_CASES
                 for cover in covers:
-                    for method, protocol, param, cover_param in COVER_CASES:
+                    for method, protocol, param, cover_param in cases:
                         verify(binary, peer, method, protocol, param, directory, cover, cover_param)
-                    print(f"{binary}: SSR {cover} {len(COVER_CASES)}/{len(COVER_CASES)}")
+                    print(f"{binary}: SSR {cover} {len(cases)}/{len(cases)}")
                 continue
             for protocol in (args.protocol,) if args.protocol else PROTOCOLS:
                 params = PARAMS if protocol != "auth_sha1_v4" else ("",) * len(METHODS)

@@ -44,6 +44,7 @@ use mahoro_transport::socks5::{
 };
 use mahoro_transport::ssr::http_obfs::{HttpMode as SsrHttpMode, HttpObfs as SsrHttpObfs};
 use mahoro_transport::ssr::random_head as ssr_random_head;
+use mahoro_transport::ssr::tls_ticket::{OVERHEAD as SSR_TLS_OVERHEAD, TlsTicket as SsrTlsTicket};
 use mahoro_transport::ssr::{AuthProtocol, SsrAuth};
 use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
@@ -1338,6 +1339,7 @@ enum ShadowsocksPlugin {
     SimpleObfs(SimpleObfsOptions),
     SsrHttp(Arc<SsrHttpObfs>),
     SsrRandomHead,
+    SsrTlsTicket(Arc<SsrTlsTicket>),
     Jls(JlsTransport),
     Tls(Box<TlsPlugin>),
 }
@@ -1557,6 +1559,12 @@ impl ShadowsocksAdapter {
             match obfs.as_str() {
                 "plain" => None,
                 "random_head" => Some(ShadowsocksPlugin::SsrRandomHead),
+                "tls1.2_ticket_auth" | "tls1.2_ticket_fastauth" => {
+                    let param = parameter("obfs-param")?;
+                    Some(ShadowsocksPlugin::SsrTlsTicket(Arc::new(
+                        SsrTlsTicket::new(&server, param.as_ref(), legacy, password.as_ref()),
+                    )))
+                }
                 _ => {
                     return Err(format!(
                         "ssr {} initialize obfs error: Obfs {obfs} not supported",
@@ -1581,11 +1589,17 @@ impl ShadowsocksAdapter {
         };
         let auth = if let Some(protocol) = protocol {
             let param = parameter("protocol-param")?;
-            Some(Arc::new(SsrAuth::new(
+            let overhead = if matches!(plugin, Some(ShadowsocksPlugin::SsrTlsTicket(_))) {
+                SSR_TLS_OVERHEAD
+            } else {
+                0
+            };
+            Some(Arc::new(SsrAuth::with_obfs_overhead(
                 protocol,
                 legacy,
                 password.as_ref(),
                 param.as_ref(),
+                overhead,
             )))
         } else {
             None
@@ -1656,6 +1670,9 @@ impl ShadowsocksAdapter {
             Some(ShadowsocksPlugin::SsrHttp(obfs)) => Box::new(obfs.wrap(stream)),
             Some(ShadowsocksPlugin::SsrRandomHead) => {
                 Box::new(ssr_random_head::connect(stream).await?)
+            }
+            Some(ShadowsocksPlugin::SsrTlsTicket(ticket)) => {
+                Box::new(ticket.connect(stream).await?)
             }
             Some(ShadowsocksPlugin::Jls(jls)) => jls.connect(stream, ctx).await?.0,
             _ => stream,

@@ -2,8 +2,10 @@
 
 mod aes;
 mod chain;
+mod exchange;
 pub mod http_obfs;
 pub mod random_head;
+pub mod tls_ticket;
 
 use std::fmt;
 use std::io;
@@ -69,21 +71,39 @@ impl SsrAuth {
         password: &[u8],
         param: &[u8],
     ) -> Self {
-        let key = match cipher {
-            Some(cipher) => cipher.key().to_vec(),
-            None => evp_bytes_to_key_md5(password, 16),
-        };
+        Self::with_obfs_overhead(protocol, cipher, password, param, 0)
+    }
+
+    pub fn with_obfs_overhead(
+        protocol: AuthProtocol,
+        cipher: Option<&LegacyCipher>,
+        password: &[u8],
+        param: &[u8],
+        obfs_overhead: u16,
+    ) -> Self {
+        let key = master_key(cipher, password);
         let auth = match protocol {
             AuthProtocol::Sha1V4 => Authentication::Sha1V4,
-            AuthProtocol::Aes128Md5 => {
-                Authentication::Aes128(Arc::new(AuthAes128::new(DigestKind::Md5, &key, param)))
+            AuthProtocol::Aes128Md5 => Authentication::Aes128(Arc::new(AuthAes128::new(
+                DigestKind::Md5,
+                &key,
+                param,
+                obfs_overhead,
+            ))),
+            AuthProtocol::Aes128Sha1 => Authentication::Aes128(Arc::new(AuthAes128::new(
+                DigestKind::Sha1,
+                &key,
+                param,
+                obfs_overhead,
+            ))),
+            AuthProtocol::ChainA | AuthProtocol::ChainB => {
+                Authentication::Chain(Arc::new(AuthChain::new(
+                    matches!(protocol, AuthProtocol::ChainB),
+                    &key,
+                    param,
+                    obfs_overhead,
+                )))
             }
-            AuthProtocol::Aes128Sha1 => {
-                Authentication::Aes128(Arc::new(AuthAes128::new(DigestKind::Sha1, &key, param)))
-            }
-            AuthProtocol::ChainA | AuthProtocol::ChainB => Authentication::Chain(Arc::new(
-                AuthChain::new(matches!(protocol, AuthProtocol::ChainB), &key, param),
-            )),
         };
         Self {
             key,
@@ -201,12 +221,8 @@ impl SsrAuth {
     }
 
     fn next_metadata(&self) -> [u8; 16] {
-        let timestamp = match mahoro_common::ntp::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => duration.as_secs() as u32,
-            Err(error) => 0u32.wrapping_sub(error.duration().as_secs() as u32),
-        };
         let mut metadata = [0; 16];
-        metadata[..4].copy_from_slice(&timestamp.to_le_bytes());
+        metadata[..4].copy_from_slice(&timestamp().to_le_bytes());
         let mut ids = self
             .identifiers
             .lock()
@@ -220,6 +236,26 @@ impl SsrAuth {
         metadata[8..12].copy_from_slice(&ids.sequence.to_le_bytes());
         metadata
     }
+}
+
+fn master_key(cipher: Option<&LegacyCipher>, password: &[u8]) -> Vec<u8> {
+    match cipher {
+        Some(cipher) => cipher.key().to_vec(),
+        None => evp_bytes_to_key_md5(password, 16),
+    }
+}
+
+fn timestamp() -> u32 {
+    match mahoro_common::ntp::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as u32,
+        Err(error) => 0u32.wrapping_sub(error.duration().as_secs() as u32),
+    }
+}
+
+fn append_random(out: &mut Vec<u8>, count: usize) {
+    let start = out.len();
+    out.resize(start + count, 0);
+    rand::rng().fill(&mut out[start..]);
 }
 
 fn user_param(param: &[u8]) -> Option<([u8; 4], &[u8])> {
@@ -252,9 +288,7 @@ fn write_padding(frame: &mut Vec<u8>, pad: usize, little_endian: bool) {
         frame.push(255);
         frame.extend_from_slice(&encode_size(size, little_endian));
     }
-    let start = frame.len();
-    frame.resize(start + pad, 0);
-    rand::rng().fill(&mut frame[start..]);
+    append_random(frame, pad);
 }
 
 fn encode_size(size: u16, little_endian: bool) -> [u8; 2] {
@@ -283,7 +317,7 @@ fn encode_frame(
 ) {
     let start = frame.len();
     let (pad, little_endian) = match auth {
-        Some(_) => (aes::padding_length(payload.len(), write_len), true),
+        Some(auth) => (auth.padding_length(payload.len(), write_len), true),
         None => (padding_length(payload.len()), false),
     };
     let length = encode_size(

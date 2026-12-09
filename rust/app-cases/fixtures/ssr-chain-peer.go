@@ -24,13 +24,14 @@ type chainAuth struct {
 	userID       *uint32
 	protocol     string
 	sizeTables   [][]int
+	overhead     int
 }
 
 func newChainAuth(name, param string, key []byte) *chainAuth {
 	if name != "auth_chain_a" && name != "auth_chain_b" {
 		return nil
 	}
-	auth := &chainAuth{key: key, userKey: key, protocol: name}
+	auth := &chainAuth{key: key, userKey: key, protocol: name, overhead: 4}
 	parts := strings.SplitN(param, ":", 3)
 	if len(parts) > 1 && parts[1] != "" {
 		if id, err := strconv.ParseUint(parts[0], 10, 32); err == nil {
@@ -62,10 +63,10 @@ func (a *chainAuth) padding(dataLen int, hash []byte) (int, int) {
 	padding := 0
 	choose := true
 	for _, table := range a.sizeTables {
-		minimum := sort.SearchInts(table, dataLen+4)
+		minimum := sort.SearchInts(table, dataLen+a.overhead)
 		choice := minimum + int(r.Next()%uint64(len(table)))
 		if choice < len(table) {
-			padding, choose = table[choice]-dataLen-4, false
+			padding, choose = table[choice]-dataLen-a.overhead, false
 			break
 		}
 		choose = choice == minimum+len(table)-1
@@ -161,7 +162,7 @@ func (a *chainAuth) echo(conn net.Conn, iv, target []byte) error {
 	}
 	var metadata [16]byte
 	block.Decrypt(metadata[:], header[16:32])
-	if binary.LittleEndian.Uint32(metadata[12:]) != 4 {
+	if binary.LittleEndian.Uint32(metadata[12:]) != uint32(a.overhead) {
 		return fmt.Errorf("unexpected Auth Chain overhead")
 	}
 	reader := chainFrames{chainCipher(a.userKey, clientHash), clientHash, append(bytes.Clone(a.userKey), make([]byte, 4)...), 1}

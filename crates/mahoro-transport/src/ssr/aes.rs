@@ -49,10 +49,11 @@ pub(super) struct AuthAes128 {
     pub(super) user_id: [u8; 4],
     pub(super) user_key: Vec<u8>,
     metadata_cipher: Aes128,
+    overhead: usize,
 }
 
 impl AuthAes128 {
-    pub(super) fn new(digest: DigestKind, key: &[u8], param: &[u8]) -> Self {
+    pub(super) fn new(digest: DigestKind, key: &[u8], param: &[u8], obfs_overhead: u16) -> Self {
         let (user_id, user_key) = match super::user_param(param) {
             Some((id, secret)) => {
                 let key = match digest {
@@ -69,6 +70,7 @@ impl AuthAes128 {
             user_id,
             user_key,
             metadata_cipher,
+            overhead: 9 + usize::from(obfs_overhead),
         }
     }
 
@@ -91,9 +93,7 @@ impl AuthAes128 {
         frame.extend_from_slice(&self.user_id);
         frame.extend_from_slice(&metadata);
         frame.extend_from_slice(&self.digest.tag::<4>(iv_and_key, &frame[7..]));
-        let start = frame.len();
-        frame.resize(start + pad, 0);
-        rand::rng().fill(&mut frame[start..]);
+        super::append_random(&mut frame, pad);
         frame.extend_from_slice(target);
         frame.extend_from_slice(&self.digest.tag::<4>(&self.user_key, &frame));
         frame
@@ -106,6 +106,21 @@ impl AuthAes128 {
         key[self.user_key.len()..end].copy_from_slice(&sequence.to_le_bytes());
         self.digest.tag::<N>(&key[..end], data)
     }
+
+    pub(super) fn padding_length(&self, payload: usize, write_len: usize) -> usize {
+        if write_len.saturating_add(self.overhead) >= 32 * 1024 {
+            return 0;
+        }
+        let mss = 1460;
+        let available = mss - payload as i32 - 9;
+        let limit = match available {
+            0 => return 0,
+            value if value > 0 => value as usize,
+            value if value > -mss => (value + mss) as usize,
+            _ => 32,
+        };
+        rand::rng().random_range(0..limit)
+    }
 }
 
 pub(super) fn metadata_cipher(user_key: &[u8], salt: &str) -> Aes128 {
@@ -114,19 +129,4 @@ pub(super) fn metadata_cipher(user_key: &[u8], salt: &str) -> Aes128 {
     let aes_key = evp_bytes_to_key_md5(password.as_bytes(), 16);
     // INFALLIBLE: the KDF above derives a 16-byte AES-128 key.
     Aes128::new_from_slice(&aes_key).expect("valid AES-128 key length")
-}
-
-pub(super) fn padding_length(payload: usize, write_len: usize) -> usize {
-    if write_len >= 32 * 1024 - 9 {
-        return 0;
-    }
-    let mss = 1460;
-    let available = mss - payload as i32 - 9;
-    let limit = match available {
-        0 => return 0,
-        value if value > 0 => value as usize,
-        value if value > -mss => (value + mss) as usize,
-        _ => 32,
-    };
-    rand::rng().random_range(0..limit)
 }

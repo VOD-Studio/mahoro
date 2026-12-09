@@ -6,13 +6,13 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit, StreamCipher};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Bytes, BytesMut};
-use rand::RngExt;
 use rc4::Rc4;
 use subtle::ConstantTimeEq;
 
 use crate::shadowsocks::evp_bytes_to_key_md5;
 
 use super::aes::{DigestKind, metadata_cipher};
+use super::append_random;
 
 pub(super) const MAX_PAYLOAD: usize = 2800;
 const FRAME_LIMIT: usize = 4096;
@@ -23,10 +23,11 @@ pub(super) struct AuthChain {
     user_key: Vec<u8>,
     metadata_cipher: Aes128,
     padding: Padding,
+    overhead: u16,
 }
 
 impl AuthChain {
-    pub(super) fn new(use_size_tables: bool, key: &[u8], param: &[u8]) -> Self {
+    pub(super) fn new(use_size_tables: bool, key: &[u8], param: &[u8], obfs_overhead: u16) -> Self {
         let (user_id, user_key) = super::user_param(param)
             .filter(|(_, secret)| !secret.is_empty())
             .map_or_else(
@@ -44,6 +45,7 @@ impl AuthChain {
             user_key,
             metadata_cipher,
             padding,
+            overhead: (FRAME_OVERHEAD as u16).saturating_add(obfs_overhead),
         }
     }
 
@@ -58,7 +60,7 @@ impl AuthChain {
         let client_hash = DigestKind::Md5.tag::<16>(iv_and_key, &frame);
         frame.extend_from_slice(&client_hash[..8]);
         frame.extend_from_slice(&mask_id(self.user_id, &client_hash[8..12]));
-        metadata[12..14].copy_from_slice(&(FRAME_OVERHEAD as u16).to_le_bytes());
+        metadata[12..14].copy_from_slice(&self.overhead.to_le_bytes());
         self.metadata_cipher.encrypt_block((&mut metadata).into());
         frame.extend_from_slice(&metadata);
         let server_hash = DigestKind::Md5.tag::<16>(&self.user_key, &frame[12..]);
@@ -144,7 +146,10 @@ impl Direction {
 impl Stream {
     pub(super) fn encode(&mut self, frame: &mut Vec<u8>, data: &[u8], sequence: u32) {
         let start = frame.len();
-        let (padding, offset) = self.auth.padding.layout(data.len(), &self.client.hash);
+        let (padding, offset) =
+            self.auth
+                .padding
+                .layout(data.len(), self.auth.overhead, &self.client.hash);
         frame.extend_from_slice(&self.client.mask_length(data.len() as u16).to_le_bytes());
         append_random(frame, offset);
         let data_start = frame.len();
@@ -167,7 +172,10 @@ impl Stream {
             self.server
                 .mask_length(u16::from_le_bytes([input[0], input[1]])),
         );
-        let (padding, offset) = self.auth.padding.layout(length, &self.server.hash);
+        let (padding, offset) =
+            self.auth
+                .padding
+                .layout(length, self.auth.overhead, &self.server.hash);
         if length + padding >= FRAME_LIMIT {
             return Err(invalid("SSR Auth Chain frame length out of bounds"));
         }
@@ -215,7 +223,7 @@ impl Padding {
         }))
     }
 
-    fn layout(&self, length: usize, hash: &[u8; 16]) -> (usize, usize) {
+    fn layout(&self, length: usize, overhead: u16, hash: &[u8; 16]) -> (usize, usize) {
         if length > 1440 || (length == 1440 && matches!(self, Self::B(_))) {
             return (0, 0);
         }
@@ -225,7 +233,7 @@ impl Padding {
         for _ in 0..4 {
             random.next();
         }
-        let padding = self.length(length, &mut random);
+        let padding = self.length(length, overhead, &mut random);
         let offset = if length == 0 || padding == 0 {
             0
         } else {
@@ -234,9 +242,9 @@ impl Padding {
         (padding, offset)
     }
 
-    fn length(&self, length: usize, random: &mut XorShift128Plus) -> usize {
+    fn length(&self, length: usize, overhead: u16, random: &mut XorShift128Plus) -> usize {
         if let Self::B(tables) = self {
-            let minimum = length + FRAME_OVERHEAD;
+            let minimum = length + usize::from(overhead);
             for (index, sizes) in tables.iter().enumerate() {
                 let first = sizes.partition_point(|&size| size < minimum);
                 let pick = (random.next() % sizes.len() as u64) as usize;
@@ -298,12 +306,6 @@ fn mask_id(mut id: [u8; 4], mask: &[u8]) -> [u8; 4] {
         *byte ^= mask;
     }
     id
-}
-
-fn append_random(out: &mut Vec<u8>, count: usize) {
-    let start = out.len();
-    out.resize(start + count, 0);
-    rand::rng().fill(&mut out[start..]);
 }
 
 fn invalid(message: &'static str) -> io::Error {

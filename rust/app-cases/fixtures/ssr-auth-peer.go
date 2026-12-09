@@ -134,7 +134,7 @@ func sha1Handshake(conn net.Conn, iv, key, target []byte) ([]byte, error) {
 	return frame[start : start+12], nil
 }
 
-func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, chain *chainAuth, key, target []byte) error {
+func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, chain *chainAuth, key, target []byte, overhead int) error {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(12 * time.Second))
 	encrypted := cipher.StreamConn(conn)
@@ -168,7 +168,7 @@ func echo(conn net.Conn, cipher core.Cipher, name, param string, auth *aesAuth, 
 	if err != nil {
 		return err
 	}
-	codec, err := protocol.PickProtocol(name, &protocol.Base{Key: key, Param: param})
+	codec, err := protocol.PickProtocol(name, &protocol.Base{Key: key, Param: param, Overhead: overhead})
 	if err != nil {
 		return err
 	}
@@ -243,19 +243,25 @@ func acceptRandomHead(conn net.Conn) error {
 		if binary.LittleEndian.Uint32(header[tail:length]) != ^crc {
 			continue
 		}
-		// No part of the destination or encrypted payload may precede the cover reply.
-		conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
-		var unexpected [1]byte
-		n, err := conn.Read(unexpected[:])
-		timeout, ok := err.(net.Error)
-		if n != 0 || !ok || !timeout.Timeout() {
-			return fmt.Errorf("SSR sent bytes before the Random Head reply")
+		if err := waitForCoverReply(conn); err != nil {
+			return err
 		}
-		conn.SetReadDeadline(time.Now().Add(12 * time.Second))
-		_, err = conn.Write([]byte("loopback Random Head reply"))
+		_, err := conn.Write([]byte("loopback Random Head reply"))
 		return err
 	}
 	return fmt.Errorf("invalid Random Head length or checksum")
+}
+
+func waitForCoverReply(conn net.Conn) error {
+	conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	defer conn.SetReadDeadline(time.Now().Add(12 * time.Second))
+	var unexpected [1]byte
+	n, err := conn.Read(unexpected[:])
+	timeout, ok := err.(net.Error)
+	if n != 0 || !ok || !timeout.Timeout() {
+		return fmt.Errorf("SSR sent data before the cover reply")
+	}
+	return nil
 }
 
 func main() {
@@ -279,6 +285,15 @@ func main() {
 	if stream, ok := cipher.(*core.StreamCipher); ok {
 		ivSize = stream.IVSize()
 	}
+	var ticket *ticketPeer
+	overhead := 0
+	if strings.HasPrefix(coverMode, "tls1.2_ticket_") {
+		ticket = newTicketPeer(key, coverParam, ivSize)
+		overhead = 5
+		if chain != nil {
+			chain.overhead += overhead
+		}
+	}
 	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
@@ -298,9 +313,16 @@ func main() {
 			if coverMode != "" {
 				conn.SetDeadline(time.Now().Add(12 * time.Second))
 				var err error
-				if coverMode == "random_head" {
+				switch {
+				case coverMode == "random_head":
 					err = acceptRandomHead(conn)
-				} else {
+				case ticket != nil:
+					var covered net.Conn
+					covered, err = ticket.accept(conn)
+					if err == nil {
+						conn = covered
+					}
+				default:
 					var covered net.Conn
 					covered, err = acceptHTTPCover(conn, coverMode, coverParam, name, ivSize, len(target))
 					if err == nil {
@@ -313,7 +335,7 @@ func main() {
 					return
 				}
 			}
-			if err := echo(conn, cipher, name, param, auth, chain, key, target); err != nil {
+			if err := echo(conn, cipher, name, param, auth, chain, key, target, overhead); err != nil {
 				log.Println(err)
 			}
 		}()
