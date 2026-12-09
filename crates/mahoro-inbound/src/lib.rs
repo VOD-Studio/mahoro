@@ -2,6 +2,7 @@
 //!
 //! Ported from `reference/mihomo/listener/{http,socks,mixed}/`.
 
+mod brutal;
 pub mod http;
 pub mod jls;
 pub mod mixed;
@@ -16,10 +17,34 @@ pub mod udp;
 mod web_upgrade;
 
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use mahoro_net::tcp_brutal::BrutalSocket;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[derive(Clone)]
+pub struct ProxyConnection {
+    pub peer: SocketAddr,
+    pub local: SocketAddr,
+    brutal: brutal::Carrier,
+}
+
+impl ProxyConnection {
+    pub fn new(
+        peer: SocketAddr,
+        local: SocketAddr,
+        socket: Option<&io::Result<Arc<BrutalSocket>>>,
+    ) -> Self {
+        Self {
+            peer,
+            local,
+            brutal: brutal::Carrier::from_capture(socket),
+        }
+    }
+}
 
 /// Inbound name and optional routing overrides for a proxy listener.
 #[derive(Clone, Copy, Default)]

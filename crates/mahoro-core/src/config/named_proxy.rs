@@ -384,7 +384,6 @@ impl NamedProxyConfig {
             jls = parse_jls(fields.get("jls-config"));
             restls = parse_restls(fields.get("res-tls"));
             let extra_transport = !options.is_supported()
-                || mux != MuxOptions::default()
                 || simple_obfs.is_err()
                 || shadowsocks_needs_extra_transport(
                     &fields,

@@ -1,7 +1,5 @@
 //! Authenticated TCP and UDP sessions accepted by a named Trojan listener.
 
-mod brutal;
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -13,7 +11,6 @@ use std::time::Duration;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
-use mahoro_net::tcp_brutal::BrutalSocket;
 use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
 use mahoro_transport::sing_mux::{self, MuxOptions, MuxStream, ReplyStream, StreamRequest};
@@ -29,34 +26,14 @@ use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+pub use crate::ProxyConnection as TrojanConnection;
+use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
-use crate::{PrefixedStream, ProxyRoute, web_upgrade};
-use brutal::Carrier;
+use crate::{PrefixedStream, ProxyConnection, ProxyRoute, web_upgrade};
 
 pub struct TrojanHttpOptions<'a> {
     pub websocket_path: &'a str,
     pub grpc_service: &'a str,
-}
-
-#[derive(Clone)]
-pub struct TrojanConnection {
-    pub peer: SocketAddr,
-    pub local: SocketAddr,
-    brutal: Carrier,
-}
-
-impl TrojanConnection {
-    pub fn new(
-        peer: SocketAddr,
-        local: SocketAddr,
-        socket: Option<&io::Result<Arc<BrutalSocket>>>,
-    ) -> Self {
-        Self {
-            peer,
-            local,
-            brutal: Carrier::from_capture(socket),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -342,11 +319,13 @@ fn relay_tcp<'a>(
 pub(crate) async fn relay_sing_tcp(
     stream: &mut dyn MuxStream,
     metadata: Metadata,
+    options: MuxOptions,
+    connection: ProxyConnection,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
     let mux = MuxContext {
-        options: MuxOptions::default(),
-        carrier: Carrier::Disabled,
+        options,
+        carrier: connection.brutal,
     };
     relay_tcp(stream, metadata, mux, tunnel).await
 }

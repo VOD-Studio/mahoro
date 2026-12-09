@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use mahoro_common::metadata::InboundType;
@@ -14,19 +13,20 @@ use mahoro_transport::shadowsocks::{
     evp_bytes_to_key_md5,
 };
 use mahoro_transport::simple_obfs::{self, SimpleObfsMode};
-use mahoro_transport::sing_mux::MuxStream;
+use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
 
-use crate::ProxyRoute;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::relay_sing_tcp;
 use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
+use crate::{ProxyConnection, ProxyRoute};
 
 pub struct ShadowsocksService {
     protocol: Protocol,
     users: Vec<String>,
     obfs: Option<SimpleObfsMode>,
+    mux: MuxOptions,
 }
 
 enum Protocol {
@@ -119,7 +119,13 @@ impl ShadowsocksService {
             protocol,
             users,
             obfs: options.simple_obfs,
+            mux: MuxOptions::default(),
         })
+    }
+
+    pub fn with_mux(mut self, mux: MuxOptions) -> Self {
+        self.mux = mux;
+        self
     }
 
     pub fn uses_shared_udp_sessions(&self) -> bool {
@@ -134,8 +140,7 @@ impl ShadowsocksService {
     pub async fn handle_tcp(
         &self,
         mut stream: impl MuxStream,
-        peer: SocketAddr,
-        local: SocketAddr,
+        connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
         transport_user: &str,
@@ -186,14 +191,14 @@ impl ShadowsocksService {
         let mut metadata = socks_addr_to_metadata(
             &target,
             InboundType::Shadowsocks,
-            peer,
-            local,
+            connection.peer,
+            connection.local,
             route.name,
             user.to_owned(),
         );
         metadata.special_proxy = route.proxy.to_owned();
         metadata.special_rules = route.rule.to_owned();
-        relay_sing_tcp(stream, metadata, tunnel).await
+        relay_sing_tcp(stream, metadata, self.mux, connection, tunnel).await
     }
 
     pub async fn serve_udp(

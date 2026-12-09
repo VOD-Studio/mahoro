@@ -12,7 +12,6 @@ use axum_server::accept::Accept;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, NamedProxyConfig, NamedProxyProtocol, ShadowTls,
 };
-use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
@@ -20,8 +19,9 @@ use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_inbound::snell::SnellService;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
-    TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
+    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
+use mahoro_inbound::{ProxyConnection, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
@@ -149,16 +149,16 @@ impl Authentication {
         config: &NamedProxyConfig,
         udp_sessions: &SocksUdpSessions,
     ) -> Result<Self, String> {
+        if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
+            return Err("TCP Brutal is only supported on Linux".to_owned());
+        }
         if let Some(options) = &config.shadowsocks {
-            let service = ShadowsocksService::new(options)?;
+            let service = ShadowsocksService::new(options)?.with_mux(config.mux);
             let sessions = shadowsocks_sessions(&service, udp_sessions);
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if let Some(options) = &config.snell {
             Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
-            if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
-                return Err("TCP Brutal is only supported on Linux".to_owned());
-            }
             let mut users =
                 TrojanUsers::new(config.users.as_deref().unwrap_or_default()).with_mux(config.mux);
             if let Some(ss) = &config.trojan_ss {
@@ -396,8 +396,9 @@ async fn serve_global_shadowsocks_tcp(
         let service = service.clone();
         let tunnel = live.borrow().running.tunnel.clone();
         tokio::spawn(async move {
+            let connection = ProxyConnection::new(peer, local, None);
             let _ = service
-                .handle_tcp(stream, peer, local, GLOBAL_SS_NAME.into(), tunnel, "")
+                .handle_tcp(stream, connection, GLOBAL_SS_NAME.into(), tunnel, "")
                 .await;
         });
     }
@@ -424,7 +425,7 @@ async fn serve(
                 .mux
                 .brutal
                 .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
-            let connection = TrojanConnection::new(peer, local, socket.as_ref());
+            let connection = ProxyConnection::new(peer, local, socket.as_ref());
             match tls {
                 Some(tls::Acceptor::Restls(acceptor)) => {
                     if let Ok(Some(stream)) = acceptor
@@ -512,7 +513,7 @@ fn route(config: &NamedProxyConfig) -> ProxyRoute<'_> {
 
 async fn handle_proxy<IO>(
     stream: IO,
-    connection: TrojanConnection,
+    connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
     current: &Live,
@@ -527,7 +528,7 @@ where
     let auth = match auth {
         Authentication::Shadowsocks(service, _) => {
             return service
-                .handle_tcp(stream, peer, local, route, tunnel, transport_user)
+                .handle_tcp(stream, connection, route, tunnel, transport_user)
                 .await;
         }
         Authentication::Snell(service) => {

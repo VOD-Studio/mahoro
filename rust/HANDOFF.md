@@ -124,6 +124,7 @@
 - Shadowsocks 出站支持 `plugin: restls`。独立 Mahoro、Front Door 和参考 mihomo 的双向及纯 Rust 对照共 **48/48**，包括 `force-tls12`、TLS 1.3、证书固定、错误密码和指纹以及 UDP-over-TCP v1/v2。原生 UDP 仍使用 Shadowsocks 数据报格式，原生用例回退日志为空。缺少必填插件字段时配置检查报错，显式浏览器指纹配置通过 Front Door 的参考实现校验。原生 TLS 1.2 客户端使用完整握手，票据恢复待迁移。[Shadowsocks Restls 双向实机对照](app-cases/shadowsocks-restls-parity.py)
 - 命名 Shadowsocks 入站支持 ShadowTLS v1/v2/v3。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **8/8**，覆盖 TLS 1.2/1.3、双向 TLS、按 SNI 选择握手上游、TCP、原生 UDP、UDP-over-TCP v1/v2、内外层身份选路和普通 TLS 回落。v2 的 TLS 1.3 用例关闭了上游票据，参考客户端会将迟到票据误读为应用数据。Front Door 回退日志为空。[Shadowsocks ShadowTLS 入站实机对照](app-cases/shadowsocks-shadowtls-parity.py)
 - Shadowsocks 出站支持 `plugin: shadow-tls`，未指定版本时使用 v2。参考 mihomo、独立 Mahoro 和 Front Door 的双向实机矩阵通过 **48/48**，覆盖 TLS 1.2 双向认证、TLS 1.3、与 SNI 独立的证书名称、证书指纹、原生 UDP 和 UDP-over-TCP v1/v2。Rust v2 客户端额外通过上游发出 TLS 1.3 会话票据的用例。显式配置 `chrome120` 浏览器指纹时，Front Door 的配置校验调用参考 mihomo。[Shadowsocks ShadowTLS 双向实机对照](app-cases/shadowsocks-shadowtls-parity.py)
+- 命名 Shadowsocks 入站接通 `mux-option`，支持 SMUX、H2Mux 和 YAMux。参考 mihomo、独立 Mahoro 与 Front Door 各通过 **6/6**，涵盖 TCP 和 UDP 共用连接、传统 AEAD 和 Shadowsocks 2022 的用户选路、传统流加密叠加 HTTP simple-obfs、强制填充，以及 H2Mux 和 YAMux 的半关闭。TCP Brutal 验证覆盖当前内核缺少该模块时的错误响应，以及同一复用会话内后续子流仍能传输；成功启用需支持 TCP Brutal 的内核实测。Front Door 回退日志为空。[Shadowsocks sing-mux 入站实机对照](app-cases/shadowsocks-sing-mux-inbound-parity.py) · [mihomo Shadowsocks 入站配置](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/inbound/listeners/ss.en.md)
 - 默认 rustls 后端支持 VMess、VLESS、Trojan 和 Shadowsocks `v2ray-plugin` 出站 ECH。独立 Mahoro、Front Door 和参考 mihomo 各通过 **11/11** 项，覆盖静态配置、通过代理 DNS 的 HTTPS 记录获取混合 ML-KEM-768/X25519 配置、WebSocket Host、TCP/UDP 转发，以及拒绝过期密钥、缺失记录和非法 Base64。Front Door 回退日志为空。[出站 ECH 实机对照](app-cases/proxy-ech-parity.py)
 - 同一脚本新增文件式客户端证书对照 **10/10**。静态节点和文件 provider 的相对路径均以配置目录为根，外部路径沿用 `SAFE_PATHS` 校验。新连接读取当前证书和私钥，验证缺失或不匹配时的拒绝、轮换后使用新证书，以及轮换期间已建立连接继续转发。
 
@@ -345,6 +346,7 @@ python3 rust/app-cases/snell-reuse-parity.py --front-door rust/app/target/debug/
 python3 rust/app-cases/shadowsocks-simple-obfs-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-v2ray-plugin-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-inbound-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/shadowsocks-sing-mux-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-2022-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-2022-udp-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-stream-parity.py --front-door rust/app/target/debug/mihomo
