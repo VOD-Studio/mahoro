@@ -1,5 +1,6 @@
 use super::*;
 use crate::hysteria::test_peer::{AUTH, GoPeer, RECEIVE_BPS, SEND_BPS};
+use quinn_proto_jls::congestion::Brutal;
 use tokio::io::AsyncWriteExt;
 
 #[test]
@@ -28,10 +29,17 @@ async fn tcp_streams_exchange_with_the_pinned_go_session() {
         let mut peer = GoPeer::start(bind, mode, "tcp");
         timeout(Duration::from_secs(8), async {
             let (endpoint, connection) = peer.connect(bind, mode).await;
-            let session =
-                Session::authenticate(endpoint.clone(), connection, SEND_BPS, RECEIVE_BPS, AUTH)
-                    .await
-                    .unwrap();
+            assert!(!connection.congestion_state().into_any().is::<Brutal>());
+            let session = Session::authenticate(
+                endpoint.clone(),
+                connection,
+                &peer.controller,
+                SEND_BPS,
+                RECEIVE_BPS,
+                AUTH,
+            )
+            .await
+            .unwrap();
             assert_eq!(session.peer_receive_bps(), 64_000_000);
             assert_eq!(session.remote_addr(), peer.address);
             assert!(!session.is_closed());
@@ -39,6 +47,11 @@ async fn tcp_streams_exchange_with_the_pinned_go_session() {
             let fast = session.connect("2001:db8::5", 443, true);
             let (normal, fast) = tokio::try_join!(normal, fast).unwrap();
             tokio::join!(echo(normal, b'N'), echo(fast, b'F'));
+            let congestion = session.connection.congestion_state();
+            assert!(
+                (512_000_000..=640_000_000).contains(&congestion.metrics().pacing_rate.unwrap())
+            );
+            assert!(congestion.into_any().is::<Brutal>());
             for fast_open in [false, true] {
                 let result = session.connect("reject.example", 443, fast_open).await;
                 let rejected = if fast_open {
@@ -67,11 +80,17 @@ async fn rejected_authentication_closes_with_hysteria_error_code() {
     let mut peer = GoPeer::start(bind, mode, "tcp");
     timeout(Duration::from_secs(8), async {
         let (endpoint, connection) = peer.connect(bind, mode).await;
-        let error =
-            Session::authenticate(endpoint.clone(), connection, SEND_BPS, RECEIVE_BPS, b"bad")
-                .await
-                .err()
-                .unwrap();
+        let error = Session::authenticate(
+            endpoint.clone(),
+            connection,
+            &peer.controller,
+            SEND_BPS,
+            RECEIVE_BPS,
+            b"bad",
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "auth error: invalid fixture credentials");
         endpoint.wait_idle().await;

@@ -31,10 +31,16 @@ async fn udp_associations_exchange_with_the_pinned_go_session() {
         let mut peer = GoPeer::start(bind, mode, "udp");
         timeout(Duration::from_secs(8), async {
             let (endpoint, connection) = peer.connect(bind, mode).await;
-            let session =
-                Session::authenticate(endpoint.clone(), connection, SEND_BPS, RECEIVE_BPS, AUTH)
-                    .await
-                    .unwrap();
+            let session = Session::authenticate(
+                endpoint.clone(),
+                connection,
+                &peer.controller,
+                SEND_BPS,
+                RECEIVE_BPS,
+                AUTH,
+            )
+            .await
+            .unwrap();
             let first = session.associate().await.unwrap();
             let second = session.associate().await.unwrap();
             assert_eq!(first.send_to(b"", "empty.example", 9999).await.unwrap(), 0);

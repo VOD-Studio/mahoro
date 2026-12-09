@@ -7,30 +7,52 @@ const INITIAL_WINDOW: u64 = 10_240;
 const SAMPLE_SLOTS: usize = 5;
 const MIN_SAMPLES: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
+const HYSTERIA_INITIAL_MTU: u16 = 1252;
 
 /// Builds fixed-bandwidth QUIC Brutal congestion controllers.
 #[derive(Debug, Clone)]
 pub struct BrutalConfig {
     target: NonZeroU64,
+    hysteria: bool,
 }
 
 impl BrutalConfig {
     /// Use `target` bytes per second before compensating for packet loss.
     pub fn new(target: NonZeroU64) -> Self {
-        Self { target }
+        Self {
+            target,
+            hysteria: false,
+        }
+    }
+
+    /// Use the original Hysteria window and pacing rules.
+    pub fn hysteria(target: NonZeroU64) -> Self {
+        Self {
+            target,
+            hysteria: true,
+        }
     }
 }
 
 impl ControllerFactory for BrutalConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let (mtu, pacer) = if self.hysteria {
+            (
+                HYSTERIA_INITIAL_MTU,
+                MetaPacer::with_burst_interval(HYSTERIA_INITIAL_MTU, Duration::from_millis(2)),
+            )
+        } else {
+            (current_mtu, MetaPacer::new(current_mtu))
+        };
         Box::new(Brutal {
             target: self.target,
+            hysteria: self.hysteria,
             epoch: now,
             samples: [Sample::default(); SAMPLE_SLOTS],
             ack_rate: 1.0,
-            smoothed_rtt: None,
-            mtu: current_mtu,
-            pacer: MetaPacer::new(current_mtu),
+            window_rtt: None,
+            mtu,
+            pacer,
         })
     }
 }
@@ -46,10 +68,11 @@ struct Sample {
 #[derive(Debug, Clone)]
 pub struct Brutal {
     target: NonZeroU64,
+    hysteria: bool,
     epoch: Instant,
     samples: [Sample; SAMPLE_SLOTS],
     ack_rate: f64,
-    smoothed_rtt: Option<Duration>,
+    window_rtt: Option<Duration>,
     mtu: u16,
     pacer: MetaPacer,
 }
@@ -58,15 +81,25 @@ impl Brutal {
     fn bytes_per_second(&self) -> u64 {
         (self.target.get() as f64 / self.ack_rate) as u64
     }
+
+    fn update_rtt(&mut self, rtt: &RttEstimator) {
+        self.window_rtt = rtt.smoothed().map(|smoothed| {
+            if self.hysteria {
+                smoothed.max(rtt.latest())
+            } else {
+                smoothed
+            }
+        });
+    }
 }
 
 impl Controller for Brutal {
     fn on_path_takeover(&mut self, rtt: &RttEstimator) {
-        self.smoothed_rtt = rtt.smoothed();
+        self.update_rtt(rtt);
     }
 
     fn on_packet_feedback(&mut self, now: Instant, acked: u64, lost: u64, rtt: &RttEstimator) {
-        self.smoothed_rtt = rtt.smoothed();
+        self.update_rtt(rtt);
         let second = now.saturating_duration_since(self.epoch).as_secs();
         let slot = &mut self.samples[(second % SAMPLE_SLOTS as u64) as usize];
         if slot.second != second {
@@ -95,11 +128,22 @@ impl Controller for Brutal {
     }
 
     fn can_send(&self, in_flight: u64, pending: u64, _datagram_size: u64) -> bool {
-        in_flight + pending <= self.window()
+        let occupied = in_flight.saturating_add(pending);
+        if self.hysteria {
+            occupied < self.window()
+        } else {
+            occupied <= self.window()
+        }
     }
 
     fn pacing(&self, now: Instant, pending: u64, datagram_size: u64) -> Pacing {
-        let needed = pending + datagram_size.max(u64::from(self.mtu));
+        let mtu = u64::from(self.mtu);
+        let needed = pending
+            + if self.hysteria {
+                mtu
+            } else {
+                datagram_size.max(mtu)
+            };
         self.pacer.pacing(now, needed, self.bytes_per_second())
     }
 
@@ -115,10 +159,14 @@ impl Controller for Brutal {
     }
 
     fn window(&self) -> u64 {
-        match self.smoothed_rtt {
+        match self.window_rtt {
             Some(rtt) if !rtt.is_zero() => {
-                let window = self.target.get() as f64 * rtt.as_secs_f64() * 2.0 / self.ack_rate;
-                (window as u64).max(u64::from(self.mtu))
+                let bandwidth_delay = self.target.get() as f64 * rtt.as_secs_f64();
+                if self.hysteria {
+                    (bandwidth_delay * 1.5 / self.ack_rate) as u64
+                } else {
+                    ((bandwidth_delay * 2.0 / self.ack_rate) as u64).max(u64::from(self.mtu))
+                }
             }
             _ => INITIAL_WINDOW,
         }
@@ -148,6 +196,65 @@ impl Controller for Brutal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_hysteria_trace() {
+        // Expected results from hysteria-brutal-trace.go.
+        // (time in µs, new RTT sample in µs, ACKs, losses, MTU, window, burst, wait in ns)
+        let standard_rate = [
+            (0, 0, 0, 0, 1252, 10240, 10, 1252000),
+            (1000, 0, 0, 0, 1252, 10240, 0, 252000),
+            (1252, 0, 0, 0, 1252, 10240, 1, 1252000),
+            (1_000_000, 20_000, 49, 0, 1252, 30000, 10, 1252000),
+            (1_000_000, 0, 0, 1, 1252, 30612, 0, 1226961),
+            (2_000_000, 40_000, 0, 40, 1252, 75000, 10, 1001600),
+            (3_000_000, 10_000, 200, 0, 1252, 36577, 10, 1074994),
+            (8_000_000, 0, 1, 0, 1400, 31406, 10, 1400000),
+            (14_000_000, 0, 40, 10, 1400, 39257, 10, 1120000),
+        ];
+        let low_rtt = [(0, 400, 1, 0, 1252, 600, 10, 1252000)];
+        let high_rate = [
+            (0, 0, 0, 0, 1252, 10240, 15, 1000000),
+            (1000, 0, 0, 0, 1252, 10240, 8, 1000000),
+        ];
+        let start = Instant::now();
+        for (rate, rows) in [
+            (1_000_000, &standard_rate[..]),
+            (1_000_000, &low_rtt[..]),
+            (10_000_000, &high_rate[..]),
+        ] {
+            let mut sender =
+                Arc::new(BrutalConfig::hysteria(NonZeroU64::new(rate).unwrap())).build(start, 1200);
+            let mut estimator = RttEstimator::new(Duration::from_millis(333));
+            let mut previous_mtu = 1252;
+            for &(at, rtt, acked, lost, mtu, window, burst, wait) in rows {
+                let now = start + Duration::from_micros(at);
+                if previous_mtu != mtu {
+                    sender.on_mtu_update(mtu);
+                    previous_mtu = mtu;
+                }
+                if rtt != 0 {
+                    estimator.update(Duration::ZERO, Duration::from_micros(rtt));
+                }
+                if acked != 0 || lost != 0 {
+                    sender.on_packet_feedback(now, acked, lost, &estimator);
+                }
+                let size = u64::from(mtu);
+                for _ in 0..burst {
+                    assert!(matches!(sender.pacing(now, 0, size), Pacing::Ready));
+                    sender.on_paced_transmit(now, size);
+                }
+                assert!(
+                    matches!(sender.pacing(now, 0, size), Pacing::WaitUntil(deadline)
+                        if deadline == now + Duration::from_nanos(wait)),
+                    "row at {at} µs with {rate} bytes/s"
+                );
+                assert_eq!(sender.window(), window);
+                assert!(sender.can_send(window - 1, 0, size));
+                assert!(!sender.can_send(window - 1, 1, size));
+            }
+        }
+    }
 
     #[test]
     fn matches_mihomo_trace() {

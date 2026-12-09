@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
 use quinn_jls::{Connection, Endpoint, RecvStream, SendStream};
+use quinn_proto_jls::congestion::{BrutalConfig, ControllerSwitch};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 
@@ -28,9 +30,13 @@ pub struct Session {
 }
 
 impl Session {
+    /// Authenticate the session and select Brutal with the server's receive rate.
+    ///
+    /// `controller` must be the switch installed on this connection's transport config.
     pub async fn authenticate(
         endpoint: Endpoint,
         connection: Connection,
+        controller: &ControllerSwitch,
         send_bps: u64,
         receive_bps: u64,
         auth: &[u8],
@@ -63,6 +69,9 @@ impl Session {
                 io::ErrorKind::PermissionDenied,
                 format!("auth error: {}", String::from_utf8_lossy(&message)),
             ));
+        }
+        if let Some(rate) = NonZeroU64::new(peer_receive_bps) {
+            controller.select(Arc::new(BrutalConfig::hysteria(rate)));
         }
         // Keep the control stream alive for the lifetime of the session.
         Ok(Arc::new(Self {

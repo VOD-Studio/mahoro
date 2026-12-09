@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::{self, pki_types::CertificateDer};
-use quinn_jls::{ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime};
+use quinn_jls::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, TransportConfig,
+};
+use quinn_proto_jls::congestion::ControllerSwitch;
 use tokio::net::UdpSocket;
 
 use super::udp::ObfuscatedSocket;
@@ -18,6 +21,7 @@ pub(super) struct GoPeer {
     child: Child,
     pub address: SocketAddr,
     client: ClientConfig,
+    pub controller: ControllerSwitch,
 }
 
 impl GoPeer {
@@ -39,11 +43,16 @@ impl GoPeer {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"hysteria".to_vec()];
-        let client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let controller = ControllerSwitch::default();
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_switch(controller.clone());
+        client.transport_config(Arc::new(transport));
         Self {
             child,
             address,
             client,
+            controller,
         }
     }
 

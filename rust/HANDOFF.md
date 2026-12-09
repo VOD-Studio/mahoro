@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **76 / 187**。Hysteria 1 的 XPlus、Dummy 与 WeChat UDP 承载已通过固定版 Go 双栈实机互通。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **77 / 187**。Hysteria 1 已验证 UDP 承载、v3 鉴权与 TCP/UDP 会话，并接通鉴权后的 Brutal 切换。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -198,7 +198,8 @@
 - 原生 XPlus 支持任意字节密钥、16 字节独立随机盐及 SHA-256 循环掩码。Dummy 保留参考实现的缓冲区边界行为。使用固定版 Mihomo 的 XPlus UDP 包装器作为 Go 对端，IPv4 和 IPv6 回环各完成 TLS 1.3、`hysteria` ALPN、128 KiB 双向 QUIC 流和 1 KiB 数据报回显。端口跳跃待接入。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版 XPlus](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/obfs/xplus.go)
 - `wechat-video` 承载使用 13 字节前缀，同一套接字的发送端共用递增序列号，到达 32 位上限后回绕。启用和省略 XPlus 密钥时，IPv4 和 IPv6 各通过固定版 Go 的 QUIC 流与数据报回显，共 **4/4**。Go 对端同时检查收到的头部固定字段，Rust 单元测试校验序列号的字节序和回绕。[固定版 WeChat UDP](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/conns/wechat/obfs.go)
 - v3 客户端完成控制流鉴权与 TCP 请求。同一 QUIC 会话并发处理常规确认和 Fast Open，固定版 Go 对端核对二进制凭据、两个方向的带宽、域名和 IPv6 目标、目标拒绝以及半关闭后的 128 KiB 回显。普通 UDP、XPlus UDP、WeChat 和 WeChat XPlus 共 **4/4** 组通过，另实测错误凭据触发 QUIC 应用关闭码 2。Rust 对超过 65,535 字节的凭据和目标名返回输入错误。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/core/protocol.go)
-- v3 客户端使用双向控制流维持 UDP 关联，并根据 QUIC DATAGRAM 上限拆分大报文。IPv4 普通 UDP 和 IPv6 WeChat XPlus 两组实机均通过空报文、24 KiB 报文、乱序和重复分片、域名与 IP、两条关联使用相同消息 ID、双向关闭与关联 ID 重用。Rust 独立维护每条关联的重组状态，报文上限为 65,535 字节。拥塞切换、重连和守护进程出站接入待迁移。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
+- v3 客户端使用双向控制流维持 UDP 关联，并根据 QUIC DATAGRAM 上限拆分大报文。IPv4 普通 UDP 和 IPv6 WeChat XPlus 两组实机均通过空报文、24 KiB 报文、乱序和重复分片、域名与 IP、两条关联使用相同消息 ID、双向关闭与关联 ID 重用。Rust 独立维护每条关联的重组状态，报文上限为 65,535 字节。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
+- 鉴权成功后，服务端通告正数接收速率时切换到 Hysteria Brutal，速率为零时沿用握手的拥塞控制器。拥塞窗口、发送间隔、低 RTT、小于窗口边界的放行、ACK 样本阈值及丢包补偿，与固定版 Go 的 **12/12** 组取样一致。TCP 实机核对切换前后的控制器和补偿后的发送速率，UDP 重跑也通过。守护进程出站接入及会话重连仍待迁移。[Go 轨迹探针](app-cases/fixtures/hysteria-brutal-trace.go) · [固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/congestion/brutal.go)
 
 ## ShadowQUIC
 
