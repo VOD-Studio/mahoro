@@ -5,9 +5,10 @@ use mahoro_transport::shadowsocks::SsCipherKind;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
+use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
 
 use super::named_tunnel::{
-    NamedListenerConfig, collect_error, decode_flag, decode_text, decode_udp, go_kind,
+    NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
 };
 use super::{ConfigError, RawTls};
 
@@ -27,6 +28,67 @@ pub struct NamedProxyConfig {
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
     pub shadowsocks: Option<NamedShadowsocks>,
+    pub snell: Option<NamedSnell>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct NamedSnell {
+    pub psk: Vec<u8>,
+    pub udp: bool,
+    version: i64,
+    mode: String,
+    obfs_mode: String,
+}
+
+impl std::fmt::Debug for NamedSnell {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NamedSnell")
+            .field("version", &self.version)
+            .field("mode", &self.mode)
+            .field("udp", &self.udp)
+            .field("obfs_mode", &self.obfs_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NamedSnell {
+    pub fn listener_transport(&self) -> Result<(SnellVersion, Option<SimpleObfsMode>), String> {
+        if self.version != 6 && !self.mode.is_empty() {
+            return Err("snell inbound mode is only supported on version 6".to_owned());
+        }
+        if self.psk.is_empty() {
+            return Err("snell inbound requires psk".to_owned());
+        }
+        let obfs = if self.obfs_mode.is_empty() {
+            None
+        } else {
+            Some(
+                SimpleObfsMode::parse(&self.obfs_mode)
+                    .ok_or_else(|| format!("snell inbound obfs mode error: {}", self.obfs_mode))?,
+            )
+        };
+        let version = match self.version {
+            1 => SnellVersion::V1,
+            2 => SnellVersion::V2,
+            3 => SnellVersion::V3,
+            4 | 5 => SnellVersion::V4,
+            6 => {
+                validate_v6_psk(&self.psk).map_err(|error| format!("snell inbound {error}"))?;
+                if obfs.is_some() {
+                    return Err(format!(
+                        "snell inbound version 6 does not support obfs mode {}",
+                        self.obfs_mode
+                    ));
+                }
+                let mode =
+                    V6Mode::parse(&self.mode).map_err(|error| format!("snell inbound {error}"))?;
+                SnellVersion::V6(mode)
+            }
+            version => return Err(format!("snell inbound version {version} is not supported")),
+        };
+        Ok((version, obfs))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -186,6 +248,9 @@ pub enum NamedProxyProtocol {
         udp: bool,
         extra_transport: bool,
     },
+    Snell {
+        extra_transport: bool,
+    },
 }
 
 impl NamedProxyConfig {
@@ -197,8 +262,10 @@ impl NamedProxyConfig {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
         let trojan = kind == "trojan";
         let is_shadowsocks = kind == "shadowsocks";
+        let is_snell = kind == "snell";
         if !trojan
             && !is_shadowsocks
+            && !is_snell
             && !matches!(fields.get("reality-config"), None | Some(DynValue::Null))
         {
             return Err(ConfigError::Validation(format!(
@@ -211,7 +278,7 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let users = if is_shadowsocks {
+        let users = if is_shadowsocks || is_snell {
             None
         } else {
             collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
@@ -222,6 +289,7 @@ impl NamedProxyConfig {
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
         let mut shadowsocks = None;
+        let mut snell = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -265,11 +333,30 @@ impl NamedProxyConfig {
                 udp,
                 extra_transport,
             }
+        } else if is_snell {
+            let psk = collect_error(&mut errors, decode_text(&fields, "psk", "psk")).into_bytes();
+            let version = match collect_error(&mut errors, decode_int(&fields, "version")) {
+                0 => 4,
+                version => version,
+            };
+            let mode = collect_error(&mut errors, decode_text(&fields, "mode", "mode"));
+            let udp = collect_error(&mut errors, decode_flag(&fields, "udp", false));
+            let obfs_mode = collect_error(&mut errors, decode_snell_obfs(fields.get("obfs-opts")));
+            snell = Some(NamedSnell {
+                psk,
+                udp,
+                version,
+                mode,
+                obfs_mode,
+            });
+            NamedProxyProtocol::Snell {
+                extra_transport: encrypted_transport_needed(&fields, false),
+            }
         } else {
             NamedProxyProtocol::Http
         };
         let mut text = |key| collect_error(&mut errors, decode_text(&fields, key, key));
-        let tls = if is_shadowsocks {
+        let tls = if is_shadowsocks || is_snell {
             RawTls::default()
         } else {
             RawTls {
@@ -285,10 +372,20 @@ impl NamedProxyConfig {
             &["name", "users"]
         } else if is_shadowsocks {
             &["cipher", "name"]
+        } else if is_snell {
+            &["name", "psk"]
         } else {
             &["name"]
         };
         let listener = NamedListenerConfig::decode(index, &fields, errors, required)?;
+        if let Some(snell) = &snell
+            && !(1..=6).contains(&snell.version)
+        {
+            return Err(ConfigError::ReferenceDiagnostic(format!(
+                "listener {index}: snell inbound version {} is not supported",
+                snell.version
+            )));
+        }
         if shadowsocks
             .as_ref()
             .is_some_and(|options| options.password.is_empty() && options.users.is_empty())
@@ -308,7 +405,40 @@ impl NamedProxyConfig {
             mux,
             shadow_tls,
             shadowsocks,
+            snell,
         })
+    }
+}
+
+fn decode_snell_obfs(value: Option<&DynValue>) -> Result<String, String> {
+    let map = match value {
+        None | Some(DynValue::Null) => return Ok(String::new()),
+        Some(DynValue::Map(map)) => map,
+        value => {
+            return Err(format!(
+                "'obfs-opts' expected a map, got '{}'",
+                go_kind(value)
+            ));
+        }
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(map);
+    let mut errors = Vec::new();
+    let mode = collect_error(&mut errors, decode_text(&fields, "mode", "obfs-opts.Mode"));
+    let _: String = collect_error(&mut errors, decode_text(&fields, "host", "obfs-opts.Host"));
+    let unset: Vec<_> = ["Host", "Mode"]
+        .into_iter()
+        .filter(|key| fields.get(key).is_none())
+        .collect();
+    if !unset.is_empty() {
+        errors.push(format!(
+            "'obfs-opts' has unset fields: {}",
+            unset.join(", ")
+        ));
+    }
+    if errors.is_empty() {
+        Ok(mode)
+    } else {
+        Err(errors.join(","))
     }
 }
 
@@ -341,10 +471,7 @@ fn decode_shadowsocks_users(
 }
 
 fn shadowsocks_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
-    !valid_optional_map(fields.get("shadow-tls"), |shadow| {
-        disabled(shadow) && valid_shadow_tls(shadow)
-    }) || !valid_optional_map(fields.get("res-tls"), inactive_res_tls)
-        || !valid_optional_map(fields.get("jls-config"), inactive_jls)
+    encrypted_transport_needed(fields, false)
         || !valid_optional_map(fields.get("kcp-tun"), |layer| {
             disabled(layer)
                 && valid_text(layer, &["key", "crypt", "mode"])
@@ -395,21 +522,18 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>,
 }
 
 fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
+    encrypted_transport_needed(fields, native_shadow_tls)
+        || !valid_optional_map(fields.get("reality-config"), inactive_reality)
+}
+
+fn encrypted_transport_needed(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
     let unhandled_shadow_tls = !native_shadow_tls
         && !valid_optional_map(fields.get("shadow-tls"), |shadow| {
             disabled(shadow) && valid_shadow_tls(shadow)
         });
     unhandled_shadow_tls
-        || [
-            (
-                "res-tls",
-                inactive_res_tls as fn(&StructureDecoder<'_>) -> bool,
-            ),
-            ("jls-config", inactive_jls),
-            ("reality-config", inactive_reality),
-        ]
-        .into_iter()
-        .any(|(layer, inactive)| !valid_optional_map(fields.get(layer), inactive))
+        || !valid_optional_map(fields.get("res-tls"), inactive_res_tls)
+        || !valid_optional_map(fields.get("jls-config"), inactive_jls)
 }
 
 // The reference validates the option's shape before deciding whether to start its

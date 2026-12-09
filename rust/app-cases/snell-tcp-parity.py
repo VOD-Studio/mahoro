@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check legacy Snell TCP outbounds against live mihomo listeners."""
+"""Check Snell TCP clients and listeners against live mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -20,7 +20,8 @@ GREETING, PAYLOAD = tcp["GREETING"], tcp["PAYLOAD"]
 get_connection, snapshot = tcp["get_connection"], tcp["snapshot"]
 
 
-def verify(binary, original, target_port, versions):
+def verify(binary, original, target_port, versions, inbound):
+    client_binary, relay_binary = (original, binary) if inbound else (binary, original)
     variants = [(version, mode) for version in versions
                 for mode in (("", "unshaped", "unsafe-raw") if version == 6 else ("", "http", "tls"))]
     ctl, mixed, relay_ctl, relay_mixed, *ports = free_ports(4 + len(variants))
@@ -29,6 +30,8 @@ def verify(binary, original, target_port, versions):
         name = f"v{version}-{mode or 'plain'}"
         options = {"name": name, "type": "snell", "port": port, "psk": "snell-loopback-测试"}
         listener = options | {"listen": LOOPBACK, "version": version, "proxy": "Relay"}
+        if version == 4 and not mode:
+            del listener["version"]
         node = options | {"server": LOOPBACK}
         if version != 1 or mode:
             node["version"] = version
@@ -58,8 +61,9 @@ rules: ['MATCH,Choose']
 """
     with tempfile.TemporaryDirectory(prefix="mahoro-snell-tcp-") as home:
         fallback = Path(home, "fallback")
-        with (daemon(original, relay, relay_ctl, relay_mixed),
-              daemon(binary, client, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})):
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        with (daemon(relay_binary, relay, relay_ctl, relay_mixed, env=env),
+              daemon(client_binary, client, ctl, mixed, env=env)):
             status, _, proxies = request(ctl, "GET", "/proxies")
             assert status == 200
             for name in names:
@@ -90,13 +94,14 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--versions", type=int, nargs="+", choices=(1, 3, 4, 5, 6), default=(1, 3))
+    parser.add_argument("--inbound", action="store_true", help="Run mihomo as the client and check the Rust listener")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:
         target = resources.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
         for binary in (original, args.build, args.front_door):
             if binary:
-                verify(str(Path(binary).resolve()), original, target, args.versions)
+                verify(str(Path(binary).resolve()), original, target, args.versions, args.inbound)
 
 
 if __name__ == "__main__":

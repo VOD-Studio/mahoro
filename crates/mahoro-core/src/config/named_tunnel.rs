@@ -217,12 +217,15 @@ fn decode_network(fields: &StructureDecoder<'_>) -> Result<Vec<String>, String> 
 }
 
 fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<i32, String> {
-    let key = "routing-mark";
+    decode_int(fields, "routing-mark").map(|mark| mark as i32)
+}
+
+pub(super) fn decode_int(fields: &StructureDecoder<'_>, key: &str) -> Result<i64, String> {
     let value = fields.get(key);
     if let Some(DynValue::String(text)) = value {
         return parse_go_int(text)
             .and_then(|mark| isize::try_from(mark).map_err(|_| GoIntError::Range))
-            .map(|mark| mark as i32)
+            .map(|mark| mark as i64)
             .map_err(|reason| {
                 format!(
                     "cannot parse '{key}' as int: strconv.ParseInt: parsing {}: {reason}",
@@ -232,7 +235,7 @@ fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<i32, String> {
     }
     fields
         .get_i64_opt(key)
-        .map(|value| value.unwrap_or_default() as i32)
+        .map(Option::unwrap_or_default)
         .map_err(|_| type_mismatch(key, "int", value))
 }
 

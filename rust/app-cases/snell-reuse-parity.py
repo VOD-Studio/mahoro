@@ -49,7 +49,8 @@ def wait_for_close(ctl, source):
     raise AssertionError(f"connection for local port {source} did not close")
 
 
-def verify(binary, original, primary, alternate, version):
+def verify(binary, original, primary, alternate, version, inbound):
+    client_binary, relay_binary = (original, binary) if inbound else (binary, original)
     ctl, mixed, relay_ctl, relay_mixed, *ports = free_ports(7)
     listeners, nodes = [], []
     modes = ("default", "unshaped", "unsafe-raw") if version == 6 else ("plain", "http", "tls")
@@ -78,8 +79,9 @@ rules: ['MATCH,Choose']
 """
     with tempfile.TemporaryDirectory(prefix="mahoro-snell-reuse-") as home:
         fallback = Path(home, "fallback")
-        with (daemon(original, relay, relay_ctl, relay_mixed),
-              daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})):
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        with (daemon(relay_binary, relay, relay_ctl, relay_mixed, env=env),
+              daemon(client_binary, config, ctl, mixed, env=env)):
             for name in names:
                 assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 with proxy_client(mixed, primary, "socks5") as stream:
@@ -120,6 +122,7 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--versions", type=int, nargs="+", choices=(2, 4, 5, 6), default=(2,))
+    parser.add_argument("--inbound", action="store_true", help="Run mihomo as the client and check the Rust listener")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:
@@ -128,7 +131,7 @@ def main():
         for binary in (original, args.build, args.front_door):
             if binary:
                 for version in args.versions:
-                    verify(str(Path(binary).resolve()), original, primary, alternate, version)
+                    verify(str(Path(binary).resolve()), original, primary, alternate, version, args.inbound)
 
 
 if __name__ == "__main__":

@@ -459,7 +459,7 @@ impl<IO: AsyncRead + Unpin> DatagramReader<'_, IO> {
     }
 }
 
-trait DatagramInput: Send {
+pub(crate) trait DatagramInput: Send {
     fn can_reply(&self) -> bool;
     fn receive(&mut self) -> impl Future<Output = io::Result<(SocksAddr, Vec<u8>)>> + Send;
 }
@@ -537,7 +537,7 @@ where
     }
 }
 
-async fn route_datagrams(
+pub(crate) async fn route_datagrams(
     mut reader: impl DatagramInput,
     metadata: Metadata,
     tunnel: Arc<Tunnel>,

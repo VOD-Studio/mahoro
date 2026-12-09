@@ -15,7 +15,7 @@ use crate::shadowsocks::ZeroChunk;
 
 const MAX_PAYLOAD: usize = u16::MAX as usize;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V6Mode {
     Default,
     Unshaped,

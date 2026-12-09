@@ -16,6 +16,7 @@ use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::shadowsocks::ShadowsocksService;
+use mahoro_inbound::snell::SnellService;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
@@ -140,6 +141,7 @@ enum Authentication {
     Local(Arc<AuthStore>),
     Trojan(Arc<TrojanUsers>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
+    Snell(Arc<SnellService>),
 }
 
 impl Authentication {
@@ -151,6 +153,8 @@ impl Authentication {
             let service = ShadowsocksService::new(options)?;
             let sessions = shadowsocks_sessions(&service, udp_sessions);
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
+        } else if let Some(options) = &config.snell {
+            Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
             if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
                 return Err("TCP Brutal is only supported on Linux".to_owned());
@@ -243,8 +247,11 @@ impl ProxyListeners {
                     .copied()
                     .map(move |transport| (port, transport))
             });
+            let mut bound = HashMap::new();
             for (port, transport) in bindings {
-                if active.tasks.contains_key(&(port, transport)) {
+                if active.tasks.contains_key(&(port, transport))
+                    || bound.contains_key(&(port, transport))
+                {
                     continue;
                 }
                 let address = named_endpoint(&base.listen, port);
@@ -253,9 +260,15 @@ impl ProxyListeners {
                         Ok(listener) => listener,
                         Err(error) => {
                             eprintln!("Listener {} listen err: {error}", base.name);
+                            if matches!(auth, Authentication::Snell(_)) {
+                                bound.clear();
+                            }
                             break;
                         }
                     };
+                bound.insert((port, transport), listener);
+            }
+            for ((port, transport), listener) in bound {
                 let task = match listener {
                     BoundListener::Tcp(listener) => tokio::spawn(serve(
                         listener,
@@ -473,6 +486,9 @@ where
         Authentication::Shadowsocks(service, _) => {
             return service.handle_tcp(stream, peer, local, route, tunnel).await;
         }
+        Authentication::Snell(service) => {
+            return service.handle_tcp(stream, peer, local, route, tunnel).await;
+        }
         Authentication::Trojan(users) => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return handle_trojan_http(
@@ -509,7 +525,9 @@ where
         NamedProxyProtocol::Mixed { .. } => {
             handle_mixed_route(stream, peer, local, route, auth, tunnel).await
         }
-        NamedProxyProtocol::Trojan { .. } | NamedProxyProtocol::Shadowsocks { .. } => {
+        NamedProxyProtocol::Trojan { .. }
+        | NamedProxyProtocol::Shadowsocks { .. }
+        | NamedProxyProtocol::Snell { .. } => {
             unreachable!()
         }
     }

@@ -5,6 +5,7 @@
 pub mod http;
 pub mod mixed;
 pub mod shadowsocks;
+pub mod snell;
 pub mod socks;
 pub mod trojan;
 pub mod tunnel;

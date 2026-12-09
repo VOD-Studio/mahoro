@@ -27,7 +27,8 @@ class UdpEndpointV6(UdpEndpoint):
     address_family = socket.AF_INET6
 
 
-def verify(binary, original, primary, alternate, ipv6, version):
+def verify(binary, original, primary, alternate, ipv6, version, inbound):
+    client_binary, relay_binary = (original, binary) if inbound else (binary, original)
     ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(9)
     listeners = []
     nodes = []
@@ -62,9 +63,10 @@ rules: ['MATCH,Choose']
     hop = f"mixed-port: {hop_mixed}\nmode: direct\nlog-level: warning\n"
     with tempfile.TemporaryDirectory(prefix="mahoro-snell-udp-") as home, ExitStack() as stack:
         fallback = Path(home, "fallback")
-        stack.enter_context(daemon(original, relay, relay_ctl, relay_mixed))
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(daemon(relay_binary, relay, relay_ctl, relay_mixed, env=env))
         stack.enter_context(daemon(original, hop, hop_ctl, hop_mixed))
-        stack.enter_context(daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(client_binary, config, ctl, mixed, env=env))
         first, second = target(LOOPBACK, primary), target(LOOPBACK, alternate)
         max_ipv4_payload = 0x3FFF - 9
         largest = (bytes(range(256)) * 64)[:max_ipv4_payload]
@@ -106,6 +108,7 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--versions", type=int, nargs="+", choices=(3, 4, 5, 6), default=(3,))
+    parser.add_argument("--inbound", action="store_true", help="Run mihomo as the client and check the Rust listener")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:
@@ -118,7 +121,7 @@ def main():
         for binary in (original, args.build, args.front_door):
             if binary:
                 for version in args.versions:
-                    verify(str(Path(binary).resolve()), original, primary, alternate, ipv6, version)
+                    verify(str(Path(binary).resolve()), original, primary, alternate, ipv6, version, args.inbound)
 
 
 if __name__ == "__main__":

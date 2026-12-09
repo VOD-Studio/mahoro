@@ -17,10 +17,12 @@ use crate::socks5::{ATYP_IPV4, ATYP_IPV6, SocksAddr};
 
 mod framed;
 mod pool;
+mod server;
 mod v4;
 mod v6;
 mod v6_profile;
 pub use pool::SnellPool;
+pub use server::{SnellRequest, SnellServer, SnellTcpReply, SnellUdpReader, SnellUdpWriter};
 use v4::V4Stream;
 use v6::V6Stream;
 pub use v6::{V6Mode, validate_v6_psk};
@@ -33,7 +35,7 @@ const COMMAND_TUNNEL: u8 = 0;
 const COMMAND_ERROR: u8 = 2;
 const PROTOCOL_VERSION: u8 = 1;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnellVersion {
     V1,
     V2,
@@ -69,6 +71,14 @@ impl<IO> Records<IO> {
             Self::Legacy(io) => io.queue_zero_chunk(),
             Self::V4(io) => io.queue_zero_chunk(),
             Self::V6(io) => io.queue_zero_chunk(),
+        }
+    }
+
+    fn frame_datagrams(&mut self) {
+        match self {
+            Self::V4(io) => io.frame_datagrams(),
+            Self::V6(io) => io.frame_datagrams(),
+            Self::Legacy(_) => {}
         }
     }
 }
@@ -272,11 +282,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> SnellDatagrams<IO> {
             if !poll_fn(|cx| stream.poll_reply(cx)).await? {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            match &mut stream.stream {
-                Records::V4(io) => io.frame_datagrams(),
-                Records::V6(io) => io.frame_datagrams(),
-                Records::Legacy(_) => {}
-            }
+            stream.stream.frame_datagrams();
         }
         let capacity = if matches!(version, SnellVersion::V6(_)) {
             usize::from(u16::MAX)
