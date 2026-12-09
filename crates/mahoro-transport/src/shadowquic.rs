@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::{BufMut, BytesMut};
-use quinn_jls::{Connection, ConnectionError, Endpoint, RecvStream, SendStream};
+use quinn_jls::{
+    Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportConfig, VarInt,
+};
 use quinn_proto_jls::congestion::{BbrProfile, ControllerSwitch, MetaBbrV1Config, MetaBbrV2Config};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
 use tokio::time::{Instant, timeout_at};
@@ -36,6 +38,24 @@ const EXTENSION_BRUTAL: u64 = 0x6d69_686f_6d6f_0001;
 const EXTENSION_GET_STATS: u8 = 0;
 const EXTENSION_NOT_AVAILABLE: [u8; 2] = [1, 0];
 const CONNECTION_STATS_SIZE: u32 = 26;
+
+/// Configure the ShadowQUIC receive windows. Zero enables growth from the Mihomo defaults.
+pub fn configure_receive_windows(config: &mut TransportConfig, stream: VarInt, connection: VarInt) {
+    fn limits(configured: VarInt, default: u32) -> (VarInt, VarInt) {
+        if configured.into_inner() == 0 {
+            ((default / 10).into(), default.into())
+        } else {
+            (configured, configured)
+        }
+    }
+
+    let (initial_stream, max_stream) = limits(stream, 15 * 1024 * 1024);
+    let (initial_connection, max_connection) = limits(connection, 64 * 1024 * 1024);
+    config
+        .stream_receive_window(initial_stream)
+        .receive_window(initial_connection)
+        .receive_window_autotune(max_stream, max_connection);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BbrOptions {

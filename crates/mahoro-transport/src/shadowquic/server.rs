@@ -14,7 +14,7 @@ use quinn_proto_jls::congestion::ControllerSwitch;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::{BbrOptions, BrutalServer, ServerBandwidth, Session};
+use super::{BbrOptions, BrutalServer, ServerBandwidth, Session, configure_receive_windows};
 
 mod forward;
 use forward::Forwarder;
@@ -83,13 +83,14 @@ impl Server {
             ))
             .max_concurrent_bidi_streams(max_streams)
             .max_concurrent_uni_streams(max_streams)
-            .stream_receive_window(
-                VarInt::from_u64(options.stream_window).map_err(io::Error::other)?,
-            )
-            .receive_window(VarInt::from_u64(options.connection_window).map_err(io::Error::other)?)
             .max_datagram_frame_size(
                 VarInt::from_u64(options.max_datagram_size).map_err(io::Error::other)?,
             );
+        configure_receive_windows(
+            &mut transport,
+            VarInt::from_u64(options.stream_window).map_err(io::Error::other)?,
+            VarInt::from_u64(options.connection_window).map_err(io::Error::other)?,
+        );
         if options.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }

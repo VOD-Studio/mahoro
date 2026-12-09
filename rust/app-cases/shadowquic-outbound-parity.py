@@ -2,6 +2,7 @@
 """Exercise ShadowQUIC outbounds against a pinned mihomo listener on loopback."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
@@ -33,7 +34,29 @@ def exchange_tcp(stream, payload):
     assert socks["read"](stream, len(payload)) == payload
 
 
-def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=None, profile=None, bandwidth=False):
+def exchange_large_streams(*streams):
+    chunks = 160
+
+    def upload(stream, payload):
+        for _ in range(chunks):
+            stream.sendall(payload)
+
+    def download(stream, payload):
+        for _ in range(chunks):
+            assert socks["read"](stream, len(payload)) == payload
+
+    with ThreadPoolExecutor(max_workers=2 * len(streams)) as pool:
+        transfers = []
+        for index, stream in enumerate(streams):
+            pattern = bytes([0x41 + index]) * (64 * 1024)
+            transfers.append(pool.submit(upload, stream, pattern))
+            transfers.append(pool.submit(download, stream, pattern))
+        for transfer in transfers:
+            transfer.result()
+
+
+def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
+           bbr=None, profile=None, bandwidth=False, receive_windows=False):
     for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
         for over_stream in (False, True):
             server_ctl, server_mixed, inbound = free_ports(3)
@@ -55,6 +78,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                 relay["listeners"][0].update({"ignore-client-bandwidth": True, "up": "2 MBps",
                                                "down": "16 Mbps" if over_stream else "0 Mbps",
                                                "cwnd": 8, "bbr-profile": "conservative"})
+            if receive_windows and over_stream:
+                relay["listeners"][0].update({"recv-window-conn": 524288, "recv-window": 1048576})
             with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-listener-") as directory, ExitStack() as servers:
                 listener_log = Path(directory, "fallback.log")
                 servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
@@ -78,6 +103,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                     if bandwidth:
                         proxy.update({"up": "2 MBps", "down": "16 Mbps", "cwnd": 8,
                                       "bbr-profile": "conservative"})
+                    if receive_windows and not over_stream:
+                        del proxy["recv-window-conn"], proxy["recv-window"]
                     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                               "proxies": [proxy], "rules": ["MATCH,Peer"]}
                     with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory, ExitStack() as proxies:
@@ -103,6 +130,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                                 exchange_tcp(first, b"a" * (256 * 1024))
                             second = flows.enter_context(tunnel(mixed, socks["target"](LOOPBACK, tcp)))
                             exchange_tcp(second, b"second CONNECT")
+                            if receive_windows:
+                                exchange_large_streams(first, second)
                             tcp_rows = [row["metadata"] for row in snapshot(server_ctl)["connections"] or []
                                         if row["id"] not in existing and row["metadata"]["network"] == "tcp"]
                             assert len(tcp_rows) == 2, tcp_rows
@@ -141,6 +170,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=
                         congestion += f" {profile}"
                     if bandwidth:
                         congestion = " fixed bandwidth" if over_stream else " automatic bandwidth"
+                    if receive_windows:
+                        congestion = " fixed receive windows" if over_stream else " default receive windows"
                     print(f"{binary} -> {listener}: {version}{congestion} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
                 assert not listener_log.exists() or not listener_log.read_bytes(), listener_log
@@ -158,6 +189,7 @@ def main():
     congestion.add_argument("--bbr-meta-v2", nargs="?", const="all", choices=("all", "conservative", "standard", "aggressive"),
                             help="exercise one or all BBR Meta v2 profiles")
     congestion.add_argument("--brutal-bandwidth", action="store_true", help="negotiate fixed and automatic bandwidth")
+    congestion.add_argument("--receive-windows", action="store_true", help="transfer 20 MiB across two concurrent streams")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -172,7 +204,7 @@ def main():
         for profile in profiles:
             for listener in listeners:
                 verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy,
-                       controller, profile, args.brutal_bandwidth)
+                       controller, profile, args.brutal_bandwidth, args.receive_windows)
 
 
 if __name__ == "__main__":

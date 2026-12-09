@@ -11,7 +11,7 @@ use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
 use mahoro_transport::shadowquic::{
-    Association, BbrOptions, ClientBandwidth, Session, parse_versions,
+    Association, BbrOptions, ClientBandwidth, Session, configure_receive_windows, parse_versions,
 };
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{ControllerSwitch, CubicConfig, NewRenoConfig};
@@ -114,9 +114,12 @@ impl ShadowQuic {
         transport
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(streams)
-            .stream_receive_window(size("recv-window-conn", 15 * 1024 * 1024 / 10)?)
-            .receive_window(size("recv-window", 64 * 1024 * 1024 / 10)?)
             .max_datagram_frame_size(size("max-datagram-frame-size", 1400)?);
+        configure_receive_windows(
+            &mut transport,
+            size("recv-window-conn", 0)?,
+            size("recv-window", 0)?,
+        );
         if let Some(interval) = integer("keep-alive-interval")?.filter(|interval| *interval > 0) {
             transport.keep_alive_interval(Some(Duration::from_millis(interval as u64)));
         }

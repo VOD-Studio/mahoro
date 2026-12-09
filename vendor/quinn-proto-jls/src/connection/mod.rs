@@ -84,6 +84,7 @@ mod streams;
 pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 use streams::StreamsState;
+use streams::flow_tuning::FlowMeasurement;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
     ShouldTransmit, StreamEvent, Streams, WriteError, Written,
@@ -380,6 +381,10 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        if let Some((stream, connection)) = this.config.receive_window_autotune {
+            this.streams
+                .enable_receive_window_tuning(stream, connection, now);
+        }
         if path_validated {
             this.on_path_validated();
         }
@@ -3059,6 +3064,7 @@ impl Connection {
         number: u64,
         packet: Packet,
     ) -> Result<(), TransportError> {
+        self.streams.set_receive_time(now);
         let payload = packet.payload.freeze();
         let mut is_probing_packet = true;
         let mut close = None;
@@ -3626,6 +3632,10 @@ impl Connection {
                 &mut sent.retransmits,
                 &mut self.stats.frame_tx,
                 max_size,
+                FlowMeasurement {
+                    now,
+                    rtt: self.path.rtt.smoothed(),
+                },
             );
         }
 

@@ -31,6 +31,7 @@ pub struct TransportConfig {
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
+    pub(crate) receive_window_autotune: Option<(VarInt, VarInt)>,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
 
@@ -128,6 +129,15 @@ impl TransportConfig {
     /// stream while another is blocked.
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
         self.receive_window = value;
+        self
+    }
+
+    /// Enable RTT-based receive window growth with per-stream and connection-wide limits.
+    ///
+    /// `stream_receive_window` and `receive_window` still set the initial credit advertised
+    /// in the handshake. Each maximum is bounded below by the corresponding initial window.
+    pub fn receive_window_autotune(&mut self, stream: VarInt, connection: VarInt) -> &mut Self {
+        self.receive_window_autotune = Some((stream, connection));
         self
     }
 
@@ -403,6 +413,7 @@ impl Default for TransportConfig {
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
+            receive_window_autotune: None,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
 
@@ -444,6 +455,7 @@ impl fmt::Debug for TransportConfig {
             max_idle_timeout,
             stream_receive_window,
             receive_window,
+            receive_window_autotune,
             send_window,
             send_fairness,
             packet_threshold,
@@ -476,6 +488,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
+            .field("receive_window_autotune", receive_window_autotune)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)

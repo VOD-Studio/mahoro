@@ -8,12 +8,13 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 
+use super::flow_tuning::{FlowMeasurement, ReceiveEpoch, window_update_due};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
@@ -112,6 +113,7 @@ pub struct StreamsState {
     pub(super) max_data: u64,
     /// The initial receive window
     receive_window: u64,
+    receive_tuning: Option<ReceiveTuning>,
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
     local_max_data: u64,
     /// The last value of `MAX_DATA` which had been queued for transmission in
@@ -145,6 +147,13 @@ pub struct StreamsState {
     pub(super) data_blocked_limit: Option<u64>,
 }
 
+struct ReceiveTuning {
+    stream_max: u64,
+    connection_max: u64,
+    last_received: Instant,
+    epoch: ReceiveEpoch,
+}
+
 impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
     pub fn new(
@@ -176,6 +185,7 @@ impl StreamsState {
             connection_blocked: Vec::new(),
             max_data: 0,
             receive_window: receive_window.into(),
+            receive_tuning: None,
             local_max_data: receive_window.into(),
             sent_max_data: receive_window,
             data_sent: 0,
@@ -189,6 +199,34 @@ impl StreamsState {
             receive_window_shrink_debt: 0,
             streams_blocked: [false, false],
             data_blocked_limit: None,
+        }
+    }
+
+    pub(crate) fn enable_receive_window_tuning(
+        &mut self,
+        stream: VarInt,
+        connection: VarInt,
+        now: Instant,
+    ) {
+        self.receive_tuning = Some(ReceiveTuning {
+            stream_max: stream.into_inner().max(self.stream_receive_window),
+            connection_max: connection.into_inner().max(self.receive_window),
+            last_received: now,
+            epoch: ReceiveEpoch::default(),
+        });
+    }
+
+    pub(crate) fn set_receive_time(&mut self, now: Instant) {
+        if let Some(tuning) = &mut self.receive_tuning {
+            tuning.last_received = now;
+        }
+    }
+
+    fn advertised_receive_limit(&self) -> u64 {
+        if self.receive_tuning.is_some() {
+            self.sent_max_data.into_inner()
+        } else {
+            self.local_max_data
         }
     }
 
@@ -262,6 +300,7 @@ impl StreamsState {
 
         self.insert_remote(id);
 
+        let receive_limit = self.advertised_receive_limit();
         let Some(rs) = self
             .recv
             .get_mut(&id)
@@ -276,8 +315,17 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
-        let (new_bytes, closed) =
-            rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+        let (new_bytes, closed) = rs.ingest(frame, payload_len, self.data_recvd, receive_limit)?;
+        if new_bytes != 0
+            && let Some(tuning) = &mut self.receive_tuning
+        {
+            if rs.end == new_bytes {
+                rs.start_window_epoch(tuning.last_received, self.stream_receive_window);
+            }
+            if self.data_recvd == 0 {
+                tuning.epoch.start(tuning.last_received, 0);
+            }
+        }
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
@@ -314,6 +362,7 @@ impl StreamsState {
 
         self.insert_remote(id);
 
+        let receive_limit = self.advertised_receive_limit();
         let Some(rs) = self
             .recv
             .get_mut(&id)
@@ -324,18 +373,19 @@ impl StreamsState {
         };
 
         // State transition
-        if !rs.reset(
-            error_code,
-            final_offset,
-            self.data_recvd,
-            self.local_max_data,
-        )? {
+        if !rs.reset(error_code, final_offset, self.data_recvd, receive_limit)? {
             // Redundant reset
             return Ok(ShouldTransmit(false));
         }
         let bytes_read = rs.assembler.bytes_read();
         let stopped = rs.stopped;
         let end = rs.end;
+        if self.data_recvd == 0
+            && final_offset.into_inner() != 0
+            && let Some(tuning) = &mut self.receive_tuning
+        {
+            tuning.epoch.start(tuning.last_received, 0);
+        }
         // Stopped streams have already returned read credits up to their highest offset.
         let credited = if stopped { end } else { bytes_read };
         if stopped {
@@ -430,6 +480,7 @@ impl StreamsState {
         retransmits: &mut ThinRetransmits,
         stats: &mut FrameStats,
         max_size: usize,
+        measurement: FlowMeasurement,
     ) {
         // RESET_STREAM
         while buf.len() + frame::ResetStream::SIZE_BOUND < max_size {
@@ -474,6 +525,7 @@ impl StreamsState {
         // MAX_DATA
         if pending.max_data && buf.len() + 9 < max_size {
             pending.max_data = false;
+            self.tune_connection_window(measurement);
 
             // `local_max_data` can grow bigger than `VarInt`.
             // For transmission inside QUIC frames we need to clamp it to the
@@ -513,8 +565,16 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
+            let grown = self
+                .receive_tuning
+                .as_ref()
+                .and_then(|tuning| rs.tune_receive_window(tuning.stream_max, measurement));
             let (max, _) = rs.max_stream_data(self.stream_receive_window);
             rs.record_sent_max_stream_data(max);
+            if let Some(window) = grown {
+                self.ensure_connection_window(window + window / 2, measurement.now);
+                pending.max_data |= self.should_update_connection_window().should_transmit();
+            }
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
             buf.write(frame::FrameType::MAX_STREAM_DATA);
@@ -918,6 +978,9 @@ impl StreamsState {
     /// expanded or shrunk: true if expanded, false if shrunk.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
         let receive_window = receive_window.into();
+        if let Some(tuning) = &mut self.receive_tuning {
+            tuning.connection_max = receive_window;
+        }
         let mut expanded = false;
         if receive_window > self.receive_window {
             self.local_max_data = self
@@ -930,6 +993,47 @@ impl StreamsState {
         }
         self.receive_window = receive_window;
         expanded
+    }
+
+    fn read_credits(&self) -> u64 {
+        self.local_max_data
+            .saturating_sub(self.receive_window)
+            .saturating_sub(self.receive_window_shrink_debt)
+    }
+
+    fn tune_connection_window(&mut self, measurement: FlowMeasurement) {
+        let consumed = self.read_credits();
+        let Some(tuning) = &mut self.receive_tuning else {
+            return;
+        };
+        if window_update_due(
+            self.sent_max_data.into_inner(),
+            consumed,
+            self.receive_window,
+        ) {
+            let window = tuning.epoch.tune(
+                measurement.now,
+                measurement.rtt,
+                consumed,
+                self.receive_window,
+                tuning.connection_max,
+            );
+            self.local_max_data += window - self.receive_window;
+            self.receive_window = window;
+        }
+    }
+
+    fn ensure_connection_window(&mut self, minimum: u64, now: Instant) {
+        let consumed = self.read_credits();
+        let Some(tuning) = &mut self.receive_tuning else {
+            return;
+        };
+        if minimum > self.receive_window {
+            let window = minimum.min(tuning.connection_max);
+            self.local_max_data += window - self.receive_window;
+            self.receive_window = window;
+            tuning.epoch.start(now, consumed);
+        }
     }
 
     /// Allocate state for a locally-initiated stream
@@ -986,6 +1090,21 @@ impl StreamsState {
             self.receive_window_shrink_debt -= credits;
         }
 
+        self.should_update_connection_window()
+    }
+
+    fn should_update_connection_window(&self) -> ShouldTransmit {
+        if self.receive_tuning.is_some() {
+            return ShouldTransmit(
+                self.sent_max_data < VarInt::MAX
+                    && self.local_max_data > self.sent_max_data.into_inner()
+                    && window_update_due(
+                        self.sent_max_data.into_inner(),
+                        self.read_credits(),
+                        self.receive_window,
+                    ),
+            );
+        }
         if self.local_max_data > VarInt::MAX.into_inner() {
             return ShouldTransmit(false);
         }

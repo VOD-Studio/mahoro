@@ -4,11 +4,12 @@ use std::mem;
 use thiserror::Error;
 use tracing::debug;
 
+use super::flow_tuning::{FlowMeasurement, ReceiveEpoch, window_update_due};
 use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{TransportError, VarInt, frame};
+use crate::{Instant, TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -16,8 +17,15 @@ pub(super) struct Recv {
     state: RecvState,
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
+    tuning: Option<StreamWindow>,
     pub(super) end: u64,
     pub(super) stopped: bool,
+}
+
+#[derive(Debug)]
+struct StreamWindow {
+    size: u64,
+    epoch: ReceiveEpoch,
 }
 
 impl Recv {
@@ -26,6 +34,7 @@ impl Recv {
             state: RecvState::default(),
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
+            tuning: None,
             end: 0,
             stopped: false,
         })
@@ -36,8 +45,37 @@ impl Recv {
         self.state = RecvState::default();
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
+        self.tuning = None;
         self.end = 0;
         self.stopped = false;
+    }
+
+    pub(super) fn start_window_epoch(&mut self, now: Instant, size: u64) {
+        let mut epoch = ReceiveEpoch::default();
+        epoch.start(now, self.assembler.bytes_read());
+        self.tuning = Some(StreamWindow { size, epoch });
+    }
+
+    /// Returns the new window size if a fresh credit update enlarged it.
+    pub(super) fn tune_receive_window(
+        &mut self,
+        maximum: u64,
+        measurement: FlowMeasurement,
+    ) -> Option<u64> {
+        let tuning = self.tuning.as_mut()?;
+        let consumed = self.assembler.bytes_read();
+        if !window_update_due(self.sent_max_stream_data, consumed, tuning.size) {
+            return None;
+        }
+        let grown = tuning.epoch.tune(
+            measurement.now,
+            measurement.rtt,
+            consumed,
+            tuning.size,
+            maximum,
+        );
+        let old = mem::replace(&mut tuning.size, grown);
+        (grown > old).then_some(grown)
     }
 
     /// Process a STREAM frame
@@ -118,8 +156,16 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+    pub(super) fn max_stream_data(&self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
+        let consumed = self.assembler.bytes_read();
+        if let Some(tuning) = &self.tuning {
+            let max = (consumed + tuning.size).min(VarInt::MAX.into_inner());
+            let transmit = max > self.sent_max_stream_data
+                && self.can_send_flow_control()
+                && window_update_due(self.sent_max_stream_data, consumed, tuning.size);
+            return (max, ShouldTransmit(transmit));
+        }
+        let max_stream_data = consumed + stream_receive_window;
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -369,7 +415,7 @@ impl<'a> Chunks<'a> {
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
-        if let ChunksState::Readable(mut rs) = state {
+        if let ChunksState::Readable(rs) = state {
             let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {

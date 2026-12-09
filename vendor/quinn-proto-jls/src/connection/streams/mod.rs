@@ -10,6 +10,7 @@ use tracing::trace;
 use super::spaces::{Retransmits, ThinRetransmits};
 use crate::{Dir, StreamId, VarInt, connection::streams::state::get_or_insert_recv, frame};
 
+pub(super) mod flow_tuning;
 mod recv;
 use recv::Recv;
 pub use recv::{Chunks, ReadError, ReadableError};
