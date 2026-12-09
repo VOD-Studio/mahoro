@@ -23,7 +23,10 @@ mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox", "safari", "ios", "edge", "qq", "360")
 CHROME_FINGERPRINTS = ("chrome", "chrome120")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
-CBC_COVERS = ("tls12-cbc-ecdsa128", "tls12-cbc-ecdsa256", "tls12-cbc-rsa128", "tls12-cbc-rsa256")
+CBC_COVERS = (
+    "tls12-cbc-ecdsa128", "tls12-cbc-ecdsa256", "tls12-cbc-rsa128", "tls12-cbc-rsa256",
+    "tls12-cbc-ecdsa128-sha256", "tls12-cbc-rsa128-sha256",
+)
 RANDOM_FINGERPRINTS = {
     (0x0A0A, 0x1301, 0x1302, 0x1303, 0xC02B): "chrome",
     (0x0A0A, 0x1302, 0x1303, 0x1301, 0xC02C): "safari",

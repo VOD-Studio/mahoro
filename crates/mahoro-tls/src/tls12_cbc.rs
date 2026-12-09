@@ -1,5 +1,8 @@
 //! TLS 1.2 ECDHE AES-CBC suites for ClientHello profiles that offer them.
 
+use std::marker::PhantomData;
+use std::ops::RangeInclusive;
+
 use aes::cipher::consts::U16;
 use aes::cipher::{
     BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, InnerIvInit,
@@ -16,22 +19,37 @@ use rustls_shaped::{
     CipherSuite, CipherSuiteCommon, ConnectionTrafficSecrets, Error, SupportedCipherSuite,
     Tls12CipherSuite,
 };
-use sha1::block_api::compress;
+use sha1::block_api::compress as compress_sha1;
+use sha2::block_api::compress256 as compress_sha256;
 use subtle::{ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 use zeroize::{Zeroize, Zeroizing};
 
 const BLOCK_LEN: usize = 16;
-const MAC_LEN: usize = 20;
+const MAX_MAC_LEN: usize = 32;
 const MAX_PADDING: usize = 256;
 const MAX_CONTENT: usize = 16 * 1024;
 const HASH_BLOCK_LEN: usize = 64;
 const MAC_HEADER_LEN: usize = 13;
-const SHA1_IV: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+static SHA1: ShaParameters<5> = ShaParameters {
+    iv: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+    compress: compress_sha1,
+};
+static SHA256: ShaParameters<8> = ShaParameters {
+    iv: [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ],
+    compress: compress_sha256,
+};
+
+static AES128_SHA1: CbcSuite<Aes128, 5> = CbcSuite::new(&SHA1);
+static AES256_SHA1: CbcSuite<Aes256, 5> = CbcSuite::new(&SHA1);
+static AES128_SHA256: CbcSuite<Aes128, 8> = CbcSuite::new(&SHA256);
 
 const fn suite(
     template: SupportedCipherSuite,
     suite: CipherSuite,
-    algorithm: &'static CbcSha1,
+    algorithm: &'static dyn Tls12AeadAlgorithm,
 ) -> Tls12CipherSuite {
     let SupportedCipherSuite::Tls12(template) = template else {
         panic!("TLS 1.2 suite required");
@@ -53,41 +71,73 @@ pub(crate) const SUITES: &[SupportedCipherSuite] = &[
     SupportedCipherSuite::Tls12(&suite(
         cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
-        &CbcSha1::Aes128,
+        &AES128_SHA1,
     )),
     SupportedCipherSuite::Tls12(&suite(
         cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-        &CbcSha1::Aes256,
+        &AES256_SHA1,
     )),
     SupportedCipherSuite::Tls12(&suite(
         cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-        &CbcSha1::Aes128,
+        &AES128_SHA1,
     )),
     SupportedCipherSuite::Tls12(&suite(
         cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-        &CbcSha1::Aes256,
+        &AES256_SHA1,
+    )),
+    SupportedCipherSuite::Tls12(&suite(
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+        &AES128_SHA256,
+    )),
+    SupportedCipherSuite::Tls12(&suite(
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+        &AES128_SHA256,
     )),
 ];
 
-enum CbcSha1 {
-    Aes128,
-    Aes256,
+struct CbcSuite<C, const WORDS: usize> {
+    hash: &'static ShaParameters<WORDS>,
+    cipher: PhantomData<C>,
 }
 
-impl Tls12AeadAlgorithm for CbcSha1 {
+impl<C: KeyInit, const WORDS: usize> CbcSuite<C, WORDS> {
+    const fn new(hash: &'static ShaParameters<WORDS>) -> Self {
+        Self {
+            hash,
+            cipher: PhantomData,
+        }
+    }
+
+    fn record(&self, key: &AeadKey, mac_key: &[u8]) -> CbcRecord<C, WORDS> {
+        CbcRecord {
+            aes: C::new_from_slice(key.as_ref()).expect("TLS suite's AES key size"),
+            mac: CbcMac::new(self.hash, mac_key),
+        }
+    }
+}
+
+impl<C, const WORDS: usize> Tls12AeadAlgorithm for CbcSuite<C, WORDS>
+where
+    C: KeyInit
+        + BlockCipherEncrypt<BlockSize = U16>
+        + BlockCipherDecrypt<BlockSize = U16>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
     fn mac_key_len(&self) -> usize {
-        MAC_LEN
+        CbcMac::<WORDS>::LEN
     }
 
     fn key_block_shape(&self) -> KeyBlockShape {
         KeyBlockShape {
-            enc_key_len: match self {
-                Self::Aes128 => 16,
-                Self::Aes256 => 32,
-            },
+            enc_key_len: C::key_size(),
             fixed_iv_len: 0,
             explicit_nonce_len: 0,
         }
@@ -100,17 +150,7 @@ impl Tls12AeadAlgorithm for CbcSha1 {
         _: &[u8],
         mac_key: &[u8],
     ) -> Box<dyn MessageEncrypter> {
-        let mac = Sha1Mac::new(mac_key);
-        match self {
-            Self::Aes128 => Box::new(CbcRecord {
-                aes: Aes128::new_from_slice(key.as_ref()).expect("128-bit AES key"),
-                mac,
-            }),
-            Self::Aes256 => Box::new(CbcRecord {
-                aes: Aes256::new_from_slice(key.as_ref()).expect("256-bit AES key"),
-                mac,
-            }),
-        }
+        Box::new(self.record(&key, mac_key))
     }
 
     fn decrypter_with_mac_key(
@@ -119,17 +159,7 @@ impl Tls12AeadAlgorithm for CbcSha1 {
         _: &[u8],
         mac_key: &[u8],
     ) -> Box<dyn MessageDecrypter> {
-        let mac = Sha1Mac::new(mac_key);
-        match self {
-            Self::Aes128 => Box::new(CbcRecord {
-                aes: Aes128::new_from_slice(key.as_ref()).expect("128-bit AES key"),
-                mac,
-            }),
-            Self::Aes256 => Box::new(CbcRecord {
-                aes: Aes256::new_from_slice(key.as_ref()).expect("256-bit AES key"),
-                mac,
-            }),
-        }
+        Box::new(self.record(&key, mac_key))
     }
 
     fn encrypter(&self, _key: AeadKey, _iv: &[u8], _extra: &[u8]) -> Box<dyn MessageEncrypter> {
@@ -150,16 +180,16 @@ impl Tls12AeadAlgorithm for CbcSha1 {
     }
 }
 
-struct CbcRecord<C> {
+struct CbcRecord<C, const WORDS: usize> {
     aes: C,
-    mac: Sha1Mac,
+    mac: CbcMac<WORDS>,
 }
 
-impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync> MessageEncrypter
-    for CbcRecord<C>
+impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: usize>
+    MessageEncrypter for CbcRecord<C, WORDS>
 {
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        BLOCK_LEN + ((payload_len + MAC_LEN) / BLOCK_LEN + 1) * BLOCK_LEN
+        BLOCK_LEN + ((payload_len + CbcMac::<WORDS>::LEN) / BLOCK_LEN + 1) * BLOCK_LEN
     }
 
     fn encrypt(
@@ -175,14 +205,17 @@ impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync> MessageEncryp
         payload.extend_from_slice(&iv);
         payload.extend_from_chunks(&message.payload);
         let header = make_tls12_aad(seq, message.typ, message.version, content_len);
-        let tag = self.mac.tag(
+        let mut tag = [0; MAX_MAC_LEN];
+        let tag = &mut tag[..CbcMac::<WORDS>::LEN];
+        self.mac.tag(
             &header,
             &payload.as_ref()[BLOCK_LEN..],
             content_len,
             content_len..=content_len,
+            tag,
         );
-        payload.extend_from_slice(&tag);
-        let padding_len = encrypted_len - BLOCK_LEN - content_len - MAC_LEN;
+        payload.extend_from_slice(tag);
+        let padding_len = encrypted_len - BLOCK_LEN - content_len - tag.len();
         payload.extend_from_slice(&[(padding_len - 1) as u8; BLOCK_LEN][..padding_len]);
         let ciphertext = &mut payload.as_mut()[BLOCK_LEN..];
         cbc::Encryptor::inner_iv_init(self.aes.clone(), &iv.into())
@@ -196,8 +229,8 @@ impl<C: BlockCipherEncrypt<BlockSize = U16> + Clone + Send + Sync> MessageEncryp
     }
 }
 
-impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync> MessageDecrypter
-    for CbcRecord<C>
+impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync, const WORDS: usize>
+    MessageDecrypter for CbcRecord<C, WORDS>
 {
     fn decrypt<'a>(
         &mut self,
@@ -208,7 +241,8 @@ impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync> MessageDecryp
             .payload
             .split_first_chunk_mut::<BLOCK_LEN>()
             .ok_or(Error::DecryptError)?;
-        if ciphertext.len() <= MAC_LEN || ciphertext.len() > MAX_CONTENT + MAC_LEN + MAX_PADDING {
+        let mac_len = CbcMac::<WORDS>::LEN;
+        if ciphertext.len() <= mac_len || ciphertext.len() > MAX_CONTENT + mac_len + MAX_PADDING {
             return Err(Error::DecryptError);
         }
         let plaintext = cbc::Decryptor::inner_iv_init(self.aes.clone(), &(*iv).into())
@@ -219,13 +253,14 @@ impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync> MessageDecryp
         // position for this length before making any decision about validity.
         let padding_byte = plaintext[plaintext.len() - 1];
         let padding_len = u16::from(padding_byte) + 1;
-        let max_padding = MAX_PADDING.min(plaintext.len() - MAC_LEN);
+        let max_padding = MAX_PADDING.min(plaintext.len() - mac_len);
         let length_valid = !((max_padding as u16).ct_lt(&padding_len));
         let content_len = plaintext.len()
-            - MAC_LEN
+            - mac_len
             - usize::from(u16::conditional_select(&1, &padding_len, length_valid));
         let mut valid = length_valid;
-        let mut received = [0u8; MAC_LEN];
+        let mut received = [0u8; MAX_MAC_LEN];
+        let received = &mut received[..mac_len];
         for pad in 1..=max_padding {
             let inner_padding = !padding_len.ct_lt(&(pad as u16));
             valid &= !inner_padding | plaintext[plaintext.len() - pad].ct_eq(&padding_byte);
@@ -233,19 +268,22 @@ impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync> MessageDecryp
             let matching_length = padding_len.ct_eq(&(pad as u16));
             for (out, byte) in received
                 .iter_mut()
-                .zip(&plaintext[mac_end - MAC_LEN..mac_end])
+                .zip(&plaintext[mac_end - mac_len..mac_end])
             {
                 out.conditional_assign(byte, matching_length);
             }
         }
         let header = make_tls12_aad(seq, message.typ, message.version, content_len);
-        let tag = self.mac.tag(
+        let mut tag = [0; MAX_MAC_LEN];
+        let tag = &mut tag[..mac_len];
+        self.mac.tag(
             &header,
             plaintext,
             content_len,
-            plaintext.len() - MAC_LEN - max_padding..=plaintext.len() - MAC_LEN - 1,
+            plaintext.len() - mac_len - max_padding..=plaintext.len() - mac_len - 1,
+            tag,
         );
-        if !bool::from(valid & received.ct_eq(&tag)) {
+        if !bool::from(valid & received.ct_eq(tag)) {
             return Err(Error::DecryptError);
         }
         if content_len > MAX_CONTENT {
@@ -255,25 +293,33 @@ impl<C: BlockCipherDecrypt<BlockSize = U16> + Clone + Send + Sync> MessageDecryp
     }
 }
 
-struct Sha1Mac {
-    inner: Zeroizing<[u32; 5]>,
-    outer: Zeroizing<[u32; 5]>,
+struct ShaParameters<const WORDS: usize> {
+    iv: [u32; WORDS],
+    compress: fn(&mut [u32; WORDS], &[[u8; HASH_BLOCK_LEN]]),
 }
 
-impl Sha1Mac {
-    fn new(key: &[u8]) -> Self {
-        let mut inner = Zeroizing::new(SHA1_IV);
-        let mut outer = Zeroizing::new(SHA1_IV);
+struct CbcMac<const WORDS: usize> {
+    inner: Zeroizing<[u32; WORDS]>,
+    outer: Zeroizing<[u32; WORDS]>,
+    hash: &'static ShaParameters<WORDS>,
+}
+
+impl<const WORDS: usize> CbcMac<WORDS> {
+    const LEN: usize = WORDS * size_of::<u32>();
+
+    fn new(hash: &'static ShaParameters<WORDS>, key: &[u8]) -> Self {
+        let mut inner = Zeroizing::new(hash.iv);
+        let mut outer = Zeroizing::new(hash.iv);
         let mut block = Zeroizing::new([0x36; HASH_BLOCK_LEN]);
         for (padded, byte) in block.iter_mut().zip(key) {
             *padded ^= byte;
         }
-        compress(&mut inner, &[*block]);
+        (hash.compress)(&mut inner, &[*block]);
         for byte in block.iter_mut() {
             *byte ^= 0x36 ^ 0x5c;
         }
-        compress(&mut outer, &[*block]);
-        Self { inner, outer }
+        (hash.compress)(&mut outer, &[*block]);
+        Self { inner, outer, hash }
     }
 
     fn tag(
@@ -281,11 +327,13 @@ impl Sha1Mac {
         header: &[u8; MAC_HEADER_LEN],
         data: &[u8],
         content_len: usize,
-        public_range: std::ops::RangeInclusive<usize>,
-    ) -> [u8; MAC_LEN] {
-        let mut sha1 = Zeroizing::new(*self.inner);
+        public_range: RangeInclusive<usize>,
+        tag: &mut [u8],
+    ) {
+        let mut state = Zeroizing::new(*self.inner);
         let mut block = Zeroizing::new([0; HASH_BLOCK_LEN]);
-        let mut digest = Zeroizing::new([0; 5]);
+        let mut digest = Zeroizing::new([0; WORDS]);
+        let compress = self.hash.compress;
         let message_len = MAC_HEADER_LEN + content_len;
         let bit_len = ((HASH_BLOCK_LEN + message_len) as u64 * 8).to_be_bytes();
         let final_block = ((message_len + 8) / HASH_BLOCK_LEN) as u32;
@@ -294,10 +342,10 @@ impl Sha1Mac {
         if guaranteed_blocks > 0 {
             block[..MAC_HEADER_LEN].copy_from_slice(header);
             block[MAC_HEADER_LEN..].copy_from_slice(&data[..HASH_BLOCK_LEN - MAC_HEADER_LEN]);
-            compress(&mut sha1, &[*block]);
+            compress(&mut state, &[*block]);
             let tail = &data[HASH_BLOCK_LEN - MAC_HEADER_LEN
                 ..guaranteed_blocks * HASH_BLOCK_LEN - MAC_HEADER_LEN];
-            compress(&mut sha1, tail.as_chunks::<HASH_BLOCK_LEN>().0);
+            compress(&mut state, tail.as_chunks::<HASH_BLOCK_LEN>().0);
         }
 
         // Only the final blocks can contain the secret CBC padding boundary.
@@ -319,26 +367,24 @@ impl Sha1Mac {
                     byte.conditional_assign(&bit_len[offset + 8 - HASH_BLOCK_LEN], last);
                 }
             }
-            compress(&mut sha1, &[*block]);
-            for (output, state) in digest.iter_mut().zip(sha1.iter()) {
+            compress(&mut state, &[*block]);
+            for (output, state) in digest.iter_mut().zip(state.iter()) {
                 output.conditional_assign(state, last);
             }
         }
 
         block.zeroize();
-        write_digest(&digest, &mut block[..MAC_LEN]);
-        block[MAC_LEN] = 0x80;
+        write_digest(digest.as_slice(), &mut block[..Self::LEN]);
+        block[Self::LEN] = 0x80;
         block[HASH_BLOCK_LEN - 8..]
-            .copy_from_slice(&(((HASH_BLOCK_LEN + MAC_LEN) as u64 * 8).to_be_bytes()));
-        *sha1 = *self.outer;
-        compress(&mut sha1, &[*block]);
-        let mut tag = [0; MAC_LEN];
-        write_digest(&sha1, &mut tag);
-        tag
+            .copy_from_slice(&(((HASH_BLOCK_LEN + Self::LEN) as u64 * 8).to_be_bytes()));
+        *state = *self.outer;
+        compress(&mut state, &[*block]);
+        write_digest(state.as_slice(), tag);
     }
 }
 
-fn write_digest(state: &[u32; 5], output: &mut [u8]) {
+fn write_digest(state: &[u32], output: &mut [u8]) {
     for (word, bytes) in state.iter().zip(output.as_chunks_mut::<4>().0) {
         *bytes = word.to_be_bytes();
     }
@@ -350,19 +396,35 @@ mod tests {
     use hmac::{Hmac, Mac};
     use rustls_shaped::{ContentType, ProtocolVersion};
     use sha1::Sha1;
+    use sha2::Sha256;
 
-    const KEY: [u8; MAC_LEN] = [0x19; MAC_LEN];
+    const SHA1_KEY: [u8; 20] = [0x19; 20];
+    const SHA256_KEY: [u8; 32] = [0x29; 32];
 
-    fn reference_mac(header: &[u8], plaintext: &[u8]) -> [u8; MAC_LEN] {
-        let mut mac = <Hmac<Sha1> as hmac::KeyInit>::new_from_slice(&KEY).unwrap();
+    fn reference_mac<H: Mac + hmac::KeyInit>(
+        key: &[u8],
+        header: &[u8],
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let mut mac = <H as hmac::KeyInit>::new_from_slice(key).unwrap();
         mac.update(header);
         mac.update(plaintext);
-        mac.finalize().into_bytes().into()
+        mac.finalize().into_bytes().to_vec()
     }
 
     #[test]
     fn cbc_mac_agrees_with_hmac_at_every_padding_boundary() {
-        let mac = Sha1Mac::new(&KEY);
+        assert_mac::<Hmac<Sha1>, 5>(&SHA1, &SHA1_KEY);
+        assert_mac::<Hmac<Sha256>, 8>(&SHA256, &SHA256_KEY);
+    }
+
+    fn assert_mac<H: Mac + hmac::KeyInit, const WORDS: usize>(
+        hash: &'static ShaParameters<WORDS>,
+        key: &[u8],
+    ) {
+        let mac = CbcMac::new(hash, key);
+        let mut tag = [0; MAX_MAC_LEN];
+        let tag = &mut tag[..CbcMac::<WORDS>::LEN];
         let mut data = [0; 4096];
         for (index, byte) in data.iter_mut().enumerate() {
             *byte = index as u8;
@@ -376,9 +438,10 @@ mod tests {
                     ProtocolVersion::TLSv1_2,
                     length,
                 );
+                mac.tag(&header, &data, length, minimum..=maximum, tag);
                 assert_eq!(
-                    mac.tag(&header, &data, length, minimum..=maximum),
-                    reference_mac(&header, &data[..length]),
+                    tag,
+                    reference_mac::<H>(key, &header, &data[..length]),
                     "content length {length} with public range {minimum}..={maximum}",
                 );
             }
@@ -387,20 +450,29 @@ mod tests {
 
     #[test]
     fn cbc_accepts_long_padding_and_rejects_invalid_records() {
+        assert_cbc_record::<Hmac<Sha1>, 5>(&SHA1, &SHA1_KEY);
+        assert_cbc_record::<Hmac<Sha256>, 8>(&SHA256, &SHA256_KEY);
+    }
+
+    fn assert_cbc_record<H: Mac + hmac::KeyInit, const WORDS: usize>(
+        hash: &'static ShaParameters<WORDS>,
+        key: &[u8],
+    ) {
         let typ = ContentType::ApplicationData;
         let version = ProtocolVersion::TLSv1_2;
         let aes = Aes128::new(&[0x17; 16].into());
         let mut cipher = CbcRecord {
             aes: aes.clone(),
-            mac: Sha1Mac::new(&KEY),
+            mac: CbcMac::new(hash, key),
         };
-        let plaintext = [42; 12];
-        let tag = reference_mac(
+        let plaintext = &([42; BLOCK_LEN * 3])[..BLOCK_LEN * 3 - CbcMac::<WORDS>::LEN];
+        let tag = reference_mac::<H>(
+            key,
             &make_tls12_aad(7, typ, version, plaintext.len()),
-            &plaintext,
+            plaintext,
         );
         let mut record = vec![0x28; BLOCK_LEN];
-        record.extend_from_slice(&plaintext);
+        record.extend_from_slice(plaintext);
         record.extend_from_slice(&tag);
         record.extend_from_slice(&[255; MAX_PADDING]);
 

@@ -318,6 +318,10 @@ func cbcCoverSuite(profile string) (suite uint16, rsaCertificate bool) {
 		return tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, true
 	case "tls12-cbc-rsa256":
 		return tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA, true
+	case "tls12-cbc-ecdsa128-sha256":
+		return tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, false
+	case "tls12-cbc-rsa128-sha256":
+		return tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256, true
 	default:
 		return 0, false
 	}
