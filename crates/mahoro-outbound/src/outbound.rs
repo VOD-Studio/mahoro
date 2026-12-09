@@ -67,6 +67,7 @@ use crate::adapter::{
 mod ech;
 mod rematch;
 mod shadowsocks_plugin;
+mod snell;
 mod websocket;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
@@ -1156,6 +1157,10 @@ struct SimpleObfsOptions {
 
 impl SimpleObfsOptions {
     fn parse(options: Option<&DynValue>) -> Result<Self, String> {
+        Self::parse_optional(options)?.ok_or_else(|| "obfs mode error: ".to_owned())
+    }
+
+    fn parse_optional(options: Option<&DynValue>) -> Result<Option<Self>, String> {
         let empty = IndexMap::new();
         let map = match options {
             Some(DynValue::Map(map)) => map,
@@ -1167,13 +1172,27 @@ impl SimpleObfsOptions {
             .get_string_opt("mode")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        let mode =
-            SimpleObfsMode::parse(&mode).ok_or_else(|| format!("obfs mode error: {mode}"))?;
         let host = fields
             .get_string_opt("host")
             .map_err(|error| error.to_string())?
             .unwrap_or_else(|| "bing.com".to_owned());
-        Ok(Self { mode, host })
+        if mode.is_empty() {
+            return Ok(None);
+        }
+        let mode =
+            SimpleObfsMode::parse(&mode).ok_or_else(|| format!("obfs mode error: {mode}"))?;
+        Ok(Some(Self { mode, host }))
+    }
+
+    fn wrap(&self, stream: BoxedStream, port: u16) -> io::Result<BoxedStream> {
+        match self.mode {
+            SimpleObfsMode::Http => Ok(Box::new(simple_obfs::http::client(
+                stream, &self.host, port,
+            )?)),
+            SimpleObfsMode::Tls => Ok(Box::new(simple_obfs::tls::TlsObfs::client(
+                stream, &self.host,
+            )?)),
+        }
     }
 }
 
@@ -1272,14 +1291,7 @@ impl ShadowsocksAdapter {
             stream = Box::new(V2rayMux::new(stream));
         }
         if let Some(obfs) = &self.simple_obfs {
-            stream = match obfs.mode {
-                SimpleObfsMode::Http => {
-                    Box::new(simple_obfs::http::client(stream, &obfs.host, self.port)?)
-                }
-                SimpleObfsMode::Tls => {
-                    Box::new(simple_obfs::tls::TlsObfs::client(stream, &obfs.host)?)
-                }
-            };
+            stream = obfs.wrap(stream, self.port)?;
         }
         let stream: BoxedStream = match &self.cipher {
             ShadowsocksCipher::Aead {
@@ -2525,6 +2537,9 @@ pub fn parse_proxy_at(
     let udp = get_bool(map, "udp", false);
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
+        "snell" => Arc::new(snell::SnellAdapter::from_config(
+            name, server, port, &decoder,
+        )?),
         "http" => {
             let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
             Arc::new(HttpAdapter::new(

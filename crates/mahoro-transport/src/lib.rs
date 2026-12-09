@@ -11,6 +11,7 @@ pub mod shadowsocks;
 pub mod simple_obfs;
 pub mod sing_mux;
 pub mod smux;
+pub mod snell;
 pub mod socks4;
 pub mod socks5;
 pub mod trojan;

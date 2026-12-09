@@ -419,7 +419,7 @@ pub struct SsStream<IO> {
     io: IO,
     kind: SsCipherKind,
     master_key: Vec<u8>,
-    embedded: bool,
+    format: StreamFormat,
     read_state: ReadState,
     read_raw: Vec<u8>,
     read_plain: VecDeque<u8>,
@@ -432,13 +432,20 @@ pub struct SsStream<IO> {
     write_pos: usize,
 }
 
+#[derive(Clone, Copy)]
+enum StreamFormat {
+    Sing,
+    Embedded,
+    Snell,
+}
+
 impl<IO> SsStream<IO> {
     pub(crate) fn new(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
         Self {
             io,
             kind,
             master_key,
-            embedded: false,
+            format: StreamFormat::Sing,
             read_state: ReadState::Salt,
             read_raw: Vec::with_capacity(4096),
             read_plain: VecDeque::new(),
@@ -454,23 +461,45 @@ impl<IO> SsStream<IO> {
 
     pub(crate) fn embedded(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
         Self {
-            embedded: true,
+            format: StreamFormat::Embedded,
             ..Self::new(io, kind, master_key)
         }
+    }
+
+    pub(crate) fn snell(io: IO, kind: SsCipherKind, psk: Vec<u8>) -> Self {
+        Self {
+            format: StreamFormat::Snell,
+            ..Self::new(io, kind, psk)
+        }
+    }
+
+    fn salt_len(&self) -> usize {
+        match self.format {
+            StreamFormat::Snell => 16,
+            _ => self.kind.key_len(),
+        }
+    }
+
+    fn session_cipher(&self, salt: &[u8]) -> io::Result<AeadInstance> {
+        if matches!(self.format, StreamFormat::Snell) {
+            let key = crate::snell::derive_key(&self.master_key, salt)?;
+            return Ok(AeadInstance::new(self.kind, &key[..self.kind.key_len()]));
+        }
+        let subkey = self.kind.derive_subkey(&self.master_key, salt);
+        Ok(AeadInstance::new(self.kind, &subkey))
     }
 
     fn process_read_buffer(&mut self) -> io::Result<()> {
         loop {
             match &mut self.read_state {
                 ReadState::Salt => {
-                    let salt_len = self.kind.key_len();
+                    let salt_len = self.salt_len();
                     if self.read_raw.len() < salt_len {
                         return Ok(());
                     }
                     let salt: Vec<u8> = self.read_raw.drain(..salt_len).collect();
-                    let subkey = self.kind.derive_subkey(&self.master_key, &salt);
                     self.read_state = ReadState::ChunkLen {
-                        aead: AeadInstance::new(self.kind, &subkey),
+                        aead: self.session_cipher(&salt)?,
                         nonce: [0u8; MAX_NONCE_SIZE],
                     };
                 }
@@ -526,7 +555,7 @@ impl<IO> SsStream<IO> {
                     } else {
                         size & MAX_CHUNK_SIZE
                     };
-                    if self.embedded && payload_len == 0 {
+                    if !matches!(self.format, StreamFormat::Sing) && payload_len == 0 {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "zero chunk"));
                     }
                     let next_nonce = *nonce;
@@ -788,12 +817,11 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
 
         // Lazy-emit salt on first write
         if this.write_aead.is_none() {
-            let salt_len = this.kind.key_len();
+            let salt_len = this.salt_len();
             let mut salt = vec![0u8; salt_len];
             rand::rng().fill(&mut salt[..]);
-            let subkey = this.kind.derive_subkey(&this.master_key, &salt);
+            this.write_aead = Some(this.session_cipher(&salt)?);
             this.write_buf.extend_from_slice(&salt);
-            this.write_aead = Some(AeadInstance::new(this.kind, &subkey));
             this.write_nonce = [0u8; MAX_NONCE_SIZE];
         }
 
