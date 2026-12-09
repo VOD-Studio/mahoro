@@ -1,6 +1,6 @@
 //! Browser ClientHello profiles for the shaped TLS client.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hpke::Serializable;
 use hpke::kem::{Kem, X25519HkdfSha256};
@@ -108,7 +108,7 @@ const PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const RECORD_SIZE_LIMIT: u16 = 28;
 const SUPPORTED_VERSIONS: u16 = 43;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrowserProfile {
     Safari16,
     Safari26,
@@ -131,8 +131,20 @@ impl BrowserProfile {
             "firefox120" => Some(Self::Firefox120),
             "firefox" => Some(Self::Firefox148),
             "android" => Some(Self::Android11),
+            "random" => Some(Self::random()),
             _ => None,
         }
+    }
+
+    fn random() -> Self {
+        static PROFILE: OnceLock<BrowserProfile> = OnceLock::new();
+        // Mihomo keeps this choice for the life of the process.
+        *PROFILE.get_or_init(|| match rand::random_range(0..12) {
+            0..=5 => Self::Chrome133,
+            6..=8 => Self::Safari26,
+            9..=10 => Self::Ios14,
+            _ => Self::Firefox148,
+        })
     }
 
     fn wire(self) -> &'static WireProfile {
@@ -558,6 +570,21 @@ mod tests {
 
     #[derive(Debug)]
     struct Zstd;
+
+    #[test]
+    fn random_fingerprint_remains_fixed_for_the_process() {
+        let expected = BrowserProfile::named("random").unwrap();
+        assert!(matches!(
+            expected,
+            BrowserProfile::Chrome133
+                | BrowserProfile::Safari26
+                | BrowserProfile::Ios14
+                | BrowserProfile::Firefox148
+        ));
+        for _ in 0..64 {
+            assert_eq!(BrowserProfile::named("random"), Some(expected));
+        }
+    }
 
     #[test]
     fn version_extension_cannot_be_omitted_in_a_tls13_offer() {

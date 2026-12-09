@@ -23,6 +23,12 @@ mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox", "safari", "ios")
 CHROME_FINGERPRINTS = ("chrome", "chrome120")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
+RANDOM_FINGERPRINTS = {
+    (0x0A0A, 0x1301, 0x1302, 0x1303, 0xC02B): "chrome",
+    (0x0A0A, 0x1302, 0x1303, 0x1301, 0xC02C): "safari",
+    (0x0A0A, 0x1301, 0x1302, 0x1303, 0xC02C): "ios",
+    (0x1301, 0x1303, 0x1302, 0xC02B, 0xC02F): "firefox",
+}
 
 
 def grease(value):
@@ -92,6 +98,8 @@ def client_hello(header, message, fingerprint, real_ech=False):
     offset = 39 + message[38]
     size = int.from_bytes(message[offset:offset + 2])
     cipher_suites = vector16(message[offset + 2:offset + 2 + size])
+    if fingerprint == "random":
+        fingerprint = RANDOM_FINGERPRINTS[cipher_suites[:5]]
     offset += 2 + size
     size = message[offset]
     compression = message[offset + 1:offset + 1 + size]
@@ -192,8 +200,14 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
         stack.enter_context(daemon(server, config(remote_mixed, listeners=[listener],
                                                   rules=["IN-USER,inside,DIRECT", "MATCH,REJECT"]),
                                    remote_ctl, remote_mixed, env=env))
-        stack.enter_context(daemon(client, config(mixed, proxies=[node], rules=["MATCH,Mirror"]),
-                                   ctl, mixed, env=env))
+        if fingerprint == "random":
+            alternate = node | {"name": "Alternate"}
+            group = {"name": "Route", "type": "select", "proxies": ["Mirror", "Alternate"]}
+            client_config = config(mixed, proxies=[node, alternate], rules=["MATCH,Route"],
+                                   **{"proxy-groups": [group]})
+        else:
+            client_config = config(mixed, proxies=[node], rules=["MATCH,Mirror"])
+        stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
         if capture.alerts is not None:
             with socket.create_connection((LOOPBACK, mixed), timeout=5) as conn:
                 conn.sendall(b"\x05\x01\x00")
@@ -212,6 +226,8 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
             conn.sendall(payload)
             assert mux["read"](conn, len(payload)) == payload
             inspect(remote_ctl, "tcp", "Mirror", "inside", tcp)
+            if fingerprint == "random":
+                fixture["select"](ctl, "Alternate")
             sock = udp["start_client"](association, seconds=5)
             udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"TLSMirror UDP")
             inspect(remote_ctl, "udp", "Mirror", "inside", target)
@@ -225,14 +241,28 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint):
         return tcp_hello
 
 
+def compare_random(original, binaries, peer, tcp, target):
+    for profile in ("tls12", "ca"):
+        expected = {
+            exercise(original, original, peer, tcp, target, profile, name): name
+            for name in RANDOM_FINGERPRINTS.values()
+        }
+        for binary in (original, *binaries):
+            actual = exercise(binary, original, peer, tcp, target, profile, "random")
+            assert actual in expected, (binary, profile, actual)
+            print(f"{binary}: random kept {expected[actual]} across proxy selections and TCP/UDP ({profile})",
+                  flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--client-fingerprint", choices=FINGERPRINTS)
+    parser.add_argument("--client-fingerprint", choices=(*FINGERPRINTS, "random"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
+    binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
         peer = str(Path(home, "peer"))
         subprocess.run(["go", "build", "-mod=readonly", "-o", peer,
@@ -240,6 +270,9 @@ def main():
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
+        if args.client_fingerprint == "random":
+            compare_random(original, binaries, peer, tcp, target)
+            return
         for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS:
             profiles = {
                 "android": ("tls12", "traffic-h1-tls12-chacha"),
@@ -253,12 +286,10 @@ def main():
                 expectation = "P-256 rejection" if profile == "p256" else "TCP and UDP"
                 expected = exercise(original, original, peer, tcp, target, profile, fingerprint)
                 print(f"{original}: {fingerprint} {expectation} passed ({profile})", flush=True)
-                for binary in (args.build, args.front_door):
-                    if binary:
-                        client = str(Path(binary).resolve())
-                        actual = exercise(client, original, peer, tcp, target, profile, fingerprint)
-                        assert actual == expected, (fingerprint, profile, actual, expected)
-                        print(f"{client}: {fingerprint} ClientHello, {expectation} passed ({profile})", flush=True)
+                for binary in binaries:
+                    actual = exercise(binary, original, peer, tcp, target, profile, fingerprint)
+                    assert actual == expected, (fingerprint, profile, actual, expected)
+                    print(f"{binary}: {fingerprint} ClientHello, {expectation} passed ({profile})", flush=True)
 
 
 if __name__ == "__main__":
