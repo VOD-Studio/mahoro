@@ -54,12 +54,32 @@ def dns_strings(*strings):
     return b"".join(bytes([len(value)]) + value for value in strings)
 
 
+def dns_service_binding():
+    params = {
+        0: struct.pack("!4H", 1, 3, 7, 65400),
+        1: dns_strings(b"h2", b"h3", b'x,\\ "\x00\xc3\xa9'),
+        2: b"",
+        3: struct.pack("!H", 8443),
+        4: socket.inet_aton("192.0.2.12") + socket.inet_aton("192.0.2.13"),
+        5: b"\x00\x02\xfe\x0d",
+        6: socket.inet_pton(socket.AF_INET6, "2001:db8::12") + socket.inet_pton(socket.AF_INET6, "2001:db8::13"),
+        7: b"/dns-query{?dns}",
+        8: b"",
+        65400: b'"\\;\x20\x00\x7f\xff',
+    }
+    return b"\x00\x01\x00" + b"".join(
+        struct.pack("!HH", key, len(value)) + value for key, value in params.items()
+    )
+
+
 class DnsTarget(socketserver.BaseRequestHandler):
-    text_samples = {
+    samples = {
         13: dns_strings(b'Virtual "CPU"', b"test\\os"),
         16: dns_strings(b"v=spf1 ", b"-all", b"", b'"\\\x00\x1f\x7f\xff\xc3\xa9'),
         35: struct.pack("!HH", 100, 10) + dns_strings(b"u", b"E2U+email", rb"!^(.*)$!mailto:\1@ex.test!") + b"\x00",
         56: dns_strings(b"zone", b"notes"),
+        64: dns_service_binding(),
+        65: dns_service_binding(),
         99: dns_strings(b"v=spf1", b"-all"),
         100: dns_strings(b"user info"),
         258: dns_strings(b"app=example", rb"env=\.test"),
@@ -70,11 +90,13 @@ class DnsTarget(socketserver.BaseRequestHandler):
         end = packet.index(b"\x00", 12) + 5
         question = packet[12:end]
         query_type = struct.unpack_from("!H", packet, end - 4)[0]
-        data = self.text_samples.get(query_type)
+        data = self.samples.get(query_type)
+        if query_type in (64, 65) and question.startswith(b"\x05alias"):
+            data = b"\x00\x00" + dns_strings(b"Target", b"xn--bcher-kva", b"test", b"")
         if data is None:
             query_type, data = 1, socket.inet_aton("192.0.2.8")
         rr = b"\xc0\x0c" + struct.pack("!HHIH", query_type, 1, 60, len(data)) + data
-        count = 1 if query_type == 16 else 0
+        count = int(query_type in (16, 64, 65))
         response = packet[:2] + struct.pack("!5H", 0x8180, 1, 1, count, count)
         server.sendto(response + question + rr * (1 + 2 * count), self.client_address)
 
@@ -358,6 +380,9 @@ rules:
         case("DNS A", "GET", "/dns/query?name=api.example.test&type=A")
         for kind in ("TXT", "HINFO", "NAPTR", "NINFO", "SPF", "UINFO", "AVC"):
             case(f"DNS {kind}", "GET", f"/dns/query?name=text.example.test&type={kind}")
+        for kind in ("SVCB", "HTTPS"):
+            case(f"DNS {kind} AliasMode", "GET", f"/dns/query?name=alias.example.test&type={kind}")
+            case(f"DNS {kind} ServiceMode", "GET", f"/dns/query?name=service.example.test&type={kind}")
         case("invalid DNS type", "GET", "/dns/query?name=api.example.test&type=a")
         case("flush fakeip", "POST", "/cache/fakeip/flush")
         case("flush DNS", "POST", "/cache/dns/flush")

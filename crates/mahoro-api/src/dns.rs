@@ -1,10 +1,15 @@
-use std::fmt::Write as _;
+use std::borrow::Cow;
+use std::fmt::{Display, Write as _};
 use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use base64::display::Base64Display;
+use base64::engine::general_purpose::STANDARD;
 use hickory_proto::op::{Message, Query as DnsQuestion};
+use hickory_proto::rr::rdata::SVCB;
+use hickory_proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::{Value, json};
 
@@ -102,6 +107,8 @@ fn record_data(data: &RData) -> String {
                 naptr.order, naptr.preference, naptr.replacement
             )
         }
+        RData::SVCB(binding) => format_service_binding(binding),
+        RData::HTTPS(binding) => format_service_binding(&binding.0),
         RData::Unknown {
             code: code @ (NINFO | SPF | UINFO | AVC),
             rdata,
@@ -131,20 +138,87 @@ fn format_text_fields<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> String 
         }
         text.push('"');
         for &byte in bytes {
-            match byte {
-                b'"' | b'\\' => {
-                    text.push('\\');
-                    text.push(char::from(byte));
+            write_dns_octet(&mut text, byte, b"\"\\");
+        }
+        text.push('"');
+    }
+    text
+}
+
+fn format_service_binding(binding: &SVCB) -> String {
+    let mut text = format!(
+        "{} {}",
+        binding.svc_priority,
+        binding.target_name.to_ascii()
+    );
+    for (key, value) in &binding.svc_params {
+        let _ = write!(text, " {}=\"", service_param_name(*key));
+        match value {
+            SvcParamValue::Mandatory(keys) => {
+                write_comma_list(&mut text, keys.0.iter().copied().map(service_param_name));
+            }
+            SvcParamValue::Alpn(protocols) => {
+                for (index, protocol) in protocols.0.iter().enumerate() {
+                    if index != 0 {
+                        text.push(',');
+                    }
+                    for byte in protocol.bytes() {
+                        // List delimiters need both list-level and DNS string escaping.
+                        match byte {
+                            b',' => text.push_str(r"\\\044"),
+                            b'\\' => text.push_str(r"\\\092"),
+                            _ => write_dns_octet(&mut text, byte, b"\"; "),
+                        }
+                    }
                 }
-                b' '..=b'~' => text.push(char::from(byte)),
-                _ => {
-                    let _ = write!(text, "\\{byte:03}");
+            }
+            SvcParamValue::NoDefaultAlpn => {}
+            SvcParamValue::Port(port) => {
+                let _ = write!(text, "{port}");
+            }
+            SvcParamValue::Ipv4Hint(addresses) => write_comma_list(&mut text, &addresses.0),
+            SvcParamValue::EchConfigList(config) => {
+                let _ = write!(text, "{}", Base64Display::new(&config.0, &STANDARD));
+            }
+            SvcParamValue::Ipv6Hint(addresses) => write_comma_list(&mut text, &addresses.0),
+            SvcParamValue::Unknown(data) => {
+                for &byte in &data.0 {
+                    write_dns_octet(&mut text, byte, b"\"; \\");
                 }
             }
         }
         text.push('"');
     }
     text
+}
+
+fn service_param_name(key: SvcParamKey) -> Cow<'static, str> {
+    match key {
+        SvcParamKey::Unknown(7) => Cow::Borrowed("dohpath"),
+        SvcParamKey::Unknown(8) => Cow::Borrowed("ohttp"),
+        SvcParamKey::Unknown(code) => Cow::Owned(format!("key{code}")),
+        _ => Cow::Owned(key.to_string()),
+    }
+}
+
+fn write_comma_list(text: &mut String, values: impl IntoIterator<Item = impl Display>) {
+    for (index, value) in values.into_iter().enumerate() {
+        if index != 0 {
+            text.push(',');
+        }
+        let _ = write!(text, "{value}");
+    }
+}
+
+fn write_dns_octet(text: &mut String, byte: u8, escaped: &[u8]) {
+    if !(b' '..=b'~').contains(&byte) {
+        let _ = write!(text, "\\{byte:03}");
+        return;
+    }
+    if escaped.contains(&byte) {
+        text.push('\\');
+    }
+    text.push(char::from(byte));
 }
 
 pub async fn flush_fakeip(State(state): State<Controller>) -> Result<StatusCode, ApiError> {
