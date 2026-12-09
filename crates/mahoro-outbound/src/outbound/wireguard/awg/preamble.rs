@@ -153,7 +153,12 @@ pub(super) struct Sender {
 
 pub(super) struct Completion {
     pub(super) peer: usize,
-    pub(super) retry_not_before: Option<Instant>,
+    pub(super) retry: Option<Retry>,
+}
+
+pub(super) struct Retry {
+    pub(super) deadline: Instant,
+    pub(super) data_eligible_at: Instant,
 }
 
 impl Sender {
@@ -195,7 +200,7 @@ impl Sender {
         self.tasks.spawn(async move {
             let mut completion = Completion {
                 peer: index,
-                retry_not_before: None,
+                retry: None,
             };
             let templates = if special {
                 &config.special
@@ -253,17 +258,21 @@ impl Sender {
                     } else {
                         Duration::ZERO
                     };
+                let data_eligible_at = now + LEGACY_REKEY_TIMEOUT;
                 let mut deadline = sent + LEGACY_REKEY_TIMEOUT + jitter;
                 // Persistent keepalive is armed when the initiation is sent.
                 // It can trigger a handshake itself once the five-second
                 // minimum since formatting the last initiation has passed.
                 if let Some(interval) = persistent_keepalive {
                     let keepalive = sent + interval;
-                    if keepalive >= now + LEGACY_REKEY_TIMEOUT {
+                    if keepalive >= data_eligible_at {
                         deadline = deadline.min(keepalive);
                     }
                 }
-                completion.retry_not_before = Some(deadline);
+                completion.retry = Some(Retry {
+                    deadline,
+                    data_eligible_at,
+                });
             }
             completion
         })

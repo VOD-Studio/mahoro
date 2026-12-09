@@ -148,7 +148,7 @@ impl Config {
                     .as_ref()
                     .map(|_| preamble::mac_key(config.public_key.as_bytes())),
                 pending_initiation: None,
-                retry_not_before: None,
+                retry: None,
             });
         }
         let [mut ipv4, mut ipv6] = transport.open(0).await?;
@@ -235,8 +235,13 @@ struct Session {
     allowed: Vec<IpNet>,
     roaming: Option<(SocketAddr, SocketAddr)>,
     initiation_mac_key: Option<[u8; 32]>,
-    pending_initiation: Option<AbortHandle>,
-    retry_not_before: Option<Instant>,
+    pending_initiation: Option<PendingInitiation>,
+    retry: Option<preamble::Retry>,
+}
+
+struct PendingInitiation {
+    task: AbortHandle,
+    queued_data: bool,
 }
 
 impl Session {
@@ -283,12 +288,13 @@ impl Worker {
             let session = &mut self.sessions[index];
             if session.pending_initiation.is_some()
                 || session
-                    .retry_not_before
-                    .is_some_and(|deadline| now < deadline)
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| now < retry.deadline)
             {
                 continue;
             }
-            session.retry_not_before = None;
+            session.retry = None;
             if let TunnResult::WriteToNetwork(packet) = session.tunnel.update_timers(buffer) {
                 let endpoint = session.endpoint(binding.endpoint(index));
                 self.send_wire(&binding, index, endpoint, packet).await;
@@ -300,13 +306,17 @@ impl Worker {
         match result {
             Ok((id, completion)) => {
                 let session = &mut self.sessions[completion.peer];
-                if session
+                if let Some(pending) = session
                     .pending_initiation
                     .as_ref()
-                    .is_some_and(|task| task.id() == id)
+                    .filter(|pending| pending.task.id() == id)
                 {
+                    // Packets queued during the template wait can demand a
+                    // new initiation once the formatting throttle has elapsed.
+                    session.retry = completion.retry.filter(|retry| {
+                        !pending.queued_data || Instant::now() < retry.data_eligible_at
+                    });
                     session.pending_initiation = None;
-                    session.retry_not_before = completion.retry_not_before;
                 }
             }
             Err(error) => {
@@ -314,7 +324,7 @@ impl Worker {
                     session
                         .pending_initiation
                         .as_ref()
-                        .is_some_and(|task| task.id() == error.id())
+                        .is_some_and(|pending| pending.task.id() == error.id())
                 }) {
                     session.pending_initiation = None;
                 }
@@ -333,8 +343,22 @@ impl Worker {
         };
         let session = &mut self.sessions[index];
         let endpoint = session.endpoint(binding.endpoint(index));
-        if let TunnResult::WriteToNetwork(packet) = session.tunnel.encapsulate(packet, buffer) {
-            self.send_wire(&binding, index, endpoint, packet).await;
+        match session.tunnel.encapsulate(packet, buffer) {
+            TunnResult::WriteToNetwork(packet) => {
+                self.send_wire(&binding, index, endpoint, packet).await;
+            }
+            TunnResult::Done => {
+                if let Some(pending) = &mut session.pending_initiation {
+                    pending.queued_data = true;
+                } else if session
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| Instant::now() >= retry.data_eligible_at)
+                {
+                    session.retry = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -357,8 +381,11 @@ impl Worker {
                 endpoint,
                 packet.to_vec(),
             );
-            if let Some(previous) = session.pending_initiation.replace(task) {
-                previous.abort();
+            if let Some(previous) = session.pending_initiation.replace(PendingInitiation {
+                task,
+                queued_data: false,
+            }) {
+                previous.task.abort();
             }
             return;
         }
@@ -396,7 +423,7 @@ impl Worker {
             }
             if matches!(received, Some(AuthenticatedPacketKind::HandshakeResponse)) {
                 session.pending_initiation = None;
-                session.retry_not_before = None;
+                session.retry = None;
             }
             match result {
                 TunnResult::WriteToNetwork(packet) if received.is_some() || matching_endpoint => {

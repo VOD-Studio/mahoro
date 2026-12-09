@@ -264,7 +264,8 @@
 - `amnezia-wg-option` 接入原生 AmneziaWG 会话。固定版 Mihomo、独立 Mahoro 和 Front Door 各对照 6 组场景，覆盖固定和范围消息类型、S1–S4、握手前随机数据报、v3 头部保护与填充、多对端最长前缀路由、SOCKS5 UDP 上游和 DNS 端点切换。v3 接受自定义握手和会话定时、随机后缀及 cookie 开关。抓包核对了握手前数据报数量和长度、握手长度及 H1 值域。[WireGuard 实机对照](app-cases/wireguard-parity.py) · [Rust AmneziaWG 后端](https://github.com/Wiresock-Foundation/wiresock-boringtun/tree/93ee37da7f4a25a6813aace9d46c287b77cfce43)
 - `i1`–`i5` 已接入旧版和 v3，旧版还支持 `j1`–`j3` 和 `itime`。固定版 Mihomo、独立 Mahoro 和 Front Door 的回环抓包核对了两次握手丢失后的 I/J/I 模板切换、计数器回绕、两种时间戳宽度、随机字段、握手前数据报顺序及 1301 字节填充。模板生成期间其他对端可继续转发。[模板实机对照](app-cases/wireguard-parity.py) · [Mihomo WireGuard 配置](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/wg.en.md)
 - AmneziaWG v3 接受以零秒为下界的定时区间。三端丢包对照核对了 `rekey-timeout: 0-1` 的短间隔重传和 `rekey-timeout: 0` 的约 5 秒默认重传，两组重传后均恢复了转发。[定时实机对照](app-cases/wireguard-parity.py)
-- 旧版 `wt` 模板的重传等待从握手发出后计算。将第一次握手延迟 6.6 秒并在回环中丢弃后，三端在 `persistent-keepalive: 60` 下均于发出约 5 秒后重传，在 `persistent-keepalive: 1` 下均于发出约 1 秒后再次握手。两组均恢复了 TCP 和 UDP 转发。Rust 按 100 毫秒轮询对端定时器。模板等待期间排入多份出站数据所触发的提前握手，以及等待跨越旧会话密钥过期的时序，仍需对照。[定时实机对照](app-cases/wireguard-parity.py)
+- 旧版 `wt` 模板的重传等待从握手发出后计算。将第一次握手延迟 6.6 秒并在回环中丢弃后，三端在 `persistent-keepalive: 60` 下均于发出约 5 秒后重传，在 `persistent-keepalive: 1` 下均于发出约 1 秒后再次握手。两组均恢复了 TCP 和 UDP 转发。Rust 按 100 毫秒轮询对端定时器。[定时实机对照](app-cases/wireguard-parity.py)
+- 关闭保活并在 `wt` 等待期间发出第二个 UDP 包时，固定版 Mihomo 在第一次握手发出后立即再次握手，独立 Mahoro 和 Front Door 分别在 51 毫秒和 47 毫秒后再次握手。抓包确认了 I/J 模板次序，三端均恢复 TCP 和 UDP。数据触发后重置连续重试预算、以及等待跨越旧会话密钥过期的时序仍需对照。[定时实机对照](app-cases/wireguard-parity.py)
 
 ## 隧道拨号重试
 

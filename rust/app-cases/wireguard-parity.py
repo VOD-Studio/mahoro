@@ -321,7 +321,8 @@ def verify_awg_templates(binary, fixture, fallback_log):
     print(f"{binary.name}: AmneziaWG templates, retries, and itime passed", flush=True)
 
 
-def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive=1, kick_keepalive=False):
+def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive=1,
+                      kick_keepalive=False, queue_data=False):
     attempts = []
     retried = threading.Event()
     prefix = options.get("s1", 0)
@@ -343,9 +344,8 @@ def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive
         node_config = body["proxies"][0]
         node_config["persistent-keepalive"] = keepalive
         destination = service["ip"]
-        if kick_keepalive:
-            # Wake the device without adding a packet to its handshake
-            # queue. The activation keepalive supplies the only demand.
+        if kick_keepalive or queue_data:
+            # Wake the device without adding a packet to its handshake queue.
             node_config["peers"] = [dict(node(first), **{
                 "allowed-ips": [service["ip"] + "/32", first["echo"][1]["ip"] + "/128"],
             })]
@@ -353,9 +353,24 @@ def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive
         with daemon(str(binary), json.dumps(body),
                     controller_port, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
+            if queue_data:
+                trigger.sendto(b"\0\0\0" + target(destination, service["udp"]) + b"warmup",
+                               (LOOPBACK, mixed))
+                for _ in range(30):
+                    _, _, snapshot = request(controller_port, "GET", "/connections")
+                    if any(entry["metadata"]["destinationIP"] == destination
+                           for entry in snapshot.get("connections") or []):
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("AmneziaWG warmup socket did not open")
+                destination = service["ip"]
             started = time.monotonic()
-            trigger.sendto(b"\0\0\0" + target(destination, service["udp"]) + b"connect",
-                           (LOOPBACK, mixed))
+            header = b"\0\0\0" + target(destination, service["udp"])
+            trigger.sendto(header + b"connect", (LOOPBACK, mixed))
+            if queue_data:
+                time.sleep(0.25)
+                trigger.sendto(header + b"queued", (LOOPBACK, mixed))
             assert retried.wait(timeout), "AmneziaWG did not retry after losing its initial handshake"
             check_tcp(mixed, service)
             check_udp(mixed, first["echo"])
@@ -380,6 +395,11 @@ def verify_awg_timers(binary, fixture, fallback_log):
         assert initial >= 6.5 and earliest <= gap < latest, (keepalive, initial, gap)
         print(f"{binary.name}: AmneziaWG 6.6s template with keepalive={keepalive}"
               f" retried {gap:.3f}s after transmission", flush=True)
+    initial, gap, packets = measure_awg_retry(binary, fixture, fallback_log, options, 17,
+                                               keepalive=0, queue_data=True)
+    assert packets[0] == bytes.fromhex("1101") and packets[2] == bytes.fromhex("2201"), packets
+    assert initial >= 6.5 and gap < 0.75, (initial, gap)
+    print(f"{binary.name}: AmneziaWG retried after {gap:.3f}s with another packet queued", flush=True)
 
 
 class EndpointForwarder(socketserver.BaseRequestHandler):
