@@ -78,6 +78,7 @@ impl Stack {
             congestion: match controller {
                 TcpCongestion::Reno => Algorithm::Reno,
                 TcpCongestion::Cubic => Algorithm::Cubic,
+                TcpCongestion::Bbr => super::bbr_v1::algorithm(),
                 TcpCongestion::Bbr3 => Algorithm::Bbr,
             },
             keepalive: Some(Keepalive {
@@ -174,6 +175,7 @@ mod tests {
         for (controller, name) in [
             (TcpCongestion::Reno, "reno"),
             (TcpCongestion::Cubic, "cubic"),
+            (TcpCongestion::Bbr, "bbr1"),
             (TcpCongestion::Bbr3, "bbr"),
         ] {
             let (to_server, server_input) = mpsc::channel(16);

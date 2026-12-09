@@ -370,15 +370,10 @@ fn tcp_congestion(config: &StructureDecoder<'_>) -> Result<Option<TcpCongestion>
     }
     let controller = string(&config, "congestion-controller")?.to_lowercase();
     let congestion = match controller.as_str() {
-        "" | "cubic" => Some(TcpCongestion::Cubic),
-        "reno" => Some(TcpCongestion::Reno),
-        "bbr3" => Some(TcpCongestion::Bbr3),
-        "bbr" if mode == "gvisor" => None,
-        "bbr" => {
-            return Err(
-                "WireGuard BBR congestion controller is not available in this build".to_owned(),
-            );
-        }
+        "" | "cubic" => TcpCongestion::Cubic,
+        "reno" => TcpCongestion::Reno,
+        "bbr" => TcpCongestion::Bbr,
+        "bbr3" => TcpCongestion::Bbr3,
         _ => {
             return Err(format!(
                 "invalid IP stack congestion controller {controller:?}; expected cubic, reno, bbr, or bbr3"
@@ -386,7 +381,7 @@ fn tcp_congestion(config: &StructureDecoder<'_>) -> Result<Option<TcpCongestion>
         }
     };
     // The reference gVisor stack uses its own TCP defaults regardless of this setting.
-    Ok(congestion.filter(|_| mode != "gvisor"))
+    Ok((mode != "gvisor").then_some(congestion))
 }
 
 fn list(config: &StructureDecoder<'_>, name: &str) -> Result<Vec<String>, String> {

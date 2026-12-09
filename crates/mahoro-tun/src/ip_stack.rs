@@ -18,6 +18,7 @@ use tokio_smoltcp::smoltcp::{
 use tokio_smoltcp::{Net, NetConfig, UdpSocket};
 use tokio_util::sync::PollSender;
 
+mod bbr_v1;
 mod paced;
 
 const QUEUE: usize = 128;
@@ -26,6 +27,7 @@ const QUEUE: usize = 128;
 pub enum TcpCongestion {
     Reno,
     Cubic,
+    Bbr,
     Bbr3,
 }
 

@@ -4,9 +4,11 @@
 import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 import json
+import os
 from pathlib import Path
 import runpy
 import select
+import shutil
 import socket
 import socketserver
 import struct
@@ -163,6 +165,7 @@ def verify_congestion(binary, fixture, fallback_log):
     with peer(fixture, "10.173.0.1", "fd73::1") as first:
         for options in ({"mode": "auto", "congestion-controller": "reno"},
                         {"mode": "MiPs", "congestion-controller": "CuBiC"},
+                        {"mode": "mips", "congestion-controller": "bbr"},
                         {"congestion-controller": "bbr3"},
                         {"mode": "gvisor", "congestion-controller": "bbr"}):
             verify(binary, first, fallback_log, ip_stack=options)
@@ -173,6 +176,20 @@ def verify_congestion(binary, fixture, fallback_log):
                                     capture_output=True, text=True, timeout=5)
             diagnostic = (result.stdout + result.stderr).replace(r'\"', '"')
             assert result.returncode != 0 and 'invalid IP stack congestion controller "unknown"' in diagnostic, diagnostic
+
+
+def verify_bbr_v1_trace(directory):
+    pinned = subprocess.check_output(
+        ["go", "-C", str(ROOT / "reference/mihomo"), "list", "-mod=readonly", "-m", "-f", "{{.Dir}}",
+         "github.com/metacubex/mipstack"], text=True).strip()
+    module = shutil.copytree(pinned, Path(directory, "mipstack"))
+    test = "wireguard-bbr-v1-trace_test.go"
+    overlay = Path(directory, "bbr-overlay.json")
+    overlay.write_text(json.dumps({"Replace": {str(module / test): str(CASES / "fixtures" / test)}}))
+    trace = ROOT / "crates/mahoro-tun/tests/fixtures/bbr-v1-trace.txt"
+    subprocess.run(["go", "-C", str(module), "test", "-mod=readonly", "-overlay", str(overlay),
+                    "-run", "^TestMahoroWireGuardBbrV1Trace$", "-count=2", "-v", "."],
+                   env=dict(os.environ, MAHORO_BBR_V1_TRACE=str(trace)), check=True)
 
 
 class EndpointForwarder(socketserver.BaseRequestHandler):
@@ -451,6 +468,8 @@ def main():
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
+        if not args.only_dns:
+            verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
             if args.only_congestion:
                 verify_congestion(binary, fixture, fallback_log)
