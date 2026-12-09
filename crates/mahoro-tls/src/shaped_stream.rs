@@ -34,7 +34,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> ShapedStream<IO> {
         .await;
         match result {
             Ok(()) => Ok(stream),
-            Err(error) => Err((error, stream.carrier)),
+            Err(error) => {
+                // complete_io attempts a single write on failure. A preceding
+                // record or a short write can leave the fatal alert queued.
+                let _ = poll_fn(|cx| stream.flush_tls(cx)).await;
+                Err((error, stream.carrier))
+            }
         }
     }
 
@@ -155,5 +160,85 @@ fn synchronous<T>(poll: Poll<io::Result<T>>) -> io::Result<T> {
     match poll {
         Poll::Ready(result) => result,
         Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    use super::*;
+    use crate::ca::build_server_config;
+    use crate::client::TlsClientOptions;
+    use crate::client_hello::shaped_client_config;
+
+    #[tokio::test]
+    async fn sends_the_fatal_alert_after_queued_compatibility_ccs() {
+        let authority = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let config = build_server_config(
+            authority.cert.pem().as_bytes(),
+            authority.signing_key.serialize_pem().as_bytes(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(config).unwrap();
+        let options = TlsClientOptions {
+            fingerprint: Some("00".repeat(32)),
+            ..Default::default()
+        };
+        let config = shaped_client_config(
+            &options,
+            Arc::new(rustls_shaped::crypto::ring::default_provider()),
+            &[&rustls_shaped::version::TLS13],
+        )
+        .unwrap();
+        let client =
+            ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+        let (client_io, mut server_io) = duplex(64 * 1024);
+
+        let client = async {
+            let Err((error, mut io)) = ShapedStream::connect(client_io, client).await else {
+                panic!("the wrong certificate pin was accepted");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("certificate fingerprints do not match")
+            );
+            io.shutdown().await.unwrap();
+        };
+        let server = async {
+            let mut header = [0; 5];
+            server_io.read_exact(&mut header).await.unwrap();
+            let mut hello = header.to_vec();
+            hello.resize(
+                5 + usize::from(u16::from_be_bytes([header[3], header[4]])),
+                0,
+            );
+            server_io.read_exact(&mut hello[5..]).await.unwrap();
+            server.read_tls(&mut hello.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+
+            // Coalesce ServerHello and CertificateVerify so the CCS and fatal
+            // alert are both queued before the client's next write.
+            let mut flight = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut flight).unwrap();
+            }
+            server_io.write_all(&flight).await.unwrap();
+            let mut records = Vec::new();
+            server_io.read_to_end(&mut records).await.unwrap();
+            let mut records = records.as_slice();
+            while !records.is_empty() {
+                server.read_tls(&mut records).unwrap();
+            }
+            assert_eq!(
+                server.process_new_packets().unwrap_err(),
+                rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            );
+        };
+        tokio::join!(client, server);
     }
 }
