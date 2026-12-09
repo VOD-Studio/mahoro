@@ -23,6 +23,7 @@ use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
+use mahoro_tls::jls::JlsClient;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
@@ -146,6 +147,7 @@ enum TlsLayer {
     Standard,
     ShadowTls(ShadowTlsClient),
     Restls(RestlsClient),
+    Jls(JlsClient),
 }
 
 impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
@@ -272,6 +274,13 @@ async fn dial_server_transport(
     let peer = tcp.as_ref().remote_ip();
 
     let stream: BoxedStream = if let Some(tls) = tls {
+        if let TlsLayer::Jls(jls) = tls.layer {
+            let stream = jls.connect(tcp).await?;
+            if require_h2_alpn && stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
+            }
+            return Ok((Box::new(stream), peer));
+        }
         if let TlsLayer::Restls(restls) = tls.layer {
             let stream = restls.connect(tcp, tls.options, server).await?;
             return Ok((Box::new(stream), peer));
@@ -332,6 +341,14 @@ async fn dial_server_transport(
     Ok((stream, peer))
 }
 
+fn stream_alpn(network: &StreamNetwork, wrapped_tls: bool) -> Option<&'static str> {
+    match network {
+        StreamNetwork::Http2(_) | StreamNetwork::Grpc { .. } => Some("h2"),
+        StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_) if wrapped_tls => Some("http/1.1"),
+        _ => None,
+    }
+}
+
 /// Dials the configured peer over TCP and applies its TLS and stream transport.
 async fn dial_server_stream(
     server: &str,
@@ -340,15 +357,10 @@ async fn dial_server_stream(
     network: &StreamNetwork,
     ctx: &DialContext,
 ) -> io::Result<BoxedStream> {
-    let alpn = match network {
-        StreamNetwork::Http2(_) | StreamNetwork::Grpc { .. } => Some("h2"),
-        StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_)
-            if tls.is_some_and(|tls| !matches!(tls.layer, TlsLayer::Standard)) =>
-        {
-            Some("http/1.1")
-        }
-        _ => None,
-    };
+    let alpn = stream_alpn(
+        network,
+        tls.is_some_and(|tls| !matches!(tls.layer, TlsLayer::Standard)),
+    );
     let override_options = tls.zip(alpn).map(|(tls, protocol)| {
         let mut options = tls.options.clone();
         options.alpn = vec![protocol.to_owned()];
@@ -2171,6 +2183,44 @@ fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, S
     RestlsClient::new(&password, &script, &hint, false).map(Some)
 }
 
+fn parse_trojan_jls(
+    fields: &StructureDecoder<'_>,
+    server: &str,
+    network: &StreamNetwork,
+) -> Result<Option<JlsClient>, String> {
+    let options = match fields.get("jls-opts") {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
+        Some(_) => return Err("'jls-opts' is not a map".to_owned()),
+    };
+    let text = |key| {
+        options
+            .get_string_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    };
+    let (username, password) = (text("username")?, text("password")?);
+    if username.is_empty() && password.is_empty() {
+        return Ok(None);
+    }
+    if configured_browser_fingerprint(fields)? {
+        return Err("requested JLS client fingerprint is unavailable".to_owned());
+    }
+    reject_conflicting_tls_options(fields, "jls-opts", &[("reality-opts", &["public-key"])])?;
+    let sni = fields
+        .get_string_opt("sni")
+        .map_err(|error| error.to_string())?
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| server.to_owned());
+    let configured_alpn = fields
+        .get_string_slice_opt("alpn")
+        .map_err(|error| error.to_string())?;
+    let alpn = stream_alpn(network, true)
+        .map(|protocol| vec![protocol.to_owned()])
+        .or(configured_alpn);
+    JlsClient::new(sni, &username, &password, alpn).map(Some)
+}
+
 fn validate_restls_fingerprint(fields: &StructureDecoder<'_>) -> Result<(), String> {
     let fingerprint = fields
         .get_string_opt("client-fingerprint")
@@ -2749,6 +2799,9 @@ pub fn parse_proxy_at(
                     .get_string_opt("name-cert-verify")
                     .map_err(|error| error.to_string())?
                     .filter(|name| !name.is_empty());
+            } else if let Some(jls) = parse_trojan_jls(&fields, &adapter.server, &adapter.network)?
+            {
+                adapter.tls_layer = TlsLayer::Jls(jls);
             }
             if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {
                 adapter.ss_cipher = Some(trojan::TrojanCipher::new(&ss.method, &ss.password)?);

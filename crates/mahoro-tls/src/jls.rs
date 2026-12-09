@@ -19,6 +19,14 @@ pub struct JlsClient {
     server_name: ServerName<'static>,
 }
 
+impl std::fmt::Debug for JlsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JlsClient")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl JlsClient {
     pub fn new(
         server_name: String,

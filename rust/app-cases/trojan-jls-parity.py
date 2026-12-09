@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named Trojan listeners over JLS with pinned mihomo."""
+"""Compare Trojan outbounds and named listeners over JLS with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -31,7 +31,7 @@ OUTER = {"username": "outside", "password": "loopback-jls-password"}
 CARRIERS = (("TCP", "tcp"), ("WebSocket", "ws"), ("HTTPUpgrade", "httpupgrade"), ("gRPC", "grpc"))
 
 
-def verify(client, server, cover, tcp_port, udp_port):
+def verify(client, server, cover, tcp_port, udp_port, *, reference_client):
     ctl, mixed, client_ctl, client_mixed, conflict, no_users, *ports = free_ports(6 + len(CARRIERS))
     base = {"type": "trojan", "listen": LOOPBACK,
             "users": [{"username": "inside", "password": INNER}]}
@@ -53,8 +53,9 @@ def verify(client, server, cover, tcp_port, udp_port):
             listener["grpc-service-name"] = "Bridge"
             proxy["network"] = "grpc"
             proxy["grpc-opts"] = {"grpc-service-name": "Bridge"}
-            # The pinned Gun transport reads ALPN from uTLS, whose state type it supports.
-            proxy["client-fingerprint"] = "chrome120"
+            if reference_client:
+                # The pinned Gun transport reads ALPN from uTLS, whose state type it supports.
+                proxy["client-fingerprint"] = "chrome120"
         listeners.append(listener)
         proxies.append(proxy)
     listeners.extend([
@@ -148,9 +149,15 @@ def main():
         cover.context.set_servername_callback(lambda *_: cover.client_hello.set())
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["restls"]["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        verify(original, original, cover, tcp, datagram, reference_client=True)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), cover, tcp, datagram)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, cover, tcp, datagram, reference_client=True)
+                verify(binary, original, cover, tcp, datagram, reference_client=False)
+        if args.build:
+            build = str(Path(args.build).resolve())
+            verify(build, build, cover, tcp, datagram, reference_client=False)
 
 
 if __name__ == "__main__":
