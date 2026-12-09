@@ -86,6 +86,7 @@ fn connection(
     provider_config
         .cipher_suites
         .extend_from_slice(crate::tls12_cbc::SUITES);
+    crate::ecdsa_sha512::configure(provider_config);
     if let Some(hybrid) = wire.hybrid_key_exchange {
         provider_config.kx_groups.push(hybrid);
     }

@@ -78,6 +78,8 @@
 
 - TLSMirror 指纹出站支持 TLS 1.2 ECDHE AES-128-CBC 和 AES-256-CBC 的 HMAC-SHA1 套件，以及 AES-128-CBC 的 HMAC-SHA256 套件，均兼容 ECDSA 与 RSA 服务端证书。iOS 14 和 360 7.5 分别在六种强制套件上通过固定版 Mihomo、独立 Mahoro 和 Front Door 的实机对照，共 **36/36**。对照核对 ClientHello、内嵌 HTTP/1.1 就绪和 TCP、UDP 转发，Front Door 回退日志为空。两种 MAC 均与独立 HMAC 实现逐一核对填充边界，并测试 256 字节填充和统一的解密失败结果。固定版 uTLS 默认禁用的 ECDHE CBC/HMAC-SHA384 套件仍按指纹通告。TLS 1.0、TLS 1.1 和静态 RSA 密钥交换仍待迁移。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 5246](https://datatracker.ietf.org/doc/html/rfc5246) · [RFC 5289](https://www.rfc-editor.org/rfc/rfc5289.html)
 
+- TLSMirror 指纹出站可以验证 ECDSA/SHA-512 握手签名。TLS 1.2 下根据证书公钥选择 P-256、P-384 或 P-521 验证算法。Go 实机对照在三种证书上强制服务端选用该签名，覆盖 Firefox 120 的握手和 TCP、UDP 转发。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 8422](https://www.rfc-editor.org/rfc/rfc8422.html)
+
 - TLSMirror 在通告 `secp521r1` 的指纹上可实际协商 P-521。iOS 14 对照使用强制 P-521 的 Go 服务端，覆盖 TLS 1.2 CBC 和 TLS 1.3 握手重试，以及独立 Mahoro 与 Front Door 的 TCP、UDP 转发。单元测试确认非压缩点的编码、66 字节共享密钥，以及对无效对端点的拒绝。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 8422](https://www.rfc-editor.org/rfc/rfc8422)
 - VMess 出站支持 `tlsmirror-opts`。独立二进制和 Front Door 各通过 **30/30** 项对照，涵盖 TCP、WebSocket、HTTPUpgrade、gRPC、mKCP、Mekya 和经 SOCKS5 拨号代理的 TCP 与 UDP 转发，以及证书指纹、证书名称覆盖和无效主密钥。Front Door 回退日志为空。[出站实机对照](app-cases/vmess-tlsmirror-outbound-parity.py)
 - 命名 VMess 入站支持 `tlsmirror-config`。Go 到独立 Rust、Go 到 Front Door、Rust 到 Rust 均通过七种配置的 TCP 与 UDP 实机对照。普通 TLS 1.2 和 1.3 通过 `dest` 转发，目标由规则或显式 SOCKS5 `proxy` 选择。重载主密钥会关闭就绪会话及普通 TLS 转发，同端口随后接受新密钥。与 ShadowTLS 同时启用时拒绝绑定。

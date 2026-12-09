@@ -184,10 +184,18 @@ func traffic(role byte) []byte {
 
 func serveCover(profile string) error {
 	cbcSuite, rsaCertificate := cbcCoverSuite(profile)
+	sha512Curves := map[string]elliptic.Curve{
+		"tls12-ecdsa-sha512-p256": elliptic.P256(),
+		"tls12-ecdsa-sha512-p384": elliptic.P384(),
+		"tls12-ecdsa-sha512-p521": elliptic.P521(),
+	}
+	sha512Curve := sha512Curves[profile]
 	var key crypto.Signer
 	var err error
 	if rsaCertificate {
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
+	} else if sha512Curve != nil {
+		key, err = ecdsa.GenerateKey(sha512Curve, rand.Reader)
 	} else {
 		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	}
@@ -237,6 +245,11 @@ func serveCover(profile string) error {
 		Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: key}},
 		MinVersion:   tls.VersionTLS13,
 		MaxVersion:   tls.VersionTLS13,
+	}
+	if sha512Curve != nil {
+		config.MinVersion, config.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+		config.Certificates[0].SupportedSignatureAlgorithms = []tls.SignatureScheme{tls.ECDSAWithP521AndSHA512}
 	}
 	if profile == "tls12" || profile == "traffic-h1-tls12" || profile == "traffic-h1-tls12-chacha" {
 		config.MinVersion = tls.VersionTLS12

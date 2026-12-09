@@ -195,7 +195,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         ctl, mixed, remote_ctl, remote_mixed, port = free_ports(5)
         options = {"primary-key": fixture["KEY"], "transport-layer-padding": {"enabled": True},
                    "sequence-watermarking-enabled": True}
-        if profile == "tls12":
+        if profile == "tls12" or profile.startswith("tls12-ecdsa-sha512-"):
             options["explicit-nonce-ciphersuites"] = [49195]
         node = fixture["node"]("Mirror", port) | {
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
@@ -325,7 +325,10 @@ def main():
                 "360": ("tls12-cbc-ecdsa128-p256", "tls12-cbc-ecdsa128-p384", "tls12-cbc-ecdsa128-p521"),
                 "chrome_psk_shuffle": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
                 "chrome_pq": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
-                "firefox120": ("tls12", "ca", "p256"),
+                "firefox120": (
+                    "tls12", "ca", "p256",
+                    "tls12-ecdsa-sha512-p256", "tls12-ecdsa-sha512-p384", "tls12-ecdsa-sha512-p521",
+                ),
             }.get(fingerprint, ("tls12", "ca"))
             if args.tls12_cbc:
                 profiles = CBC_COVERS

@@ -4,6 +4,7 @@
 pub mod ca;
 pub mod client;
 mod client_hello;
+mod ecdsa_sha512;
 pub mod fingerprint;
 mod kem;
 mod p521_kx;
