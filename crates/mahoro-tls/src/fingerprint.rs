@@ -115,6 +115,7 @@ enum BrowserProfile {
     Ios14,
     Chrome120,
     Chrome133,
+    Edge85,
     Firefox120,
     Firefox148,
     Android11,
@@ -128,6 +129,7 @@ impl BrowserProfile {
             "ios" => Some(Self::Ios14),
             "chrome120" => Some(Self::Chrome120),
             "chrome" => Some(Self::Chrome133),
+            "edge" => Some(Self::Edge85),
             "firefox120" => Some(Self::Firefox120),
             "firefox" => Some(Self::Firefox148),
             "android" => Some(Self::Android11),
@@ -154,6 +156,7 @@ impl BrowserProfile {
             Self::Ios14 => &IOS14,
             Self::Chrome120 => &CHROME120,
             Self::Chrome133 => &CHROME133,
+            Self::Edge85 => &EDGE85,
             Self::Firefox120 => &FIREFOX120,
             Self::Firefox148 => &FIREFOX148,
             Self::Android11 => &ANDROID11,
@@ -235,6 +238,12 @@ const CHROME133: WireProfile = WireProfile {
         0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS_NEW, ECH,
     ],
     hybrid_key_exchange: Some(crate::kem::X25519_MLKEM768),
+    ..CHROME120
+};
+
+const EDGE85: WireProfile = WireProfile {
+    versions: &[0x0304, 0x0303, 0x0302, 0x0301],
+    extension_order: &[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27],
     ..CHROME120
 };
 
@@ -333,6 +342,11 @@ impl ClientHelloCustomizer for Fingerprint {
             BrowserProfile::Safari16 | BrowserProfile::Safari26 | BrowserProfile::Ios14 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
             }
+            BrowserProfile::Edge85 => {
+                forced = forced
+                    .with_session_ticket_request()
+                    .with_signed_certificate_timestamp_empty();
+            }
             BrowserProfile::Chrome120 | BrowserProfile::Chrome133 => {
                 forced = forced
                     .with_session_ticket_request()
@@ -430,6 +444,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 | BrowserProfile::Ios14
                 | BrowserProfile::Chrome120
                 | BrowserProfile::Chrome133
+                | BrowserProfile::Edge85
         ) {
             let mut random = [0; 5];
             getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
@@ -443,7 +458,10 @@ impl ClientHelloCustomizer for Fingerprint {
                 .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
             if matches!(
                 self.profile,
-                BrowserProfile::Safari16 | BrowserProfile::Ios14 | BrowserProfile::Chrome120
+                BrowserProfile::Safari16
+                    | BrowserProfile::Ios14
+                    | BrowserProfile::Chrome120
+                    | BrowserProfile::Edge85
             ) {
                 order.push(PADDING);
                 plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
@@ -645,10 +663,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chrome120_decodes_brotli_certificate_after_retry() {
+    async fn brotli_profiles_decode_certificates_after_retry() {
         // The initial ClientHello has X25519 only, so this exercises a retry.
-        handshake_with_compressed_certificate("chrome120", NamedGroup::secp256r1, &Brotli).await;
-        assert!(BROTLI_USED.load(Ordering::Relaxed));
+        for fingerprint in ["chrome120", "edge"] {
+            BROTLI_USED.store(false, Ordering::Relaxed);
+            handshake_with_compressed_certificate(fingerprint, NamedGroup::secp256r1, &Brotli)
+                .await;
+            assert!(BROTLI_USED.load(Ordering::Relaxed), "{fingerprint}");
+        }
     }
 
     #[tokio::test]
@@ -659,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn fingerprints_without_an_ech_extension_reject_before_emitting_a_client_hello() {
-        for profile in ["safari", "ios"] {
+        for profile in ["safari", "ios", "edge"] {
             let options = TlsClientOptions {
                 client_fingerprint: Some(profile.to_owned()),
                 ech: Some(EchSource::Config(Vec::new())),
