@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_dns::resolver::DnsResolver;
-use mahoro_outbound::adapter::{DirectIpPreference, resolve_direct_udp_target, resolve_udp_target};
+use mahoro_outbound::adapter::{
+    DatagramSocket, DirectIpPreference, resolve_direct_udp_target, resolve_udp_target,
+};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -61,6 +63,7 @@ impl Tunnel {
     async fn resolve_udp_packet(
         resolver: &DnsResolver,
         target: &SocksAddr,
+        socket: &dyn DatagramSocket,
         direct_ip_preference: Option<DirectIpPreference>,
     ) -> io::Result<SocketAddr> {
         let metadata = match target {
@@ -84,6 +87,9 @@ impl Tunnel {
                 metadata
             }
         };
+        if let Some(resolved) = socket.resolve_target(&metadata) {
+            return resolved.await;
+        }
         if let Some(preference) = direct_ip_preference {
             resolve_direct_udp_target(resolver.direct().unwrap_or(resolver), &metadata, preference)
                 .await
@@ -162,6 +168,7 @@ impl Tunnel {
                     None => Self::resolve_udp_packet(
                         &packet.resolver,
                         &packet.target,
+                        socket.as_ref(),
                         direct_ip_preference,
                     )
                     .await

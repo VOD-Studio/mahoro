@@ -4,20 +4,30 @@ package main
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/netip"
 	"os"
 	"sync"
+	"time"
 
 	stack "github.com/metacubex/sing-wireguard"
 	"github.com/metacubex/wireguard-go/conn"
 	"github.com/metacubex/wireguard-go/device"
+	"github.com/miekg/dns"
 )
 
 type loopbackBind struct {
@@ -133,6 +143,134 @@ func check(err error) {
 	}
 }
 
+func dnsReply(query []byte, v4, v6 netip.Addr, network string) []byte {
+	var req dns.Msg
+	if req.Unpack(query) != nil || len(req.Question) != 1 {
+		return nil
+	}
+	question := req.Question[0]
+	var reply dns.Msg
+	reply.SetReply(&req)
+	fmt.Fprintf(os.Stderr, "dns %s %s %d\n", network, question.Name, question.Qtype)
+	header := dns.RR_Header{Name: question.Name, Rrtype: question.Qtype, Class: dns.ClassINET, Ttl: 60}
+	switch question.Name {
+	case "truncated.wg.test.":
+		if network == "udp" {
+			reply.Truncated = true
+		} else if question.Qtype == dns.TypeA {
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}
+		}
+	case "ipv4.wg.test.":
+		if question.Qtype == dns.TypeA {
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}
+		}
+	case "ipv6.wg.test.":
+		if question.Qtype == dns.TypeAAAA {
+			reply.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: v6.AsSlice()}}
+		}
+	default:
+		reply.Rcode = dns.RcodeNameError
+	}
+	wire, err := reply.Pack()
+	if err != nil {
+		return nil
+	}
+	return wire
+}
+
+func serveDnsStream(stream net.Conn, v4, v6 netip.Addr, network string) {
+	defer stream.Close()
+	var header [2]byte
+	for {
+		if _, err := io.ReadFull(stream, header[:]); err != nil {
+			return
+		}
+		query := make([]byte, binary.BigEndian.Uint16(header[:]))
+		if _, err := io.ReadFull(stream, query); err != nil {
+			return
+		}
+		reply := dnsReply(query, v4, v6, network)
+		if reply == nil {
+			return
+		}
+		binary.BigEndian.PutUint16(header[:], uint16(len(reply)))
+		if _, err := stream.Write(append(header[:], reply...)); err != nil {
+			return
+		}
+	}
+}
+
+func serveDnsListener(listener net.Listener, v4, v6 netip.Addr, network string) {
+	go func() {
+		for {
+			stream, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serveDnsStream(stream, v4, v6, network)
+		}
+	}()
+}
+
+func serveDns(stack *stack.StackDevice, v4, v6 netip.Addr) uint16 {
+	ctx := context.Background()
+	tcp, err := stack.ListenTCP(ctx, "tcp4", netip.AddrPortFrom(v4, 0))
+	check(err)
+	port := uint16(tcp.Addr().(*net.TCPAddr).Port)
+	udp, err := stack.ListenUDP(ctx, "udp4", netip.AddrPortFrom(v4, port))
+	check(err)
+	serveDnsListener(tcp, v4, v6, "tcp")
+	go func() {
+		buffer := make([]byte, 65535)
+		for {
+			n, remote, err := udp.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			if reply := dnsReply(buffer[:n], v4, v6, "udp"); reply != nil {
+				_, _ = udp.WriteTo(reply, remote)
+			}
+		}
+	}()
+	return port
+}
+
+func serveDot(stack *stack.StackDevice, v4, v6 netip.Addr) (uint16, string) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(err)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(err)
+	now := time.Now()
+	ca := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "WireGuard DNS fixture CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caWire, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	check(err)
+	certificate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		DNSNames:     []string{"resolver.wg.test"},
+		NotBefore:    ca.NotBefore,
+		NotAfter:     ca.NotAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	wire, err := x509.CreateCertificate(rand.Reader, certificate, ca, &key.PublicKey, caKey)
+	check(err)
+	tcp, err := stack.ListenTCP(context.Background(), "tcp4", netip.AddrPortFrom(v4, 0))
+	check(err)
+	listener := tls.NewListener(tcp, &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{wire}, PrivateKey: key}},
+	})
+	serveDnsListener(listener, v4, v6, "tls")
+	return uint16(tcp.Addr().(*net.TCPAddr).Port), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caWire}))
+}
+
 func main() {
 	if len(os.Args) < 3 || len(os.Args) > 4 {
 		log.Fatal("expected local IPv4 and IPv6 addresses and an optional client public key")
@@ -164,11 +302,14 @@ func main() {
 	bind.RLock()
 	port := bind.socket.LocalAddr().(*net.UDPAddr).AddrPort().Port()
 	bind.RUnlock()
+	dotPort, certificate := serveDot(stack, v4, v6)
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"port": port, "public": base64.StdEncoding.EncodeToString(serverKey.PublicKey().Bytes()),
 		"client-public": base64.StdEncoding.EncodeToString(clientPublic),
 		"private":       base64.StdEncoding.EncodeToString(clientKey.Bytes()), "psk": base64.StdEncoding.EncodeToString(psk[:]),
 		"echo": []echoPorts{echo(stack, v4), echo(stack, v6)},
+		"dns":  serveDns(stack, v4, v6),
+		"dot":  dotPort, "certificate": certificate,
 	}))
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }

@@ -1,5 +1,6 @@
 //! Userspace WireGuard outbound, with the normal Mahoro routing and socket options.
 
+mod dns;
 mod socket;
 
 use std::io;
@@ -17,6 +18,7 @@ use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnet::IpNet;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_dns::resolver::{IpFamily, NameServer};
 use mahoro_net::dialer::DialOptions;
 use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -39,6 +41,7 @@ pub(super) struct WireGuard {
     mtu: u16,
     udp: bool,
     preference: DirectIpPreference,
+    nameservers: Vec<NameServer>,
     refresh_interval: Option<Duration>,
     interface: Option<String>,
     routing_mark: Option<u32>,
@@ -62,9 +65,14 @@ impl WireGuard {
         {
             return Err("AmneziaWG is not available in this build".to_owned());
         }
-        if flag(config, "remote-dns-resolve")? && !list(config, "dns")?.is_empty() {
-            return Err("WireGuard remote DNS is not available in this build".to_owned());
-        }
+        let nameservers = if flag(config, "remote-dns-resolve")? {
+            list(config, "dns")?
+                .iter()
+                .map(|server| NameServer::parse(server).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let refresh_interval = number(config, "refresh-server-ip-interval")?;
         let refresh_interval =
             (refresh_interval != 0).then(|| Duration::from_secs(refresh_interval.max(0) as u64));
@@ -143,6 +151,7 @@ impl WireGuard {
             keepalive: (keepalive != 0).then_some(keepalive),
             udp: flag(config, "udp")?,
             preference: DirectIpPreference::from_config(&string(config, "ip-version")?),
+            nameservers,
             refresh_interval,
             interface: (!interface.is_empty()).then_some(interface),
             routing_mark: (routing_mark != 0).then_some(routing_mark),
@@ -271,20 +280,53 @@ impl WireGuard {
             .build()
             .await
             .map_err(io::Error::other)?;
-        Ok(Arc::new(Runtime {
+        let ipv6 = self
+            .local_addresses
+            .iter()
+            .any(|addr| addr.addr().to_canonical().is_ipv6());
+        Ok(Arc::new_cyclic(|runtime| Runtime {
             device,
             stack,
             transport,
             endpoints_updated_at: Arc::new(Mutex::new(Instant::now())),
+            dns: (!self.nameservers.is_empty()).then(|| {
+                dns::RemoteDns::new(
+                    &context.resolver,
+                    self.nameservers.clone(),
+                    runtime.clone(),
+                    self.udp,
+                    ipv6,
+                    self.preference,
+                )
+            }),
         }))
     }
 
-    async fn destination(
+    async fn connect_tcp(
         &self,
+        runtime: &Arc<Runtime>,
         metadata: &Metadata,
         context: &DialContext,
-    ) -> io::Result<SocketAddr> {
-        resolve_direct_udp_target(&context.resolver, metadata, self.preference).await
+    ) -> io::Result<(TcpStream, SocketAddr)> {
+        if let Some(dns) = &runtime.dns
+            && !metadata.host.is_empty()
+        {
+            let addresses = dns.tcp_addresses(metadata).await?;
+            let preference = self
+                .preference
+                .preferred()
+                .map(|family| family == IpFamily::V6);
+            return context
+                .dialer
+                .dial_tcp_with(&addresses, preference, |address| {
+                    let runtime = runtime.clone();
+                    async move { Ok((runtime.stack.connect_tcp(address).await?, address)) }
+                })
+                .await;
+        }
+        let address =
+            resolve_direct_udp_target(&context.resolver, metadata, self.preference).await?;
+        Ok((runtime.stack.connect_tcp(address).await?, address))
     }
 }
 
@@ -424,8 +466,7 @@ impl ProxyAdapter for WireGuard {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let runtime = self.ready(context).await?;
-            let target = self.destination(metadata, context).await?;
-            let io = runtime.stack.connect_tcp(target).await?;
+            let (io, target) = self.connect_tcp(&runtime, metadata, context).await?;
             Ok(crate::adapter::with_remote_ip(
                 Box::new(WireGuardStream {
                     io,
@@ -443,13 +484,15 @@ impl ProxyAdapter for WireGuard {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             let runtime = self.ready(context).await?;
-            let destination = self.destination(metadata, context).await?;
+            let destination = match &runtime.dns {
+                Some(dns) => dns.udp_target(metadata).await?,
+                None => {
+                    resolve_direct_udp_target(&context.resolver, metadata, self.preference).await?
+                }
+            };
             let socket = runtime.stack.bind_udp().await?;
             Ok(TrackedDatagram {
-                socket: Box::new(WireGuardDatagram {
-                    socket,
-                    _runtime: runtime,
-                }),
+                socket: Box::new(WireGuardDatagram { socket, runtime }),
                 destination,
                 direct_ip_preference: None,
                 chain: vec![self.name.clone()],
@@ -476,6 +519,7 @@ struct Runtime {
     stack: IpStack,
     transport: Transport,
     endpoints_updated_at: Arc<Mutex<Instant>>,
+    dns: Option<dns::RemoteDns>,
 }
 
 struct IpWrite(IpInput);
@@ -549,10 +593,20 @@ impl AsyncWrite for WireGuardStream {
 
 struct WireGuardDatagram {
     socket: IpDatagram,
-    _runtime: Arc<Runtime>,
+    runtime: Arc<Runtime>,
 }
 
 impl DatagramSocket for WireGuardDatagram {
+    fn resolve_target<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+    ) -> Option<BoxFuture<'a, io::Result<SocketAddr>>> {
+        let dns = self.runtime.dns.as_ref()?;
+        Some(Box::pin(
+            async move { dns.udp_target(&metadata.pure()).await },
+        ))
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],

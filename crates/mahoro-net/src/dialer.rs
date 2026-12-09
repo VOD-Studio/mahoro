@@ -4,6 +4,7 @@
 //! Applies TCP keepalive, Fast Open, `SO_REUSEADDR`, Linux `SO_MARK` / `SO_BINDTODEVICE`,
 //! and concurrent happy-eyeballs dialing (`tcp-concurrent`).
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -121,6 +122,23 @@ impl Dialer {
         opts: Option<&DialOptions>,
     ) -> io::Result<TcpConnection> {
         let opts = opts.unwrap_or(&self.default_options);
+        self.dial_tcp_addresses(addrs, &|addr| {
+            let options = opts.clone();
+            async move { dial_tcp_addr(addr, &options).await }
+        })
+        .await
+    }
+
+    async fn dial_tcp_addresses<T, F, Fut>(
+        &self,
+        addrs: &[SocketAddr],
+        connect: &F,
+    ) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(SocketAddr) -> Fut,
+        Fut: Future<Output = io::Result<T>> + Send + 'static,
+    {
         if addrs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -128,13 +146,13 @@ impl Dialer {
             ));
         }
         if addrs.len() == 1 {
-            return dial_tcp_addr(addrs[0], opts).await;
+            return connect(addrs[0]).await;
         }
 
         if !self.tcp_concurrent {
             let mut error = io::Error::new(io::ErrorKind::NotConnected, "all dial attempts failed");
             for &addr in addrs {
-                match dial_tcp_addr(addr, opts).await {
+                match connect(addr).await {
                     Ok(stream) => return Ok(stream),
                     Err(err) => error = err,
                 }
@@ -142,10 +160,9 @@ impl Dialer {
             return Err(error);
         }
 
-        let mut set: JoinSet<io::Result<TcpConnection>> = JoinSet::new();
+        let mut set = JoinSet::new();
         for &addr in addrs {
-            let owned_opts = opts.clone();
-            set.spawn(async move { dial_tcp_addr(addr, &owned_opts).await });
+            set.spawn(connect(addr));
         }
 
         let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "all dial attempts failed");
@@ -171,27 +188,12 @@ impl Dialer {
         addrs: &[SocketAddr],
         opts: Option<&DialOptions>,
     ) -> io::Result<TcpConnection> {
-        if self.tcp_concurrent {
-            return self.dial_tcp_concurrent(addrs, opts).await;
-        }
-        let (ipv4, ipv6): (Vec<_>, Vec<_>) = addrs.iter().copied().partition(SocketAddr::is_ipv4);
-        if ipv4.is_empty() || ipv6.is_empty() {
-            return self.dial_tcp_concurrent(addrs, opts).await;
-        }
-
-        let ipv4 = self.dial_tcp_concurrent(&ipv4, opts);
-        let ipv6 = self.dial_tcp_concurrent(&ipv6, opts);
-        tokio::pin!(ipv4, ipv6);
-        tokio::select! {
-            result = &mut ipv4 => match result {
-                Ok(stream) => Ok(stream),
-                Err(_) => ipv6.await,
-            },
-            result = &mut ipv6 => match result {
-                Ok(stream) => Ok(stream),
-                Err(_) => ipv4.await,
-            },
-        }
+        let opts = opts.unwrap_or(&self.default_options);
+        self.dial_tcp_with(addrs, None, |addr| {
+            let options = opts.clone();
+            async move { dial_tcp_addr(addr, &options).await }
+        })
+        .await
     }
 
     /// Races both families while allowing the preferred family to win before fallback.
@@ -201,17 +203,52 @@ impl Dialer {
         prefer_v6: bool,
         opts: Option<&DialOptions>,
     ) -> io::Result<TcpConnection> {
+        let opts = opts.unwrap_or(&self.default_options);
+        self.dial_tcp_with(addrs, Some(prefer_v6), |addr| {
+            let options = opts.clone();
+            async move { dial_tcp_addr(addr, &options).await }
+        })
+        .await
+    }
+
+    /// Applies the configured TCP race policy to a caller-provided socket connector.
+    pub async fn dial_tcp_with<T, F, Fut>(
+        &self,
+        addrs: &[SocketAddr],
+        prefer_v6: Option<bool>,
+        connect: F,
+    ) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(SocketAddr) -> Fut,
+        Fut: Future<Output = io::Result<T>> + Send + 'static,
+    {
+        if prefer_v6.is_none() && self.tcp_concurrent {
+            return self.dial_tcp_addresses(addrs, &connect).await;
+        }
         let (preferred, alternate): (Vec<_>, Vec<_>) = addrs
             .iter()
             .copied()
-            .partition(|addr| addr.is_ipv6() == prefer_v6);
+            .partition(|addr| addr.is_ipv6() == prefer_v6.unwrap_or(false));
         if preferred.is_empty() || alternate.is_empty() {
-            return self.dial_tcp_concurrent(addrs, opts).await;
+            return self.dial_tcp_addresses(addrs, &connect).await;
+        }
+        let primary = self.dial_tcp_addresses(&preferred, &connect);
+        let fallback = self.dial_tcp_addresses(&alternate, &connect);
+        tokio::pin!(primary, fallback);
+        if prefer_v6.is_none() {
+            return tokio::select! {
+                result = &mut primary => match result {
+                    Ok(stream) => Ok(stream),
+                    Err(_) => fallback.await,
+                },
+                result = &mut fallback => match result {
+                    Ok(stream) => Ok(stream),
+                    Err(_) => primary.await,
+                },
+            };
         }
         let deadline = Instant::now() + FAMILY_FALLBACK_DELAY;
-        let primary = self.dial_tcp_concurrent(&preferred, opts);
-        let fallback = self.dial_tcp_concurrent(&alternate, opts);
-        tokio::pin!(primary, fallback);
         tokio::select! {
             biased;
             result = &mut primary => match result {

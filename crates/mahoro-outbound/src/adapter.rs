@@ -628,6 +628,14 @@ impl TrackedStream {
 
 /// An outbound packet connection serving multiple destinations.
 pub trait DatagramSocket: Send + Sync {
+    /// Resolves destinations through this socket's outbound-specific resolver, when configured.
+    fn resolve_target<'a>(
+        &'a self,
+        _metadata: &'a Metadata,
+    ) -> Option<BoxFuture<'a, io::Result<SocketAddr>>> {
+        None
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],

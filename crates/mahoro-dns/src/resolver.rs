@@ -28,7 +28,7 @@ use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
-use rand::seq::IteratorRandom;
+use rand::seq::{IndexedRandom, IteratorRandom};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
@@ -445,6 +445,12 @@ pub struct ResolveResult {
 }
 
 impl ResolveResult {
+    /// Selects one address without imposing an address-family preference.
+    #[must_use]
+    pub fn choose_any_ip(&self) -> Option<IpAddr> {
+        self.ips.choose(&mut rand::rng()).map(IpAddr::to_canonical)
+    }
+
     /// Selects one address at random in the preferred family, falling back to the other family.
     #[must_use]
     pub fn choose_ip(&self, preferred: IpFamily) -> Option<IpAddr> {
@@ -654,6 +660,29 @@ impl DnsResolver {
 
     pub fn proxy_server(&self) -> &Self {
         self.proxy_server.as_deref().unwrap_or(self)
+    }
+
+    /// Creates an isolated resolver whose upstream connections use a single route.
+    pub fn for_routed_nameservers(
+        &self,
+        mut servers: Vec<NameServer>,
+        router: Arc<dyn UpstreamRouter>,
+        ipv6: bool,
+    ) -> Self {
+        for server in &mut servers {
+            server.tag = Some("outbound".to_owned());
+        }
+        let bootstrap_ipv6 = self.bootstrap.ipv6.load(Ordering::Relaxed);
+        let resolver = Self::new(ResolverConfig {
+            nameservers: servers,
+            ipv6: ipv6 && bootstrap_ipv6,
+            bootstrap_ipv6,
+            hosts: self.config.hosts.clone(),
+            tls_options: self.config.tls_options.clone(),
+            ..ResolverConfig::default()
+        });
+        resolver.set_upstream_router(router);
+        resolver
     }
 
     /// Chooses one bootstrap address, preferring IPv4 when both families are available.

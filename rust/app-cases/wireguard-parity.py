@@ -2,7 +2,7 @@
 """Exercise native WireGuard against peers built from Mihomo's pinned Go dependencies."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 from pathlib import Path
 import runpy
@@ -29,10 +29,10 @@ target = socks["target"]
 
 
 @contextmanager
-def peer(binary, v4, v6, client_public=None):
+def peer(binary, v4, v6, client_public=None, log=None):
     args = [str(binary), v4, v6] + ([client_public] if client_public else [])
-    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    with process:
+    with (log.open("w") if log else nullcontext()) as stderr, subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True) as process:
         try:
             assert select.select([process.stdout], [], [], 5)[0], "WireGuard peer startup timed out"
             yield json.loads(process.stdout.readline())
@@ -124,9 +124,11 @@ def check_udp(mixed, services):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(7)
         for service in [*services, services[0]]:
-            packet = b"\0\0\0" + target(service["ip"], service["udp"]) + bytes(range(240)) * 5
+            payload = bytes(range(240)) * 5
+            packet = b"\0\0\0" + target(service["ip"], service["udp"]) + payload
+            response = b"\0\0\0" + target(service.get("answer", service["ip"]), service["udp"]) + payload
             client.sendto(packet, (LOOPBACK, mixed))
-            assert client.recvfrom(4096) == (packet, (LOOPBACK, mixed))
+            assert client.recvfrom(4096) == (response, (LOOPBACK, mixed))
 
 
 def verify(binary, first, fallback_log, second=None, upstream=None):
@@ -234,11 +236,71 @@ def verify_refresh(binary, fixture, fallback_log, use_relay):
         print(f"{binary.name}: endpoint refreshed with {'SOCKS5 relay' if use_relay else 'direct UDP'}", flush=True)
 
 
+class GlobalDns(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, udp = self.request
+        end = packet.index(b"\0", 12) + 5
+        self.server.questions.append(packet[12:end])
+        denied = packet[:2] + struct.pack("!5H", 0x8183, 1, 0, 0, 0) + packet[12:end]
+        udp.sendto(denied, self.client_address)
+
+
+def verify_remote_dns(binary, fixture, fallback_log, protocol):
+    with ExitStack() as stack:
+        peer_log = fixture.with_name("peer-dns.log")
+        first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1", log=peer_log))
+        global_dns = socketserver.UDPServer((LOOPBACK, 0), GlobalDns)
+        global_dns.questions = []
+        global_port = stack.enter_context(serving(global_dns))
+        endpoint_dns = socketserver.UDPServer((LOOPBACK, 0), EndpointDns)
+        endpoint_dns.answer = LOOPBACK
+        endpoint_dns.queries = 0
+        endpoint_port = stack.enter_context(serving(endpoint_dns))
+        mixed, controller_port = free_ports(2)
+        body = json.loads(config(mixed, first))
+        body["log-level"] = "info"
+        body["dns"] = {"enable": True, "nameserver": [f"{LOOPBACK}:{global_port}"],
+                       "proxy-server-nameserver": [f"{LOOPBACK}:{endpoint_port}"]}
+        # An explicit nameserver tag must yield to the WireGuard adapter.
+        nameserver = f"{protocol}://10.173.0.1:{first['dns']}#DIRECT"
+        if protocol == "tls":
+            body["hosts"] = {"resolver.wg.test": "10.173.0.1"}
+            body["tls"] = {"custom-certifactes": [first["certificate"]]}
+            nameserver = f"tls://resolver.wg.test:{first['dot']}#DIRECT"
+        body["proxies"][0].update(server=ENDPOINT_HOST, udp=(protocol == "udp"),
+                                  dns=[nameserver], **{"remote-dns-resolve": True})
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        v4, v6 = first["echo"]
+        service_v4 = dict(v4, ip="ipv4.wg.test", answer=v4["ip"])
+        service_v6 = dict(v6, ip="ipv6.wg.test", answer=v6["ip"])
+        check_tcp(mixed, v4)
+        assert not peer_log.read_text(), "IP destination triggered remote DNS"
+        if protocol == "udp":
+            # Start a single UDP association, then resolve a second domain over the same outbound.
+            check_udp(mixed, [service_v4, service_v6])
+            check_tcp(mixed, dict(v4, ip="truncated.wg.test"))
+        check_tcp(mixed, service_v4)
+        check_tcp(mixed, service_v6)
+        check_tcp(mixed, service_v4)
+        requests = peer_log.read_text().splitlines()
+        for domain, qtype in (("ipv4.wg.test", 1), ("ipv6.wg.test", 28)):
+            assert requests.count(f"dns {protocol} {domain}. {qtype}") == 1, requests
+        if protocol == "udp":
+            assert "dns udp truncated.wg.test. 1" in requests, requests
+            assert "dns tcp truncated.wg.test. 1" in requests, requests
+        assert endpoint_dns.queries, "outer endpoint bypassed proxy-server-nameserver"
+        assert not global_dns.questions, "tunneled names reached the global resolver"
+        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+        print(f"{binary.name}: in-tunnel DNS over {protocol.upper()} passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
+    parser.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -247,15 +309,18 @@ def main():
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
-            with peer(fixture, "10.173.0.1", "fd73::1") as first:
-                verify(binary, first, fallback_log)
-                with peer(fixture, "10.173.0.3", "fd73::3", first["client-public"]) as second:
-                    verify(binary, first, fallback_log, second=second)
-                with relay((LOOPBACK, first["port"])) as (udp, upstream):
-                    verify(binary, first, fallback_log, upstream=upstream)
-                    assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
-            for use_relay in (False, True):
-                verify_refresh(binary, fixture, fallback_log, use_relay)
+            if not args.only_dns:
+                with peer(fixture, "10.173.0.1", "fd73::1") as first:
+                    verify(binary, first, fallback_log)
+                    with peer(fixture, "10.173.0.3", "fd73::3", first["client-public"]) as second:
+                        verify(binary, first, fallback_log, second=second)
+                    with relay((LOOPBACK, first["port"])) as (udp, upstream):
+                        verify(binary, first, fallback_log, upstream=upstream)
+                        assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
+                for use_relay in (False, True):
+                    verify_refresh(binary, fixture, fallback_log, use_relay)
+            for protocol in ("udp", "tcp", "tls"):
+                verify_remote_dns(binary, fixture, fallback_log, protocol)
 
 
 if __name__ == "__main__":
