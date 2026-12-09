@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
-proto-wireguard = ["dep:boringtun-awg", "dep:gotatun", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
+proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:rand", "dep:tracing"]
 proto-easytier = []
 proto-openvpn = []
 proto-tailscale = []
@@ -23,11 +23,14 @@ proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 base64 = "0.22"
+blake2 = { version = "0.10", optional = true }
 boringtun-awg = { package = "boringtun", git = "https://github.com/Wiresock-Foundation/wiresock-boringtun", rev = "93ee37da7f4a25a6813aace9d46c287b77cfce43", default-features = false, optional = true }
 bytes = "1"
+chacha20 = { version = "0.9", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 fancy-regex = "0.21"
 gotatun = { version = "=0.7.0", default-features = false, features = ["device", "ring"], optional = true }
+hex = { version = "0.4", optional = true }
 http = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
@@ -41,6 +44,7 @@ mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, default-features = false, features = ["ip-stack"], optional = true }
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
+rand = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tower-service = "0.3"

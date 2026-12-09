@@ -1,7 +1,10 @@
 //! AmneziaWG peer sessions over the WireGuard adapter's existing UDP transport.
 
+mod preamble;
+
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,7 +16,7 @@ use ipnet::IpNet;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tun::ip_stack::IpInput;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 
 use super::socket::{Binding, Transport};
@@ -24,6 +27,7 @@ const MAX_DATAGRAM: usize = 65_507;
 pub(super) struct Config {
     framing: AmneziaConfig,
     headers: ObfuscationRanges,
+    preamble: Option<Arc<preamble::Config>>,
 }
 
 impl Config {
@@ -33,16 +37,6 @@ impl Config {
             None | Some(DynValue::Null) => return Ok(None),
             _ => return Err("invalid AmneziaWG configuration".to_owned()),
         };
-        for name in ["i1", "i2", "i3", "i4", "i5", "j1", "j2", "j3"] {
-            if !string(&config, name)?.is_empty() {
-                return Err(format!(
-                    "AmneziaWG {name} packet templates are not available in this build"
-                ));
-            }
-        }
-        if number(&config, "itime")? != 0 {
-            return Err("AmneziaWG itime requires packet template support".to_owned());
-        }
         let version = number(&config, "version")?;
         let [h1, h2, h3, h4] = ["h1", "h2", "h3", "h4"].map(|key| range(&config, key));
         let [
@@ -53,24 +47,13 @@ impl Config {
         ] = [h1?, h2?, h3?, h4?];
         let headers =
             ObfuscationRanges::new(h1_lo, h1_hi, h2_lo, h2_hi, h3_lo, h3_hi, h4_lo, h4_hi)?;
+        let s1 = size(&config, "s1")?;
         let mut framing = AmneziaConfig::new(
-            size(&config, "s1")?,
+            s1,
             size(&config, "s2")?,
             size(&config, "s3")?,
             size(&config, "s4")?,
         );
-        let count = size(&config, "jc")?;
-        let minimum = size(&config, "jmin")?;
-        let maximum = size(&config, "jmax")?;
-        if count != 0
-            && (count > 128
-                || minimum > maximum
-                || maximum > 1280
-                || (minimum == 0 && maximum != 0))
-        {
-            return Err("invalid AmneziaWG junk packet count or size".to_owned());
-        }
-        framing = framing.with_pre_handshake_junk(count, minimum, maximum, 0);
 
         let timer = AwgTimers {
             rekey_after_time: range(&config, "rekey-after-time")?,
@@ -96,21 +79,30 @@ impl Config {
         {
             return Err("AmneziaWG version 3 is required by the configured options".to_owned());
         }
-        if !key.is_empty() {
+        let header_key = if key.is_empty() {
+            None
+        } else {
             let key = STANDARD
                 .decode(key)
                 .map_err(|error| format!("decode header protection key: {error}"))?
                 .try_into()
                 .map_err(|_| "invalid AmneziaWG header protection key length".to_owned())?;
             framing = framing.with_header_protection(key);
-        }
+            (key != [0; 32]).then_some(key)
+        };
         framing = framing
             .with_content_padding_addition(padding.0, padding.1, mtu)
             .with_tunable_timers(timer)
             .with_random_trailers(trailers)
             .with_disable_cookies(disable_cookies);
         framing.validate()?;
-        Ok(Some(Self { framing, headers }))
+        let preamble =
+            preamble::Config::parse(&config, version == 3, s1, trailers, header_key, headers)?;
+        Ok(Some(Self {
+            framing,
+            headers,
+            preamble,
+        }))
     }
 
     pub(super) async fn start(
@@ -139,6 +131,11 @@ impl Config {
                 tunnel,
                 allowed: config.allowed.clone(),
                 roaming: None,
+                initiation_mac_key: self
+                    .preamble
+                    .as_ref()
+                    .map(|_| preamble::mac_key(config.public_key.as_bytes())),
+                pending_initiation: None,
             });
         }
         let [mut ipv4, mut ipv6] = transport.open(0).await?;
@@ -147,6 +144,7 @@ impl Config {
             transport,
             input,
             output,
+            preamble: self.preamble.clone().map(preamble::Sender::new),
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
@@ -166,6 +164,11 @@ impl Config {
                         worker.tick(&mut buffer).await;
                         continue;
                     }
+                    _ = async {
+                        if let Some(preamble) = &mut worker.preamble {
+                            preamble.tasks.join_next().await;
+                        }
+                    }, if worker.preamble.as_ref().is_some_and(|preamble| !preamble.tasks.is_empty()) => continue,
                 };
                 match received {
                     Ok((packet, source)) => worker.receive(&packet, source, &mut buffer).await,
@@ -208,6 +211,8 @@ struct Session {
     tunnel: Tunn,
     allowed: Vec<IpNet>,
     roaming: Option<(SocketAddr, SocketAddr)>,
+    initiation_mac_key: Option<[u8; 32]>,
+    pending_initiation: Option<AbortHandle>,
 }
 
 impl Session {
@@ -217,6 +222,12 @@ impl Session {
             _ => configured,
         }
     }
+
+    fn waiting_to_send_initiation(&self) -> bool {
+        self.pending_initiation
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
 }
 
 struct Worker {
@@ -224,6 +235,7 @@ struct Worker {
     transport: Transport,
     input: IpInput,
     output: mpsc::Receiver<Vec<u8>>,
+    preamble: Option<preamble::Sender>,
 }
 
 impl Worker {
@@ -248,10 +260,13 @@ impl Worker {
         let Ok(binding) = self.transport.current() else {
             return;
         };
-        for (index, session) in self.sessions.iter_mut().enumerate() {
-            let endpoint = session.endpoint(binding.endpoint(index));
-            if let TunnResult::WriteToNetwork(packet) = session.tunnel.update_timers(buffer) {
-                send(&binding, packet, endpoint).await;
+        for index in 0..self.sessions.len() {
+            let session = &mut self.sessions[index];
+            if !session.waiting_to_send_initiation()
+                && let TunnResult::WriteToNetwork(packet) = session.tunnel.update_timers(buffer)
+            {
+                let endpoint = session.endpoint(binding.endpoint(index));
+                self.send_wire(&binding, index, endpoint, packet).await;
             }
         }
     }
@@ -267,7 +282,35 @@ impl Worker {
         let session = &mut self.sessions[index];
         let endpoint = session.endpoint(binding.endpoint(index));
         if let TunnResult::WriteToNetwork(packet) = session.tunnel.encapsulate(packet, buffer) {
-            send(&binding, packet, endpoint).await;
+            self.send_wire(&binding, index, endpoint, packet).await;
+        }
+    }
+
+    async fn send_wire(
+        &mut self,
+        binding: &Binding,
+        index: usize,
+        endpoint: SocketAddr,
+        packet: &[u8],
+    ) {
+        let session = &mut self.sessions[index];
+        if let Some(preamble) = &mut self.preamble
+            && let Some(key) = &session.initiation_mac_key
+            && preamble.is_initiation(packet, key)
+        {
+            session.pending_initiation = Some(preamble.schedule(
+                self.transport.clone(),
+                index,
+                binding.endpoint(index),
+                endpoint,
+                packet.to_vec(),
+            ));
+            return;
+        }
+        if send(binding, packet, endpoint).await
+            && let Some(preamble) = &self.preamble
+        {
+            preamble.record();
         }
     }
 
@@ -280,7 +323,8 @@ impl Worker {
             .iter()
             .enumerate()
             .any(|(index, session)| session.endpoint(binding.endpoint(index)) == source);
-        for (index, session) in self.sessions.iter_mut().enumerate() {
+        for index in 0..self.sessions.len() {
+            let session = &mut self.sessions[index];
             let configured = binding.endpoint(index);
             if matching_endpoint && session.endpoint(configured) != source {
                 continue;
@@ -297,11 +341,17 @@ impl Worker {
             }
             match result {
                 TunnResult::WriteToNetwork(packet) if received.is_some() || matching_endpoint => {
-                    send(&binding, packet, source).await;
-                    while let TunnResult::WriteToNetwork(packet) =
-                        session.tunnel.decapsulate(None, &[], buffer)
-                    {
+                    if received.is_some() {
+                        self.send_wire(&binding, index, source, packet).await;
+                    } else {
+                        // Cookie replies are sent directly and do not advance
+                        // the device's template packet counter.
                         send(&binding, packet, source).await;
+                    }
+                    while let TunnResult::WriteToNetwork(packet) =
+                        self.sessions[index].tunnel.decapsulate(None, &[], buffer)
+                    {
+                        self.send_wire(&binding, index, source, packet).await;
                     }
                 }
                 TunnResult::WriteToTunnelV4(packet, address) => {
@@ -324,8 +374,10 @@ impl Worker {
     }
 }
 
-async fn send(binding: &Binding, packet: &[u8], destination: SocketAddr) {
+async fn send(binding: &Binding, packet: &[u8], destination: SocketAddr) -> bool {
     if let Err(error) = binding.send(packet, destination).await {
         tracing::debug!(%destination, %error, "AmneziaWG UDP send failed");
+        return false;
     }
+    true
 }

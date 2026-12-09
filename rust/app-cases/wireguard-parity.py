@@ -69,15 +69,19 @@ class WireGuardRelay(socketserver.BaseRequestHandler):
                 state.peers[peer] = self.client_address
                 state.forwarded += 1
                 payload = data[len(header):]
-                if len(state.first_datagrams) < 4:
+                if len(state.first_datagrams) < state.capture:
                     state.first_datagrams.append(payload)
+                if state.drop is not None and state.drop(payload):
+                    return
                 udp.sendto(payload, peer)
                 return
 
 
 @contextmanager
-def relay(*peers):
+def relay(*peers, capture=4, drop=None):
     udp = relay_socket(peers)
+    udp.capture = capture
+    udp.drop = drop
     retired = threading.Event()
     control = relay_control(udp, retired)
     with serving(udp), serving(control):
@@ -93,6 +97,8 @@ def relay_socket(peers):
     udp.peers = dict.fromkeys(peers)
     udp.forwarded = 0
     udp.first_datagrams = []
+    udp.capture = 4
+    udp.drop = None
     udp.forwarding = True
     return udp
 
@@ -214,7 +220,10 @@ def awg_peer_env(awg):
         options["header_protection_key"] = base64.b64decode(key).hex()
     return {
         "MAHORO_AWG_VERSION": "3" if awg["version"] == 3 else "legacy",
-        "MAHORO_AWG_PEER": "".join(f"{key}={str(value).lower()}\n" for key, value in options.items()),
+        "MAHORO_AWG_PEER": "".join(
+            f"{key}={str(value).lower() if isinstance(value, bool) else value}\n"
+            for key, value in options.items()
+        ),
     }
 
 
@@ -242,6 +251,74 @@ def verify_awg(binary, fixture, fallback_log):
                     header = struct.unpack_from("<I", initiation, options["s1"])[0]
                     assert 100000 <= header <= 100019
     verify_refresh(binary, fixture, fallback_log, use_relay=False, awg=ranged)
+
+
+def verify_awg_templates(binary, fixture, fallback_log):
+    legacy = {
+        "version": 1, "itime": 8, "jc": 2, "jmin": 32, "jmax": 36, "s1": 21,
+        "h1": 100001, "h2": 200002, "h3": 300003, "h4": 400004,
+        "i1": "<b 0Xabc><c><t><rd 3>", "i2": "<b 0xe201><rc 4>",
+        "i3": "<b 0xe203><r 5>", "i4": "<b 0xe204>", "i5": "<b 0xe205>",
+        "j1": "<b 0xf501><c><wt 30>", "j2": "<b 0xf502>", "j3": "<b 0xf503>",
+    }
+    retries = []
+    resumed = threading.Event()
+
+    def drop_first_two(packet):
+        if len(packet) == 169 and struct.unpack_from("<I", packet, 21)[0] == legacy["h1"]:
+            retries.append(time.monotonic())
+            if len(retries) <= 2:
+                return True
+            resumed.set()
+        return False
+
+    with peer(fixture, "10.173.0.1", "fd73::1", awg=legacy) as first, \
+            relay((LOOPBACK, first["port"]), capture=22, drop=drop_first_two) as (udp, upstream):
+        mixed, controller_port = free_ports(2)
+        before = int(time.time())
+        with daemon(str(binary), config(mixed, first, upstream=upstream, awg=legacy),
+                    controller_port, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
+            service = first["echo"][0]
+            trigger.sendto(b"\0\0\0" + target(service["ip"], service["udp"]) + b"connect",
+                           (LOOPBACK, mixed))
+            assert resumed.wait(18), "AmneziaWG did not retry both lost initiations"
+            check_tcp(mixed, service)
+            check_udp(mixed, first["echo"])
+        packets = udp.first_datagrams
+        first_i, j, next_i = packets[:8], packets[8:14], packets[14:22]
+        assert len(retries) >= 3 and retries[1] - retries[0] < 8 < retries[2] - retries[0], retries
+        for special, counter in ((first_i, 0), (next_i, (1 << 64) - 2)):
+            assert special[0][:2] == bytes.fromhex("0abc")
+            assert struct.unpack_from(">Q", special[0], 2)[0] == counter
+            assert before <= struct.unpack_from(">Q", special[0], 10)[0] <= int(time.time())
+            assert special[0][18:].isdigit() and len(special[0]) == 21
+            assert special[1][:2] == b"\xe2\x01" and special[1][2:].isalnum()
+            assert special[2][:2] == b"\xe2\x03" and len(special[2]) == 7
+            assert special[3:5] == [b"\xe2\x04", b"\xe2\x05"]
+        assert j[0] == b"\xf5\x01" + ((1 << 64) - 2).to_bytes(8, "big")
+        assert j[1:3] == [b"\xf5\x02", b"\xf5\x03"]
+        assert all(32 <= len(packet) < 36 for burst in (first_i, j, next_i) for packet in burst[-3:-1])
+    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+
+    protected = {
+        "version": 3, "s1": 19, "s2": 26, "s3": 12, "s4": 15, "jc": 3, "jmin": 1301, "jmax": 1301,
+        "header-protection-key": base64.b64encode(bytes(range(1, 33))).decode(),
+        "random-trailers": True,
+        "i1": "<b 0x0301><t><d><ds><dz 3><rc 4><rd 4>", "i5": "<b 0x0305>",
+    }
+    with peer(fixture, "10.173.0.1", "fd73::1", awg=protected) as first, \
+            relay((LOOPBACK, first["port"]), capture=6) as (udp, upstream):
+        before = int(time.time())
+        verify(binary, first, fallback_log, upstream=upstream, awg=protected)
+        template, last, *junk, initiation = udp.first_datagrams
+        assert last == bytes.fromhex("0305") and template[:2] == bytes.fromhex("0301")
+        assert before <= struct.unpack_from(">I", template, 2)[0] <= int(time.time())
+        assert template[6:9] == bytes(3) and len(template) == 17
+        assert template[9:13].isalpha() and template[13:17].isdigit()
+        assert [len(packet) for packet in junk] == [1301] * 3
+        assert len(initiation) >= 167
+    print(f"{binary.name}: AmneziaWG templates, retries, and itime passed", flush=True)
 
 
 class EndpointForwarder(socketserver.BaseRequestHandler):
@@ -514,6 +591,7 @@ def main():
     selection.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
     selection.add_argument("--only-congestion", action="store_true", help="only run congestion control cases")
     selection.add_argument("--only-awg", action="store_true", help="only run AmneziaWG cases")
+    selection.add_argument("--only-awg-templates", action="store_true", help="only run AmneziaWG template cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -521,11 +599,15 @@ def main():
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
-        if not (args.only_dns or args.only_awg):
+        if not (args.only_dns or args.only_awg or args.only_awg_templates):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+            if args.only_awg_templates:
+                verify_awg_templates(binary, fixture, fallback_log)
+                continue
             if args.only_awg:
                 verify_awg(binary, fixture, fallback_log)
+                verify_awg_templates(binary, fixture, fallback_log)
                 continue
             if args.only_congestion:
                 verify_congestion(binary, fixture, fallback_log)
@@ -543,6 +625,7 @@ def main():
                 verify_reconnect(binary, fixture, fallback_log)
                 verify_congestion(binary, fixture, fallback_log)
                 verify_awg(binary, fixture, fallback_log)
+                verify_awg_templates(binary, fixture, fallback_log)
             for protocol in ("udp", "tcp", "tls"):
                 verify_remote_dns(binary, fixture, fallback_log, protocol)
 

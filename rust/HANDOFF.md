@@ -262,7 +262,8 @@
 - WireGuard 的 `auto` 和 `mips` 模式默认使用 CUBIC，支持 `reno`、`cubic`、`bbr`（BBRv1）和 `bbr3`。`gvisor` 模式沿用参考版忽略拥塞控制覆盖项的行为。固定版 Mihomo、独立 Mahoro 和 Front Door 均验证了四种控制器的 IPv4/IPv6 TCP 和 UDP 互通、大小写归一化及无效配置诊断。单元测试核对连接实际使用的控制器。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - BBRv1 的 Startup、Drain、ProbeBW 和 ProbeRTT 在固定版 mipstack 的 **12/12** 条 ACK 记录上匹配阶段、拥塞窗口、慢启动阈值和 pacing 速率。Rust 使用 tcpip 的 ACK 采样、发送定时和重传，参考版的调度受限与延迟 ACK 标记在当前 Rust TCP 栈中缺少对应字段。[BBRv1 对照记录](../crates/mahoro-tun/tests/fixtures/bbr-v1-trace.txt) · [BBRv1 实现](../crates/mahoro-tun/src/ip_stack/bbr_v1.rs)
 - `amnezia-wg-option` 接入原生 AmneziaWG 会话。固定版 Mihomo、独立 Mahoro 和 Front Door 各对照 6 组场景，覆盖固定和范围消息类型、S1–S4、握手前随机数据报、v3 头部保护与填充、多对端最长前缀路由、SOCKS5 UDP 上游和 DNS 端点切换。v3 接受自定义握手和会话定时、随机后缀及 cookie 开关。抓包核对了握手前数据报数量和长度、握手长度及 H1 值域。[WireGuard 实机对照](app-cases/wireguard-parity.py) · [Rust AmneziaWG 后端](https://github.com/Wiresock-Foundation/wiresock-boringtun/tree/93ee37da7f4a25a6813aace9d46c287b77cfce43)
-- AmneziaWG 的 `i1`–`i5`、`j1`–`j3` 和 `itime` 模板仍待迁移。当前后端将随机握手前数据报限制为 128 枚、每枚最多 1280 字节，并拒绝包含零秒的已设置定时区间。实际数据报时序由 Rust 会话后端调度。
+- `i1`–`i5` 已接入旧版和 v3，旧版还支持 `j1`–`j3` 和 `itime`。固定版 Mihomo、独立 Mahoro 和 Front Door 的回环抓包核对了两次握手丢失后的 I/J/I 模板切换、计数器回绕、两种时间戳宽度、随机字段、握手前数据报顺序及 1301 字节填充。模板生成期间其他对端可继续转发。[模板实机对照](app-cases/wireguard-parity.py) · [Mihomo WireGuard 配置](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/wg.en.md)
+- 握手前随机数据报由 Mahoro 在 UDP 负载范围内生成。Rust 会话后端仍拒绝包含零秒的已设置定时区间。旧版 `wt` 的累计等待接近或超过重传间隔时，重传时钟与 Go 的差异仍待对齐。
 
 ## 隧道拨号重试
 
@@ -370,7 +371,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**167/167**，另有 5 项标记为 ignored。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**169/169**，另有 5 项标记为 ignored。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 配置加载按参考 mihomo 处理 IPv6 FakeIP 地址池和 TUN 的 `inet6-address`。全局 `ipv6` 开启时，非回环的 IPv6 单播地址（含 ULA）或有效的 `SKIP_SYSTEM_IPV6_CHECK` 可保留这两项。只有 IPv6 回环及链路本地地址时，FakeIP 的 AAAA 返回空应答，常规 AAAA 解析仍可用，控制面省略空的 TUN 地址字段。启动、PATCH 后状态、重载和无效地址池验证实机 **24/24**，Front Door 无回退。仅有回环地址的隔离环境中，独立 Mahoro 和 Front Door 的控制面对照各通过 **78/78**。[IPv6 配置实机对照](app-cases/ipv6-config-parity.py) · [Go 单播地址定义](https://pkg.go.dev/net/netip#Addr.IsGlobalUnicast)
