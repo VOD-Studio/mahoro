@@ -1,0 +1,446 @@
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
+
+use bytes::Bytes;
+use h3::server::RequestStream;
+use http::{Method, Request, Response, StatusCode};
+use quinn_jls::congestion::{BbrProfile, BrutalConfig, ControllerSwitch, MetaBbrV2Config};
+use quinn_jls::crypto::rustls::QuicServerConfig;
+use quinn_jls::rustls::ServerConfig as TlsConfig;
+use quinn_jls::{
+    Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig,
+};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::hysteria::udp::{ObfuscatedSocket, PacketCodec};
+use crate::socks5::SocksAddr;
+
+use super::client::padding;
+use super::http3::{Bidi, Http3Connection};
+use super::tcp::{self, ServerStream};
+
+pub struct ServerOptions {
+    pub transport: TransportConfig,
+    pub salamander: Option<Vec<u8>>,
+    pub send_bps: u64,
+    pub receive_bps: u64,
+    pub ignore_client_bandwidth: bool,
+    pub congestion_window: i64,
+    pub bbr_profile: BbrProfile,
+}
+
+pub struct Server {
+    endpoint: Endpoint,
+    options: Arc<Policy>,
+    config: Arc<ServerConfig>,
+}
+
+struct Policy {
+    users: HashMap<Vec<u8>, Arc<str>>,
+    send_bps: u64,
+    receive_bps: u64,
+    ignore_client_bandwidth: bool,
+    bbr: MetaBbrV2Config,
+}
+
+pub struct Incoming {
+    offer: quinn_jls::Incoming,
+    options: Arc<Policy>,
+    config: Arc<ServerConfig>,
+}
+
+pub struct TcpRequest {
+    pub peer: SocketAddr,
+    pub local_ip: Option<IpAddr>,
+    pub user: Arc<str>,
+    pub target: SocksAddr,
+    pub stream: ServerStream,
+}
+
+impl Server {
+    pub fn bind(
+        socket: UdpSocket,
+        tls: TlsConfig,
+        options: ServerOptions,
+        users: &[(String, String)],
+    ) -> io::Result<Self> {
+        let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+        let mut config = ServerConfig::with_crypto(Arc::new(crypto));
+        let mut transport = options.transport;
+        transport.datagram_receive_buffer_size(None);
+        config.transport_config(Arc::new(transport));
+        let config = Arc::new(config);
+
+        let runtime = Arc::new(TokioRuntime);
+        let endpoint = if let Some(password) = options.salamander {
+            Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(),
+                Some((*config).clone()),
+                Box::new(ObfuscatedSocket::new(
+                    socket,
+                    PacketCodec::salamander(&password),
+                )),
+                runtime,
+            )?
+        } else {
+            Endpoint::new(
+                EndpointConfig::default(),
+                Some((*config).clone()),
+                socket.into_std()?,
+                runtime,
+            )?
+        };
+        Ok(Self {
+            endpoint,
+            options: Arc::new(Policy {
+                users: users
+                    .iter()
+                    .map(|(user, password)| {
+                        (password.as_bytes().to_vec(), Arc::from(user.as_str()))
+                    })
+                    .collect(),
+                send_bps: options.send_bps,
+                receive_bps: options.receive_bps,
+                ignore_client_bandwidth: options.ignore_client_bandwidth,
+                bbr: MetaBbrV2Config::new(options.congestion_window, options.bbr_profile),
+            }),
+            config,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    pub async fn accept(&self) -> Option<Incoming> {
+        Some(Incoming {
+            offer: self.endpoint.accept().await?,
+            options: self.options.clone(),
+            config: self.config.clone(),
+        })
+    }
+
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"");
+    }
+}
+
+impl Incoming {
+    pub async fn run(self, requests: mpsc::Sender<TcpRequest>) -> io::Result<()> {
+        let switch = ControllerSwitch::default();
+        let mut config = (*self.config).clone();
+        let mut transport = (*config.transport).clone();
+        transport.congestion_controller_switch(switch.clone());
+        config.transport_config(Arc::new(transport));
+        let connection = self
+            .offer
+            .accept_with(Arc::new(config))
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+        let authenticated = Arc::new(OnceLock::new());
+        let (http_streams, incoming) = mpsc::channel(64);
+        let route = dispatch(
+            connection.clone(),
+            authenticated.clone(),
+            http_streams,
+            requests,
+        );
+        let http = http_session(
+            connection.clone(),
+            self.options,
+            switch,
+            authenticated,
+            incoming,
+        );
+        let result = tokio::select! {
+            result = http => result,
+            () = route => Ok(()),
+        };
+        connection.close(0u32.into(), b"");
+        result
+    }
+}
+
+async fn dispatch(
+    connection: Connection,
+    authenticated: Arc<OnceLock<Arc<str>>>,
+    http: mpsc::Sender<Bidi>,
+    requests: mpsc::Sender<TcpRequest>,
+) {
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = streams.join_next(), if !streams.is_empty() => {},
+            next = connection.accept_bi() => {
+                let Ok((send, mut receive)) = next else { return };
+                let http = http.clone();
+                let requests = requests.clone();
+                let authenticated = authenticated.clone();
+                let connection = connection.clone();
+                streams.spawn(async move {
+                    let Ok((kind, wire, len)) = tcp::read_varint(&mut receive).await else { return };
+                    if kind != tcp::TCP_REQUEST {
+                        let stream = Bidi::with_prefix(send, receive, Bytes::copy_from_slice(&wire[..len]));
+                        let _ = http.send(stream).await;
+                        return;
+                    }
+                    let Some(user) = authenticated.get() else { return };
+                    let Ok(target) = tcp::read_target(&mut receive).await else { return };
+                    let _ = requests.send(TcpRequest {
+                        peer: connection.remote_address(),
+                        local_ip: connection.local_ip(),
+                        user: user.clone(),
+                        target,
+                        stream: ServerStream::new(send, receive),
+                    }).await;
+                });
+            }
+        }
+    }
+}
+
+async fn http_session(
+    connection: Connection,
+    options: Arc<Policy>,
+    controller: ControllerSwitch,
+    authenticated: Arc<OnceLock<Arc<str>>>,
+    incoming: mpsc::Receiver<Bidi>,
+) -> io::Result<()> {
+    let mut server = h3::server::builder()
+        .max_field_section_size(8192)
+        .build(Http3Connection::server(connection, incoming))
+        .await
+        .map_err(io::Error::other)?;
+    let mut requests = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = requests.join_next(), if !requests.is_empty() => {},
+            request = server.accept() => {
+                let Some(request) = request.map_err(io::Error::other)? else { return Ok(()) };
+                let options = options.clone();
+                let controller = controller.clone();
+                let authenticated = authenticated.clone();
+                requests.spawn(async move {
+                    let (request, stream) = request.resolve_request().await?;
+                    let reply = options.authenticate(request, &controller, &authenticated);
+                    send_response(stream, reply).await
+                });
+            }
+        }
+    }
+}
+
+impl Policy {
+    fn authenticate(
+        &self,
+        request: Request<()>,
+        controller: &ControllerSwitch,
+        authenticated: &OnceLock<Arc<str>>,
+    ) -> Option<String> {
+        if request.method() != Method::POST
+            || request.uri().authority()?.as_str() != "hysteria"
+            || request.uri().path() != "/auth"
+        {
+            return None;
+        }
+        if authenticated.get().is_some() {
+            return Some(if self.receive_bps == 0 && self.ignore_client_bandwidth {
+                "auto".to_owned()
+            } else {
+                self.receive_bps.to_string()
+            });
+        }
+        let proposed = request
+            .headers()
+            .get("hysteria-cc-rx")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|text| text.parse::<u64>().ok())
+            .unwrap_or_default();
+        let user = self.users.get(
+            request
+                .headers()
+                .get("hysteria-auth")
+                .map_or(&[][..], |header| header.as_bytes()),
+        )?;
+        if self.receive_bps > 0 && self.ignore_client_bandwidth && proposed == 0 {
+            return None;
+        }
+        let rate = NonZeroU64::new(proposed)
+            .filter(|_| self.receive_bps != 0 || !self.ignore_client_bandwidth)
+            .map(|rate| NonZeroU64::new(self.send_bps).map_or(rate, |limit| rate.min(limit)));
+        authenticated.get_or_init(|| {
+            if let Some(rate) = rate {
+                controller.select(Arc::new(BrutalConfig::new(rate)));
+            } else {
+                controller.select(Arc::new(self.bbr));
+            }
+            user.clone()
+        });
+        Some(if rate.is_some() {
+            self.receive_bps.to_string()
+        } else {
+            "auto".to_owned()
+        })
+    }
+}
+
+async fn send_response(
+    mut stream: RequestStream<Bidi, Bytes>,
+    advertised: Option<String>,
+) -> Result<(), h3::error::StreamError> {
+    let response = match advertised.as_deref() {
+        Some(rate) => Response::builder()
+            .status(233)
+            .header("hysteria-cc-rx", rate)
+            .header("hysteria-udp", "false")
+            .header("hysteria-padding", padding(256..2048)),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("x-content-type-options", "nosniff")
+            .header("content-length", 19),
+    };
+    stream
+        .send_response(response.body(()).expect("valid HTTP/3 response"))
+        .await?;
+    if advertised.is_none() {
+        stream
+            .send_data(Bytes::from_static(b"404 page not found\n"))
+            .await?;
+    }
+    stream.finish().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use quinn_jls::crypto::rustls::mihomo_quic_provider;
+    use quinn_jls::rustls::{
+        self,
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+    };
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
+    async fn pinned_hysteria2_client_authenticates_and_routes_tcp() {
+        let executable = std::env::var_os("MAHORO_HYSTERIA_UDP_PEER").unwrap();
+        let material = Command::new(&executable)
+            .arg("hysteria2-certificate")
+            .output()
+            .unwrap();
+        assert!(material.status.success(), "{:?}", material.stderr);
+        let material = String::from_utf8(material.stdout).unwrap();
+        let (certificate, key) = material.trim().split_once('\n').unwrap();
+        for (address, mode) in [("127.0.0.1:0", "plain"), ("[::1]:0", "salamander")] {
+            let mut tls = TlsConfig::builder_with_provider(mihomo_quic_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(hex::decode(certificate).unwrap())],
+                    PrivatePkcs8KeyDer::from(hex::decode(key).unwrap()).into(),
+                )
+                .unwrap();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let listener = Server::bind(
+                UdpSocket::bind(address).await.unwrap(),
+                tls,
+                ServerOptions {
+                    transport: TransportConfig::default(),
+                    salamander: (mode == "salamander").then(|| b"\0fixture\xff".to_vec()),
+                    send_bps: 20_000_000,
+                    receive_bps: 30_000_000,
+                    ignore_client_bandwidth: false,
+                    congestion_window: 0,
+                    bbr_profile: BbrProfile::Standard,
+                },
+                &[("fixture-user".to_owned(), "fixture-密码".to_owned())],
+            )
+            .unwrap();
+            let destination = listener.local_addr().unwrap().to_string();
+            let (requests, mut incoming) = mpsc::channel(8);
+            let accept = tokio::spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = connections.join_next(), if !connections.is_empty() => {},
+                        Some(offer) = listener.accept() => {
+                            connections.spawn(offer.run(requests.clone()));
+                        }
+                    }
+                }
+            });
+            let executable = executable.clone();
+            let certificate = certificate.to_owned();
+            let probe = tokio::task::spawn_blocking(move || {
+                Command::new(executable)
+                    .args(["hysteria2-client", &destination, mode, &certificate])
+                    .output()
+                    .unwrap()
+            });
+            let serve = async {
+                let mut tasks = JoinSet::new();
+                let mut targets = Vec::new();
+                let mut source = None;
+                for _ in 0..3 {
+                    let request = incoming.recv().await.unwrap();
+                    assert_eq!(&*request.user, "fixture-user");
+                    assert!(source.get_or_insert(request.peer) == &request.peer);
+                    assert!(request.local_ip.is_none_or(|ip| ip.is_loopback()));
+                    let target = request.target.to_string();
+                    let reject = target == "reject.invalid:80";
+                    targets.push(target);
+                    tasks.spawn(async move {
+                        if reject {
+                            request.stream.reject("fixture rejected target").await
+                        } else {
+                            let (mut read, mut write) = tokio::io::split(request.stream);
+                            tokio::io::copy(&mut read, &mut write).await?;
+                            write.shutdown().await
+                        }
+                    });
+                }
+                targets.sort();
+                assert_eq!(
+                    targets,
+                    [
+                        "[2001:db8::2]:8443",
+                        "echo.example:443",
+                        "reject.invalid:80"
+                    ]
+                );
+                while tasks.join_next().await.is_some() {}
+            };
+            timeout(Duration::from_secs(12), async {
+                tokio::join!(
+                    async {
+                        let output = probe.await.unwrap();
+                        assert!(
+                            output.status.success(),
+                            "{}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    },
+                    serve
+                )
+            })
+            .await
+            .unwrap();
+            accept.abort();
+            let _ = accept.await;
+            eprintln!("{address}: pinned Go client exchanged Hysteria 2 TCP over {mode}");
+        }
+    }
+}

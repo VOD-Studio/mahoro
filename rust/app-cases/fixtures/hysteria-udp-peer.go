@@ -14,11 +14,14 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/hysteria/conns/udp"
@@ -26,6 +29,8 @@ import (
 	"github.com/metacubex/mihomo/transport/hysteria/core"
 	"github.com/metacubex/mihomo/transport/hysteria/obfs"
 	"github.com/metacubex/quic-go"
+	"github.com/metacubex/quic-go/http3"
+	qtls "github.com/metacubex/sing-quic"
 	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/sing/common/bufio"
 	"github.com/metacubex/sing/common/logger"
@@ -92,6 +97,17 @@ func wrap(socket net.PacketConn, mode string) net.PacketConn {
 
 func main() {
 	log.SetLevel(log.ERROR)
+	switch os.Args[1] {
+	case "hysteria2-certificate":
+		cert := certificate()
+		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		check(err)
+		fmt.Printf("%x\n%x\n", cert.Certificate[0], key)
+		return
+	case "hysteria2-client":
+		probeHysteria2(os.Args[2], os.Args[3], os.Args[4])
+		return
+	}
 	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
 	check(err)
 	socket, err := net.ListenUDP("udp", addr)
@@ -150,6 +166,102 @@ func main() {
 	default:
 		panic("unknown Hysteria fixture scenario")
 	}
+}
+
+func probeHysteria2(address, mode, certHex string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	certDER, err := hex.DecodeString(certHex)
+	check(err)
+	cert, err := x509.ParseCertificate(certDER)
+	check(err)
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	tlsConfig := &tls.Config{RootCAs: roots, ServerName: "localhost", NextProtos: []string{"h3"}}
+	options := hysteria2.ClientOptions{
+		Context: ctx, Logger: logger.NOP(), TLSConfig: tlsConfig,
+		ServerAddress: M.ParseSocksaddr(address), ReceiveBPS: 18_000_000, UdpMTU: 1197,
+		PacketListener: qtls.PacketDialerFunc(func(ctx context.Context, network, _ string, _ netip.AddrPort) (net.PacketConn, error) {
+			return new(net.ListenConfig).ListenPacket(ctx, network, "")
+		}),
+		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, address string, listener qtls.PacketDialer, tlsConfig *tls.Config, config *quic.Config, _ bool) (net.PacketConn, *quic.Conn, error) {
+			remote, err := net.ResolveUDPAddr("udp", address)
+			if err != nil {
+				return nil, nil, err
+			}
+			family := "udp4"
+			if remote.IP.To4() == nil {
+				family = "udp6"
+			}
+			packet, err := listener.ListenPacket(ctx, family, address, remote.AddrPort())
+			if err != nil {
+				return nil, nil, err
+			}
+			conn, err := quic.Dial(ctx, packet, remote, tlsConfig, config)
+			if err != nil {
+				packet.Close()
+				return nil, nil, err
+			}
+			return packet, conn, nil
+		}),
+	}
+	if mode == "salamander" {
+		options.SalamanderPassword = "\x00fixture\xff"
+	}
+	if mode == "plain" {
+		transport := &http3.Transport{TLSClientConfig: tlsConfig}
+		request := &http.Request{Method: "GET", URL: &url.URL{Scheme: "https", Host: address, Path: "/"}, Header: make(http.Header)}
+		response, err := transport.RoundTrip(request.WithContext(ctx))
+		check(err)
+		body, err := io.ReadAll(response.Body)
+		check(err)
+		check(response.Body.Close())
+		check(transport.Close())
+		if response.StatusCode != 404 || string(body) != "404 page not found\n" {
+			panic(fmt.Sprintf("unexpected default HTTP/3 response: %d %q", response.StatusCode, body))
+		}
+	}
+	options.Password = "wrong password"
+	bad, err := hysteria2.NewClient(options)
+	check(err)
+	if _, err := bad.DialConn(ctx, M.ParseSocksaddr("invalid.test:80")); err == nil || !strings.Contains(err.Error(), "status code: 404") {
+		panic(fmt.Sprintf("invalid credentials did not get HTTP 404: %v", err))
+	}
+	options.Password = "fixture-密码"
+	client, err := hysteria2.NewClient(options)
+	check(err)
+	defer client.CloseWithError(os.ErrClosed)
+	var group sync.WaitGroup
+	for _, target := range []string{"echo.example:443", "[2001:db8::2]:8443", "reject.invalid:80"} {
+		group.Go(func() {
+			conn, err := client.DialConn(ctx, M.ParseSocksaddr(target))
+			check(err)
+			defer conn.Close()
+			deadline, _ := ctx.Deadline()
+			check(conn.SetDeadline(deadline))
+			if strings.HasPrefix(target, "reject.") {
+				_, _ = conn.Write([]byte("must not be forwarded"))
+				if _, err := conn.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), "fixture rejected target") {
+					panic(fmt.Sprintf("unexpected rejection: %v", err))
+				}
+				return
+			}
+			payload := bytes.Repeat([]byte("fixture-data"), 10_923)
+			writer := make(chan error, 1)
+			go func() {
+				_, err := conn.Write(payload)
+				writer <- err
+			}()
+			reply := make([]byte, len(payload))
+			_, err = io.ReadFull(conn, reply)
+			check(err)
+			check(<-writer)
+			if !bytes.Equal(reply, payload) {
+				panic("invalid Hysteria 2 TCP echo")
+			}
+		})
+	}
+	group.Wait()
 }
 
 func serveHysteria2(socket net.PacketConn, tlsConfig *tls.Config, mode, scenario string) {

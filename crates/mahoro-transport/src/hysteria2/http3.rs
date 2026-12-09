@@ -1,4 +1,4 @@
-//! Connects the HTTP/3 client to the same Quinn variant as the proxy streams.
+//! Connects HTTP/3 to the same Quinn variant as the proxy streams.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -11,6 +11,7 @@ use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, Wri
 use quinn_jls::{
     Connection, ConnectionError, ReadError, RecvStream, SendStream, VarInt, WriteError,
 };
+use tokio::sync::mpsc;
 
 type Bi = (SendStream, RecvStream);
 type Pending<T> = Option<Pin<Box<dyn Future<Output = Result<T, ConnectionError>> + Send>>>;
@@ -18,6 +19,7 @@ type Pending<T> = Option<Pin<Box<dyn Future<Output = Result<T, ConnectionError>>
 pub(super) struct Http3Connection {
     accept_uni: Pending<RecvStream>,
     accept_bi: Pending<Bi>,
+    routed_bi: Option<mpsc::Receiver<Bidi>>,
     open: Open,
 }
 
@@ -26,7 +28,15 @@ impl Http3Connection {
         Self {
             accept_uni: None,
             accept_bi: None,
+            routed_bi: None,
             open: Open::new(connection),
+        }
+    }
+
+    pub(super) fn server(connection: Connection, routed_bi: mpsc::Receiver<Bidi>) -> Self {
+        Self {
+            routed_bi: Some(routed_bi),
+            ..Self::new(connection)
         }
     }
 }
@@ -70,13 +80,25 @@ impl quic::Connection<Bytes> for Http3Connection {
             Box::pin(async move { connection.accept_uni().await })
         }))
         .map_err(connection_error)?;
-        Poll::Ready(Ok(Receive(stream)))
+        Poll::Ready(Ok(stream.into()))
     }
 
     fn poll_accept_bidi(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Bidi, ConnectionErrorIncoming>> {
+        if let Some(routed) = &mut self.routed_bi {
+            return Poll::Ready(ready!(routed.poll_recv(cx)).ok_or_else(|| {
+                self.open.connection.close_reason().map_or_else(
+                    || {
+                        ConnectionErrorIncoming::InternalError(
+                            "HTTP/3 stream dispatcher stopped".into(),
+                        )
+                    },
+                    connection_error,
+                )
+            }));
+        }
         let streams = ready!(poll_stream(cx, &mut self.accept_bi, || {
             let connection = self.open.connection.clone();
             Box::pin(async move { connection.accept_bi().await })
@@ -196,7 +218,19 @@ impl quic::SendStream<Bytes> for Transmit {
     }
 }
 
-pub(super) struct Receive(RecvStream);
+pub(super) struct Receive {
+    stream: RecvStream,
+    prefix: Option<Bytes>,
+}
+
+impl From<RecvStream> for Receive {
+    fn from(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            prefix: None,
+        }
+    }
+}
 
 impl quic::RecvStream for Receive {
     type Buf = Bytes;
@@ -205,8 +239,11 @@ impl quic::RecvStream for Receive {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+        if let Some(prefix) = self.prefix.take() {
+            return Poll::Ready(Ok(Some(prefix)));
+        }
         let mut buffer = [0; 4096];
-        let n = ready!(self.0.poll_read(cx, &mut buffer)).map_err(|error| match error {
+        let n = ready!(self.stream.poll_read(cx, &mut buffer)).map_err(|error| match error {
             ReadError::ConnectionLost(error) => stream_connection_error(error),
             ReadError::Reset(code) => terminated(code),
             error => StreamErrorIncoming::Unknown(Box::new(error)),
@@ -215,11 +252,11 @@ impl quic::RecvStream for Receive {
     }
 
     fn stop_sending(&mut self, code: u64) {
-        let _ = self.0.stop(varint(code));
+        let _ = self.stream.stop(varint(code));
     }
 
     fn recv_id(&self) -> StreamId {
-        stream_id(self.0.id())
+        stream_id(self.stream.id())
     }
 }
 
@@ -227,7 +264,19 @@ pub(super) struct Bidi(Transmit, Receive);
 
 impl From<Bi> for Bidi {
     fn from((send, receive): Bi) -> Self {
-        Self(Transmit::new(send), Receive(receive))
+        Self(Transmit::new(send), receive.into())
+    }
+}
+
+impl Bidi {
+    pub(super) fn with_prefix(send: SendStream, stream: RecvStream, prefix: Bytes) -> Self {
+        Self(
+            Transmit::new(send),
+            Receive {
+                stream,
+                prefix: Some(prefix),
+            },
+        )
     }
 }
 

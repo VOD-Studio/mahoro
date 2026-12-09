@@ -242,12 +242,7 @@ impl Fragment {
             return None;
         }
         let target = packet.split_to(len);
-        let (host, port) = std::str::from_utf8(&target).ok()?.rsplit_once(':')?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host);
-        let address = SocksAddr::parse_host_port(host, port.parse().ok()?);
+        let address = super::parse_address(std::str::from_utf8(&target).ok()?)?;
         Some((
             association,
             Self {
