@@ -7,7 +7,6 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_tls::jls::JlsClient;
-use mahoro_transport::restls::RestlsClient;
 use mahoro_transport::snell::{
     SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
 };
@@ -19,7 +18,7 @@ use crate::adapter::{
 
 use super::{
     ClientKeyFiles, ShadowTlsClient, SimpleObfsOptions, StreamTls, TlsLayer, dial_server_transport,
-    parse_alpn, parse_jls_plugin, validate_restls_fingerprint, validate_shadow_tls_fingerprint,
+    parse_alpn, parse_jls_plugin, parse_restls_plugin, validate_shadow_tls_fingerprint,
 };
 
 pub(super) struct SnellAdapter {
@@ -80,35 +79,10 @@ impl SnellTls {
         options: &StructureDecoder<'_>,
         fields: &StructureDecoder<'_>,
     ) -> Result<Self, String> {
-        let text = |key| {
-            options
-                .get_string_opt(key)
-                .map_err(|error| error.to_string())
-        };
-        let flag = |key| {
-            options
-                .get_bool_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(|error| error.to_string())
-        };
-        validate_restls_fingerprint(fields)?;
-        let tls = TlsClientOptions {
-            server_name: text("host")?,
-            certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
-            alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
-            skip_cert_verify: flag("skip-cert-verify")?,
-            fingerprint: text("fingerprint")?,
-            ..TlsClientOptions::default()
-        };
-        let client = RestlsClient::new(
-            &text("password")?.unwrap_or_default(),
-            &text("restls-script")?.unwrap_or_default(),
-            &text("version-hint")?.unwrap_or_default(),
-            flag("force-tls12")?,
-        )?;
+        let restls = parse_restls_plugin(options, fields)?;
         Ok(Self {
-            layer: TlsLayer::Restls(client),
-            options: tls,
+            layer: TlsLayer::Restls(restls.client),
+            options: restls.options,
             key_files: None,
         })
     }

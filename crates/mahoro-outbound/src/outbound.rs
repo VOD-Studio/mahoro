@@ -22,6 +22,7 @@ use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration};
+use mahoro_tls::ca::parse_fingerprint;
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
 use mahoro_tls::jls::JlsClient;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
@@ -1177,6 +1178,13 @@ enum ShadowsocksPlugin {
     V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
     SimpleObfs(SimpleObfsOptions),
     Jls(JlsClient),
+    Restls(Box<RestlsPlugin>),
+}
+
+#[derive(Debug)]
+struct RestlsPlugin {
+    client: RestlsClient,
+    options: TlsClientOptions,
 }
 
 #[derive(Debug)]
@@ -1331,6 +1339,12 @@ impl ShadowsocksAdapter {
             Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
             Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
             Some(ShadowsocksPlugin::Jls(jls)) => Box::new(jls.connect(stream).await?),
+            Some(ShadowsocksPlugin::Restls(restls)) => Box::new(
+                restls
+                    .client
+                    .connect(stream, &restls.options, &self.server)
+                    .await?,
+            ),
             _ => stream,
         };
         let stream: BoxedStream = match &self.cipher {
@@ -2188,6 +2202,50 @@ fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, S
     RestlsClient::new(&password, &script, &hint, false).map(Some)
 }
 
+fn parse_restls_plugin(
+    options: &StructureDecoder<'_>,
+    fields: &StructureDecoder<'_>,
+) -> Result<RestlsPlugin, String> {
+    let unset: Vec<_> = ["host", "password", "version-hint"]
+        .into_iter()
+        .filter(|key| options.get(key).is_none())
+        .collect();
+    if !unset.is_empty() {
+        return Err(format!("'' has unset fields: {}", unset.join(", ")));
+    }
+    validate_restls_fingerprint(fields)?;
+    let text = |key| {
+        options
+            .get_string_opt(key)
+            .map_err(|error| error.to_string())
+    };
+    let flag = |key| {
+        options
+            .get_bool_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    };
+    let client = RestlsClient::new(
+        &text("password")?.unwrap_or_default(),
+        &text("restls-script")?.unwrap_or_default(),
+        &text("version-hint")?.unwrap_or_default(),
+        flag("force-tls12")?,
+    )?;
+    let fingerprint = text("fingerprint")?.filter(|value| !value.is_empty());
+    if let Some(value) = &fingerprint {
+        parse_fingerprint(value).map_err(|error| error.to_string())?;
+    }
+    let options = TlsClientOptions {
+        server_name: text("host")?,
+        certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
+        alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+        skip_cert_verify: flag("skip-cert-verify")?,
+        fingerprint,
+        ..TlsClientOptions::default()
+    };
+    Ok(RestlsPlugin { client, options })
+}
+
 fn parse_trojan_jls(
     fields: &StructureDecoder<'_>,
     server: &str,
@@ -2770,6 +2828,27 @@ pub fn parse_proxy_at(
                         &StructureDecoder::new_weak(options),
                         &StructureDecoder::new_weak(map),
                     )?))
+                }
+                Some("restls") => {
+                    let empty = IndexMap::new();
+                    let options = match map.get("plugin-opts") {
+                        None | Some(DynValue::Null) => &empty,
+                        Some(DynValue::Map(options)) => options,
+                        Some(_) => return Err("Restls plugin options must be a mapping".to_owned()),
+                    };
+                    let address = if adapter.server.contains(':') {
+                        format!("[{}]:{port}", adapter.server)
+                    } else {
+                        format!("{}:{port}", adapter.server)
+                    };
+                    let restls = parse_restls_plugin(
+                        &StructureDecoder::new_weak(options),
+                        &StructureDecoder::new_weak(map),
+                    )
+                    .map_err(|error| {
+                        format!("ss {address} initialize restls-plugin error: {error}")
+                    })?;
+                    Some(ShadowsocksPlugin::Restls(Box::new(restls)))
                 }
                 _ => None,
             };

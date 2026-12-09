@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named Shadowsocks listeners over Restls with pinned mihomo."""
+"""Compare Shadowsocks outbounds and named Restls listeners with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -29,7 +29,7 @@ COVER_NAMES = ("tls12", "tls13", "tls13", "force-tls12", "tls13")
 METHODS = [(*method, cover) for method, cover in zip(jls["METHODS"], COVER_NAMES, strict=True)]
 
 
-def verify(client, server, covers, raw_cover, tcp_port, udp_port):
+def verify(client, server, covers, raw_cover, tcp_port, udp_port, *, reference_client):
     ctl, mixed, client_ctl, client_mixed, raw_port, conflict, *ports = free_ports(6 + 2 * len(METHODS))
     tcp_ports, stream_ports = ports[:len(METHODS)], ports[len(METHODS):]
     listeners, proxies = [], []
@@ -66,6 +66,13 @@ def verify(client, server, covers, raw_cover, tcp_port, udp_port):
     ])
     classic_user = next(node for node in proxies if node["name"] == "ClassicUser")
     proxies.append(classic_user | {"name": "WrongInner", "password": "wrong"})
+    if not reference_client:
+        stream_node = next(node for node in proxies if node["name"] == "Stream")
+        options = stream_node["plugin-opts"]
+        proxies.extend([
+            stream_node | {"name": "WrongPin", "plugin-opts": options | {"fingerprint": "00" * 32}},
+            stream_node | {"name": "WrongOuter", "plugin-opts": options | {"password": "wrong"}},
+        ])
     server_config = f"""mixed-port: {mixed}
 mode: rule
 find-process-mode: off
@@ -114,12 +121,22 @@ rules: ['MATCH,Choose']
             select(client_ctl, "Classic")
             with proxy_client(client_mixed, tcp_port, "socks5") as stream:
                 assert read(stream, len(GREETING)) == GREETING
-            assert covers["tls12"].sessions.get(timeout=5) == ("TLSv1.2", True)
-            print(f"{client} -> {server}: Shadowsocks Restls TLS 1.2 ticket resumption passed", flush=True)
+            assert covers["tls12"].sessions.get(timeout=5) == ("TLSv1.2", reference_client)
+            mode = "ticket resumption" if reference_client else "full handshake"
+            print(f"{client} -> {server}: Shadowsocks Restls TLS 1.2 {mode} passed", flush=True)
 
             select(client_ctl, "WrongInner")
             jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
             assert covers["force-tls12"].sessions.get(timeout=5) == ("TLSv1.2", False)
+            if not reference_client:
+                for name in ("WrongPin", "WrongOuter"):
+                    select(client_ctl, name)
+                    jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
+                with ExitStack() as flows:
+                    sock = socks["start_client"](flows, seconds=5)
+                    socks["exchange"](sock, client_mixed, socks["target"](LOOPBACK, udp_port),
+                                      b"independent native UDP")
+                    expect_session(ctl, "Stream", "udp", "", "Datagram")
             with socket.socket() as check:
                 assert check.connect_ex((LOOPBACK, conflict)) != 0
             print(f"{server}: Shadowsocks authentication and exclusive security validation passed", flush=True)
@@ -162,9 +179,15 @@ def main():
         raw = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["RawEcho"])))
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        verify(original, original, covers, raw, tcp, datagram, reference_client=True)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), covers, raw, tcp, datagram)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, covers, raw, tcp, datagram, reference_client=True)
+                verify(binary, original, covers, raw, tcp, datagram, reference_client=False)
+        if args.build:
+            build = str(Path(args.build).resolve())
+            verify(build, build, covers, raw, tcp, datagram, reference_client=False)
 
 
 if __name__ == "__main__":
