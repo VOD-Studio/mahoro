@@ -13,6 +13,7 @@ import tempfile
 
 
 carrier = runpy.run_path(str(Path(__file__).resolve().with_name("shadowquic-carrier-parity.py")))
+outbound = runpy.run_path(str(Path(__file__).resolve().with_name("shadowquic-outbound-parity.py")))
 daemon, free_ports, serving = (carrier[name] for name in ("daemon", "free_ports", "serving"))
 LOOPBACK, USER, PASSWORD = (carrier[name] for name in ("LOOPBACK", "USER", "PASSWORD"))
 request, snapshot = (carrier["socks"][name] for name in ("request", "snapshot"))
@@ -78,12 +79,51 @@ def verify(probe, binary, original, version, target):
           flush=True)
 
 
+def verify_version_probe(probe, binary, original, version, target, negotiate):
+    other = "v2" if version == "v1" else "v1"
+    with tempfile.TemporaryDirectory(prefix="shadowquic-version-probe-") as directory, ExitStack() as stack:
+        certificate = str(Path(directory, "cover.der"))
+        cover = stack.enter_context(cover_listener(probe, version if negotiate else other, certificate))
+        ctl, mixed, inbound = free_ports(3)
+        listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                    "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                    "jls-upstream": {"addr": f"{LOOPBACK}:{cover}", "sni": "localhost"}}
+        config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
+                  "rules": [f"IN-USER,{USER},DIRECT", f"DST-PORT,{cover},DIRECT", "MATCH,REJECT"]}
+        log = Path(directory, "fallback.log")
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        if negotiate:
+            client_ctl, client_mixed = free_ports(2)
+            proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": inbound,
+                     "username": USER, "password": PASSWORD, "sni": "localhost",
+                     "quic-versions": [other, version]}
+            client = {"mixed-port": client_mixed, "mode": "rule", "log-level": "warning",
+                      "rules": ["MATCH,Peer"], "proxies": [proxy]}
+            stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed))
+            address = carrier["socks"]["target"](LOOPBACK, target)
+            with outbound["tunnel"](client_mixed, address) as stream:
+                outbound["exchange_tcp"](stream, b"JLS after upstream version negotiation")
+                connections = snapshot(ctl)["connections"] or []
+                assert any(row["metadata"]["inboundUser"] == USER for row in connections), connections
+        else:
+            subprocess.run([probe, "cover-client", other, f"{LOOPBACK}:{inbound}", certificate],
+                           check=True, timeout=6)
+        connections = snapshot(ctl)["connections"] or []
+        assert any(row["metadata"]["destinationPort"] == str(cover) and
+                   row["metadata"]["type"] == "Inner" for row in connections), connections
+        assert not log.exists() or not log.read_bytes(), log
+    result = "upstream Version Negotiation followed by JLS" if negotiate else "ordinary QUIC upstream"
+    print(f"{binary}: {other} probe to {version} listener, {result} passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--probe", default="target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe")
+    parser.add_argument("--version-probes", action="store_true", help="include locally unsupported QUIC versions")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
     probe = str(Path(args.probe).resolve())
@@ -91,6 +131,9 @@ def main():
         for version in ("v1", "v2"):
             for binary in binaries:
                 verify(probe, binary, binaries[0], version, target)
+                if args.version_probes:
+                    for negotiate in (False, True):
+                        verify_version_probe(probe, binary, binaries[0], version, target, negotiate)
 
 
 if __name__ == "__main__":

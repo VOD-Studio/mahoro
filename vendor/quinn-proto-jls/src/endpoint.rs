@@ -150,7 +150,7 @@ impl Endpoint {
     ) -> Option<DatagramEvent> {
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
-        let event = match PartialDecode::new(
+        let event = match PartialDecode::with_rejected_datagram(
             data,
             &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
             &self.config.supported_versions,
@@ -163,13 +163,20 @@ impl Endpoint {
                 first_decode,
                 remaining,
             },
-            Err(PacketDecodeError::UnsupportedVersion {
-                src_cid,
-                dst_cid,
-                version,
-            }) => {
+            Err((
+                PacketDecodeError::UnsupportedVersion {
+                    src_cid,
+                    dst_cid,
+                    version,
+                },
+                data,
+            )) => {
                 if self.server_config.is_none() {
                     debug!("dropping packet with unsupported version");
+                    return None;
+                }
+                if let Some(forwarder) = &self.config.jls_packet_forwarder {
+                    forwarder.probe(remote, local_ip, version, src_cid, &data);
                     return None;
                 }
                 // RFC 9000 §5.2.2: "Servers MUST drop smaller packets that specify unsupported
@@ -203,7 +210,7 @@ impl Endpoint {
                     src_ip: local_ip,
                 }));
             }
-            Err(e) => {
+            Err((e, _)) => {
                 trace!("malformed header: {}", e);
                 return None;
             }
@@ -1210,6 +1217,16 @@ impl Endpoint {
 pub trait JlsPacketForwarder: Send + Sync {
     /// Begin forwarding captured packets. The transmit sizes delimit the original datagrams.
     fn start(&self, remote: SocketAddr, local: Option<IpAddr>, data: &[u8], packets: &[Transmit]);
+
+    /// Let the configured upstream handle a datagram using a locally unsupported version.
+    fn probe(
+        &self,
+        remote: SocketAddr,
+        local: Option<IpAddr>,
+        version: u32,
+        source: ConnectionId,
+        data: &[u8],
+    );
 
     /// Forward a later datagram when a route exists. Both slices belong to the same datagram.
     fn forward(&self, remote: SocketAddr, local: Option<IpAddr>, first: &[u8], rest: &[u8]) -> bool;

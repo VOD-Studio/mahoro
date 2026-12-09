@@ -239,7 +239,7 @@
 | 9 | `transport/trusttunnel/` | 1177 | 0 | 3 (0) | native-rust + app-replay | open |
 | 10 | `listener/jls/` | 41 | 76 | 2 (0) | native-rust + app-replay | in_progress (Named Snell, Trojan and Shadowsocks listeners verified, including authenticated routing and rate-limited fallback. Other listener integrations pending.) |
 | 10 | `listener/restls/` | 35 | 79 | 1 (0) | native-rust + app-replay | in_progress (Named Snell, Trojan and Shadowsocks with routed TLS and raw fallback verified. Snell and Shadowsocks fallback rate limiting verified. Other listener integrations pending.) |
-| 10 | `listener/shadowquic/` | 219 | 47 | 1 (0) | native-rust + app-replay | in_progress (Named v1/v2 listeners carry TCP and both UDP modes with authenticated user metadata. Pinned Go comparisons verify proxy and rule-based JLS upstream forwarding and credential reload. Upstream path migration and authentication spanning multiple Initial datagrams remain pending.) |
+| 10 | `listener/shadowquic/` | 219 | 47 | 1 (0) | native-rust + app-replay | in_progress (Named v1/v2 listeners carry TCP and both UDP modes with authenticated user metadata. Pinned Go comparisons verify proxy and rule-based JLS upstream forwarding, unsupported-version probes and credential reload. Upstream path migration and authentication spanning multiple Initial datagrams remain pending.) |
 | 10 | `listener/sudoku/` | 285 | 53 | 1 (0) | native-rust + app-replay | open |
 | 10 | `listener/trusttunnel/` | 169 | 68 | 1 (0) | native-rust + app-replay | open |
 

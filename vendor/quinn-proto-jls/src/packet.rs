@@ -37,9 +37,26 @@ impl PartialDecode {
         supported_versions: &[u32],
         grease_quic_bit: bool,
     ) -> Result<(Self, Option<BytesMut>), PacketDecodeError> {
+        Self::with_rejected_datagram(bytes, cid_parser, supported_versions, grease_quic_bit)
+            .map_err(|(error, _)| error)
+    }
+
+    pub(crate) fn with_rejected_datagram(
+        bytes: BytesMut,
+        cid_parser: &(impl ConnectionIdParser + ?Sized),
+        supported_versions: &[u32],
+        grease_quic_bit: bool,
+    ) -> Result<(Self, Option<BytesMut>), (PacketDecodeError, BytesMut)> {
         let mut buf = io::Cursor::new(bytes);
-        let plain_header =
-            ProtectedHeader::decode(&mut buf, cid_parser, supported_versions, grease_quic_bit)?;
+        let plain_header = match ProtectedHeader::decode(
+            &mut buf,
+            cid_parser,
+            supported_versions,
+            grease_quic_bit,
+        ) {
+            Ok(header) => header,
+            Err(error) => return Err((error, buf.into_inner())),
+        };
         let dgram_len = buf.get_ref().len();
         let packet_len = plain_header
             .payload_len()
@@ -47,8 +64,9 @@ impl PartialDecode {
             .unwrap_or(dgram_len);
         match dgram_len.cmp(&packet_len) {
             Ordering::Equal => Ok((Self { plain_header, buf }, None)),
-            Ordering::Less => Err(PacketDecodeError::InvalidHeader(
-                "packet too short to contain payload length",
+            Ordering::Less => Err((
+                PacketDecodeError::InvalidHeader("packet too short to contain payload length"),
+                buf.into_inner(),
             )),
             Ordering::Greater => {
                 let rest = Some(buf.get_mut().split_off(packet_len));

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use mahoro_tls::jls::JlsServer;
@@ -12,7 +12,7 @@ use quinn_jls::udp::Transmit;
 use quinn_jls::{
     Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
 };
-use quinn_proto_jls::{JlsPacketForwarder, Transmit as ProtoTransmit};
+use quinn_proto_jls::{ConnectionId, JlsPacketForwarder, Transmit as ProtoTransmit};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -20,6 +20,7 @@ use super::Session;
 
 const MAX_FALLBACK_FLOWS: usize = 256;
 const MAX_FALLBACK_FLOWS_PER_IP: usize = 16;
+const MAX_VERSION_PROBES: usize = 64;
 const FALLBACK_QUEUE: usize = 128;
 // A single QUIC datagram must fit even when the configured rate is low.
 const MIN_BURST: f64 = 1452.0;
@@ -44,6 +45,37 @@ struct Path {
     local: Option<IpAddr>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VersionProbe {
+    path: Path,
+    version: u32,
+    source: ConnectionId,
+}
+
+#[derive(Default)]
+struct ForwardPaths {
+    active: HashMap<Path, ForwardPath>,
+    probing: HashMap<VersionProbe, ForwardPath>,
+}
+
+impl ForwardPaths {
+    fn prune(&mut self) {
+        self.active.retain(|_, flow| !flow.sender.is_closed());
+        self.probing.retain(|_, flow| !flow.sender.is_closed());
+    }
+
+    fn can_open(&self, path: Path) -> bool {
+        self.active.len() < MAX_FALLBACK_FLOWS
+            && !self.active.contains_key(&path)
+            && self
+                .active
+                .keys()
+                .filter(|key| key.remote.ip() == path.remote.ip())
+                .count()
+                < MAX_FALLBACK_FLOWS_PER_IP
+    }
+}
+
 type Replies = mpsc::Sender<(Path, Vec<u8>)>;
 
 pub struct FallbackFlow {
@@ -56,10 +88,25 @@ pub struct FallbackReply {
     path: Path,
     sender: Replies,
     limiter: Arc<Mutex<RateLimit>>,
+    probe: Option<(VersionProbe, Weak<Mutex<ForwardPaths>>)>,
 }
 
 impl FallbackReply {
     pub async fn send(&self, payload: Vec<u8>) -> io::Result<()> {
+        let version_negotiation = payload.first().is_some_and(|first| first & 0x80 != 0)
+            && payload.get(1..5) == Some(&[0; 4]);
+        if !version_negotiation
+            && let Some((probe, paths)) = &self.probe
+            && let Some(paths) = paths.upgrade()
+        {
+            let mut paths = paths.lock().expect("JLS upstream paths");
+            if let Some(flow) = paths.probing.remove(probe) {
+                if !paths.can_open(probe.path) {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                paths.active.insert(probe.path, flow);
+            }
+        }
         if self
             .limiter
             .lock()
@@ -76,7 +123,7 @@ impl FallbackReply {
 }
 
 struct Forwarder {
-    flows: Mutex<HashMap<Path, ForwardPath>>,
+    paths: Arc<Mutex<ForwardPaths>>,
     incoming: mpsc::Sender<FallbackFlow>,
     replies: Replies,
     rate_limit: u64,
@@ -87,6 +134,50 @@ struct ForwardPath {
     limiter: RateLimit,
 }
 
+impl ForwardPath {
+    fn enqueue(&mut self, first: &[u8], rest: &[u8]) {
+        let size = first.len() + rest.len();
+        if self.limiter.allow(size)
+            && let Ok(permit) = self.sender.try_reserve()
+        {
+            let mut packet = Vec::with_capacity(size);
+            packet.extend_from_slice(first);
+            packet.extend_from_slice(rest);
+            permit.send(packet);
+        }
+    }
+}
+
+impl Forwarder {
+    fn open<'a>(
+        &self,
+        path: Path,
+        probe: Option<VersionProbe>,
+        captured: impl Iterator<Item = &'a [u8]>,
+    ) -> Option<ForwardPath> {
+        let (sender, packets) = mpsc::channel(FALLBACK_QUEUE);
+        for packet in captured {
+            if sender.try_send(packet.to_vec()).is_err() {
+                break;
+            }
+        }
+        let flow = FallbackFlow {
+            packets,
+            reply: FallbackReply {
+                path,
+                sender: self.replies.clone(),
+                limiter: Arc::new(Mutex::new(RateLimit::new(self.rate_limit))),
+                probe: probe.map(|key| (key, Arc::downgrade(&self.paths))),
+            },
+        };
+        self.incoming.try_send(flow).ok()?;
+        Some(ForwardPath {
+            sender,
+            limiter: RateLimit::new(self.rate_limit),
+        })
+    }
+}
+
 impl JlsPacketForwarder for Forwarder {
     fn start(
         &self,
@@ -95,45 +186,49 @@ impl JlsPacketForwarder for Forwarder {
         data: &[u8],
         packets: &[ProtoTransmit],
     ) {
-        let mut flows = self.flows.lock().expect("JLS upstream paths");
-        flows.retain(|_, flow| !flow.sender.is_closed());
+        let mut paths = self.paths.lock().expect("JLS upstream paths");
+        paths.prune();
         let path = Path { remote, local };
-        if flows.contains_key(&path)
-            || flows.len() >= MAX_FALLBACK_FLOWS
-            || flows
-                .keys()
-                .filter(|path| path.remote.ip() == remote.ip())
-                .count()
-                >= MAX_FALLBACK_FLOWS_PER_IP
-        {
+        if !paths.can_open(path) {
             return;
         }
-        let (sender, receiver) = mpsc::channel(FALLBACK_QUEUE);
-        let mut offset = 0;
-        for packet in packets {
-            let end = offset + packet.size;
-            // Captured datagrams precede the ongoing rate limit.
-            if sender.try_send(data[offset..end].to_vec()).is_err() {
-                break;
-            }
-            offset = end;
+        // Captured datagrams precede the ongoing rate limit.
+        let captured = packets.iter().scan(data, |remaining, packet| {
+            let (datagram, rest) = remaining.split_at(packet.size);
+            *remaining = rest;
+            Some(datagram)
+        });
+        if let Some(flow) = self.open(path, None, captured) {
+            paths.active.insert(path, flow);
         }
-        let flow = FallbackFlow {
-            packets: receiver,
-            reply: FallbackReply {
-                path,
-                sender: self.replies.clone(),
-                limiter: Arc::new(Mutex::new(RateLimit::new(self.rate_limit))),
-            },
+    }
+
+    fn probe(
+        &self,
+        remote: SocketAddr,
+        local: Option<IpAddr>,
+        version: u32,
+        source: ConnectionId,
+        data: &[u8],
+    ) {
+        let mut paths = self.paths.lock().expect("JLS upstream paths");
+        paths.prune();
+        let path = Path { remote, local };
+        if let Some(flow) = paths.active.get_mut(&path) {
+            flow.enqueue(data, &[]);
+            return;
+        }
+        let probe = VersionProbe {
+            path,
+            version,
+            source,
         };
-        if self.incoming.try_send(flow).is_ok() {
-            flows.insert(
-                path,
-                ForwardPath {
-                    sender,
-                    limiter: RateLimit::new(self.rate_limit),
-                },
-            );
+        if let Some(flow) = paths.probing.get_mut(&probe) {
+            flow.enqueue(data, &[]);
+        } else if paths.probing.len() < MAX_VERSION_PROBES
+            && let Some(flow) = self.open(path, Some(probe), std::iter::once(data))
+        {
+            paths.probing.insert(probe, flow);
         }
     }
 
@@ -144,22 +239,14 @@ impl JlsPacketForwarder for Forwarder {
         first: &[u8],
         rest: &[u8],
     ) -> bool {
-        let mut flows = self.flows.lock().expect("JLS upstream paths");
-        let Some(flow) = flows.get_mut(&Path { remote, local }) else {
+        let mut paths = self.paths.lock().expect("JLS upstream paths");
+        let Some(flow) = paths.active.get_mut(&Path { remote, local }) else {
             return false;
         };
         if flow.sender.is_closed() {
             return false;
         }
-        let size = first.len() + rest.len();
-        if flow.limiter.allow(size)
-            && let Ok(permit) = flow.sender.try_reserve()
-        {
-            let mut packet = Vec::with_capacity(size);
-            packet.extend_from_slice(first);
-            packet.extend_from_slice(rest);
-            permit.send(packet);
-        }
+        flow.enqueue(first, rest);
         true
     }
 }
@@ -242,7 +329,7 @@ impl Server {
             incoming,
             replies,
             rate_limit: options.rate_limit,
-            flows: Mutex::default(),
+            paths: Arc::default(),
         });
         let mut config = EndpointConfig::default();
         config

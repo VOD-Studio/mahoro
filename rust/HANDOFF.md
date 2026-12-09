@@ -200,6 +200,7 @@
 - ShadowQUIC 出站支持 `dialer-proxy`，与 DoQ 共用有界 UDP 转发队列。SOCKS5 上游的 **12/12** 组对照覆盖 QUIC v1/v2 与两种 UDP 模式，并用上游连接记录核对 QUIC 只占用一条 UDP 关联。直连和代理用例的 Front Door 回退日志均为空，DoQ 直连与 `respect-rules` 路由回归通过。 [ShadowQUIC 代理拨号对照](app-cases/shadowquic-outbound-parity.py) · [DoQ 路由对照](app-cases/dns-quic-routing-parity.py)
 - 命名 ShadowQUIC 入站接入真实 TCP/UDP 隧道、`IN-USER` 和控制面连接信息。三个二进制交叉作为客户端和服务端，固定 QUIC v1/v2 各跑两种 UDP 模式，**36/36** 通过。普通 QUIC 和错误凭据经 `jls-upstream` 进入原生 UDP 路由，支持按规则选路、显式代理及转发限速。**6/6** 组对照通过普通 QUIC 转发、经 SOCKS5 代理和同端口凭据重载。普通 QUIC 的多路径转发、跨多个 Initial 的鉴权及高级 QUIC 参数仍待迁移。 [认证流量实机对照](app-cases/shadowquic-outbound-parity.py) · [转发和重载实机对照](app-cases/shadowquic-inbound-parity.py)
 - JLS 客户端认证后可查询连接的丢包数、发送包数、毫秒 RTT 和当前 MTU。QUIC v1/v2 的 **6/6** 组实机对照校验返回长度和字节序、数据传输后发送包数递增，以及未知扩展和用户管理返回 `NotAvailable`。 [连接统计实机对照](app-cases/shadowquic-inbound-parity.py)
+- ShadowQUIC 监听器把本地不支持的 QUIC 版本探测转发到 `jls-upstream`。上游接受普通 QUIC 后继续转发，上游返回 Version Negotiation 时保留客户端切换版本后进行 JLS 鉴权的机会。**12/12** 组实测覆盖 v1/v2 双向探测、普通 QUIC 回包及固定版 Mihomo 客户端重新鉴权。 [版本探测实机对照](app-cases/shadowquic-inbound-parity.py)
 
 ## VLESS UDP
 
