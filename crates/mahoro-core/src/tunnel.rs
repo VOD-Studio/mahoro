@@ -44,7 +44,7 @@ use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
 use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::sniffer::Sniffer;
-use crate::stats::{ConnectionManager, NewTrackerParams};
+use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 use crate::udp::UdpPacket;
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
@@ -55,6 +55,14 @@ fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
 
 const RELAY_BUF_SIZE: usize = 32 * 1024;
 const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(200);
+
+struct CloseTrackerOnDrop<'a>(&'a ConnectionTracker);
+
+impl Drop for CloseTrackerOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 /// Serializable rule info entry returned by `GET /rules`.
 #[derive(Debug, Clone, Serialize)]
@@ -1197,6 +1205,7 @@ impl Tunnel {
             initial_download: 0,
             push_to_manager: true,
         });
+        let _close_tracker = CloseTrackerOnDrop(&tracker);
 
         if outbound.as_ref().is_terminal() {
             // Closing the terminal outbound removes its tracker. Its independent
@@ -1230,9 +1239,7 @@ impl Tunnel {
             tracker.record_upload(sniffed_prefix.len() as i64);
         }
 
-        let relay_res = relay_bidirectional(inbound, outbound, &tracker, &cancel).await;
-        tracker.close();
-        relay_res
+        relay_bidirectional(inbound, outbound, &tracker, &cancel).await
     }
 }
 
@@ -1391,7 +1398,7 @@ impl DnsDatagram for DnsRouteDatagram {
 async fn relay_bidirectional<A, B>(
     a: A,
     b: B,
-    tracker: &crate::stats::ConnectionTracker,
+    tracker: &ConnectionTracker,
     cancel: &Notify,
 ) -> io::Result<()>
 where
@@ -1467,6 +1474,41 @@ mod tests {
 
     use crate::stats::ConnectionManager;
     use crate::tunnel::Tunnel;
+
+    #[tokio::test]
+    async fn cancelled_tcp_relay_unregisters_its_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let stats = ConnectionManager::new();
+        let tunnel = Tunnel::new(
+            TunnelMode::Direct,
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+            Arc::new(Dialer::default()),
+            stats.clone(),
+            None,
+        );
+        let (mut client, inbound) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(async move {
+            let metadata = Metadata {
+                network: Network::Tcp,
+                dst_ip: Some(destination.ip()),
+                dst_port: destination.port(),
+                ..Metadata::default()
+            };
+            tunnel.handle_tcp(inbound, metadata).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (mut target, _) = listener.accept().await.unwrap();
+            client.write_all(b"active").await.unwrap();
+            target.read_exact(&mut [0; 6]).await.unwrap();
+            assert_eq!(stats.snapshot().connections.len(), 1);
+            relay.abort();
+            assert!(relay.await.unwrap_err().is_cancelled());
+            assert!(stats.snapshot().connections.is_empty());
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn tunnel_routes_rules_fakeip_modes_and_relays_with_stats() {
