@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gotatun::device::{Device, DeviceBuilder, Peer};
@@ -19,7 +20,8 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::dialer::DialOptions;
 use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc};
+use tokio::time::Instant;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
@@ -37,6 +39,7 @@ pub(super) struct WireGuard {
     mtu: u16,
     udp: bool,
     preference: DirectIpPreference,
+    refresh_interval: Option<Duration>,
     interface: Option<String>,
     routing_mark: Option<u32>,
     delays: DelayStore,
@@ -62,9 +65,9 @@ impl WireGuard {
         if flag(config, "remote-dns-resolve")? && !list(config, "dns")?.is_empty() {
             return Err("WireGuard remote DNS is not available in this build".to_owned());
         }
-        if number(config, "refresh-server-ip-interval")? > 0 {
-            return Err("WireGuard endpoint refresh is not available in this build".to_owned());
-        }
+        let refresh_interval = number(config, "refresh-server-ip-interval")?;
+        let refresh_interval =
+            (refresh_interval != 0).then(|| Duration::from_secs(refresh_interval.max(0) as u64));
         if let Some(DynValue::Map(stack)) = config.get("ip-stack") {
             let config = StructureDecoder::new_weak(stack);
             let mode = string(&config, "mode")?.to_lowercase();
@@ -140,6 +143,7 @@ impl WireGuard {
             keepalive: (keepalive != 0).then_some(keepalive),
             udp: flag(config, "udp")?,
             preference: DirectIpPreference::from_config(&string(config, "ip-version")?),
+            refresh_interval,
             interface: (!interface.is_empty()).then_some(interface),
             routing_mark: (routing_mark != 0).then_some(routing_mark),
             delays: DelayStore::default(),
@@ -148,12 +152,17 @@ impl WireGuard {
         })
     }
 
-    async fn ready(&self, context: &DialContext) -> io::Result<&Arc<Runtime>> {
-        self.runtime.get_or_try_init(|| self.start(context)).await
+    async fn ready(&self, context: &DialContext) -> io::Result<Arc<Runtime>> {
+        let runtime = self.runtime.get_or_try_init(|| self.start(context)).await?;
+        if let Some(interval) = self.refresh_interval
+            && let Err(error) = self.refresh(context, runtime, interval).await
+        {
+            tracing::warn!(proxy = %self.name, %error, "WireGuard endpoint refresh failed");
+        }
+        Ok(runtime.clone())
     }
 
-    async fn start(&self, context: &DialContext) -> io::Result<Arc<Runtime>> {
-        let mut peers = Vec::with_capacity(self.peers.len());
+    async fn resolve_endpoints(&self, context: &DialContext) -> io::Result<Vec<socket::Endpoint>> {
         let mut endpoints = Vec::with_capacity(self.peers.len());
         for config in &self.peers {
             let metadata = Metadata {
@@ -161,12 +170,70 @@ impl WireGuard {
                 dst_port: config.port,
                 ..Default::default()
             };
-            let endpoint = resolve_direct_udp_target(
+            let address = resolve_direct_udp_target(
                 context.resolver.proxy_server(),
                 &metadata,
                 self.preference,
             )
             .await?;
+            endpoints.push((address, config.reserved));
+        }
+        Ok(endpoints)
+    }
+
+    async fn refresh(
+        &self,
+        context: &DialContext,
+        runtime: &Arc<Runtime>,
+        interval: Duration,
+    ) -> io::Result<()> {
+        let Ok(mut updated_at) = runtime.endpoints_updated_at.clone().try_lock_owned() else {
+            return Ok(());
+        };
+        if updated_at.elapsed() <= interval {
+            return Ok(());
+        }
+        let endpoints = self.resolve_endpoints(context).await?;
+        let previous = runtime.transport.endpoints()?;
+        let changed: Vec<_> = self
+            .peers
+            .iter()
+            .zip(&endpoints)
+            .zip(&previous)
+            .filter(|((_, endpoint), previous)| endpoint != previous)
+            .map(|((peer, &(endpoint, _)), _)| (peer.public_key, endpoint))
+            .collect();
+        if changed.is_empty() {
+            *updated_at = Instant::now();
+            return Ok(());
+        }
+        let binding = runtime.transport.prepare_refresh(endpoints).await?;
+        let runtime = runtime.clone();
+        // Finish the peer and socket update together if the initiating connection is cancelled.
+        tokio::spawn(async move {
+            runtime
+                .device
+                .write(async |device| {
+                    for (public_key, endpoint) in changed {
+                        device
+                            .modify_peer(&public_key, |peer| peer.set_endpoint(Some(endpoint)))
+                            .await;
+                    }
+                    runtime.transport.install(binding);
+                })
+                .await
+                .map_err(io::Error::other)?;
+            *updated_at = Instant::now();
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn start(&self, context: &DialContext) -> io::Result<Arc<Runtime>> {
+        let mut peers = Vec::with_capacity(self.peers.len());
+        let endpoints = self.resolve_endpoints(context).await?;
+        for (config, &(endpoint, _)) in self.peers.iter().zip(&endpoints) {
             let mut peer = Peer::new(config.public_key).with_endpoint(endpoint);
             peer.preshared_key = config.preshared_key;
             peer.keepalive = self.keepalive;
@@ -180,7 +247,6 @@ impl WireGuard {
                 );
             }
             peers.push(peer);
-            endpoints.push((endpoint, config.reserved));
         }
         let (stack, input, output) = IpStack::open(&self.local_addresses, self.mtu);
         let mut options: DialOptions = context.dialer.default_options().clone();
@@ -192,7 +258,7 @@ impl WireGuard {
         }
         let transport = Transport::new(context, endpoints, options, self.backoff.clone());
         let device = DeviceBuilder::new()
-            .with_udp(transport)
+            .with_udp(transport.clone())
             .with_ip_pair(
                 IpWrite(input),
                 IpRead {
@@ -206,8 +272,10 @@ impl WireGuard {
             .await
             .map_err(io::Error::other)?;
         Ok(Arc::new(Runtime {
-            _device: device,
+            device,
             stack,
+            transport,
+            endpoints_updated_at: Arc::new(Mutex::new(Instant::now())),
         }))
     }
 
@@ -355,7 +423,7 @@ impl ProxyAdapter for WireGuard {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let runtime = self.ready(context).await?.clone();
+            let runtime = self.ready(context).await?;
             let target = self.destination(metadata, context).await?;
             let io = runtime.stack.connect_tcp(target).await?;
             Ok(crate::adapter::with_remote_ip(
@@ -374,7 +442,7 @@ impl ProxyAdapter for WireGuard {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let runtime = self.ready(context).await?.clone();
+            let runtime = self.ready(context).await?;
             let destination = self.destination(metadata, context).await?;
             let socket = runtime.stack.bind_udp().await?;
             Ok(TrackedDatagram {
@@ -404,8 +472,10 @@ impl ProxyAdapter for WireGuard {
 
 struct Runtime {
     // Dropping the device stops its workers before closing the link.
-    _device: Device<(Transport, IpWrite, IpRead)>,
+    device: Device<(Transport, IpWrite, IpRead)>,
     stack: IpStack,
+    transport: Transport,
+    endpoints_updated_at: Arc<Mutex<Instant>>,
 }
 
 struct IpWrite(IpInput);

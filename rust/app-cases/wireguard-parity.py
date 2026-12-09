@@ -2,16 +2,18 @@
 """Exercise native WireGuard against peers built from Mihomo's pinned Go dependencies."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import runpy
 import select
 import socket
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
+import time
 
 
 CASES = Path(__file__).resolve().parent
@@ -47,21 +49,24 @@ class WireGuardRelay(socketserver.BaseRequestHandler):
     def handle(self):
         data, udp = self.request
         state = self.server
-        header = b"\0\0\0" + target(*state.peer)
-        if self.client_address == state.peer:
-            if state.client is not None:
-                udp.sendto(header + data, state.client)
-        elif data.startswith(header):
-            state.client = self.client_address
-            state.forwarded += 1
-            udp.sendto(data[len(header):], state.peer)
+        if self.client_address in state.peers:
+            client = state.peers[self.client_address]
+            if client is not None:
+                udp.sendto(b"\0\0\0" + target(*self.client_address) + data, client)
+            return
+        for peer in state.peers:
+            header = b"\0\0\0" + target(*peer)
+            if data.startswith(header):
+                state.peers[peer] = self.client_address
+                state.forwarded += 1
+                udp.sendto(data[len(header):], peer)
+                return
 
 
 @contextmanager
-def relay(peer_port):
+def relay(*peers):
     udp = socketserver.UDPServer((LOOPBACK, 0), WireGuardRelay)
-    udp.peer = (LOOPBACK, peer_port)
-    udp.client = None
+    udp.peers = dict.fromkeys(peers)
     udp.forwarded = 0
     control = socketserver.ThreadingTCPServer((LOOPBACK, 0), socks["RelayControl"])
     control.relay_port = udp.server_address[1]
@@ -96,7 +101,8 @@ def config(mixed, first, second=None, upstream=None):
                        "log-level": "debug", "rules": ["MATCH,wg"]})
 
 
-def check_tcp(mixed, service):
+@contextmanager
+def connect_tcp(mixed, service):
     with socket.create_connection((LOOPBACK, mixed), timeout=7) as stream:
         stream.sendall(b"\x05\x01\x00")
         assert read(stream, 2) == b"\x05\x00"
@@ -104,6 +110,11 @@ def check_tcp(mixed, service):
         reply = read(stream, 4)
         assert reply[:3] == b"\x05\x00\x00", f"SOCKS connect failed: {reply.hex()}"
         read(stream, {1: 4, 4: 16}[reply[3]] + 2)
+        yield stream
+
+
+def check_tcp(mixed, service):
+    with connect_tcp(mixed, service) as stream:
         for data in (b"wireguard", bytes(range(256)) * 256, b"echo again"):
             stream.sendall(data)
             assert read(stream, len(data)) == data
@@ -134,6 +145,95 @@ def verify(binary, first, fallback_log, second=None, upstream=None):
     print(f"{binary.name}: {name} IPv4/IPv6 TCP and UDP passed", flush=True)
 
 
+class EndpointForwarder(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, udp = self.request
+        state = self.server
+        if self.client_address == state.peer:
+            if state.client is not None:
+                udp.sendto(data, state.client)
+        else:
+            state.client = self.client_address
+            state.forwarded += 1
+            udp.sendto(data, state.peer)
+
+
+ENDPOINT_HOST = "wireguard.endpoint.test"
+ENDPOINT_QNAME = b"".join(bytes([len(label)]) + label.encode("ascii")
+                          for label in ENDPOINT_HOST.split(".")) + b"\0"
+
+
+class EndpointDns(socketserver.BaseRequestHandler):
+    def handle(self):
+        packet, udp = self.request
+        end = packet.index(b"\0", 12) + 5
+        question = packet[12:end]
+        assert question[:-4].lower() == ENDPOINT_QNAME, question.hex()
+        answer = b""
+        address = self.server.answer
+        flags = 0x8183 if address is None else 0x8180
+        if address is not None and question[-4:-2] == b"\0\x01":
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 1, 4) + socket.inet_aton(address)
+        self.server.queries += 1
+        response = packet[:2] + struct.pack("!5H", flags, 1, bool(answer), 0, 0) + question + answer
+        udp.sendto(response, self.client_address)
+
+
+def verify_refresh(binary, fixture, fallback_log, use_relay):
+    with ExitStack() as stack:
+        first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1"))
+        addresses = ["127.0.0.2", "127.0.0.3"]
+        forwarders = []
+        port = 0
+        for addr in addresses:
+            server = socketserver.UDPServer((addr, port), EndpointForwarder)
+            server.peer = (LOOPBACK, first["port"])
+            server.client = None
+            server.forwarded = 0
+            port = stack.enter_context(serving(server))
+            forwarders.append(server)
+        upstream = None
+        if use_relay:
+            _, upstream = stack.enter_context(relay(*[(addr, port) for addr in addresses]))
+        dns = socketserver.UDPServer((LOOPBACK, 0), EndpointDns)
+        dns.answer = addresses[0]
+        dns.queries = 0
+        dns_port = stack.enter_context(serving(dns))
+        nameserver = f"{LOOPBACK}:{dns_port}"
+        mixed, controller_port = free_ports(2)
+        body = json.loads(config(mixed, first, upstream=upstream))
+        body["dns"] = {"enable": True, "nameserver": [nameserver], "proxy-server-nameserver": [nameserver]}
+        body["proxies"][0].update(server=ENDPOINT_HOST, port=port,
+                                  **{"ip-version": "ipv4", "refresh-server-ip-interval": 1})
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        service = first["echo"][0]
+        with connect_tcp(mixed, service) as established:
+            payload = b"existing WireGuard connection"
+            established.sendall(payload)
+            assert read(established, len(payload)) == payload
+            assert forwarders[0].forwarded > 0 and forwarders[1].forwarded == 0
+            assert dns.queries > 0
+            dns.answer = addresses[1]
+            for _ in range(5):
+                time.sleep(1.15)
+                check_tcp(mixed, service)
+                if forwarders[1].forwarded:
+                    break
+            assert forwarders[1].forwarded > 0, "DNS refresh did not move WireGuard traffic"
+            established.sendall(payload)
+            assert read(established, len(payload)) == payload
+
+            dns.answer = None
+            previous_queries = dns.queries
+            time.sleep(1.15)
+            check_tcp(mixed, service)
+            assert dns.queries > previous_queries, "endpoint DNS failure was not exercised"
+            check_udp(mixed, [service])
+        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+        print(f"{binary.name}: endpoint refreshed with {'SOCKS5 relay' if use_relay else 'direct UDP'}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -151,9 +251,11 @@ def main():
                 verify(binary, first, fallback_log)
                 with peer(fixture, "10.173.0.3", "fd73::3", first["client-public"]) as second:
                     verify(binary, first, fallback_log, second=second)
-                with relay(first["port"]) as (udp, upstream):
+                with relay((LOOPBACK, first["port"])) as (udp, upstream):
                     verify(binary, first, fallback_log, upstream=upstream)
                     assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
+            for use_relay in (False, True):
+                verify_refresh(binary, fixture, fallback_log, use_relay)
 
 
 if __name__ == "__main__":

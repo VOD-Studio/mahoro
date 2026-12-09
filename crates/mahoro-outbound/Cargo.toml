@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
-proto-wireguard = ["dep:gotatun", "dep:mahoro-tun", "dep:ipnet"]
+proto-wireguard = ["dep:gotatun", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = []
 proto-openvpn = []
 proto-tailscale = []
@@ -43,4 +43,5 @@ publicsuffix = { version = "2.3.0", default-features = false, features = ["std"]
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tower-service = "0.3"
+tracing = { version = "0.1", optional = true }
 uuid = { version = "1.29", features = ["v4"] }

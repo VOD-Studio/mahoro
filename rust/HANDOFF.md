@@ -255,7 +255,8 @@
 
 - `type: wireguard` 支持用户态 IPv4/IPv6 TCP、UDP、预共享密钥、单对端和多对端 `allowed-ips`，可通过 `dialer-proxy` 接入命名上游。隧道转发无需创建宿主机接口或路由。`proto-wireguard` 可在构建时关闭。[GotaTun](https://docs.rs/gotatun/0.7.0/gotatun/) · [tokio-smoltcp](https://docs.rs/tokio-smoltcp/0.5.2/tokio_smoltcp/)
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 3 组回环互通用例，覆盖控制面出站类型、单对端、双对端和带鉴权的 SOCKS5 上游。每组都验证了 IPv4/IPv6 TCP 和 UDP，Front Door 回退日志为空。[WireGuard 实机对照](app-cases/wireguard-parity.py)
-- `ip-stack.mode` 接受已有配置值，原生出站统一使用 smoltcp。AmneziaWG、隧道内 DNS、对端地址定时刷新、拥塞控制配置和命名上游断线后重连仍待迁移。
+- `refresh-server-ip-interval` 到期后由下一次拨号触发对端重新解析，继续使用 `proxy-server-nameserver`。只有地址实际变化并且新 UDP 路径建立成功后才切换，解析失败时继续走原路径。直连与 SOCKS5 上游各通过一组地址切换用例，覆盖现有 TCP 流、切换后的新连接和 DNS 失败时的继续转发。[WireGuard 实机对照](app-cases/wireguard-parity.py)
+- `ip-stack.mode` 接受已有配置值，原生出站统一使用 smoltcp。AmneziaWG、隧道内 DNS、拥塞控制配置和命名上游断线后重连仍待迁移。
 
 ## 隧道拨号重试
 
