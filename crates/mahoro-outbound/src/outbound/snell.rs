@@ -6,6 +6,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::TlsClientOptions;
+use mahoro_tls::jls::JlsClient;
 use mahoro_transport::snell::{
     SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
 };
@@ -16,8 +17,8 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, ShadowTlsClient, SimpleObfsOptions, StreamTls, dial_server_transport,
-    validate_shadow_tls_fingerprint,
+    ClientKeyFiles, ShadowTlsClient, SimpleObfsOptions, StreamTls, configured_browser_fingerprint,
+    dial_server_transport, validate_shadow_tls_fingerprint,
 };
 
 pub(super) struct SnellAdapter {
@@ -35,6 +36,7 @@ pub(super) struct SnellAdapter {
 enum SnellObfs {
     Simple(SimpleObfsOptions),
     ShadowTls(Box<SnellShadowTls>),
+    Jls(JlsClient),
 }
 
 struct SnellShadowTls {
@@ -48,14 +50,34 @@ impl SnellObfs {
         let value = fields.get("obfs-opts");
         if let Some(DynValue::Map(options)) = value {
             let options = StructureDecoder::new_weak(options);
-            if options
+            match options
                 .get_string_opt("mode")
                 .map_err(|error| error.to_string())?
                 .as_deref()
-                == Some("shadow-tls")
             {
-                return SnellShadowTls::parse(&options, fields, home)
-                    .map(|shadow| Some(Self::ShadowTls(Box::new(shadow))));
+                Some("shadow-tls") => {
+                    return SnellShadowTls::parse(&options, fields, home)
+                        .map(|shadow| Some(Self::ShadowTls(Box::new(shadow))));
+                }
+                Some("jls") => {
+                    if configured_browser_fingerprint(fields)? {
+                        return Err("requested JLS client fingerprint is unavailable".to_owned());
+                    }
+                    let text = |key| {
+                        options
+                            .get_string_opt(key)
+                            .map(Option::unwrap_or_default)
+                            .map_err(|error| error.to_string())
+                    };
+                    return JlsClient::new(
+                        text("host")?,
+                        &text("username")?,
+                        &text("password")?,
+                        parse_alpn(&options)?,
+                    )
+                    .map(|client| Some(Self::Jls(client)));
+                }
+                _ => {}
             }
         }
         Ok(SimpleObfsOptions::parse_optional(value)?.map(Self::Simple))
@@ -82,16 +104,8 @@ impl SnellShadowTls {
             .unwrap_or(2);
         let client = ShadowTlsClient::new(version, text("password")?.unwrap_or_default())?;
         validate_shadow_tls_fingerprint(&client, fields)?;
-        if !matches!(
-            options.get("alpn"),
-            None | Some(DynValue::Null | DynValue::Seq(_))
-        ) {
-            return Err("'alpn' is not a slice".to_owned());
-        }
-        let alpn = options
-            .get_string_slice_opt("alpn")
-            .map_err(|error| error.to_string())?
-            .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
+        let alpn =
+            parse_alpn(options)?.unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
         let mut tls = TlsClientOptions {
             server_name: text("host")?,
             certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
@@ -116,6 +130,18 @@ impl SnellShadowTls {
             key_files,
         })
     }
+}
+
+fn parse_alpn(options: &StructureDecoder<'_>) -> Result<Option<Vec<String>>, String> {
+    if !matches!(
+        options.get("alpn"),
+        None | Some(DynValue::Null | DynValue::Seq(_))
+    ) {
+        return Err("'alpn' is not a slice".to_owned());
+    }
+    options
+        .get_string_slice_opt("alpn")
+        .map_err(|error| error.to_string())
 }
 
 impl SnellAdapter {
@@ -202,11 +228,13 @@ impl SnellAdapter {
             };
             return dial_server_transport(&self.server, self.port, Some(tls), false, ctx).await;
         }
-        let (mut stream, peer) =
+        let (stream, peer) =
             dial_server_transport(&self.server, self.port, None, false, ctx).await?;
-        if let Some(SnellObfs::Simple(obfs)) = &self.obfs {
-            stream = obfs.wrap(stream, self.port)?;
-        }
+        let stream = match &self.obfs {
+            Some(SnellObfs::Simple(obfs)) => obfs.wrap(stream, self.port)?,
+            Some(SnellObfs::Jls(jls)) => Box::new(jls.connect(stream).await?),
+            _ => stream,
+        };
         Ok((stream, peer))
     }
 }

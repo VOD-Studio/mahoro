@@ -2119,36 +2119,40 @@ fn validate_shadow_tls_fingerprint(
     fields: &StructureDecoder<'_>,
 ) -> Result<(), String> {
     if matches!(client, ShadowTlsClient::V2(_) | ShadowTlsClient::V3(_))
-        && matches!(
-            fields
-                .get_string_opt("client-fingerprint")
-                .map_err(|error| error.to_string())?
-                .as_deref(),
-            Some(
-                "chrome"
-                    | "firefox"
-                    | "safari"
-                    | "ios"
-                    | "android"
-                    | "edge"
-                    | "360"
-                    | "qq"
-                    | "random"
-                    | "chrome120"
-                    | "firefox120"
-                    | "safari16"
-                    | "chrome_psk"
-                    | "chrome_psk_shuffle"
-                    | "chrome_padding_psk_shuffle"
-                    | "chrome_pq"
-                    | "chrome_pq_psk"
-                    | "randomized"
-            )
-        )
+        && configured_browser_fingerprint(fields)?
     {
         return Err("requested ShadowTLS client fingerprint is unavailable".to_owned());
     }
     Ok(())
+}
+
+fn configured_browser_fingerprint(fields: &StructureDecoder<'_>) -> Result<bool, String> {
+    let fingerprint = fields
+        .get_string_opt("client-fingerprint")
+        .map_err(|error| error.to_string())?;
+    Ok(matches!(
+        fingerprint.as_deref(),
+        Some(
+            "chrome"
+                | "firefox"
+                | "safari"
+                | "ios"
+                | "android"
+                | "edge"
+                | "360"
+                | "qq"
+                | "random"
+                | "chrome120"
+                | "firefox120"
+                | "safari16"
+                | "chrome_psk"
+                | "chrome_psk_shuffle"
+                | "chrome_padding_psk_shuffle"
+                | "chrome_pq"
+                | "chrome_pq_psk"
+                | "randomized"
+        )
+    ))
 }
 
 fn parse_v2ray_tls_opts(

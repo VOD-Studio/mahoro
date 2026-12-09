@@ -1,16 +1,79 @@
-//! JLS authentication for incoming TLS connections.
+//! JLS clients and servers over TLS.
 
 use std::io;
 use std::sync::Arc;
 
-use rustls_jls::jls::{JlsServerConfig, JlsUser};
-use rustls_jls::pki_types::PrivatePkcs8KeyDer;
+use rustls_jls::client::Resumption;
+use rustls_jls::jls::{JlsClientConfig, JlsServerConfig, JlsUser};
+use rustls_jls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use rustls_jls::server::Acceptor;
-use rustls_jls::{ServerConfig, version::TLS13};
+use rustls_jls::{ClientConfig, RootCertStore, ServerConfig, version::TLS13};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio_rustls_jls::server::StartHandshake;
+use tokio_rustls_jls::{TlsConnector, client};
 
 pub use tokio_rustls_jls::server::TlsStream;
+
+pub struct JlsClient {
+    connector: TlsConnector,
+    server_name: ServerName<'static>,
+}
+
+impl JlsClient {
+    pub fn new(
+        server_name: String,
+        username: &str,
+        password: &str,
+        alpn: Option<Vec<String>>,
+    ) -> Result<Self, String> {
+        if server_name.is_empty() {
+            return Err("jls: server name is required".to_owned());
+        }
+        if username.is_empty() {
+            return Err("jls: username is required".to_owned());
+        }
+        if password.is_empty() {
+            return Err("jls: password is required".to_owned());
+        }
+        let server_name = ServerName::try_from(server_name)
+            .map_err(|error| format!("jls: invalid server name: {error}"))?;
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut config = ClientConfig::builder_with_provider(Arc::new(
+            rustls_jls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.resumption = Resumption::disabled();
+        config.jls_config = JlsClientConfig::new(password, username);
+        config.alpn_protocols = alpn.map_or_else(
+            || vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            |protocols| protocols.into_iter().map(String::into_bytes).collect(),
+        );
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            server_name,
+        })
+    }
+
+    pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: IO,
+    ) -> io::Result<client::TlsStream<IO>> {
+        let stream = self
+            .connector
+            .connect(self.server_name.clone(), stream)
+            .await?;
+        if stream.get_ref().1.jls_chosen_user().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "JLS authentication failed",
+            ));
+        }
+        Ok(stream)
+    }
+}
 
 pub struct JlsServer(Arc<ServerConfig>);
 
@@ -107,5 +170,44 @@ impl JlsServer {
             stream: Box::new(stream),
             user,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn jls_client_rejects_a_trusted_ordinary_tls_peer() {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let certificate = identity.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let provider = Arc::new(rustls_jls::crypto::ring::default_provider());
+        let mut server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        server.send_tls13_tickets = 0;
+        let mut client = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.jls_config = JlsClientConfig::new("fixture-password", "fixture-user");
+        let client = JlsClient {
+            connector: TlsConnector::from(Arc::new(client)),
+            server_name: ServerName::try_from("localhost").unwrap(),
+        };
+        let server = tokio_rustls_jls::TlsAcceptor::from(Arc::new(server));
+        let (local, peer) = tokio::io::duplex(4096);
+        let (result, incoming) = tokio::join!(client.connect(local), server.accept(peer));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(incoming.is_ok(), "{incoming:?}");
     }
 }

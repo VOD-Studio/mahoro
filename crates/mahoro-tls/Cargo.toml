@@ -26,7 +26,7 @@ pem = { version = "4", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
-rustls-jls = { version = "=1.3.8", default-features = false, features = ["ring", "std"] }
+rustls-jls = { version = "=1.3.8", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-shaped = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11"
