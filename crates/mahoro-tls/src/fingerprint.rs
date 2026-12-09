@@ -116,6 +116,7 @@ enum BrowserProfile {
     Chrome120,
     Chrome133,
     Edge85,
+    Qq11,
     Firefox120,
     Firefox148,
     Android11,
@@ -130,6 +131,7 @@ impl BrowserProfile {
             "chrome120" => Some(Self::Chrome120),
             "chrome" => Some(Self::Chrome133),
             "edge" => Some(Self::Edge85),
+            "qq" => Some(Self::Qq11),
             "firefox120" => Some(Self::Firefox120),
             "firefox" => Some(Self::Firefox148),
             "android" => Some(Self::Android11),
@@ -157,6 +159,7 @@ impl BrowserProfile {
             Self::Chrome120 => &CHROME120,
             Self::Chrome133 => &CHROME133,
             Self::Edge85 => &EDGE85,
+            Self::Qq11 => &QQ11,
             Self::Firefox120 => &FIREFOX120,
             Self::Firefox148 => &FIREFOX148,
             Self::Android11 => &ANDROID11,
@@ -245,6 +248,13 @@ const EDGE85: WireProfile = WireProfile {
     versions: &[0x0304, 0x0303, 0x0302, 0x0301],
     extension_order: &[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27],
     ..CHROME120
+};
+
+const QQ11: WireProfile = WireProfile {
+    extension_order: &[
+        0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS,
+    ],
+    ..EDGE85
 };
 
 const FIREFOX120: WireProfile = WireProfile {
@@ -342,7 +352,7 @@ impl ClientHelloCustomizer for Fingerprint {
             BrowserProfile::Safari16 | BrowserProfile::Safari26 | BrowserProfile::Ios14 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
             }
-            BrowserProfile::Edge85 => {
+            BrowserProfile::Edge85 | BrowserProfile::Qq11 => {
                 forced = forced
                     .with_session_ticket_request()
                     .with_signed_certificate_timestamp_empty();
@@ -359,14 +369,6 @@ impl ClientHelloCustomizer for Fingerprint {
                         grease_ech(1, 144 + 32 * rand::random_range(0..4))?,
                     )?);
                 }
-                let alps = if matches!(self.profile, BrowserProfile::Chrome133) {
-                    ALPS_NEW
-                } else {
-                    ALPS
-                };
-                plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
-                    ClientHelloRawExtension::new(alps, b"\x00\x03\x02h2".to_vec())?,
-                ])?);
                 // uTLS includes the first, fixed GREASE slot when choosing
                 // a shuffle index and skips the swap if that slot is chosen.
                 for index in (1..=order.len()).rev() {
@@ -437,6 +439,15 @@ impl ClientHelloCustomizer for Fingerprint {
             }
         }
 
+        if let Some(alps) = [ALPS, ALPS_NEW]
+            .into_iter()
+            .find(|extension| wire.extension_order.contains(extension))
+        {
+            plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
+                ClientHelloRawExtension::new(alps, b"\x00\x03\x02h2".to_vec())?,
+            ])?);
+        }
+
         if matches!(
             self.profile,
             BrowserProfile::Safari16
@@ -445,6 +456,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 | BrowserProfile::Chrome120
                 | BrowserProfile::Chrome133
                 | BrowserProfile::Edge85
+                | BrowserProfile::Qq11
         ) {
             let mut random = [0; 5];
             getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
@@ -462,6 +474,7 @@ impl ClientHelloCustomizer for Fingerprint {
                     | BrowserProfile::Ios14
                     | BrowserProfile::Chrome120
                     | BrowserProfile::Edge85
+                    | BrowserProfile::Qq11
             ) {
                 order.push(PADDING);
                 plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
@@ -665,7 +678,7 @@ mod tests {
     #[tokio::test]
     async fn brotli_profiles_decode_certificates_after_retry() {
         // The initial ClientHello has X25519 only, so this exercises a retry.
-        for fingerprint in ["chrome120", "edge"] {
+        for fingerprint in ["chrome120", "edge", "qq"] {
             BROTLI_USED.store(false, Ordering::Relaxed);
             handshake_with_compressed_certificate(fingerprint, NamedGroup::secp256r1, &Brotli)
                 .await;
@@ -681,7 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn fingerprints_without_an_ech_extension_reject_before_emitting_a_client_hello() {
-        for profile in ["safari", "ios", "edge"] {
+        for profile in ["safari", "ios", "edge", "qq"] {
             let options = TlsClientOptions {
                 client_fingerprint: Some(profile.to_owned()),
                 ech: Some(EchSource::Config(Vec::new())),
