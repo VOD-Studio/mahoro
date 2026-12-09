@@ -1883,6 +1883,7 @@ pub struct VlessAdapter {
     uuid: Uuid,
     addons: Option<VlessAddons>,
     tls: Option<TlsClientOptions>,
+    tls_layer: TlsLayer,
     network: StreamNetwork,
     udp: bool,
     udp_mode: VlessUdpMode,
@@ -1920,6 +1921,7 @@ impl VlessAdapter {
             uuid,
             addons,
             tls,
+            tls_layer: TlsLayer::Standard,
             network,
             udp,
             udp_mode: VlessUdpMode::Xudp,
@@ -1931,7 +1933,10 @@ impl VlessAdapter {
         dial_server_stream(
             &self.server,
             self.port,
-            self.tls.as_ref().map(StreamTls::from),
+            self.tls.as_ref().map(|options| StreamTls {
+                options,
+                layer: &self.tls_layer,
+            }),
             &self.network,
             ctx,
         )
@@ -2134,17 +2139,12 @@ impl VmessAdapter {
         home: &Path,
     ) -> Result<(), String> {
         let mirror = tlsmirror::Client::decode(fields)?;
-        let host = match &self.network {
-            StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => {
-                &ws.host
-            }
-            _ => &self.server,
-        };
+        let host = v2ray_tls_host(&self.network, &self.server);
         let (layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields, false)? {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
         } else if let Some(restls) = parse_restls(fields, false)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
-        } else if let Some(jls) = parse_vmess_jls(fields, host, &self.network)? {
+        } else if let Some(jls) = parse_v2ray_jls(fields, host, &self.network, ProxyType::Vmess)? {
             (jls, "JLS", "jls-opts")
         } else if let Some(mirror) = mirror {
             (TlsLayer::TlsMirror(mirror), "TLSMirror", "tlsmirror-opts")
@@ -2171,7 +2171,7 @@ impl VmessAdapter {
             return Err(format!("{name} only supports TCP transports"));
         }
         let default_host = if is_mirror { &self.server } else { host };
-        tls.server_name = text("servername")?.or_else(|| Some(default_host.clone()));
+        tls.server_name = text("servername")?.or_else(|| Some(default_host.to_owned()));
         tls.certificate_name = text("name-cert-verify")?;
         if matches!(layer, TlsLayer::ShadowTls(_)) {
             tls.ech = None;
@@ -2656,7 +2656,7 @@ fn parse_proxy_jls(
         return Ok(None);
     }
     reject_conflicting_tls_options(fields, "jls-opts", &[("reality-opts", &["public-key"])])?;
-    let sni_key = if proxy_type == ProxyType::Vmess {
+    let sni_key = if matches!(proxy_type, ProxyType::Vmess | ProxyType::Vless) {
         "servername"
     } else {
         "sni"
@@ -2705,10 +2705,18 @@ fn parse_jls_transport(
     }
 }
 
-fn parse_vmess_jls(
+fn v2ray_tls_host<'a>(network: &'a StreamNetwork, server: &'a str) -> &'a str {
+    match network {
+        StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => &ws.host,
+        _ => server,
+    }
+}
+
+fn parse_v2ray_jls(
     fields: &StructureDecoder<'_>,
     host: &str,
     network: &StreamNetwork,
+    proxy_type: ProxyType,
 ) -> Result<Option<TlsLayer>, String> {
     if let Some(DynValue::Map(options)) = fields.get("jls-opts") {
         let options = StructureDecoder::new_proxy_or_inbound(options);
@@ -2720,7 +2728,7 @@ fn parse_vmess_jls(
             return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
         }
     }
-    parse_proxy_jls(fields, host, network, ProxyType::Vmess)
+    parse_proxy_jls(fields, host, network, proxy_type)
 }
 
 fn parse_jls_plugin(
@@ -3429,16 +3437,40 @@ fn parse_base_proxy(
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
             let network = parse_v2ray_stream_network(map, &server, port)?;
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
-            let mut adapter = VlessAdapter::new(
-                name,
-                server,
-                port,
-                &uuid,
-                get_str(map, "flow"),
-                tls,
-                network,
-                udp,
-            )?;
+            let fields = StructureDecoder::new_proxy_or_inbound(map);
+            let host = v2ray_tls_host(&network, &server);
+            let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
+            let mut flow = get_str(map, "flow");
+            if jls.is_some() {
+                reject_conflicting_tls_options(
+                    &fields,
+                    "jls-opts",
+                    &[
+                        ("shadow-tls-opts", &["password"]),
+                        ("restls-opts", &["password"]),
+                    ],
+                )?;
+                if tls.is_none() {
+                    return Err("JLS requires TLS".to_owned());
+                }
+                if get_str(map, "network").as_deref() == Some("xhttp") {
+                    return Err("VLESS JLS over XHTTP is unavailable".to_owned());
+                }
+                if get_str(map, "encryption")
+                    .is_some_and(|encryption| !matches!(encryption.as_str(), "" | "none"))
+                {
+                    return Err("VLESS encryption over JLS is unavailable".to_owned());
+                }
+                if flow.as_ref().is_some_and(|flow| flow.len() >= 16) {
+                    return Err("VLESS XTLS flow over JLS is unavailable".to_owned());
+                }
+                flow = None;
+            }
+            let mut adapter =
+                VlessAdapter::new(name, server, port, &uuid, flow, tls, network, udp)?;
+            if let Some(jls) = jls {
+                adapter.tls_layer = jls;
+            }
             if matches!(
                 get_str(map, "packet-encoding").as_deref(),
                 Some("packetaddr" | "packet")
