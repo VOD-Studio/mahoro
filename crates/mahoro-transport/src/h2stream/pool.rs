@@ -18,19 +18,14 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
-#[derive(Debug, Default)]
-pub(crate) struct StreamLimits {
-    pub(crate) max_connections: i64,
-    pub(crate) min_streams: i64,
-    pub(crate) max_streams: i64,
-    pub(crate) respect_peer_capacity: bool,
-}
+use crate::stream_limits::StreamLimits;
 
 #[derive(Debug)]
 pub(crate) struct H2Pool {
     limits: StreamLimits,
     ping_interval: Duration,
     builder: h2::client::Builder,
+    respect_peer_capacity: bool,
     connections: Mutex<Vec<Arc<Connection>>>,
 }
 
@@ -68,11 +63,13 @@ impl H2Pool {
         limits: StreamLimits,
         ping_interval: Duration,
         builder: h2::client::Builder,
+        respect_peer_capacity: bool,
     ) -> Self {
         Self {
             limits,
             ping_interval,
             builder,
+            respect_peer_capacity,
             connections: Mutex::new(Vec::new()),
         }
     }
@@ -106,21 +103,12 @@ impl H2Pool {
             .iter()
             .filter_map(|connection| {
                 let active = connection.active.load(Relaxed);
-                (!self.limits.respect_peer_capacity
+                (!self.respect_peer_capacity
                     || active < connection.client.current_max_send_streams())
                 .then_some((active, connection))
             })
             .min_by_key(|(active, _)| *active);
-        let reuse = existing.filter(|&(active, _)| {
-            let active = active as i64;
-            active == 0
-                || if self.limits.max_connections <= 0 {
-                    active < self.limits.max_streams
-                } else {
-                    active < self.limits.min_streams
-                        || connections.len() as i64 >= self.limits.max_connections
-                }
-        });
+        let reuse = existing.filter(|&(active, _)| self.limits.reuse(active, connections.len()));
         let connection = if let Some((_, connection)) = reuse {
             Arc::clone(connection)
         } else {

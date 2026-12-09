@@ -25,12 +25,13 @@ use crate::socks5::SocksAddr;
 use padding::PaddingStream;
 
 pub use brutal::{BrutalRates, exchange_brutal};
-pub use client::{ClientStream, H2MuxClient, MuxDatagrams};
+pub use client::{ClientStream, MuxClient, MuxDatagrams};
 
 pub const DESTINATION: &str = "sp.mux.sing-box.arpa";
 pub const DESTINATION_PORT: u16 = 444;
 pub const BRUTAL_EXCHANGE: &str = "_BrutalBwExchange";
 const H2MUX_ID: u8 = 2;
+const SMUX_ID: u8 = 0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -106,7 +107,7 @@ where
     Task: Future<Output = ()> + Send + 'static,
 {
     match protocol {
-        0 => {
+        SMUX_ID => {
             crate::smux::serve(io, |stream| {
                 handle(
                     Box::new(stream),

@@ -19,8 +19,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::h2stream::pool::{H2Pool, Lease, PendingStream, StreamLimits};
+use crate::h2stream::pool::{H2Pool, Lease, PendingStream};
 use crate::h2stream::{ReceiveBody, WRITE_CHUNK, poll_send_capacity};
+use crate::stream_limits::StreamLimits;
 
 #[derive(Debug, Default)]
 pub struct GrpcOptions {
@@ -48,9 +49,13 @@ impl GrpcClient {
             max_connections: options.max_connections,
             min_streams: options.min_streams,
             max_streams: options.max_streams,
-            respect_peer_capacity: false,
         };
-        let pool = H2Pool::new(limits, options.ping_interval, h2::client::Builder::new());
+        let pool = H2Pool::new(
+            limits,
+            options.ping_interval,
+            h2::client::Builder::new(),
+            false,
+        );
         Self { options, pool }
     }
 

@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -12,84 +13,129 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::h2stream::Http2Stream;
-use crate::h2stream::pool::{H2Pool, StreamLimits};
+use crate::h2stream::pool::H2Pool;
 use crate::packet_stream::{PacketMode, PacketReader};
+use crate::smux::ClientSession;
 use crate::socks5::SocksAddr;
+use crate::stream_limits::StreamLimits;
 
 use super::padding::PaddingStream;
-use super::{H2MUX_ID, MuxStream};
+use super::{H2MUX_ID, MuxStream, Protocol, SMUX_ID};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Client for sing-mux's HTTP/2 CONNECT sessions.
-pub struct H2MuxClient {
-    pool: H2Pool,
+/// Outbound sing-mux sessions and their proxy streams.
+pub struct MuxClient {
+    pool: SessionPool,
     padding: bool,
 }
 
-impl H2MuxClient {
-    pub fn new(max_connections: i64, min_streams: i64, max_streams: i64, padding: bool) -> Self {
+enum SessionPool {
+    H2(H2Pool),
+    Smux(SmuxPool),
+}
+
+type BoxedMux = Box<dyn MuxStream>;
+type MuxChild = ClientStream<BoxedMux>;
+
+impl MuxClient {
+    pub fn new(
+        protocol: Protocol,
+        max_connections: i64,
+        min_streams: i64,
+        max_streams: i64,
+        padding: bool,
+    ) -> Result<Self, String> {
         let limits = StreamLimits {
             max_connections,
             min_streams,
             max_streams,
-            respect_peer_capacity: true,
         };
-        let mut builder = h2::client::Builder::new();
-        builder.max_frame_size(32 * 1024);
-        Self {
-            pool: H2Pool::new(limits, Duration::from_secs(30), builder),
-            padding,
-        }
+        let pool = match protocol {
+            Protocol::H2Mux => {
+                let mut builder = h2::client::Builder::new();
+                builder.max_frame_size(32 * 1024);
+                SessionPool::H2(H2Pool::new(limits, Duration::from_secs(30), builder, true))
+            }
+            Protocol::Smux => SessionPool::Smux(SmuxPool {
+                limits,
+                sessions: Mutex::default(),
+            }),
+            Protocol::Yamux => return Err("sing-mux protocol yamux is unavailable".to_owned()),
+        };
+        Ok(Self { pool, padding })
     }
 
-    async fn open<IO, Dial, Connect>(&self, dial: Dial) -> io::Result<(Http2Stream, Option<IpAddr>)>
+    async fn dial_session<IO, Connect>(
+        &self,
+        protocol: u8,
+        dial: impl Fn() -> Connect,
+    ) -> io::Result<(BoxedMux, Option<IpAddr>)>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: MuxStream + 'static,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        timeout(TCP_TIMEOUT, async {
+            let (mut io, peer) = dial().await?;
+            let mut header = vec![u8::from(self.padding), protocol];
+            if self.padding {
+                let padding = rand::rng().random_range(256u16..768);
+                header.push(1);
+                header.extend_from_slice(&padding.to_be_bytes());
+                header.resize(header.len() + usize::from(padding), 0);
+            }
+            io.write_all(&header).await?;
+            io.flush().await?;
+            let io: BoxedMux = if self.padding {
+                Box::new(PaddingStream::new(io))
+            } else {
+                Box::new(io)
+            };
+            Ok((io, peer))
+        })
+        .await?
+    }
+
+    async fn open<IO, Dial, Connect>(&self, dial: Dial) -> io::Result<(BoxedMux, Option<IpAddr>)>
+    where
+        IO: MuxStream + 'static,
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
-        let request = Request::builder()
-            .method(Method::CONNECT)
-            .version(Version::HTTP_2)
-            .uri("localhost")
-            .body(())
-            .map_err(io::Error::other)?;
-        let stream = self
-            .pool
-            .open(request, || async {
-                timeout(TCP_TIMEOUT, async {
-                    let (mut io, peer) = dial().await?;
-                    let mut header = vec![u8::from(self.padding), H2MUX_ID];
-                    if self.padding {
-                        let padding = rand::rng().random_range(256u16..768);
-                        header.push(1);
-                        header.extend_from_slice(&padding.to_be_bytes());
-                        header.resize(header.len() + usize::from(padding), 0);
-                    }
-                    io.write_all(&header).await?;
-                    io.flush().await?;
-                    let io: Box<dyn MuxStream> = if self.padding {
-                        Box::new(PaddingStream::new(io))
-                    } else {
-                        Box::new(io)
-                    };
-                    Ok((io, peer))
-                })
-                .await?
-            })
-            .await?;
-        let peer = stream.lease.peer();
-        Ok((Http2Stream::from_pending(stream, TCP_TIMEOUT), peer))
+        match &self.pool {
+            SessionPool::H2(pool) => {
+                let request = Request::builder()
+                    .method(Method::CONNECT)
+                    .version(Version::HTTP_2)
+                    .uri("localhost")
+                    .body(())
+                    .map_err(io::Error::other)?;
+                let stream = pool
+                    .open(request, || self.dial_session(H2MUX_ID, &dial))
+                    .await?;
+                let peer = stream.lease.peer();
+                Ok((
+                    Box::new(Http2Stream::from_pending(stream, TCP_TIMEOUT)),
+                    peer,
+                ))
+            }
+            SessionPool::Smux(pool) => {
+                let dial = || self.dial_session(SMUX_ID, &dial);
+                match pool.open(&dial).await {
+                    Ok(stream) => Ok(stream),
+                    Err(_) => pool.open(&dial).await,
+                }
+            }
+        }
     }
 
     pub async fn connect_tcp<IO, Dial, Connect>(
         &self,
         destination: &SocksAddr,
         dial: Dial,
-    ) -> io::Result<(ClientStream<Http2Stream>, Option<IpAddr>)>
+    ) -> io::Result<(MuxChild, Option<IpAddr>)>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: MuxStream + 'static,
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
@@ -103,25 +149,63 @@ impl H2MuxClient {
         dial: Dial,
     ) -> io::Result<(MuxDatagrams, Option<IpAddr>)>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: MuxStream + 'static,
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
         let (stream, peer) = self.open(dial).await?;
         let destination = SocksAddr::from_socket_addr(destination);
         let stream = ClientStream::new(stream, 3, &destination).await?;
-        Ok((MuxDatagrams::new(Box::new(stream), &destination), peer))
+        Ok((MuxDatagrams::new(stream, &destination), peer))
+    }
+}
+
+struct SmuxPool {
+    limits: StreamLimits,
+    sessions: Mutex<Vec<SmuxCarrier>>,
+}
+
+struct SmuxCarrier {
+    session: Arc<ClientSession>,
+    peer: Option<IpAddr>,
+}
+
+impl SmuxPool {
+    async fn open<Dial, Connect>(&self, dial: &Dial) -> io::Result<(BoxedMux, Option<IpAddr>)>
+    where
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(BoxedMux, Option<IpAddr>)>>,
+    {
+        let (stream, peer) = {
+            let mut sessions = self.sessions.lock().await;
+            sessions.retain(|carrier| carrier.session.accepts_new_streams());
+            let existing = sessions
+                .iter()
+                .map(|carrier| (carrier.session.active_streams(), carrier))
+                .min_by_key(|&(active, _)| active)
+                .filter(|&(active, _)| self.limits.reuse(active, sessions.len()));
+            if let Some((_, carrier)) = existing {
+                (carrier.session.reserve()?, carrier.peer)
+            } else {
+                let (io, peer) = dial().await?;
+                let session = ClientSession::start(io);
+                let stream = session.reserve()?;
+                sessions.push(SmuxCarrier { session, peer });
+                (stream, peer)
+            }
+        };
+        Ok((Box::new(stream.open().await?), peer))
     }
 }
 
 pub struct MuxDatagrams {
     mode: PacketMode,
-    reader: Mutex<PacketReader<ReadHalf<Box<dyn MuxStream>>>>,
-    writer: Mutex<WriteHalf<Box<dyn MuxStream>>>,
+    reader: Mutex<PacketReader<ReadHalf<MuxChild>>>,
+    writer: Mutex<WriteHalf<MuxChild>>,
 }
 
 impl MuxDatagrams {
-    fn new(stream: Box<dyn MuxStream>, destination: &SocksAddr) -> Self {
+    fn new(stream: MuxChild, destination: &SocksAddr) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             mode: PacketMode::socks5(destination),

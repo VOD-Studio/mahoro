@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::sing_mux::{DESTINATION, DESTINATION_PORT, H2MuxClient, MuxDatagrams};
+use mahoro_transport::sing_mux::{
+    DESTINATION, DESTINATION_PORT, MuxClient, MuxDatagrams, Protocol,
+};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
@@ -14,7 +16,7 @@ use crate::adapter::{
 
 pub(super) struct SingMuxAdapter {
     adapter: Arc<dyn ProxyAdapter>,
-    client: H2MuxClient,
+    client: MuxClient,
     only_tcp: bool,
     statistic: bool,
     ip_preference: DirectIpPreference,
@@ -72,11 +74,12 @@ impl SingMuxAdapter {
         if !flag("enabled")? {
             return Ok(adapter);
         }
-        match protocol.as_str() {
-            "" | "h2mux" => {}
-            "smux" | "yamux" => return Err(format!("sing-mux protocol {protocol} is unavailable")),
+        let protocol = match protocol.as_str() {
+            "" | "h2mux" => Protocol::H2Mux,
+            "smux" => Protocol::Smux,
+            "yamux" => Protocol::Yamux,
             _ => return Err(format!("unknown protocol: {protocol}")),
-        }
+        };
         if brutal {
             return Err("outbound sing-mux TCP Brutal is unavailable".to_owned());
         }
@@ -90,7 +93,7 @@ impl SingMuxAdapter {
             .unwrap_or_default();
         Ok(Arc::new(Self {
             adapter,
-            client: H2MuxClient::new(max_connections, min_streams, max_streams, padding),
+            client: MuxClient::new(protocol, max_connections, min_streams, max_streams, padding)?,
             only_tcp,
             statistic,
             ip_preference: DirectIpPreference::from_config(&ip_version),

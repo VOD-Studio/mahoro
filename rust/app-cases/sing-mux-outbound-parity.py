@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
+import socket
 import socketserver
 import tempfile
 
@@ -28,7 +29,21 @@ def flows(controller):
     return data["connections"] or []
 
 
-def verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_sizes, options):
+def verify_shutdown(mixed, destination, protocol):
+    if protocol != "smux":
+        helpers["verify_half_close"](mixed, destination)
+        return
+    with socket.create_connection((LOOPBACK, mixed), timeout=5) as stream:
+        stream.sendall(b"\x05\x01\x00")
+        assert read(stream, 2) == b"\x05\x00"
+        stream.sendall(b"\x05\x01\x00" + helpers["target"](LOOPBACK, destination))
+        assert read(stream, 10).startswith(b"\x05\x00")
+        stream.sendall(b"the target responds after EOF")
+        stream.shutdown(socket.SHUT_WR)
+        trojan["expect_closed"](stream)
+
+
+def verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_sizes, options, protocol):
     only_tcp = options.get("only-tcp", False)
     statistic = options.get("statistic", False)
     provider = "MuxProvider" if name == "ProviderReuse" else ""
@@ -59,7 +74,13 @@ def verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_siz
         udp_metadata = udp_flows[0]["metadata"]
         shared_udp = not only_tcp and bool(options.get("max-connections"))
         assert (udp_metadata["sourcePort"] in counts) == shared_udp, udp_metadata
-        helpers["verify_half_close"](mixed, eof)
+        verify_shutdown(mixed, eof, protocol)
+        if protocol == "smux":
+            streams[1].shutdown(socket.SHUT_WR)
+            trojan["expect_closed"](streams[1])
+            large = bytes(range(256)) * 389
+            streams[0].sendall(large)
+            assert read(streams[0], len(large)) == large
 
         transport_flows = [row for row in flows(client_ctl) if row["metadata"]["host"] == "sp.mux.sing-box.arpa"]
         if statistic:
@@ -80,11 +101,11 @@ def verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_siz
             assert read(streams[0], 10) == b"still open"
 
 
-def exercise(client_binary, server_binary, tcp, udp, eof, identity):
+def exercise(client_binary, server_binary, tcp, udp, eof, identity, protocol):
     cases = [
         ("Reuse", {"max-connections": 1, "padding": True, "statistic": True}, [2]),
         ("Default", {}, [1, 1]),
-        ("Split", {"protocol": "h2mux", "max-streams": 1}, [1, 1]),
+        ("Split", {"protocol": protocol, "max-streams": 1}, [1, 1]),
         ("Packed", {"max-connections": 2, "min-streams": 2}, [1, 2]),
         ("TcpOnly", {"max-connections": 1, "only-tcp": True}, [2]),
         ("Trojan", {"max-connections": 1, "padding": True}, [2]),
@@ -97,6 +118,8 @@ def exercise(client_binary, server_binary, tcp, udp, eof, identity):
                     "mux-option": {"padding": bool(options.get("padding"))}}
         proxy = {"name": name, "server": LOOPBACK, "port": port, "password": "loopback",
                  "udp": bool(options.get("only-tcp")), "smux": {"enabled": True, **options}}
+        if protocol != "h2mux":
+            proxy["smux"]["protocol"] = protocol
         if name == "Trojan":
             listener.update({"type": "trojan", "certificate": "server.pem", "private-key": "server.key",
                              "users": [{"username": "mux", "password": "loopback"}]})
@@ -120,8 +143,8 @@ def exercise(client_binary, server_binary, tcp, udp, eof, identity):
         stack.enter_context(daemon(client_binary, client, client_ctl, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
         for name, options, expected_sizes in cases:
-            verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_sizes, options)
-            print(f"{client_binary} -> {server_binary}: {name} outbound H2Mux passed", flush=True)
+            verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_sizes, options, protocol)
+            print(f"{client_binary} -> {server_binary}: {name} outbound {protocol} passed", flush=True)
             # The UDP helper closes its local association, while a remote tracker can outlive the socket.
             status, _, _ = request(server_ctl, "DELETE", "/connections")
             assert status == 204, status
@@ -133,6 +156,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--protocol", choices=("h2mux", "smux"), default="h2mux")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -142,12 +166,12 @@ def main():
         ports = [stack.enter_context(serving(server)) for server in (tcp, udp, eof)]
         cert = trojan["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(cert("localhost"))
-        exercise(original, original, *ports, identity)
+        exercise(original, original, *ports, identity, args.protocol)
         for build in (args.build, args.front_door):
             if build:
                 client = str(Path(build).resolve())
-                exercise(client, original, *ports, identity)
-                exercise(client, client, *ports, identity)
+                exercise(client, original, *ports, identity, args.protocol)
+                exercise(client, client, *ports, identity, args.protocol)
 
 
 if __name__ == "__main__":

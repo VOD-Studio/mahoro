@@ -1,4 +1,8 @@
-//! Server-side smux v1, as used by Trojan's multiplex command.
+//! smux v1 sessions shared by the Trojan listener and sing-mux.
+
+mod client;
+
+pub(crate) use client::ClientSession;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -29,6 +33,7 @@ struct Chunk {
 }
 
 enum Outgoing {
+    Open(u32),
     Data(u32, Bytes),
     Fin(u32),
     Flush(oneshot::Sender<()>),
@@ -48,11 +53,35 @@ where
     Handle: Fn(SmuxStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
-    let (read, write) = tokio::io::split(io);
     let (outgoing, frames) = mpsc::channel(128);
     let peers = Peers::default();
+    drive_session(io, frames, &peers, |id| {
+        if let Some(stream) = open_stream(&peers, &outgoing, id) {
+            let finished = stream.local_finished.clone();
+            let peers = peers.clone();
+            let outgoing = outgoing.clone();
+            let task = handle(stream);
+            tokio::spawn(async move {
+                task.await;
+                if !finished.swap(true, Relaxed) {
+                    let _ = outgoing.send(Outgoing::Fin(id)).await;
+                }
+                peers.lock().unwrap().remove(&id);
+            });
+        }
+    })
+    .await
+}
+
+async fn drive_session(
+    io: impl AsyncRead + AsyncWrite + Unpin,
+    frames: mpsc::Receiver<Outgoing>,
+    peers: &Peers,
+    handle_open: impl Fn(u32),
+) -> io::Result<()> {
+    let (read, write) = tokio::io::split(io);
     let result = tokio::select! {
-        result = read_frames(read, outgoing, &peers, handle) => result,
+        result = read_frames(read, peers, handle_open) => result,
         result = write_frames(write, frames) => result,
     };
     // Wake all child readers when the session ends so their handlers can clean up.
@@ -60,17 +89,11 @@ where
     result
 }
 
-async fn read_frames<IO, Handle, Task>(
-    mut read: IO,
-    outgoing: mpsc::Sender<Outgoing>,
+async fn read_frames(
+    mut read: impl AsyncRead + Unpin,
     peers: &Peers,
-    handle: Handle,
-) -> io::Result<()>
-where
-    IO: AsyncRead + Unpin,
-    Handle: Fn(SmuxStream) -> Task,
-    Task: Future<Output = ()> + Send + 'static,
-{
+    handle_open: impl Fn(u32),
+) -> io::Result<()> {
     let buffer_space = Arc::new(Semaphore::new(RECEIVE_BUFFER));
     loop {
         let mut header = [0; 8];
@@ -85,21 +108,7 @@ where
             ));
         }
         match command {
-            OPEN if length == 0 => {
-                if let Some(stream) = open_stream(peers, &outgoing, id) {
-                    let finished = stream.local_finished.clone();
-                    let peers = peers.clone();
-                    let outgoing = outgoing.clone();
-                    let task = handle(stream);
-                    tokio::spawn(async move {
-                        task.await;
-                        if !finished.swap(true, Relaxed) {
-                            let _ = outgoing.send(Outgoing::Fin(id)).await;
-                        }
-                        peers.lock().unwrap().remove(&id);
-                    });
-                }
-            }
+            OPEN if length == 0 => handle_open(id),
             FIN if length == 0 => {
                 if let Some(peer) = peers.lock().unwrap().get_mut(&id) {
                     peer.finished.store(true, Relaxed);
@@ -171,9 +180,10 @@ async fn write_frames(
 ) -> io::Result<()> {
     let mut wire = Vec::with_capacity(8 + MAX_FRAME);
     while let Some(frame) = receiver.recv().await {
-        let (id, data) = match frame {
-            Outgoing::Data(id, data) => (id, Some(data)),
-            Outgoing::Fin(id) => (id, None),
+        let (command, id, data) = match frame {
+            Outgoing::Open(id) => (OPEN, id, None),
+            Outgoing::Data(id, data) => (DATA, id, Some(data)),
+            Outgoing::Fin(id) => (FIN, id, None),
             Outgoing::Flush(complete) => {
                 write.flush().await?;
                 let _ = complete.send(());
@@ -182,7 +192,7 @@ async fn write_frames(
         };
         let length = data.as_ref().map_or(0, Bytes::len) as u16;
         wire.clear();
-        wire.extend_from_slice(&[VERSION, if data.is_some() { DATA } else { FIN }]);
+        wire.extend_from_slice(&[VERSION, command]);
         wire.extend_from_slice(&length.to_le_bytes());
         wire.extend_from_slice(&id.to_le_bytes());
         if let Some(data) = data {
