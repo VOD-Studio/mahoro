@@ -111,7 +111,7 @@ def extensions(wire, fingerprint, real_ech=False):
     return tuple(entries)
 
 
-def client_hello(header, message, fingerprint, real_ech=False):
+def client_hello(header, message, fingerprint, real_ech=False, standard_order=False):
     assert header[0] == 22 and message[0] == 1
     assert int.from_bytes(message[1:4]) == len(message) - 4
     offset = 39 + message[38]
@@ -126,10 +126,10 @@ def client_hello(header, message, fingerprint, real_ech=False):
     assert int.from_bytes(message[offset:offset + 2]) == len(message) - offset - 2
     entries = extensions(message[offset + 2:], fingerprint, real_ech)
     order = tuple(kind for kind, _ in entries)
-    if fingerprint == "android":
+    if not standard_order and fingerprint == "android":
         assert order == (0, 23, 65281, 10, 11, 5, 13), entries
         assert message[38] == 32, message[38]
-    elif fingerprint in CHROME_FINGERPRINTS:
+    elif not standard_order and fingerprint in CHROME_FINGERPRINTS:
         assert entries[0] == (0x0A0A, ""), entries
         padding = entries[-1][1] if entries[-1][0] == 21 else 0
         tail = -2 if padding else -1
@@ -158,6 +158,7 @@ class Capture(socketserver.BaseRequestHandler):
         hello = reader(self.request, int.from_bytes(header[3:]))
         self.server.hellos.put(client_hello(
             header, hello, self.server.fingerprint, real_ech=getattr(self.server, "real_ech", False),
+            standard_order=getattr(self.server, "standard_order", False),
         ))
         with socket.create_connection(self.server.upstream, timeout=5) as cover:
             cover.sendall(header + hello)
@@ -169,7 +170,10 @@ class Capture(socketserver.BaseRequestHandler):
                 if not readable:
                     return
                 for source in readable:
-                    data = source.recv(65536)
+                    try:
+                        data = source.recv(65536)
+                    except ConnectionResetError:
+                        return
                     if data:
                         if self.server.alerts is not None and source is self.request:
                             records.extend(data)

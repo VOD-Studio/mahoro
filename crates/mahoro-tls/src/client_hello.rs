@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ca::{CaError, build_root_store, default_crypto_provider, parse_pem_keypair};
 use crate::client::{EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier};
+use crate::fingerprint;
 
 struct Finalize<F> {
     sign: F,
@@ -47,14 +48,24 @@ impl<F: Fn(&mut [u8]) -> io::Result<()> + Send + Sync> FinalizesClientHello for 
 }
 
 #[derive(Debug)]
-struct SessionIdPlan(Arc<dyn FinalizesClientHello>);
+struct SessionIdPlan {
+    preset: Option<Arc<dyn ClientHelloCustomizer>>,
+    finalizer: Arc<dyn FinalizesClientHello>,
+}
 
 impl ClientHelloCustomizer for SessionIdPlan {
     fn build_client_hello_plan(
         &self,
-        _: ClientHelloContext<'_>,
+        context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
-        Ok(Some(ClientHelloPlan::new().with_finalizer(self.0.clone())))
+        let plan = match &self.preset {
+            Some(preset) => preset.build_client_hello_plan(context)?,
+            None => None,
+        };
+        Ok(Some(
+            plan.unwrap_or_else(ClientHelloPlan::new)
+                .with_finalizer(self.finalizer.clone()),
+        ))
     }
 }
 
@@ -203,13 +214,24 @@ pub async fn connect_with_finalized_hello<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let provider = Arc::new(shaped_rustls::crypto::ring::default_provider());
-    let mut config = shaped_client_config(opts, provider, shaped_rustls::DEFAULT_VERSIONS)?;
+    let mut config = if opts
+        .client_fingerprint
+        .as_deref()
+        .is_some_and(fingerprint::supported)
+    {
+        fingerprint::client_config(opts, false, fingerprint::HelloEncoding::Standard)?
+    } else {
+        let provider = Arc::new(shaped_rustls::crypto::ring::default_provider());
+        shaped_client_config(opts, provider, shaped_rustls::DEFAULT_VERSIONS)?
+    };
     config.resumption = Resumption::disabled();
-    config.client_hello_customizer = Some(Arc::new(SessionIdPlan(Arc::new(Finalize {
-        sign,
-        signed: AtomicBool::new(false),
-    }))));
+    config.client_hello_customizer = Some(Arc::new(SessionIdPlan {
+        preset: config.client_hello_customizer.take(),
+        finalizer: Arc::new(Finalize {
+            sign,
+            signed: AtomicBool::new(false),
+        }),
+    }));
     let name = opts
         .server_name
         .as_deref()

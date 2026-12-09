@@ -197,6 +197,7 @@ def main():
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
     scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
     scope.add_argument("--fingerprints-only", action="store_true", help="compare only fingerprinted TLS")
+    parser.add_argument("--fingerprint-carrier", choices=("TLS", "ShadowTLS3"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -205,8 +206,10 @@ def main():
                          for _ in range(2)]
         echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door) if binary]
+        security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
+        if not args.base_only:
+            shadow_v3 = next(case for case in security[0] if case[0] == "ShadowTLS3")
         if not args.fingerprints_only:
-            security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
             security[0].extend(
                 (f"{name}Chrome", server, client | {"client-fingerprint": "chrome"})
                 for name, server, client in tuple(security[0])
@@ -216,27 +219,44 @@ def main():
             for binary in binaries:
                 verify(binary, original, cert, key, first, second, echo, echo_v6, security)
         if not args.base_only:
-            compare_fingerprints(binaries, original, cert, key, first, echo)
+            compare_fingerprints(binaries, original, cert, key, first, echo, shadow_v3, args.fingerprint_carrier)
 
 
-def compare_fingerprints(binaries, original, cert, key, target, echo):
+def compare_fingerprints(binaries, original, cert, key, target, echo, shadow_v3, selected):
     tls = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
-    for profile in (*tls["FINGERPRINTS"], "random"):
-        expected = None
-        for binary in binaries:
-            print(f"{binary}: AnyTLS fingerprint {profile}", flush=True)
-            hello = verify_fingerprint(binary, original, cert, key, target, echo, tls, profile)
-            if binary == original:
-                expected = hello
-            elif profile not in ("random", "randomized"):
-                assert hello == expected, (profile, expected, hello)
-    print(f"AnyTLS fingerprint parity passed for {len(tls['FINGERPRINTS']) + 1} profiles per binary", flush=True)
+    for carrier, server_options, client_options in (("TLS", {}, {}), shadow_v3):
+        if selected is not None and carrier != selected:
+            continue
+        cases = [(profile, {}) for profile in (*tls["FINGERPRINTS"], "random")]
+        if carrier == "ShadowTLS3":
+            # The pinned randomized client can fail its own reference handshake,
+            # including a mismatched legacy session ID.
+            cases = [(profile, options) for profile, options in cases if profile != "randomized"]
+            cases.append(("chrome", {"alpn": ["http/1.1"]}))
+        for profile, options in cases:
+            expected = None
+            inbound = server_options
+            if carrier == "ShadowTLS3" and profile in ("android", "360"):
+                inbound = {"shadow-tls": server_options["shadow-tls"] | {"strict-mode": False}}
+            for binary in binaries:
+                print(f"{binary}: AnyTLS {carrier} fingerprint {profile} {options or ''}", flush=True)
+                hello = verify_fingerprint(binary, original, cert, key, target, echo, tls, profile,
+                                           inbound, client_options | options)
+                if binary == original:
+                    expected = hello
+                elif profile not in ("random", "randomized"):
+                    assert hello == expected, (carrier, profile, expected, hello)
+        print(f"AnyTLS {carrier} fingerprint parity passed for {len(cases)} cases per binary",
+              flush=True)
 
 
-def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile):
+def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, server_options, client_options):
     relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
-    relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [listener(port)]}
+    inbound = listener(port) | server_options
+    if "shadow-tls" in inbound:
+        del inbound["certificate"], inbound["private-key"]
+    relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [inbound]}
     with ExitStack() as flows:
         directory = flows.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-browser-"))
         fallback = Path(directory, "fallback.log")
@@ -244,9 +264,10 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile):
         capture.daemon_threads = True
         capture.upstream = (LOOPBACK, port)
         capture.fingerprint, capture.hellos, capture.alerts = profile, queue.Queue(), None
+        capture.standard_order = "shadow-tls" in inbound
         capture_port = flows.enter_context(serving(capture))
         config = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,Browser"], "log-level": "warning",
-                  "proxies": [node("Browser", capture_port, fingerprint,
+                  "proxies": [node("Browser", capture_port, fingerprint, **client_options,
                                    **{"client-fingerprint": profile, "disable-reuse": True})]}
         flows.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))

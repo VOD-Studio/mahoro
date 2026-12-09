@@ -21,8 +21,8 @@ use rustls_shaped::compress::{
 use rustls_shaped::crypto::SupportedKxGroup;
 use rustls_shaped::pki_types::ServerName;
 use rustls_shaped::{
-    CertificateCompressionAlgorithm, CipherSuite, ClientConnection, Error, NamedGroup,
-    ProtocolVersion,
+    CertificateCompressionAlgorithm, CipherSuite, ClientConfig, ClientConnection, Error,
+    NamedGroup, ProtocolVersion,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -63,6 +63,23 @@ fn connection(
     host: &str,
     sequence_nonces: bool,
 ) -> Result<ClientConnection, TlsClientError> {
+    let config = client_config(options, sequence_nonces, HelloEncoding::Preset)?;
+    let name = options
+        .server_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(host);
+    let name = ServerName::try_from(name.to_owned())
+        .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
+    ClientConnection::new(Arc::new(config), name)
+        .map_err(|error| CaError::Tls(error.to_string()).into())
+}
+
+pub(crate) fn client_config(
+    options: &TlsClientOptions,
+    sequence_nonces: bool,
+    encoding: HelloEncoding,
+) -> Result<ClientConfig, TlsClientError> {
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     // Mihomo sets neither ClientSessionCache nor OmitEmptyPsk for TLSMirror.
     // uTLS rejects these presets before writing an empty PSK extension.
@@ -99,6 +116,12 @@ fn connection(
         if real_ech {
             return Err(unsupported_ech().into());
         }
+        if encoding == HelloEncoding::Standard {
+            return Err(CaError::Tls(
+                "randomized TLS fingerprint with a generated session ID is unavailable".to_owned(),
+            )
+            .into());
+        }
         let randomized =
             randomized::Randomized::process().map_err(|error| CaError::Tls(error.to_string()))?;
         randomized.configure_groups(provider_config);
@@ -120,7 +143,11 @@ fn connection(
         if wire.groups.contains(&u16::from(NamedGroup::secp521r1)) {
             provider_config.kx_groups.push(crate::p521_kx::GROUP);
         }
-        customizer = Arc::new(Fingerprint { profile, real_ech });
+        customizer = Arc::new(Fingerprint {
+            profile,
+            real_ech,
+            encoding,
+        });
         (
             !wire.versions.is_empty(),
             crate::legacy_tls::config(
@@ -142,20 +169,14 @@ fn connection(
         options.ech.as_ref(),
         legacy_tls,
     )?;
-    config.cert_decompressors = cert_decompressors.to_vec();
+    if encoding == HelloEncoding::Preset {
+        config.cert_decompressors = cert_decompressors.to_vec();
+    }
     config.resumption = Resumption::disabled();
     config.tls12_rsa_encryptor = Some(crate::tls12_rsa::ENCRYPTOR);
     config.server_cert_failure_alert = Some(rustls_shaped::AlertDescription::BadCertificate);
     config.client_hello_customizer = Some(customizer);
-    let name = options
-        .server_name
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(host);
-    let name = ServerName::try_from(name.to_owned())
-        .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
-    ClientConnection::new(Arc::new(config), name)
-        .map_err(|error| CaError::Tls(error.to_string()).into())
+    Ok(config)
 }
 
 const ALPS: u16 = 0x4469;
@@ -169,6 +190,20 @@ const PADDING: u16 = 21;
 const PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const RECORD_SIZE_LIMIT: u16 = 28;
 const SUPPORTED_VERSIONS: u16 = 43;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelloEncoding {
+    Preset,
+    Standard,
+}
+
+// uTLS clears the preset encoding before setting the authenticated session ID.
+// Its standard serializer keeps the resolved extension state in this order.
+const STANDARD_EXTENSION_ORDER: &[u16] =
+    &[0, 11, 35, 65281, 23, 18, 5, 10, 13, 50, 16, 43, 44, 51, 45];
+const CERT_SIGNATURES: &[u16] = &[
+    0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603, 0x0201, 0x0203,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrowserProfile {
@@ -441,6 +476,7 @@ const ANDROID11: WireProfile = WireProfile {
 struct Fingerprint {
     profile: BrowserProfile,
     real_ech: bool,
+    encoding: HelloEncoding,
 }
 
 impl ClientHelloCustomizer for Fingerprint {
@@ -449,6 +485,7 @@ impl ClientHelloCustomizer for Fingerprint {
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.profile.wire();
+        let standard = self.encoding == HelloEncoding::Standard;
         let mut order = wire.extension_order.to_vec();
         let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
         let mut exact = vec![ClientHelloExactExtension::new(
@@ -476,18 +513,20 @@ impl ClientHelloCustomizer for Fingerprint {
                     .with_signed_certificate_timestamp_empty();
                 if self.real_ech {
                     plan = plan.with_utls_ech_retry_key_shares();
-                } else if wire.extension_order.contains(&ECH) {
+                } else if !standard && wire.extension_order.contains(&ECH) {
                     exact.push(ClientHelloExactExtension::new(
                         ECH,
                         grease_ech(1, 144 + 32 * rand::random_range(0..4))?,
                     )?);
                 }
-                // uTLS includes the first, fixed GREASE slot when choosing
-                // a shuffle index and skips the swap if that slot is chosen.
-                for index in (1..=order.len()).rev() {
-                    let other = rand::random_range(0..=index);
-                    if other != 0 {
-                        order.swap(index - 1, other - 1);
+                if !standard {
+                    // uTLS includes the first, fixed GREASE slot when choosing
+                    // a shuffle index and skips the swap if that slot is chosen.
+                    for index in (1..=order.len()).rev() {
+                        let other = rand::random_range(0..=index);
+                        if other != 0 {
+                            order.swap(index - 1, other - 1);
+                        }
                     }
                 }
             }
@@ -503,22 +542,24 @@ impl ClientHelloCustomizer for Fingerprint {
                 } else {
                     forced = forced.with_session_ticket_request();
                 }
-                if !self.real_ech {
+                if !self.real_ech && !standard {
                     exact.push(ClientHelloExactExtension::new(
                         ECH,
                         grease_ech(1 + 2 * rand::random_range(0..2), 239)?,
                     )?);
                 }
-                plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
-                    ClientHelloRawExtension::new(
-                        DELEGATED_CREDENTIALS,
-                        signature_list(&[0x0403, 0x0503, 0x0603, 0x0203]),
-                    )?,
-                    ClientHelloRawExtension::new(
-                        RECORD_SIZE_LIMIT,
-                        0x4001u16.to_be_bytes().to_vec(),
-                    )?,
-                ])?);
+                if !standard {
+                    plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
+                        ClientHelloRawExtension::new(
+                            DELEGATED_CREDENTIALS,
+                            signature_list(&[0x0403, 0x0503, 0x0603, 0x0203]),
+                        )?,
+                        ClientHelloRawExtension::new(
+                            RECORD_SIZE_LIMIT,
+                            0x4001u16.to_be_bytes().to_vec(),
+                        )?,
+                    ])?);
+                }
                 // The pinned uTLS keeps only the first classical private key
                 // from the preset. A server selecting the initial P-256 share
                 // therefore gets illegal_parameter, just as in the Go client.
@@ -545,21 +586,22 @@ impl ClientHelloCustomizer for Fingerprint {
                 plan = plan.with_session_id(ClientHelloSessionId::try_from(session_id)?);
                 if matches!(self.profile, BrowserProfile::Qihoo36075) {
                     forced = forced.with_session_ticket_request();
-                    for extension in [NEXT_PROTOCOL_NEGOTIATION, CHANNEL_ID] {
-                        exact.push(ClientHelloExactExtension::new(extension, Vec::new())?);
-                    }
-                    plan = plan
-                        .with_extensions(ClientHelloExtensionPlan::try_from(vec![
+                    if !standard {
+                        for extension in [NEXT_PROTOCOL_NEGOTIATION, CHANNEL_ID] {
+                            exact.push(ClientHelloExactExtension::new(extension, Vec::new())?);
+                        }
+                        plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![
                             EXTENDED_MASTER_SECRET,
                             SUPPORTED_VERSIONS,
-                        ])?)
-                        .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
-                            b"spdy/2".to_vec(),
-                            b"spdy/3".to_vec(),
-                            b"spdy/3.1".to_vec(),
-                            b"http/1.1".to_vec(),
                         ])?);
-                } else {
+                    }
+                    plan = plan.with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
+                        b"spdy/2".to_vec(),
+                        b"spdy/3".to_vec(),
+                        b"spdy/3.1".to_vec(),
+                        b"http/1.1".to_vec(),
+                    ])?);
+                } else if !standard {
                     plan = plan
                         .with_extensions(ClientHelloExtensionPlan::try_from(vec![
                             SUPPORTED_VERSIONS,
@@ -569,7 +611,23 @@ impl ClientHelloCustomizer for Fingerprint {
             }
         }
 
-        if let Some(alps) = [ALPS, ALPS_NEW]
+        if standard {
+            order = STANDARD_EXTENSION_ORDER.to_vec();
+            forced = forced.with_signed_certificate_timestamp_empty();
+            exact.push(ClientHelloExactExtension::new(
+                50,
+                signature_list(CERT_SIGNATURES),
+            )?);
+            if versions.is_empty() {
+                plan = plan.with_advertised_supported_versions(
+                    ClientHelloAdvertisedSupportedVersions::try_from(vec![
+                        ProtocolVersion::TLSv1_2,
+                        ProtocolVersion::TLSv1_1,
+                        ProtocolVersion::TLSv1_0,
+                    ])?,
+                );
+            }
+        } else if let Some(alps) = [ALPS, ALPS_NEW]
             .into_iter()
             .find(|extension| wire.extension_order.contains(extension))
         {
@@ -597,20 +655,24 @@ impl ClientHelloCustomizer for Fingerprint {
             if last == first {
                 last = grease(random[4].wrapping_add(1));
             }
-            let grease = ClientHelloGreasePlan::new(suite)?
-                .with_cipher_suite_position(0)
-                .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
-                .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
-            if matches!(
-                self.profile,
-                BrowserProfile::Safari16
-                    | BrowserProfile::Ios14
-                    | BrowserProfile::Chrome106
-                    | BrowserProfile::Chrome115Pq
-                    | BrowserProfile::Chrome120
-                    | BrowserProfile::Edge85
-                    | BrowserProfile::Qq11
-            ) {
+            let mut grease = ClientHelloGreasePlan::new(suite)?.with_cipher_suite_position(0);
+            if !standard {
+                grease = grease
+                    .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
+                    .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
+            }
+            if !standard
+                && matches!(
+                    self.profile,
+                    BrowserProfile::Safari16
+                        | BrowserProfile::Ios14
+                        | BrowserProfile::Chrome106
+                        | BrowserProfile::Chrome115Pq
+                        | BrowserProfile::Chrome120
+                        | BrowserProfile::Edge85
+                        | BrowserProfile::Qq11
+                )
+            {
                 order.push(PADDING);
                 plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
             }
@@ -649,6 +711,11 @@ impl ClientHelloCustomizer for Fingerprint {
                     b"h2".to_vec(),
                     b"http/1.1".to_vec(),
                 ])?);
+        }
+        if standard && context.alpn_protocols == [b"http/1.1"] {
+            plan = plan.with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
+                b"http/1.1".to_vec(),
+            ])?);
         }
         Ok(Some(
             plan.with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(
@@ -766,6 +833,7 @@ mod tests {
         config.client_hello_customizer = Some(Arc::new(Fingerprint {
             profile: BrowserProfile::Android11,
             real_ech: false,
+            encoding: HelloEncoding::Preset,
         }));
         let connection =
             ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap());

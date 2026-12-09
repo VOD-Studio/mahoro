@@ -2083,7 +2083,7 @@ impl VmessAdapter {
             }
             _ => &self.server,
         };
-        let (layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields)? {
+        let (layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields, false)? {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
         } else if let Some(restls) = parse_restls(fields)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
@@ -2385,7 +2385,10 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
     }
 }
 
-fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsClient>, String> {
+fn parse_shadow_tls(
+    fields: &StructureDecoder<'_>,
+    fingerprinted_v3: bool,
+) -> Result<Option<ShadowTlsClient>, String> {
     let options = match fields.get("shadow-tls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
@@ -2403,7 +2406,9 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
         return Ok(None);
     }
     let client = ShadowTlsClient::new(if version == 0 { 2 } else { version }, password)?;
-    validate_shadow_tls_fingerprint(&client, fields)?;
+    if !fingerprinted_v3 || !matches!(client, ShadowTlsClient::V3(_)) {
+        validate_shadow_tls_fingerprint(&client, fields)?;
+    }
     reject_conflicting_tls_options(
         fields,
         "shadow-tls-opts",
@@ -3287,7 +3292,7 @@ fn parse_base_proxy(
             }
             let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            if let Some(shadow_tls) = parse_shadow_tls(&fields)? {
+            if let Some(shadow_tls) = parse_shadow_tls(&fields, false)? {
                 adapter.tls_layer = TlsLayer::ShadowTls(shadow_tls);
                 let text = |key| {
                     fields

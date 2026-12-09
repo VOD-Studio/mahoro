@@ -92,7 +92,7 @@ impl AnyTlsAdapter {
         tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
         tls.client_fingerprint = text("client-fingerprint")?;
         let ech = ech::parse(map.get("ech-opts"))?;
-        let tls_layer = if let Some(layer) = parse_shadow_tls(&fields)? {
+        let tls_layer = if let Some(layer) = parse_shadow_tls(&fields, true)? {
             if !map.contains_key("alpn") {
                 tls.alpn = ["h2", "http/1.1"].map(str::to_owned).to_vec();
             }
@@ -105,14 +105,13 @@ impl AnyTlsAdapter {
             tls.ech = ech;
             TlsLayer::Standard
         };
-        if !matches!(
-            tls_layer,
-            TlsLayer::Standard | TlsLayer::ShadowTls(ShadowTlsClient::V1)
-        ) && tls
-            .client_fingerprint
-            .as_deref()
-            .is_some_and(fingerprint::supported)
-        {
+        let profile = tls.client_fingerprint.as_deref();
+        let native_fingerprint = match tls_layer {
+            TlsLayer::Standard | TlsLayer::ShadowTls(ShadowTlsClient::V1) => true,
+            TlsLayer::ShadowTls(ShadowTlsClient::V3(_)) => profile != Some("randomized"),
+            _ => false,
+        };
+        if !native_fingerprint && profile.is_some_and(fingerprint::supported) {
             return Err(
                 "requested AnyTLS client fingerprint is unavailable for this TLS layer".to_owned(),
             );
