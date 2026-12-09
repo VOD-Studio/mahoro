@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that Snell v2 reuses established TCP connections between requests."""
+"""Verify that Snell reuses established TCP connections between requests."""
 
 import argparse
 from contextlib import ExitStack
@@ -49,15 +49,15 @@ def wait_for_close(ctl, source):
     raise AssertionError(f"connection for local port {source} did not close")
 
 
-def verify(binary, original, primary, alternate):
+def verify(binary, original, primary, alternate, version):
     ctl, mixed, relay_ctl, relay_mixed, *ports = free_ports(7)
     listeners, nodes = [], []
     for mode, port in zip(("plain", "http", "tls"), ports, strict=True):
-        options = {"name": mode, "type": "snell", "version": 2, "psk": "snell-reuse-fixture", "port": port}
+        options = {"name": mode, "type": "snell", "version": version, "psk": "snell-reuse-fixture", "port": port}
         if mode != "plain":
             options["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
         listeners.append(options | {"listen": LOOPBACK, "proxy": "Relay"})
-        nodes.append(options | {"server": LOOPBACK, "reuse": False})
+        nodes.append(options | {"server": LOOPBACK, "reuse": version != 2})
     names = [node["name"] for node in nodes]
     relay = f"""mixed-port: {relay_mixed}
 mode: rule
@@ -107,7 +107,7 @@ rules: ['MATCH,Choose']
                     exchange(recovered, b"after cancel")
                     assert ingress(relay_ctl, name, alternate) != canceled_carrier
                     finish(recovered)
-                print(f"{binary}: {name} Snell v2 reuse, concurrency and cancellation passed", flush=True)
+                print(f"{binary}: {name} Snell v{version} reuse, concurrency and cancellation passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
@@ -116,6 +116,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--versions", type=int, nargs="+", choices=(2, 4, 5), default=(2,))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:
@@ -123,7 +124,8 @@ def main():
                               for _ in range(2)]
         for binary in (original, args.build, args.front_door):
             if binary:
-                verify(str(Path(binary).resolve()), original, primary, alternate)
+                for version in args.versions:
+                    verify(str(Path(binary).resolve()), original, primary, alternate, version)
 
 
 if __name__ == "__main__":

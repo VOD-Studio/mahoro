@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Snell v3 datagram relay against live mihomo listeners."""
+"""Check Snell datagram relay against live mihomo listeners."""
 
 import argparse
 from contextlib import ExitStack
@@ -27,12 +27,12 @@ class UdpEndpointV6(UdpEndpoint):
     address_family = socket.AF_INET6
 
 
-def verify(binary, original, primary, alternate, ipv6):
+def verify(binary, original, primary, alternate, ipv6, version):
     ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(9)
     listeners = []
     nodes = []
     for mode, port in zip(("plain", "http", "tls"), ports, strict=True):
-        options = {"name": mode, "type": "snell", "version": 3, "udp": True,
+        options = {"name": mode, "type": "snell", "version": version, "udp": True,
                    "psk": "snell-loopback-测试", "port": port}
         if mode != "plain":
             options["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
@@ -93,7 +93,7 @@ rules: ['MATCH,Choose']
                 connection(ctl, client, wanted=False)
                 exchange(client, mixed, first, b"reopen")
                 assert connection(ctl, client)["id"] != tracked["id"]
-            print(f"{binary}: {name} Snell v3 UDP passed", flush=True)
+            print(f"{binary}: {name} Snell v{version} UDP passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
@@ -102,6 +102,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--versions", type=int, nargs="+", choices=(3, 4, 5), default=(3,))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:
@@ -113,7 +114,8 @@ def main():
             ipv6 = None
         for binary in (original, args.build, args.front_door):
             if binary:
-                verify(str(Path(binary).resolve()), original, primary, alternate, ipv6)
+                for version in args.versions:
+                    verify(str(Path(binary).resolve()), original, primary, alternate, ipv6, version)
 
 
 if __name__ == "__main__":

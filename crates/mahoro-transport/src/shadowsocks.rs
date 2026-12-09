@@ -330,7 +330,7 @@ impl AeadInstance {
     }
 }
 
-fn increment_nonce_le(nonce: &mut [u8; MAX_NONCE_SIZE]) {
+pub(crate) fn increment_nonce_le(nonce: &mut [u8]) {
     for b in nonce.iter_mut() {
         let (val, carry) = b.overflowing_add(1);
         *b = val;

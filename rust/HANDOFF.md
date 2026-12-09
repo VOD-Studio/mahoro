@@ -119,11 +119,13 @@
 
 ## Snell
 
-- 独立 Mahoro 和 Front Door 的 Snell v1/v3 TCP 出站与参考 mihomo 各通过 **6/6**。覆盖省略版本时默认 v1、非 ASCII PSK、普通 TCP、HTTP 和 TLS obfs、服务端先发数据、跨帧传输、半关闭和控制面连接计数。Front Door 回退日志为空。单元测试覆盖跨帧的服务端错误应答。v4/v5/v6 和 Snell 入站仍待迁移。[Snell 实机对照](app-cases/snell-tcp-parity.py)
+- 独立 Mahoro 和 Front Door 的 Snell v1/v3 TCP 出站与参考 mihomo 各通过 **6/6**。覆盖省略版本时默认 v1、非 ASCII PSK、普通 TCP、HTTP 和 TLS obfs、服务端先发数据、跨帧传输、半关闭和控制面连接计数。Front Door 回退日志为空。单元测试覆盖跨帧的服务端错误应答。v6、Snell 入站及 ShadowTLS、Restls、JLS 承载仍待迁移。[Snell 实机对照](app-cases/snell-tcp-parity.py)
 
 - Snell v2 TCP 出站复用承载连接。双方以认证空帧结束逻辑请求，连接池按先进先出保留最多 10 条空闲连接，取用时淘汰已空闲超过 15 秒的连接。独立 Mahoro 和 Front Door 与参考 mihomo 各通过 **3/3**，覆盖普通 TCP、HTTP 和 TLS obfs、同一承载切换目标、并发请求隔离、控制面取消后重连。单元测试验证短写时只发送一次空帧、对端先结束时完成空帧写入后回池、底层 EOF 不回池，以及池容量和过期。Front Door 回退日志为空。[Snell v2 实机对照](app-cases/snell-reuse-parity.py)
 
 - Snell v3 UDP 经 TCP 逐个转发认证记录。独立 Mahoro 和 Front Door 与参考 mihomo 各通过 **4/4**，覆盖普通 TCP、HTTP 和 TLS obfs、SOCKS5 上游、IPv4 最大载荷 16,374 字节、IPv6、空数据报、多目标复用、连接计数和关闭后重建。控制面返回 `udp` 与 `uot`，Front Door 回退日志为空。单元测试验证 TCP 合并传输时保留数据报边界和超长数据报拒绝。[Snell UDP 实机对照](app-cases/snell-udp-parity.py)
+
+- Snell v4/v5 出站共用 v4 记录层，TCP 支持 `reuse: true`，UDP 收到服务端确认后发送，并为每个数据报保留完整记录。独立 Mahoro 和 Front Door 与参考 mihomo 各通过 TCP **6/6**、UDP **8/8** 和复用 **6/6**，覆盖普通 TCP、HTTP/TLS obfs、SOCKS5 上游、最大 IPv4 载荷、并发隔离与取消。单元测试验证首帧填充、TCP 分帧上限及空帧后继续读取。Front Door 回退日志为空。 TLS obfs 的 TCP 用例偶发在首包前收到 EOF，Go 对 Go 也出现过。v4/v5 TCP 对照随后连续三轮通过，偶发 EOF 的原因仍未确认。
 
 ## SOCKS5 UDP
 
@@ -223,7 +225,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**109/109**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**112/112**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
@@ -308,6 +310,9 @@ python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/targe
 python3 rust/app-cases/snell-tcp-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/snell-reuse-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/snell-udp-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/snell-tcp-parity.py --front-door rust/app/target/debug/mihomo --versions 4 5
+python3 rust/app-cases/snell-udp-parity.py --front-door rust/app/target/debug/mihomo --versions 4 5
+python3 rust/app-cases/snell-reuse-parity.py --front-door rust/app/target/debug/mihomo --versions 4 5
 python3 rust/app-cases/shadowsocks-simple-obfs-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-v2ray-plugin-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-inbound-parity.py --front-door rust/app/target/debug/mihomo

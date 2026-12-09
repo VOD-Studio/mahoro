@@ -1,5 +1,6 @@
-//! Legacy Snell records, TCP requests and UDP datagrams.
+//! Snell records, TCP requests and UDP datagrams.
 
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -15,7 +16,9 @@ use crate::shadowsocks::{MAX_CHUNK_SIZE, SsCipherKind, SsStream};
 use crate::socks5::{ATYP_IPV4, ATYP_IPV6, SocksAddr};
 
 mod pool;
-pub use pool::LegacyPool;
+mod v4;
+pub use pool::SnellPool;
+use v4::V4Stream;
 
 const COMMAND_CONNECT: u8 = 1;
 const COMMAND_CONNECT_REUSE: u8 = 5;
@@ -26,17 +29,77 @@ const COMMAND_ERROR: u8 = 2;
 const PROTOCOL_VERSION: u8 = 1;
 
 #[derive(Clone, Copy)]
-pub enum LegacyVersion {
+pub enum SnellVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
-impl LegacyVersion {
-    fn cipher(self) -> SsCipherKind {
+enum Records<IO> {
+    Legacy(Box<SsStream<IO>>),
+    V4(Box<V4Stream<IO>>),
+}
+
+impl<IO> Records<IO> {
+    fn new(io: IO, version: SnellVersion, psk: Vec<u8>) -> Self {
+        match version {
+            SnellVersion::V1 => Self::Legacy(Box::new(SsStream::snell(
+                io,
+                SsCipherKind::Chacha20IetfPoly1305,
+                psk,
+            ))),
+            SnellVersion::V2 | SnellVersion::V3 => {
+                Self::Legacy(Box::new(SsStream::snell(io, SsCipherKind::Aes128Gcm, psk)))
+            }
+            SnellVersion::V4 => Self::V4(Box::new(V4Stream::new(io, psk))),
+        }
+    }
+
+    fn queue_zero_chunk(&mut self) -> io::Result<()> {
         match self {
-            Self::V1 => SsCipherKind::Chacha20IetfPoly1305,
-            Self::V2 | Self::V3 => SsCipherKind::Aes128Gcm,
+            Self::Legacy(io) => io.queue_zero_chunk(),
+            Self::V4(io) => io.queue_zero_chunk(),
+        }
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Records<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Legacy(io) => Pin::new(io).poll_read(cx, output),
+            Self::V4(io) => Pin::new(io).poll_read(cx, output),
+        }
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Records<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Legacy(io) => Pin::new(io).poll_write(cx, data),
+            Self::V4(io) => Pin::new(io).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Legacy(io) => Pin::new(io).poll_flush(cx),
+            Self::V4(io) => Pin::new(io).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Legacy(io) => Pin::new(io).poll_shutdown(cx),
+            Self::V4(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -52,30 +115,30 @@ pub(crate) fn derive_key(psk: &[u8], salt: &[u8]) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
-pub struct LegacyClient<IO> {
-    stream: SsStream<IO>,
+pub struct SnellClient<IO> {
+    stream: Records<IO>,
     reply: Option<Vec<u8>>,
 }
 
-impl<IO: AsyncWrite + Unpin> LegacyClient<IO> {
+impl<IO: AsyncWrite + Unpin> SnellClient<IO> {
     pub async fn connect(
         io: IO,
-        version: LegacyVersion,
+        version: SnellVersion,
         psk: Vec<u8>,
         host: &str,
         port: u16,
     ) -> io::Result<Self> {
-        let request = connect_request(version, host, port)?;
+        let request = connect_request(matches!(version, SnellVersion::V2), host, port)?;
         Self::start(io, version, psk, &request).await
     }
 
     async fn start(
         io: IO,
-        version: LegacyVersion,
+        version: SnellVersion,
         psk: Vec<u8>,
         request: &[u8],
     ) -> io::Result<Self> {
-        let mut stream = SsStream::snell(io, version.cipher(), psk);
+        let mut stream = Records::new(io, version, psk);
         stream.write_all(request).await?;
         stream.flush().await?;
         Ok(Self {
@@ -85,10 +148,10 @@ impl<IO: AsyncWrite + Unpin> LegacyClient<IO> {
     }
 }
 
-fn connect_request(version: LegacyVersion, host: &str, port: u16) -> io::Result<Vec<u8>> {
+fn connect_request(reuse: bool, host: &str, port: u16) -> io::Result<Vec<u8>> {
     let host_length = u8::try_from(host.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Snell host exceeds 255 bytes"))?;
-    let command = if matches!(version, LegacyVersion::V2) {
+    let command = if reuse {
         COMMAND_CONNECT_REUSE
     } else {
         COMMAND_CONNECT
@@ -100,22 +163,14 @@ fn connect_request(version: LegacyVersion, host: &str, port: u16) -> io::Result<
     Ok(request)
 }
 
-impl<IO: AsyncRead + Unpin> AsyncRead for LegacyClient<IO> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let this = self.get_mut();
-        let mut stream = Pin::new(&mut this.stream);
-        while let Some(reply) = &mut this.reply {
+impl<IO: AsyncRead + Unpin> SnellClient<IO> {
+    fn poll_reply(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let mut stream = Pin::new(&mut self.stream);
+        while let Some(reply) = &mut self.reply {
             let remaining = match reply.as_slice() {
                 [] => 1,
                 [COMMAND_TUNNEL] => {
-                    this.reply = None;
+                    self.reply = None;
                     break;
                 }
                 [COMMAND_ERROR, code, length, message @ ..] => {
@@ -124,14 +179,14 @@ impl<IO: AsyncRead + Unpin> AsyncRead for LegacyClient<IO> {
                             "server reported code: {code}, message: {}",
                             String::from_utf8_lossy(message)
                         ));
-                        this.reply = None;
+                        self.reply = None;
                         return Poll::Ready(Err(error));
                     }
                     *length as usize - message.len()
                 }
                 [COMMAND_ERROR, ..] => 3 - reply.len(),
                 _ => {
-                    this.reply = None;
+                    self.reply = None;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "command not support",
@@ -143,18 +198,32 @@ impl<IO: AsyncRead + Unpin> AsyncRead for LegacyClient<IO> {
             ready!(stream.as_mut().poll_read(cx, &mut piece))?;
             if piece.filled().is_empty() {
                 return Poll::Ready(if reply.is_empty() {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(io::ErrorKind::UnexpectedEof.into())
                 });
             }
             reply.extend_from_slice(piece.filled());
         }
-        stream.poll_read(cx, output)
+        Poll::Ready(Ok(true))
     }
 }
 
-impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyClient<IO> {
+impl<IO: AsyncRead + Unpin> AsyncRead for SnellClient<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if output.remaining() == 0 || !ready!(this.poll_reply(cx))? {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.stream).poll_read(cx, output)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for SnellClient<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -172,23 +241,31 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyClient<IO> {
     }
 }
 
-pub struct LegacyDatagrams<IO> {
-    reader: Mutex<LegacyDatagramReader<IO>>,
-    writer: Mutex<WriteHalf<LegacyClient<IO>>>,
+pub struct SnellDatagrams<IO> {
+    reader: Mutex<DatagramReader<IO>>,
+    writer: Mutex<WriteHalf<SnellClient<IO>>>,
 }
 
-struct LegacyDatagramReader<IO> {
-    stream: ReadHalf<LegacyClient<IO>>,
+struct DatagramReader<IO> {
+    stream: ReadHalf<SnellClient<IO>>,
     packet: Vec<u8>,
 }
 
-impl<IO: AsyncRead + AsyncWrite + Unpin> LegacyDatagrams<IO> {
-    pub async fn open(io: IO, psk: Vec<u8>) -> io::Result<Self> {
+impl<IO: AsyncRead + AsyncWrite + Unpin> SnellDatagrams<IO> {
+    pub async fn open(io: IO, version: SnellVersion, psk: Vec<u8>) -> io::Result<Self> {
         let request = [PROTOCOL_VERSION, COMMAND_UDP, 0];
-        let stream = LegacyClient::start(io, LegacyVersion::V3, psk, &request).await?;
+        let mut stream = SnellClient::start(io, version, psk, &request).await?;
+        if matches!(version, SnellVersion::V4) {
+            if !poll_fn(|cx| stream.poll_reply(cx)).await? {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if let Records::V4(io) = &mut stream.stream {
+                io.frame_datagrams();
+            }
+        }
         let (reader, writer) = split(stream);
         Ok(Self {
-            reader: Mutex::new(LegacyDatagramReader {
+            reader: Mutex::new(DatagramReader {
                 stream: reader,
                 packet: vec![0; MAX_CHUNK_SIZE],
             }),
@@ -226,7 +303,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> LegacyDatagrams<IO> {
 
     pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut reader = self.reader.lock().await;
-        let LegacyDatagramReader { stream, packet } = &mut *reader;
+        let DatagramReader { stream, packet } = &mut *reader;
         let n = stream.read(packet).await?;
         let family = match packet[..n].first() {
             Some(4) => ATYP_IPV4,
@@ -262,7 +339,7 @@ mod tests {
     async fn reads_snell_error_across_records_without_relaying_its_bytes() {
         let (client, server) = duplex(11);
         let server = async {
-            let mut stream = SsStream::snell(server, LegacyVersion::V3.cipher(), b"test".to_vec());
+            let mut stream = SsStream::snell(server, SsCipherKind::Aes128Gcm, b"test".to_vec());
             let mut request = [0; 15];
             stream.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"\x01\x01\x00\x09localhost\x01\xbb");
@@ -272,15 +349,10 @@ mod tests {
             stream.flush().await.unwrap();
         };
         let client = async {
-            let mut stream = LegacyClient::connect(
-                client,
-                LegacyVersion::V3,
-                b"test".to_vec(),
-                "localhost",
-                443,
-            )
-            .await
-            .unwrap();
+            let mut stream =
+                SnellClient::connect(client, SnellVersion::V3, b"test".to_vec(), "localhost", 443)
+                    .await
+                    .unwrap();
             let error = stream.read_u8().await.unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -294,8 +366,8 @@ mod tests {
     #[tokio::test]
     async fn datagram_reads_keep_coalesced_records_separate() {
         let (client, server) = duplex(4096);
-        let mut server = SsStream::snell(server, LegacyVersion::V3.cipher(), b"test".to_vec());
-        let client = LegacyDatagrams::open(client, b"test".to_vec())
+        let mut server = SsStream::snell(server, SsCipherKind::Aes128Gcm, b"test".to_vec());
+        let client = SnellDatagrams::open(client, SnellVersion::V3, b"test".to_vec())
             .await
             .unwrap();
         let mut request = [0; 3];

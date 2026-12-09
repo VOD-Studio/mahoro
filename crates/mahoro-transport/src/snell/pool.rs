@@ -9,32 +9,32 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{LegacyClient, LegacyVersion, connect_request};
+use super::{SnellClient, SnellVersion, connect_request};
 use crate::shadowsocks::ZeroChunk;
 
 const MAX_IDLE: usize = 10;
 const MAX_IDLE_AGE: Duration = Duration::from_secs(15);
 
 struct Idle<IO> {
-    client: LegacyClient<IO>,
+    client: SnellClient<IO>,
     peer: Option<IpAddr>,
     returned_at: Instant,
 }
 
-/// The Snell v2 pool leases a carrier to one request at a time.
-pub struct LegacyPool<IO> {
+/// A Snell connection pool leases a carrier to one request at a time.
+pub struct SnellPool<IO> {
+    version: SnellVersion,
     idle: Mutex<VecDeque<Idle<IO>>>,
 }
 
-impl<IO> Default for LegacyPool<IO> {
-    fn default() -> Self {
+impl<IO> SnellPool<IO> {
+    pub fn new(version: SnellVersion) -> Self {
         Self {
+            version,
             idle: Mutex::new(VecDeque::new()),
         }
     }
-}
 
-impl<IO> LegacyPool<IO> {
     fn take(&self, now: Instant) -> Option<Idle<IO>> {
         loop {
             let entry = self
@@ -50,7 +50,7 @@ impl<IO> LegacyPool<IO> {
         }
     }
 
-    fn put(&self, client: LegacyClient<IO>, peer: Option<IpAddr>) {
+    fn put(&self, client: SnellClient<IO>, peer: Option<IpAddr>) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         if idle.len() < MAX_IDLE {
             idle.push_back(Idle {
@@ -62,15 +62,15 @@ impl<IO> LegacyPool<IO> {
     }
 }
 
-impl<IO: AsyncWrite + Unpin + Send + 'static> LegacyPool<IO> {
+impl<IO: AsyncWrite + Unpin + Send + 'static> SnellPool<IO> {
     pub async fn connect(
         self: &Arc<Self>,
         psk: &[u8],
         host: &str,
         port: u16,
         open: impl Future<Output = io::Result<(IO, Option<IpAddr>)>>,
-    ) -> io::Result<(LegacyLease<IO>, Option<IpAddr>)> {
-        let request = connect_request(LegacyVersion::V2, host, port)?;
+    ) -> io::Result<(SnellLease<IO>, Option<IpAddr>)> {
+        let request = connect_request(true, host, port)?;
         let (client, peer) = match self.take(Instant::now()) {
             Some(Idle {
                 mut client, peer, ..
@@ -82,12 +82,11 @@ impl<IO: AsyncWrite + Unpin + Send + 'static> LegacyPool<IO> {
             }
             None => {
                 let (io, peer) = open.await?;
-                let client =
-                    LegacyClient::start(io, LegacyVersion::V2, psk.to_vec(), &request).await?;
+                let client = SnellClient::start(io, self.version, psk.to_vec(), &request).await?;
                 (client, peer)
             }
         };
-        let lease = LegacyLease {
+        let lease = SnellLease {
             client: Some(client),
             pool: Arc::clone(self),
             peer,
@@ -114,23 +113,23 @@ enum WriteState {
 }
 
 /// A logical request on a pooled transport. The carrier is recycled after both end records.
-pub struct LegacyLease<IO: AsyncWrite + Unpin + Send + 'static> {
-    client: Option<LegacyClient<IO>>,
-    pool: Arc<LegacyPool<IO>>,
+pub struct SnellLease<IO: AsyncWrite + Unpin + Send + 'static> {
+    client: Option<SnellClient<IO>>,
+    pool: Arc<SnellPool<IO>>,
     peer: Option<IpAddr>,
     read_state: ReadState,
     write_state: WriteState,
 }
 
-impl<IO: AsyncWrite + Unpin + Send + 'static> LegacyLease<IO> {
-    fn client(&mut self) -> &mut LegacyClient<IO> {
+impl<IO: AsyncWrite + Unpin + Send + 'static> SnellLease<IO> {
+    fn client(&mut self) -> &mut SnellClient<IO> {
         self.client
             .as_mut()
             .expect("the lease owns its client until drop")
     }
 }
 
-impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for LegacyLease<IO> {
+impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for SnellLease<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -157,7 +156,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for LegacyLe
     }
 }
 
-impl<IO: AsyncWrite + Unpin + Send + 'static> AsyncWrite for LegacyLease<IO> {
+impl<IO: AsyncWrite + Unpin + Send + 'static> AsyncWrite for SnellLease<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -207,7 +206,7 @@ impl<IO: AsyncWrite + Unpin + Send + 'static> AsyncWrite for LegacyLease<IO> {
     }
 }
 
-impl<IO: AsyncWrite + Unpin + Send + 'static> Drop for LegacyLease<IO> {
+impl<IO: AsyncWrite + Unpin + Send + 'static> Drop for SnellLease<IO> {
     fn drop(&mut self) {
         let Some(mut client) = self.client.take() else {
             return;
@@ -260,16 +259,17 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+    use super::super::Records;
     use super::*;
-    use crate::shadowsocks::SsStream;
+    use crate::shadowsocks::{SsCipherKind, SsStream};
 
     #[test]
     fn idle_connections_are_fifo_and_evicted_when_full_or_expired() {
-        let pool = LegacyPool::default();
+        let pool = SnellPool::new(SnellVersion::V2);
         let make_client = || {
             let (io, _) = duplex(64);
-            let stream = SsStream::snell(io, LegacyVersion::V2.cipher(), b"test".to_vec());
-            LegacyClient {
+            let stream = Records::new(io, SnellVersion::V2, b"test".to_vec());
+            SnellClient {
                 stream,
                 reply: None,
             }
@@ -296,7 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_end_is_sent_once_and_raw_eof_does_not_pool_the_carrier() {
-        let pool = Arc::new(LegacyPool::default());
+        let pool = Arc::new(SnellPool::new(SnellVersion::V2));
         let (io, server) = duplex(11);
         let local = async {
             let (mut client, _) = pool
@@ -313,7 +313,7 @@ mod tests {
             assert!(pool.take(Instant::now()).is_none());
         };
         let remote = async {
-            let mut server = SsStream::snell(server, LegacyVersion::V2.cipher(), b"test".to_vec());
+            let mut server = SsStream::snell(server, SsCipherKind::Aes128Gcm, b"test".to_vec());
             let mut request = [0; 15];
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"\x01\x05\x00\x09localhost\x01\xbb");
@@ -328,7 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn drop_after_peer_end_finishes_a_short_write_before_reusing_the_carrier() {
-        let pool = Arc::new(LegacyPool::default());
+        let pool = Arc::new(SnellPool::new(SnellVersion::V2));
         let (io, server) = duplex(11);
         let local = async {
             let (mut first, _) = pool
@@ -361,7 +361,7 @@ mod tests {
             assert_eq!(&reply, b"second");
         };
         let remote = async {
-            let mut server = SsStream::snell(server, LegacyVersion::V2.cipher(), b"test".to_vec());
+            let mut server = SsStream::snell(server, SsCipherKind::Aes128Gcm, b"test".to_vec());
             let mut request = [0; 15];
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"\x01\x05\x00\x09localhost\x01\xbb");

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_transport::snell::{LegacyClient, LegacyDatagrams, LegacyPool, LegacyVersion};
+use mahoro_transport::snell::{SnellClient, SnellDatagrams, SnellPool, SnellVersion};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
@@ -17,11 +17,11 @@ pub(super) struct SnellAdapter {
     name: String,
     server: String,
     port: u16,
-    version: LegacyVersion,
+    version: SnellVersion,
     udp: bool,
     psk: Vec<u8>,
     obfs: Option<SimpleObfsOptions>,
-    pool: Option<Arc<LegacyPool<BoxedStream>>>,
+    pool: Option<Arc<SnellPool<BoxedStream>>>,
     delays: DelayStore,
 }
 
@@ -37,9 +37,10 @@ impl SnellAdapter {
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
         let version = match requested_version {
-            0 | 1 => LegacyVersion::V1,
-            2 => LegacyVersion::V2,
-            3 => LegacyVersion::V3,
+            0 | 1 => SnellVersion::V1,
+            2 => SnellVersion::V2,
+            3 => SnellVersion::V3,
+            4 | 5 => SnellVersion::V4,
             _ => return Err(format!("unsupported Snell version: {requested_version}")),
         };
         if fields
@@ -53,7 +54,7 @@ impl SnellAdapter {
             .get_bool_opt("udp")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        if udp && !matches!(version, LegacyVersion::V3) {
+        if udp && matches!(version, SnellVersion::V1 | SnellVersion::V2) {
             let version = requested_version.max(1);
             return Err(format!("snell version {version} not support UDP"));
         }
@@ -62,6 +63,13 @@ impl SnellAdapter {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("snell proxy `{name}` missing `psk`"))?
             .into_bytes();
+        let reuse = fields
+            .get_bool_opt("reuse")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let pool = (matches!(version, SnellVersion::V2)
+            || matches!(version, SnellVersion::V4) && reuse)
+            .then(|| Arc::new(SnellPool::new(version)));
         Ok(Self {
             name,
             server,
@@ -70,7 +78,7 @@ impl SnellAdapter {
             udp,
             psk,
             obfs: SimpleObfsOptions::parse_optional(fields.get("obfs-opts"))?,
-            pool: matches!(version, LegacyVersion::V2).then(Arc::default),
+            pool,
             delays: DelayStore::new(),
         })
     }
@@ -121,7 +129,7 @@ impl ProxyAdapter for SnellAdapter {
                 return Ok(with_remote_ip(Box::new(stream), peer));
             }
             let (stream, peer) = self.connect_transport(ctx).await?;
-            let stream = LegacyClient::connect(
+            let stream = SnellClient::connect(
                 stream,
                 self.version,
                 self.psk.clone(),
@@ -147,7 +155,7 @@ impl ProxyAdapter for SnellAdapter {
             }
             let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
             let (stream, _) = self.connect_transport(ctx).await?;
-            let socket = LegacyDatagrams::open(stream, self.psk.clone()).await?;
+            let socket = SnellDatagrams::open(stream, self.version, self.psk.clone()).await?;
             Ok(TrackedDatagram {
                 socket: Box::new(socket),
                 destination,
@@ -172,19 +180,19 @@ impl ProxyAdapter for SnellAdapter {
     }
 }
 
-impl DatagramSocket for LegacyDatagrams<BoxedStream> {
+impl DatagramSocket for SnellDatagrams<BoxedStream> {
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
-        Box::pin(LegacyDatagrams::send_to(self, payload, target))
+        Box::pin(SnellDatagrams::send_to(self, payload, target))
     }
 
     fn recv_from<'a>(
         &'a self,
         buffer: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
-        Box::pin(LegacyDatagrams::recv_from(self, buffer))
+        Box::pin(SnellDatagrams::recv_from(self, buffer))
     }
 }

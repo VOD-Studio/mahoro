@@ -20,8 +20,8 @@ GREETING, PAYLOAD = tcp["GREETING"], tcp["PAYLOAD"]
 get_connection, snapshot = tcp["get_connection"], tcp["snapshot"]
 
 
-def verify(binary, original, target_port):
-    variants = [(version, mode) for version in (1, 3) for mode in ("", "http", "tls")]
+def verify(binary, original, target_port, versions):
+    variants = [(version, mode) for version in versions for mode in ("", "http", "tls")]
     ctl, mixed, relay_ctl, relay_mixed, *ports = free_ports(4 + len(variants))
     nodes, listeners = [], []
     for (version, mode), port in zip(variants, ports, strict=True):
@@ -29,11 +29,11 @@ def verify(binary, original, target_port):
         options = {"name": name, "type": "snell", "port": port, "psk": "snell-loopback-测试"}
         listener = options | {"listen": LOOPBACK, "version": version, "proxy": "Relay"}
         node = options | {"server": LOOPBACK}
-        if version == 3 or mode:
+        if version != 1 or mode:
             node["version"] = version
         if mode:
             listener["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
-            node["obfs-opts"] = {"mode": mode, **({"host": "fixture.test"} if version == 3 else {})}
+            node["obfs-opts"] = {"mode": mode, **({"host": "fixture.test"} if version != 1 else {})}
         nodes.append(node)
         listeners.append(listener)
     names = [node["name"] for node in nodes]
@@ -85,13 +85,14 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--versions", type=int, nargs="+", choices=(1, 3, 4, 5), default=(1, 3))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:
         target = resources.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
         for binary in (original, args.build, args.front_door):
             if binary:
-                verify(str(Path(binary).resolve()), original, target)
+                verify(str(Path(binary).resolve()), original, target, args.versions)
 
 
 if __name__ == "__main__":
