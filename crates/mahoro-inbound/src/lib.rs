@@ -3,6 +3,7 @@
 //! Ported from `reference/mihomo/listener/{http,socks,mixed}/`.
 
 pub mod http;
+pub mod jls;
 pub mod mixed;
 pub mod shadow_tls;
 pub mod shadowsocks;

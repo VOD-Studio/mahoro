@@ -27,8 +27,32 @@ pub struct NamedProxyConfig {
     pub trojan_ss: Option<TrojanSsOptions>,
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
+    pub jls: Option<JlsListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct JlsListener {
+    pub destination: String,
+    pub proxy: String,
+    pub sni: String,
+    pub users: Vec<(String, String)>,
+    pub alpn: Vec<String>,
+    pub rate_limit: u64,
+}
+
+impl std::fmt::Debug for JlsListener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JlsListener")
+            .field("destination", &self.destination)
+            .field("proxy", &self.proxy)
+            .field("sni", &self.sni)
+            .field("alpn", &self.alpn)
+            .field("rate_limit", &self.rate_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -288,6 +312,7 @@ impl NamedProxyConfig {
         let mut trojan_ss = None;
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
+        let mut jls = None;
         let mut shadowsocks = None;
         let mut snell = None;
         let protocol = if matches!(kind, "socks" | "mixed") {
@@ -350,8 +375,13 @@ impl NamedProxyConfig {
                 obfs_mode,
             });
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
+            jls = parse_jls(fields.get("jls-config"));
             NamedProxyProtocol::Snell {
-                extra_transport: encrypted_transport_needed(&fields, shadow_tls.is_some()),
+                extra_transport: encrypted_transport_needed(
+                    &fields,
+                    shadow_tls.is_some(),
+                    jls.is_some(),
+                ),
             }
         } else {
             NamedProxyProtocol::Http
@@ -405,6 +435,7 @@ impl NamedProxyConfig {
             trojan_ss,
             mux,
             shadow_tls,
+            jls,
             shadowsocks,
             snell,
         })
@@ -472,7 +503,7 @@ fn decode_shadowsocks_users(
 }
 
 fn shadowsocks_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
-    encrypted_transport_needed(fields, false)
+    encrypted_transport_needed(fields, false, false)
         || !valid_optional_map(fields.get("kcp-tun"), |layer| {
             disabled(layer)
                 && valid_text(layer, &["key", "crypt", "mode"])
@@ -523,18 +554,25 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>,
 }
 
 fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
-    encrypted_transport_needed(fields, native_shadow_tls)
+    encrypted_transport_needed(fields, native_shadow_tls, false)
         || !valid_optional_map(fields.get("reality-config"), inactive_reality)
 }
 
-fn encrypted_transport_needed(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {
+fn encrypted_transport_needed(
+    fields: &StructureDecoder<'_>,
+    native_shadow_tls: bool,
+    native_jls: bool,
+) -> bool {
     let unhandled_shadow_tls = !native_shadow_tls
         && !valid_optional_map(fields.get("shadow-tls"), |shadow| {
             disabled(shadow) && valid_shadow_tls(shadow)
         });
     unhandled_shadow_tls
         || !valid_optional_map(fields.get("res-tls"), inactive_res_tls)
-        || !valid_optional_map(fields.get("jls-config"), inactive_jls)
+        || (!native_jls
+            && !valid_optional_map(fields.get("jls-config"), |jls| {
+                disabled(jls) && valid_jls(jls)
+            }))
 }
 
 // The reference validates the option's shape before deciding whether to start its
@@ -646,14 +684,48 @@ fn inactive_res_tls(fields: &StructureDecoder<'_>) -> bool {
         && fields.get_u64_opt("rate-limit").is_ok()
 }
 
-fn inactive_jls(fields: &StructureDecoder<'_>) -> bool {
-    disabled(fields)
-        && fields.get("dest").is_some()
+fn valid_jls(fields: &StructureDecoder<'_>) -> bool {
+    fields.get("dest").is_some()
         && fields.get("users").is_some()
         && decode_users(fields.get("users"), &["username", "password"]).is_ok()
         && valid_text(fields, &["dest", "sni", "proxy"])
         && valid_text_list(fields, "alpn")
         && fields.get_u64_opt("rate-limit").is_ok()
+}
+
+fn parse_jls(value: Option<&DynValue>) -> Option<JlsListener> {
+    let Some(DynValue::Map(layer)) = value else {
+        return None;
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(layer);
+    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true))) || !valid_jls(&fields) {
+        return None;
+    }
+    let text = |key| {
+        fields
+            .get_string_opt(key)
+            .ok()
+            .map(Option::unwrap_or_default)
+    };
+    let alpn = fields
+        .get_string_slice_opt("alpn")
+        .ok()?
+        .unwrap_or_default();
+    Some(JlsListener {
+        destination: text("dest")?,
+        proxy: text("proxy")?,
+        sni: text("sni")?,
+        users: decode_users(fields.get("users"), &["username", "password"])
+            .ok()?
+            .unwrap_or_default(),
+        // The reference's inbound config builds a nil list when the input list is empty.
+        alpn: if alpn.is_empty() {
+            vec!["h2".to_owned(), "http/1.1".to_owned()]
+        } else {
+            alpn
+        },
+        rate_limit: fields.get_u64_opt("rate-limit").ok()?.unwrap_or_default(),
+    })
 }
 
 fn inactive_reality(fields: &StructureDecoder<'_>) -> bool {

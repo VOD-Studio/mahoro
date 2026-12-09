@@ -1,17 +1,14 @@
 //! ShadowTLS handshakes routed through the inbound tunnel.
 
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 
-use mahoro_common::constant::MAHORO_NAME;
-use mahoro_common::metadata::{InboundType, Metadata};
-use mahoro_core::config::{
-    ShadowTlsHandshake, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard, split_tunnel_address,
-};
+use mahoro_core::config::{ShadowTlsHandshake, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::shadow_tls;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+
+use crate::tunnel::dial_internal_tcp;
 
 pub async fn relay_shadow_tls_v1(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -79,26 +76,6 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn dial_handshake(handshake: &ShadowTlsHandshake, tunnel: Arc<Tunnel>) -> io::Result<DuplexStream> {
-    let (host, port) = split_tunnel_address(&handshake.destination).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid ShadowTLS destination")
-    })?;
-    let dst_ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-    let metadata = Metadata {
-        inbound_type: InboundType::Inner,
-        dst_ip,
-        host: if dst_ip.is_none() {
-            host.to_owned()
-        } else {
-            String::new()
-        },
-        dst_port: port.parse().unwrap_or_default(),
-        process: MAHORO_NAME.to_owned(),
-        special_proxy: handshake.proxy.clone(),
-        ..Default::default()
-    };
-    let (upstream, server) = tokio::io::duplex(32 * 1024);
-    tokio::spawn(async move {
-        let _ = tunnel.handle_tcp(server, metadata).await;
-    });
-    Ok(upstream)
+    dial_internal_tcp(&handshake.destination, &handshake.proxy, tunnel)
+        .map_err(|error| io::Error::new(error.kind(), "invalid ShadowTLS destination"))
 }

@@ -314,6 +314,12 @@ impl Drop for ProxyListeners {
 }
 
 fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
+    if let Some(jls) = &config.jls {
+        if config.shadow_tls.is_some() {
+            return Err("security modes are mutually exclusive: shadow-tls, jls".to_owned());
+        }
+        return tls::ProxyTls::jls(jls).map(Some);
+    }
     let options = &config.tls;
     if let NamedProxyProtocol::Trojan { allow_insecure, .. } = config.protocol
         && (options.certificate.is_empty() || options.private_key.is_empty())
@@ -407,6 +413,15 @@ async fn serve(
                 .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
             let connection = TrojanConnection::new(peer, local, socket.as_ref());
             match tls {
+                Some(tls::Acceptor::Jls(acceptor)) => {
+                    if let Ok(Some((stream, user))) = acceptor
+                        .accept(stream, current.running.tunnel.clone())
+                        .await
+                    {
+                        let _ =
+                            handle_proxy(stream, connection, &config, &auth, &current, &user).await;
+                    }
+                }
                 Some(tls::Acceptor::Rustls(tls_config)) => {
                     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
                     if let Ok(stream) = acceptor.accept(stream).await {

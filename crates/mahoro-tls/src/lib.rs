@@ -6,6 +6,7 @@ pub mod client;
 mod client_hello;
 pub mod ech;
 mod ech_hpke;
+pub mod jls;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_ech;
 
