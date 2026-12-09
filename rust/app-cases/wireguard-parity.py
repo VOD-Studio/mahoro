@@ -32,11 +32,13 @@ target = socks["target"]
 
 
 @contextmanager
-def peer(binary, v4, v6, client_public=None, log=None, awg=None):
+def peer(binary, v4, v6, client_public=None, log=None, awg=None, outer_ipv6=False):
     args = [str(binary), v4, v6] + ([client_public] if client_public else [])
     env = dict(os.environ)
     if awg is not None:
         env.update(awg_peer_env(awg))
+    if outer_ipv6:
+        env["MAHORO_WG_PEER_IPV6"] = "1"
     with (log.open("w") if log else nullcontext()) as stderr, subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True,
             env=env) as process:
@@ -415,6 +417,71 @@ class EndpointForwarder(socketserver.BaseRequestHandler):
             udp.sendto(data, state.peer)
 
 
+class ReservedForwarder(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, udp = self.request
+        state = self.server
+        if self.client_address == state.peer:
+            if state.client is not None:
+                # The client must clear reply-side reserved bytes before decoding.
+                packet = data[:1] + b"\x09\x09\x09" + data[4:]
+                state.reply_socket.sendto(packet, state.client)
+            return
+        state.client = self.client_address
+        state.reserved.add(data[1:4])
+        udp.sendto(data[:1] + b"\0\0\0" + data[4:], state.peer)
+
+
+def verify_reserved_roaming(binary, fixture, fallback_log):
+    with ExitStack() as stack:
+        first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1", outer_ipv6=True))
+        second = stack.enter_context(peer(fixture, "10.173.0.3", "fd73::3", first["client-public"],
+                                          outer_ipv6=True))
+
+        def forwarder(destination):
+            server = socks["EchoV6"](("::1", 0), ReservedForwarder)
+            server.peer = ("::1", destination["port"], 0, 0)
+            server.client = None
+            server.reserved = set()
+            server.reply_socket = server.socket
+            stack.enter_context(serving(server))
+            return server, dict(destination, port=server.server_address[1])
+
+        configured, first_endpoint = forwarder(first)
+        roamed, _ = forwarder(first)
+        stable, second_endpoint = forwarder(second)
+        mixed, controller_port = free_ports(2)
+        body = json.loads(config(mixed, first_endpoint, second_endpoint))
+        outbound = body["proxies"][0]
+        for configured_peer in outbound["peers"]:
+            configured_peer["server"] = "::1"
+        default = b"\x0a\x14\x1e"
+        override = b"\x0b\x15\x1f"
+        outbound["reserved"] = list(default)
+        outbound["peers"][0]["reserved"] = list(override)
+
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        v4, v6 = first["echo"][0], second["echo"][1]
+        check_tcp(mixed, v4)
+        check_tcp(mixed, v6)
+        check_udp(mixed, [v4, v6])
+        assert configured.reserved == {override}, configured.reserved
+        assert stable.reserved == {default}, stable.reserved
+        with connect_tcp(mixed, v4) as stream:
+            assert not roamed.reserved
+            configured.reply_socket = roamed.socket
+            payload = b"existing TCP stream across WireGuard endpoint roaming"
+            stream.sendall(payload)
+            assert read(stream, len(payload)) == payload
+            check_udp(mixed, [v4, v6])
+            assert roamed.reserved == {default}, roamed.reserved
+            assert configured.reserved == {override}, configured.reserved
+            assert stable.reserved == {default}, stable.reserved
+    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+    print(f"{binary.name}: WireGuard reserved bytes across peer roaming passed", flush=True)
+
+
 ENDPOINT_HOST = "wireguard.endpoint.test"
 ENDPOINT_QNAME = b"".join(bytes([len(label)]) + label.encode("ascii")
                           for label in ENDPOINT_HOST.split(".")) + b"\0"
@@ -671,6 +738,7 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
     selection.add_argument("--only-congestion", action="store_true", help="only run congestion control cases")
+    selection.add_argument("--only-roaming", action="store_true", help="only run the endpoint roaming case")
     selection.add_argument("--only-awg", action="store_true", help="only run AmneziaWG cases")
     selection.add_argument("--only-awg-templates", action="store_true", help="only run AmneziaWG template cases")
     selection.add_argument("--only-awg-timers", action="store_true", help="only run AmneziaWG timer cases")
@@ -681,9 +749,13 @@ def main():
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
-        if not (args.only_dns or args.only_awg or args.only_awg_templates or args.only_awg_timers):
+        if not (args.only_dns or args.only_roaming or args.only_awg or args.only_awg_templates
+                or args.only_awg_timers):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+            if args.only_roaming:
+                verify_reserved_roaming(binary, fixture, fallback_log)
+                continue
             if args.only_awg_timers:
                 verify_awg_timers(binary, fixture, fallback_log)
                 continue
@@ -708,6 +780,7 @@ def main():
                         assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
                 for use_relay in (False, True):
                     verify_refresh(binary, fixture, fallback_log, use_relay)
+                verify_reserved_roaming(binary, fixture, fallback_log)
                 verify_reconnect(binary, fixture, fallback_log)
                 verify_congestion(binary, fixture, fallback_log)
                 verify_awg(binary, fixture, fallback_log)

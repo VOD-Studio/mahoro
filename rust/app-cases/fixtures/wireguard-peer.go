@@ -34,6 +34,7 @@ import (
 
 type loopbackBind struct {
 	sync.RWMutex
+	local  netip.Addr
 	socket *net.UDPConn
 }
 
@@ -43,9 +44,7 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if b.socket != nil {
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
-	socket, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(
-		netip.MustParseAddr("127.0.0.1"), port,
-	)))
+	socket, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(b.local, port)))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -294,7 +293,11 @@ func main() {
 		netip.PrefixFrom(v4, 32), netip.PrefixFrom(v6, 128),
 	}, 1408)
 	check(err)
-	bind := &loopbackBind{}
+	local := netip.MustParseAddr("127.0.0.1")
+	if os.Getenv("MAHORO_WG_PEER_IPV6") == "1" {
+		local = netip.IPv6Loopback()
+	}
+	bind := &loopbackBind{local: local}
 	var peer interface {
 		Close()
 		IpcSet(string) error

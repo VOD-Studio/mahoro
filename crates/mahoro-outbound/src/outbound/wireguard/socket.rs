@@ -55,7 +55,7 @@ struct TransportState {
     initial_endpoints: Vec<Endpoint>,
     options: DialOptions,
     backoff: Arc<BindBackoff>,
-    wireguard_reserved: bool,
+    wireguard_reserved: Option<[u8; 3]>,
     binding: RwLock<Option<Arc<Binding>>>,
     next_generation: AtomicU64,
 }
@@ -66,7 +66,7 @@ impl Transport {
         endpoints: Vec<Endpoint>,
         options: DialOptions,
         backoff: Arc<BindBackoff>,
-        wireguard_reserved: bool,
+        wireguard_reserved: Option<[u8; 3]>,
     ) -> Self {
         Self {
             state: Arc::new(TransportState {
@@ -150,7 +150,7 @@ impl Transport {
             let mut workers = JoinSet::new();
             let mut sides = [Sockets::default(), Sockets::default()];
             let context = self.state.context.context();
-            let wireguard_reserved = self.state.wireguard_reserved;
+            let clear_reserved = self.state.wireguard_reserved.is_some();
             for (index, ip) in [
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -184,7 +184,7 @@ impl Transport {
                             out.clone(),
                             generation,
                             Some(peer),
-                            wireguard_reserved,
+                            clear_reserved,
                         ));
                         side.relays.push((peer, relay));
                     }
@@ -202,7 +202,7 @@ impl Transport {
                         out.clone(),
                         generation,
                         peer,
-                        wireguard_reserved,
+                        clear_reserved,
                     ));
                     side.direct = Some(socket);
                 }
@@ -289,13 +289,15 @@ impl UdpSend for Sender {
 
     async fn send_to(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
         let binding = self.transport.current()?;
-        if let Some((_, reserved)) = binding
-            .endpoints
-            .iter()
-            .find(|(peer, _)| *peer == destination)
+        if let Some(default) = self.transport.state.wireguard_reserved
             && let Some(field) = packet.get_mut(1..4)
         {
-            field.copy_from_slice(reserved);
+            let reserved = binding
+                .endpoints
+                .iter()
+                .find(|(peer, _)| *peer == destination)
+                .map_or(default, |(_, reserved)| *reserved);
+            field.copy_from_slice(&reserved);
         }
         binding.send(&packet, destination).await
     }
@@ -431,13 +433,13 @@ async fn receive(
     out: mpsc::Sender<Incoming>,
     generation: u64,
     endpoint: Option<SocketAddr>,
-    wireguard_reserved: bool,
+    clear_reserved: bool,
 ) {
     let mut buffer = vec![0; 65_535];
     loop {
         match socket.recv_from(&mut buffer).await {
             Ok((size, source)) if endpoint.is_none_or(|endpoint| endpoint == source) => {
-                if wireguard_reserved {
+                if clear_reserved {
                     let Some(field) = buffer[..size].get_mut(1..4) else {
                         continue;
                     };

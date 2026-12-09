@@ -38,6 +38,7 @@ pub(super) struct WireGuard {
     private_key: StaticSecret,
     local_addresses: Vec<IpNet>,
     peers: Vec<PeerConfig>,
+    reserved: [u8; 3],
     keepalive: Option<u16>,
     mtu: u16,
     congestion: Option<TcpCongestion>,
@@ -129,6 +130,7 @@ impl WireGuard {
             private_key,
             local_addresses,
             peers,
+            reserved,
             mtu,
             congestion,
             awg: awg::Config::parse(config, mtu)?,
@@ -241,7 +243,7 @@ impl WireGuard {
             endpoints.clone(),
             options,
             self.backoff.clone(),
-            self.awg.is_none(),
+            self.awg.is_none().then_some(self.reserved),
         );
         let device = if let Some(awg) = &self.awg {
             RuntimeDevice::Amnezia {
