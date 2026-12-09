@@ -187,7 +187,7 @@
 | 2 | `transport/anytls/util/` | 77 | 81 | 3 (0) | native-rust + app-replay | open |
 | 2 | `transport/hysteria/conns/wechat/` | 84 | 67 | 1 (0) | native-rust + app-replay | open |
 | 2 | `transport/ssr/obfs/` | 702 | 17 | 1 (0) | native-rust + app-replay | open |
-| 3 | `transport/anytls/padding/` | 84 | 74 | 2 (0) | native-rust + app-replay | open |
+| 3 | `transport/anytls/padding/` | 84 | 74 | 2 (0) | native-rust + app-replay | in_progress (native authentication records and padding match 26 pinned Go wire cases; pending session integration) |
 | 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | open |
 | 5 | `transport/hysteria/conns/faketcp/` | 590 | 0 | 5 (0) | native-rust + app-replay | open |
 | 5 | `transport/snell/` | 2101 | 0 | 19 (2) | native-rust + app-replay | done (v1–v6 TCP, v2/v4/v5/v6 reuse and v3/v4/v5/v6 UDP verified with live mihomo in both directions. HTTP/TLS obfs verified through v5. All three v6 modes verified, including byte-exact Go profile vectors. Inbound request parsing, Ping/Pong, client ID and UDP reply framing covered.) |

@@ -1,5 +1,6 @@
 //! Stream/packet transports, multiplexers, QUIC/congestion control, and obfuscation layers.
 
+pub mod anytls;
 pub mod grpc;
 pub mod h2stream;
 pub mod http1stream;

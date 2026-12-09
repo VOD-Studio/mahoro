@@ -268,6 +268,10 @@
 - 旧版 `wt` 模板的重传等待从握手发出后计算。将第一次握手延迟 6.6 秒并在回环中丢弃后，三端在 `persistent-keepalive: 60` 下均于发出约 5 秒后重传，在 `persistent-keepalive: 1` 下均于发出约 1 秒后再次握手。两组均恢复了 TCP 和 UDP 转发。Rust 按 100 毫秒轮询对端定时器。[定时实机对照](app-cases/wireguard-parity.py)
 - 关闭保活并在 `wt` 等待期间发出第二个 UDP 包时，固定版 Mihomo 在第一次握手发出后立即再次握手，独立 Mahoro 和 Front Door 分别在 51 毫秒和 47 毫秒后再次握手。抓包确认了 I/J 模板次序，三端均恢复 TCP 和 UDP。数据触发后重置连续重试预算、以及等待跨越旧会话密钥过期的时序仍需对照。[定时实机对照](app-cases/wireguard-parity.py)
 
+## AnyTLS
+
+- Rust 已实现 AnyTLS 认证首包、填充方案与 MD5 摘要、会话记录分包及 `cmdWaste`。固定版 Mihomo 两次录制与 Rust **26/26** 逐字节匹配，覆盖缺省方案、重复键、无效条目、结束计数、分包边界、纯填充及 `c` 检查标记。另验证了随机区间上界、分片读取和长度字段边界。会话、池化和守护进程入口待接通。[对照脚本](app-cases/anytls-padding-parity.py) · [Go 录制](app-cases/fixtures/anytls-padding-vectors.txt)
+
 ## 隧道拨号重试
 
 - TCP 和 UDP 隧道共享 5 秒拨号预算，临时失败时从 10 毫秒起带抖动地退避，最多尝试十次。DNS 地址族错误、无地址应答及回环拒绝会提前返回。提前握手失败时保留首包，拨号成功后按实际转发字节记账。
