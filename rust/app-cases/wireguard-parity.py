@@ -321,6 +321,38 @@ def verify_awg_templates(binary, fixture, fallback_log):
     print(f"{binary.name}: AmneziaWG templates, retries, and itime passed", flush=True)
 
 
+def verify_awg_timer_ranges(binary, fixture, fallback_log):
+    for timeout, earliest, latest in (("0-1", 0, 2), ("0", 4.9, 6.3)):
+        options = {"version": 3, "rekey-timeout": timeout}
+        attempts = []
+        retried = threading.Event()
+
+        def drop_first_initiation(packet):
+            if len(packet) == 148 and packet[:4] == b"\x01\0\0\0":
+                attempts.append(time.monotonic())
+                if len(attempts) == 1:
+                    return True
+                retried.set()
+            return False
+
+        with peer(fixture, "10.173.0.1", "fd73::1", awg=options) as first, \
+                relay((LOOPBACK, first["port"]), drop=drop_first_initiation) as (_, upstream):
+            mixed, controller_port = free_ports(2)
+            service = first["echo"][0]
+            with daemon(str(binary), config(mixed, first, upstream=upstream, awg=options),
+                        controller_port, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
+                trigger.sendto(b"\0\0\0" + target(service["ip"], service["udp"]) + b"connect",
+                               (LOOPBACK, mixed))
+                assert retried.wait(9), f"AmneziaWG did not retry rekey-timeout={timeout}"
+                gap = attempts[1] - attempts[0]
+                assert earliest <= gap < latest, (timeout, gap)
+                check_tcp(mixed, service)
+                check_udp(mixed, first["echo"])
+        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+        print(f"{binary.name}: AmneziaWG rekey-timeout={timeout} retried in {gap:.3f}s", flush=True)
+
+
 class EndpointForwarder(socketserver.BaseRequestHandler):
     def handle(self):
         data, udp = self.request
@@ -592,6 +624,7 @@ def main():
     selection.add_argument("--only-congestion", action="store_true", help="only run congestion control cases")
     selection.add_argument("--only-awg", action="store_true", help="only run AmneziaWG cases")
     selection.add_argument("--only-awg-templates", action="store_true", help="only run AmneziaWG template cases")
+    selection.add_argument("--only-awg-timers", action="store_true", help="only run AmneziaWG timer cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -599,15 +632,19 @@ def main():
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
-        if not (args.only_dns or args.only_awg or args.only_awg_templates):
+        if not (args.only_dns or args.only_awg or args.only_awg_templates or args.only_awg_timers):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+            if args.only_awg_timers:
+                verify_awg_timer_ranges(binary, fixture, fallback_log)
+                continue
             if args.only_awg_templates:
                 verify_awg_templates(binary, fixture, fallback_log)
                 continue
             if args.only_awg:
                 verify_awg(binary, fixture, fallback_log)
                 verify_awg_templates(binary, fixture, fallback_log)
+                verify_awg_timer_ranges(binary, fixture, fallback_log)
                 continue
             if args.only_congestion:
                 verify_congestion(binary, fixture, fallback_log)
@@ -626,6 +663,7 @@ def main():
                 verify_congestion(binary, fixture, fallback_log)
                 verify_awg(binary, fixture, fallback_log)
                 verify_awg_templates(binary, fixture, fallback_log)
+                verify_awg_timer_ranges(binary, fixture, fallback_log)
             for protocol in ("udp", "tcp", "tls"):
                 verify_remote_dns(binary, fixture, fallback_log, protocol)
 

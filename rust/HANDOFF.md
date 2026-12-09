@@ -263,7 +263,8 @@
 - BBRv1 的 Startup、Drain、ProbeBW 和 ProbeRTT 在固定版 mipstack 的 **12/12** 条 ACK 记录上匹配阶段、拥塞窗口、慢启动阈值和 pacing 速率。Rust 使用 tcpip 的 ACK 采样、发送定时和重传，参考版的调度受限与延迟 ACK 标记在当前 Rust TCP 栈中缺少对应字段。[BBRv1 对照记录](../crates/mahoro-tun/tests/fixtures/bbr-v1-trace.txt) · [BBRv1 实现](../crates/mahoro-tun/src/ip_stack/bbr_v1.rs)
 - `amnezia-wg-option` 接入原生 AmneziaWG 会话。固定版 Mihomo、独立 Mahoro 和 Front Door 各对照 6 组场景，覆盖固定和范围消息类型、S1–S4、握手前随机数据报、v3 头部保护与填充、多对端最长前缀路由、SOCKS5 UDP 上游和 DNS 端点切换。v3 接受自定义握手和会话定时、随机后缀及 cookie 开关。抓包核对了握手前数据报数量和长度、握手长度及 H1 值域。[WireGuard 实机对照](app-cases/wireguard-parity.py) · [Rust AmneziaWG 后端](https://github.com/Wiresock-Foundation/wiresock-boringtun/tree/93ee37da7f4a25a6813aace9d46c287b77cfce43)
 - `i1`–`i5` 已接入旧版和 v3，旧版还支持 `j1`–`j3` 和 `itime`。固定版 Mihomo、独立 Mahoro 和 Front Door 的回环抓包核对了两次握手丢失后的 I/J/I 模板切换、计数器回绕、两种时间戳宽度、随机字段、握手前数据报顺序及 1301 字节填充。模板生成期间其他对端可继续转发。[模板实机对照](app-cases/wireguard-parity.py) · [Mihomo WireGuard 配置](https://github.com/MetaCubeX/Meta-Docs/blob/main/docs/config/proxies/wg.en.md)
-- 握手前随机数据报由 Mahoro 在 UDP 负载范围内生成。Rust 会话后端仍拒绝包含零秒的已设置定时区间。旧版 `wt` 的累计等待接近或超过重传间隔时，重传时钟与 Go 的差异仍待对齐。
+- AmneziaWG v3 接受以零秒为下界的定时区间。三端丢包对照核对了 `rekey-timeout: 0-1` 的短间隔重传和 `rekey-timeout: 0` 的约 5 秒默认重传，两组重传后均恢复了转发。[定时实机对照](app-cases/wireguard-parity.py)
+- 握手前随机数据报由 Mahoro 在 UDP 负载范围内生成。旧版 `wt` 的累计等待接近或超过重传间隔时，重传时钟与 Go 的差异仍待对齐。
 
 ## 隧道拨号重试
 

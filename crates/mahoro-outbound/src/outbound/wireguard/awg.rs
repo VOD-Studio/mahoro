@@ -92,10 +92,12 @@ impl Config {
         };
         framing = framing
             .with_content_padding_addition(padding.0, padding.1, mtu)
-            .with_tunable_timers(timer)
             .with_random_trailers(trailers)
             .with_disable_cookies(disable_cookies);
+        // Validate the wire layout separately. Mihomo admits a zero lower
+        // bound on a timer range and the tunnel supports such draws.
         framing.validate()?;
+        framing = framing.with_tunable_timers(timer);
         let preamble =
             preamble::Config::parse(&config, version == 3, s1, trailers, header_key, headers)?;
         Ok(Some(Self {
