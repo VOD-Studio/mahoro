@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use super::enrollment::{HandshakeRandoms, Registration, Registry};
 use super::{
     ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, Direction, HANDSHAKE, HandshakeKeys,
     HandshakePrefix, MAX_RECORD_PAYLOAD, OpenedRecord, Receiver, Record, RecordOptions,
@@ -58,6 +59,17 @@ pub struct MirrorStream {
     cover: Option<JoinHandle<()>>,
     progress: Arc<Mutex<WriteProgress>>,
     queued: u64,
+    handshake: Arc<Mutex<Handshake>>,
+}
+
+impl MirrorStream {
+    pub fn handshake_randoms(&self) -> io::Result<HandshakeRandoms> {
+        self.handshake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .randoms()
+            .ok_or_else(|| io::Error::other("tlsmirror: handshake randoms are missing"))
+    }
 }
 
 impl Drop for MirrorStream {
@@ -135,6 +147,7 @@ where
         Direction::ClientToServer,
         config,
         None,
+        None,
     );
     let mut cover = tls.connect(cover, server_name).await.map_err(|error| {
         io::Error::other(format!("tlsmirror: carrier handshake failed: {error}"))
@@ -155,6 +168,33 @@ where
     Client: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     Forward: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    accept_inner(carrier, forward, config, None).await
+}
+
+/// Relays the TLS carrier and registers its handshake before forwarding the ServerHello.
+pub async fn accept_with_enrollment<Client, Forward>(
+    carrier: Client,
+    forward: Forward,
+    config: MirrorConfig,
+    registry: Arc<Registry>,
+) -> io::Result<MirrorStream>
+where
+    Client: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Forward: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    accept_inner(carrier, forward, config, Some(registry)).await
+}
+
+async fn accept_inner<Client, Forward>(
+    carrier: Client,
+    forward: Forward,
+    config: MirrorConfig,
+    registry: Option<Arc<Registry>>,
+) -> io::Result<MirrorStream>
+where
+    Client: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Forward: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (activate, ready) = oneshot::channel();
     let mut stream = start(
         carrier,
@@ -162,6 +202,7 @@ where
         Direction::ServerToClient,
         config,
         Some(activate),
+        registry,
     );
     if ready.await.is_err() {
         return match (&mut stream.worker).await {
@@ -181,6 +222,7 @@ fn start<Client, Server>(
     outbound: Direction,
     config: MirrorConfig,
     activate: Option<oneshot::Sender<()>>,
+    registry: Option<Arc<Registry>>,
 ) -> MirrorStream
 where
     Client: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -189,15 +231,19 @@ where
     let (application, worker) = asynchronous::duplex(PIPE_CAPACITY);
     let progress = Arc::new(Mutex::new(WriteProgress::default()));
     let writer = Writer(Arc::clone(&progress));
+    let handshake = Arc::new(Mutex::new(Handshake::default()));
+    let worker_handshake = handshake.clone();
     let worker = tokio::spawn(async move {
         let (client_read, client_write) = asynchronous::split(client);
         let (server_read, server_write) = asynchronous::split(server);
         let (app_read, app_write) = asynchronous::split(worker);
         let shared = Session {
             config,
-            handshake: Mutex::new(Handshake::default()),
+            handshake: worker_handshake,
             activate: Mutex::new(activate),
             writer,
+            registry,
+            registration: Mutex::new(None),
         };
         let client_outbound = outbound == Direction::ClientToServer;
         let (c2s, s2c) = if client_outbound {
@@ -216,6 +262,7 @@ where
         cover: None,
         progress,
         queued: 0,
+        handshake,
     }
 }
 
@@ -260,11 +307,23 @@ struct Handshake {
     server_hello: Option<([u8; 32], bool)>,
 }
 
+impl Handshake {
+    fn randoms(&self) -> Option<HandshakeRandoms> {
+        let (server, _) = self.server_hello?;
+        Some(HandshakeRandoms {
+            client: self.client_random?,
+            server,
+        })
+    }
+}
+
 struct Session {
     config: MirrorConfig,
-    handshake: Mutex<Handshake>,
+    handshake: Arc<Mutex<Handshake>>,
     activate: Mutex<Option<oneshot::Sender<()>>>,
     writer: Writer,
+    registry: Option<Arc<Registry>>,
+    registration: Mutex<Option<Registration>>,
 }
 
 impl Session {
@@ -282,6 +341,15 @@ impl Session {
                 let explicit = self.config.explicit_nonce_cipher_suites.contains(&suite);
                 handshake.server_hello = Some((random, explicit));
             }
+        }
+        if let Some(registry) = &self.registry
+            && let Some(randoms) = handshake.randoms()
+        {
+            *self
+                .registration
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                registry.register(&self.config.primary_key, randoms);
         }
         Ok(())
     }

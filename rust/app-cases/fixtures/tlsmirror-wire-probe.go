@@ -84,6 +84,43 @@ func TestTLSMirrorWireProbe(t *testing.T) {
 		random, suite, err := parseServerHello(body)
 		fmt.Printf("TLSMIRROR|server|%x|%x|%d|%s\n", body, random, suite, probeError(err))
 	}
+	probeEnrollment(t, primary[:], clientRandom, serverRandom)
+}
+
+func probeEnrollment(t *testing.T, key []byte, client, server [32]byte) {
+	identifier, err := deriveEnrollmentServerIdentifier(key)
+	probeOK(t, err)
+	host, err := ServerIdentifierHost(key)
+	probeOK(t, err)
+	reqKey, err := deriveEnrollmentRequestKey(key, client, server)
+	probeOK(t, err)
+	request := marshalEnrollmentConfirmationReq(enrollmentConfirmationReq{
+		serverIdentifier: identifier, clientRandom: client[:], serverRandom: server[:],
+	})
+	fmt.Printf("TLSMIRROR|enrollment-encode|%x|%s|%x|%x\n", identifier, host, reqKey, request)
+	for _, data := range [][]byte{
+		nil, request, request[:len(request)-1],
+		append(bytes.Clone(request), 0x12, 0x01, 0xab),
+		append(bytes.Clone(request), 0x13, 0x08, 0x01, 0x14),
+		append(bytes.Clone(request), 0x13, 0x08, 0x01, 0x1c),
+		{0x08, 0x7f, 0x18, 0x7f}, {0x00}, {0x0f}, {0x13}, {0x14},
+		{0x1d, 1, 2, 3, 4}, {0x1d, 1, 2, 3},
+		{0x21, 1, 2, 3, 4, 5, 6, 7, 8}, {0x21, 1, 2, 3},
+	} {
+		req, err := unmarshalEnrollmentConfirmationReq(data)
+		fmt.Printf("TLSMIRROR|enrollment-request|%x|%x|%x|%s\n", data, req.clientRandom, req.serverRandom, probeError(err))
+	}
+	for _, data := range [][]byte{
+		marshalEnrollmentConfirmationResp(false), marshalEnrollmentConfirmationResp(true),
+		{0x08, 0x09}, {0x08, 0x01, 0x08, 0x00}, {0x08}, {0x00},
+		{0x13, 0x08, 0x01, 0x14, 0x08, 0x01}, {0x0a, 0x01, 0x01}, {0x15, 1, 2, 3, 4},
+		append([]byte{0x08}, bytes.Repeat([]byte{0x80}, 10)...),
+		append([]byte{0x08}, bytes.Repeat([]byte{0x80}, 11)...),
+		append(append([]byte{0x08}, bytes.Repeat([]byte{0x80}, 9)...), 0x03),
+	} {
+		enrolled, err := unmarshalEnrollmentConfirmationResp(data)
+		fmt.Printf("TLSMIRROR|enrollment-response|%x|%t|%s\n", data, enrolled, probeError(err))
+	}
 }
 
 func probeConversation(t *testing.T, key []byte, client, server [32]byte, isServer, explicit, padding, watermark bool) {

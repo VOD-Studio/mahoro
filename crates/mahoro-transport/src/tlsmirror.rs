@@ -2,12 +2,16 @@
 
 mod codec;
 mod config;
+pub mod enrollment;
 mod mirror;
 mod record;
 
 pub use codec::{Direction, HandshakeKeys, OpenedRecord, Receiver, RecordOptions, Sender};
 pub use config::CarrierOptions;
-pub use mirror::{MirrorConfig, MirrorStream, RECOMMENDED_EXPLICIT_NONCE_SUITES, accept, dial};
+pub use mirror::{
+    MirrorConfig, MirrorStream, RECOMMENDED_EXPLICIT_NONCE_SUITES, accept, accept_with_enrollment,
+    dial,
+};
 pub use record::{
     ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE, HandshakePrefix, MAX_RECORD_PAYLOAD,
     Record, RecordReader, client_random, has_zero_explicit_nonce, peek_first_handshake,

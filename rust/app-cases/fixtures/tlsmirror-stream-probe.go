@@ -31,13 +31,18 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: probe cover PROFILE | (client|server) PROFILE ADDRESS")
+		return fmt.Errorf("usage: probe cover PROFILE | (client|server) PROFILE ADDRESS [CONTROL]")
 	}
 	mode, profile := args[0], args[1]
 	if mode == "cover" {
 		return serveCover(profile)
 	}
-	if len(args) != 3 {
+	enrolled := profile == "enrolled"
+	extra := 0
+	if enrolled && mode == "client" {
+		extra = 1
+	}
+	if len(args) != 3+extra {
 		return fmt.Errorf("missing peer address")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -55,6 +60,9 @@ func run(args []string) error {
 	if profile == "tls12" {
 		config.ExplicitNonceCipherSuites = tlsmirror.RecommendedExplicitNonceCipherSuites
 	}
+	if enrolled {
+		config.ConnectionEnrolment = &tlsmirror.ConnectionEnrolment{}
+	}
 	dialer := net.Dialer{}
 	var conn net.Conn
 	var err error
@@ -66,6 +74,15 @@ func run(args []string) error {
 		}
 		defer listener.Close()
 		fmt.Println(listener.Addr())
+		if enrolled {
+			control, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				return err
+			}
+			defer control.Close()
+			fmt.Println(control.Addr())
+			go serveEnrollment(ctx, control, config.PrimaryKey)
+		}
 		carrier, err := listener.Accept()
 		if err != nil {
 			return err
@@ -86,9 +103,22 @@ func run(args []string) error {
 			return err
 		}
 		defer carrier.Close()
-		conn, err = tlsmirror.Dial(ctx, carrier, tlsmirror.ClientConfig{
+		clientConfig := tlsmirror.ClientConfig{
 			Config: config, ServerName: "localhost", SkipCertVerify: true,
-		})
+		}
+		if enrolled {
+			host, err := tlsmirror.ServerIdentifierHost(key[:])
+			if err != nil {
+				return err
+			}
+			clientConfig.EnrollmentDialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if network != "tcp" || address != net.JoinHostPort(host, "80") {
+					return nil, fmt.Errorf("unexpected enrollment address %q %q", network, address)
+				}
+				return dialer.DialContext(ctx, "tcp", args[3])
+			}
+		}
+		conn, err = tlsmirror.Dial(ctx, carrier, clientConfig)
 		if err != nil {
 			return err
 		}
@@ -122,6 +152,21 @@ func run(args []string) error {
 	fmt.Println("passed")
 	_, err = io.Copy(io.Discard, os.Stdin)
 	return err
+}
+
+func serveEnrollment(ctx context.Context, listener net.Listener, key string) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer conn.Close()
+			if err := tlsmirror.ServeEnrollmentControlConnection(ctx, conn, key); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+			}
+		}()
+	}
 }
 
 func traffic(role byte) []byte {

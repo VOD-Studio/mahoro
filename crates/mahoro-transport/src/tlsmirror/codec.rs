@@ -64,13 +64,20 @@ impl HandshakeKeys {
         Self(Hkdf::from_prk(&prk).expect("TLSMirror PRK length is fixed"))
     }
 
-    fn expand<const N: usize>(&self, label: &[u8], direction: Direction) -> [u8; N] {
+    fn expand<const N: usize>(&self, label: &[u8], tag: &[u8]) -> [u8; N] {
         let mut output = [0; N];
         // INFALLIBLE: all callers derive values of at most 32 bytes.
         self.0
-            .expand_multi_info(&[label, direction.tag()], &mut output)
+            .expand_multi_info(&[label, tag], &mut output)
             .expect("TLSMirror key length is within the HKDF output limit");
         output
+    }
+
+    pub(super) fn enrollment_key(&self) -> [u8; 16] {
+        self.expand(
+            KEY_LABEL,
+            b":connection-enrollment-re78HQNM-CmpRnPbr-PNJVRMhu",
+        )
     }
 
     pub fn sender(&self, direction: Direction, version: [u8; 2], options: RecordOptions) -> Sender {
@@ -85,15 +92,16 @@ impl HandshakeKeys {
     }
 
     fn cipher(&self, direction: Direction, options: RecordOptions) -> Cipher {
+        let tag = direction.tag();
         Cipher {
-            aead: Aes128Gcm::new(&self.expand(KEY_LABEL, direction).into()),
-            mask: self.expand(MASK_LABEL, direction),
+            aead: Aes128Gcm::new(&self.expand(KEY_LABEL, tag).into()),
+            mask: self.expand(MASK_LABEL, tag),
             next: Some(0),
             options,
             watermark: options.sequence_watermark.then(|| {
                 XChaCha20::new(
-                    &self.expand(WATERMARK_KEY, direction).into(),
-                    &self.expand(WATERMARK_NONCE, direction).into(),
+                    &self.expand(WATERMARK_KEY, tag).into(),
+                    &self.expand(WATERMARK_NONCE, tag).into(),
                 )
             }),
             watermark_active: false,
