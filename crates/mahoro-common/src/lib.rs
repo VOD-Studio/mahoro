@@ -2,6 +2,7 @@
 
 pub mod arc;
 pub mod constant;
+pub mod local_time;
 pub mod metadata;
 pub mod murmur3;
 pub mod safe_path;

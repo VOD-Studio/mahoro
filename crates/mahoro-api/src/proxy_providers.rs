@@ -4,21 +4,22 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use mahoro_common::local_time::wire_timestamp;
 use mahoro_core::proxy_provider::ProxyProvider;
 use mahoro_outbound::adapter::ProxyAdapter;
 use serde_json::{Value, json};
 
 use crate::{ApiError, Controller, RunningConfig, proxies};
 
-pub async fn list(State(state): State<Controller>) -> Json<Value> {
+pub async fn list(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
-    let providers: BTreeMap<_, _> = config
-        .tunnel
-        .proxy_providers()
-        .iter()
-        .map(|(name, provider)| (name, provider_json(&config, provider)))
-        .collect();
-    Json(json!({"providers": providers}))
+    // Go marshals provider maps in key order, including the first encoding error.
+    let providers: BTreeMap<_, _> = config.tunnel.proxy_providers().iter().collect();
+    let providers = providers
+        .into_iter()
+        .map(|(name, provider)| Ok((name, provider_json(&config, provider)?)))
+        .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    Ok(Json(json!({"providers": providers})))
 }
 
 pub async fn get(
@@ -26,7 +27,7 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
-    Ok(Json(provider_json(&config, find(&config, &name)?)))
+    Ok(Json(provider_json(&config, find(&config, &name)?)?))
 }
 
 pub async fn update(
@@ -60,7 +61,7 @@ pub async fn node(
 ) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
     let proxy = get_node(&config, &provider, &node)?;
-    Ok(Json(proxies::proxy_json(&config.raw, &*proxy)))
+    Ok(Json(proxies::proxy_json(&config.raw, &*proxy)?))
 }
 
 pub async fn node_check(
@@ -96,13 +97,21 @@ fn get_node(
         .ok_or_else(ApiError::not_found)
 }
 
-fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Value {
+fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Result<Value, ApiError> {
     let snapshot = provider.snapshot();
-    let proxies: Vec<_> = snapshot
+    let provider_type = match provider.vehicle_type() {
+        "Inline" => "*provider.InlineProvider",
+        "Compatible" => "*provider.CompatibleProvider",
+        _ => "*provider.ProxySetProvider",
+    };
+    let proxies = snapshot
         .proxies
         .iter()
         .map(|proxy| proxies::proxy_json(&config.raw, &**proxy))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.with_marshaler(provider_type))?;
+    let updated_at = wire_timestamp(&snapshot.updated_at)
+        .map_err(|error| ApiError::timestamp(error).with_marshaler(provider_type))?;
     let mut response = json!({
         "name": provider.name(),
         "type": "Proxy",
@@ -110,10 +119,10 @@ fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Value {
         "proxies": proxies,
         "testUrl": provider.test_url(),
         "expectedStatus": provider.expected_status(),
-        "updatedAt": snapshot.updated_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        "updatedAt": updated_at,
     });
     if let Some(info) = snapshot.subscription_info {
         response["subscriptionInfo"] = json!(info);
     }
-    response
+    Ok(response)
 }

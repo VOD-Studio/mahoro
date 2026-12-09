@@ -12,7 +12,7 @@ use std::sync::{OnceLock, RwLock};
 use age::armor::{ArmoredReader, ArmoredWriter, Format};
 use age::secrecy::ExposeSecret;
 use age::{Decryptor, Encryptor, IdentityFile, Recipient};
-use chrono::Local;
+use mahoro_common::local_time;
 
 /// PEM armor header identifying an age-encrypted file (`armor.Header` in Go).
 pub const FILE_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
@@ -233,7 +233,7 @@ pub fn run_cli(args: &[String]) -> Result<(), AgeError> {
     match sub {
         "keygen" => {
             let (secret, public) = gen_x25519_key_pair();
-            let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+            let now = local_time::rfc3339_now_seconds();
             println!("# created: {now}");
             println!("# public key: {public}");
             println!("{secret}");
@@ -241,7 +241,7 @@ pub fn run_cli(args: &[String]) -> Result<(), AgeError> {
         }
         "keygen-pq" => {
             let (secret, public) = gen_hybrid_key_pair();
-            let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+            let now = local_time::rfc3339_now_seconds();
             println!("# created: {now}");
             println!("# public key: {public}");
             println!("{secret}");

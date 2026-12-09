@@ -19,6 +19,10 @@ pub struct TrackerInfo {
     pub metadata: Metadata,
     pub upload: i64,
     pub download: i64,
+    #[cfg_attr(
+        target_os = "android",
+        serde(serialize_with = "mahoro_common::local_time::serialize")
+    )]
     pub start: DateTime<Utc>,
     pub chains: Vec<String>,
     #[serde(rename = "providerChains")]

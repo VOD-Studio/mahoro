@@ -40,6 +40,7 @@ use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 use crate::flags::Flags;
 
 pub fn run(args: &[String]) -> ExitCode {
+    mahoro_common::local_time::initialize();
     if let Some((command, rest)) = args.split_first()
         && command == "convert-ruleset"
     {
@@ -58,6 +59,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
 /// Runs the offline rule converter with the original argument and diagnostic conventions.
 pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    mahoro_common::local_time::initialize();
     use mahoro_rules::{
         cidr::CidrError,
         mrs::{MrsError, RuleWarning},
@@ -189,7 +191,7 @@ fn info(message: &str) {
 }
 
 fn log_line(level: &str, message: &str) {
-    let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let now = mahoro_common::local_time::log_now();
     let message = mahoro_core::config::quote_diagnostic(message);
     println!("time=\"{now}\" level={level} msg={message}");
 }
@@ -381,6 +383,7 @@ fn decode_config_string(value: &str) -> Result<Vec<u8>, usize> {
 
 /// Runs supported daemon invocations from the migration front door.
 pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
+    mahoro_common::local_time::initialize();
     let flags = Flags::parse(args).ok()?;
     if ["h", "help", "t", "v", "compat-version"]
         .iter()

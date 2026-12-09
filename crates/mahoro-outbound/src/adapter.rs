@@ -257,6 +257,10 @@ impl Serialize for ProxyType {
 /// Single recorded latency measurement (`constant.DelayHistory`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DelayHistory {
+    #[cfg_attr(
+        target_os = "android",
+        serde(serialize_with = "mahoro_common::local_time::serialize")
+    )]
     pub time: DateTime<Utc>,
     pub delay: u16,
 }

@@ -33,7 +33,7 @@ pub async fn reject_method(
     Ok(StatusCode::METHOD_NOT_ALLOWED)
 }
 
-pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value {
+pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Result<Value, ApiError> {
     let info = proxy.info();
     let group = info.all.is_some();
     let definition = if group {
@@ -62,6 +62,9 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
         .delay_store()
         .map(|store| store.url_history())
         .unwrap_or_default();
+    let history_error = |error| ApiError::timestamp(error).with_marshaler("*adapter.Proxy");
+    let extra = serde_json::to_value(extra).map_err(history_error)?;
+    let history = serde_json::to_value(proxy.delay_history()).map_err(history_error)?;
     let alive = proxy.delay_store().is_none_or(|store| store.alive());
     let uot = info.uot
         || (!group && flag("udp-over-tcp"))
@@ -89,7 +92,7 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
         "provider-name": proxy.provider_name(),
         "dialer-proxy": if group || info.proxy_type == ProxyType::Direct { "" } else { string("dialer-proxy") },
         "alive": alive,
-        "history": proxy.delay_history(), "extra": extra,
+        "history": history, "extra": extra,
     });
     if let Some(all) = info.all {
         result["all"] = json!(all);
@@ -135,30 +138,32 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Value 
             json!(proxy.id().to_string())
         };
     }
-    result
+    Ok(result)
 }
 
-pub async fn list(State(state): State<Controller>) -> Json<Value> {
+pub async fn list(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
-    let proxies: BTreeMap<_, _> = config
+    let proxies = config
         .tunnel
         .proxies_snapshot()
         .into_iter()
-        .map(|(name, proxy)| (name, proxy_json(&config.raw, &*proxy)))
-        .collect();
-    Json(json!({"proxies": proxies}))
+        .map(|(name, proxy)| Ok((name, proxy_json(&config.raw, &*proxy)?)))
+        .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    Ok(Json(json!({"proxies": proxies})))
 }
 
-pub async fn groups(State(state): State<Controller>) -> Json<Value> {
+pub async fn groups(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
-    let groups: Vec<_> = config
+    let groups = config
         .tunnel
         .proxies_snapshot()
         .into_values()
         .filter(|proxy| proxy.members().is_some())
         .map(|proxy| proxy_json(&config.raw, &*proxy))
-        .collect();
-    Json(json!({"proxies": (!groups.is_empty()).then_some(groups)}))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(
+        json!({"proxies": (!groups.is_empty()).then_some(groups)}),
+    ))
 }
 
 pub async fn get(
@@ -167,7 +172,7 @@ pub async fn get(
 ) -> Result<Json<Value>, ApiError> {
     let config = state.runtime.current();
     let proxy = find(&config, &name)?;
-    Ok(Json(proxy_json(&config.raw, &*proxy)))
+    Ok(Json(proxy_json(&config.raw, &*proxy)?))
 }
 
 pub async fn group(
@@ -177,7 +182,7 @@ pub async fn group(
     let config = state.runtime.current();
     let proxy = find(&config, &name)?;
     proxy.all().ok_or_else(ApiError::not_found)?;
-    Ok(Json(proxy_json(&config.raw, &*proxy)))
+    Ok(Json(proxy_json(&config.raw, &*proxy)?))
 }
 
 #[derive(Deserialize, Default)]

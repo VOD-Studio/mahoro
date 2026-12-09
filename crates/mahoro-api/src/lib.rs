@@ -99,6 +99,7 @@ struct LogEvent {
 
 impl Controller {
     pub fn new(runtime: Arc<dyn ConfigRuntime>) -> Self {
+        mahoro_common::local_time::initialize();
         Self {
             runtime,
             logs: broadcast::channel(1024).0,
@@ -394,11 +395,29 @@ async fn update_geodata(State(state): State<Controller>) -> Result<StatusCode, A
 }
 
 #[derive(Debug)]
-struct ApiError(StatusCode, String);
+enum ApiError {
+    Json(StatusCode, String),
+    Marshal(String),
+}
 
 impl ApiError {
     fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self(status, message.into())
+        Self::Json(status, message.into())
+    }
+
+    fn timestamp(error: impl std::fmt::Display) -> Self {
+        Self::Marshal(format!(
+            "json: error calling MarshalJSON for type *time.Time: {error}"
+        ))
+    }
+
+    fn with_marshaler(self, type_name: &str) -> Self {
+        match self {
+            Self::Marshal(error) => Self::Marshal(format!(
+                "json: error calling MarshalJSON for type {type_name}: {error}"
+            )),
+            other => other,
+        }
     }
 
     fn bad_request() -> Self {
@@ -412,7 +431,17 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"message": self.1}))).into_response()
+        match self {
+            Self::Json(status, message) => {
+                (status, Json(json!({"message": message}))).into_response()
+            }
+            Self::Marshal(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                format!("{error}\n"),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -571,13 +600,24 @@ async fn cors(State(cfg): State<Arc<RawCors>>, request: Request, next: Next) -> 
     response
 }
 
-async fn rules(State(state): State<Controller>) -> Json<Value> {
-    let rules: Vec<_> = state.tunnel().rules_info().into_iter().map(|r| json!({
-        "index": r.index, "type": r.rule_type, "payload": r.payload, "proxy": r.proxy, "size": r.size,
-        "extra": {"disabled": r.disabled, "hitCount": r.hit_count, "missCount": r.miss_count,
-            "hitAt": r.hit_at, "missAt": r.miss_at},
-    })).collect();
-    Json(json!({"rules": rules}))
+async fn rules(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
+    use mahoro_common::local_time::wire_timestamp;
+
+    let rules = state
+        .tunnel()
+        .rules_info()
+        .into_iter()
+        .map(|r| {
+            let hit_at = wire_timestamp(&r.hit_at).map_err(ApiError::timestamp)?;
+            let miss_at = wire_timestamp(&r.miss_at).map_err(ApiError::timestamp)?;
+            Ok(json!({
+                "index": r.index, "type": r.rule_type, "payload": r.payload, "proxy": r.proxy, "size": r.size,
+                "extra": {"disabled": r.disabled, "hitCount": r.hit_count, "missCount": r.miss_count,
+                    "hitAt": hit_at, "missAt": miss_at},
+            }))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(json!({"rules": rules})))
 }
 
 async fn disable_rules(

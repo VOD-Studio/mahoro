@@ -13,11 +13,15 @@ workspace = true
 
 [dependencies]
 base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 granit-parser = "3"
 indexmap = { version = "2", features = ["serde"] }
 lru.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 serde_json = "1"

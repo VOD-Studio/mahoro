@@ -14,11 +14,14 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{ApiError, Controller, is_websocket};
 
-fn snapshot(state: &Controller) -> Value {
+fn snapshot(state: &Controller) -> Result<Value, serde_json::Error> {
     let snapshot = state.tunnel().stats().snapshot();
     let connections = (!snapshot.connections.is_empty()).then_some(snapshot.connections);
-    json!({"downloadTotal": snapshot.download_total, "uploadTotal": snapshot.upload_total,
-        "connections": connections, "memory": snapshot.memory})
+    let connections = serde_json::to_value(connections)?;
+    Ok(
+        json!({"downloadTotal": snapshot.download_total, "uploadTotal": snapshot.upload_total,
+        "connections": connections, "memory": snapshot.memory}),
+    )
 }
 
 pub async fn connections(
@@ -28,7 +31,7 @@ pub async fn connections(
     request: Request,
 ) -> Result<Response, ApiError> {
     if !is_websocket(request.headers()) {
-        return Ok(Json(snapshot(&state)).into_response());
+        return Ok(Json(snapshot(&state).map_err(ApiError::timestamp)?).into_response());
     }
     let ms = param(&query, "interval")
         .filter(|s| !s.is_empty())
@@ -38,7 +41,8 @@ pub async fn connections(
         .ok_or_else(ApiError::bad_request)?;
     Ok(stream_response(
         Some(ws),
-        periodic(Duration::from_millis(ms), true, move |_| snapshot(&state)),
+        periodic(Duration::from_millis(ms), true, move |_| snapshot(&state))
+            .scan((), |_, sample| std::future::ready(sample.ok())),
     ))
 }
 
@@ -108,7 +112,7 @@ pub async fn logs(
                         } else {
                             event.level.as_str()
                         };
-                        json!({"time": chrono::Local::now().format("%H:%M:%S").to_string(), "level": level,
+                        json!({"time": mahoro_common::local_time::clock_now(), "level": level,
                             "message": event.message, "fields": []})
                     } else {
                         json!({"type": event.level, "payload": event.message})
@@ -133,11 +137,11 @@ fn param<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-fn periodic(
+fn periodic<T>(
     period: Duration,
     immediate: bool,
-    sample: impl Fn(bool) -> Value,
-) -> impl Stream<Item = Value> {
+    sample: impl Fn(bool) -> T,
+) -> impl Stream<Item = T> {
     let start = if immediate {
         Instant::now()
     } else {

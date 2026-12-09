@@ -59,6 +59,10 @@ pub struct RuleProviderInfo {
     #[serde(rename = "type")]
     pub provider_type: &'static str,
     pub vehicle_type: &'static str,
+    #[cfg_attr(
+        target_os = "android",
+        serde(serialize_with = "mahoro_common::local_time::serialize")
+    )]
     pub updated_at: DateTime<FixedOffset>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub payload: Vec<String>,

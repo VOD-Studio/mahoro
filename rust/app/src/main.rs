@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    mahoro_common::local_time::initialize();
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
     let native = std::env::var_os("RUST_ANYTHING_MODE").is_none_or(|mode| mode != "old");

@@ -78,17 +78,29 @@ func serveEcho() {
 	check(err)
 	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: local})
 	check(err)
+	httpListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
+	check(err)
 	// Reserve ports on the device before selecting daemon endpoints.
 	mixed, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
 	check(err)
 	controller, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
 	check(err)
+	httpProxy, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: local})
+	check(err)
 	check(json.NewEncoder(os.Stdout).Encode(map[string]int{
 		"tcp": tcp.Addr().(*net.TCPAddr).Port, "udp": udp.LocalAddr().(*net.UDPAddr).Port,
+		"http":  httpListener.Addr().(*net.TCPAddr).Port,
 		"mixed": mixed.Addr().(*net.TCPAddr).Port, "controller": controller.Addr().(*net.TCPAddr).Port,
+		"httpProxy": httpProxy.Addr().(*net.TCPAddr).Port,
 	}))
 	check(mixed.Close())
 	check(controller.Close())
+	check(httpProxy.Close())
+	go func() {
+		check(http.Serve(httpListener, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})))
+	}()
 	go func() {
 		for {
 			stream, err := tcp.Accept()

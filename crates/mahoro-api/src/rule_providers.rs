@@ -14,14 +14,24 @@ pub fn detail() -> MethodRouter<Controller> {
     put(update).fallback(reject_method)
 }
 
-pub async fn list(State(state): State<Controller>) -> Json<Value> {
+pub async fn list(State(state): State<Controller>) -> Result<Json<Value>, ApiError> {
     let tunnel = state.tunnel();
-    let providers: BTreeMap<_, _> = tunnel
-        .rule_providers()
-        .iter()
-        .map(|(name, provider)| (name, provider.info()))
-        .collect();
-    Json(json!({"providers": providers}))
+    let providers: BTreeMap<_, _> = tunnel.rule_providers().iter().collect();
+    let providers = providers
+        .into_iter()
+        .map(|(name, provider)| {
+            let info = provider.info();
+            let provider_type = if info.vehicle_type == "Inline" {
+                "*provider.InlineProvider"
+            } else {
+                "*provider.RuleSetProvider"
+            };
+            let value = serde_json::to_value(info)
+                .map_err(|error| ApiError::timestamp(error).with_marshaler(provider_type))?;
+            Ok((name, value))
+        })
+        .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    Ok(Json(json!({"providers": providers})))
 }
 
 fn find(state: &Controller, name: &str) -> Result<Arc<RuleProvider>, ApiError> {

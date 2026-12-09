@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **60 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **61 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -307,6 +307,7 @@ python3 rust/app-cases/rule-provider-parity.py
 
 - `mahoro-api` 提供版本、配置查询与热更新、代理和代理组选择及延迟测试、规则开关、连接快照及关闭、DNS 查询、缓存清理和持久化存储。连接、流量、内存和日志支持 WebSocket。控制面支持 Bearer、WebSocket 查询令牌和 CORS。
 - Android 的 `android-cmfa` 构建默认启用嵌入式控制面。`/configs` 和 `/rules` 允许查询，写方法在鉴权后返回 405。规则禁用、Geo 数据更新和核心升级路径在鉴权后返回 404，`/restart` 直接返回 404。面板更新、存储、WebSocket 和公开 DoH 继续服务。Android API 37 x86_64 模拟器中，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **92/92**，Front Door 回退日志为空。两个普通 Android 构建各通过 **4/4** 个配置和重启路由检查。[CMFA 控制面对照](app-cases/controller-cmfa-parity.py)
+- Android 进程在启动时从 Bionic 读取并固定本地时区偏移。日志、`age` 创建时间、规则和 provider 时间、延迟历史及连接 REST/WS 时间戳沿用该偏移。实机覆盖历史文件的夏令时差异、秒级偏移、UTC 回退及越界偏移的 HTTP 500。Android API 37 x86_64 上，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **10/10**，Front Door 回退日志为空。Android x86_64 和 ARM64 均通过严格 Clippy。[Android 时区实机对照](app-cases/android-timezone-parity.py) · [Bionic 时间接口](https://android.googlesource.com/platform/bionic/%2B/main/libc/include/time.h)
 - `external-doh-server` 在配置的绝对路径上挂载公开的 DNS GET 和 POST，沿用控制面的 CORS。挂载路径在监听器启动时确定，后续请求使用热重载后的 DNS 配置。[DoH 实机对照](app-cases/controller-doh-parity.py) **38/38**，覆盖 HTTPS 证书校验、Bearer 边界、Hosts、FakeIP、无效报文、EDNS、512 与 2048 字节应答上限，以及 DNS 停用和恢复。
 - 独立守护进程提供 `POST /restart`。发送 JSON 响应后释放监听器，并以原参数和环境重新启动。[重启实机对照](app-cases/controller-restart-parity.py) 通过 TCP、TLS 和 Unix socket 核对鉴权、应答完整性、WebSocket 存续期间的重启、PID 保留、磁盘配置重读及启动和关闭脚本。Windows 重启分支仍待实机验证。
 - 独立守护进程的 `POST /upgrade` 支持 `release`、`alpha` 和自动通道，以及 `force=true`。安装前校验压缩包、保留现有可执行文件的权限并写入 `meta-backup`。完成安装后返回 JSON 并重启，下载和解包失败时继续使用原进程及文件。[内核升级实机对照](app-cases/controller-core-upgrade-parity.py)

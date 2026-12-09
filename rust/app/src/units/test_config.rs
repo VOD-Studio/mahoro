@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use chrono::Local;
 use clap::ArgMatches;
+use mahoro_common::local_time;
 use mahoro_core::config::parse_and_validate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
@@ -204,7 +204,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         return None;
     };
 
-    let now = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let now = local_time::log_now();
     let elapsed_ms = start.elapsed().as_millis();
     let loader = if validated.raw.geodata_loader.is_empty() {
         "memconservative"
