@@ -6,7 +6,9 @@ use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::tlsmirror::enrollment;
-use mahoro_transport::tlsmirror::{self as transport, CarrierOptions, EnrollmentOptions};
+use mahoro_transport::tlsmirror::{
+    self as transport, CarrierOptions, EnrollmentOptions, TrafficGenerator,
+};
 use tokio::time::timeout;
 
 use super::{VmessAdapter, configured_browser_fingerprint, ech};
@@ -17,7 +19,7 @@ pub(super) struct Client {
     carrier: CarrierOptions,
     enrolment: Option<EnrollmentOptions>,
     adapter: OnceLock<Weak<VmessAdapter>>,
-    embedded_traffic: bool,
+    embedded_traffic: Option<Arc<TrafficGenerator>>,
     browser_fingerprint: bool,
 }
 
@@ -30,19 +32,7 @@ impl Client {
         };
         let carrier = CarrierOptions::decode(&options)?;
         let enrolment = EnrollmentOptions::decode(&options)?;
-        let embedded_traffic = match options.get("embedded-traffic-generator") {
-            None | Some(DynValue::Null) => false,
-            Some(DynValue::Map(map)) => {
-                match StructureDecoder::new_proxy_or_inbound(map).get("steps") {
-                    None | Some(DynValue::Null) => false,
-                    Some(DynValue::Seq(steps)) => !steps.is_empty(),
-                    Some(_) => {
-                        return Err("'embedded-traffic-generator.steps' is not a slice".to_owned());
-                    }
-                }
-            }
-            Some(_) => return Err("'embedded-traffic-generator' is not a map".to_owned()),
-        };
+        let embedded_traffic = TrafficGenerator::decode(&options)?.map(Arc::new);
         if !carrier.enabled() {
             return Ok(None);
         }
@@ -81,19 +71,21 @@ impl Client {
                 "tlsmirror: loopback protection refused dialing to self",
             ));
         }
-        for (active, feature) in [
-            (self.embedded_traffic, "embedded traffic generator"),
-            (self.browser_fingerprint, "client fingerprint"),
-        ] {
-            if active {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("TLSMirror {feature} is unavailable"),
-                ));
-            }
+        if self.browser_fingerprint {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TLSMirror client fingerprint is unavailable",
+            ));
         }
         let options = ech::resolve(options, server, ctx).await?;
-        let stream = transport::dial(stream, &options, server, config).await?;
+        let stream = transport::dial_with_traffic(
+            stream,
+            &options,
+            server,
+            config,
+            self.embedded_traffic.clone(),
+        )
+        .await?;
         if let Some(control) = enrolment
             && ctx.enrollment.is_none()
         {

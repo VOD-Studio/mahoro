@@ -10,14 +10,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"os"
+	"sync"
 	"time"
 
+	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/transport/tlsmirror"
 	"github.com/metacubex/tls"
 )
@@ -231,6 +234,12 @@ func serveCover(profile string) error {
 		config.MaxVersion = tls.VersionTLS12
 		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
 	}
+	switch profile {
+	case "traffic-h1":
+		config.NextProtos = []string{"http/1.1"}
+	case "traffic-h2":
+		config.NextProtos = []string{"h2"}
+	}
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", config)
 	if err != nil {
 		return err
@@ -239,6 +248,13 @@ func serveCover(profile string) error {
 	fmt.Println(listener.Addr())
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: trust})
 	fmt.Println(base64.StdEncoding.EncodeToString(certPEM))
+	if profile == "traffic-h1" || profile == "traffic-h2" {
+		server := coverHTTPServer(profile)
+		defer server.Close()
+		go func() { _ = server.Serve(listener) }()
+		_, err = io.Copy(io.Discard, os.Stdin)
+		return err
+	}
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -253,4 +269,62 @@ func serveCover(profile string) error {
 	}()
 	_, err = io.Copy(io.Discard, os.Stdin)
 	return err
+}
+
+func coverHTTPServer(profile string) *http.Server {
+	type event struct {
+		Kind, Connection, Method, Path, Host, Protocol, Agent, ConnectionHeader string
+		Values                                                                  []string
+		Nanoseconds                                                             int64
+	}
+	emit := func(entry event) {
+		entry.Nanoseconds = time.Now().UnixNano()
+		if data, err := json.Marshal(entry); err == nil {
+			fmt.Println(string(data))
+		}
+	}
+	var waiting sync.Map
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entry := event{
+			Kind: "request", Connection: r.RemoteAddr, Method: r.Method,
+			Path: r.RequestURI, Host: r.Host, Protocol: r.Proto, Agent: r.UserAgent(),
+			Values: r.Header.Values("X-TLSMirror-Probe"), ConnectionHeader: r.Header.Get("Connection"),
+		}
+		emit(entry)
+		block := r.Header.Get("X-Delay-Body") == "next-request"
+		var next chan struct{}
+		if block {
+			next = make(chan struct{})
+			waiting.Store(r.RemoteAddr, next)
+			defer waiting.Delete(r.RemoteAddr)
+		}
+		if r.URL.Path == "/next" {
+			if earlier, ok := waiting.LoadAndDelete(r.RemoteAddr); ok {
+				close(earlier.(chan struct{}))
+			}
+		}
+		w.Header().Set("Content-Length", "4")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if block {
+			select {
+			case <-next:
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		} else if r.URL.Path == "/prime?value=%" {
+			time.Sleep(30 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte("body"))
+		entry.Kind = "body"
+		emit(entry)
+	})
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(profile == "traffic-h1")
+	protocols.SetHTTP2(profile == "traffic-h2")
+	protocols.SetUnencryptedHTTP2(profile == "traffic-h2")
+	return &http.Server{Handler: handler, Protocols: protocols}
 }

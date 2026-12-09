@@ -36,8 +36,7 @@ pub struct CarrierOptions {
     explicit_nonce_cipher_suites: Vec<u16>,
     padding: bool,
     sequence_watermark: bool,
-    delay_base: u64,
-    delay_range: u64,
+    delay: TimeSpec,
 }
 
 impl fmt::Debug for CarrierOptions {
@@ -58,16 +57,6 @@ impl CarrierOptions {
                 .map(Option::unwrap_or_default)
                 .map_err(|error| error.to_string())
         };
-        let delay = map_field(fields, "defer-instance-derived-write-time")?;
-        let delay_value = |key| -> Result<u64, String> {
-            let Some(delay) = &delay else {
-                return Ok(0);
-            };
-            delay
-                .get_u64_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(|error| error.to_string())
-        };
         Ok(Self {
             primary_key: fields
                 .get_string_opt("primary-key")
@@ -82,8 +71,7 @@ impl CarrierOptions {
                 .transpose()?
                 .unwrap_or_default(),
             sequence_watermark: boolean(fields, "sequence-watermarking-enabled")?,
-            delay_base: delay_value("base-nanoseconds")?,
-            delay_range: delay_value("uniform-random-multiplier-nanoseconds")?,
+            delay: TimeSpec::decode(fields, "defer-instance-derived-write-time")?,
         })
     }
 
@@ -94,18 +82,12 @@ impl CarrierOptions {
 
     pub fn connection_config(&self) -> io::Result<MirrorConfig> {
         let primary_key = self.primary_key()?;
-        let random = if self.delay_range == 0 {
-            0
-        } else {
-            rand::random_range(0..self.delay_range)
-        };
-        let delay = self.delay_base.wrapping_add(random) as i64;
         Ok(MirrorConfig {
             primary_key,
             explicit_nonce_cipher_suites: self.explicit_nonce_cipher_suites.clone(),
             padding: self.padding,
             sequence_watermark: self.sequence_watermark,
-            first_write_delay: Duration::from_nanos(delay.max(0) as u64),
+            first_write_delay: self.delay.sample(),
         })
     }
 
@@ -114,7 +96,41 @@ impl CarrierOptions {
     }
 }
 
-fn map_field<'a>(
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TimeSpec {
+    base: u64,
+    range: u64,
+}
+
+impl TimeSpec {
+    pub(super) fn decode(fields: &StructureDecoder<'_>, key: &str) -> Result<Self, String> {
+        let Some(options) = map_field(fields, key)? else {
+            return Ok(Self::default());
+        };
+        let number = |key| {
+            options
+                .get_u64_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        Ok(Self {
+            base: number("base-nanoseconds")?,
+            range: number("uniform-random-multiplier-nanoseconds")?,
+        })
+    }
+
+    pub(super) fn sample(self) -> Duration {
+        let random = if self.range == 0 {
+            0
+        } else {
+            rand::random_range(0..self.range)
+        };
+        let delay = self.base.wrapping_add(random) as i64;
+        Duration::from_nanos(delay.max(0) as u64)
+    }
+}
+
+pub(super) fn map_field<'a>(
     fields: &StructureDecoder<'a>,
     key: &str,
 ) -> Result<Option<StructureDecoder<'a>>, String> {

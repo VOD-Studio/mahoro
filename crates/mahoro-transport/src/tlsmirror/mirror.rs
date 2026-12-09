@@ -17,8 +17,8 @@ use super::enrollment::{HandshakeRandoms, Registration, Registry};
 use super::{
     ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, Direction, HANDSHAKE, HandshakeKeys,
     HandshakePrefix, MAX_RECORD_PAYLOAD, OpenedRecord, Receiver, Record, RecordOptions,
-    RecordReader, Sender, client_random, has_zero_explicit_nonce, peek_first_handshake,
-    server_hello,
+    RecordReader, Sender, TrafficGenerator, client_random, has_zero_explicit_nonce,
+    peek_first_handshake, server_hello,
 };
 
 pub const RECOMMENDED_EXPLICIT_NONCE_SUITES: &[u16] = &[
@@ -132,6 +132,19 @@ pub async fn dial<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    dial_with_traffic(carrier, tls_options, server_name, config, None).await
+}
+
+pub async fn dial_with_traffic<IO>(
+    carrier: IO,
+    tls_options: &TlsClientOptions,
+    server_name: &str,
+    config: MirrorConfig,
+    traffic: Option<Arc<TrafficGenerator>>,
+) -> io::Result<MirrorStream>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let tls = if config.explicit_nonce_cipher_suites.is_empty() {
         TlsClient::new(tls_options)
     } else {
@@ -152,9 +165,23 @@ where
     let mut cover = tls.connect(cover, server_name).await.map_err(|error| {
         io::Error::other(format!("tlsmirror: carrier handshake failed: {error}"))
     })?;
-    stream.cover = Some(tokio::spawn(async move {
-        let _ = asynchronous::copy(&mut cover, &mut asynchronous::sink()).await;
-    }));
+    if let Some(traffic) = traffic {
+        let waits = traffic.waits_for_ready();
+        let (ready, readiness) = oneshot::channel();
+        stream.cover = Some(tokio::spawn(async move {
+            let protocol = cover.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+            traffic.drive(cover, protocol.as_deref(), ready).await;
+        }));
+        if waits && readiness.await.is_err() {
+            return Err(io::Error::other(
+                "tlsmirror: carrier traffic generator exited before ready",
+            ));
+        }
+    } else {
+        stream.cover = Some(tokio::spawn(async move {
+            let _ = asynchronous::copy(&mut cover, &mut asynchronous::sink()).await;
+        }));
+    }
     Ok(stream)
 }
 
