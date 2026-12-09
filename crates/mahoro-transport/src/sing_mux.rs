@@ -26,7 +26,7 @@ use crate::socks5::SocksAddr;
 use padding::PaddingStream;
 
 pub use brutal::{BrutalRates, exchange_brutal};
-pub use client::{ClientStream, MuxClient, MuxDatagrams};
+pub use client::{ClientStream, MuxCarrier, MuxClient, MuxDatagrams};
 
 pub const DESTINATION: &str = "sp.mux.sing-box.arpa";
 pub const DESTINATION_PORT: u16 = 444;

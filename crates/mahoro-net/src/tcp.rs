@@ -45,6 +45,10 @@ impl TcpConnection {
         self.stream.local_addr()
     }
 
+    pub fn capture_brutal_socket(&self) -> io::Result<crate::tcp_brutal::BrutalSocket> {
+        crate::tcp_brutal::BrutalSocket::capture(&self.stream)
+    }
+
     #[must_use]
     pub const fn needs_handshake(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]

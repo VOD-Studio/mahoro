@@ -16,6 +16,46 @@ impl BrutalRates {
             receive: parse_rate(down),
         }
     }
+
+    pub(super) async fn negotiate(
+        self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    ) -> io::Result<u64> {
+        stream.write_u64(self.receive).await?;
+        stream.flush().await?;
+        if stream.read_u8().await? == 0 {
+            let length = read_length(&mut stream).await?;
+            let mut text = Vec::new();
+            if stream.take(length).read_to_end(&mut text).await? as u64 != length {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return Err(io::Error::other(format!(
+                "remote error: {}",
+                String::from_utf8_lossy(&text)
+            )));
+        }
+        let server_receive = stream.read_u64().await?;
+        let _ = stream.shutdown().await;
+        Ok(self.send.min(server_receive))
+    }
+}
+
+async fn read_length(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
+    let mut length = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = stream.read_u8().await?;
+        if shift == 63 && byte > 1 {
+            break;
+        }
+        length |= u64::from(byte & 0x7f) << shift;
+        if byte < 128 {
+            return Ok(length);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid TCP Brutal error length",
+    ))
 }
 
 fn parse_rate(value: &str) -> u64 {

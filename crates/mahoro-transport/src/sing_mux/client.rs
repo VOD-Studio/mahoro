@@ -7,6 +7,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use http::{Method, Request, Version};
+use mahoro_net::tcp_brutal::BrutalSocket;
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
@@ -21,14 +22,23 @@ use crate::stream_limits::StreamLimits;
 
 use super::padding::PaddingStream;
 use super::yamux_client::ClientSession as YamuxSession;
-use super::{H2MUX_ID, MuxStream, Protocol, SMUX_ID, YAMUX_ID};
+use super::{
+    BRUTAL_EXCHANGE, BrutalRates, H2MUX_ID, MuxOptions, MuxStream, Protocol, SMUX_ID, YAMUX_ID,
+};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outbound sing-mux sessions and their proxy streams.
 pub struct MuxClient {
     pool: SessionPool,
-    padding: bool,
+    options: MuxOptions,
+}
+
+/// TCP transport for a new sing-mux session and its optional socket control.
+pub struct MuxCarrier<IO> {
+    pub io: IO,
+    pub peer: Option<IpAddr>,
+    pub brutal_socket: Option<BrutalSocket>,
 }
 
 enum SessionPool {
@@ -46,38 +56,55 @@ impl MuxClient {
         max_connections: i64,
         min_streams: i64,
         max_streams: i64,
-        padding: bool,
+        options: MuxOptions,
     ) -> Self {
-        let limits = StreamLimits {
-            max_connections,
-            min_streams,
-            max_streams,
+        let limits = if options.brutal.is_some() {
+            StreamLimits {
+                max_connections: 1,
+                ..Default::default()
+            }
+        } else {
+            StreamLimits {
+                max_connections,
+                min_streams,
+                max_streams,
+            }
         };
         let pool = match protocol {
             Protocol::H2Mux => {
                 let mut builder = h2::client::Builder::new();
                 builder.max_frame_size(32 * 1024);
-                SessionPool::H2(H2Pool::new(limits, Duration::from_secs(30), builder, true))
+                SessionPool::H2(H2Pool::new(
+                    limits,
+                    Duration::from_secs(30),
+                    builder,
+                    options.brutal.is_none(),
+                ))
             }
             Protocol::Smux => SessionPool::Smux(StreamPool::new(limits)),
             Protocol::Yamux => SessionPool::Yamux(StreamPool::new(limits)),
         };
-        Self { pool, padding }
+        Self { pool, options }
     }
 
     async fn dial_session<IO, Connect>(
         &self,
         protocol: u8,
         dial: impl Fn() -> Connect,
-    ) -> io::Result<(BoxedMux, Option<IpAddr>)>
+    ) -> io::Result<MuxCarrier<BoxedMux>>
     where
         IO: MuxStream + 'static,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+        Connect: Future<Output = io::Result<MuxCarrier<IO>>>,
     {
         timeout(TCP_TIMEOUT, async {
-            let (mut io, peer) = dial().await?;
-            let mut header = vec![u8::from(self.padding), protocol];
-            if self.padding {
+            let MuxCarrier {
+                mut io,
+                peer,
+                brutal_socket,
+            } = dial().await?;
+            let padding = self.options.padding;
+            let mut header = vec![u8::from(padding), protocol];
+            if padding {
                 let padding = rand::rng().random_range(256u16..768);
                 header.push(1);
                 header.extend_from_slice(&padding.to_be_bytes());
@@ -85,12 +112,16 @@ impl MuxClient {
             }
             io.write_all(&header).await?;
             io.flush().await?;
-            let io: BoxedMux = if self.padding {
+            let io: BoxedMux = if padding {
                 Box::new(PaddingStream::new(io))
             } else {
                 Box::new(io)
             };
-            Ok((io, peer))
+            Ok(MuxCarrier {
+                io,
+                peer,
+                brutal_socket,
+            })
         })
         .await?
     }
@@ -99,7 +130,21 @@ impl MuxClient {
     where
         IO: MuxStream + 'static,
         Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+        Connect: Future<Output = io::Result<MuxCarrier<IO>>>,
+    {
+        match self.open_once(&dial).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => self.open_once(dial).await,
+        }
+    }
+
+    async fn open_once<IO, Connect>(
+        &self,
+        dial: impl Fn() -> Connect,
+    ) -> io::Result<(BoxedMux, Option<IpAddr>)>
+    where
+        IO: MuxStream + 'static,
+        Connect: Future<Output = io::Result<MuxCarrier<IO>>>,
     {
         match &self.pool {
             SessionPool::H2(pool) => {
@@ -109,8 +154,27 @@ impl MuxClient {
                     .uri("localhost")
                     .body(())
                     .map_err(io::Error::other)?;
+                let brutal = self.options.brutal;
                 let stream = pool
-                    .open(request, || self.dial_session(H2MUX_ID, &dial))
+                    .open_with_setup(
+                        request.clone(),
+                        || async {
+                            let carrier = self.dial_session(H2MUX_ID, &dial).await?;
+                            let setup = brutal.map(|rates| (rates, carrier.brutal_socket));
+                            Ok((carrier.io, carrier.peer, setup))
+                        },
+                        |lease, (rates, socket)| {
+                            let request = request.clone();
+                            async move {
+                                timeout(TCP_TIMEOUT, async {
+                                    let stream = lease.open(request).await?;
+                                    let stream = Http2Stream::from_pending(stream, TCP_TIMEOUT);
+                                    negotiate_brutal(stream, rates, socket).await
+                                })
+                                .await?
+                            }
+                        },
+                    )
                     .await?;
                 let peer = stream.lease.peer();
                 Ok((
@@ -118,26 +182,14 @@ impl MuxClient {
                     peer,
                 ))
             }
-            SessionPool::Smux(pool) => self.open_from(pool, dial).await,
-            SessionPool::Yamux(pool) => self.open_from(pool, dial).await,
-        }
-    }
-
-    async fn open_from<S, IO, Dial, Connect>(
-        &self,
-        pool: &StreamPool<S>,
-        dial: Dial,
-    ) -> io::Result<(BoxedMux, Option<IpAddr>)>
-    where
-        S: StreamSession,
-        IO: MuxStream + 'static,
-        Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
-    {
-        let dial = || self.dial_session(S::PROTOCOL, &dial);
-        match pool.open(&dial).await {
-            Ok(stream) => Ok(stream),
-            Err(_) => pool.open(&dial).await,
+            SessionPool::Smux(pool) => {
+                pool.open(|| self.dial_session(SMUX_ID, &dial), self.options.brutal)
+                    .await
+            }
+            SessionPool::Yamux(pool) => {
+                pool.open(|| self.dial_session(YAMUX_ID, &dial), self.options.brutal)
+                    .await
+            }
         }
     }
 
@@ -149,7 +201,7 @@ impl MuxClient {
     where
         IO: MuxStream + 'static,
         Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+        Connect: Future<Output = io::Result<MuxCarrier<IO>>>,
     {
         let (stream, peer) = self.open(dial).await?;
         Ok((ClientStream::new(stream, 0, destination).await?, peer))
@@ -163,13 +215,31 @@ impl MuxClient {
     where
         IO: MuxStream + 'static,
         Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+        Connect: Future<Output = io::Result<MuxCarrier<IO>>>,
     {
         let (stream, peer) = self.open(dial).await?;
         let destination = SocksAddr::from_socket_addr(destination);
         let stream = ClientStream::new(stream, 3, &destination).await?;
         Ok((MuxDatagrams::new(stream, &destination), peer))
     }
+}
+
+async fn negotiate_brutal(
+    io: impl MuxStream,
+    rates: BrutalRates,
+    socket: Option<BrutalSocket>,
+) -> io::Result<()> {
+    let destination = SocksAddr::Domain(BRUTAL_EXCHANGE.to_owned(), 0);
+    let stream = ClientStream::new(io, 0, &destination).await?;
+    let rate = rates
+        .negotiate(stream)
+        .await
+        .map_err(|error| io::Error::new(error.kind(), format!("brutal exchange: {error}")))?;
+    // After the peer accepts, failure to set local socket options leaves the tunnel usable.
+    if let Some(socket) = socket {
+        let _ = socket.configure(rate);
+    }
+    Ok(())
 }
 
 struct StreamPool<S> {
@@ -183,8 +253,6 @@ struct Carrier<S> {
 }
 
 trait StreamSession: Sized + Send + Sync + 'static {
-    const PROTOCOL: u8;
-
     fn start(io: BoxedMux) -> Arc<Self>;
     fn is_closed(&self) -> bool;
     fn has_capacity(&self, _active: usize) -> bool {
@@ -197,8 +265,6 @@ trait StreamSession: Sized + Send + Sync + 'static {
 }
 
 impl StreamSession for SmuxSession {
-    const PROTOCOL: u8 = SMUX_ID;
-
     fn start(io: BoxedMux) -> Arc<Self> {
         Self::start(io)
     }
@@ -220,8 +286,6 @@ impl StreamSession for SmuxSession {
 }
 
 impl StreamSession for YamuxSession {
-    const PROTOCOL: u8 = YAMUX_ID;
-
     fn start(io: BoxedMux) -> Arc<Self> {
         Self::start(io)
     }
@@ -254,10 +318,13 @@ impl<S: StreamSession> StreamPool<S> {
         }
     }
 
-    async fn open<Dial, Connect>(&self, dial: &Dial) -> io::Result<(BoxedMux, Option<IpAddr>)>
+    async fn open<Connect>(
+        &self,
+        dial: impl Fn() -> Connect,
+        brutal: Option<BrutalRates>,
+    ) -> io::Result<(BoxedMux, Option<IpAddr>)>
     where
-        Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(BoxedMux, Option<IpAddr>)>>,
+        Connect: Future<Output = io::Result<MuxCarrier<BoxedMux>>>,
     {
         let (opening, peer) = {
             let mut sessions = self.sessions.lock().await;
@@ -283,8 +350,19 @@ impl<S: StreamSession> StreamPool<S> {
                         "all sing-mux sessions are at stream capacity",
                     ));
                 }
-                let (io, peer) = dial().await?;
+                let MuxCarrier {
+                    io,
+                    peer,
+                    brutal_socket,
+                } = dial().await?;
                 let session = S::start(io);
+                if let Some(rates) = brutal {
+                    timeout(TCP_TIMEOUT, async {
+                        let stream = session.reserve()?.await?;
+                        negotiate_brutal(stream, rates, brutal_socket).await
+                    })
+                    .await??;
+                }
                 let opening = session.reserve()?;
                 sessions.push(Carrier { session, peer });
                 (opening, peer)

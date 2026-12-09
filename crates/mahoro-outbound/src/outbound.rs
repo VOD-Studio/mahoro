@@ -271,7 +271,9 @@ async fn dial_server_transport(
         stream
     } else {
         let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
-        Box::new(ctx.dialer.dial_tcp_concurrent(&addrs, None).await?)
+        let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
+        ctx.capture_brutal_socket(&tcp);
+        Box::new(tcp)
     };
     let peer = tcp.as_ref().remote_ip();
 
@@ -359,6 +361,16 @@ async fn dial_server_stream(
     network: &StreamNetwork,
     ctx: &DialContext,
 ) -> io::Result<BoxedStream> {
+    let context;
+    let ctx = if matches!(
+        network,
+        StreamNetwork::Grpc { .. } | StreamNetwork::Http2(_)
+    ) {
+        context = ctx.without_brutal_socket();
+        context.as_ref()
+    } else {
+        ctx
+    };
     let alpn = stream_alpn(
         network,
         tls.is_some_and(|tls| !matches!(tls.layer, TlsLayer::Standard)),
@@ -676,6 +688,7 @@ impl ProxyAdapter for DirectAdapter {
                     .dial_tcp_concurrent(&addrs, options.as_ref())
                     .await?
             };
+            ctx.capture_brutal_socket(&tcp);
             if let (Some(detector), Ok(addr)) = (&self.loopback, tcp.local_addr()) {
                 let peer = tcp.peer_addr().ip().to_canonical();
                 let pending_handshake = tcp.needs_handshake();
@@ -1341,6 +1354,13 @@ impl ShadowsocksAdapter {
     ) -> io::Result<BoxedStream> {
         let (stream, peer) = match &self.plugin {
             Some(ShadowsocksPlugin::V2ray(plugin)) => {
+                let context;
+                let ctx = if plugin.mux {
+                    context = ctx.without_brutal_socket();
+                    context.as_ref()
+                } else {
+                    ctx
+                };
                 let tls = plugin.tls_for_connection().await?;
                 let stream = dial_server_stream(
                     &self.server,
@@ -1607,6 +1627,18 @@ impl TrojanAdapter {
     }
 
     async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        let context;
+        let ctx = if self
+            .ss_cipher
+            .as_ref()
+            .and_then(trojan::TrojanCipher::encryption)
+            .is_some()
+        {
+            context = ctx.without_brutal_socket();
+            context.as_ref()
+        } else {
+            ctx
+        };
         let options =
             ClientKeyFiles::tls_options(&self.tls, self.client_key_files.as_ref()).await?;
         let tls = StreamTls {

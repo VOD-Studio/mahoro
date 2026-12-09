@@ -1,6 +1,6 @@
 //! Pool for HTTP/2 transports that open one request per proxied stream.
 
-use std::future::Future;
+use std::future::{Future, ready as complete};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -84,18 +84,42 @@ impl H2Pool {
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
-        let lease = self.reserve(&dial).await?;
+        let dial = || async {
+            let (io, peer) = dial().await?;
+            Ok((io, peer, None))
+        };
+        let setup = |_, ()| complete(Ok(()));
+        let lease = self.reserve(&dial, &setup).await?;
         match lease.open(request.clone()).await {
             Ok(stream) => Ok(stream),
-            Err(_) => self.reserve(&dial).await?.open(request).await,
+            Err(_) => self.reserve(&dial, &setup).await?.open(request).await,
         }
     }
 
-    async fn reserve<IO, Dial, Connect>(&self, dial: &Dial) -> io::Result<Lease>
+    /// Initializes newly dialed connections before making them visible to other callers.
+    pub(crate) async fn open_with_setup<IO, State, Connect, Initialized>(
+        &self,
+        request: Request<()>,
+        dial: impl Fn() -> Connect,
+        setup: impl Fn(Lease, State) -> Initialized,
+    ) -> io::Result<PendingStream>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        Dial: Fn() -> Connect,
-        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>, Option<State>)>>,
+        Initialized: Future<Output = io::Result<()>>,
+    {
+        self.reserve(&dial, &setup).await?.open(request).await
+    }
+
+    async fn reserve<IO, State, Connect, Initialized>(
+        &self,
+        dial: &impl Fn() -> Connect,
+        setup: &impl Fn(Lease, State) -> Initialized,
+    ) -> io::Result<Lease>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>, Option<State>)>>,
+        Initialized: Future<Output = io::Result<()>>,
     {
         let mut connections = self.connections.lock().await;
         connections.retain(|connection| !connection.closed.load(Relaxed));
@@ -112,19 +136,21 @@ impl H2Pool {
         let connection = if let Some((_, connection)) = reuse {
             Arc::clone(connection)
         } else {
-            let (io, peer) = dial().await?;
+            let (io, peer, state) = dial().await?;
             let connection =
                 Arc::new(Connection::new(io, peer, self.ping_interval, &self.builder).await?);
+            if let Some(state) = state {
+                setup(connection.reserve(), state).await?;
+            }
             connections.push(Arc::clone(&connection));
             connection
         };
-        connection.active.fetch_add(1, Relaxed);
-        Ok(Lease(connection))
+        Ok(connection.reserve())
     }
 }
 
 impl Lease {
-    async fn open(self, request: Request<()>) -> io::Result<PendingStream> {
+    pub(crate) async fn open(self, request: Request<()>) -> io::Result<PendingStream> {
         let result = match self.0.client.clone().ready().await {
             Ok(mut client) => client.send_request(request, false),
             Err(error) => Err(error),
@@ -141,6 +167,11 @@ impl Lease {
 }
 
 impl Connection {
+    fn reserve(self: &Arc<Self>) -> Lease {
+        self.active.fetch_add(1, Relaxed);
+        Lease(self.clone())
+    }
+
     async fn new(
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         peer: Option<IpAddr>,

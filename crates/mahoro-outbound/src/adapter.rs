@@ -3,13 +3,14 @@
 //! Ported from `reference/mihomo/adapter/adapter.go` and `constant/adapters.go`.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{Dialer, TcpConnection};
+use mahoro_net::tcp_brutal::BrutalSocket;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -405,6 +407,7 @@ pub struct DialContext {
     proxy_dialer: Option<Arc<dyn ProxyDialer>>,
     upstream_proxy: Option<Arc<str>>,
     visited_proxies: Vec<Arc<str>>,
+    pub(crate) brutal_socket: Option<Arc<Mutex<Option<BrutalSocket>>>>,
 }
 
 /// Dials through a named proxy in the active configuration.
@@ -446,6 +449,7 @@ impl DialContext {
             proxy_dialer: None,
             upstream_proxy: None,
             visited_proxies: Vec::new(),
+            brutal_socket: None,
         }
     }
 
@@ -459,6 +463,22 @@ impl DialContext {
         let mut context = self.clone();
         context.upstream_proxy = Some(name.clone());
         context
+    }
+
+    pub(crate) fn capture_brutal_socket(&self, tcp: &TcpConnection) {
+        if let Some(socket) = &self.brutal_socket {
+            *socket.lock().unwrap() = tcp.capture_brutal_socket().ok();
+        }
+    }
+
+    pub(crate) fn without_brutal_socket(&self) -> Cow<'_, Self> {
+        if self.brutal_socket.is_none() {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Self {
+            brutal_socket: None,
+            ..self.clone()
+        })
     }
 
     pub(crate) async fn check_provider_health(&self, providers: &[String]) {

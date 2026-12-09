@@ -1,11 +1,13 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_net::tcp_brutal;
 use mahoro_transport::sing_mux::{
-    DESTINATION, DESTINATION_PORT, MuxClient, MuxDatagrams, Protocol,
+    BrutalRates, DESTINATION, DESTINATION_PORT, MuxCarrier, MuxClient, MuxDatagrams, MuxOptions,
+    Protocol,
 };
 
 use crate::adapter::{
@@ -17,6 +19,7 @@ use crate::adapter::{
 pub(super) struct SingMuxAdapter {
     adapter: Arc<dyn ProxyAdapter>,
     client: MuxClient,
+    brutal: bool,
     only_tcp: bool,
     statistic: bool,
     ip_preference: DirectIpPreference,
@@ -60,15 +63,21 @@ impl SingMuxAdapter {
         let brutal = match options.get("brutal-opts") {
             Some(DynValue::Map(fields)) => {
                 let options = StructureDecoder::new_proxy_or_inbound(fields);
-                for key in ["up", "down"] {
-                    options.get_string_opt(key).map_err(|err| err.to_string())?;
-                }
+                let up = options
+                    .get_string_opt("up")
+                    .map_err(|err| err.to_string())?;
+                let down = options
+                    .get_string_opt("down")
+                    .map_err(|err| err.to_string())?;
                 options
                     .get_bool_opt("enabled")
                     .map_err(|err| err.to_string())?
                     .unwrap_or_default()
+                    .then(|| {
+                        BrutalRates::new(up.as_deref().unwrap_or(""), down.as_deref().unwrap_or(""))
+                    })
             }
-            Some(DynValue::Null) | None => false,
+            Some(DynValue::Null) | None => None,
             Some(_) => return Err("'brutal-opts' is not a map".to_owned()),
         };
         if !flag("enabled")? {
@@ -80,9 +89,6 @@ impl SingMuxAdapter {
             "yamux" => Protocol::Yamux,
             _ => return Err(format!("unknown protocol: {protocol}")),
         };
-        if brutal {
-            return Err("outbound sing-mux TCP Brutal is unavailable".to_owned());
-        }
         let ip_version = definition
             .get_string_opt("ip-version")
             .map_err(|err| err.to_string())?
@@ -93,7 +99,14 @@ impl SingMuxAdapter {
             .unwrap_or_default();
         Ok(Arc::new(Self {
             adapter,
-            client: MuxClient::new(protocol, max_connections, min_streams, max_streams, padding),
+            client: MuxClient::new(
+                protocol,
+                max_connections,
+                min_streams,
+                max_streams,
+                MuxOptions { padding, brutal },
+            ),
+            brutal: brutal.is_some(),
             only_tcp,
             statistic,
             ip_preference: DirectIpPreference::from_config(&ip_version),
@@ -102,14 +115,26 @@ impl SingMuxAdapter {
         }))
     }
 
-    async fn dial_carrier(&self, ctx: &DialContext) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+    async fn dial_carrier(&self, ctx: &DialContext) -> io::Result<MuxCarrier<BoxedStream>> {
         let metadata = Metadata {
             inbound_type: InboundType::Inner,
             host: DESTINATION.to_owned(),
             dst_port: DESTINATION_PORT,
             ..Default::default()
         };
-        let stream = if self.statistic {
+        let capture = (self.brutal && tcp_brutal::AVAILABLE).then(|| Arc::new(Mutex::new(None)));
+        let context;
+        let ctx = if capture.is_some() || ctx.brutal_socket.is_some() {
+            context = {
+                let mut context = ctx.clone();
+                context.brutal_socket = capture.clone();
+                context
+            };
+            &context
+        } else {
+            ctx
+        };
+        let io = if self.statistic {
             let mut dial = self.adapter.dial_tracked(&metadata, ctx).await?;
             if let Some(provider) = dial.provider_chain.first_mut() {
                 self.provider_name().clone_into(provider);
@@ -118,8 +143,13 @@ impl SingMuxAdapter {
         } else {
             self.adapter.dial_tcp(&metadata, ctx).await?
         };
-        let peer = stream.as_ref().remote_ip();
-        Ok((stream, peer))
+        let peer = io.as_ref().remote_ip();
+        let brutal_socket = capture.and_then(|socket| socket.lock().unwrap().take());
+        Ok(MuxCarrier {
+            io,
+            peer,
+            brutal_socket,
+        })
     }
 }
 
