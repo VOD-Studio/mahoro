@@ -1861,7 +1861,13 @@ impl Connection {
         let space = &mut self.spaces[pn_space];
         space.loss_time = None;
 
+        let validating_jls_path = self.config.jls_recovery && self.path.challenge.is_some();
         for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
+            // ACKs from validation probes must not mark outstanding data from the previous
+            // address as lost. Validation will either requeue it or restore that path.
+            if validating_jls_path && info.path_generation != self.path.generation() {
+                continue;
+            }
             if prev_packet != Some(packet.wrapping_sub(1)) {
                 // An intervening packet was acknowledged
                 persistent_congestion_start = None;
@@ -3158,14 +3164,7 @@ impl Connection {
                 }
                 Frame::PathResponse(token) => {
                     if self.path.challenge == Some(token) && remote == self.path.remote {
-                        trace!("new path validated");
-                        self.timers.stop(Timer::PathValidation);
-                        self.path.challenge = None;
-                        self.path.validated = true;
-                        if let Some((_, prev_path)) = &mut self.prev_path {
-                            prev_path.challenge = None;
-                            prev_path.challenge_pending = false;
-                        }
+                        self.validate_migration(now);
                     } else {
                         debug!(token, "ignoring invalid PATH_RESPONSE");
                     }
@@ -3400,10 +3399,14 @@ impl Connection {
     fn migrate(&mut self, now: Instant, remote: SocketAddr) {
         trace!(%remote, "migration initiated");
         self.path_counter = self.path_counter.wrapping_add(1);
-        // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
+        // Start with fresh path state unless it looks like a generic NAT rebinding.
+        // JLS retains its sender after validation, with fresh RTT and MTU estimates.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
-        let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
+        let mut new_path = if !self.config.jls_recovery
+            && remote.is_ipv4()
+            && remote.ip() == self.path.remote.ip()
+        {
             PathData::from_previous(remote, &self.path, self.path_counter, now)
         } else {
             let peer_max_udp_payload_size =
@@ -3439,6 +3442,41 @@ impl Connection {
             Timer::PathValidation,
             now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
         );
+    }
+
+    fn validate_migration(&mut self, now: Instant) {
+        trace!("new path validated");
+        self.timers.stop(Timer::PathValidation);
+        self.path.challenge = None;
+        self.path.validated = true;
+
+        let Some((_, previous)) = &mut self.prev_path else {
+            return;
+        };
+        previous.challenge = None;
+        previous.challenge_pending = false;
+        if !self.config.jls_recovery {
+            return;
+        }
+        self.path.finish_jls_migration(previous, now, &self.config);
+        self.timers.stop(Timer::Pacing);
+
+        // Re-send outstanding reliable frames using the validated path. Path changes are
+        // separate from congestion loss, and unreliable DATAGRAMs are not retained here.
+        let space = &mut self.spaces[SpaceId::Data];
+        space.loss_time = None;
+        space.loss_probes = 0;
+        space.time_of_last_ack_eliciting_packet = None;
+        space.unacked_non_ack_eliciting_tail = 0;
+        let outstanding = mem::take(&mut space.sent_packets);
+        for packet in outstanding.into_values() {
+            self.remove_in_flight(&packet);
+            for frame in packet.stream_frames {
+                self.streams.retransmit(frame);
+            }
+            self.spaces[SpaceId::Data].pending |= packet.retransmits;
+        }
+        self.set_loss_detection_timer(now);
     }
 
     /// Handle a change in the local address, i.e. an active migration

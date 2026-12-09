@@ -210,6 +210,7 @@
 - ShadowQUIC 出站支持 `dialer-proxy`，与 DoQ 共用有界 UDP 转发队列。SOCKS5 上游的 **12/12** 组对照覆盖 QUIC v1/v2 与两种 UDP 模式，并用上游连接记录核对 QUIC 只占用一条 UDP 关联。直连和代理用例的 Front Door 回退日志均为空，DoQ 直连与 `respect-rules` 路由回归通过。 [ShadowQUIC 代理拨号对照](app-cases/shadowquic-outbound-parity.py) · [DoQ 路由对照](app-cases/dns-quic-routing-parity.py)
 - 命名 ShadowQUIC 入站接入真实 TCP/UDP 隧道、`IN-USER` 和控制面连接信息。三个二进制交叉作为客户端和服务端，固定 QUIC v1/v2 各跑两种 UDP 模式，**36/36** 通过。普通 QUIC 和错误凭据经 `jls-upstream` 进入原生 UDP 路由，支持按规则选路、显式代理及转发限速。**6/6** 组对照通过普通 QUIC 转发、经 SOCKS5 代理和同端口凭据重载。[认证流量实机对照](app-cases/shadowquic-outbound-parity.py) · [转发和重载实机对照](app-cases/shadowquic-inbound-parity.py)
 - 命名 ShadowQUIC 监听器会跨多个 QUIC Initial 重组 ClientHello，等 JLS 鉴权完成后才发送握手数据。普通 QUIC 或密码错误的连接按接收顺序向 `jls-upstream` 转发原始数据报。固定版 Mihomo、独立 Mahoro 和 Front Door 在 v1/v2 上共通过 **42/42** 组实测，覆盖有序、乱序、重复数据报、鉴权成功与失败，以及 133 个数据报触发的上游队列压力。普通分片用例逐字节核对转发内容，压力用例验证队列满后连接仍可经重传完成。Front Door 回退日志为空。[分片实机对照](app-cases/shadowquic-inbound-parity.py) · [RFC 9000 §7.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.5)
+- ShadowQUIC 命名入站在客户端新地址通过路径校验后保留原拥塞控制器，重新估算 RTT 和 MTU，并重发旧路径上未确认的可靠数据。新路径校验超时后恢复上一个已验证路径。固定版 Go 的前后快照核对窗口保留和 RTT 重置，模拟链路还验证未确认流数据续传、路径回退及校验期间切换控制器。固定版 Mihomo、独立 Mahoro 和 Front Door 的 **18/18** 组本机对照覆盖 QUIC v1/v2、默认 NewReno、CUBIC 和 BBR Meta v2。客户端先换 IPv4 地址再换 UDP 端口，原 TCP 流连续回显 384 KiB，控制面确认新开流使用新地址。Front Door 回退日志为空。[固定版恢复逻辑](https://github.com/MetaCubeX/jls-quic-go/blob/732f2fc9a34d/internal/ackhandler/sent_packet_handler.go#L1177-L1200) · [Go 轨迹](app-cases/fixtures/shadowquic-migration-trace.txt) · [实机对照](app-cases/shadowquic-inbound-parity.py)
 - `jls-upstream` 支持普通 QUIC 客户端换 UDP 地址。监听器为新地址打开独立上游关联，先转回上游回包，再等客户端后续包成功发往上游以及上游再次回包，随后启用新路径。原路径仍可转发，由上游 QUIC 验证迁移。固定版 Mihomo、独立 Mahoro 和 Front Door 的 **12/12** 组实机对照覆盖 v1/v2、直连和 SOCKS5 UDP，同一条双向流跨两次客户端换端口验证回显，控制面同时保留三条上游关联。Front Door 回退日志为空。[路径迁移实机对照](app-cases/shadowquic-inbound-parity.py) · [RFC 9000 §9](https://www.rfc-editor.org/rfc/rfc9000.html#section-9)
 - JLS 客户端认证后可查询连接的丢包数、发送包数、毫秒 RTT 和当前 MTU。QUIC v1/v2 的 **6/6** 组实机对照校验返回长度和字节序、数据传输后发送包数递增，以及未知扩展和用户管理返回 `NotAvailable`。 [连接统计实机对照](app-cases/shadowquic-inbound-parity.py)
 - ShadowQUIC 监听器把本地不支持的 QUIC 版本探测转发到 `jls-upstream`。上游接受普通 QUIC 后继续转发，上游返回 Version Negotiation 时保留客户端切换版本后进行 JLS 鉴权的机会。**12/12** 组实测覆盖 v1/v2 双向探测、普通 QUIC 回包及固定版 Mihomo 客户端重新鉴权。 [版本探测实机对照](app-cases/shadowquic-inbound-parity.py)
@@ -486,6 +487,10 @@ cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml matches_pinned_miho
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml meta_cubic_and_reno_recover_after_packet_loss
 python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --cubic-reno --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --cubic-reno --dialer-proxy --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/fixtures/shadowquic-go-trace.py migration | cmp rust/app-cases/fixtures/shadowquic-migration-trace.txt -
+cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml jls_migration
+cargo build --manifest-path rust/app-cases/fixtures/shadowquic-carrier/Cargo.toml --target-dir target/quinn-proto-jls
+python3 rust/app-cases/shadowquic-inbound-parity.py --native-migration --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/fixtures/shadowquic-go-trace.py default-congestion | cmp rust/app-cases/fixtures/shadowquic-default-congestion-trace.txt -
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml matches_pinned_jls_default_congestion
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml jls_newreno_

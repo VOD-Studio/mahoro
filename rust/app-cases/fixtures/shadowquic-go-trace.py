@@ -10,11 +10,12 @@ import tempfile
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("trace", choices=("window", "default-congestion"))
+parser.add_argument("trace", choices=("window", "default-congestion", "migration"))
 name = parser.parse_args().trace
 test_directory, test_name, prefix = {
     "window": ("", "TestMahoroReceiveWindowTrace", "window-trace "),
     "default-congestion": ("internal/congestion", "TestMahoroDefaultCongestionTrace", "congestion-trace "),
+    "migration": ("internal/ackhandler", "TestMahoroMigrationTrace", "migration-trace "),
 }[name]
 fixtures = Path(__file__).resolve().parent
 reference = fixtures.parents[2] / "reference" / "mihomo"

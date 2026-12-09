@@ -1,4 +1,4 @@
-use std::{cmp, net::SocketAddr};
+use std::{cmp, mem, net::SocketAddr};
 
 use tracing::trace;
 
@@ -145,6 +145,30 @@ impl PathData {
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
         }
+    }
+
+    /// Carry the selected JLS sender across a validated path change.
+    pub(super) fn finish_jls_migration(
+        &mut self,
+        previous: &mut Self,
+        now: Instant,
+        config: &TransportConfig,
+    ) {
+        // A bandwidth negotiation may have selected a new controller during validation.
+        if self.controller_revision == previous.controller_revision {
+            mem::swap(&mut self.congestion, &mut previous.congestion);
+        }
+        self.rtt = RttEstimator::from_config(config);
+        self.first_packet_after_rtt_sample = None;
+        self.congestion.on_tracking_reset(SpaceId::Data as u8);
+        self.congestion.on_path_takeover(&self.rtt);
+        self.pacing = Pacer::new(
+            self.rtt.get(),
+            self.congestion.window(),
+            self.current_mtu(),
+            config.max_outgoing_bytes_per_second,
+            now,
+        );
     }
 
     /// Resets RTT, congestion control, pacing and MTU states.
@@ -600,6 +624,92 @@ impl InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jls_migration_preserves_pinned_sender_window_and_resets_rtt() {
+        let now = Instant::now();
+        let sample = Duration::from_millis(20);
+        let mut config = TransportConfig::default();
+        config.jls_recovery();
+        let mut previous = PathData::new(
+            "127.0.0.1:12345".parse().unwrap(),
+            true,
+            None,
+            0,
+            now,
+            &config,
+        );
+        previous.rtt.update(Duration::ZERO, sample);
+        for number in 0..8 {
+            let packet = congestion::TrackedPacket::new(SpaceId::Data, number);
+            previous.congestion.on_tracked_send(now, packet, 1280, 1280);
+            previous.congestion.on_tracked_ack(packet, 1280);
+            previous
+                .congestion
+                .on_recovery_batch(now + sample, 100_000, &previous.rtt);
+        }
+        let migrated_at = now + Duration::from_millis(30);
+        let mut path = PathData::new(
+            "127.0.0.2:23456".parse().unwrap(),
+            true,
+            Some(1400),
+            1,
+            migrated_at,
+            &config,
+        );
+        let expected: Vec<_> =
+            include_str!("../../../../rust/app-cases/fixtures/shadowquic-migration-trace.txt")
+                .lines()
+                .map(|line| {
+                    let values: Vec<_> = line.split_ascii_whitespace().collect();
+                    (
+                        values[1].parse::<u64>().unwrap(),
+                        Duration::from_nanos(values[3].parse().unwrap()),
+                    )
+                })
+                .collect();
+        assert_eq!(
+            (previous.congestion.window(), previous.rtt.get()),
+            expected[0]
+        );
+        assert_ne!(path.congestion.window(), previous.congestion.window());
+        path.finish_jls_migration(&mut previous, migrated_at, &config);
+        assert_eq!((path.congestion.window(), path.rtt.get()), expected[1]);
+    }
+
+    #[test]
+    fn jls_migration_keeps_a_controller_selected_during_validation() {
+        use std::sync::Arc;
+
+        let now = Instant::now();
+        let switch = congestion::ControllerSwitch::default();
+        let mut config = TransportConfig::default();
+        config
+            .jls_recovery()
+            .congestion_controller_switch(switch.clone());
+        let mut previous = PathData::new(
+            "127.0.0.1:12345".parse().unwrap(),
+            true,
+            None,
+            0,
+            now,
+            &config,
+        );
+        let mut candidate = PathData::new(
+            "127.0.0.2:23456".parse().unwrap(),
+            true,
+            None,
+            1,
+            now,
+            &config,
+        );
+        assert_eq!(previous.congestion.window(), 32 * 1280);
+        switch.select(Arc::new(congestion::MetaBbrV1Config::new(8)));
+        assert!(candidate.update_controller(now, &config));
+        candidate.finish_jls_migration(&mut previous, now, &config);
+        assert_eq!(candidate.congestion.window(), 8 * 1280);
+        assert!(!candidate.update_controller(now, &config));
+    }
 
     #[test]
     fn reset_refreshes_pacer_budget() {

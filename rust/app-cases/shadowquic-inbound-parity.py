@@ -433,6 +433,49 @@ def verify_path_migration(probe, binary, original, version, via_socks):
     print(f"{binary}: {version} same stream across two UDP port changes via {route} passed", flush=True)
 
 
+def verify_native_migration(probe, binary, version, target, marker, controller):
+    ctl, mixed, inbound = free_ports(3)
+    listener = {"name": "Migrating", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}
+    if controller:
+        listener["congestion-controller"] = controller
+    config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
+              "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
+    command = [probe, "migrate-jls-client", version, f"{LOOPBACK}:{inbound}", str(target), str(marker)]
+    with tempfile.TemporaryDirectory(prefix="shadowquic-native-migration-") as directory, ExitStack() as stack:
+        log = Path(directory, "fallback.log")
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        process = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+        try:
+            original_stream = None
+            ports = set()
+            for host in (LOOPBACK, "127.0.0.2", "127.0.0.2"):
+                assert select.select([process.stdout], [], [], 5)[0], "authenticated stream did not migrate"
+                prefix, address = process.stdout.readline().strip().split()
+                ip, port = address.rsplit(":", 1)
+                assert prefix == "path" and ip == host and port not in ports, address
+                ports.add(port)
+                rows = snapshot(ctl)["connections"] or []
+                streams = {row["metadata"]["destinationPort"]: row for row in rows
+                           if row["metadata"].get("inboundName") == "Migrating"}
+                main, opened_here = streams[str(target)], streams[str(marker)]
+                original_stream = original_stream or main["id"]
+                assert main["id"] == original_stream, streams
+                metadata = opened_here["metadata"]
+                assert (metadata["sourceIP"], metadata["sourcePort"], metadata["inboundUser"]) == (ip, port, USER), metadata
+                process.stdin.write("continue\n")
+                process.stdin.flush()
+            assert process.wait(timeout=5) == 0, command
+        finally:
+            if process.poll() is None:
+                process.kill()
+        assert not log.exists() or not log.read_bytes(), log
+    print(f"{binary}: {version} {controller or 'default'} native JLS stream across address and port changes passed",
+          flush=True)
+
+
 def verify_dual_listener(probe, binary, target):
     ctl, mixed, inbound = free_ports(3)
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
@@ -589,6 +632,7 @@ def main():
     test_mode.add_argument("--key-updates", action="store_true", help="verify long streams across QUIC key changes")
     test_mode.add_argument("--fragmented-initials", action="store_true", help="verify ClientHello across several datagrams")
     test_mode.add_argument("--path-migration", action="store_true", help="verify two UDP path changes on a live stream")
+    test_mode.add_argument("--native-migration", action="store_true", help="verify native authenticated address and port changes")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -598,6 +642,9 @@ def main():
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), carrier["socks"]["Echo"])))
+        if args.native_migration:
+            marker = stack.enter_context(serving(socketserver.ThreadingTCPServer(
+                (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))
         for version in ("v1", "v2"):
             for binary in binaries:
                 if args.fragmented_initials:
@@ -605,6 +652,9 @@ def main():
                 elif args.path_migration:
                     for via_socks in (False, True):
                         verify_path_migration(probe, binary, original, version, via_socks)
+                elif args.native_migration:
+                    for controller in (None, "cubic", "bbr_meta_v2"):
+                        verify_native_migration(probe, binary, version, tcp, marker, controller)
                 elif args.brutal:
                     verify_brutal(probe, binary, version, tcp)
                 elif args.brutal_outbound or args.brutal_timeout:

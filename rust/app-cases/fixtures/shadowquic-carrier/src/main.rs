@@ -693,6 +693,66 @@ async fn cover_client(
     Ok(())
 }
 
+async fn migrate_jls_client(
+    version: u32,
+    peer: SocketAddr,
+    target: u16,
+    marker: u16,
+) -> Result<()> {
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(PASSWORD))?));
+    let mut transport = TransportConfig::default();
+    transport.jls_recovery();
+    config
+        .version(version)
+        .transport_config(Arc::new(transport));
+    let endpoint = endpoint(version, None)?;
+    let connection = endpoint.connect_with(config, peer, SNI)?.await?;
+    assert_eq!(connection.is_jls(), Some(true));
+    connection.handshake_confirmed().await?;
+    let (mut send, mut receive) = connection.open_bi().await?;
+    send.write_all(&connect_header(target)).await?;
+
+    let mut source = endpoint.local_addr()?;
+    for phase in 0..3 {
+        if phase != 0 {
+            let socket = UdpSocket::bind("127.0.0.2:0")?;
+            endpoint.rebind(socket)?;
+            let rebound = endpoint.local_addr()?;
+            assert_ne!(source, rebound);
+            source = rebound;
+        }
+        let payload = vec![0x31 + phase; 16 * 1024];
+        for _ in 0..8 {
+            send.write_all(&payload).await?;
+            let mut echoed = vec![0; payload.len()];
+            receive.read_exact(&mut echoed).await?;
+            assert_eq!(echoed, payload);
+            // Continue sending non-probing frames while the peer validates the new path.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (mut marker_send, mut marker_receive) = connection.open_bi().await?;
+        marker_send.write_all(&connect_header(marker)).await?;
+        marker_send.write_all(MESSAGE).await?;
+        let mut echoed = [0; MESSAGE.len()];
+        marker_receive.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, MESSAGE);
+        println!("path {source}");
+        let reply = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            std::io::Result::Ok(line)
+        })
+        .await??;
+        assert_eq!(reply.trim(), "continue");
+        marker_send.finish()?;
+        assert!(marker_receive.read_to_end(0).await?.is_empty());
+    }
+    send.finish()?;
+    assert!(receive.read_to_end(0).await?.is_empty());
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -785,6 +845,15 @@ async fn main() -> Result<()> {
                     args.next(),
                     mode == "fragmented-cover-client",
                     mode == "migrate-cover-client",
+                )
+                .await
+            }
+            "migrate-jls-client" => {
+                migrate_jls_client(
+                    version,
+                    args.next().ok_or("missing peer")?.parse()?,
+                    args.next().ok_or("missing target port")?.parse()?,
+                    args.next().ok_or("missing marker port")?.parse()?,
                 )
                 .await
             }

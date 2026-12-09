@@ -2631,6 +2631,98 @@ fn migration() {
     );
 }
 
+#[test]
+fn jls_migration_keeps_the_window_and_requeues_unacked_stream_data() {
+    let mut config = server_config();
+    let mut transport = TransportConfig::default();
+    transport.jls_recovery();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(Default::default(), config);
+    pair.latency = Duration::from_millis(10);
+    pair.mtu = 1400;
+    pair.client.addr = "127.0.0.1:14567".parse().unwrap();
+    let (client, server) = pair.connect();
+
+    let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
+    let first = vec![0x17; 192 * 1024];
+    assert_eq!(
+        pair.server_send(server, stream).write(&first),
+        Ok(first.len())
+    );
+    pair.drive();
+    let measured_rtt = 2 * pair.latency;
+    let outgoing = pair.server_conn_mut(server);
+    let trained_cwnd = outgoing.congestion_state().window();
+    assert!(trained_cwnd > 32 * 1280);
+    assert_eq!(outgoing.rtt(), measured_rtt);
+    let lost_before = outgoing.stats().path.lost_packets;
+    let old_mtu = outgoing.path_mtu();
+    assert!(old_mtu > 1280);
+
+    let pending = vec![0x43; 6144];
+    let mut send = pair.server_send(server, stream);
+    assert_eq!(send.write(&pending), Ok(pending.len()));
+    send.finish().unwrap();
+    pair.server.drive(pair.time, pair.client.addr);
+    assert!(!pair.server.outbound.is_empty());
+    // These packets went to the old local address before the client moved.
+    pair.server.outbound.clear();
+
+    pair.client.addr = "127.0.0.2:23456".parse().unwrap();
+    pair.mtu = 1300;
+    pair.client_conn_mut(client).ping();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    let provisional = pair.server_conn_mut(server);
+    assert_eq!(provisional.stats().frame_rx.path_response, 0);
+    assert_eq!(provisional.congestion_state().window(), 32 * 1280);
+    // Complete validation on the new path before checking the retransmission state.
+    pair.time += pair.latency;
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+
+    let incoming = pair.server_conn_mut(server);
+    assert!(incoming.stats().frame_rx.path_response > 0);
+    assert_eq!(incoming.congestion_state().window(), trained_cwnd);
+    assert_eq!(incoming.rtt(), Duration::from_millis(100));
+    assert_eq!(incoming.stats().path.lost_packets, lost_before);
+    assert_eq!(incoming.path_mtu(), 1280);
+
+    pair.drive();
+    assert_eq!(pair.client_streams(client).accept(Dir::Uni), Some(stream));
+    let mut recv = pair.client_recv(client, stream);
+    let mut chunks = recv.read(true).unwrap();
+    let mut received = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    assert_eq!(received, [first, pending].concat());
+    let _ = chunks.finalize();
+
+    // A later unsuccessful address change returns to the last validated path and sender.
+    let valid_address = pair.client.addr;
+    let valid_window = pair.server_conn_mut(server).congestion_state().window();
+    pair.client.addr = "127.0.0.3:34567".parse().unwrap();
+    pair.client_conn_mut(client).ping();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        pair.client.addr
+    );
+    pair.client.inbound.clear();
+    pair.client.addr = valid_address;
+    pair.time += Duration::from_secs(1);
+    pair.server.drive_outgoing(pair.time);
+
+    let reverted = pair.server_conn_mut(server);
+    assert_eq!(reverted.remote_address(), valid_address);
+    assert_eq!(reverted.congestion_state().window(), valid_window);
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(
