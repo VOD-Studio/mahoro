@@ -10,6 +10,10 @@ use tokio::net::UdpSocket;
 
 use super::udp::ObfuscatedSocket;
 
+pub(super) const AUTH: &[u8] = b"h\0\xff";
+pub(super) const SEND_BPS: u64 = 75_000_000;
+pub(super) const RECEIVE_BPS: u64 = 120_000_000;
+
 pub(super) struct GoPeer {
     child: Child,
     pub address: SocketAddr,

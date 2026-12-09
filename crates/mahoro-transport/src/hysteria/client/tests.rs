@@ -1,9 +1,6 @@
 use super::*;
-use crate::hysteria::test_peer::GoPeer;
+use crate::hysteria::test_peer::{AUTH, GoPeer, RECEIVE_BPS, SEND_BPS};
 use tokio::io::AsyncWriteExt;
-
-const SEND_BPS: u64 = 75_000_000;
-const RECEIVE_BPS: u64 = 120_000_000;
 
 #[test]
 fn client_hello_checks_length_and_encodes_unsigned_rates() {
@@ -31,15 +28,10 @@ async fn tcp_streams_exchange_with_the_pinned_go_session() {
         let mut peer = GoPeer::start(bind, mode, "tcp");
         timeout(Duration::from_secs(8), async {
             let (endpoint, connection) = peer.connect(bind, mode).await;
-            let session = Session::authenticate(
-                endpoint.clone(),
-                connection,
-                SEND_BPS,
-                RECEIVE_BPS,
-                b"h\0\xff",
-            )
-            .await
-            .unwrap();
+            let session =
+                Session::authenticate(endpoint.clone(), connection, SEND_BPS, RECEIVE_BPS, AUTH)
+                    .await
+                    .unwrap();
             assert_eq!(session.peer_receive_bps(), 64_000_000);
             assert_eq!(session.remote_addr(), peer.address);
             assert!(!session.is_closed());

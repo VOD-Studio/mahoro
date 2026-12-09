@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -105,6 +106,8 @@ func main() {
 		serveTransport(ctx, conn)
 	case "tcp":
 		serveTCP(ctx, conn)
+	case "udp":
+		serveUDP(ctx, conn)
 	default:
 		panic("unknown Hysteria fixture scenario")
 	}
@@ -128,6 +131,22 @@ func serveTransport(ctx context.Context, conn *quic.Conn) {
 }
 
 func serveTCP(ctx context.Context, conn *quic.Conn) {
+	if !authenticate(ctx, conn) {
+		return
+	}
+	var streams sync.WaitGroup
+	for range 4 {
+		stream, err := conn.AcceptStream(ctx)
+		check(err)
+		deadline, _ := ctx.Deadline()
+		check(stream.SetDeadline(deadline))
+		streams.Go(func() { echoTCP(stream) })
+	}
+	streams.Wait()
+	waitClosed(ctx, conn)
+}
+
+func authenticate(ctx context.Context, conn *quic.Conn) bool {
 	control, err := conn.AcceptStream(ctx)
 	check(err)
 	deadline, _ := ctx.Deadline()
@@ -145,20 +164,12 @@ func serveTCP(ctx context.Context, conn *quic.Conn) {
 			closed.ErrorCode != 2 || closed.ErrorMessage != "auth error" {
 			panic(fmt.Sprintf("unexpected auth close: %v", context.Cause(conn.Context())))
 		}
-		return
+		return false
 	}
 	check(core.WriteServerHello(control, core.ServerHello{
 		OK: true, SendBPS: 93_000_000, RecvBPS: 64_000_000, Message: "welcome",
 	}))
-	var streams sync.WaitGroup
-	for range 4 {
-		stream, err := conn.AcceptStream(ctx)
-		check(err)
-		check(stream.SetDeadline(deadline))
-		streams.Go(func() { echoTCP(stream) })
-	}
-	streams.Wait()
-	waitClosed(ctx, conn)
+	return true
 }
 
 func echoTCP(stream *quic.Stream) {
@@ -198,6 +209,133 @@ func echoTCP(stream *quic.Stream) {
 	check(core.WriteServerResponse(stream, core.ServerResponse{OK: true, Message: "opened"}))
 	_, err = io.Copy(stream, stream)
 	check(err)
+}
+
+func acceptUDP(ctx context.Context, conn *quic.Conn, id uint32) *quic.Stream {
+	stream, err := conn.AcceptStream(ctx)
+	check(err)
+	deadline, _ := ctx.Deadline()
+	check(stream.SetDeadline(deadline))
+	request, err := core.ReadClientRequest(stream)
+	check(err)
+	if !request.UDP || request.Host != "" || request.Port != 0 {
+		panic(fmt.Sprintf("unexpected Hysteria UDP request %+v", request))
+	}
+	check(core.WriteServerResponse(stream, core.ServerResponse{OK: true, UDPSessionID: id}))
+	return stream
+}
+
+type fragment struct {
+	wire                   []byte
+	session                uint32
+	host                   string
+	port                   uint16
+	message                uint16
+	index, count           int
+	payload, messageOffset int
+}
+
+func receiveFragment(ctx context.Context, conn *quic.Conn) fragment {
+	wire, err := conn.ReceiveDatagram(ctx)
+	check(err)
+	if len(wire) < 14 {
+		panic("short Hysteria UDP header")
+	}
+	endHost := 6 + int(binary.BigEndian.Uint16(wire[4:6]))
+	payload := len(wire) - endHost - 8
+	if payload < 0 || int(binary.BigEndian.Uint16(wire[endHost+6:endHost+8])) != payload {
+		panic("invalid Hysteria UDP payload length")
+	}
+	return fragment{
+		wire: wire, session: binary.BigEndian.Uint32(wire[:4]), host: string(wire[6:endHost]),
+		port: binary.BigEndian.Uint16(wire[endHost:]), message: binary.BigEndian.Uint16(wire[endHost+2:]),
+		index: int(wire[endHost+4]), count: int(wire[endHost+5]),
+		payload: payload, messageOffset: endHost + 2,
+	}
+}
+
+func serveUDP(ctx context.Context, conn *quic.Conn) {
+	if !authenticate(ctx, conn) {
+		return
+	}
+	const aID, bID = 0xc0010001, 0xfa230002
+	a := acceptUDP(ctx, conn, aID)
+	b := acceptUDP(ctx, conn, bID)
+	empty := receiveFragment(ctx, conn)
+	if empty.session != aID || empty.host != "empty.example" || empty.port != 9999 ||
+		empty.payload != 0 || empty.count != 1 || empty.index != 0 || empty.message != 0 {
+		panic(fmt.Sprintf("unexpected empty UDP datagram %+v", empty))
+	}
+	check(conn.SendDatagram(empty.wire))
+
+	expected := map[uint32]string{aID: "a.example", bID: "2001:db8::8"}
+	replies := map[uint32][][]byte{}
+	for range 2 {
+		first := receiveFragment(ctx, conn)
+		host, ok := expected[first.session]
+		if !ok || len(replies[first.session]) != 0 || first.host != host ||
+			first.port != 5353 || first.index != 0 || first.count <= 1 || first.message == 0 {
+			panic("unexpected first Hysteria UDP fragment")
+		}
+		data := make([]byte, 0, 24*1024)
+		part := first
+		for index := range first.count {
+			if index != 0 {
+				part = receiveFragment(ctx, conn)
+			}
+			if part.session != first.session || part.host != host || part.port != 5353 ||
+				part.index != index || part.count != first.count || part.message != first.message {
+				panic("unexpected Hysteria UDP fragment")
+			}
+			data = append(data, part.wire[len(part.wire)-part.payload:]...)
+		}
+		if len(data) != 24*1024 {
+			panic(fmt.Sprintf("expected 24 KiB UDP datagram, got %d bytes", len(data)))
+		}
+		replies[first.session] = replyFragments(first, data)
+	}
+	for _, id := range []uint32{aID, bID} {
+		check(conn.SendDatagram(replies[id][0]))
+	}
+	for index := 0; index < max(len(replies[aID]), len(replies[bID])); index++ {
+		for _, id := range []uint32{aID, bID} {
+			if index < len(replies[id]) {
+				check(conn.SendDatagram(replies[id][index]))
+			}
+		}
+	}
+
+	var one [1]byte
+	if n, err := a.Read(one[:]); n != 0 || err != io.EOF {
+		panic(fmt.Sprintf("expected a FIN from the closed UDP association, got %d bytes and %v", n, err))
+	}
+	a.CancelWrite(0)
+	check(b.Close())
+	acceptUDP(ctx, conn, aID)
+	packet := receiveFragment(ctx, conn)
+	if packet.session != aID || packet.count != 1 || packet.payload != 3 {
+		panic("unexpected packet on the reopened association")
+	}
+	check(conn.SendDatagram(packet.wire))
+	waitClosed(ctx, conn)
+}
+
+func replyFragments(first fragment, data []byte) [][]byte {
+	// The two speakers can probe different MTUs. Use a server-side fragment
+	// size and send in reverse order, with the same message ID on both routes.
+	const size = 800
+	count := (len(data) + size - 1) / size
+	reply := make([][]byte, count)
+	offset := first.messageOffset
+	for index := range count {
+		part := data[index*size : min((index+1)*size, len(data))]
+		wire := append(bytes.Clone(first.wire[:offset+6]), part...)
+		binary.BigEndian.PutUint16(wire[offset:], 0x55)
+		wire[offset+2], wire[offset+3] = byte(index), byte(count)
+		binary.BigEndian.PutUint16(wire[offset+4:], uint16(len(part)))
+		reply[count-index-1] = wire
+	}
+	return reply
 }
 
 func waitClosed(ctx context.Context, conn *quic.Conn) {

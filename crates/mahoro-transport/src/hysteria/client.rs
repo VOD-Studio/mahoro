@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -10,6 +10,8 @@ use bytes::{BufMut, BytesMut};
 use quinn_jls::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
+
+use super::datagrams::{Association, Datagrams};
 
 const PROTOCOL_VERSION: u8 = 3;
 const OPEN_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -19,9 +21,10 @@ const AUTH_ERROR: u32 = 2;
 /// Client side of an authenticated Hysteria 1 QUIC connection.
 pub struct Session {
     _endpoint: Endpoint,
-    connection: Connection,
+    pub(super) connection: Connection,
     _control_stream: (SendStream, RecvStream),
     peer_receive_bps: u64,
+    datagrams: OnceLock<Arc<Datagrams>>,
 }
 
 impl Session {
@@ -67,6 +70,7 @@ impl Session {
             connection,
             _control_stream: (send, receive),
             peer_receive_bps,
+            datagrams: OnceLock::new(),
         }))
     }
 
@@ -91,14 +95,7 @@ impl Session {
         port: u16,
         fast_open: bool,
     ) -> io::Result<Stream> {
-        let len = wire_len(host.len(), "host")?;
-        let mut request = BytesMut::with_capacity(5 + usize::from(len));
-        request.put_u8(0);
-        request.put_u16(len);
-        request.put_slice(host.as_bytes());
-        request.put_u16(port);
-        let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
-        send.write_all(&request).await.map_err(io::Error::other)?;
+        let (send, receive) = self.request(false, host, port).await?;
         let receive = if fast_open {
             Response::Pending(Box::pin(tcp_response(receive)))
         } else {
@@ -110,6 +107,32 @@ impl Session {
             receive,
         })
     }
+
+    pub async fn associate(self: &Arc<Self>) -> io::Result<Association> {
+        let datagrams = self
+            .datagrams
+            .get_or_init(|| Datagrams::new(&self.connection));
+        let (send, mut receive) = self.request(true, "", 0).await?;
+        let id = read_response(&mut receive).await?;
+        datagrams.register(self, id, send, receive)
+    }
+
+    async fn request(
+        &self,
+        udp: bool,
+        host: &str,
+        port: u16,
+    ) -> io::Result<(SendStream, RecvStream)> {
+        let len = wire_len(host.len(), "host")?;
+        let mut request = BytesMut::with_capacity(5 + usize::from(len));
+        request.put_u8(u8::from(udp));
+        request.put_u16(len);
+        request.put_slice(host.as_bytes());
+        request.put_u16(port);
+        let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
+        send.write_all(&request).await.map_err(io::Error::other)?;
+        Ok((send, receive))
+    }
 }
 
 impl Drop for Session {
@@ -118,7 +141,7 @@ impl Drop for Session {
     }
 }
 
-fn wire_len(len: usize, field: &str) -> io::Result<u16> {
+pub(super) fn wire_len(len: usize, field: &str) -> io::Result<u16> {
     u16::try_from(len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -146,11 +169,16 @@ async fn read_message(receive: &mut RecvStream) -> io::Result<Vec<u8>> {
 }
 
 async fn tcp_response(mut receive: RecvStream) -> io::Result<RecvStream> {
+    read_response(&mut receive).await?;
+    Ok(receive)
+}
+
+async fn read_response(receive: &mut RecvStream) -> io::Result<u32> {
     let mut header = [0; 1 + 4];
-    AsyncReadExt::read_exact(&mut receive, &mut header).await?;
-    let message = read_message(&mut receive).await?;
+    AsyncReadExt::read_exact(receive, &mut header).await?;
+    let message = read_message(receive).await?;
     if header[0] == 1 {
-        Ok(receive)
+        Ok(u32::from_be_bytes(header[1..].try_into().expect("4 bytes")))
     } else {
         Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
