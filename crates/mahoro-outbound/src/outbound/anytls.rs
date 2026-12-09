@@ -19,9 +19,9 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, ShadowTlsClient, StreamNetwork, StreamTls, TlsLayer, ech,
-    metadata_to_socks_addr, parse_proxy_jls, parse_restls, parse_shadow_tls, parse_tls_opts,
-    resolve_target_addrs, wrap_server_tls,
+    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, ech, metadata_to_socks_addr,
+    parse_proxy_jls, parse_restls, parse_shadow_tls, parse_tls_opts, resolve_target_addrs,
+    wrap_server_tls,
 };
 
 pub(super) struct AnyTlsAdapter {
@@ -107,20 +107,6 @@ impl AnyTlsAdapter {
             tls.ech = ech;
             TlsLayer::Standard
         };
-        let profile = tls.client_fingerprint.as_deref();
-        let native_fingerprint = match tls_layer {
-            TlsLayer::Standard
-            | TlsLayer::Restls(_)
-            | TlsLayer::FingerprintedJls(_)
-            | TlsLayer::ShadowTls(ShadowTlsClient::V1 | ShadowTlsClient::V2(_)) => true,
-            TlsLayer::ShadowTls(ShadowTlsClient::V3(_)) => profile != Some("randomized"),
-            _ => false,
-        };
-        if !native_fingerprint && profile.is_some_and(fingerprint::supported) {
-            return Err(
-                "requested AnyTLS client fingerprint is unavailable for this TLS layer".to_owned(),
-            );
-        }
         let client_key_files = if matches!(tls_layer, TlsLayer::Standard | TlsLayer::ShadowTls(_)) {
             ClientKeyFiles::configure(
                 &mut tls,

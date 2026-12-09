@@ -180,7 +180,10 @@ class Capture(socketserver.BaseRequestHandler):
                         if self.server.alerts is not None and source is self.request:
                             records.extend(data)
                             self.read_alerts(records)
-                        routes[source].sendall(data)
+                        try:
+                            routes[source].sendall(data)
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
                     else:
                         try:
                             routes.pop(source).shutdown(socket.SHUT_WR)

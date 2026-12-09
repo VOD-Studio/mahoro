@@ -196,16 +196,13 @@ fn configure_client(
         if real_ech {
             return Err(unsupported_ech().into());
         }
-        if encoding == HelloEncoding::Standard {
-            return Err(CaError::Tls(
-                "randomized TLS fingerprint with a generated session ID is unavailable".to_owned(),
-            )
-            .into());
-        }
         let mut randomized =
             randomized::Randomized::process().map_err(|error| CaError::Tls(error.to_string()))?;
         if encoding == HelloEncoding::ShadowTlsV2 {
             Arc::make_mut(&mut randomized).configure_shadow_tls_v2(options.alpn == ["http/1.1"]);
+        }
+        if encoding == HelloEncoding::Standard {
+            Arc::make_mut(&mut randomized).configure_shadow_tls_v3(!options.alpn.is_empty());
         }
         if let HelloEncoding::Jls {
             explicit_alpn: true,
@@ -728,20 +725,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 // The pinned uTLS keeps only the first classical private key
                 // from the preset. A server selecting the initial P-256 share
                 // therefore gets illegal_parameter, just as in the Go client.
-                let p256 = context
-                    .crypto_provider
-                    .kx_groups
-                    .iter()
-                    .find(|group| group.name() == NamedGroup::secp256r1)
-                    .ok_or_else(|| {
-                        Error::General("Firefox requires a P-256 public key share".into())
-                    })?;
-                plan = plan.with_raw_key_shares(ClientHelloRawKeyShares::try_from(vec![
-                    ClientHelloRawKeyShare::new(
-                        NamedGroup::secp256r1,
-                        p256.start()?.pub_key().to_vec(),
-                    )?,
-                ])?);
+                plan = plan.with_raw_key_shares(raw_p256_share(context)?);
             }
             BrowserProfile::Android11 | BrowserProfile::Qihoo36075 => {
                 // These TLS 1.2 presets send a fresh 32-byte legacy session ID.
@@ -912,6 +896,21 @@ impl ClientHelloCustomizer for Fingerprint {
             ),
         ))
     }
+}
+
+fn raw_p256_share(context: ClientHelloContext<'_>) -> Result<ClientHelloRawKeyShares, Error> {
+    let p256 = context
+        .crypto_provider
+        .kx_groups
+        .iter()
+        .find(|group| group.name() == NamedGroup::secp256r1)
+        .ok_or_else(|| {
+            Error::General("TLS fingerprint requires a P-256 public key share".into())
+        })?;
+    ClientHelloRawKeyShares::try_from(vec![ClientHelloRawKeyShare::new(
+        NamedGroup::secp256r1,
+        p256.start()?.pub_key().to_vec(),
+    )?])
 }
 
 fn signature_list(signatures: &[u16]) -> Vec<u8> {

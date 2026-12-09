@@ -251,8 +251,7 @@ def compare_fingerprints(binaries, original, cert, key, target, echo, modes, sel
         if carrier in ("ShadowTLS2", "ShadowTLS3"):
             cases.append(("chrome", {"alpn": ["http/1.1"]}))
         if carrier == "ShadowTLS3":
-            # The pinned randomized client can fail its own reference handshake,
-            # including a mismatched legacy session ID.
+            # Compare randomized separately with a controlled cover group.
             cases = [(profile, options) for profile, options in cases if profile != "randomized"]
         if carrier == "JLS":
             cases.extend(("chrome", {"alpn": alpn}) for alpn in (["http/1.1"], ["h2"], []))
@@ -284,9 +283,50 @@ def compare_fingerprints(binaries, original, cert, key, target, echo, modes, sel
                     assert native_hello == expected, (carrier, profile, expected, native_hello)
         print(f"AnyTLS {carrier} fingerprint parity passed for {len(cases)} cases per binary",
               flush=True)
+        if carrier == "ShadowTLS3":
+            verify_shadow_tls_v3_randomized(binaries, original, cert, key, target, echo, tls,
+                                            server_options, client_options)
 
 
-def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, server_options, client_options):
+def verify_shadow_tls_v3_randomized(binaries, original, cert, key, target, echo, tls,
+                                    server_options, client_options):
+    shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
+    with ExitStack() as stack:
+        for group in ("X25519", "prime256v1"):
+            cover = shadow["handshake_server"](stack, (cert, key), handler=Cover)
+            cover.context.minimum_version = ssl.TLSVersion.TLSv1_3
+            cover.context.set_ecdh_curve(group)
+            cover.context.num_tickets = 0
+            handshake = {"dest": f"{LOOPBACK}:{cover.server_address[1]}"}
+            inbound = {"shadow-tls": server_options["shadow-tls"] | {"handshake": handshake}}
+            alpns = (None, ["http/1.1"], ["h2"], []) if group == "X25519" else (None,)
+            for binary in binaries:
+                for alpn in alpns:
+                    options = client_options if alpn is None else client_options | {"alpn": alpn}
+                    for _ in range(8):
+                        hello = verify_fingerprint(binary, original, cert, key, target, echo, tls,
+                                                   "randomized", inbound, options, shadow_cover_group=group)
+                        extensions = dict(hello[-1])
+                        expected_order = [0, 11, 35, 65281, 23, 18, 5, 10, 13, 50]
+                        if 16 in extensions:
+                            expected_order.append(16)
+                        assert list(extensions) == expected_order + [43, 51, 45], extensions
+                        if alpn != []:
+                            expected_alpn = {("h2",): "0003026832", ("http/1.1",): "000908687474702f312e31"}
+                            assert extensions[16] == expected_alpn.get(tuple(alpn or ()), "000c02683208687474702f312e31")
+                        if group == "prime256v1" or not unadvertised_share(extensions):
+                            break
+                    else:
+                        raise AssertionError(f"{binary}: randomized did not send a usable X25519 hello")
+                    print(f"{binary}: ShadowTLS v3 randomized {group} with ALPN {alpn} matched", flush=True)
+
+
+def unadvertised_share(extensions):
+    return any(group not in extensions[10] for group, _, _ in extensions[51])
+
+
+def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, server_options,
+                       client_options, *, shadow_cover_group=None):
     relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     inbound = listener(port) | server_options
@@ -328,20 +368,24 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
         else:
             stream = flows.enter_context(proxy_client(mixed, target, "socks5"))
             hello = None
-            if jls and profile == "randomized":
+            if profile == "randomized" and (jls or shadow_cover_group):
                 hello, _ = capture.hellos.get(timeout=5)
                 extensions = dict(hello[-1])
-                # uTLS chooses the advertised hybrid group and its key share independently.
-                # The pinned JLS server picks the hybrid group first and forbids retry.
-                needs_retry = 0x11EC in extensions[10] and not any(
-                    group == 0x11EC for group, _, _ in extensions[51]
-                )
-                if needs_retry:
-                    assert stream.recv(1) == b"", "JLS accepted a handshake requiring HelloRetryRequest"
+                if jls:
+                    # The pinned JLS server picks the hybrid group first and forbids retry.
+                    reject = 0x11EC in extensions[10] and not any(
+                        group == 0x11EC for group, _, _ in extensions[51]
+                    )
+                else:
+                    # The cover rejects a share for an unadvertised group. The pinned client
+                    # also rejects P-256 when selected directly or through HelloRetryRequest.
+                    reject = shadow_cover_group == "prime256v1" or unadvertised_share(extensions)
+                if reject:
+                    assert stream.recv(1) == b"", "unusable randomized handshake forwarded TCP"
                     sock = udp["start_client"](flows, seconds=0.6)
-                    udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"JLS rejects retry")
+                    udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"rejected handshake")
                     assert not fallback.exists() or not fallback.read_bytes(), fallback
-                    print(f"{binary}: randomized JLS correctly rejected a missing hybrid share", flush=True)
+                    print(f"{binary}: rejected unusable randomized handshake", flush=True)
                     return hello
             reuse["exchange"](stream, b"fingerprinted AnyTLS TCP")
             if hello is None:

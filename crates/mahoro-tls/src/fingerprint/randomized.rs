@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use hkdf::SimpleHkdf;
 use rustls_shaped::client::{
-    ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
+    CapturesServerHello, ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
     ClientHelloAdvertisedSupportedVersions, ClientHelloAlpnProtocols, ClientHelloContext,
     ClientHelloCustomizer, ClientHelloExactExtension, ClientHelloExactExtensions,
     ClientHelloExtensionOrder, ClientHelloExtensionPlan, ClientHelloForcedExtensions,
@@ -15,7 +15,10 @@ use rustls_shaped::{CipherSuite, Error, NamedGroup, ProtocolVersion};
 use sha3::Sha3_256;
 use shake::{ExtendableOutput, Shake256, Shake256Reader, Update, XofReader};
 
-use super::{ALPS, EXTENDED_MASTER_SECRET, PADDING, SUPPORTED_VERSIONS, signature_list};
+use super::{
+    ALPS, CERT_SIGNATURES, EXTENDED_MASTER_SECRET, PADDING, STANDARD_EXTENSION_ORDER,
+    SUPPORTED_VERSIONS, raw_p256_share, signature_list,
+};
 
 const SNI: u16 = 0;
 const STATUS: u16 = 5;
@@ -25,6 +28,7 @@ const SIGNATURES: u16 = 13;
 const ALPN: u16 = 16;
 const SCT: u16 = 18;
 const SESSION_TICKET: u16 = 35;
+const CERTIFICATE_SIGNATURES: u16 = 50;
 const KEY_SHARE: u16 = 51;
 const RENEGOTIATION: u16 = 65281;
 
@@ -74,6 +78,17 @@ impl Randomized {
         if http1_only && !self.extensions.contains(&ALPN) {
             self.extensions.push(ALPN);
         }
+    }
+
+    pub(super) fn configure_shadow_tls_v3(&mut self, has_configured_alpn: bool) {
+        // The session ID hook serializes the resolved hello through Go's standard encoder.
+        // This drops padding and ALPS and restores extensions from the base ClientHello.
+        let has_alpn = has_configured_alpn || self.extensions.contains(&ALPN);
+        self.extensions = STANDARD_EXTENSION_ORDER
+            .iter()
+            .copied()
+            .filter(|&kind| kind != ALPN || has_alpn)
+            .collect();
     }
 
     pub(super) fn configure_jls_alpn(&mut self, alpn: &[String]) {
@@ -254,6 +269,12 @@ impl ClientHelloCustomizer for Randomized {
             SIGNATURES,
             signature_list(&self.signatures),
         )?];
+        if has(CERTIFICATE_SIGNATURES) {
+            exact.push(ClientHelloExactExtension::new(
+                CERTIFICATE_SIGNATURES,
+                signature_list(CERT_SIGNATURES),
+            )?);
+        }
         if has(ALPS) {
             exact.push(ClientHelloExactExtension::new(
                 ALPS,
@@ -279,16 +300,42 @@ impl ClientHelloCustomizer for Randomized {
             .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?)
             .with_forced_extensions(forced);
         if self.tls13() {
+            let mut shares = self.shares.clone();
+            if has(CERTIFICATE_SIGNATURES) {
+                // This is ShadowTLS v3's standard-encoded randomized profile. uTLS keeps
+                // only the first classical private key, so P-256 is advertised but unusable.
+                if shares.contains(&NamedGroup::secp256r1) {
+                    shares.retain(|&group| group != NamedGroup::secp256r1);
+                    plan = plan.with_raw_key_shares(raw_p256_share(context)?);
+                }
+                plan = plan.with_server_hello_capture(Arc::new(ShadowTlsV3Retry));
+            }
             plan = plan
                 .with_advertised_supported_versions(
                     ClientHelloAdvertisedSupportedVersions::try_from(self.versions.clone())?,
                 )
-                .with_key_share_plan(ClientHelloKeySharePlan::try_from(self.shares.clone())?);
+                .with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?);
         }
         if has(PADDING) {
             plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
         }
         Ok(Some(plan))
+    }
+}
+
+#[derive(Debug)]
+struct ShadowTlsV3Retry;
+
+impl CapturesServerHello for ShadowTlsV3Retry {
+    fn capture_server_hello(&self, _: &[u8], is_retry: bool) -> Result<(), Error> {
+        // The pinned uTLS retry rebuilds the hello with the old unsigned session ID,
+        // then rejects the echo. Terminate before offering an inconsistent session ID.
+        if is_retry {
+            return Err(Error::General(
+                "tls: server did not echo the legacy session ID".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -361,12 +408,42 @@ mod tests {
 
     #[test]
     fn seeded_client_hellos_match_pinned_mihomo_utls() {
-        let vectors =
-            include_str!("../../../../rust/app-cases/fixtures/tlsmirror-randomized-hellos.txt");
+        verify_seeded_hellos(
+            include_str!("../../../../rust/app-cases/fixtures/tlsmirror-randomized-hellos.txt"),
+            false,
+        );
+    }
+
+    #[test]
+    fn seeded_shadow_tls_v3_hellos_match_pinned_mihomo_utls() {
+        verify_seeded_hellos(
+            include_str!(
+                "../../../../rust/app-cases/fixtures/anytls-shadowtls-v3-randomized-hellos.txt"
+            ),
+            true,
+        );
+    }
+
+    fn verify_seeded_hellos(vectors: &str, shadow_tls_v3: bool) {
         for vector in vectors.lines() {
             let (seed, expected) = vector.split_once(' ').unwrap();
             let seed: u8 = seed.parse().unwrap();
-            let profile = Arc::new(Randomized::with_seed(&[seed; 32]).unwrap());
+            let alpn: &[&[u8]] = if shadow_tls_v3 {
+                match seed % 4 {
+                    0 => &[b"h2", b"http/1.1"],
+                    1 => &[b"http/1.1"],
+                    2 => &[],
+                    _ => &[b"h2"],
+                }
+            } else if !seed.is_multiple_of(2) {
+                &[b"http/1.1"]
+            } else {
+                &[]
+            };
+            let mut profile = Randomized::with_seed(&[seed; 32]).unwrap();
+            if shadow_tls_v3 {
+                profile.configure_shadow_tls_v3(!alpn.is_empty());
+            }
             let mut provider = ring::default_provider();
             profile.configure_groups(&mut provider);
             let mut config = rustls_shaped::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -376,10 +453,8 @@ mod tests {
                 .with_no_client_auth();
             config.resumption = Resumption::disabled();
             config.cert_decompressors.clear();
-            config.client_hello_customizer = Some(profile);
-            if !seed.is_multiple_of(2) {
-                config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            }
+            config.client_hello_customizer = Some(Arc::new(profile));
+            config.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();
             let mut client =
                 ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
                     .unwrap_or_else(|error| panic!("seed {seed}: {error}"));

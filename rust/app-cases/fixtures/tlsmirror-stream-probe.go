@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/metacubex/http"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/transport/tlsmirror"
 	"github.com/metacubex/tls"
 	utls "github.com/metacubex/utls"
@@ -41,15 +42,15 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | randomized-hellos COUNT")
+		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | (randomized-hellos|shadowtls-v3-randomized-hellos) COUNT")
 	}
 	mode, profile := args[0], args[1]
-	if mode == "randomized-hellos" {
+	if mode == "randomized-hellos" || mode == "shadowtls-v3-randomized-hellos" {
 		count, err := strconv.Atoi(profile)
 		if err != nil || count < 1 || count > 256 {
 			return fmt.Errorf("randomized-hellos requires a count from 1 to 256")
 		}
-		return randomizedHellos(count)
+		return randomizedHellos(count, mode == "shadowtls-v3-randomized-hellos")
 	}
 	if mode == "cover" || mode == "cover-alert" {
 		return serveCover(profile, args[2:], mode == "cover-alert")
@@ -171,7 +172,7 @@ func run(args []string) error {
 	return err
 }
 
-func randomizedHellos(count int) error {
+func randomizedHellos(count int, shadowTLSv3 bool) error {
 	weights := utls.DefaultWeights
 	weights.TLSVersMax_Set_VersionTLS13 = 1
 	weights.FirstKeyShare_Set_CurveP256 = 0
@@ -181,18 +182,68 @@ func randomizedHellos(count int) error {
 		preset := utls.HelloRandomized
 		preset.Seed, preset.Weights = &seed, &weights
 		config := &utls.Config{ServerName: "localhost"}
-		if n%2 != 0 {
+		if shadowTLSv3 {
+			switch n % 4 {
+			case 0:
+				config.NextProtos = []string{"h2", "http/1.1"}
+			case 1:
+				config.NextProtos = []string{"http/1.1"}
+			case 3:
+				config.NextProtos = []string{"h2"}
+			}
+		} else if n%2 != 0 {
 			config.NextProtos = []string{"http/1.1"}
 		}
-		client := utls.UClient(nil, config, preset)
-		if err := client.BuildHandshakeState(); err != nil {
+		var hello []byte
+		var err error
+		if shadowTLSv3 {
+			hello, err = captureShadowTLSv3Hello(preset, config)
+		} else {
+			client := utls.UClient(nil, config, preset)
+			if err = client.BuildHandshakeState(); err == nil {
+				hello = client.HandshakeState.Hello.Raw
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("seed %d: %w", n, err)
 		}
-		hello := client.HandshakeState.Hello.Raw
 		normalizeRandomizedHello(hello)
 		fmt.Printf("%d %x\n", n, sha256.Sum256(hello))
 	}
 	return nil
+}
+
+func captureShadowTLSv3Hello(preset utls.ClientHelloID, config *utls.Config) ([]byte, error) {
+	config.MinVersion = utls.VersionTLS12
+	// The session bytes are normalized; installing the callback selects the
+	// standard serializer that the ShadowTLS v3 client uses before signing.
+	config.SessionIDGenerator = func(_, _ []byte) error { return nil }
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return nil, err
+	}
+	client := utls.UClient(local, config, preset)
+	if len(config.NextProtos) == 1 && config.NextProtos[0] == "http/1.1" {
+		if err := tlsC.BuildWebsocketHandshakeState(client); err != nil {
+			return nil, err
+		}
+	}
+	go func() {
+		_ = client.Handshake()
+		_ = local.Close()
+	}()
+	var record [5]byte
+	if _, err := io.ReadFull(peer, record[:]); err != nil {
+		return nil, err
+	}
+	if record[0] != 22 {
+		return nil, fmt.Errorf("unexpected TLS record: %x", record)
+	}
+	hello := make([]byte, binary.BigEndian.Uint16(record[3:]))
+	_, err := io.ReadFull(peer, hello)
+	return hello, err
 }
 
 func normalizeRandomizedHello(hello []byte) {
