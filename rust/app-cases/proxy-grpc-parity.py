@@ -56,12 +56,18 @@ def request(process, authority, path, sni="", agent="grpc-go/1.36.0", query=""):
 
 
 @contextmanager
-def tunnel(mixed, port, payload):
-    with socket.create_connection((LOOPBACK, mixed), timeout=5) as client:
+def tunnel(mixed, port, payload, *, listen=LOOPBACK):
+    with socket.create_connection((listen, mixed), timeout=5) as client:
         client.sendall(b"\x05\x01\x00")
         assert socks["read"](client, 2) == b"\x05\x00"
         client.sendall(b"\x05\x01\x00" + socks["target"](LOOPBACK, port))
-        assert socks["read"](client, 10).startswith(b"\x05\x00")
+        reply = socks["read"](client, 4)
+        assert reply[:3] == b"\x05\x00\x00", reply
+        address_len = {1: 4, 4: 16}.get(reply[3])
+        if address_len is None:
+            assert reply[3] == 3, reply
+            address_len = socks["read"](client, 1)[0]
+        socks["read"](client, address_len + 2)
         client.sendall(payload)
         assert socks["read"](client, len(payload)) == payload
         yield client

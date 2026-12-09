@@ -1010,7 +1010,7 @@ impl Rule for UidRule {
             find_proc(metadata);
         }
         let u = u64::from(metadata.uid);
-        let matched = self.ranges.iter().any(|r| r.contains(&u));
+        let matched = u != 0 && self.ranges.iter().any(|r| r.contains(&u));
         (matched, self.adapter.clone())
     }
 

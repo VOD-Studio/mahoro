@@ -6,6 +6,7 @@ pub mod interfaces;
 pub mod listener;
 pub mod loopback;
 pub mod nat;
+pub mod process;
 pub mod sniffer;
 #[cfg(any(
     target_os = "linux",

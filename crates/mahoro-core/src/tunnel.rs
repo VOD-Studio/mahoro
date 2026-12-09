@@ -4,6 +4,7 @@
 //!
 //! Ported from `reference/mihomo/tunnel/tunnel.go`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use indexmap::IndexMap;
-use mahoro_common::constant::{DnsMode, RuleType, TunnelMode};
+use mahoro_common::constant::{DnsMode, FindProcessMode, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
@@ -90,6 +91,12 @@ pub struct MatchOutcome {
     pub rule_payload: String,
 }
 
+#[derive(Clone, Copy)]
+enum RuleLookup {
+    Destination,
+    Process,
+}
+
 fn find_proxy_in_chain(
     mut adapter: Arc<dyn ProxyAdapter>,
     metadata: &Metadata,
@@ -106,6 +113,7 @@ fn find_proxy_in_chain(
 /// Central proxy tunnel coordinating DNS, rules, proxies, cache, and connection statistics.
 pub struct Tunnel {
     mode: AtomicU8,
+    find_process_mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     sniffer: Sniffer,
     rules: RwLock<Vec<Arc<RuleWrapper>>>,
@@ -153,6 +161,7 @@ impl Tunnel {
 
         Self {
             mode: AtomicU8::new(mode_to_u8(mode)),
+            find_process_mode: AtomicU8::new(FindProcessMode::Strict as u8),
             sniffer_enabled: AtomicBool::new(false),
             sniffer: Sniffer::default(),
             rules: RwLock::new(Vec::new()),
@@ -385,6 +394,9 @@ impl Tunnel {
         };
         let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
+        tunnel
+            .find_process_mode
+            .store(raw.find_process_mode as u8, Ordering::Release);
         tunnel.geo = Some(geo.clone());
         tunnel.provider_http = HttpSettings::from(raw);
         tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
@@ -523,6 +535,8 @@ impl Tunnel {
     /// Applies hot settings without discarding the live rules, proxy selections, or DNS cache.
     pub fn apply_runtime_settings(&self, raw: &RawConfig) {
         self.set_mode(raw.mode);
+        self.find_process_mode
+            .store(raw.find_process_mode as u8, Ordering::Release);
         self.set_sniffer_enabled(raw.sniffer.enable);
         self.resolver
             .set_ipv6(raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6));
@@ -963,6 +977,14 @@ impl Tunnel {
         {
             metadata.dst_ip = Some(ip.to_canonical());
         }
+        let process_mode = self.find_process_mode.load(Ordering::Acquire);
+        let mut process_pending = cfg!(target_os = "linux")
+            && metadata.inbound_type != InboundType::Inner
+            && process_mode != FindProcessMode::Off as u8;
+        if process_pending && process_mode == FindProcessMode::Always as u8 {
+            find_process(metadata).await;
+            process_pending = false;
+        }
         let direct = self
             .get_proxy("DIRECT")
             .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
@@ -985,8 +1007,12 @@ impl Tunnel {
                 let mut rematched = HashSet::new();
                 loop {
                     let matched = if let Some(rules) = self.sub_rules.get(&metadata.special_rules) {
-                        self.match_rule_list(metadata, rules.iter().map(|rule| (rule, None)))
-                            .await
+                        self.match_rule_list(
+                            metadata,
+                            rules.iter().map(|rule| (rule, None)),
+                            &mut process_pending,
+                        )
+                        .await
                     } else {
                         let rules = self
                             .rules
@@ -999,6 +1025,7 @@ impl Tunnel {
                                 .iter()
                                 .filter(|rule| !rule.is_disabled())
                                 .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
+                            &mut process_pending,
                         )
                         .await
                     };
@@ -1030,21 +1057,30 @@ impl Tunnel {
         &self,
         metadata: &mut Metadata,
         rules: impl Iterator<Item = (&'a RuleRef, Option<&'a RuleWrapper>)>,
+        process_pending: &mut bool,
     ) -> Option<MatchOutcome> {
         let mut resolution = None;
         for (rule, wrapper) in rules {
-            let (mut matched, mut adapter_name, resolve) =
-                self.evaluate_rule(rule, metadata, resolution);
-            if resolve {
-                let ip = self
-                    .resolver
-                    .resolve_real_ip(&metadata.host)
-                    .await
-                    .ok()
-                    .and_then(|result| result.choose_ip(IpFamily::V4));
-                resolution = Some(ip);
-                (matched, adapter_name, _) = self.evaluate_rule(rule, metadata, resolution);
-            }
+            let (matched, adapter_name) = loop {
+                let (matched, adapter, lookup) =
+                    self.evaluate_rule(rule, metadata, resolution, *process_pending);
+                match lookup {
+                    Some(RuleLookup::Destination) => {
+                        let ip = self
+                            .resolver
+                            .resolve_real_ip(&metadata.host)
+                            .await
+                            .ok()
+                            .and_then(|result| result.choose_ip(IpFamily::V4));
+                        resolution = Some(ip);
+                    }
+                    Some(RuleLookup::Process) => {
+                        *process_pending = false;
+                        find_process(metadata).await;
+                    }
+                    None => break (matched, adapter),
+                }
+            };
             if let Some(wrapper) = wrapper {
                 wrapper.record_match(matched);
             }
@@ -1099,16 +1135,23 @@ impl Tunnel {
         rule: &RuleRef,
         metadata: &mut Metadata,
         resolution: Option<Option<IpAddr>>,
-    ) -> (bool, String, bool) {
-        let mut requested_resolution = false;
+        process_pending: bool,
+    ) -> (bool, String, Option<RuleLookup>) {
+        let deferred = RefCell::new(None);
+        let defer = |lookup, metadata: &Metadata| {
+            deferred
+                .borrow_mut()
+                .get_or_insert_with(|| (lookup, metadata.clone()));
+        };
         let mut resolve_ip = |metadata: &mut Metadata| {
             if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
                 match resolution {
                     Some(ip) => metadata.dst_ip = ip,
-                    None => requested_resolution = true,
+                    None => defer(RuleLookup::Destination, metadata),
                 }
             }
         };
+        let mut resolve_process = |metadata: &mut Metadata| defer(RuleLookup::Process, metadata);
         let match_rule_set =
             |name: &str, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>| {
                 self.rule_providers
@@ -1138,11 +1181,18 @@ impl Tunnel {
                     .as_ref()
                     .is_some_and(|geo| geo.asns.matches(asn, metadata, source))
             }),
-            find_process: None,
+            find_process: process_pending
+                .then_some(&mut resolve_process as &mut dyn FnMut(&mut Metadata)),
             sub_rules: Some(&self.sub_rules),
         };
         let (matched, adapter) = rule.matches(metadata, &mut helper);
-        (matched, adapter, requested_resolution)
+        let lookup = deferred.into_inner().map(|(lookup, before_lookup)| {
+            // A logical rule may keep evaluating with incomplete metadata. Run
+            // it again after the first lookup from the state it requested.
+            *metadata = before_lookup;
+            lookup
+        });
+        (matched, adapter, lookup)
     }
 
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
@@ -1463,6 +1513,26 @@ where
     tokio::select! {
         _ = cancel.notified() => Ok(()),
         res = async { tokio::try_join!(up_fut, down_fut) } => res.map(|_| ()),
+    }
+}
+
+async fn find_process(metadata: &mut Metadata) {
+    let Some(address) = metadata.src_ip else {
+        return;
+    };
+    let network = metadata.network.as_str();
+    let port = metadata.src_port;
+    let result = tokio::task::spawn_blocking(move || {
+        mahoro_net::process::find_process(network, address, port)
+    })
+    .await;
+    if let Ok(Ok((uid, path))) = result {
+        metadata.uid = uid;
+        metadata.process = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        metadata.process_path = path.to_string_lossy().into_owned();
     }
 }
 

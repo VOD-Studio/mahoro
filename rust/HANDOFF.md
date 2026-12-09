@@ -58,6 +58,11 @@
 - `geo-auto-update` 和以小时为单位的 `geo-update-interval` 已接入。启动时检查首个现存数据库的修改时间，达到周期后使用当前运行配置执行更新。[自动更新实机对照](app-cases/geo-auto-update-parity.py) 覆盖过期、未过期、停用、无效周期、缺失文件和更新失败。另有加速的定时测试验证周期请求及一次失败后的恢复。
 - [Classical provider 实机对照](app-cases/geodata-provider-parity.py) 验证 inline、文件与 HTTP 首次引用 GeoSite、GeoIP 和 ASN 时补齐数据库。无效列表只跳过对应规则，多个 provider 共用同一次下载。用例覆盖 `-t`、文件监听、HTTP 刷新、DNS 策略以及数据库更新后继续使用新匹配结果。
 
+## 进程规则
+
+- Linux 上已接入源套接字的 UID 和可执行文件查询。IPv4 和 IPv6 的 TCP、UDP 连接可使用 `PROCESS-NAME`、`PROCESS-PATH` 和 `UID` 选路，查询结果显示在 `/connections`。`strict` 在规则实际请求时查询，`always` 在选路前查询，`off` 关闭查询。控制面可热切换，进程查询在阻塞任务中运行，也会跳过扫描期间退出的进程。
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **28/28**，覆盖逻辑规则短路、UID 零值、直连模式和控制面热切换。Android、macOS、FreeBSD 和 Windows 后端待迁移。[进程规则实机对照](app-cases/process-routing-parity.py)
+
 ## VMess
 
 - [VMess 握手与分帧实机对照](app-cases/vmess-framing-parity.py) **28/28**，读取实际请求头区分 AEAD 和旧版 `alterId` 握手，通过 mihomo 中继验证双向 TCP 和 UDP。覆盖 AES-GCM、ChaCha20-Poly1305 的长度掩码、`global-padding` 和 `authenticated-length`，以及 AES-128-CFB 的流加密和分块校验、`none` 的 TCP 透明字节流和 UDP 分帧。
@@ -365,6 +370,7 @@ python3 rust/app-cases/controller-core-upgrade-parity.py --front-door
 cargo build --manifest-path rust/app/Cargo.toml
 python3 rust/app-cases/tunnel-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tunnel-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/process-routing-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/http-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/http-forwarding-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-http-tls-parity.py --front-door rust/app/target/debug/mihomo

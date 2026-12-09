@@ -97,10 +97,10 @@ def target(address, port):
         return bytes((3, len(host))) + host + struct.pack("!H", port)
 
 
-def exchange(client, listener, dst, payload, origin=None):
-    client.sendto(b"\0\0\0" + dst + payload, (LOOPBACK, listener))
+def exchange(client, listener, dst, payload, origin=None, *, listen=LOOPBACK):
+    client.sendto(b"\0\0\0" + dst + payload, (listen, listener))
     reply, peer = client.recvfrom(65535)
-    assert peer == (LOOPBACK, listener), peer
+    assert peer[:2] == (listen, listener), peer
     header = b"\0\0\0" + (origin or dst)
     assert reply.startswith(header), reply.hex()
     data = reply[len(header):]
@@ -150,9 +150,10 @@ def check_associate(stack, listener):
     raise AssertionError(f"association control stream should be open, got {unexpected!r}")
 
 
-def start_client(stack, seconds=2):
-    client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-    client.bind((LOOPBACK, 0))
+def start_client(stack, seconds=2, *, listen=LOOPBACK):
+    family = socket.AF_INET6 if ":" in listen else socket.AF_INET
+    client = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+    client.bind((listen, 0))
     client.settimeout(seconds)
     return client
 
