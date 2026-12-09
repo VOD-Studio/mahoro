@@ -2,16 +2,18 @@
 """Compare Hysteria 1 daemon outbounds with the pinned Go client on loopback."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
+import selectors
 import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -75,16 +77,75 @@ def tcp_echo(stream, payload):
     assert read(stream, len(payload)) == payload
 
 
-def udp_echo(port, address, payloads):
+@contextmanager
+def hop_relay(address, port, count):
+    """Expose several ports and preserve the client's changing path to the real Go listener."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    done = threading.Event()
+    lock = threading.Lock()
+    sources, destinations, errors = set(), set(), []
+    relayed = {}
+    with ExitStack() as sockets, selectors.DefaultSelector() as selector:
+        ports = []
+        for _ in range(count):
+            listener = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+            listener.bind((address, 0))
+            selector.register(listener, selectors.EVENT_READ)
+            ports.append(listener.getsockname()[1])
+
+        def forward():
+            try:
+                while not done.is_set():
+                    for event, _ in selector.select(0.05):
+                        current = event.fileobj
+                        if event.data is not None:
+                            listener, client = event.data
+                            listener.sendto(current.recv(65535), client)
+                            with lock:
+                                sources.add(client[1])
+                                destinations.add(listener.getsockname()[1])
+                            continue
+                        packet, client = current.recvfrom(65535)
+                        route = (current, client)
+                        upstream = relayed.get(route)
+                        if upstream is None:
+                            upstream = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                            upstream.connect((address, port))
+                            selector.register(upstream, selectors.EVENT_READ, route)
+                            relayed[route] = upstream
+                        upstream.send(packet)
+            except OSError as error:
+                errors.append(error)
+
+        def paths():
+            with lock:
+                return len(sources), len(destinations)
+
+        worker = threading.Thread(target=forward, daemon=True)
+        worker.start()
+        try:
+            yield ports, paths
+        finally:
+            done.set()
+            worker.join(timeout=1)
+            assert not worker.is_alive()
+            assert not errors, errors
+
+
+@contextmanager
+def udp_client():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.bind((LOOPBACK, 0))
         client.settimeout(4)
-        header = b"\x00\x00\x00" + target(address, 5353)
-        for payload in payloads:
-            client.sendto(header + payload, (LOOPBACK, port))
-            reply, source = client.recvfrom(65535)
-            assert source == (LOOPBACK, port), source
-            assert reply == header + payload, (len(reply), len(payload))
+        yield client
+
+
+def udp_echo(client, port, address, payload):
+    header = b"\x00\x00\x00" + target(address, 5353)
+    client.sendto(header + payload, (LOOPBACK, port))
+    reply, source = client.recvfrom(65535)
+    assert source == (LOOPBACK, port), source
+    assert reply == header + payload, (len(reply), len(payload))
 
 
 def make_client_certificate(directory):
@@ -100,7 +161,8 @@ def make_client_certificate(directory):
     return cert.read_text(), key.read_text()
 
 
-def exercise(binary, original, peer_binary, address, mode, security, *, routed=False, reconnect=False):
+def exercise(binary, original, peer_binary, address, mode, security, *,
+             routed=False, reconnect=False, hop_ports=0):
     ctl, mixed = free_ports(2)
     credentials = {"auth": "aAD/", "auth-str": "overridden"}
     extra, tls, files = {}, {}, {}
@@ -129,7 +191,7 @@ def exercise(binary, original, peer_binary, address, mode, security, *, routed=F
         fallback = Path(directory, "fallback.log")
         fast_open = mode.startswith("wechat")
         expected_ok = security not in ("wrong-pin", "wrong-auth")
-        with peer(peer_binary, address, mode, extra) as (port, cert, events):
+        with peer(peer_binary, address, mode, extra) as (port, cert, events), ExitStack() as relays:
             if security in ("pin", "wrong-pin"):
                 tls["fingerprint"] = hashlib.sha256(cert).hexdigest() if security == "pin" else "00" * 32
             if security == "wrong-auth":
@@ -156,6 +218,10 @@ def exercise(binary, original, peer_binary, address, mode, security, *, routed=F
                 outbound.update({"protocol": "udp", "obfs-protocol": "wechat-video"})
             if mode.endswith("xplus"):
                 outbound["obfs"] = "fixture-obfs"
+            if hop_ports:
+                ports, paths = relays.enter_context(hop_relay(address, port, hop_ports))
+                outbound.update({"ports": ",".join(map(str, ports)), "hop-interval": 1})
+                del outbound["port"]
             config["proxies"] = [outbound]
             if routed:
                 hop_ctl, hop_mixed = free_ports(2)
@@ -163,7 +229,10 @@ def exercise(binary, original, peer_binary, address, mode, security, *, routed=F
                     {"type": "socks5", "name": "Hop", "server": LOOPBACK, "port": hop_mixed, "udp": True}
                 )
                 outbound["dialer-proxy"] = "Hop"
-                hop = daemon(original, json.dumps({"mixed-port": hop_mixed, "mode": "direct"}), hop_ctl, hop_mixed)
+                hop = daemon(
+                    original, json.dumps({"mixed-port": hop_mixed, "mode": "direct", "ipv6": True}),
+                    hop_ctl, hop_mixed, env={"SKIP_SYSTEM_IPV6_CHECK": "true"},
+                )
             else:
                 hop = nullcontext()
             with hop, daemon(
@@ -173,10 +242,24 @@ def exercise(binary, original, peer_binary, address, mode, security, *, routed=F
                 status, _, info = request(ctl, "GET", "/proxies/Hy")
                 assert (status, info["type"], info["udp"], info["tfo"]) == (200, "Hysteria", True, fast_open), info
                 if expected_ok:
-                    with tcp(mixed, "echo.example") as first, tcp(mixed, "echo.example") as second:
+                    with (
+                        tcp(mixed, "echo.example") as first, tcp(mixed, "echo.example") as second,
+                        udp_client() as datagrams,
+                    ):
                         tcp_echo(first, bytes(range(256)) * 512)
                         tcp_echo(second, b"same QUIC connection")
-                    udp_echo(mixed, address, [b"short UDP", bytes(range(256)) * 48])
+                        udp_echo(datagrams, mixed, address, b"short UDP")
+                        if hop_ports:
+                            deadline = time.monotonic() + 12
+                            while True:
+                                tcp_echo(first, b"same TCP stream after UDP hop" * 128)
+                                udp_echo(datagrams, mixed, address, b"same UDP association after hop")
+                                sources, destinations = paths()
+                                if sources >= 3 and destinations >= min(2, hop_ports):
+                                    break
+                                assert time.monotonic() < deadline, (sources, destinations)
+                                time.sleep(0.2)
+                        udp_echo(datagrams, mixed, address, bytes(range(256)) * 48)
                     if reconnect:
                         with tcp(mixed, "reconnect.example") as closing:
                             assert read(closing, len(b"reconnect")) == b"reconnect"
@@ -194,16 +277,24 @@ def exercise(binary, original, peer_binary, address, mode, security, *, routed=F
                        for event in events), events
         else:
             assert not events, events
-        print(f"{Path(binary).name} {address} {mode} {security} routed={routed}: passed")
+        print(f"{Path(binary).name} {address} {mode} {security} routed={routed} hop_ports={hop_ports}: passed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peer", required=True)
     parser.add_argument("--original", required=True)
+    parser.add_argument("--port-hopping", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
     for binary in [args.original, *args.binaries]:
+        if args.port_hopping:
+            exercise(binary, args.original, args.peer, LOOPBACK, "plain", "trusted", hop_ports=1)
+            exercise(binary, args.original, args.peer, LOOPBACK, "plain", "trusted", hop_ports=3)
+            exercise(binary, args.original, args.peer, "::1", "udp-xplus", "skip", hop_ports=3)
+            exercise(binary, args.original, args.peer, LOOPBACK, "udp-xplus", "trusted",
+                     routed=True, hop_ports=3)
+            continue
         exercise(binary, args.original, args.peer, LOOPBACK, "plain", "trusted", reconnect=True)
         exercise(binary, args.original, args.peer, "::1", "udp-xplus", "skip")
         exercise(binary, args.original, args.peer, LOOPBACK, "wechat", "pin")

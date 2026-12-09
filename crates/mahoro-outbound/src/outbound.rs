@@ -3478,7 +3478,7 @@ fn parse_base_proxy(
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
-    let port = if matches!(proxy_type.as_str(), "anytls" | "ssr") {
+    let port = if matches!(proxy_type.as_str(), "anytls" | "ssr" | "hysteria") {
         decoder
             .get_i64_opt("port")
             .ok()
@@ -3487,6 +3487,10 @@ fn parse_base_proxy(
     } else {
         get_u16(map, "port")
     }
+    .or_else(|| {
+        (proxy_type == "hysteria" && matches!(decoder.get("port"), None | Some(DynValue::Null)))
+            .then_some(0)
+    })
     .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
 

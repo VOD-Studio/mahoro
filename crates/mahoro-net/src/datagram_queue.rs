@@ -31,38 +31,53 @@ pub struct DatagramQueue {
 
 impl DatagramQueue {
     pub fn new(socket: Box<dyn ConnectedDatagram>) -> Self {
-        let peer = socket.peer();
-        let (outgoing, mut packets) = mpsc::channel::<Vec<u8>>(QUEUE_CAPACITY);
-        let (responses, incoming) = mpsc::channel(QUEUE_CAPACITY);
+        Self::with_driver(
+            socket.peer(),
+            QUEUE_CAPACITY,
+            |mut packets, responses| async move {
+                let writer = async {
+                    while let Some(packet) = packets.recv().await {
+                        socket.send(&packet).await?;
+                    }
+                    Ok::<_, io::Error>(())
+                };
+                let reader = async {
+                    let mut buffer = vec![0; usize::from(u16::MAX)];
+                    loop {
+                        let size = socket.recv(&mut buffer).await?;
+                        if size == 0 {
+                            continue;
+                        }
+                        let packet = buffer.get(..size).ok_or(io::ErrorKind::InvalidData)?;
+                        if responses.send(Ok(packet.to_vec())).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                };
+                let result = tokio::select! {
+                    result = writer => result,
+                    result = reader => result,
+                };
+                if let Err(error) = result {
+                    let _ = responses.send(Err(error)).await;
+                }
+            },
+        )
+    }
+
+    /// Drives a packet socket whose routing and read tasks have their own lifecycle.
+    pub fn with_driver<Fut>(
+        peer: SocketAddr,
+        receive_capacity: usize,
+        drive: impl FnOnce(mpsc::Receiver<Vec<u8>>, mpsc::Sender<io::Result<Vec<u8>>>) -> Fut,
+    ) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (outgoing, packets) = mpsc::channel(QUEUE_CAPACITY);
+        let (responses, incoming) = mpsc::channel(receive_capacity);
         let mut driver = JoinSet::new();
-        driver.spawn(async move {
-            let writer = async {
-                while let Some(packet) = packets.recv().await {
-                    socket.send(&packet).await?;
-                }
-                Ok::<_, io::Error>(())
-            };
-            let reader = async {
-                let mut buffer = vec![0; usize::from(u16::MAX)];
-                loop {
-                    let size = socket.recv(&mut buffer).await?;
-                    if size == 0 {
-                        continue;
-                    }
-                    let packet = buffer.get(..size).ok_or(io::ErrorKind::InvalidData)?;
-                    if responses.send(Ok(packet.to_vec())).await.is_err() {
-                        return Ok(());
-                    }
-                }
-            };
-            let result = tokio::select! {
-                result = writer => result,
-                result = reader => result,
-            };
-            if let Err(error) = result {
-                let _ = responses.send(Err(error)).await;
-            }
-        });
+        driver.spawn(drive(packets, responses));
         Self {
             peer,
             outgoing,
@@ -91,14 +106,20 @@ impl DatagramQueue {
     }
 
     pub fn poll_recv(&self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
-        let mut incoming = self.incoming.lock().expect("routed UDP reader lock");
         loop {
-            let packet = ready!(incoming.poll_recv(cx)).ok_or(io::ErrorKind::BrokenPipe)??;
+            let packet = ready!(self.poll_recv_packet(cx))?;
             if let Some(out) = buffer.get_mut(..packet.len()) {
                 out.copy_from_slice(&packet);
                 return Poll::Ready(Ok(packet.len()));
             }
         }
+    }
+
+    /// Receives a complete datagram so the caller can decode its framing in place.
+    pub fn poll_recv_packet(&self, cx: &mut Context<'_>) -> Poll<io::Result<Vec<u8>>> {
+        let mut incoming = self.incoming.lock().expect("routed UDP reader lock");
+        let packet = ready!(incoming.poll_recv(cx)).ok_or(io::ErrorKind::BrokenPipe)??;
+        Poll::Ready(Ok(packet))
     }
 }
 

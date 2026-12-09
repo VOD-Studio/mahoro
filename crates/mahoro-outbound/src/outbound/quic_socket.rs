@@ -13,10 +13,24 @@ use tokio_util::sync::PollSender;
 
 use crate::adapter::DatagramSocket;
 
-struct ConnectedProxy {
+pub(super) struct ConnectedProxy {
     socket: Box<dyn DatagramSocket>,
     peer: SocketAddr,
-    codec: Option<Arc<PacketCodec>>,
+    restrict_peer: bool,
+}
+
+impl ConnectedProxy {
+    pub(super) fn new(
+        socket: Box<dyn DatagramSocket>,
+        peer: SocketAddr,
+        restrict_peer: bool,
+    ) -> Self {
+        Self {
+            socket,
+            peer,
+            restrict_peer,
+        }
+    }
 }
 
 impl ConnectedDatagram for ConnectedProxy {
@@ -37,18 +51,10 @@ impl ConnectedDatagram for ConnectedProxy {
         Box::pin(async move {
             loop {
                 let (size, peer) = self.socket.recv_from(packet).await?;
-                if peer.ip().to_canonical() == self.peer.ip().to_canonical()
-                    && peer.port() == self.peer.port()
+                if !self.restrict_peer
+                    || (peer.ip().to_canonical() == self.peer.ip().to_canonical()
+                        && peer.port() == self.peer.port())
                 {
-                    if let Some(codec) = &self.codec {
-                        let wire = packet.get_mut(..size).ok_or(io::ErrorKind::InvalidData)?;
-                        let Some(payload) = codec.decode(wire) else {
-                            continue;
-                        };
-                        let len = payload.len();
-                        packet.copy_within(size - len..size, 0);
-                        return Ok(len);
-                    }
                     return Ok(size);
                 }
             }
@@ -80,14 +86,16 @@ impl RoutedSocket {
         peer: SocketAddr,
         codec: Option<PacketCodec>,
     ) -> Self {
-        let codec = codec.map(Arc::new);
-        Self {
-            queue: DatagramQueue::new(Box::new(ConnectedProxy {
-                socket,
-                peer,
-                codec: codec.clone(),
-            })),
+        Self::from_queue(
+            DatagramQueue::new(Box::new(ConnectedProxy::new(socket, peer, true))),
             codec,
+        )
+    }
+
+    pub(super) fn from_queue(queue: DatagramQueue, codec: Option<PacketCodec>) -> Self {
+        Self {
+            queue,
+            codec: codec.map(Arc::new),
         }
     }
 }
@@ -107,8 +115,29 @@ impl AsyncUdpSocket for RoutedSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let len = ready!(self.queue.poll_recv(cx, &mut bufs[0]))?;
-        let metadata = &mut meta[0];
+        let (Some(buffer), Some(metadata)) = (bufs.first_mut(), meta.first_mut()) else {
+            return Poll::Ready(Ok(0));
+        };
+        let len = if let Some(codec) = &self.codec {
+            let mut received = None;
+            for _ in 0..32 {
+                let mut packet = ready!(self.queue.poll_recv_packet(cx))?;
+                if let Some(payload) = codec.decode(&mut packet)
+                    && let Some(out) = buffer.get_mut(..payload.len())
+                {
+                    out.copy_from_slice(payload);
+                    received = Some(payload.len());
+                    break;
+                }
+            }
+            let Some(len) = received else {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            };
+            len
+        } else {
+            ready!(self.queue.poll_recv(cx, buffer))?
+        };
         *metadata = RecvMeta::default();
         metadata.addr = self.queue.peer();
         metadata.len = len;

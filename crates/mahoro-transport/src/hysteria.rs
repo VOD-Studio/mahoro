@@ -2,6 +2,7 @@
 
 mod client;
 mod datagrams;
+pub mod hopping;
 pub mod obfs;
 pub mod udp;
 mod wechat;

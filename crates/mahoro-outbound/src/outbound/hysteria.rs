@@ -10,8 +10,9 @@ use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
 use mahoro_dns::resolver::DnsResolver;
-use mahoro_net::datagram_queue::wildcard_addr;
+use mahoro_net::datagram_queue::{ConnectedDatagram, DatagramIo, wildcard_addr};
 use mahoro_tls::client::{EchSource, TlsClientOptions};
+use mahoro_transport::hysteria::hopping::{self, Ports};
 use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketCodec};
 use mahoro_transport::hysteria::{Association, PATH_MTU_DISCOVERY_AVAILABLE, Session};
 use mahoro_transport::shadowquic::configure_receive_windows;
@@ -24,7 +25,7 @@ use quinn_jls::{
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use super::quic_socket::RoutedSocket;
+use super::quic_socket::{ConnectedProxy, RoutedSocket};
 use super::{ClientKeyFiles, ech};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
@@ -43,6 +44,7 @@ pub(super) struct Hysteria {
     server: String,
     port: u16,
     protocol: Protocol,
+    hopping: Option<(Ports, Duration)>,
     tls: TlsClientOptions,
     client_files: Option<ClientKeyFiles>,
     transport: TransportConfig,
@@ -68,7 +70,7 @@ impl Hysteria {
     pub(super) fn from_config(
         name: String,
         server: String,
-        port: u16,
+        mut port: u16,
         fields: &StructureDecoder<'_>,
         home: &Path,
     ) -> Result<Self, String> {
@@ -105,11 +107,20 @@ impl Hysteria {
             "wechat-video" => Protocol::WeChat,
             other => return Err(format!("unsupported Hysteria transport protocol: {other}")),
         };
-        if matches!(protocol, Protocol::Udp)
-            && text("ports")?.is_some_and(|ports| !ports.is_empty())
+        let hopping = if matches!(protocol, Protocol::Udp)
+            && let Some(list) = text("ports")?.filter(|ports| !ports.is_empty())
         {
-            return Err("Hysteria UDP port hopping is unsupported".to_owned());
-        }
+            let ports: Ports = list.parse().map_err(|error: io::Error| error.to_string())?;
+            port = ports.logical_port(port);
+            let seconds = match integer("hop-interval")? {
+                0 => 10,
+                seconds if (1..=i64::MAX / 1_000_000_000).contains(&seconds) => seconds as u64,
+                _ => return Err("invalid Hysteria hop interval".to_owned()),
+            };
+            Some((ports, Duration::from_secs(seconds)))
+        } else {
+            None
+        };
         let mut tls = TlsClientOptions {
             server_name: text("sni")?.filter(|value| !value.is_empty()),
             certificate_name: text("name-cert-verify")?.filter(|value| !value.is_empty()),
@@ -180,6 +191,7 @@ impl Hysteria {
             server,
             port,
             protocol,
+            hopping,
             tls,
             client_files,
             transport,
@@ -261,7 +273,35 @@ impl Hysteria {
             let endpoint_config = EndpointConfig::default();
             let runtime = Arc::new(TokioRuntime);
             let codec = self.codec();
-            let endpoint = if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
+            let endpoint = if let Some((ports, interval)) = &self.hopping {
+                let route = PooledDialContext::new(context);
+                let dial_options = options.clone();
+                let queue = hopping::open(peer, ports.clone(), *interval, move |target| {
+                    let ctx = route.context();
+                    let opts = dial_options.clone();
+                    async move {
+                        timeout(opts.connect_timeout, async {
+                            let path: Box<dyn ConnectedDatagram> =
+                                if let Some(socket) = ctx.dial_datagram_via_proxy(target).await? {
+                                    Box::new(ConnectedProxy::new(socket, target, false))
+                                } else {
+                                    let socket =
+                                        ctx.dialer.bind_udp(wildcard_addr(target), Some(&opts))?;
+                                    Box::new(DirectPath { socket, target })
+                                };
+                            Ok(path)
+                        })
+                        .await?
+                    }
+                })
+                .await?;
+                Endpoint::new_with_abstract_socket(
+                    endpoint_config,
+                    None,
+                    Box::new(RoutedSocket::from_queue(queue, codec)),
+                    runtime,
+                )?
+            } else if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
                 Endpoint::new_with_abstract_socket(
                     endpoint_config,
                     None,
@@ -324,6 +364,30 @@ impl Hysteria {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+struct DirectPath {
+    socket: tokio::net::UdpSocket,
+    target: SocketAddr,
+}
+
+impl ConnectedDatagram for DirectPath {
+    fn peer(&self) -> SocketAddr {
+        self.target
+    }
+
+    fn send<'a>(&'a self, packet: &'a [u8]) -> DatagramIo<'a, ()> {
+        Box::pin(async move {
+            if self.socket.send_to(packet, self.target).await? != packet.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn recv<'a>(&'a self, packet: &'a mut [u8]) -> DatagramIo<'a, usize> {
+        Box::pin(async move { self.socket.recv_from(packet).await.map(|(size, _)| size) })
     }
 }
 
