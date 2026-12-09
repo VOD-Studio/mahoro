@@ -1410,7 +1410,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "shadowsocks" | "snell" | "vless"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "shadowsocks" | "snell" | "vless" | "vmess"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
@@ -1436,6 +1436,16 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         )
     }) {
         return Err("requested VLESS inbound transport is unavailable".to_owned());
+    }
+    if config.named_proxy.iter().any(|proxy| {
+        matches!(
+            proxy.protocol,
+            NamedProxyProtocol::Vmess {
+                extra_transport: true
+            }
+        )
+    }) {
+        return Err("requested VMess inbound transport is unavailable".to_owned());
     }
     if config.named_proxy.iter().any(|proxy| {
         matches!(

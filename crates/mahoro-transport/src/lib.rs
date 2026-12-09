@@ -6,6 +6,7 @@ pub mod http1stream;
 mod http_path;
 pub mod packet_stream;
 pub mod packetaddr;
+mod replay;
 pub mod response_prefix;
 pub mod restls;
 pub mod shadow_tls;

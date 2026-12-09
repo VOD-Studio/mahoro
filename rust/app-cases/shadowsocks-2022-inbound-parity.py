@@ -72,6 +72,8 @@ def verify(binary, original, endpoint):
     listeners = []
     base = {"type": "shadowsocks", "listen": LOOPBACK, "udp": False}
     for index, ((method, password), port) in enumerate(zip(choices, ports, strict=True)):
+        if method == "none":
+            password = "fixture"
         key, _, user = password.partition(":")
         name = f"ss-{index}"
         listener = base | {"name": name, "port": port, "cipher": method, "password": key, "proxy": "Forced"}

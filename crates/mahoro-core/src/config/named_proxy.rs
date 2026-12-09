@@ -26,7 +26,7 @@ pub struct NamedProxyConfig {
     /// The route for WebSocket and HTTPUpgrade.
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
-    pub vless_users: Vec<([u8; 16], String)>,
+    pub uuid_users: Vec<([u8; 16], String)>,
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
@@ -298,6 +298,9 @@ pub enum NamedProxyProtocol {
         allow_insecure: bool,
         extra_transport: bool,
     },
+    Vmess {
+        extra_transport: bool,
+    },
     Shadowsocks {
         udp: bool,
         extra_transport: bool,
@@ -316,10 +319,12 @@ impl NamedProxyConfig {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
         let trojan = kind == "trojan";
         let is_vless = kind == "vless";
+        let is_vmess = kind == "vmess";
         let is_shadowsocks = kind == "shadowsocks";
         let is_snell = kind == "snell";
         if !trojan
             && !is_vless
+            && !is_vmess
             && !is_shadowsocks
             && !is_snell
             && !matches!(fields.get("reality-config"), None | Some(DynValue::Null))
@@ -334,7 +339,7 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let users = if is_shadowsocks || is_snell || is_vless {
+        let users = if is_shadowsocks || is_snell || is_vless || is_vmess {
             None
         } else {
             collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
@@ -342,7 +347,7 @@ impl NamedProxyConfig {
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
-        let mut vless_users = Vec::new();
+        let mut uuid_users = Vec::new();
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
         let mut jls = None;
@@ -391,7 +396,7 @@ impl NamedProxyConfig {
             let mut vision = false;
             for [username, uuid, flow] in entries.unwrap_or_default() {
                 vision |= flow == mahoro_transport::vless::FLOW_VISION;
-                vless_users.push((*map_uuid(&uuid).as_bytes(), username));
+                uuid_users.push((*map_uuid(&uuid).as_bytes(), username));
             }
             websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
             grpc_service_name = collect_error(
@@ -418,6 +423,53 @@ impl NamedProxyConfig {
                 extra_transport: vision
                     || !matches!(decryption.as_str(), "" | "none")
                     || xhttp
+                    || tls_proxy_needs_extra_transport(
+                        &fields,
+                        shadow_tls.is_some(),
+                        jls.is_some(),
+                        restls.is_some(),
+                    ),
+            }
+        } else if is_vmess {
+            let entries = collect_error(
+                &mut errors,
+                decode_user_fields(fields.get("users"), ["username", "uuid"], &["uuid"]),
+            );
+            uuid_users = entries
+                .unwrap_or_default()
+                .into_iter()
+                .map(|[username, uuid]| (*map_uuid(&uuid).as_bytes(), username))
+                .collect();
+            let mut legacy = false;
+            if let Some(DynValue::Seq(users)) = fields.get("users") {
+                for entry in users {
+                    if let DynValue::Map(entry) = entry {
+                        let user = StructureDecoder::new_proxy_or_inbound(entry);
+                        legacy |= collect_error(&mut errors, decode_int(&user, "alterId")) > 0;
+                    }
+                }
+            }
+            websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
+            grpc_service_name = collect_error(
+                &mut errors,
+                decode_text(&fields, "grpc-service-name", "grpc-service-name"),
+            );
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
+            jls = parse_jls(fields.get("jls-config"));
+            restls = parse_restls(fields.get("res-tls"));
+            let extra_options = ["tlsmirror-config", "mekya-config", "mkcp-config"]
+                .into_iter()
+                .any(|key| match fields.get(key) {
+                    None | Some(DynValue::Null) => false,
+                    Some(DynValue::Map(map)) => !map.is_empty(),
+                    Some(_) => true,
+                });
+            NamedProxyProtocol::Vmess {
+                extra_transport: legacy
+                    || !websocket_path.is_empty()
+                    || !grpc_service_name.is_empty()
+                    || extra_options
                     || tls_proxy_needs_extra_transport(
                         &fields,
                         shadow_tls.is_some(),
@@ -493,7 +545,7 @@ impl NamedProxyConfig {
                 ..RawTls::default()
             }
         };
-        let required: &[&str] = if trojan || is_vless {
+        let required: &[&str] = if trojan || is_vless || is_vmess {
             &["name", "users"]
         } else if is_shadowsocks {
             &["cipher", "name"]
@@ -527,7 +579,7 @@ impl NamedProxyConfig {
             grpc_service_name,
             websocket_path,
             trojan_ss,
-            vless_users,
+            uuid_users,
             mux,
             shadow_tls,
             jls,

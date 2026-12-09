@@ -15,6 +15,7 @@ pub mod trojan;
 pub mod tunnel;
 pub mod udp;
 pub mod vless;
+pub mod vmess;
 mod web_upgrade;
 pub use web_upgrade::ProxyHttpOptions;
 

@@ -22,6 +22,7 @@ use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
 use mahoro_inbound::vless::VlessService;
+use mahoro_inbound::vmess::VmessService;
 use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -142,6 +143,7 @@ enum Authentication {
     Local(Arc<AuthStore>),
     Trojan(Arc<TrojanUsers>),
     Vless(Arc<VlessService>),
+    Vmess(Arc<VmessService>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
 }
@@ -162,7 +164,12 @@ impl Authentication {
             Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
             Ok(Self::Vless(Arc::new(VlessService::new(
-                &config.vless_users,
+                &config.uuid_users,
+                config.mux,
+            ))))
+        } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
+            Ok(Self::Vmess(Arc::new(VmessService::new(
+                &config.uuid_users,
                 config.mux,
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
@@ -595,6 +602,9 @@ where
             }
             return service.handle_tcp(stream, connection, route, tunnel).await;
         }
+        Authentication::Vmess(service) => {
+            return service.handle_tcp(stream, connection, route, tunnel).await;
+        }
         Authentication::Local(users) => Some(users.as_ref()),
         Authentication::Global => {
             let ip = peer.ip().to_canonical();
@@ -616,6 +626,7 @@ where
         }
         NamedProxyProtocol::Trojan { .. }
         | NamedProxyProtocol::Vless { .. }
+        | NamedProxyProtocol::Vmess { .. }
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. } => {
             unreachable!()

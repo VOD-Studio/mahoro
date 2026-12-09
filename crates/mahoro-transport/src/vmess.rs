@@ -2,6 +2,8 @@
 //!
 //! Ported from `reference/mihomo/transport/vmess/{header.go,aead.go,conn.go,user.go}`.
 
+mod server;
+
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
@@ -27,6 +29,8 @@ use uuid::Uuid;
 
 use crate::socks5::SocksAddr;
 use crate::{packetaddr, shadowsocks::md5_rfc1321};
+
+pub use server::VmessAeadServer;
 
 const VMESS_UUID_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
@@ -198,17 +202,25 @@ pub fn create_auth_id(cmd_key: &[u8; 16], unix_secs: i64) -> [u8; 16] {
 /// Verifies and decodes an AuthID block, returning the UNIX timestamp if its CRC32 matches.
 #[must_use]
 pub fn verify_auth_id(cmd_key: &[u8; 16], auth_id: &[u8; 16]) -> Option<i64> {
+    let block = decrypt_auth_id(&auth_id_cipher(cmd_key), auth_id)?;
+    Some(i64::from_be_bytes(block[..8].try_into().expect("8 bytes")))
+}
+
+fn auth_id_cipher(cmd_key: &[u8; 16]) -> Aes128 {
     let enc_key: [u8; 16] = vmess_kdf(cmd_key, &[KDF_SALT_AUTH_ID_KEY])[..16]
         .try_into()
         .expect("16 bytes");
-    let cipher = Aes128::new(&enc_key.into());
+    Aes128::new(&enc_key.into())
+}
+
+fn decrypt_auth_id(cipher: &Aes128, auth_id: &[u8; 16]) -> Option<[u8; 16]> {
     let mut block = *auth_id;
     cipher.decrypt_block((&mut block).into());
     let expected_crc = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
     if crc32_ieee(&block[0..12]) != expected_crc {
         return None;
     }
-    Some(i64::from_be_bytes(block[0..8].try_into().expect("8 bytes")))
+    Some(block)
 }
 
 /// Seals a plaintext VMess request header into the AEAD wire format
@@ -264,36 +276,41 @@ pub fn seal_aead_request_header(cmd_key: &[u8; 16], header: &[u8], unix_secs: i6
 
 /// Opens a sealed VMess AEAD request header, returning `(plaintext_header, bytes_consumed)`.
 pub fn open_aead_request_header(cmd_key: &[u8; 16], data: &[u8]) -> io::Result<(Vec<u8>, usize)> {
-    if data.len() < 16 + 18 + 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "VMess AEAD header too short",
-        ));
-    }
-    let auth_id: [u8; 16] = data[0..16].try_into().expect("16 bytes");
-    if verify_auth_id(cmd_key, &auth_id).is_none() {
+    let prefix = data.first_chunk::<42>().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "VMess AEAD header too short")
+    })?;
+    if verify_auth_id(cmd_key, prefix.first_chunk().expect("16 bytes")).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "invalid VMess AuthID",
         ));
     }
-    let enc_len = &data[16..34];
-    let conn_nonce = &data[34..42];
+    let total = 42 + aead_request_length(cmd_key, prefix)? + TAG_SIZE;
+    let payload = data.get(42..total).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated VMess AEAD header payload",
+        )
+    })?;
+    Ok((open_aead_request_payload(cmd_key, prefix, payload)?, total))
+}
 
-    let len_key: [u8; 16] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_LEN_KEY, &auth_id, conn_nonce])
+fn aead_request_length(cmd_key: &[u8; 16], prefix: &[u8; 42]) -> io::Result<usize> {
+    let auth_id = &prefix[..16];
+    let conn_nonce = &prefix[34..];
+    let len_key: [u8; 16] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_LEN_KEY, auth_id, conn_nonce])
         [..16]
         .try_into()
         .expect("16 bytes");
-    let len_iv: [u8; 12] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_LEN_IV, &auth_id, conn_nonce])
-        [..12]
+    let len_iv: [u8; 12] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_LEN_IV, auth_id, conn_nonce])[..12]
         .try_into()
         .expect("12 bytes");
     let len_plain = Aes128Gcm::new(&len_key.into())
         .decrypt(
             &len_iv.into(),
             Payload {
-                msg: enc_len,
-                aad: &auth_id,
+                msg: &prefix[16..34],
+                aad: auth_id,
             },
         )
         .map_err(|_| {
@@ -302,38 +319,44 @@ pub fn open_aead_request_header(cmd_key: &[u8; 16], data: &[u8]) -> io::Result<(
                 "VMess header len decrypt failed",
             )
         })?;
-    let hdr_len = usize::from(u16::from_be_bytes([len_plain[0], len_plain[1]]));
-    let total = 42 + hdr_len + TAG_SIZE;
-    if data.len() < total {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated VMess AEAD header payload",
-        ));
-    }
+    Ok(usize::from(u16::from_be_bytes([
+        len_plain[0],
+        len_plain[1],
+    ])))
+}
 
-    let hdr_key: [u8; 16] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_KEY, &auth_id, conn_nonce])[..16]
+fn open_aead_request_payload(
+    cmd_key: &[u8; 16],
+    prefix: &[u8; 42],
+    payload: &[u8],
+) -> io::Result<Vec<u8>> {
+    let auth_id = &prefix[..16];
+    let conn_nonce = &prefix[34..];
+    let hdr_key: [u8; 16] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_KEY, auth_id, conn_nonce])[..16]
         .try_into()
         .expect("16 bytes");
-    let hdr_iv: [u8; 12] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_IV, &auth_id, conn_nonce])[..12]
+    let hdr_iv: [u8; 12] = vmess_kdf(cmd_key, &[KDF_SALT_HEADER_IV, auth_id, conn_nonce])[..12]
         .try_into()
         .expect("12 bytes");
-    let plain = Aes128Gcm::new(&hdr_key.into())
+    Aes128Gcm::new(&hdr_key.into())
         .decrypt(
             &hdr_iv.into(),
             Payload {
-                msg: &data[42..total],
-                aad: &auth_id,
+                msg: payload,
+                aad: auth_id,
             },
         )
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess header decrypt failed"))?;
-
-    Ok((plain, total))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess header decrypt failed"))
 }
 
 /// Seals the 4-byte VMess AEAD server response header (`[resp_v, opt, cmd, cmd_len]`).
 #[must_use]
 pub fn seal_aead_response_header(resp_key: &[u8; 16], resp_iv: &[u8; 16], resp_v: u8) -> Vec<u8> {
-    let body = [resp_v, 0u8, 0u8, 0u8];
+    seal_aead_response(resp_key, resp_iv, resp_v, 0)
+}
+
+fn seal_aead_response(resp_key: &[u8; 16], resp_iv: &[u8; 16], resp_v: u8, options: u8) -> Vec<u8> {
+    let body = [resp_v, options, 0, 0];
     let len_key: [u8; 16] = vmess_kdf(resp_key, &[KDF_SALT_RESP_LEN_KEY])[..16]
         .try_into()
         .expect("16 bytes");
@@ -377,13 +400,22 @@ pub fn parse_request_header_body(body: &[u8]) -> io::Result<VmessRequestHeader> 
     let short_header =
         || io::Error::new(io::ErrorKind::UnexpectedEof, "VMess header body too short");
     let (body, checksum) = body.split_last_chunk::<4>().ok_or_else(short_header)?;
-    let (fixed, tail) = body.split_first_chunk::<38>().ok_or_else(short_header)?;
+    if body.len() < 38 {
+        return Err(short_header());
+    }
     if fnv1a_32(body) != u32::from_be_bytes(*checksum) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "VMess header FNV-1a checksum mismatch",
         ));
     }
+    decode_request_fields(body)
+}
+
+fn decode_request_fields(body: &[u8]) -> io::Result<VmessRequestHeader> {
+    let short_header =
+        || io::Error::new(io::ErrorKind::UnexpectedEof, "VMess header body too short");
+    let (fixed, tail) = body.split_first_chunk::<38>().ok_or_else(short_header)?;
     if fixed[0] != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -861,7 +893,7 @@ impl<IO> VmessStream<IO> {
         } = *request;
         let resp_key = response_secret(&data_key, false);
         let resp_iv = response_secret(&data_iv, false);
-        let sealed_resp = seal_aead_response_header(&resp_key, &resp_iv, resp_v);
+        let sealed_resp = seal_aead_response(&resp_key, &resp_iv, resp_v, options);
 
         let mut stream = Self {
             io,
@@ -1225,16 +1257,28 @@ pub enum VmessDatagramMode {
 
 /// A VMess UDP association retaining each decrypted chunk as a separate datagram.
 pub struct VmessDatagrams<IO> {
-    mode: VmessDatagramMode,
+    fixed_target: Option<SocksAddr>,
     reader: Mutex<(ReadHalf<IO>, VmessReader)>,
     writer: Mutex<(WriteHalf<IO>, VmessWriter)>,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
     pub fn new(stream: VmessStream<IO>, mode: VmessDatagramMode) -> Self {
+        let target = match mode {
+            VmessDatagramMode::Fixed(target) => Some(SocksAddr::from_socket_addr(target)),
+            VmessDatagramMode::PacketAddr => None,
+        };
+        Self::with_target(stream, target)
+    }
+
+    pub fn fixed(stream: VmessStream<IO>, target: SocksAddr) -> Self {
+        Self::with_target(stream, Some(target))
+    }
+
+    fn with_target(stream: VmessStream<IO>, fixed_target: Option<SocksAddr>) -> Self {
         let (read, write) = tokio::io::split(stream.io);
         Self {
-            mode,
+            fixed_target,
             reader: Mutex::new((read, stream.reader)),
             writer: Mutex::new((write, stream.writer)),
         }
@@ -1242,13 +1286,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
 
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
         let mut packet = Vec::new();
-        let data = match self.mode {
-            VmessDatagramMode::Fixed(_) => payload,
-            VmessDatagramMode::PacketAddr => {
-                packetaddr::encode_address(target, &mut packet)?;
-                packet.extend_from_slice(payload);
-                &packet
-            }
+        let data = if self.fixed_target.is_some() {
+            payload
+        } else {
+            packetaddr::encode_address(target, &mut packet)?;
+            packet.extend_from_slice(payload);
+            &packet
         };
         let mut writer = self.writer.lock().await;
         let (io, cipher) = &mut *writer;
@@ -1264,17 +1307,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
     }
 
     pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut reader = self.reader.lock().await;
-        let (io, cipher) = &mut *reader;
-        let chunk = poll_fn(|cx| cipher.poll_chunk(io, cx))
-            .await?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "VMess packet stream closed")
-            })?;
-        let (source, payload) = match self.mode {
-            VmessDatagramMode::Fixed(source) => (source, chunk.as_slice()),
-            VmessDatagramMode::PacketAddr => packetaddr::decode_packet(&chunk)?,
-        };
+        let (source, payload) = self.recv_packet().await?;
+        let source = source.to_socket_addr().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "VMess UDP source is not an IP address",
+            )
+        })?;
         let size = payload.len();
         output
             .get_mut(..size)
@@ -1284,8 +1323,30 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
                     "VMess datagram buffer too small",
                 )
             })?
-            .copy_from_slice(payload);
+            .copy_from_slice(&payload);
         Ok((size, source))
+    }
+
+    /// Retains the configured domain for a fixed-destination UDP association.
+    pub async fn recv_packet(&self) -> io::Result<(SocksAddr, Vec<u8>)> {
+        let mut reader = self.reader.lock().await;
+        let (io, cipher) = &mut *reader;
+        let mut chunk = poll_fn(|cx| cipher.poll_chunk(io, cx))
+            .await?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "VMess packet stream closed")
+            })?;
+        match &self.fixed_target {
+            Some(source) => Ok((source.clone(), chunk)),
+            None => {
+                let (source, payload) = packetaddr::decode_packet(&chunk)?;
+                let payload_len = payload.len();
+                let header_len = chunk.len() - payload_len;
+                chunk.copy_within(header_len.., 0);
+                chunk.truncate(payload_len);
+                Ok((SocksAddr::from_socket_addr(source), chunk))
+            }
+        }
     }
 }
 

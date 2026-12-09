@@ -11,6 +11,8 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::replay::ReplayFilter;
+
 use super::{
     AeadInstance, AesHeaderCipher, MAX_NONCE_SIZE, ReadState, SS2022_IDENTITY_KEY,
     SS2022_TIMESTAMP_TOLERANCE, SocksAddr, Ss2022UdpServer, SsCipherKind, SsStream, TAG_SIZE,
@@ -29,31 +31,7 @@ pub struct Ss2022TcpServer {
     kind: SsCipherKind,
     key: Vec<u8>,
     users: HashMap<[u8; IDENTITY_LEN], (usize, Vec<u8>)>,
-    replay: Mutex<Replay>,
-}
-
-struct Replay {
-    seen: HashMap<Vec<u8>, Instant>,
-    last_clean: Instant,
-}
-
-impl Replay {
-    fn check(&mut self, salt: &[u8], now: Instant) -> bool {
-        if now.duration_since(self.last_clean) > REPLAY_TIMEOUT {
-            self.seen
-                .retain(|_, added| now.duration_since(*added) <= REPLAY_TIMEOUT);
-            self.last_clean = now;
-        }
-        if self
-            .seen
-            .get(salt)
-            .is_some_and(|added| now.duration_since(*added) <= REPLAY_TIMEOUT)
-        {
-            return false;
-        }
-        self.seen.insert(salt.to_vec(), now);
-        true
-    }
+    replay: Mutex<ReplayFilter>,
 }
 
 impl Ss2022TcpServer {
@@ -95,10 +73,7 @@ impl Ss2022TcpServer {
             kind,
             key,
             users,
-            replay: Mutex::new(Replay {
-                seen: HashMap::new(),
-                last_clean: Instant::now(),
-            }),
+            replay: Mutex::new(ReplayFilter::new(REPLAY_TIMEOUT)),
         })
     }
 
@@ -215,11 +190,8 @@ mod tests {
 
     #[test]
     fn rejected_duplicates_do_not_extend_the_salt_lifetime() {
+        let mut replay = ReplayFilter::new(REPLAY_TIMEOUT);
         let start = Instant::now();
-        let mut replay = Replay {
-            seen: HashMap::new(),
-            last_clean: start,
-        };
         let salt = [0x5a; 16];
         assert!(replay.check(&salt, start));
         assert!(!replay.check(&salt, start + REPLAY_TIMEOUT));
