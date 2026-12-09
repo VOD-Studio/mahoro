@@ -168,8 +168,8 @@ impl Authentication {
                 config.mux,
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
-            Ok(Self::Vmess(Arc::new(VmessService::new(
-                &config.uuid_users,
+            Ok(Self::Vmess(Arc::new(VmessService::with_alter_ids(
+                &config.vmess_users,
                 config.mux,
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {

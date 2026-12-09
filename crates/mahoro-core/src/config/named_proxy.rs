@@ -27,12 +27,20 @@ pub struct NamedProxyConfig {
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
     pub uuid_users: Vec<([u8; 16], String)>,
+    pub vmess_users: Vec<NamedVmessUser>,
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
     pub restls: Option<RestlsListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedVmessUser {
+    pub uuid: [u8; 16],
+    pub username: String,
+    pub alter_id: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -348,6 +356,7 @@ impl NamedProxyConfig {
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
         let mut uuid_users = Vec::new();
+        let mut vmess_users = Vec::new();
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
         let mut jls = None;
@@ -431,24 +440,7 @@ impl NamedProxyConfig {
                     ),
             }
         } else if is_vmess {
-            let entries = collect_error(
-                &mut errors,
-                decode_user_fields(fields.get("users"), ["username", "uuid"], &["uuid"]),
-            );
-            uuid_users = entries
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[username, uuid]| (*map_uuid(&uuid).as_bytes(), username))
-                .collect();
-            let mut legacy = false;
-            if let Some(DynValue::Seq(users)) = fields.get("users") {
-                for entry in users {
-                    if let DynValue::Map(entry) = entry {
-                        let user = StructureDecoder::new_proxy_or_inbound(entry);
-                        legacy |= collect_error(&mut errors, decode_int(&user, "alterId")) > 0;
-                    }
-                }
-            }
+            vmess_users = collect_error(&mut errors, decode_vmess_users(fields.get("users")));
             websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
             grpc_service_name = collect_error(
                 &mut errors,
@@ -466,8 +458,7 @@ impl NamedProxyConfig {
                     Some(_) => true,
                 });
             NamedProxyProtocol::Vmess {
-                extra_transport: legacy
-                    || !websocket_path.is_empty()
+                extra_transport: !websocket_path.is_empty()
                     || !grpc_service_name.is_empty()
                     || extra_options
                     || tls_proxy_needs_extra_transport(
@@ -580,6 +571,7 @@ impl NamedProxyConfig {
             websocket_path,
             trojan_ss,
             uuid_users,
+            vmess_users,
             mux,
             shadow_tls,
             jls,
@@ -999,6 +991,70 @@ fn decode_user_fields<const N: usize>(
     keys: [&str; N],
     required: &[&str],
 ) -> Result<Option<Vec<[String; N]>>, String> {
+    decode_user_entries(
+        value,
+        required,
+        |fields, index, errors| {
+            keys.map(|key| {
+                collect_error(
+                    errors,
+                    decode_text(fields, key, &format!("users[{index}].{key}")),
+                )
+            })
+        },
+        || std::array::from_fn(|_| String::new()),
+    )
+}
+
+fn decode_vmess_users(value: Option<&DynValue>) -> Result<Vec<NamedVmessUser>, String> {
+    let users = decode_user_entries(
+        value,
+        &["uuid"],
+        |fields, index, errors| {
+            let username = collect_error(
+                errors,
+                decode_text(fields, "username", &format!("users[{index}].username")),
+            );
+            let uuid = collect_error(
+                errors,
+                decode_text(fields, "uuid", &format!("users[{index}].uuid")),
+            );
+            let count = collect_error(
+                errors,
+                decode_int(fields, "alterId").map_err(|error| {
+                    error.replacen("'alterId'", &format!("'users[{index}].alterId'"), 1)
+                }),
+            );
+            let alter_id = if count > 0 {
+                collect_error(
+                    errors,
+                    usize::try_from(count)
+                        .map_err(|_| format!("'users[{index}].alterId' is out of range")),
+                )
+            } else {
+                0
+            };
+            NamedVmessUser {
+                uuid: *map_uuid(&uuid).as_bytes(),
+                username,
+                alter_id,
+            }
+        },
+        || NamedVmessUser {
+            uuid: *map_uuid("").as_bytes(),
+            username: String::new(),
+            alter_id: 0,
+        },
+    )?;
+    Ok(users.unwrap_or_default())
+}
+
+fn decode_user_entries<T>(
+    value: Option<&DynValue>,
+    required: &[&str],
+    decode: impl Fn(&StructureDecoder<'_>, usize, &mut Vec<String>) -> T,
+    empty: impl Fn() -> T,
+) -> Result<Option<Vec<T>>, String> {
     let entries = match value {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Seq(entries)) => entries,
@@ -1008,7 +1064,7 @@ fn decode_user_fields<const N: usize>(
     for (index, value) in entries.iter().enumerate() {
         let entry = match value {
             DynValue::Null => {
-                users.push(std::array::from_fn(|_| String::new()));
+                users.push(empty());
                 continue;
             }
             DynValue::Map(entry) => entry,
@@ -1023,12 +1079,7 @@ fn decode_user_fields<const N: usize>(
         };
         let fields = StructureDecoder::new_proxy_or_inbound(entry);
         let mut errors = Vec::new();
-        let values = keys.map(|key| {
-            collect_error(
-                &mut errors,
-                decode_text(&fields, key, &format!("users[{index}].{key}")),
-            )
-        });
+        let values = decode(&fields, index, &mut errors);
         let unset: Vec<_> = required
             .iter()
             .copied()

@@ -1,4 +1,4 @@
-//! Authenticated AEAD streams and datagrams on a named VMess listener.
+//! Authenticated streams and datagrams on a named VMess listener.
 
 use std::collections::HashMap;
 use std::io;
@@ -6,13 +6,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_core::config::NamedVmessUser;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::packetaddr::MAGIC_ADDRESS;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::vmess::{
-    CMD_MUX, CMD_TCP, CMD_UDP, VmessAeadServer, VmessDatagramMode, VmessDatagrams, VmessStream,
+    CMD_MUX, CMD_TCP, CMD_UDP, VmessDatagramMode, VmessDatagrams, VmessServer, VmessStream,
 };
 use tokio::sync::mpsc;
 
@@ -22,20 +23,33 @@ use crate::{ProxyConnection, ProxyRoute};
 
 pub struct VmessService {
     users: Vec<String>,
-    auth: VmessAeadServer,
+    auth: VmessServer,
     mux: MuxOptions,
 }
 
 impl VmessService {
     pub fn new(users: &[([u8; 16], String)], mux: MuxOptions) -> Self {
-        let entries: HashMap<_, _> = users
-            .iter()
-            .map(|(uuid, name)| (name.clone(), *uuid))
-            .collect();
+        Self::build(
+            users.iter().map(|(uuid, name)| (name.clone(), (*uuid, 0))),
+            mux,
+        )
+    }
+
+    pub fn with_alter_ids(users: &[NamedVmessUser], mux: MuxOptions) -> Self {
+        Self::build(
+            users
+                .iter()
+                .map(|user| (user.username.clone(), (user.uuid, user.alter_id))),
+            mux,
+        )
+    }
+
+    fn build(users: impl Iterator<Item = (String, ([u8; 16], usize))>, mux: MuxOptions) -> Self {
+        let entries: HashMap<_, _> = users.collect();
         let (users, uuids): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         Self {
             users,
-            auth: VmessAeadServer::new(uuids),
+            auth: VmessServer::with_alter_ids(uuids),
             mux,
         }
     }

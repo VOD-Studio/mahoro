@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named VMess AEAD listeners with live mihomo clients and relays."""
+"""Compare named VMess listeners with live mihomo clients and relays."""
 
 import argparse
 from contextlib import ExitStack
@@ -31,9 +31,11 @@ def inspect(control, network, name, user, origin):
     ), row
 
 
-def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *, alias):
+def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *, alias, legacy):
     client_ctl, mixed, server_ctl, server_mixed, plain, secure = free_ports(6)
     users = [{"username": "main", "uuid": UUID}, {"username": "alias", "uuid": ALIAS}]
+    if legacy:
+        users[0]["alterId"] = 16
     listener = {"type": "vmess", "listen": LOOPBACK, "users": users}
     listeners = [listener | {"name": "Plain", "port": plain}, listener | {
         "name": "TLS", "port": secure, "certificate": "server.pem", "private-key": "server.key",
@@ -51,10 +53,20 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
         ("XUDP", plain, "chacha20-poly1305", {"packet-encoding": "xudp"}),
         ("TLS", secure, "aes-128-gcm", {"tls": True, "skip-cert-verify": True}),
     ]
+    if legacy:
+        cases.extend([
+            ("LegacyAES", plain, "aes-128-gcm", {"alterId": 1, "authenticated-length": True, "global-padding": True}),
+            ("LegacyChaCha", plain, "chacha20-poly1305", {"alterId": 16, "global-padding": True}),
+            ("LegacyCFB", plain, "aes-128-cfb", {"alterId": 16}),
+            ("LegacyNone", plain, "none", {"alterId": 16}),
+            ("LegacyPacketAddr", plain, "aes-128-gcm", {"alterId": 16, "packet-encoding": "packetaddr"}),
+            ("LegacyXUDP", plain, "chacha20-poly1305", {"alterId": 16, "packet-encoding": "xudp"}),
+            ("LegacyTLS", secure, "aes-128-gcm", {"alterId": 16, "tls": True, "skip-cert-verify": True}),
+        ])
     if alias:
         cases.append(("Alias", secure, "aes-128-gcm", {"tls": True, "skip-cert-verify": True, "uuid": ALIAS}))
     excluded = "64239c67-c0b0-4a42-95b9-5f7484db583b"
-    cases.append(("WrongUUID", plain, "aes-128-gcm", {"uuid": excluded}))
+    cases.append(("WrongUUID", plain, "aes-128-gcm", {"uuid": excluded, "alterId": int(legacy)}))
     proxies = [{"name": name, "type": "vmess", "server": LOOPBACK, "port": port, "udp": True,
                 "cipher": cipher, "uuid": UUID, "alterId": 0, **extra} for name, port, cipher, extra in cases]
     group = [{"name": "Route", "type": "select", "proxies": [entry[0] for entry in cases]}]
@@ -96,9 +108,10 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
                 assert request(server_ctl, "DELETE", "/connections")[0] == 204
                 print(f"{client_binary} -> {server_binary}: VMess inbound {name} TCP and UDP passed", flush=True)
 
-            assert request(client_ctl, "PUT", "/proxies/Route", {"name": "AES"})[0] == 204
+            old = "LegacyAES" if legacy else "AES"
+            assert request(client_ctl, "PUT", "/proxies/Route", {"name": old})[0] == 204
             with mux["grpc"]["tunnel"](mixed, tcp, b"before reload") as wire:
-                listeners[0]["users"] = [{"username": "replacement", "uuid": excluded}]
+                listeners[0]["users"] = [{"username": "replacement", "uuid": excluded, "alterId": int(legacy)}]
                 rules.insert(0, "IN-USER,replacement,DIRECT")
                 updated = config(server_mixed, listeners=listeners, rules=rules)
                 assert request(server_ctl, "PUT", "/configs", {"payload": updated})[0] == 204
@@ -118,6 +131,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--legacy", action="store_true", help="also exercise legacy and AEAD on one listener")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -126,12 +140,12 @@ def main():
                               for _ in range(2)]
         certificate = mux["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(certificate("localhost"))
-        exercise(original, original, tcp, primary, alternate, *identity, alias=True)
+        exercise(original, original, tcp, primary, alternate, *identity, alias=True, legacy=args.legacy)
         for binary in (args.build, args.front_door):
             if binary:
                 native = str(Path(binary).resolve())
-                exercise(original, native, tcp, primary, alternate, *identity, alias=True)
-                exercise(native, native, tcp, primary, alternate, *identity, alias=False)
+                exercise(original, native, tcp, primary, alternate, *identity, alias=True, legacy=args.legacy)
+                exercise(native, native, tcp, primary, alternate, *identity, alias=False, legacy=args.legacy)
 
 
 if __name__ == "__main__":

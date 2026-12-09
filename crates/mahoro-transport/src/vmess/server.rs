@@ -1,8 +1,8 @@
-//! Authentication and request decoding for the VMess AEAD listener.
+//! Authentication and request decoding for VMess listeners.
 
 use std::io;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -11,28 +11,36 @@ use uuid::Uuid;
 use crate::replay::ReplayFilter;
 
 use super::{
-    CMD_MUX, CMD_TCP, CMD_UDP, TAG_SIZE, VmessRequestHeader, VmessStream, aead_request_length,
-    auth_id_cipher, command_key, decode_request_fields, decrypt_auth_id, open_aead_request_payload,
+    AUTH_WINDOW, CMD_MUX, CMD_TCP, CMD_UDP, TAG_SIZE, VmessRequestHeader, VmessStream,
+    aead_request_length, auth_id_cipher, command_key, decode_request_fields, decrypt_auth_id,
+    legacy, open_aead_request_payload,
 };
-
-const AUTH_WINDOW: Duration = Duration::from_secs(120);
 
 struct UserKey {
     command: [u8; 16],
     auth_id: Aes128,
 }
 
-pub struct VmessAeadServer {
+pub struct VmessServer {
     keys: Vec<UserKey>,
     replay: Mutex<ReplayFilter>,
+    legacy: Option<legacy::LegacyCredentials>,
 }
 
-impl VmessAeadServer {
+impl VmessServer {
     pub fn new(uuids: impl IntoIterator<Item = [u8; 16]>) -> Self {
-        let keys = uuids
+        Self::with_alter_ids(uuids.into_iter().map(|uuid| (uuid, 0)))
+    }
+
+    pub fn with_alter_ids(users: impl IntoIterator<Item = ([u8; 16], usize)>) -> Self {
+        let users: Vec<_> = users
             .into_iter()
-            .map(|uuid| {
-                let command = command_key(Uuid::from_bytes(uuid));
+            .map(|(uuid, count)| (Uuid::from_bytes(uuid), count))
+            .collect();
+        let keys = users
+            .iter()
+            .map(|&(uuid, _)| {
+                let command = command_key(uuid);
                 UserKey {
                     auth_id: auth_id_cipher(&command),
                     command,
@@ -42,6 +50,7 @@ impl VmessAeadServer {
         Self {
             keys,
             replay: Mutex::new(ReplayFilter::new(AUTH_WINDOW)),
+            legacy: legacy::LegacyCredentials::new(users),
         }
     }
 
@@ -53,19 +62,26 @@ impl VmessAeadServer {
         let mut prefix = [0; 42];
         io.read_exact(&mut prefix[..16]).await?;
         let auth_id = prefix.first_chunk::<16>().expect("16-byte AuthID");
-        let (user, key) = self.authenticate(auth_id)?;
+        let (user, legacy_auth) = self.authenticate(auth_id)?;
+        let key = &self.keys[user].command;
 
-        io.read_exact(&mut prefix[16..]).await?;
-        let length = aead_request_length(&key.command, &prefix)?;
-        let mut payload = vec![0; length + TAG_SIZE];
-        io.read_exact(&mut payload).await?;
-        let header = open_aead_request_payload(&key.command, &prefix, &payload)?;
-        // The AEAD tag authenticates the entire header. The reference consumes the
-        // trailing legacy checksum without checking its value on this path.
-        let (fields, _) = header
-            .split_last_chunk::<4>()
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        let request = decode_request_fields(fields)?;
+        let request = if let Some((legacy, timestamp)) = legacy_auth {
+            let request = legacy::read_request(&mut io, key, timestamp).await?;
+            legacy.check_request(&request)?;
+            request
+        } else {
+            io.read_exact(&mut prefix[16..]).await?;
+            let length = aead_request_length(key, &prefix)?;
+            let mut payload = vec![0; length + TAG_SIZE];
+            io.read_exact(&mut payload).await?;
+            let header = open_aead_request_payload(key, &prefix, &payload)?;
+            // The AEAD tag authenticates the entire header. The reference consumes
+            // the trailing legacy checksum without checking it on this path.
+            let (fields, _) = header
+                .split_last_chunk::<4>()
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            decode_request_fields(fields)?
+        };
         match request.command {
             CMD_UDP if request.options == 0 => {
                 return Err(io::Error::new(
@@ -81,38 +97,49 @@ impl VmessAeadServer {
                 ));
             }
         }
-        let stream = VmessStream::server_from_parsed(io, &request, Vec::new());
+        let stream = VmessStream::server_stream(io, &request, Vec::new(), legacy_auth.is_some());
         Ok((user, request, stream))
     }
 
-    fn authenticate(&self, auth_id: &[u8; 16]) -> io::Result<(usize, &UserKey)> {
-        let (index, key, decoded) = self
-            .keys
-            .iter()
-            .enumerate()
-            .find_map(|(index, key)| {
-                decrypt_auth_id(&key.auth_id, auth_id).map(|decoded| (index, key, decoded))
-            })
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::PermissionDenied, "unknown VMess AuthID")
-            })?;
+    fn authenticate(
+        &self,
+        auth_id: &[u8; 16],
+    ) -> io::Result<(usize, Option<(&legacy::LegacyCredentials, u64)>)> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?;
-        let timestamp = i64::from_be_bytes(decoded[..8].try_into().expect("8-byte timestamp"));
-        if now.as_secs().abs_diff(timestamp.unsigned_abs()) > AUTH_WINDOW.as_secs() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "expired VMess AuthID",
-            ));
+            .map_err(io::Error::other)?
+            .as_secs();
+        let aead = self.keys.iter().enumerate().find_map(|(index, key)| {
+            decrypt_auth_id(&key.auth_id, auth_id).map(|decoded| (index, decoded))
+        });
+        if let Some((index, decoded)) = aead {
+            let timestamp = i64::from_be_bytes(decoded[..8].try_into().expect("8-byte timestamp"));
+            if now.abs_diff(timestamp.unsigned_abs()) > AUTH_WINDOW.as_secs() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "expired VMess AuthID",
+                ));
+            }
+            self.check_replay(&decoded)?;
+            return Ok((index, None));
         }
-        if !self.replay.lock().unwrap().check(&decoded, Instant::now()) {
+        self.legacy
+            .as_ref()
+            .and_then(|legacy| {
+                let (index, timestamp) = legacy.find(auth_id, now)?;
+                Some((index, Some((legacy, timestamp))))
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown VMess AuthID"))
+    }
+
+    fn check_replay(&self, key: &[u8]) -> io::Result<()> {
+        if !self.replay.lock().unwrap().check(key, Instant::now()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "replayed VMess AuthID",
             ));
         }
-        Ok((index, key))
+        Ok(())
     }
 }
 
@@ -124,7 +151,7 @@ mod tests {
     #[test]
     fn rejects_expired_and_reused_ids_for_known_users() {
         let uuid = Uuid::from_bytes([42; 16]);
-        let server = VmessAeadServer::new([*uuid.as_bytes()]);
+        let server = VmessServer::new([*uuid.as_bytes()]);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

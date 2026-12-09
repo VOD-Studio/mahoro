@@ -30,8 +30,8 @@ pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quo
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use named_proxy::{
     JlsListener, NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, NamedSnell,
-    RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2, ShadowTlsV3,
-    ShadowTlsWildcard,
+    NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2,
+    ShadowTlsV3, ShadowTlsWildcard,
 };
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,

@@ -2,6 +2,7 @@
 //!
 //! Ported from `reference/mihomo/transport/vmess/{header.go,aead.go,conn.go,user.go}`.
 
+mod legacy;
 mod server;
 
 use std::collections::VecDeque;
@@ -10,7 +11,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, KeyIvInit};
@@ -30,7 +31,8 @@ use uuid::Uuid;
 use crate::socks5::SocksAddr;
 use crate::{packetaddr, shadowsocks::md5_rfc1321};
 
-pub use server::VmessAeadServer;
+pub use server::VmessServer;
+pub type VmessAeadServer = VmessServer;
 
 const VMESS_UUID_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const ALTER_ID_SALT: &[u8] = b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
@@ -67,6 +69,7 @@ const CHUNK_SIZE: usize = 1 << 14;
 const TAG_SIZE: usize = 16;
 const LEGACY_CHECKSUM_SIZE: usize = 4;
 const PADDING_MODULUS: u16 = 64;
+const AUTH_WINDOW: Duration = Duration::from_secs(120);
 
 /// VMess payload encryption mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +106,7 @@ pub fn command_key(uuid: Uuid) -> [u8; 16] {
     md5_rfc1321(&input)
 }
 
-fn first_alter_id(uuid: Uuid) -> [u8; 16] {
+fn next_alter_id(uuid: Uuid) -> [u8; 16] {
     let mut input = Vec::with_capacity(16 + ALTER_ID_SALT.len());
     input.extend_from_slice(uuid.as_bytes());
     input.extend_from_slice(ALTER_ID_SALT);
@@ -123,16 +126,20 @@ fn seal_legacy_request_header(
     unix_secs: i64,
 ) -> Vec<u8> {
     let timestamp = unix_secs.to_be_bytes();
-    let alter_id = first_alter_id(uuid);
+    let alter_id = next_alter_id(uuid);
     // INFALLIBLE: HMAC accepts this fixed-length key.
     let mut mac =
         <Hmac<Md5> as hmac::KeyInit>::new_from_slice(&alter_id).expect("valid HMAC-MD5 key length");
     Mac::update(&mut mac, &timestamp);
     let mut wire = mac.finalize().into_bytes().to_vec();
-    let iv = md5_rfc1321([timestamp; 4].as_flattened());
+    let iv = legacy_header_iv(timestamp);
     Encryptor::<Aes128>::new(&(*cmd_key).into(), &iv.into()).encrypt(&mut header);
     wire.extend_from_slice(&header);
     wire
+}
+
+fn legacy_header_iv(timestamp: [u8; 8]) -> [u8; 16] {
+    md5_rfc1321([timestamp; 4].as_flattened())
 }
 
 fn response_secret(input: &[u8; 16], legacy: bool) -> [u8; 16] {
@@ -883,6 +890,15 @@ impl<IO> VmessStream<IO> {
         request: &VmessRequestHeader,
         leftover_bytes: Vec<u8>,
     ) -> Self {
+        Self::server_stream(io, request, leftover_bytes, false)
+    }
+
+    fn server_stream(
+        io: IO,
+        request: &VmessRequestHeader,
+        leftover_bytes: Vec<u8>,
+        legacy: bool,
+    ) -> Self {
         let VmessRequestHeader {
             data_iv,
             data_key,
@@ -891,9 +907,29 @@ impl<IO> VmessStream<IO> {
             options,
             ..
         } = *request;
-        let resp_key = response_secret(&data_key, false);
-        let resp_iv = response_secret(&data_iv, false);
-        let sealed_resp = seal_aead_response(&resp_key, &resp_iv, resp_v, options);
+        let resp_key = response_secret(&data_key, legacy);
+        let resp_iv = response_secret(&data_iv, legacy);
+        let mut cfb = (security == VmessSecurity::Aes128Cfb).then(|| {
+            Box::new(BufEncryptor::<Aes128>::new(
+                &resp_key.into(),
+                &resp_iv.into(),
+            ))
+        });
+        let sealed_resp = if legacy {
+            let mut header = vec![resp_v, options, 0, 0];
+            // Chunked CFB uses one response cipher for the header and payload.
+            // Plain CFB creates a fresh cipher for the payload.
+            if let Some(writer) = &mut cfb
+                && options & OPT_CHUNK_STREAM != 0
+            {
+                writer.encrypt(&mut header);
+            } else {
+                BufEncryptor::<Aes128>::new(&resp_key.into(), &resp_iv.into()).encrypt(&mut header);
+            }
+            header
+        } else {
+            seal_aead_response(&resp_key, &resp_iv, resp_v, options)
+        };
 
         let mut stream = Self {
             io,
@@ -912,8 +948,7 @@ impl<IO> VmessStream<IO> {
             },
             writer: VmessWriter {
                 cipher: ChunkCipher::new(security, &resp_key),
-                cfb: (security == VmessSecurity::Aes128Cfb)
-                    .then(|| Box::new(BufEncryptor::new(&resp_key.into(), &resp_iv.into()))),
+                cfb,
                 framing: ChunkFraming::new(options, security, &resp_iv, &data_key, &data_iv),
                 iv: resp_iv,
                 count: 0,
