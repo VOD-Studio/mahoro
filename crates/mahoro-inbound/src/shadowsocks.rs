@@ -13,6 +13,7 @@ use mahoro_transport::shadowsocks::{
     Ss2022TcpServer, Ss2022UdpServer, SsCipherKind, SsStream, decrypt_udp_packet,
     evp_bytes_to_key_md5,
 };
+use mahoro_transport::simple_obfs::{self, SimpleObfsMode};
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
@@ -25,6 +26,7 @@ use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
 pub struct ShadowsocksService {
     protocol: Protocol,
     users: Vec<String>,
+    obfs: Option<SimpleObfsMode>,
 }
 
 enum Protocol {
@@ -114,7 +116,11 @@ impl ShadowsocksService {
                 embedded: options.method.eq_ignore_ascii_case("dummy"),
             }
         };
-        Ok(Self { protocol, users })
+        Ok(Self {
+            protocol,
+            users,
+            obfs: options.simple_obfs,
+        })
     }
 
     pub fn uses_shared_udp_sessions(&self) -> bool {
@@ -134,6 +140,19 @@ impl ShadowsocksService {
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
+        let mut http;
+        let mut tls;
+        let mut stream: &mut dyn MuxStream = match self.obfs {
+            Some(SimpleObfsMode::Http) => {
+                http = simple_obfs::http::server(stream).await?;
+                &mut http
+            }
+            Some(SimpleObfsMode::Tls) => {
+                tls = simple_obfs::tls::TlsObfs::server(stream);
+                &mut tls
+            }
+            None => &mut stream,
+        };
         let mut encrypted;
         let mut legacy;
         let (stream, target, user): (&mut dyn MuxStream, _, _) = match &self.protocol {
@@ -157,7 +176,7 @@ impl ShadowsocksService {
             }
             Protocol::Plain { .. } => {
                 let target = SocksAddr::read_async(&mut stream).await?;
-                (&mut stream, target, String::new())
+                (stream, target, String::new())
             }
             Protocol::Stream(cipher) => {
                 let (io, target) = cipher.accept(stream).await?;

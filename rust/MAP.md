@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **20/20**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **101/101**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **53 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **20/20**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks simple-obfs 双向实机各 **6/6**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **104/104**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
 
@@ -110,7 +110,7 @@
 | 1 | `component/keepalive/` | 174 | 59 | 15 (7) | cgo-eligible | done (socket2 TcpKeepalive in mahoro-net::dialer) |
 | 1 | `component/profile/` | 5 | 100 | 0 (0) | native-rust + app-replay | done (store_selected toggle in mahoro-core::cache) |
 | 1 | `listener/auth/` | 23 | 81 | 1 (0) | native-rust + app-replay | done (mahoro-net::auth) |
-| 1 | `transport/simple-obfs/` | 466 | 22 | 4 (0) | native-rust + app-replay | open |
+| 1 | `transport/simple-obfs/` | 466 | 22 | 4 (0) | native-rust + app-replay | done (HTTP and TLS client and server verified with classic AEAD, legacy stream and 2022 ciphers, native UDP and both UDP-over-TCP versions) |
 | 1 | `transport/socks4/` | 160 | 63 | 2 (0) | native-rust + app-replay | done (SOCKS4/4a async client & server handshake in mahoro-transport::socks4) |
 | 1 | `transport/socks5/` | 396 | 24 | 11 (0) | native-rust + app-replay | done (SocksAddr codec, RFC 1928/1929 handshake, UDP packet codec in mahoro-transport::socks5) |
 | 1 | `transport/vless/encryption/` | 1045 | 0 | 15 (7) | cgo-eligible | open |
@@ -163,7 +163,7 @@
 | 11 | `listener/mixed/` | 143 | 64 | 2 (0) | native-rust + app-replay | done (default and named HTTP/SOCKS4/SOCKS5 dispatch, same-port SOCKS5 UDP and TLS dispatch verified) |
 | 12 | `adapter/provider/` | 3601 | 0 | 8 (1) | native-rust + app-replay | in_progress (verified inline, file and HTTP sources, common share links, override expressions, static and dynamic health checks, provider API, TCP dialer-proxy and SOCKS5 UDP provider snapshots; remaining schemes and outbound transports pending) |
 | 13 | `adapter/outboundgroup/` | 1237 | 0 | 6 (0) | native-rust + app-replay | done (Selector, URLTest, Fallback and LoadBalance with TCP/UDP delegation, GLOBAL, provider membership, health and selection, L3 detection and nested rule inspection) |
-| 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | in_progress (named tunnel, HTTP, SOCKS, Mixed and classic Shadowsocks bindings, credentials and route overrides verified. TLS with client authentication, HTTP and Mixed ECH, and named REDIR verified on Linux.) |
+| 13 | `listener/inbound/` | 2628 | 0 | 22 (0) | native-rust + app-replay | in_progress (named tunnel, HTTP, SOCKS, Mixed and classic Shadowsocks bindings, credentials and route overrides verified. TLS with client authentication, HTTP and Mixed ECH, Shadowsocks simple-obfs and named REDIR verified on Linux.) |
 | 14 | `listener/` | 784 | 18 | 20 (2) | cgo-eligible | in_progress (named tunnel, HTTP, SOCKS, Mixed and Linux REDIR/TPROXY listener lifecycle verified) |
 | 16 | `hub/executor/` | 461 | 36 | 6 (0) | native-rust + app-replay | in_progress (RawConfig, TCP inbounds and live reload verified; provider lifecycle and other listeners pending) |
 | 17 | `hub/route/` | 1922 | 0 | 4 (0) | native-rust + app-replay | in_progress (Wave 2E REST/WS, TLS client authentication, default server certificates, certificate rotation, SIGHUP rebinding, rule and proxy providers, external DoH, restart, core upgrade, UI and geodata routes verified. Server ECH verified on Linux with `controller-ech`. Native Windows pipe verification and default-backend ECH pending.) |
@@ -211,7 +211,7 @@
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |
 | 11 | `listener/trojan/` | 359 | 32 | 1 (0) | native-rust + app-replay | in_progress (Named TCP/UDP authentication, TLS/mTLS, routing, UDP renewal and idle expiry, credential reload, WebSocket, HTTPUpgrade, gRPC, smux v1, Trojan-SS, ShadowTLS v1/v2/v3, sing-mux SMUX, H2Mux and YAMux with padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, packetaddr and VMess Mux verified. Inactive ShadowTLS, ResTLS, JLS and REALITY configurations verified. TCP Brutal on a supporting kernel and enabled ResTLS, JLS and REALITY pending.) |
-| 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | in_progress (Ten classic AEAD methods, plaintext none and all six Shadowsocks 2022 methods verified over TCP and UDP. AES-GCM and AES-CCM identity headers, replay protection, and UDP session roaming across client and listener ports verified. Remaining classic ciphers and transport wrappers pending.) |
+| 12 | `listener/sing_shadowsocks/` | 302 | 16 | 2 (0) | native-rust + app-replay | in_progress (Ten classic AEAD methods, plaintext none and all six Shadowsocks 2022 methods verified over TCP and UDP. AES-GCM and AES-CCM identity headers, replay protection, and UDP session roaming across client and listener ports verified. Legacy stream ciphers, embedded AEAD aliases and simple-obfs HTTP and TLS verified. Other transport wrappers pending.) |
 
 ### Phase 4：前沿长尾协议、重型 VPN 生态与 Android / CMFA（25 units, 24083 LOC）
 

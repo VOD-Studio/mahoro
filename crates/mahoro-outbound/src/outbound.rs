@@ -32,6 +32,7 @@ use mahoro_transport::shadow_tls::{
 };
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
+use mahoro_transport::simple_obfs::{self, SimpleObfsMode};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
     encode_udp_packet,
@@ -1132,6 +1133,7 @@ pub struct ShadowsocksAdapter {
     udp: bool,
     udp_transport: ShadowsocksUdpTransport,
     v2ray_plugin: Option<shadowsocks_plugin::V2rayPlugin>,
+    simple_obfs: Option<SimpleObfsOptions>,
     delays: DelayStore,
 }
 
@@ -1143,6 +1145,35 @@ enum ShadowsocksCipher {
         identities: Vec<Vec<u8>>,
     },
     Stream(LegacyCipher),
+}
+
+#[derive(Debug)]
+struct SimpleObfsOptions {
+    mode: SimpleObfsMode,
+    host: String,
+}
+
+impl SimpleObfsOptions {
+    fn parse(options: Option<&DynValue>) -> Result<Self, String> {
+        let empty = IndexMap::new();
+        let map = match options {
+            Some(DynValue::Map(map)) => map,
+            None | Some(DynValue::Null) => &empty,
+            Some(_) => return Err("obfs plugin options must be a mapping".to_owned()),
+        };
+        let fields = StructureDecoder::new_weak(map);
+        let mode = fields
+            .get_string_opt("mode")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let mode =
+            SimpleObfsMode::parse(&mode).ok_or_else(|| format!("obfs mode error: {mode}"))?;
+        let host = fields
+            .get_string_opt("host")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| "bing.com".to_owned());
+        Ok(Self { mode, host })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1211,6 +1242,7 @@ impl ShadowsocksAdapter {
             udp,
             udp_transport: ShadowsocksUdpTransport::Datagram,
             v2ray_plugin: None,
+            simple_obfs: None,
             delays: DelayStore::new(),
         })
     }
@@ -1236,6 +1268,16 @@ impl ShadowsocksAdapter {
         let peer = stream.as_ref().remote_ip();
         if self.v2ray_plugin.as_ref().is_some_and(|plugin| plugin.mux) {
             stream = Box::new(V2rayMux::new(stream));
+        }
+        if let Some(obfs) = &self.simple_obfs {
+            stream = match obfs.mode {
+                SimpleObfsMode::Http => {
+                    Box::new(simple_obfs::http::client(stream, &obfs.host, self.port)?)
+                }
+                SimpleObfsMode::Tls => {
+                    Box::new(simple_obfs::tls::TlsObfs::client(stream, &obfs.host)?)
+                }
+            };
         }
         let stream: BoxedStream = match &self.cipher {
             ShadowsocksCipher::Aead {
@@ -2493,13 +2535,19 @@ pub fn parse_proxy_at(
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
             let mut adapter = ShadowsocksAdapter::new(name, server, port, &cipher, &password, udp)?;
-            if get_str(map, "plugin").as_deref() == Some("v2ray-plugin") {
-                adapter.v2ray_plugin = Some(shadowsocks_plugin::V2rayPlugin::parse(
-                    map.get("plugin-opts"),
-                    &adapter.server,
-                    port,
-                    home,
-                )?);
+            match get_str(map, "plugin").as_deref() {
+                Some("v2ray-plugin") => {
+                    adapter.v2ray_plugin = Some(shadowsocks_plugin::V2rayPlugin::parse(
+                        map.get("plugin-opts"),
+                        &adapter.server,
+                        port,
+                        home,
+                    )?);
+                }
+                Some("obfs") => {
+                    adapter.simple_obfs = Some(SimpleObfsOptions::parse(map.get("plugin-opts"))?);
+                }
+                _ => {}
             }
             let version = StructureDecoder::new_weak(map)
                 .get_i64_opt("udp-over-tcp-version")

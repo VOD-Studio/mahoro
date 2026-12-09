@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **52 / 187**。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **53 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -112,6 +112,7 @@
 - Shadowsocks 2022 TCP 出站实机 **11/11**，覆盖六种方法、AES 多用户身份头、服务端先发数据、跨帧转发、TCP 半关闭和 SOCKS5 上游。单元测试验证响应中的请求盐绑定。[实机对照](app-cases/shadowsocks-tcp-parity.py)
 - UDP-over-TCP 实机 **4/4**，覆盖传统 AEAD 和 Shadowsocks 2022 的 v1/v2、中继仅启用 TCP、空数据报、IPv6、多目标、SOCKS5 上游及关闭后的内外层会话清理。v1 的上传计数包含地址和长度字段，v2 按净荷计数。单元测试验证取消读取后可继续解析同一帧。Shadowsocks UDP 出站实机合计 **20/20**。
 - [Shadowsocks `v2ray-plugin` 实机对照](app-cases/shadowsocks-v2ray-plugin-parity.py) **9/9**，覆盖默认单会话 Mux、关闭 Mux、WebSocket 早期数据、HTTPUpgrade 快速开启、内联证书双向 TLS、SIP002 订阅、原生 UDP 和 UDP-over-TCP。通过真实 mihomo Shadowsocks 入站验证传统 AEAD 与 Shadowsocks 2022。
+- Shadowsocks 命名入站的 `simple-obfs` 和出站的 `plugin: obfs` 支持 HTTP 和 TLS。独立 Mahoro 和 Front Door 与参考 mihomo 双向各通过 **6/6**，覆盖传统 AEAD、传统流加密、Shadowsocks 2022、TCP 服务端先发数据、原生 UDP 和 UDP-over-TCP v1/v2。Front Door 回退日志为空。HTTP 响应的 `Date` 统一使用 GMT。[simple-obfs 双向实机对照](app-cases/shadowsocks-simple-obfs-parity.py)
 - 默认 rustls 后端支持 VMess、VLESS、Trojan 和 Shadowsocks `v2ray-plugin` 出站 ECH。独立 Mahoro、Front Door 和参考 mihomo 各通过 **11/11** 项，覆盖静态配置、通过代理 DNS 的 HTTPS 记录获取混合 ML-KEM-768/X25519 配置、WebSocket Host、TCP/UDP 转发，以及拒绝过期密钥、缺失记录和非法 Base64。Front Door 回退日志为空。[出站 ECH 实机对照](app-cases/proxy-ech-parity.py)
 - 同一脚本新增文件式客户端证书对照 **10/10**。静态节点和文件 provider 的相对路径均以配置目录为根，外部路径沿用 `SAFE_PATHS` 校验。新连接读取当前证书和私钥，验证缺失或不匹配时的拒绝、轮换后使用新证书，以及轮换期间已建立连接继续转发。
 
@@ -213,7 +214,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**101/101**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**104/104**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
@@ -295,6 +296,7 @@ python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http1-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/shadowsocks-simple-obfs-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-v2ray-plugin-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-2022-inbound-parity.py --front-door rust/app/target/debug/mihomo

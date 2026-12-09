@@ -3,6 +3,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_transport::shadowsocks::SsCipherKind;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
+use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 
 use super::named_tunnel::{
@@ -35,6 +36,7 @@ pub struct NamedShadowsocks {
     pub embedded_aead: Option<SsCipherKind>,
     pub password: Vec<u8>,
     pub users: Vec<(String, String)>,
+    pub simple_obfs: Option<SimpleObfsMode>,
 }
 
 impl std::fmt::Debug for NamedShadowsocks {
@@ -44,6 +46,7 @@ impl std::fmt::Debug for NamedShadowsocks {
             .field("method", &self.method)
             .field("cipher", &self.cipher)
             .field("embedded_aead", &self.embedded_aead)
+            .field("simple_obfs", &self.simple_obfs)
             .finish_non_exhaustive()
     }
 }
@@ -79,6 +82,7 @@ impl NamedShadowsocks {
             cipher,
             password,
             users,
+            simple_obfs: None,
         }
     }
 
@@ -249,10 +253,13 @@ impl NamedProxyConfig {
             let users = collect_error(&mut errors, decode_shadowsocks_users(&fields));
             let udp = collect_error(&mut errors, decode_udp(&fields));
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            let options = NamedShadowsocks::new(method, password.into_bytes(), users);
+            let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
+            let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
             let extra_transport = !options.is_supported()
                 || mux != MuxOptions::default()
+                || simple_obfs.is_err()
                 || shadowsocks_needs_extra_transport(&fields);
+            options.simple_obfs = simple_obfs.ok().flatten();
             shadowsocks = Some(options);
             NamedProxyProtocol::Shadowsocks {
                 udp,
@@ -369,10 +376,22 @@ fn shadowsocks_needs_extra_transport(fields: &StructureDecoder<'_>) -> bool {
                 .iter()
                 .all(|field| layer.get_i64_opt(field).is_ok())
         })
-        || !valid_optional_map(fields.get("simple-obfs"), |layer| {
-            matches!(layer.get_bool_opt("enable"), Ok(None | Some(false)))
-                && valid_text(layer, &["mode"])
-        })
+}
+
+fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>, ()> {
+    let map = match value {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(map)) => map,
+        _ => return Err(()),
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(map);
+    let enable = decode_flag(&fields, "enable", false).map_err(|_| ())?;
+    let mode = decode_text(&fields, "mode", "mode").map_err(|_| ())?;
+    if enable {
+        SimpleObfsMode::parse(&mode).map(Some).ok_or(())
+    } else {
+        Ok(None)
+    }
 }
 
 fn trojan_needs_extra_transport(fields: &StructureDecoder<'_>, native_shadow_tls: bool) -> bool {

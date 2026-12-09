@@ -8,6 +8,7 @@ pub mod packet_stream;
 pub mod packetaddr;
 pub mod shadow_tls;
 pub mod shadowsocks;
+pub mod simple_obfs;
 pub mod sing_mux;
 pub mod smux;
 pub mod socks4;
