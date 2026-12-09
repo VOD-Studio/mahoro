@@ -39,7 +39,7 @@ macro_rules! sequence_nonces {
             CipherSuiteCommon, ConnectionTrafficSecrets, SupportedCipherSuite, Tls12CipherSuite,
         };
 
-        struct SequentialNonce(&'static dyn Tls12AeadAlgorithm);
+        pub(crate) struct SequentialNonce(pub(crate) &'static dyn Tls12AeadAlgorithm);
 
         impl Tls12AeadAlgorithm for SequentialNonce {
             fn encrypter(
@@ -99,6 +99,8 @@ mod upstream {
 mod shaped {
     sequence_nonces!(rustls_shaped);
 }
+
+pub(crate) use shaped::SequentialNonce as ShapedSequentialNonce;
 
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     upstream::apply(crate::ca::default_crypto_provider())

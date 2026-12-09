@@ -195,13 +195,19 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         ctl, mixed, remote_ctl, remote_mixed, port = free_ports(5)
         options = {"primary-key": fixture["KEY"], "transport-layer-padding": {"enabled": True},
                    "sequence-watermarking-enabled": True}
-        if profile == "tls12" or profile.startswith("tls12-ecdsa-sha512-"):
-            options["explicit-nonce-ciphersuites"] = [49195]
+        suite = {"tls12": 0xC02B, "tls12-static-rsa-gcm128": 0x009C,
+                 "tls12-static-rsa-gcm256": 0x009D}.get(profile)
+        if profile.startswith("tls12-ecdsa-sha512-"):
+            suite = 0xC02B
+        if suite is not None:
+            options["explicit-nonce-ciphersuites"] = [suite]
         node = fixture["node"]("Mirror", port) | {
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
-        if profile in ("traffic-h1-tls12-chacha", "traffic-h1-tls12-randomized") or profile.startswith("tls12-cbc-"):
+        if profile in (
+            "traffic-h1-tls12-chacha", "traffic-h1-tls12-randomized", "tls12-static-rsa-gcm128-http",
+        ) or profile.startswith(("tls12-cbc-", "tls12-static-rsa-cbc")):
             # A TLS 1.2 carrier without an explicit nonce needs application
             # records in both directions before TLSMirror can carry data.
             node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
@@ -326,10 +332,18 @@ def main():
                 "chrome": ("tls12", "mlkem", "x25519"),
                 "firefox": ("tls12", "mlkem", "x25519", "p256", "p384"),
                 "safari": ("tls12", "mlkem", "x25519", "p384"),
-                "ios": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384", "p521", "tls12-cbc-ecdsa128-p521"),
+                "ios": (
+                    "tls12", "traffic-h1-tls12-chacha", "ca", "p384", "p521", "tls12-cbc-ecdsa128-p521",
+                    "tls12-static-rsa-gcm128", "tls12-static-rsa-gcm256", "tls12-static-rsa-gcm128-http",
+                    "tls12-static-rsa-cbc128",
+                    "tls12-static-rsa-cbc256", "tls12-static-rsa-cbc128-sha256",
+                ),
                 "edge": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "qq": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
-                "360": ("tls12-cbc-ecdsa128-p256", "tls12-cbc-ecdsa128-p384", "tls12-cbc-ecdsa128-p521"),
+                "360": (
+                    "tls12-cbc-ecdsa128-p256", "tls12-cbc-ecdsa128-p384", "tls12-cbc-ecdsa128-p521",
+                    "tls12-static-rsa-cbc128-sha256",
+                ),
                 "chrome_psk_shuffle": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
                 "chrome_pq": ("tls12", "tls12-cbc-rsa128", "x25519", "p384"),
                 "firefox120": (

@@ -212,6 +212,10 @@ pub struct ClientConfig {
     /// How to decide what client auth certificate/keys to use.
     pub client_auth_cert_resolver: Arc<dyn ResolvesClientCert>,
 
+    /// Optional encryptor for explicitly configured TLS 1.2 static RSA suites.
+    #[cfg(feature = "tls12")]
+    pub tls12_rsa_encryptor: Option<&'static dyn crate::crypto::tls12::RsaPremasterEncryptor>,
+
     /// Whether to send the Server Name Indication (SNI) extension
     /// during the client handshake.
     ///

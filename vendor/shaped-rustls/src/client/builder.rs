@@ -166,6 +166,8 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
         let require_ems = self.provider.fips();
 
         ClientConfig {
+            #[cfg(feature = "tls12")]
+            tls12_rsa_encryptor: None,
             provider: self.provider,
             alpn_protocols: Vec::new(),
             client_hello_customizer: None,

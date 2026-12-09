@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -241,6 +242,7 @@ func traffic(role byte) []byte {
 
 func serveCover(profile string) error {
 	cbcSuite, rsaCertificate := cbcCoverSuite(profile)
+	rsaSuite := rsaCoverSuite(profile)
 	sha512Curves := map[string]elliptic.Curve{
 		"tls12-ecdsa-sha512-p256": elliptic.P256(),
 		"tls12-ecdsa-sha512-p384": elliptic.P384(),
@@ -249,7 +251,7 @@ func serveCover(profile string) error {
 	sha512Curve := sha512Curves[profile]
 	var key crypto.Signer
 	var err error
-	if rsaCertificate {
+	if rsaCertificate || rsaSuite != 0 {
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
 	} else if sha512Curve != nil {
 		key, err = ecdsa.GenerateKey(sha512Curve, rand.Reader)
@@ -266,6 +268,9 @@ func serveCover(profile string) error {
 		DNSNames:     []string{"localhost"},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if rsaSuite != 0 {
+		cert.KeyUsage |= x509.KeyUsageKeyEncipherment
 	}
 	issuer, signer := cert, key
 	var caDER []byte
@@ -317,10 +322,13 @@ func serveCover(profile string) error {
 		}
 	}
 	httpProfile := profile
-	if cbcSuite != 0 {
+	if cbcSuite != 0 || rsaSuite != 0 {
 		config.MinVersion = tls.VersionTLS12
 		config.MaxVersion = tls.VersionTLS12
 		config.CipherSuites = []uint16{cbcSuite}
+		if rsaSuite != 0 {
+			config.CipherSuites[0] = rsaSuite
+		}
 		httpProfile = "traffic-h1"
 		config.NextProtos = []string{"http/1.1"}
 	}
@@ -388,6 +396,27 @@ func serveCover(profile string) error {
 	}()
 	_, err = io.Copy(io.Discard, os.Stdin)
 	return err
+}
+
+func rsaCoverSuite(profile string) uint16 {
+	name, ok := strings.CutPrefix(profile, "tls12-static-rsa-")
+	if !ok {
+		return 0
+	}
+	switch name {
+	case "gcm128", "gcm128-http":
+		return tls.TLS_RSA_WITH_AES_128_GCM_SHA256
+	case "gcm256":
+		return tls.TLS_RSA_WITH_AES_256_GCM_SHA384
+	case "cbc128":
+		return tls.TLS_RSA_WITH_AES_128_CBC_SHA
+	case "cbc256":
+		return tls.TLS_RSA_WITH_AES_256_CBC_SHA
+	case "cbc128-sha256":
+		return tls.TLS_RSA_WITH_AES_128_CBC_SHA256
+	default:
+		return 0
+	}
 }
 
 func cbcCoverSuite(profile string) (suite uint16, rsaCertificate bool) {

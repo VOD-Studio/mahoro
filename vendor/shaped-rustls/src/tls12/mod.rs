@@ -112,13 +112,7 @@ impl ConnectionSecrets {
             master_secret: [0u8; 48],
         };
 
-        let (label, seed) = match ems_seed {
-            Some(seed) => ("extended master secret", Seed::Ems(seed)),
-            None => (
-                "master secret",
-                Seed::Randoms(join_randoms(&ret.randoms.client, &ret.randoms.server)),
-            ),
-        };
+        let (label, seed) = master_secret_seed(&ret.randoms, ems_seed);
 
         // The API contract for for_key_exchange is that the caller guarantees `label` and `seed`
         // slice parameters are non-empty.
@@ -130,11 +124,29 @@ impl ConnectionSecrets {
                 &mut ret.master_secret,
                 kx,
                 peer_pub_key,
-                label.as_bytes(),
+                label,
                 seed.as_ref(),
             )?;
 
         Ok(ret)
+    }
+
+    pub(crate) fn from_premaster_secret(
+        premaster_secret: &[u8],
+        ems_seed: Option<hash::Output>,
+        randoms: ConnectionRandoms,
+        suite: &'static Tls12CipherSuite,
+    ) -> Self {
+        let (label, seed) = master_secret_seed(&randoms, ems_seed);
+        let mut master_secret = [0; 48];
+        suite
+            .prf_provider
+            .for_secret(&mut master_secret, premaster_secret, label, seed.as_ref());
+        Self {
+            randoms,
+            suite,
+            master_secret,
+        }
     }
 
     pub(crate) fn new_resume(
@@ -296,6 +308,19 @@ impl ConnectionSecrets {
 impl Drop for ConnectionSecrets {
     fn drop(&mut self) {
         self.master_secret.zeroize();
+    }
+}
+
+fn master_secret_seed(
+    randoms: &ConnectionRandoms,
+    ems_seed: Option<hash::Output>,
+) -> (&'static [u8], Seed) {
+    match ems_seed {
+        Some(seed) => (b"extended master secret", Seed::Ems(seed)),
+        None => (
+            b"master secret",
+            Seed::Randoms(join_randoms(&randoms.client, &randoms.server)),
+        ),
     }
 }
 

@@ -579,6 +579,7 @@ impl ExpectClientHello {
                 KeyExchangeAlgorithm::ECDHE => {
                     ecdhe_possible |= supported.is_some();
                 }
+                KeyExchangeAlgorithm::RSA => continue,
             }
 
             supported_groups.push(supported);

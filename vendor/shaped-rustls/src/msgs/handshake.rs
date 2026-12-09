@@ -2175,9 +2175,11 @@ pub enum KeyExchangeAlgorithm {
     DHE,
     /// Key exchange performed via elliptic curve Diffie-Hellman.
     ECDHE,
+    /// TLS 1.2 key transport using the server's RSA public key (client only).
+    RSA,
 }
 
-pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
+pub(crate) static NAMED_GROUP_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
     &[KeyExchangeAlgorithm::ECDHE, KeyExchangeAlgorithm::DHE];
 
 // We don't support arbitrary curves.  It's a terrible
@@ -2247,6 +2249,7 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ClientEcdhParams::read(r)?),
             DHE => Self::Dh(ClientDhParams::read(r)?),
+            RSA => return Err(InvalidMessage::MissingKeyExchange),
         })
     }
 }
@@ -2387,6 +2390,7 @@ impl ServerKeyExchangeParams {
         match kx.group().key_exchange_algorithm() {
             KeyExchangeAlgorithm::DHE => Self::Dh(ServerDhParams::new(kx)),
             KeyExchangeAlgorithm::ECDHE => Self::Ecdh(ServerEcdhParams::new(kx)),
+            KeyExchangeAlgorithm::RSA => unreachable!("RSA does not use a named group"),
         }
     }
 
@@ -2413,6 +2417,7 @@ impl KxDecode<'_> for ServerKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ServerEcdhParams::read(r)?),
             DHE => Self::Dh(ServerDhParams::read(r)?),
+            RSA => return Err(InvalidMessage::MissingKeyExchange),
         })
     }
 }

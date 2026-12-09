@@ -33,7 +33,7 @@ p521 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"
 pem = { version = "4", optional = true }
 rand = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rsa = { version = "0.10", default-features = false, features = ["encoding", "std"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-jls = { version = "=1.3.8", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

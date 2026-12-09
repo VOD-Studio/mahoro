@@ -10,6 +10,7 @@ mod kem;
 mod p521_kx;
 mod shaped_stream;
 mod tls12_cbc;
+mod tls12_rsa;
 mod tls12_sequence;
 pub use rustls_shaped as shaped;
 pub mod ech;

@@ -100,6 +100,24 @@ pub(crate) const SUITES: &[SupportedCipherSuite] = &[
     )),
 ];
 
+pub(crate) const RSA_SUITES: &[SupportedCipherSuite] = &[
+    SupportedCipherSuite::Tls12(&crate::tls12_rsa::with_rsa_key_transport(suite(
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
+        &AES128_SHA1,
+    ))),
+    SupportedCipherSuite::Tls12(&crate::tls12_rsa::with_rsa_key_transport(suite(
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
+        &AES256_SHA1,
+    ))),
+    SupportedCipherSuite::Tls12(&crate::tls12_rsa::with_rsa_key_transport(suite(
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA256,
+        &AES128_SHA256,
+    ))),
+];
+
 struct CbcSuite<C, const WORDS: usize> {
     hash: &'static ShaParameters<WORDS>,
     cipher: PhantomData<C>,

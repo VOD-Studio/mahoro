@@ -79,6 +79,12 @@ fn connection(
     provider_config
         .cipher_suites
         .extend_from_slice(crate::tls12_cbc::SUITES);
+    provider_config
+        .cipher_suites
+        .extend_from_slice(crate::tls12_cbc::RSA_SUITES);
+    provider_config
+        .cipher_suites
+        .extend_from_slice(crate::tls12_rsa::gcm_suites(sequence_nonces));
     crate::ecdsa_sha512::configure(provider_config);
     let unsupported_ech = || {
         CaError::Tls(format!(
@@ -122,6 +128,7 @@ fn connection(
         shaped_client_config_with_ech(options, provider, versions, options.ech.as_ref())?;
     config.cert_decompressors = cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
+    config.tls12_rsa_encryptor = Some(crate::tls12_rsa::ENCRYPTOR);
     config.client_hello_customizer = Some(customizer);
     let name = options
         .server_name

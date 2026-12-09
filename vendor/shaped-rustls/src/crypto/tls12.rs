@@ -4,6 +4,19 @@ use super::{ActiveKeyExchange, hmac};
 use crate::error::Error;
 use crate::version::TLS12;
 
+/// Client-side key transport for TLS 1.2 static RSA suites.
+pub trait RsaPremasterEncryptor: core::fmt::Debug + Send + Sync {
+    /// Encrypt a fresh premaster secret using RSAES-PKCS1-v1_5 (RFC 5246).
+    ///
+    /// The certificate is the verified leaf. Return the ciphertext without
+    /// its TLS length prefix.
+    fn encrypt(
+        &self,
+        cert: &pki_types::CertificateDer<'_>,
+        premaster: &[u8; 48],
+    ) -> Result<alloc::vec::Vec<u8>, Error>;
+}
+
 /// Implements [`Prf`] using a [`hmac::Hmac`].
 pub struct PrfUsingHmac<'a>(pub &'a dyn hmac::Hmac);
 
