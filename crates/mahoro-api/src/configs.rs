@@ -93,20 +93,24 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         .collect();
     users.sort_unstable();
     users.dedup();
+    let mut tun_config = json!({
+        "enable": tun.enable, "device": tun.device,
+        "stack": match tun.stack.to_ascii_lowercase().as_str() {
+            "system" => "System", "gvisor" => "gVisor", "mixed" if tun.enable => "Mixed", _ => "Mips"
+        },
+        "dns-mode": "", "dns-hijack": tun.dns_hijack, "auto-route": tun.auto_route,
+        "auto-detect-interface": tun.auto_detect_interface,
+        "inet4-address": if tun.inet4_address.is_empty() { vec!["198.18.0.1/30".to_string()] } else { tun.inet4_address.clone() },
+        "file-descriptor": tun.file_descriptor,
+        "recvmsgx": tun.recvmsgx, "processors-per-channel": tun.processors_per_channel,
+    });
+    if !tun.inet6_address.is_empty() {
+        tun_config["inet6-address"] = json!(tun.inet6_address);
+    }
     Json(json!({
         "port": cfg.port, "socks-port": cfg.socks_port, "mixed-port": cfg.mixed_port,
         "redir-port": cfg.redir_port, "tproxy-port": cfg.tproxy_port,
-        "tun": {
-            "enable": tun.enable, "device": tun.device,
-            "stack": match tun.stack.to_ascii_lowercase().as_str() {
-                "system" => "System", "gvisor" => "gVisor", "mixed" if tun.enable => "Mixed", _ => "Mips"
-            },
-            "dns-mode": "", "dns-hijack": tun.dns_hijack, "auto-route": tun.auto_route,
-            "auto-detect-interface": tun.auto_detect_interface,
-            "inet4-address": if tun.inet4_address.is_empty() { vec!["198.18.0.1/30".to_string()] } else { tun.inet4_address.clone() },
-            "inet6-address": tun.inet6_address, "file-descriptor": tun.file_descriptor,
-            "recvmsgx": tun.recvmsgx, "processors-per-channel": tun.processors_per_channel,
-        },
+        "tun": tun_config,
         "tuic-server": {"enable": tuic.enable, "listen": tuic.listen, "certificate": tuic.certificate,
             "private-key": tuic.private_key, "ech-key": "", "mux-option": {"brutal": {"enabled": false}}},
         "ss-config": ss_config, "vmess-config": cfg.vmess_config,

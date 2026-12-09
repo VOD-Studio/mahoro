@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod dialer;
+pub mod interfaces;
 pub mod listener;
 pub mod loopback;
 pub mod nat;

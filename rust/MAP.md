@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **57 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **23/23**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks simple-obfs 双向实机各 **8/8**，Snell v1/v3 TCP 出站实机 **6/6**、v2 连接复用 **3/3**、v3 UDP 出站 **4/4**、v4/v5 TCP **6/6**、UDP **8/8**、复用 **6/6**，v6 TCP **3/3**、UDP **4/4**、复用 **3/3**。Snell 命名入站 TCP 实机 **15/15**、UDP **16/16**、复用 **12/12**。Snell ShadowTLS 双向实机各 **5/5**，JLS 双向实机各 **3/3**，Restls 实机出站 **5/5**、入站 **4/4**。Shadowsocks ShadowTLS 双向实机 **48/48**，命名入站 sing-mux 实机 **18/18**，出站 H2Mux 实机 **35/35**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **119/119**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **57 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **23/23**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks simple-obfs 双向实机各 **8/8**，Snell v1/v3 TCP 出站实机 **6/6**、v2 连接复用 **3/3**、v3 UDP 出站 **4/4**、v4/v5 TCP **6/6**、UDP **8/8**、复用 **6/6**，v6 TCP **3/3**、UDP **4/4**、复用 **3/3**。Snell 命名入站 TCP 实机 **15/15**、UDP **16/16**、复用 **12/12**。Snell ShadowTLS 双向实机各 **5/5**，JLS 双向实机各 **3/3**，Restls 实机出站 **5/5**、入站 **4/4**。Shadowsocks ShadowTLS 双向实机 **48/48**，命名入站 sing-mux 实机 **18/18**，出站 H2Mux 实机 **35/35**，IPv6 配置实机 **24/24**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **119/119**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
 
@@ -87,7 +87,7 @@
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
 | 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | done (inline/file/HTTP providers, bundle resources, geodata rules, native MRS encoding and decoding, and convert-ruleset argument and diagnostic parity) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |
-| 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | done (65-key RawConfig + DefaultRawConfig + age + rules validator) |
+| 15 | `config/` | 1941 | 0 | 5 (1) | cgo-unit + wire | done (65-key RawConfig, DefaultRawConfig, age, rules validator and host-dependent IPv6 FakeIP/TUN normalization) |
 
 ### Phase 2：核心数据平面、DNS、控制面与 12 大主流协议（生产 MVP）（76 units, 55574 LOC）
 

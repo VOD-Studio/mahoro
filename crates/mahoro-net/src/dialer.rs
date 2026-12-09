@@ -327,24 +327,12 @@ fn apply_platform_options(
         }
         if let Some(ref iface) = opts.interface_name
             && !iface.is_empty()
-            && peer.is_none_or(global_unicast)
+            && peer.is_none_or(crate::interfaces::is_global_unicast)
         {
             sock.bind_device(Some(iface.as_bytes()))?;
         }
     }
     Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-fn global_unicast(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || match ip {
-            IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast(),
-            IpAddr::V6(ip) => ip.is_unicast_link_local(),
-        })
 }
 
 #[cfg(test)]

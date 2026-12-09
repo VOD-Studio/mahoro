@@ -256,6 +256,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**119/119**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
+- 配置加载按参考 mihomo 处理 IPv6 FakeIP 地址池和 TUN 的 `inet6-address`。全局 `ipv6` 开启时，非回环的 IPv6 单播地址（含 ULA）或有效的 `SKIP_SYSTEM_IPV6_CHECK` 可保留这两项。只有 IPv6 回环及链路本地地址时，FakeIP 的 AAAA 返回空应答，常规 AAAA 解析仍可用，控制面省略空的 TUN 地址字段。启动、PATCH 后状态、重载和无效地址池验证实机 **24/24**，Front Door 无回退。仅有回环地址的隔离环境中，独立 Mahoro 和 Front Door 的控制面对照各通过 **78/78**。[IPv6 配置实机对照](app-cases/ipv6-config-parity.py) · [Go 单播地址定义](https://pkg.go.dev/net/netip#Addr.IsGlobalUnicast)
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
 - [控制面客户端证书实机对照](app-cases/controller-mtls-parity.py) 覆盖 TLS 1.2 和 1.3 下的 `request`、`require-any`、`verify-if-given`、`require-and-verify`，以及配置 CA 后默认强制校验。用例核对内联或文件 CA、未受信任证书、无效或缺失 CA，以及握手成功后仍执行 Bearer 鉴权。
 - [服务端证书热换实机对照](app-cases/controller-cert-rotation-parity.py) 验证文件写入和原子替换。证书与私钥完整匹配后才供新连接使用，读取失败时保留最后一组有效凭据。用例确认客户端证书策略、Bearer 鉴权和运行中配置持续生效。
@@ -269,6 +270,8 @@ python3 rust/app-cases/rule-provider-parity.py
 ```sh
 cargo build -p mahoro-cli
 python3 rust/app-cases/controller-parity.py
+unshare --user --map-root-user --net sh -c 'ip link set lo up && ip -6 address add fe80::1/64 dev lo nodad && python3 rust/app-cases/ipv6-config-parity.py --front-door rust/app/target/debug/mihomo'
+unshare --user --map-root-user --net sh -c 'ip link set lo up && ip -6 address add fd00:cafe::2/64 dev lo nodad && python3 rust/app-cases/ipv6-config-parity.py --system-ipv6 --front-door rust/app/target/debug/mihomo'
 python3 rust/app-cases/controller-doh-parity.py
 python3 rust/app-cases/controller-restart-parity.py
 python3 rust/app-cases/controller-ui-parity.py
@@ -359,7 +362,6 @@ python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mi
 
 ## 后续兼容范围
 
-- 控制面对照在具有非回环 IPv6 单播地址的隔离环境通过 **78/78**。仅有 IPv6 回环地址时，参考 mihomo 清除 TUN 的默认 `inet6-address`，Mahoro 仍返回该字段，`GET /configs` 及 PATCH、重载后的共 **3 项**对照待对齐。[IPv6 配置基线](research/yaml-and-structure.md)
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。VMess 和 VLESS 的 gRPC 入站仍待迁移。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。

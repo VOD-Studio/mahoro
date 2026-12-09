@@ -12,6 +12,7 @@ use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, TunnelMode};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::yaml;
 use mahoro_crypto::age;
+use mahoro_net::interfaces::has_global_ipv6_address;
 use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
 use mahoro_rules::cidr::IpPrefix;
@@ -762,7 +763,7 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).
 pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
-    let raw = unmarshal_raw_config(buf)?;
+    let mut raw = unmarshal_raw_config(buf)?;
     let tunnels = raw
         .tunnels
         .iter()
@@ -811,6 +812,11 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                 "listener {name} is the duplicate name"
             )));
         }
+    }
+
+    if !raw.ipv6 || !system_has_ipv6() {
+        raw.dns.fake_ip_range6.clear();
+        raw.tun.inet6_address.clear();
     }
 
     // Validate DNS fake-ip-range CIDR if DNS is enabled.
@@ -930,6 +936,13 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         named_transparent,
         named_proxy,
     })
+}
+
+fn system_has_ipv6() -> bool {
+    std::env::var("SKIP_SYSTEM_IPV6_CHECK")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"))
+        // mihomo permits IPv6 when interface enumeration fails, including on Android.
+        || has_global_ipv6_address().unwrap_or(true)
 }
 
 fn validate_sub_rule_references(chains: &HashMap<String, Vec<RuleRef>>) -> Result<(), ConfigError> {
