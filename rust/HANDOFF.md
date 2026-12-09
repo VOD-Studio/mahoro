@@ -198,7 +198,8 @@
 - `quinn-proto-jls` 0.4.1 的本地依赖支持显式选择 QUIC v2，接入 v2 长包头、Retry 完整性和握手版本校验。QUIC v1/v2 各通过四组回环实测，覆盖固定版 mihomo 双向 JLS 鉴权、错误密码、Retry 及 TCP CONNECT。依赖测试通过 **363/363**，文档测试通过 **3/3**。 [依赖与复测命令](../vendor/quinn-proto-jls/README.md) · [实机对照](app-cases/shadowquic-carrier-parity.py)
 - `type: shadowquic` 出站可在同一条 JLS QUIC 连接上复用 TCP 和 UDP。固定版 mihomo、独立 Mahoro 和 Front Door 的 **12/12** 组对照覆盖 v1/v2、DATAGRAM 和可靠流、IPv4/IPv6 多目标、空数据报、并发关联和关闭后重建。已接入 ALPN、保活、流数、接收窗口、DATAGRAM 帧上限、MTU 发现及 Cubic/NewReno。自动版本协商、0-RTT、BBR 和 Brutal 带宽协商仍待迁移。 [ShadowQUIC 出站实机对照](app-cases/shadowquic-outbound-parity.py) · [mihomo 配置](https://wiki.metacubex.one/en/config/proxies/shadowquic/)
 - ShadowQUIC 出站支持 `dialer-proxy`，与 DoQ 共用有界 UDP 转发队列。SOCKS5 上游的 **12/12** 组对照覆盖 QUIC v1/v2 与两种 UDP 模式，并用上游连接记录核对 QUIC 只占用一条 UDP 关联。直连和代理用例的 Front Door 回退日志均为空，DoQ 直连与 `respect-rules` 路由回归通过。 [ShadowQUIC 代理拨号对照](app-cases/shadowquic-outbound-parity.py) · [DoQ 路由对照](app-cases/dns-quic-routing-parity.py)
-- 命名 ShadowQUIC 入站接入真实 TCP/UDP 隧道、`IN-USER` 和控制面连接信息。三个二进制交叉作为客户端和服务端，固定 QUIC v1/v2 各跑两种 UDP 模式，**36/36** 通过。普通 QUIC 和错误凭据经 `jls-upstream` 进入原生 UDP 路由，支持按规则选路、显式代理及转发限速。**6/6** 组对照通过普通 QUIC 转发、经 SOCKS5 代理和同端口凭据重载。普通 QUIC 的多路径转发、跨多个 Initial 的鉴权、连接统计扩展及高级 QUIC 参数仍待迁移。 [认证流量实机对照](app-cases/shadowquic-outbound-parity.py) · [转发和重载实机对照](app-cases/shadowquic-inbound-parity.py)
+- 命名 ShadowQUIC 入站接入真实 TCP/UDP 隧道、`IN-USER` 和控制面连接信息。三个二进制交叉作为客户端和服务端，固定 QUIC v1/v2 各跑两种 UDP 模式，**36/36** 通过。普通 QUIC 和错误凭据经 `jls-upstream` 进入原生 UDP 路由，支持按规则选路、显式代理及转发限速。**6/6** 组对照通过普通 QUIC 转发、经 SOCKS5 代理和同端口凭据重载。普通 QUIC 的多路径转发、跨多个 Initial 的鉴权及高级 QUIC 参数仍待迁移。 [认证流量实机对照](app-cases/shadowquic-outbound-parity.py) · [转发和重载实机对照](app-cases/shadowquic-inbound-parity.py)
+- JLS 客户端认证后可查询连接的丢包数、发送包数、毫秒 RTT 和当前 MTU。QUIC v1/v2 的 **6/6** 组实机对照校验返回长度和字节序、数据传输后发送包数递增，以及未知扩展和用户管理返回 `NotAvailable`。 [连接统计实机对照](app-cases/shadowquic-inbound-parity.py)
 
 ## VLESS UDP
 

@@ -79,7 +79,9 @@ async fn serve(
                                 let session = session.clone();
                                 let user = user.clone();
                                 streams.spawn(async move {
-                                    let request = session.read_request(send, receive).await?;
+                                    let Some(request) = session.read_request(send, receive).await? else {
+                                        return Ok(());
+                                    };
                                     let tunnel = live.borrow().running.tunnel.clone();
                                     shadowquic::handle_request(
                                         request, ProxyConnection::new(peer, local, None), user,

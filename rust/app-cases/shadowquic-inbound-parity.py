@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ShadowQUIC listener fallback routing and reload with pinned mihomo."""
+"""Compare ShadowQUIC listener statistics, fallback routing and reload with pinned mihomo."""
 
 import argparse
 from contextlib import contextmanager, ExitStack
@@ -53,7 +53,7 @@ def verify(probe, binary, original, version, target):
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
         command = [probe, "client", version, peer, str(target)]
         cover_command = [probe, "cover-client", version, peer, certificate]
-        subprocess.run([*command, PASSWORD], check=True, timeout=6)
+        subprocess.run([probe, "stats", version, peer, str(target), PASSWORD], check=True, timeout=6)
         subprocess.run(cover_command, check=True, timeout=6)
         upstream = [row for row in snapshot(ctl)["connections"] or []
                     if row["metadata"]["destinationPort"] == str(cover)]
@@ -74,7 +74,7 @@ def verify(probe, binary, original, version, target):
                     if row["metadata"]["destinationPort"] == str(cover)]
         assert upstream, snapshot(hop_ctl)
         assert not log.exists() or not log.read_bytes(), log
-    print(f"{binary}: {version} ordinary QUIC, rule-based and explicit upstream, stale credential and reload passed",
+    print(f"{binary}: {version} stats, ordinary QUIC, rule-based and explicit upstream, stale credential and reload passed",
           flush=True)
 
 

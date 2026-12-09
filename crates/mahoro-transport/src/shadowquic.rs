@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use bytes::{BufMut, BytesMut};
 use quinn_jls::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
 
@@ -20,6 +21,13 @@ pub use server::{FallbackFlow, Server, ServerOptions};
 const CONNECT: u8 = 1;
 const ASSOCIATE_DATAGRAM: u8 = 3;
 const ASSOCIATE_STREAM: u8 = 4;
+const EXTENSION: u8 = 0xff;
+const EXTENSION_CONNECTION: u64 = 1;
+const EXTENSION_USER: u64 = 2;
+const EXTENSION_BRUTAL: u64 = 0x6d69_686f_6d6f_0001;
+const EXTENSION_GET_STATS: u8 = 0;
+const EXTENSION_NOT_AVAILABLE: [u8; 2] = [1, 0];
+const CONNECTION_STATS_SIZE: u32 = 26;
 
 pub fn parse_version(value: &str) -> Result<u32, String> {
     match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -80,27 +88,67 @@ impl Session {
         self: &Arc<Self>,
         send: SendStream,
         mut receive: RecvStream,
-    ) -> io::Result<Request> {
+    ) -> io::Result<Option<Request>> {
         let command = receive.read_u8().await?;
-        match command {
+        let request = match command {
             CONNECT => {
                 let target = SocksAddr::read_async(&mut receive).await?;
-                Ok(Request::Connect(target, self.stream(send, receive)))
+                Request::Connect(target, self.stream(send, receive))
             }
             ASSOCIATE_DATAGRAM | ASSOCIATE_STREAM => {
                 SocksAddr::read_async(&mut receive).await?;
-                Ok(Request::Associate(Association::new(
+                Request::Associate(Association::new(
                     self,
                     send,
                     receive,
                     command == ASSOCIATE_STREAM,
-                )))
+                ))
             }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unknown ShadowQUIC command",
-            )),
+            EXTENSION => {
+                self.handle_extension(send, receive).await?;
+                return Ok(None);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown ShadowQUIC command",
+                ));
+            }
+        };
+        Ok(Some(request))
+    }
+
+    async fn handle_extension(
+        &self,
+        mut send: SendStream,
+        mut receive: RecvStream,
+    ) -> io::Result<()> {
+        let opcode = receive.read_u64().await?;
+        let stats_requested = match opcode {
+            EXTENSION_CONNECTION => receive.read_u8().await? == EXTENSION_GET_STATS,
+            EXTENSION_USER => {
+                receive.read_u8().await?;
+                false
+            }
+            EXTENSION_BRUTAL => return Ok(()),
+            _ => false,
+        };
+        if stats_requested {
+            let stats = self.connection.stats().path;
+            let mut response = BytesMut::with_capacity(5 + CONNECTION_STATS_SIZE as usize);
+            response.put_u8(0);
+            response.put_u32(CONNECTION_STATS_SIZE);
+            response.put_u64(stats.lost_packets);
+            response.put_u64(stats.sent_packets);
+            response.put_f64(stats.rtt.as_secs_f64() * 1_000.0);
+            response.put_u16(stats.current_mtu);
+            send.write_all(&response).await.map_err(io::Error::other)?;
+        } else {
+            send.write_all(&EXTENSION_NOT_AVAILABLE)
+                .await
+                .map_err(io::Error::other)?;
         }
+        send.finish().map_err(io::Error::other)
     }
 
     pub async fn connect(self: &Arc<Self>, target: &SocksAddr) -> io::Result<Stream> {

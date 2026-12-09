@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn_jls::{ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, rustls};
+use quinn_jls::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, rustls,
+};
 use quinn_proto_jls::QUIC_VERSION_2;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
@@ -32,7 +34,13 @@ fn connect_header(target_port: u16) -> [u8; 8] {
     [1, 1, 127, 0, 0, 1, high, low]
 }
 
-async fn client(version: u32, peer: SocketAddr, target_port: u16, password: &str) -> Result<()> {
+async fn client(
+    version: u32,
+    peer: SocketAddr,
+    target_port: u16,
+    password: &str,
+    check_stats: bool,
+) -> Result<()> {
     let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
@@ -43,14 +51,49 @@ async fn client(version: u32, peer: SocketAddr, target_port: u16, password: &str
     let endpoint = endpoint(version, None)?;
     let connection = endpoint.connect_with(config, peer, SNI)?.await?;
     assert_eq!(connection.is_jls(), Some(true));
+    let before = if check_stats {
+        Some(connection_stats(&connection).await?)
+    } else {
+        None
+    };
     let (mut send, mut receive) = connection.open_bi().await?;
     send.write_all(&connect_header(target_port)).await?;
     send.write_all(MESSAGE).await?;
     send.finish()?;
     assert_eq!(receive.read_to_end(MESSAGE.len()).await?, MESSAGE);
+    if let Some(before) = before {
+        assert!(connection_stats(&connection).await? > before);
+        for (opcode, subcommand) in [(1, Some(1)), (2, Some(0)), (3, None)] {
+            assert_eq!(extension(&connection, opcode, subcommand).await?, [1, 0]);
+        }
+    }
     // Keep the endpoint alive while it sends the ACK for the response FIN.
     let _ = tokio::time::timeout(Duration::from_millis(200), connection.closed()).await;
     Ok(())
+}
+
+async fn extension(conn: &Connection, opcode: u64, subcommand: Option<u8>) -> Result<Vec<u8>> {
+    let (mut send, mut receive) = conn.open_bi().await?;
+    let mut request = vec![0xff];
+    request.extend_from_slice(&opcode.to_be_bytes());
+    request.extend(subcommand);
+    send.write_all(&request).await?;
+    send.finish()?;
+    Ok(receive.read_to_end(31).await?)
+}
+
+async fn connection_stats(conn: &Connection) -> Result<u64> {
+    let response = extension(conn, 1, Some(0)).await?;
+    assert_eq!(response.len(), 31);
+    assert_eq!(&response[..5], &[0, 0, 0, 0, 26]);
+    let lost = u64::from_be_bytes(response[5..13].try_into()?);
+    let sent = u64::from_be_bytes(response[13..21].try_into()?);
+    let rtt_ms = f64::from_be_bytes(response[21..29].try_into()?);
+    let mtu = u16::from_be_bytes(response[29..31].try_into()?);
+    assert!(sent > 0 && sent >= lost);
+    assert!(rtt_ms.is_finite() && rtt_ms > 0.0);
+    assert!((1200..=65527).contains(&mtu));
+    Ok(sent)
 }
 
 async fn listener(version: u32) -> Result<()> {
@@ -160,12 +203,13 @@ async fn main() -> Result<()> {
     }
     let run = async {
         match mode.as_str() {
-            "client" => {
+            "client" | "stats" => {
                 client(
                     version,
                     args.next().ok_or("missing peer")?.parse()?,
                     args.next().ok_or("missing target port")?.parse()?,
                     &args.next().ok_or("missing password")?,
+                    mode == "stats",
                 )
                 .await
             }
@@ -179,7 +223,7 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
-            _ => Err("expected client, listener, cover-client, or cover-listener".into()),
+            _ => Err("expected client, listener, cover-client, cover-listener, or stats".into()),
         }
     };
     tokio::time::timeout(Duration::from_secs(4), run).await?
