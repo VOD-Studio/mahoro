@@ -27,7 +27,7 @@ use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
-use mahoro_transport::mkcp;
+use mahoro_transport::{mekya, mkcp};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
@@ -340,32 +340,56 @@ impl ProxyListeners {
                     continue;
                 }
                 let address = named_endpoint(&base.listen, port);
-                let listener = match bind_endpoint(&address, transport, base.routing_mark, options)
-                    .await
-                {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        eprintln!("Listener {} listen err: {error}", base.name);
-                        if matches!(auth, Authentication::Snell(_)) || active.config.mkcp.is_some()
-                        {
-                            bound.clear();
+                let listener =
+                    match bind_endpoint(&address, transport, base.routing_mark, options).await {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            eprintln!("Listener {} listen err: {error}", base.name);
+                            if matches!(auth, Authentication::Snell(_))
+                                || active.config.mkcp.is_some()
+                                || active.config.mekya.is_some()
+                            {
+                                bound.clear();
+                            }
+                            break;
                         }
-                        break;
-                    }
-                };
+                    };
                 bound.insert((port, transport), listener);
             }
             for ((port, transport), listener) in bound {
                 let mut stop = None;
-                let task = match (listener, &active.config.mkcp) {
-                    (BoundListener::Tcp(listener), _) => tokio::spawn(serve(
+                let task = match (listener, &active.config.mkcp, &active.config.mekya) {
+                    (BoundListener::Tcp(listener), _, Some(options)) => {
+                        let server = listener
+                            .local_addr()
+                            .and_then(|addr| mekya::Server::new(addr, options.clone()));
+                        let server = match server {
+                            Ok(server) => server,
+                            Err(error) => {
+                                eprintln!("Listener {} listen err: {error}", base.name);
+                                continue;
+                            }
+                        };
+                        let (close, closing) = oneshot::channel();
+                        stop = Some(close);
+                        tokio::spawn(serve_mekya(
+                            listener,
+                            server,
+                            active.config.clone(),
+                            auth.clone(),
+                            live.clone(),
+                            active.tls.as_ref().map(|tls| tls.acceptor.clone()),
+                            closing,
+                        ))
+                    }
+                    (BoundListener::Tcp(listener), _, None) => tokio::spawn(serve(
                         listener,
                         active.config.clone(),
                         auth.clone(),
                         live.clone(),
                         active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                     )),
-                    (BoundListener::Udp(socket), Some(options)) => {
+                    (BoundListener::Udp(socket), Some(options), _) => {
                         let listener = match mkcp::Listener::bind(socket, options.clone()) {
                             Ok(listener) => listener,
                             Err(error) => {
@@ -384,7 +408,7 @@ impl ProxyListeners {
                             closing,
                         ))
                     }
-                    (BoundListener::Udp(socket), None) => {
+                    (BoundListener::Udp(socket), None, _) => {
                         let config = active.config.clone();
                         let udp_sessions = udp_sessions.clone();
                         let live = live.clone();
@@ -423,6 +447,14 @@ impl Drop for ProxyListeners {
 }
 
 fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
+    if config.mekya.is_some() {
+        if config.mkcp.is_some() {
+            return Err("mkcp-config is unavailable in mekya".to_owned());
+        }
+        if !config.websocket_path.is_empty() || !config.grpc_service_name.is_empty() {
+            return Err("ws and grpc are unavailable in mekya".to_owned());
+        }
+    }
     let options = &config.tls;
     let missing_cert = options.certificate.is_empty() || options.private_key.is_empty();
     if missing_cert
@@ -464,6 +496,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         tls::HttpProtocols {
             websocket: !config.websocket_path.is_empty(),
             grpc: !config.grpc_service_name.is_empty(),
+            mekya: config.mekya.is_some(),
         },
     )?;
     let security_modes = [
@@ -579,7 +612,7 @@ async fn serve(
                 .brutal
                 .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
             let connection = ProxyConnection::new(peer, local, socket.as_ref());
-            serve_connection(stream, connection, &config, &auth, &current, tls).await;
+            serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
         });
     }
 }
@@ -602,13 +635,52 @@ async fn serve_mkcp(
                 let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 connections.spawn(async move {
-                    serve_connection(stream, connection, &config, &auth, &current, tls).await;
+                    serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
                 });
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
     listener.shutdown().await;
+    connections.shutdown().await;
+}
+
+async fn serve_mekya(
+    listener: TcpListener,
+    mut server: mekya::Server,
+    config: Arc<NamedProxyConfig>,
+    auth: Authentication,
+    live: watch::Receiver<Arc<Live>>,
+    tls: Option<tls::Acceptor>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            (stream, peer, local) = next_connection(&listener, &config.listener.name) => {
+                let current = live.borrow().clone();
+                let connection = ProxyConnection::new(peer, local, None);
+                let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
+                let sessions = server.sessions();
+                connections.spawn(async move {
+                    serve_connection(stream, connection, &config, &auth, &current, tls, Some(&sessions)).await;
+                });
+            }
+            incoming = server.accept() => {
+                let Ok(stream) = incoming else { break };
+                let current = live.borrow().clone();
+                let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
+                let (config, auth) = (config.clone(), auth.clone());
+                connections.spawn(async move {
+                    let _ = handle_proxy(stream, connection, &config, &auth, &current, "").await;
+                });
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+    drop(listener);
+    server.shutdown().await;
     connections.shutdown().await;
 }
 
@@ -619,6 +691,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     auth: &Authentication,
     current: &Live,
     tls: Option<tls::Acceptor>,
+    sessions: Option<&mekya::Sessions>,
 ) {
     match tls {
         Some(tls::Acceptor::Restls(acceptor)) => {
@@ -626,7 +699,8 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone())
                 .await
             {
-                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                let _ =
+                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
         Some(tls::Acceptor::Jls(acceptor)) => {
@@ -634,19 +708,22 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone())
                 .await
             {
-                let _ = handle_proxy(stream, connection, config, auth, current, &user).await;
+                let _ = handle_carrier(stream, connection, config, auth, current, &user, sessions)
+                    .await;
             }
         }
         Some(tls::Acceptor::Rustls(tls_config)) => {
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
             if let Ok(stream) = acceptor.accept(stream).await {
-                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                let _ =
+                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
         #[cfg(feature = "controller-ech")]
         Some(tls::Acceptor::Ech(acceptor)) => {
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                let _ =
+                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
         None => match &config.shadow_tls {
@@ -655,28 +732,49 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     .await
                     .is_ok()
                 {
-                    let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                    let _ = handle_carrier(stream, connection, config, auth, current, "", sessions)
+                        .await;
                 }
             }
             Some(ShadowTls::V2(options)) => {
                 if let Ok(Some(stream)) =
                     relay_shadow_tls_v2(stream, options, current.running.tunnel.clone()).await
                 {
-                    let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                    let _ = handle_carrier(stream, connection, config, auth, current, "", sessions)
+                        .await;
                 }
             }
             Some(ShadowTls::V3(options)) => {
                 if let Ok(Some((stream, user))) =
                     relay_shadow_tls_v3(stream, options, current.running.tunnel.clone()).await
                 {
-                    let _ = handle_proxy(stream, connection, config, auth, current, user).await;
+                    let _ =
+                        handle_carrier(stream, connection, config, auth, current, user, sessions)
+                            .await;
                 }
             }
             None => {
-                let _ = handle_proxy(stream, connection, config, auth, current, "").await;
+                let _ =
+                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         },
     }
+}
+
+async fn handle_carrier<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: IO,
+    connection: ProxyConnection,
+    config: &NamedProxyConfig,
+    auth: &Authentication,
+    current: &Live,
+    transport_user: &str,
+    sessions: Option<&mekya::Sessions>,
+) -> io::Result<()> {
+    if let Some(sessions) = sessions {
+        sessions.clone().serve(stream, connection.peer).await;
+        return Ok(());
+    }
+    handle_proxy(stream, connection, config, auth, current, transport_user).await
 }
 
 fn route(config: &NamedProxyConfig) -> ProxyRoute<'_> {

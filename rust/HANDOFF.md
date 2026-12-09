@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **58 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **59 / 187**。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## DNS 监听
 
@@ -72,7 +72,8 @@
 - mKCP 可靠流和 UDP 监听通过 **14/14** Go 双向互通，每个方向同时发送和接收 128 KiB。对照包含所有前缀、带种子的 AES-GCM 和丢包乱序。原生测试验证了有限读写缓冲、并发会话、监听关闭和 EOF 前交付剩余数据。Rust 拒绝超出 UDP 数据报上限的 MTU 与超过 1 秒的 TTI。[Go 互通对端](app-cases/fixtures/mkcp-stream-probe.go)
 - VMess 出站通过 `network: mkcp` 或 `network: kcp` 使用 `mkcp-opts`，命名入站通过 `mkcp-config` 启用 UDP 监听。参考 mihomo、独立 Mahoro 和 Front Door 的默认与 Linux `controller-ech` 构建各通过 **136/136** 项实机对照，覆盖明文、TLS 和 ECH、AEAD 和旧版 `alterId`、TCP 和三种 UDP 模式、独立 SOCKS5 `dialer-proxy`、拒绝未知 UUID 以及同端口改凭据后关闭旧会话。Front Door 回退日志为空。[VMess mKCP 实机对照](app-cases/vmess-inbound-parity.py)
 - Mekya 客户端传输已接通 mKCP。分包使用两字节大端长度，单个会话使用稳定的 `X-Session-ID`，按轮询间隔和首包后的写入延迟聚合请求，并按配置上限拆分请求。Rust 客户端与参考 Go 服务端在 HTTP/1.1 和 h2c 上均通过 128 KiB 双向同时传输，共 **2/2**。单个数据报无法装入请求时，Rust 结束该会话。[Go 互通对端](app-cases/fixtures/mekya-client-probe.go)
-- VMess 出站支持 `network: mekya` 和 `mekya-opts`。对照固定版本的 Go 命名入站，参考 mihomo、独立 Mahoro 和 Front Door 共通过 **12/12** 组实机用例，覆盖 h2c、TLS 协商的 HTTP/2 和 HTTP/1.1、证书固定、TCP 与三种 UDP 模式。通过 SOCKS5 `dialer-proxy` 实测两个 HTTP/2 连接服务同一出站的并发会话。各客户端通过 8 项配置校验，Front Door 实机回退日志为空。参考 Go 的 HTTP/1.1 首轮出现一次连接重置，重跑通过。命名 Mekya 入站仍待迁移。[VMess Mekya 出站实机对照](app-cases/vmess-mekya-outbound-parity.py)
+- VMess 出站支持 `network: mekya` 和 `mekya-opts`。对照固定版本的 Go 命名入站，参考 mihomo、独立 Mahoro 和 Front Door 共通过 **12/12** 组实机用例，覆盖 h2c、TLS 协商的 HTTP/2 和 HTTP/1.1、证书固定、TCP 与三种 UDP 模式。通过 SOCKS5 `dialer-proxy` 实测两个 HTTP/2 连接服务同一出站的并发会话。各客户端通过 8 项配置校验，Front Door 实机回退日志为空。参考 Go 的 HTTP/1.1 首轮出现一次连接重置，重跑通过。[VMess Mekya 出站实机对照](app-cases/vmess-mekya-outbound-parity.py)
+- 命名 `vmess` 入站通过 `mekya-config` 启用。参考 mihomo、独立 Mahoro 和 Front Door 共通过 **20/20** 组实机对照，覆盖 h2c、TLS HTTP/2 和 HTTP/1.1、TCP 与三种 UDP 模式、并发会话及 SOCKS5 链路。核对错误响应体、缺省会话 ID、TLS 默认选择 HTTP/2、拒绝与 mKCP 或 WebSocket/gRPC 同时启用，以及同端口重载后清理旧 TCP 连接和拒绝旧凭据。原生会话表在收到后续请求时回收闲置超过 240 秒且已无活跃流的条目。Front Door 实机回退日志为空。[VMess Mekya 实机对照](app-cases/vmess-mekya-outbound-parity.py)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -371,6 +372,7 @@ MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchang
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mekya-go-peer ../../rust/app-cases/fixtures/mekya-client-probe.go)
 MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_mekya_client_exchanges_with_the_pinned_go_listener -- --ignored --nocapture
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-mekya-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo

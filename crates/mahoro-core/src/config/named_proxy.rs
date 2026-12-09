@@ -1,13 +1,13 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
-use mahoro_transport::mkcp;
 use mahoro_transport::shadowsocks::SsCipherKind;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
 use mahoro_transport::vless::map_uuid;
+use mahoro_transport::{mekya, mkcp};
 
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
@@ -30,6 +30,7 @@ pub struct NamedProxyConfig {
     pub uuid_users: Vec<([u8; 16], String)>,
     pub vmess_users: Vec<NamedVmessUser>,
     pub mkcp: Option<mkcp::Config>,
+    pub mekya: Option<mekya::ServerOptions>,
     pub mux: MuxOptions,
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
@@ -360,6 +361,7 @@ impl NamedProxyConfig {
         let mut uuid_users = Vec::new();
         let mut vmess_users = Vec::new();
         let mut mkcp = None;
+        let mut mekya = None;
         let mut mux = MuxOptions::default();
         let mut shadow_tls = None;
         let mut jls = None;
@@ -445,6 +447,7 @@ impl NamedProxyConfig {
         } else if is_vmess {
             vmess_users = collect_error(&mut errors, decode_vmess_users(fields.get("users")));
             mkcp = collect_error(&mut errors, decode_mkcp(fields.get("mkcp-config")));
+            mekya = collect_error(&mut errors, decode_mekya(fields.get("mekya-config")));
             websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
             grpc_service_name = collect_error(
                 &mut errors,
@@ -454,14 +457,11 @@ impl NamedProxyConfig {
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             jls = parse_jls(fields.get("jls-config"));
             restls = parse_restls(fields.get("res-tls"));
-            let extra_options =
-                ["tlsmirror-config", "mekya-config"]
-                    .into_iter()
-                    .any(|key| match fields.get(key) {
-                        None | Some(DynValue::Null) => false,
-                        Some(DynValue::Map(map)) => !map.is_empty(),
-                        Some(_) => true,
-                    });
+            let extra_options = match fields.get("tlsmirror-config") {
+                None | Some(DynValue::Null) => false,
+                Some(DynValue::Map(map)) => !map.is_empty(),
+                Some(_) => true,
+            };
             NamedProxyProtocol::Vmess {
                 extra_transport: extra_options
                     || tls_proxy_needs_extra_transport(
@@ -576,6 +576,7 @@ impl NamedProxyConfig {
             uuid_users,
             vmess_users,
             mkcp,
+            mekya,
             mux,
             shadow_tls,
             jls,
@@ -1023,6 +1024,21 @@ fn decode_mkcp(value: Option<&DynValue>) -> Result<Option<mkcp::Config>, String>
     } else {
         Ok(None)
     }
+}
+
+fn decode_mekya(value: Option<&DynValue>) -> Result<Option<mekya::ServerOptions>, String> {
+    let fields = match value {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(fields)) => StructureDecoder::new_proxy_or_inbound(fields),
+        Some(_) => return Err("'mekya-config' is not a map".to_owned()),
+    };
+    let config =
+        mekya::ServerOptions::decode(&fields).map_err(|error| format!("mekya-config: {error}"))?;
+    if !decode_flag(&fields, "enable", false)? {
+        return Ok(None);
+    }
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(Some(config))
 }
 
 fn decode_vmess_users(value: Option<&DynValue>) -> Result<Vec<NamedVmessUser>, String> {

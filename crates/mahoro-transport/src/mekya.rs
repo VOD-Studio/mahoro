@@ -1,5 +1,9 @@
 //! Mekya transports mKCP datagrams in length-prefixed HTTP request and response bodies.
 
+mod server;
+
+pub use server::{Server, ServerOptions, Sessions};
+
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;

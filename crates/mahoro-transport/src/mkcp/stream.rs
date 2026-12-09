@@ -229,19 +229,23 @@ pub struct Listener {
 impl Listener {
     pub fn bind(socket: UdpSocket, config: Config) -> io::Result<Self> {
         let local = socket.local_addr()?;
+        Self::start(ListenerSocket::Udp(Arc::new(socket)), local, config)
+    }
+
+    pub(crate) fn listen_relay(
+        incoming: mpsc::Receiver<RelayedPacket>,
+        local: SocketAddr,
+        config: Config,
+    ) -> io::Result<Self> {
+        Self::start(ListenerSocket::Relay(incoming), local, config)
+    }
+
+    fn start(input: ListenerSocket, local: SocketAddr, config: Config) -> io::Result<Self> {
         let codec = PacketCodec::new(&config.seed, &config.header);
         let limits = config.limits(&codec)?;
         let (accept, accepted) = mpsc::channel(QUEUE_CAPACITY);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(listen(
-            Arc::new(socket),
-            config,
-            codec,
-            limits,
-            local,
-            accept,
-            stopped,
-        ));
+        let task = tokio::spawn(listen(input, config, codec, limits, local, accept, stopped));
         Ok(Self {
             accepted,
             task,
@@ -277,8 +281,69 @@ impl Drop for Listener {
     }
 }
 
+pub(crate) trait DatagramReply: Send + Sync {
+    fn send(&self, packet: &[u8]);
+}
+
+pub(crate) struct RelayedPacket {
+    pub payload: Bytes,
+    pub route: u64,
+    pub peer: SocketAddr,
+    pub reply: Arc<dyn DatagramReply>,
+}
+
+enum ListenerSocket {
+    Udp(Arc<UdpSocket>),
+    Relay(mpsc::Receiver<RelayedPacket>),
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum PeerKey {
+    Udp(SocketAddr),
+    Relay(u64),
+}
+
+enum Reply {
+    Udp(Arc<UdpSocket>, SocketAddr),
+    Relay(Arc<dyn DatagramReply>),
+}
+
+struct ReceivedPacket {
+    size: usize,
+    peer: SocketAddr,
+    key: PeerKey,
+    reply: Reply,
+}
+
+impl ListenerSocket {
+    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<ReceivedPacket> {
+        match self {
+            Self::Udp(socket) => {
+                let (size, peer) = socket.recv_from(buffer).await?;
+                Ok(ReceivedPacket {
+                    size,
+                    peer,
+                    key: PeerKey::Udp(peer),
+                    reply: Reply::Udp(socket.clone(), peer),
+                })
+            }
+            Self::Relay(incoming) => {
+                let packet = incoming.recv().await.ok_or(io::ErrorKind::NotConnected)?;
+                let size = packet.payload.len().min(buffer.len());
+                buffer[..size].copy_from_slice(&packet.payload[..size]);
+                Ok(ReceivedPacket {
+                    size,
+                    peer: packet.peer,
+                    key: PeerKey::Relay(packet.route),
+                    reply: Reply::Relay(packet.reply),
+                })
+            }
+        }
+    }
+}
+
 async fn listen(
-    socket: Arc<UdpSocket>,
+    mut input: ListenerSocket,
     config: Config,
     codec: PacketCodec,
     limits: Limits,
@@ -292,12 +357,12 @@ async fn listen(
     loop {
         tokio::select! {
             _ = &mut stopped => break,
-            received = socket.recv_from(&mut buffer) => {
-                let Ok((size, peer)) = received else { break };
-                let segments = codec.open(&mut buffer[..size]);
+            received = input.recv(&mut buffer) => {
+                let Ok(packet) = received else { break };
+                let segments = codec.open(&mut buffer[..packet.size]);
                 let Some(first) = segments.first() else { continue };
                 let conv = first.conversation;
-                let key = (peer, conv);
+                let key = (packet.key, conv);
                 if let Some(sender) = sessions.get(&key) {
                     let _ = sender.try_send(segments);
                     continue;
@@ -309,8 +374,8 @@ async fn listen(
                 let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
                 let _ = sender.try_send(segments);
                 sessions.insert(key, sender);
-                let (stream, worker) = stream_pair(limits, local, peer);
-                let endpoint = Endpoint::Accepted { socket: socket.clone(), peer, receiver };
+                let (stream, worker) = stream_pair(limits, local, packet.peer);
+                let endpoint = Endpoint::Accepted { reply: packet.reply, receiver };
                 let codec = PacketCodec::new(&config.seed, &config.header);
                 tasks.spawn(async move {
                     run(worker, endpoint, codec, limits, conv).await;
@@ -330,8 +395,7 @@ enum Endpoint {
     Connected(UdpSocket),
     Proxied(Box<dyn Datagram>),
     Accepted {
-        socket: Arc<UdpSocket>,
-        peer: SocketAddr,
+        reply: Reply,
         receiver: mpsc::Receiver<Vec<Segment>>,
     },
 }
@@ -354,7 +418,17 @@ impl Endpoint {
         match self {
             Self::Connected(socket) => socket.send(packet).await,
             Self::Proxied(transport) => transport.send(packet).await,
-            Self::Accepted { socket, peer, .. } => socket.send_to(packet, *peer).await,
+            Self::Accepted {
+                reply: Reply::Udp(socket, peer),
+                ..
+            } => socket.send_to(packet, *peer).await,
+            Self::Accepted {
+                reply: Reply::Relay(output),
+                ..
+            } => {
+                output.send(packet);
+                Ok(packet.len())
+            }
         }
     }
 }
