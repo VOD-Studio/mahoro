@@ -23,6 +23,7 @@ pub struct NamedProxyConfig {
     /// HTTP, SOCKS and Mixed inherit global authentication and IP policies when absent.
     pub users: Option<Vec<(String, String)>>,
     pub tls: RawTls,
+    pub padding_scheme: String,
     /// A named gRPC service or an explicit path for the listener transport.
     pub grpc_service_name: String,
     /// The route for WebSocket and HTTPUpgrade.
@@ -315,6 +316,10 @@ pub enum NamedProxyProtocol {
         allow_insecure: bool,
         extra_transport: bool,
     },
+    AnyTls {
+        allow_insecure: bool,
+        extra_transport: bool,
+    },
     Vless {
         allow_insecure: bool,
         extra_transport: bool,
@@ -339,11 +344,13 @@ impl NamedProxyConfig {
     ) -> Result<Self, ConfigError> {
         let fields = StructureDecoder::new_proxy_or_inbound(mapping);
         let trojan = kind == "trojan";
+        let is_anytls = kind == "anytls";
         let is_vless = kind == "vless";
         let is_vmess = kind == "vmess";
         let is_shadowsocks = kind == "shadowsocks";
         let is_snell = kind == "snell";
         if !trojan
+            && !is_anytls
             && !is_vless
             && !is_vmess
             && !is_shadowsocks
@@ -360,7 +367,9 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let users = if is_shadowsocks || is_snell || is_vless || is_vmess {
+        let users = if is_anytls {
+            decode_anytls_users(fields.get("users"), &mut errors)
+        } else if is_shadowsocks || is_snell || is_vless || is_vmess {
             None
         } else {
             collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
@@ -379,6 +388,7 @@ impl NamedProxyConfig {
         let mut tlsmirror = None;
         let mut shadowsocks = None;
         let mut snell = None;
+        let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
             if kind == "socks" {
@@ -405,6 +415,25 @@ impl NamedProxyConfig {
             NamedProxyProtocol::Trojan {
                 allow_insecure,
                 extra_transport: tls_proxy_needs_extra_transport(
+                    &fields,
+                    shadow_tls.is_some(),
+                    jls.is_some(),
+                    restls.is_some(),
+                ),
+            }
+        } else if is_anytls {
+            let allow_insecure =
+                collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
+            padding_scheme = collect_error(
+                &mut errors,
+                decode_text(&fields, "padding-scheme", "padding-scheme"),
+            );
+            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
+            jls = parse_jls(fields.get("jls-config"));
+            restls = parse_restls(fields.get("res-tls"));
+            NamedProxyProtocol::AnyTls {
+                allow_insecure,
+                extra_transport: encrypted_transport_needed(
                     &fields,
                     shadow_tls.is_some(),
                     jls.is_some(),
@@ -579,6 +608,7 @@ impl NamedProxyConfig {
             protocol,
             users,
             tls,
+            padding_scheme,
             grpc_service_name,
             websocket_path,
             trojan_ss,
@@ -1010,6 +1040,39 @@ fn decode_mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
         _ => return Err("'mux-option.brutal' is not a map".to_owned()),
     };
     Ok(MuxOptions { padding, brutal })
+}
+
+fn decode_anytls_users(
+    value: Option<&DynValue>,
+    errors: &mut Vec<String>,
+) -> Option<Vec<(String, String)>> {
+    let users = match value {
+        None | Some(DynValue::Null) => return None,
+        Some(DynValue::Map(users)) => users,
+        _ => {
+            let kind = match value {
+                Some(DynValue::Seq(_)) => "slice",
+                _ => go_kind(value),
+            };
+            errors.push(format!("'users' expected a map, got '{kind}'"));
+            return None;
+        }
+    };
+    let fields = StructureDecoder::new_weak(users);
+    let mut entries = Vec::with_capacity(users.len());
+    for (user, value) in users {
+        if matches!(value, DynValue::Null) {
+            errors.push(format!("filed users[{user}] invalid"));
+        } else {
+            let password = collect_error(
+                errors,
+                decode_text(&fields, user, &format!("users[{user}]")),
+            );
+            entries.push((user.clone(), password));
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Some(entries)
 }
 
 fn decode_users(

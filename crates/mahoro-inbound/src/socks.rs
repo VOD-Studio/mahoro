@@ -93,7 +93,10 @@ pub(crate) fn socks_addr_to_metadata(
         ),
         SocksAddr::Domain(host, port) => (None, host.clone(), *port),
     };
-    let sing_inbound = matches!(inbound_type, InboundType::Vmess | InboundType::Vless);
+    let sing_inbound = matches!(
+        inbound_type,
+        InboundType::Vmess | InboundType::Vless | InboundType::AnyTls
+    );
     Metadata {
         network: Network::Tcp,
         inbound_type,

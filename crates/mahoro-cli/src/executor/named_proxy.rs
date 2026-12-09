@@ -12,6 +12,7 @@ use axum_server::accept::Accept;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol, ShadowTls,
 };
+use mahoro_inbound::anytls::AnyTlsService;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
@@ -204,6 +205,7 @@ enum Authentication {
     Global,
     Local(Arc<AuthStore>),
     Trojan(Arc<TrojanUsers>),
+    AnyTls(Arc<AnyTlsService>),
     Vless(Arc<VlessService>),
     Vmess(Arc<VmessService>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
@@ -224,6 +226,11 @@ impl Authentication {
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if let Some(options) = &config.snell {
             Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
+        } else if matches!(config.protocol, NamedProxyProtocol::AnyTls { .. }) {
+            Ok(Self::AnyTls(Arc::new(AnyTlsService::new(
+                config.users.as_deref().unwrap_or_default(),
+                &config.padding_scheme,
+            )?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
             Ok(Self::Vless(Arc::new(VlessService::new(
                 &config.uuid_users,
@@ -470,6 +477,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         && matches!(
             config.protocol,
             NamedProxyProtocol::Trojan { .. }
+                | NamedProxyProtocol::AnyTls { .. }
                 | NamedProxyProtocol::Vless { .. }
                 | NamedProxyProtocol::Vmess { .. }
         )
@@ -498,6 +506,15 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         && config.jls.is_none()
     {
         return Err("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".to_owned());
+    }
+    if let NamedProxyProtocol::AnyTls { allow_insecure, .. } = config.protocol
+        && missing_cert
+        && !allow_insecure
+        && config.shadow_tls.is_none()
+        && config.restls.is_none()
+        && config.jls.is_none()
+    {
+        return Err("disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config".to_owned());
     }
     let tls = tls::ProxyTls::load(
         home,
@@ -869,6 +886,9 @@ where
             }
             return handle_trojan_route(stream, connection, route, users, tunnel).await;
         }
+        Authentication::AnyTls(service) => {
+            return service.handle(stream, connection, route, tunnel).await;
+        }
         Authentication::Vless(service) => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return service
@@ -923,6 +943,7 @@ where
             handle_mixed_route(stream, peer, local, route, auth, tunnel).await
         }
         NamedProxyProtocol::Trojan { .. }
+        | NamedProxyProtocol::AnyTls { .. }
         | NamedProxyProtocol::Vless { .. }
         | NamedProxyProtocol::Vmess { .. }
         | NamedProxyProtocol::Shadowsocks { .. }

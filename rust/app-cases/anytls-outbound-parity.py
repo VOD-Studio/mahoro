@@ -96,20 +96,19 @@ def tls_cases(stack, original, identity, include_restls):
          {"certificate": "client.pem", "private-key": "client.key"}),
     ])
     if include_restls:
-        legacy = shadow["handshake_server"](stack, identity, handler=Cover)
-        legacy.context.maximum_version = ssl.TLSVersion.TLSv1_2
-        legacy.context.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256")
-        legacy.context.set_ecdh_curve("X25519")
         script = "250?20,350~100,600"
-        modes.append(("RestlsTLS12", {
-            "res-tls": {"enable": True, "password": outer_password,
-                        "dest": f"{LOOPBACK}:{legacy.server_address[1]}", "proxy": "DIRECT", "restls-script": script},
-        }, {"sni": CERTIFICATE_NAME, "alpn": ["http/1.1"],
-            "res-tls-opts": {"password": outer_password, "version-hint": "tls12", "restls-script": script}}))
+        for hint, version in (("tls12", ssl.TLSVersion.TLSv1_2), ("tls13", ssl.TLSVersion.TLSv1_3)):
+            server = shadow["handshake_server"](stack, identity, handler=Cover)
+            server.context.minimum_version = server.context.maximum_version = version
+            modes.append((f"Restls{hint.upper()}", {
+                "res-tls": {"enable": True, "password": outer_password,
+                            "dest": f"{LOOPBACK}:{server.server_address[1]}", "proxy": "DIRECT", "restls-script": script},
+            }, {"sni": CERTIFICATE_NAME, "alpn": ["http/1.1"],
+                "restls-opts": {"password": outer_password, "version-hint": hint, "restls-script": script}}))
     return modes, {"client-ca.pem": ca.read_bytes()}, {"client.pem": client[0].read_bytes(), "client.key": client[1].read_bytes()}
 
 
-def verify(binary, original, cert, key, first, second, echo, echo_v6, security):
+def verify(binary, original, cert, key, first, second, echo, echo_v6, security, *, relay_binary=None):
     modes, relay_files, client_files = security
     relay_ctl, relay_mixed, port, ctl, mixed, hop_ctl, hop_mixed, *tls_ports = free_ports(7 + len(modes))
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
@@ -141,8 +140,8 @@ def verify(binary, original, cert, key, first, second, echo, echo_v6, security):
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-outbound-"))
         fallback = Path(directory, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        stack.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
-                                   relay_files | {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
+        stack.enter_context(daemon(relay_binary or original, json.dumps(relay), relay_ctl, relay_mixed,
+                                   relay_files | {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}, env=env))
         stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, client_files, env=env))
 
@@ -195,7 +194,7 @@ def main():
     parser.add_argument("--front-door", default="target/debug/mihomo")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
-    scope.add_argument("--restls", action="store_true", help="also run the unresolved Restls loopback probe")
+    scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:

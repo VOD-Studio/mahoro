@@ -1456,7 +1456,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || raw.tuic_server.enable
         || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "shadowsocks" | "snell" | "vless" | "vmess"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
@@ -1471,6 +1471,17 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         )
     }) {
         return Err("requested Trojan inbound transport is unavailable".to_owned());
+    }
+    if config.named_proxy.iter().any(|proxy| {
+        matches!(
+            proxy.protocol,
+            NamedProxyProtocol::AnyTls {
+                extra_transport: true,
+                ..
+            }
+        )
+    }) {
+        return Err("requested AnyTLS inbound transport is unavailable".to_owned());
     }
     if config.named_proxy.iter().any(|proxy| {
         matches!(

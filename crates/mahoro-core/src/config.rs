@@ -797,6 +797,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "socks"
                         | "mixed"
                         | "trojan"
+                        | "anytls"
                         | "shadowsocks"
                         | "snell"
                         | "vless"
