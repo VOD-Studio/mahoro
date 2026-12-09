@@ -303,7 +303,7 @@ def verify_shadow_tls_v3_randomized(binaries, original, cert, key, target, echo,
             for binary in binaries:
                 for alpn in alpns:
                     options = client_options if alpn is None else client_options | {"alpn": alpn}
-                    for _ in range(8):
+                    for _ in range(32 if group == "prime256v1" else 8):
                         hello = verify_fingerprint(binary, original, cert, key, target, echo, tls,
                                                    "randomized", inbound, options, shadow_cover_group=group)
                         extensions = dict(hello[-1])
@@ -314,15 +314,21 @@ def verify_shadow_tls_v3_randomized(binaries, original, cert, key, target, echo,
                         if alpn != []:
                             expected_alpn = {("h2",): "0003026832", ("http/1.1",): "000908687474702f312e31"}
                             assert extensions[16] == expected_alpn.get(tuple(alpn or ()), "000c02683208687474702f312e31")
-                        if group == "prime256v1" or not unadvertised_share(extensions):
+                        if unadvertised_share(extensions):
+                            continue
+                        if group == "X25519" or needs_p256_retry(extensions):
                             break
                     else:
-                        raise AssertionError(f"{binary}: randomized did not send a usable X25519 hello")
+                        raise AssertionError(f"{binary}: randomized did not exercise {group} with ALPN {alpn}")
                     print(f"{binary}: ShadowTLS v3 randomized {group} with ALPN {alpn} matched", flush=True)
 
 
 def unadvertised_share(extensions):
     return any(group not in extensions[10] for group, _, _ in extensions[51])
+
+
+def needs_p256_retry(extensions):
+    return all(group != 23 for group, _, _ in extensions[51])
 
 
 def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, server_options,
@@ -344,6 +350,8 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
         capture.fingerprint = ({"firefox": "firefox105", "safari": "safari16", "ios": "ios"}
                                .get(profile, "chrome_psk_shuffle") if restls else profile)
         capture.hellos, capture.alerts = queue.Queue(), None
+        if shadow_cover_group == "prime256v1":
+            capture.retry_hellos, capture.alerts = queue.Queue(), queue.Queue()
         capture.standard_order = inbound.get("shadow-tls", {}).get("version") == 3
         capture.reject_before_hello = jls and profile in ("android", "360")
         capture_port = flows.enter_context(serving(capture))
@@ -382,6 +390,13 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
                     reject = shadow_cover_group == "prime256v1" or unadvertised_share(extensions)
                 if reject:
                     assert stream.recv(1) == b"", "unusable randomized handshake forwarded TCP"
+                    if (shadow_cover_group == "prime256v1" and not unadvertised_share(extensions)
+                            and needs_p256_retry(extensions)):
+                        retry, same_random, changed_session_id = capture.retry_hellos.get(timeout=5)
+                        retry_extensions = dict(retry[-1])
+                        assert same_random and changed_session_id, retry
+                        assert retry_extensions[51] == ((23, 65, ""),) and 50 not in retry_extensions, retry
+                        assert capture.alerts.get(timeout=5) == b"\x02\x2f"
                     sock = udp["start_client"](flows, seconds=0.6)
                     udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"rejected handshake")
                     assert not fallback.exists() or not fallback.read_bytes(), fallback

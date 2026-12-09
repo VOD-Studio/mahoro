@@ -81,6 +81,7 @@ pub(super) struct ClientHelloInput {
     pub(super) sent_tls13_fake_ccs: bool,
     pub(super) hello: ClientHelloDetails,
     pub(super) session_id: SessionId,
+    unfinalized_session_id: Option<SessionId>,
     pub(super) server_name: ServerName<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
     pub(super) plan: Option<ClientHelloPlan>,
@@ -218,6 +219,10 @@ impl ClientHelloInput {
             sent_tls13_fake_ccs: false,
             hello,
             session_id,
+            unfinalized_session_id: plan
+                .as_ref()
+                .and_then(|plan| plan.unfinalized_retry.as_ref())
+                .map(|_| session_id),
             server_name,
             prev_ech_ext: None,
             plan,
@@ -1012,6 +1017,22 @@ fn emit_client_hello_for_retry(
     mut ech_state: Option<EchState>,
 ) -> NextStateOrError<'static> {
     let config = &input.config;
+    let retry = retryreq.and_then(|_| {
+        input
+            .plan
+            .as_mut()?
+            .unfinalized_retry
+            .take()
+    });
+    let wire_session_id = if let Some(mut plan) = retry {
+        plan.finalizer = None;
+        input.plan = Some(*plan);
+        input
+            .unfinalized_session_id
+            .unwrap_or(input.session_id)
+    } else {
+        input.session_id
+    };
     // Defense in depth: the ECH state should be None if ECH is disabled based on config
     // builder semantics.
     let forbids_tls12 = cx.common.is_quic() || ech_state.is_some();
@@ -1309,16 +1330,31 @@ fn emit_client_hello_for_retry(
     // Every extension this ClientHello carries is decided by now, so the
     // planned order can be reconciled with it -- which both the GREASE
     // positions and the order itself are read against.
-    let extension_order = planned_order.map(|order| {
-        PlannedExtensionOrder::new(
-            order
-                .as_slice()
-                .iter()
-                .map(|extension| ExtensionType::from(extension.0))
-                .collect(),
-            &exts,
-        )
-    });
+    let extension_order = if let Some(order) = planned_order {
+        let mut order: Vec<_> = order
+            .as_slice()
+            .iter()
+            .map(|extension| ExtensionType::from(extension.0))
+            .collect();
+        if input.unfinalized_session_id.is_some()
+            && exts.cookie.is_some()
+            && !order.contains(&ExtensionType::Cookie)
+        {
+            // uTLS leaves the last two extension positions out of the draw.
+            let bound = order.len().saturating_sub(2).max(1) as u32;
+            let end = u32::MAX - u32::MAX % bound;
+            let position = loop {
+                let value = crate::rand::random_u32(config.provider.secure_random)?;
+                if value < end {
+                    break (value % bound) as usize;
+                }
+            };
+            order.insert(position, ExtensionType::Cookie);
+        }
+        Some(PlannedExtensionOrder::new(order, &exts))
+    } else {
+        None
+    };
     apply_grease_plan(
         input.plan.as_ref(),
         &mut exts,
@@ -1330,7 +1366,7 @@ fn emit_client_hello_for_retry(
     let mut chp_payload = ClientHelloPayload {
         client_version: ProtocolVersion::TLSv1_2,
         random: input.random,
-        session_id: input.session_id,
+        session_id: wire_session_id,
         cipher_suites,
         compression_methods: vec![Compression::Null],
         extensions: exts,
@@ -1902,6 +1938,19 @@ impl State<ClientConnectionData> for ExpectServerHello {
             }
         };
 
+        if version == TLSv1_3
+            && self
+                .input
+                .unfinalized_session_id
+                .is_some()
+            && server_hello.session_id != self.input.session_id
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                Error::General("tls: server did not echo the legacy session ID".into()),
+            ));
+        }
+
         if server_hello.compression_method != Compression::Null {
             return Err({
                 cx.common.send_fatal_alert(
@@ -2065,6 +2114,41 @@ impl ExpectServerHelloOrHelloRetryRequest {
         // A retry request is illegal if it contains no cookie and asks for
         // retry of a group we already sent.
         let config = &self.next.input.config;
+
+        if let (Some(group), Some(plan)) = (
+            hrr.key_share,
+            self.next
+                .input
+                .plan
+                .as_ref()
+                .filter(|plan| plan.unfinalized_retry.is_some()),
+        ) {
+            let already_sent = plan
+                .raw_key_shares
+                .as_ref()
+                .is_some_and(|shares| {
+                    shares
+                        .as_slice()
+                        .iter()
+                        .any(|share| share.group() == group)
+                });
+            if already_sent || offered_key_share.contains_group(group) {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::IllegalHelloRetryRequestWithOfferedGroup,
+                ));
+            }
+            if plan
+                .advertised_supported_groups
+                .as_ref()
+                .is_some_and(|groups| !groups.as_slice().contains(&group))
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup,
+                ));
+            }
+        }
 
         if let (None, Some(req_group)) = (&hrr.cookie, hrr.key_share) {
             if offered_key_share.contains_group(req_group) {

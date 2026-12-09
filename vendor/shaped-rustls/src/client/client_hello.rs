@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::vec::Vec;
@@ -1221,6 +1222,7 @@ pub struct ClientHelloPlan {
     pub(crate) capture: Option<Arc<dyn CapturesClientHello>>,
     pub(crate) server_hello_capture: Option<Arc<dyn CapturesServerHello>>,
     pub(crate) finalizer: Option<Arc<dyn FinalizesClientHello>>,
+    pub(crate) unfinalized_retry: Option<Box<ClientHelloPlan>>,
     pub(crate) fixed_x25519: Option<FixedX25519KeyShare>,
     pub(crate) extension_order: Option<ClientHelloExtensionOrder>,
     pub(crate) extensions: Option<ClientHelloExtensionPlan>,
@@ -1283,6 +1285,13 @@ impl ClientHelloPlan {
     /// supported with active TLS 1.3 PSK binders/resumption.
     pub fn with_finalizer(mut self, finalizer: Arc<dyn FinalizesClientHello>) -> Self {
         self.finalizer = Some(finalizer);
+        self
+    }
+
+    /// Rebuild a retry using another plan and the pre-finalization legacy session ID.
+    /// The expected ServerHello echo remains the ID from the first ClientHello.
+    pub fn with_unfinalized_retry(mut self, retry: ClientHelloPlan) -> Self {
+        self.unfinalized_retry = Some(Box::new(retry));
         self
     }
 

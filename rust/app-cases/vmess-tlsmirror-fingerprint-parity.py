@@ -167,6 +167,7 @@ class Capture(socketserver.BaseRequestHandler):
             # Propagate half-closes and keep the other direction available for replies.
             routes = {self.request: cover, cover: self.request}
             records = bytearray()
+            retries = getattr(self.server, "retry_hellos", None)
             while routes:
                 readable, _, _ = select.select(routes, (), (), 5)
                 if not readable:
@@ -177,9 +178,9 @@ class Capture(socketserver.BaseRequestHandler):
                     except ConnectionResetError:
                         return
                     if data:
-                        if self.server.alerts is not None and source is self.request:
+                        if (self.server.alerts is not None or retries is not None) and source is self.request:
                             records.extend(data)
-                            self.read_alerts(records)
+                            self.read_client_records(records, hello, retries)
                         try:
                             routes[source].sendall(data)
                         except (BrokenPipeError, ConnectionResetError):
@@ -191,13 +192,19 @@ class Capture(socketserver.BaseRequestHandler):
                             if error.errno != errno.ENOTCONN:
                                 raise
 
-    def read_alerts(self, records):
+    def read_client_records(self, records, initial, retries):
         while len(records) >= 5:
             end = 5 + int.from_bytes(records[3:5])
             if len(records) < end:
                 return
-            if records[0] == 21:
+            if records[0] == 21 and self.server.alerts is not None:
                 self.server.alerts.put(bytes(records[5:end]))
+            if retries is not None and records[0] == 22 and end > 5 and records[5] == 1:
+                message = bytes(records[5:end])
+                hello, _ = client_hello(records[:5], message, self.server.fingerprint)
+                same_random = message[6:38] == initial[6:38]
+                changed_session_id = message[39:39 + message[38]] != initial[39:39 + initial[38]]
+                retries.put((hello, same_random, changed_session_id))
             del records[:end]
 
 

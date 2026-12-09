@@ -202,7 +202,7 @@ fn configure_client(
             Arc::make_mut(&mut randomized).configure_shadow_tls_v2(options.alpn == ["http/1.1"]);
         }
         if encoding == HelloEncoding::Standard {
-            Arc::make_mut(&mut randomized).configure_shadow_tls_v3(!options.alpn.is_empty());
+            Arc::make_mut(&mut randomized).configure_shadow_tls_v3(options.alpn == ["http/1.1"]);
         }
         if let HelloEncoding::Jls {
             explicit_alpn: true,

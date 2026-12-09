@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -42,15 +44,15 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | (randomized-hellos|shadowtls-v3-randomized-hellos) COUNT")
+		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | (randomized-hellos|shadowtls-v3-randomized-hellos|shadowtls-v3-randomized-retries) COUNT")
 	}
 	mode, profile := args[0], args[1]
-	if mode == "randomized-hellos" || mode == "shadowtls-v3-randomized-hellos" {
+	if mode == "randomized-hellos" || mode == "shadowtls-v3-randomized-hellos" || mode == "shadowtls-v3-randomized-retries" {
 		count, err := strconv.Atoi(profile)
 		if err != nil || count < 1 || count > 256 {
 			return fmt.Errorf("randomized-hellos requires a count from 1 to 256")
 		}
-		return randomizedHellos(count, mode == "shadowtls-v3-randomized-hellos")
+		return randomizedHellos(count, mode)
 	}
 	if mode == "cover" || mode == "cover-alert" {
 		return serveCover(profile, args[2:], mode == "cover-alert")
@@ -172,7 +174,8 @@ func run(args []string) error {
 	return err
 }
 
-func randomizedHellos(count int, shadowTLSv3 bool) error {
+func randomizedHellos(count int, mode string) error {
+	shadowTLSv3 := mode != "randomized-hellos"
 	weights := utls.DefaultWeights
 	weights.TLSVersMax_Set_VersionTLS13 = 1
 	weights.FirstKeyShare_Set_CurveP256 = 0
@@ -197,7 +200,7 @@ func randomizedHellos(count int, shadowTLSv3 bool) error {
 		var hello []byte
 		var err error
 		if shadowTLSv3 {
-			hello, err = captureShadowTLSv3Hello(preset, config)
+			hello, err = captureShadowTLSv3Hello(preset, config, mode == "shadowtls-v3-randomized-retries", n%3)
 		} else {
 			client := utls.UClient(nil, config, preset)
 			if err = client.BuildHandshakeState(); err == nil {
@@ -213,7 +216,7 @@ func randomizedHellos(count int, shadowTLSv3 bool) error {
 	return nil
 }
 
-func captureShadowTLSv3Hello(preset utls.ClientHelloID, config *utls.Config) ([]byte, error) {
+func captureShadowTLSv3Hello(preset utls.ClientHelloID, config *utls.Config, retry bool, retryMode int) ([]byte, error) {
 	config.MinVersion = utls.VersionTLS12
 	// The session bytes are normalized; installing the callback selects the
 	// standard serializer that the ShadowTLS v3 client uses before signing.
@@ -221,7 +224,7 @@ func captureShadowTLSv3Hello(preset utls.ClientHelloID, config *utls.Config) ([]
 	local, peer := net.Pipe()
 	defer local.Close()
 	defer peer.Close()
-	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+	if err := peer.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		return nil, err
 	}
 	client := utls.UClient(local, config, preset)
@@ -230,20 +233,95 @@ func captureShadowTLSv3Hello(preset utls.ClientHelloID, config *utls.Config) ([]
 			return nil, err
 		}
 	}
+	finished := make(chan error, 1)
 	go func() {
-		_ = client.Handshake()
+		finished <- client.Handshake()
 		_ = local.Close()
 	}()
+	first, err := readProbeTLSRecord(peer, 22)
+	if err != nil || !retry {
+		return first, err
+	}
+	second, err := captureRetryHello(peer, first, retryMode)
+	if err != nil {
+		return nil, err
+	}
+	if err := <-finished; err == nil || !strings.Contains(err.Error(), "server did not echo the legacy session ID") {
+		return nil, fmt.Errorf("unexpected retry result: %v", err)
+	}
+	return second, nil
+}
+
+func readProbeTLSRecord(peer net.Conn, kind byte) ([]byte, error) {
 	var record [5]byte
 	if _, err := io.ReadFull(peer, record[:]); err != nil {
 		return nil, err
 	}
-	if record[0] != 22 {
+	if record[0] != kind {
 		return nil, fmt.Errorf("unexpected TLS record: %x", record)
 	}
 	hello := make([]byte, binary.BigEndian.Uint16(record[3:]))
 	_, err := io.ReadFull(peer, hello)
 	return hello, err
+}
+
+func captureRetryHello(peer net.Conn, first []byte, retryMode int) ([]byte, error) {
+	retryRandom, _ := hex.DecodeString("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+	suite := first[73:75]
+	retryExtensions := []byte{0, 43, 0, 2, 3, 4} // TLS 1.3
+	curve, group := ecdh.P384(), byte(24)
+	if retryMode == 2 {
+		curve, group = ecdh.X25519(), 29
+	} else {
+		retryExtensions = append(retryExtensions, 0, 51, 0, 2, 0, group)
+	}
+	if retryMode != 0 {
+		retryExtensions = append(retryExtensions, 0, 44, 0, 5, 0, 3, 't', 'l', 's')
+	}
+	if err := writeProbeServerHello(peer, retryRandom, first[39:71], suite, retryExtensions); err != nil {
+		return nil, err
+	}
+	ccs, err := readProbeTLSRecord(peer, 20)
+	if err != nil || !bytes.Equal(ccs, []byte{1}) {
+		return nil, fmt.Errorf("unexpected retry CCS: %x (%v)", ccs, err)
+	}
+	second, err := readProbeTLSRecord(peer, 22)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(first[6:38], second[6:38]) || bytes.Equal(first[39:71], second[39:71]) {
+		return nil, fmt.Errorf("unexpected retry random or session ID")
+	}
+	key, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	share := key.PublicKey().Bytes()
+	serverExtensions := []byte{0, 43, 0, 2, 3, 4, 0, 51, 0, byte(4 + len(share)), 0, group, 0, byte(len(share))}
+	serverExtensions = append(serverExtensions, share...)
+	if err := writeProbeServerHello(peer, make([]byte, 32), second[39:71], suite, serverExtensions); err != nil {
+		return nil, err
+	}
+	alert, err := readProbeTLSRecord(peer, 21)
+	if err != nil || !bytes.Equal(alert, []byte{2, 47}) {
+		return nil, fmt.Errorf("unexpected retry alert: %x (%v)", alert, err)
+	}
+	return second, nil
+}
+
+func writeProbeServerHello(peer net.Conn, random, session, suite, extensions []byte) error {
+	message := []byte{2, 0, 0, 0, 3, 3}
+	message = append(message, random...)
+	message = append(message, byte(len(session)))
+	message = append(message, session...)
+	message = append(message, suite...)
+	message = append(message, 0)
+	message = binary.BigEndian.AppendUint16(message, uint16(len(extensions)))
+	message = append(message, extensions...)
+	binary.BigEndian.PutUint16(message[2:4], uint16(len(message)-4))
+	record := binary.BigEndian.AppendUint16([]byte{22, 3, 3}, uint16(len(message)))
+	_, err := peer.Write(append(record, message...))
+	return err
 }
 
 func normalizeRandomizedHello(hello []byte) {
@@ -263,6 +341,14 @@ func normalizeRandomizedHello(hello []byte) {
 				clear(shares[4:end])
 				shares = shares[end:]
 			}
+		}
+		if kind == 44 {
+			// uTLS inserts the retry cookie at a random position in the extension list.
+			cookie := bytes.Clone(extensions[:end])
+			copy(extensions, extensions[end:])
+			copy(extensions[len(extensions)-end:], cookie)
+			extensions = extensions[:len(extensions)-end]
+			continue
 		}
 		extensions = extensions[end:]
 	}

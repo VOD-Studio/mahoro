@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use hkdf::SimpleHkdf;
 use rustls_shaped::client::{
-    CapturesServerHello, ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
+    ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
     ClientHelloAdvertisedSupportedVersions, ClientHelloAlpnProtocols, ClientHelloContext,
     ClientHelloCustomizer, ClientHelloExactExtension, ClientHelloExactExtensions,
     ClientHelloExtensionOrder, ClientHelloExtensionPlan, ClientHelloForcedExtensions,
@@ -67,6 +67,7 @@ pub(super) struct Randomized {
     shares: Vec<NamedGroup>,
     versions: Vec<ProtocolVersion>,
     extensions: Vec<u16>,
+    shadow_tls_v3: bool,
 }
 
 impl Randomized {
@@ -80,15 +81,11 @@ impl Randomized {
         }
     }
 
-    pub(super) fn configure_shadow_tls_v3(&mut self, has_configured_alpn: bool) {
-        // The session ID hook serializes the resolved hello through Go's standard encoder.
-        // This drops padding and ALPS and restores extensions from the base ClientHello.
-        let has_alpn = has_configured_alpn || self.extensions.contains(&ALPN);
-        self.extensions = STANDARD_EXTENSION_ORDER
-            .iter()
-            .copied()
-            .filter(|&kind| kind != ALPN || has_alpn)
-            .collect();
+    pub(super) fn configure_shadow_tls_v3(&mut self, http1_only: bool) {
+        self.shadow_tls_v3 = true;
+        if http1_only && !self.extensions.contains(&ALPN) {
+            self.extensions.push(ALPN);
+        }
     }
 
     pub(super) fn configure_jls_alpn(&mut self, alpn: &[String]) {
@@ -243,17 +240,18 @@ impl Randomized {
             shares,
             versions,
             extensions,
+            shadow_tls_v3: false,
         })
     }
-}
 
-impl ClientHelloCustomizer for Randomized {
-    fn build_client_hello_plan(
+    fn with_extensions(
         &self,
-        context: ClientHelloContext<'_>,
-    ) -> Result<Option<ClientHelloPlan>, Error> {
-        let has = |extension| self.extensions.contains(&extension);
-        let protocols = match (has(ALPN), context.alpn_protocols) {
+        mut plan: ClientHelloPlan,
+        order: &[u16],
+        alpn: &[Vec<u8>],
+    ) -> Result<ClientHelloPlan, Error> {
+        let has = |extension| order.contains(&extension);
+        let protocols = match (has(ALPN), alpn) {
             (false, _) => Vec::new(),
             (true, []) => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             (true, configured) => configured.to_vec(),
@@ -285,30 +283,37 @@ impl ClientHelloCustomizer for Randomized {
             .into_iter()
             .filter(|&extension| !has(extension))
             .collect::<Vec<_>>();
+        plan = plan
+            .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(protocols)?)
+            .with_extension_order(ClientHelloExtensionOrder::try_from(order.to_vec())?)
+            .with_extensions(ClientHelloExtensionPlan::try_from(disabled)?)
+            .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?)
+            .with_forced_extensions(forced);
+        if has(PADDING) {
+            plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
+        }
+        Ok(plan)
+    }
+}
+
+impl ClientHelloCustomizer for Randomized {
+    fn build_client_hello_plan(
+        &self,
+        context: ClientHelloContext<'_>,
+    ) -> Result<Option<ClientHelloPlan>, Error> {
         let mut plan = ClientHelloPlan::new()
             .with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(
                 self.suites.clone(),
             )?)
             .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
                 self.groups.clone(),
-            )?)
-            .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(protocols)?)
-            .with_extension_order(ClientHelloExtensionOrder::try_from(
-                self.extensions.clone(),
-            )?)
-            .with_extensions(ClientHelloExtensionPlan::try_from(disabled)?)
-            .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?)
-            .with_forced_extensions(forced);
+            )?);
         if self.tls13() {
             let mut shares = self.shares.clone();
-            if has(CERTIFICATE_SIGNATURES) {
-                // This is ShadowTLS v3's standard-encoded randomized profile. uTLS keeps
-                // only the first classical private key, so P-256 is advertised but unusable.
-                if shares.contains(&NamedGroup::secp256r1) {
-                    shares.retain(|&group| group != NamedGroup::secp256r1);
-                    plan = plan.with_raw_key_shares(raw_p256_share(context)?);
-                }
-                plan = plan.with_server_hello_capture(Arc::new(ShadowTlsV3Retry));
+            if self.shadow_tls_v3 && shares.contains(&NamedGroup::secp256r1) {
+                // uTLS keeps only the first classical private key from the preset.
+                shares.retain(|&group| group != NamedGroup::secp256r1);
+                plan = plan.with_raw_key_shares(raw_p256_share(context)?);
             }
             plan = plan
                 .with_advertised_supported_versions(
@@ -316,26 +321,24 @@ impl ClientHelloCustomizer for Randomized {
                 )
                 .with_key_share_plan(ClientHelloKeySharePlan::try_from(shares)?);
         }
-        if has(PADDING) {
-            plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
+        let alpn = context.alpn_protocols;
+        if self.shadow_tls_v3 {
+            // The signed first hello uses the TLS serializer. uTLS rebuilds a retry
+            // from the original preset without the generated session ID.
+            let retry = self.with_extensions(plan.clone(), &self.extensions, alpn)?;
+            let has_alpn = !alpn.is_empty() || self.extensions.contains(&ALPN);
+            let order: Vec<_> = STANDARD_EXTENSION_ORDER
+                .iter()
+                .copied()
+                .filter(|&kind| kind != ALPN || has_alpn)
+                .collect();
+            plan = self
+                .with_extensions(plan, &order, alpn)?
+                .with_unfinalized_retry(retry);
+        } else {
+            plan = self.with_extensions(plan, &self.extensions, alpn)?;
         }
         Ok(Some(plan))
-    }
-}
-
-#[derive(Debug)]
-struct ShadowTlsV3Retry;
-
-impl CapturesServerHello for ShadowTlsV3Retry {
-    fn capture_server_hello(&self, _: &[u8], is_retry: bool) -> Result<(), Error> {
-        // The pinned uTLS retry rebuilds the hello with the old unsigned session ID,
-        // then rejects the echo. Terminate before offering an inconsistent session ID.
-        if is_retry {
-            return Err(Error::General(
-                "tls: server did not echo the legacy session ID".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -401,7 +404,7 @@ impl SeedStream {
 mod tests {
     use super::*;
     use rustls_shaped::ClientConnection;
-    use rustls_shaped::client::Resumption;
+    use rustls_shaped::client::{ClientHelloSessionId, FinalizesClientHello, Resumption};
     use rustls_shaped::crypto::ring;
     use rustls_shaped::pki_types::ServerName;
     use sha2::{Digest, Sha256};
@@ -424,40 +427,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn seeded_shadow_tls_v3_retries_match_pinned_mihomo_utls() {
+        let vectors = include_str!(
+            "../../../../rust/app-cases/fixtures/anytls-shadowtls-v3-randomized-retries.txt"
+        );
+        let retry_random =
+            hex::decode("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+                .unwrap();
+        for vector in vectors.lines() {
+            let (seed, expected) = vector.split_once(' ').unwrap();
+            let seed: u8 = seed.parse().unwrap();
+            let mut client = seeded_client(seed, true, true);
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            let first = &wire[5..];
+            let suite = &first[73..75];
+            let mut extensions = vec![0, 43, 0, 2, 3, 4];
+            let retry = seed % 3;
+            let (exchange, group) = if retry == 2 {
+                (ring::kx_group::X25519, 29)
+            } else {
+                extensions.extend_from_slice(&[0, 51, 0, 2, 0, 24]);
+                (ring::kx_group::SECP384R1, 24)
+            };
+            if retry != 0 {
+                extensions.extend_from_slice(&[0, 44, 0, 5, 0, 3, b't', b'l', b's']);
+            }
+            let hrr = server_hello(&retry_random, &first[39..71], suite, &extensions);
+            client.read_tls(&mut hrr.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+
+            let mut response = Vec::new();
+            client.write_tls(&mut response).unwrap();
+            assert_eq!(response[..9], [20, 3, 3, 0, 1, 1, 22, 3, 3], "seed {seed}");
+            assert_eq!(
+                response.len(),
+                11 + read_length(&response[9..]),
+                "seed {seed}"
+            );
+            let second = &mut response[11..];
+            assert_eq!(first[6..38], second[6..38], "seed {seed}");
+            assert_eq!(second[39..71], [0x5a; 32], "seed {seed}");
+
+            let mut extensions = vec![0, 43, 0, 2, 3, 4];
+            let key = exchange.start().unwrap();
+            let key_length = key.pub_key().len() as u8;
+            extensions.extend_from_slice(&[0, 51, 0, 4 + key_length, 0, group, 0, key_length]);
+            extensions.extend_from_slice(key.pub_key());
+            let echoed_retry = server_hello(&[0; 32], &second[39..71], suite, &extensions);
+            client.read_tls(&mut echoed_retry.as_slice()).unwrap();
+            assert!(
+                matches!(client.process_new_packets(), Err(Error::General(message))
+                if message == "tls: server did not echo the legacy session ID"),
+                "seed {seed}"
+            );
+            let mut alert = Vec::new();
+            client.write_tls(&mut alert).unwrap();
+            assert_eq!(alert, [21, 3, 3, 0, 2, 2, 47], "seed {seed}");
+
+            normalize_hello(second);
+            assert_eq!(hex::encode(Sha256::digest(second)), expected, "seed {seed}");
+        }
+    }
+
     fn verify_seeded_hellos(vectors: &str, shadow_tls_v3: bool) {
         for vector in vectors.lines() {
             let (seed, expected) = vector.split_once(' ').unwrap();
             let seed: u8 = seed.parse().unwrap();
-            let alpn: &[&[u8]] = if shadow_tls_v3 {
-                match seed % 4 {
-                    0 => &[b"h2", b"http/1.1"],
-                    1 => &[b"http/1.1"],
-                    2 => &[],
-                    _ => &[b"h2"],
-                }
-            } else if !seed.is_multiple_of(2) {
-                &[b"http/1.1"]
-            } else {
-                &[]
-            };
-            let mut profile = Randomized::with_seed(&[seed; 32]).unwrap();
-            if shadow_tls_v3 {
-                profile.configure_shadow_tls_v3(!alpn.is_empty());
-            }
-            let mut provider = ring::default_provider();
-            profile.configure_groups(&mut provider);
-            let mut config = rustls_shaped::ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_protocol_versions(rustls_shaped::DEFAULT_VERSIONS)
-                .unwrap()
-                .with_root_certificates(rustls_shaped::RootCertStore::empty())
-                .with_no_client_auth();
-            config.resumption = Resumption::disabled();
-            config.cert_decompressors.clear();
-            config.client_hello_customizer = Some(Arc::new(profile));
-            config.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();
-            let mut client =
-                ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
-                    .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            let mut client = seeded_client(seed, shadow_tls_v3, false);
             let mut wire = Vec::new();
             client.write_tls(&mut wire).unwrap();
             assert_eq!(wire.len(), 5 + read_length(&wire[3..]), "seed {seed}");
@@ -465,6 +503,85 @@ mod tests {
             normalize_hello(hello);
             assert_eq!(hex::encode(Sha256::digest(hello)), expected, "seed {seed}");
         }
+    }
+
+    fn seeded_client(seed: u8, shadow_tls_v3: bool, sign: bool) -> ClientConnection {
+        let alpn: &[&[u8]] = if shadow_tls_v3 {
+            match seed % 4 {
+                0 => &[b"h2", b"http/1.1"],
+                1 => &[b"http/1.1"],
+                2 => &[],
+                _ => &[b"h2"],
+            }
+        } else if !seed.is_multiple_of(2) {
+            &[b"http/1.1"]
+        } else {
+            &[]
+        };
+        let mut profile = Randomized::with_seed(&[seed; 32]).unwrap();
+        if shadow_tls_v3 {
+            profile.configure_shadow_tls_v3(alpn == [b"http/1.1"]);
+        }
+        let mut provider = ring::default_provider();
+        profile.configure_groups(&mut provider);
+        let mut config = rustls_shaped::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(rustls_shaped::DEFAULT_VERSIONS)
+            .unwrap()
+            .with_root_certificates(rustls_shaped::RootCertStore::empty())
+            .with_no_client_auth();
+        config.resumption = Resumption::disabled();
+        config.cert_decompressors.clear();
+        config.client_hello_customizer = if sign {
+            Some(Arc::new(SignedProfile(profile)))
+        } else {
+            Some(Arc::new(profile))
+        };
+        config.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();
+        ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+            .unwrap_or_else(|error| panic!("seed {seed}: {error}"))
+    }
+
+    #[derive(Debug)]
+    struct SignedProfile(Randomized);
+
+    impl ClientHelloCustomizer for SignedProfile {
+        fn build_client_hello_plan(
+            &self,
+            context: ClientHelloContext<'_>,
+        ) -> Result<Option<ClientHelloPlan>, Error> {
+            Ok(Some(
+                self.0
+                    .build_client_hello_plan(context)?
+                    .unwrap()
+                    .with_session_id(ClientHelloSessionId::try_from(vec![0x5a; 32])?)
+                    .with_finalizer(Arc::new(TestSessionId)),
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestSessionId;
+
+    impl FinalizesClientHello for TestSessionId {
+        fn finalize_client_hello(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+            bytes[39..71].fill(0);
+            Ok(())
+        }
+    }
+
+    fn server_hello(random: &[u8], session: &[u8], suite: &[u8], extensions: &[u8]) -> Vec<u8> {
+        let mut record = vec![22, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3];
+        record.extend_from_slice(random);
+        record.push(session.len() as u8);
+        record.extend_from_slice(session);
+        record.extend_from_slice(suite);
+        record.push(0);
+        record.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        record.extend_from_slice(extensions);
+        let size = record.len();
+        record[3..5].copy_from_slice(&((size - 5) as u16).to_be_bytes());
+        record[7..9].copy_from_slice(&((size - 9) as u16).to_be_bytes());
+        record
     }
 
     fn read_length(bytes: &[u8]) -> usize {
@@ -481,6 +598,12 @@ mod tests {
         while !extensions.is_empty() {
             let kind = read_length(extensions);
             let end = 4 + read_length(&extensions[2..]);
+            if kind == 44 {
+                extensions.rotate_left(end);
+                let remaining = extensions.len() - end;
+                extensions = &mut extensions[..remaining];
+                continue;
+            }
             if kind == 51 {
                 let mut shares = &mut extensions[6..end];
                 while !shares.is_empty() {
