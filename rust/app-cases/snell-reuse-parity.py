@@ -52,9 +52,12 @@ def wait_for_close(ctl, source):
 def verify(binary, original, primary, alternate, version):
     ctl, mixed, relay_ctl, relay_mixed, *ports = free_ports(7)
     listeners, nodes = [], []
-    for mode, port in zip(("plain", "http", "tls"), ports, strict=True):
+    modes = ("default", "unshaped", "unsafe-raw") if version == 6 else ("plain", "http", "tls")
+    for mode, port in zip(modes, ports, strict=True):
         options = {"name": mode, "type": "snell", "version": version, "psk": "snell-reuse-fixture", "port": port}
-        if mode != "plain":
+        if version == 6:
+            options["mode"] = mode
+        elif mode != "plain":
             options["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
         listeners.append(options | {"listen": LOOPBACK, "proxy": "Relay"})
         nodes.append(options | {"server": LOOPBACK, "reuse": version != 2})
@@ -116,7 +119,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--versions", type=int, nargs="+", choices=(2, 4, 5), default=(2,))
+    parser.add_argument("--versions", type=int, nargs="+", choices=(2, 4, 5, 6), default=(2,))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:

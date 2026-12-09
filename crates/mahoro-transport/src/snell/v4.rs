@@ -1,131 +1,124 @@
 //! Snell v4 records, also used with v5 peers.
 
 use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::{Aead, KeyInit};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use rand::RngExt;
 use rand::seq::SliceRandom;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::derive_key;
-use crate::shadowsocks::{MAX_CHUNK_SIZE, ZeroChunk, increment_nonce_le};
+use super::framed::{
+    Cipher, Codec, Framed, HEADER_LEN, SALT_LEN, SEALED_HEADER_LEN, TAG_LEN, VERSION, invalid,
+    make_header,
+};
+use crate::shadowsocks::{MAX_CHUNK_SIZE, ZeroChunk};
 
-const VERSION: u8 = 4;
-const SALT_LEN: usize = 16;
-const TAG_LEN: usize = 16;
-const HEADER_LEN: usize = 7;
-const SEALED_HEADER_LEN: usize = HEADER_LEN + TAG_LEN;
 const FRAME_SIZE: usize = 1460;
 const STREAM_GROWTH: usize = FRAME_SIZE - SEALED_HEADER_LEN - TAG_LEN;
 const INITIAL_PADDING: std::ops::Range<usize> = 256..512;
 
-struct Cipher {
-    aead: Aes128Gcm,
-    nonce: [u8; 12],
-}
-
-impl Cipher {
-    fn new(psk: &[u8], salt: &[u8]) -> io::Result<Self> {
-        let key = derive_key(psk, salt)?;
-        let aead = Aes128Gcm::new_from_slice(&key[..16]).expect("AES-128 key length");
-        Ok(Self {
-            aead,
-            nonce: [0; 12],
-        })
-    }
-
-    fn seal(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let result = self.aead.encrypt(&self.nonce.into(), payload);
-        increment_nonce_le(&mut self.nonce);
-        result.map_err(|_| io::Error::other("Snell v4 encryption failed"))
-    }
-
-    fn open(&mut self, frame: &[u8]) -> io::Result<Vec<u8>> {
-        let result = self.aead.decrypt(&self.nonce.into(), frame);
-        increment_nonce_le(&mut self.nonce);
-        result.map_err(|_| invalid("Snell v4 authentication failed"))
-    }
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 enum ReadFrame {
     Salt,
     Header,
-    Payload { padding: usize },
+    Payload { padding: usize, length: usize },
 }
 
-struct Reader {
-    cipher: Option<Cipher>,
-    frame: ReadFrame,
-    wire: Vec<u8>,
-    filled: usize,
-    plain: Bytes,
+pub(super) struct V4Codec {
+    psk: Vec<u8>,
+    read_cipher: Option<Cipher>,
+    reading: ReadFrame,
+    writer: Option<Writer>,
 }
 
-impl Reader {
-    fn new() -> Self {
-        Self {
-            cipher: None,
-            frame: ReadFrame::Salt,
-            wire: vec![0; SALT_LEN],
-            filled: 0,
-            plain: Bytes::new(),
+pub(super) type V4Stream<IO> = Framed<IO, V4Codec>;
+
+pub(super) fn stream<IO>(io: IO, psk: Vec<u8>) -> V4Stream<IO> {
+    Framed::new(
+        io,
+        V4Codec {
+            psk,
+            read_cipher: None,
+            reading: ReadFrame::Salt,
+            writer: None,
+        },
+    )
+}
+
+impl Codec for V4Codec {
+    fn input_len(&self) -> usize {
+        match self.reading {
+            ReadFrame::Salt => SALT_LEN,
+            ReadFrame::Header => SEALED_HEADER_LEN,
+            ReadFrame::Payload { padding, length } => padding + length + TAG_LEN,
         }
     }
 
-    fn consume_frame(&mut self, psk: &[u8]) -> io::Result<()> {
-        self.filled = 0;
-        match self.frame {
+    fn expects_body(&self) -> bool {
+        matches!(self.reading, ReadFrame::Payload { .. })
+    }
+
+    fn decode(&mut self, wire: &mut [u8]) -> io::Result<Option<Bytes>> {
+        match self.reading {
             ReadFrame::Salt => {
-                self.cipher = Some(Cipher::new(psk, &self.wire)?);
-                self.frame = ReadFrame::Header;
-                self.wire.resize(SEALED_HEADER_LEN, 0);
+                self.read_cipher = Some(Cipher::new(&self.psk, wire)?);
+                self.reading = ReadFrame::Header;
             }
             ReadFrame::Header => {
                 let cipher = self
-                    .cipher
+                    .read_cipher
                     .as_mut()
                     .expect("read cipher initialized by salt");
-                let header = cipher.open(&self.wire)?;
+                let header = cipher.open(wire, &[])?;
                 if header.len() != HEADER_LEN || header[0] != VERSION {
                     return Err(invalid("snell v4 invalid frame header"));
                 }
                 let padding = usize::from(u16::from_be_bytes([header[3], header[4]]));
-                let payload = usize::from(u16::from_be_bytes([header[5], header[6]]));
-                if payload == 0 {
+                let length = usize::from(u16::from_be_bytes([header[5], header[6]]));
+                if length == 0 {
                     return if padding == 0 {
                         Err(io::Error::new(io::ErrorKind::InvalidData, ZeroChunk))
                     } else {
                         Err(invalid("snell v4 zero chunk with padding"))
                     };
                 }
-                if payload > MAX_CHUNK_SIZE || padding > MAX_CHUNK_SIZE {
+                if length > MAX_CHUNK_SIZE || padding > MAX_CHUNK_SIZE {
                     return Err(invalid("snell v4 frame too large"));
                 }
-                self.frame = ReadFrame::Payload { padding };
-                self.wire.resize(padding + payload + TAG_LEN, 0);
+                self.reading = ReadFrame::Payload { padding, length };
             }
-            ReadFrame::Payload { padding } => {
-                let (padding, ciphertext) = self.wire.split_at_mut(padding);
+            ReadFrame::Payload { padding, .. } => {
+                let (padding, ciphertext) = wire.split_at_mut(padding);
                 swap_padding(padding, ciphertext);
                 let cipher = self
-                    .cipher
+                    .read_cipher
                     .as_mut()
                     .expect("read cipher initialized by salt");
-                self.plain = cipher.open(ciphertext)?.into();
-                self.frame = ReadFrame::Header;
-                self.wire.resize(SEALED_HEADER_LEN, 0);
+                let plain = cipher.open(ciphertext, &[])?;
+                self.reading = ReadFrame::Header;
+                return Ok(Some(plain.into()));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn encode(&mut self, data: &[u8], datagram: bool, wire: &mut Vec<u8>) -> io::Result<usize> {
+        if datagram && data.len() > MAX_CHUNK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snell v4 frame too large",
+            ));
+        }
+        if self.writer.is_none() {
+            self.writer = Some(Writer::new(&self.psk)?);
+        }
+        let writer = self.writer.as_mut().expect("initialized before use");
+        let n = if datagram || data.is_empty() {
+            data.len()
+        } else {
+            data.len().min(writer.stream_limit(Instant::now()))
+        };
+        writer.encode(&data[..n], wire)?;
+        Ok(n)
     }
 }
 
@@ -167,17 +160,14 @@ impl Writer {
         } else {
             0
         };
-        let mut header = [0; HEADER_LEN];
-        header[0] = VERSION;
-        header[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
-        header[5..].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        let sealed_header = self.cipher.seal(&header)?;
+        let header = make_header(pad_len, payload.len());
+        let sealed_header = self.cipher.seal(&header, &[])?;
         if let Some(salt) = self.salt.take() {
             wire.extend_from_slice(&salt);
         }
         wire.extend_from_slice(&sealed_header);
         if !payload.is_empty() {
-            let mut sealed_payload = self.cipher.seal(payload)?;
+            let mut sealed_payload = self.cipher.seal(payload, &[])?;
             if pad_len != 0 {
                 let mut padding = make_padding(&sealed_payload, pad_len);
                 swap_padding(&mut padding, &mut sealed_payload);
@@ -230,139 +220,6 @@ fn make_padding(ciphertext: &[u8], len: usize) -> Vec<u8> {
     padding
 }
 
-pub(super) struct V4Stream<IO> {
-    io: IO,
-    psk: Vec<u8>,
-    reader: Reader,
-    writer: Option<Writer>,
-    wire_out: Vec<u8>,
-    written: usize,
-    datagrams: bool,
-}
-
-impl<IO> V4Stream<IO> {
-    pub(super) fn new(io: IO, psk: Vec<u8>) -> Self {
-        Self {
-            io,
-            psk,
-            reader: Reader::new(),
-            writer: None,
-            wire_out: Vec::new(),
-            written: 0,
-            datagrams: false,
-        }
-    }
-
-    pub(super) fn frame_datagrams(&mut self) {
-        self.datagrams = true;
-    }
-
-    pub(super) fn queue_zero_chunk(&mut self) -> io::Result<()> {
-        if self.writer.is_none() {
-            self.writer = Some(Writer::new(&self.psk)?);
-        }
-        let writer = self.writer.as_mut().expect("initialized before use");
-        writer.encode(&[], &mut self.wire_out)
-    }
-}
-
-impl<IO: AsyncRead + Unpin> AsyncRead for V4Stream<IO> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let reader = &mut this.reader;
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        while reader.plain.is_empty() {
-            let mut buf = ReadBuf::new(&mut reader.wire[reader.filled..]);
-            ready!(Pin::new(&mut this.io).poll_read(cx, &mut buf))?;
-            let n = buf.filled().len();
-            if n == 0 {
-                return Poll::Ready(
-                    if reader.filled == 0 && !matches!(reader.frame, ReadFrame::Payload { .. }) {
-                        Ok(())
-                    } else {
-                        Err(io::ErrorKind::UnexpectedEof.into())
-                    },
-                );
-            }
-            reader.filled += n;
-            if reader.filled == reader.wire.len() {
-                reader.consume_frame(&this.psk)?;
-            }
-        }
-        let n = reader.plain.len().min(output.remaining());
-        output.put_slice(&reader.plain[..n]);
-        reader.plain.advance(n);
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> V4Stream<IO> {
-    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.written < self.wire_out.len() {
-            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.wire_out[self.written..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.written += n;
-        }
-        self.wire_out.clear();
-        self.written = 0;
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> AsyncWrite for V4Stream<IO> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        ready!(this.poll_pending(cx))?;
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if this.datagrams && data.len() > MAX_CHUNK_SIZE {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "snell v4 frame too large",
-            )));
-        }
-        if this.writer.is_none() {
-            this.writer = Some(Writer::new(&this.psk)?);
-        }
-        let writer = this.writer.as_mut().expect("initialized before use");
-        let n = if this.datagrams {
-            data.len()
-        } else {
-            data.len().min(writer.stream_limit(Instant::now()))
-        };
-        writer.encode(&data[..n], &mut this.wire_out)?;
-        if let Poll::Ready(result) = this.poll_pending(cx) {
-            result?;
-        }
-        Poll::Ready(Ok(n))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_pending(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_pending(cx))?;
-        Pin::new(&mut this.io).poll_shutdown(cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -387,20 +244,20 @@ mod tests {
         writer.encode(b"first", &mut wire).unwrap();
         let mut reader = Cipher::new(b"test", &wire[..SALT_LEN]).unwrap();
         let header_end = SALT_LEN + SEALED_HEADER_LEN;
-        let header = reader.open(&wire[SALT_LEN..header_end]).unwrap();
+        let header = reader.open(&wire[SALT_LEN..header_end], &[]).unwrap();
         assert_eq!(header[0], VERSION);
         assert_eq!(u16::from_be_bytes([header[3], header[4]]) as usize, initial);
         assert_eq!(&header[5..], &[0, 5]);
         let (padding, payload) = wire[header_end..].split_at_mut(initial);
         swap_padding(padding, payload);
-        assert_eq!(reader.open(payload).unwrap(), b"first");
+        assert_eq!(reader.open(payload, &[]).unwrap(), b"first");
     }
 
     #[tokio::test]
     async fn empty_record_leaves_the_next_record_readable_through_short_io() {
         let (wire_tx, wire_rx) = duplex(13);
         let writer = async {
-            let mut stream = V4Stream::new(wire_tx, b"test".to_vec());
+            let mut stream = stream(wire_tx, b"test".to_vec());
             stream.write_all(b"first").await.unwrap();
             stream.queue_zero_chunk().unwrap();
             stream.flush().await.unwrap();
@@ -408,7 +265,7 @@ mod tests {
             stream.shutdown().await.unwrap();
         };
         let reader = async {
-            let mut stream = V4Stream::new(wire_rx, b"test".to_vec());
+            let mut stream = stream(wire_rx, b"test".to_vec());
             let mut data = [0; 5];
             stream.read_exact(&mut data).await.unwrap();
             assert_eq!(&data, b"first");
@@ -431,8 +288,8 @@ mod tests {
         let mut writer = Cipher::new(b"test", &salt).unwrap();
         let mut wire = salt.to_vec();
         let header = [VERSION, 0, 0, 0, 0, 0x40, 0];
-        wire.extend_from_slice(&writer.seal(&header).unwrap());
-        let mut stream = V4Stream::new(wire.as_slice(), b"test".to_vec());
+        wire.extend_from_slice(&writer.seal(&header, &[]).unwrap());
+        let mut stream = stream(wire.as_slice(), b"test".to_vec());
         let error = stream.read_u8().await.unwrap_err();
         assert_eq!(error.to_string(), "snell v4 frame too large");
     }

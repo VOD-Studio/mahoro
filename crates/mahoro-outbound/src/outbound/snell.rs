@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_transport::snell::{SnellClient, SnellDatagrams, SnellPool, SnellVersion};
+use mahoro_transport::snell::{
+    SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
+};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
@@ -36,18 +38,19 @@ impl SnellAdapter {
             .get_i64_opt("version")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
+        let mode = fields
+            .get_string_opt("mode")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
         let version = match requested_version {
             0 | 1 => SnellVersion::V1,
             2 => SnellVersion::V2,
             3 => SnellVersion::V3,
             4 | 5 => SnellVersion::V4,
+            6 => SnellVersion::V6(V6Mode::parse(&mode)?),
             _ => return Err(format!("unsupported Snell version: {requested_version}")),
         };
-        if fields
-            .get_string_opt("mode")
-            .map_err(|error| error.to_string())?
-            .is_some_and(|mode| !mode.is_empty())
-        {
+        if requested_version != 6 && !mode.is_empty() {
             return Err("Snell mode is only supported on version 6".to_owned());
         }
         let udp = fields
@@ -63,12 +66,23 @@ impl SnellAdapter {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("snell proxy `{name}` missing `psk`"))?
             .into_bytes();
+        let obfs = SimpleObfsOptions::parse_optional(fields.get("obfs-opts"))?;
+        if requested_version == 6 {
+            validate_v6_psk(&psk)?;
+            if let Some(options) = &obfs {
+                let mode = match options.mode {
+                    super::SimpleObfsMode::Http => "http",
+                    super::SimpleObfsMode::Tls => "tls",
+                };
+                return Err(format!("snell version 6 does not support obfs mode {mode}"));
+            }
+        }
         let reuse = fields
             .get_bool_opt("reuse")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
         let pool = (matches!(version, SnellVersion::V2)
-            || matches!(version, SnellVersion::V4) && reuse)
+            || matches!(version, SnellVersion::V4 | SnellVersion::V6(_)) && reuse)
             .then(|| Arc::new(SnellPool::new(version)));
         Ok(Self {
             name,
@@ -77,7 +91,7 @@ impl SnellAdapter {
             version,
             udp,
             psk,
-            obfs: SimpleObfsOptions::parse_optional(fields.get("obfs-opts"))?,
+            obfs,
             pool,
             delays: DelayStore::new(),
         })

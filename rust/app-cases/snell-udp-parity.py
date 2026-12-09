@@ -31,10 +31,13 @@ def verify(binary, original, primary, alternate, ipv6, version):
     ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(9)
     listeners = []
     nodes = []
-    for mode, port in zip(("plain", "http", "tls"), ports, strict=True):
+    modes = ("default", "unshaped", "unsafe-raw") if version == 6 else ("plain", "http", "tls")
+    for mode, port in zip(modes, ports, strict=True):
         options = {"name": mode, "type": "snell", "version": version, "udp": True,
                    "psk": "snell-loopback-测试", "port": port}
-        if mode != "plain":
+        if version == 6:
+            options["mode"] = mode
+        elif mode != "plain":
             options["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
         nodes.append(options | {"server": LOOPBACK})
         listeners.append(options | {"listen": LOOPBACK, "proxy": "Relay"})
@@ -102,7 +105,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--versions", type=int, nargs="+", choices=(3, 4, 5), default=(3,))
+    parser.add_argument("--versions", type=int, nargs="+", choices=(3, 4, 5, 6), default=(3,))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:

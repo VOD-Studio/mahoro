@@ -21,7 +21,8 @@ get_connection, snapshot = tcp["get_connection"], tcp["snapshot"]
 
 
 def verify(binary, original, target_port, versions):
-    variants = [(version, mode) for version in versions for mode in ("", "http", "tls")]
+    variants = [(version, mode) for version in versions
+                for mode in (("", "unshaped", "unsafe-raw") if version == 6 else ("", "http", "tls"))]
     ctl, mixed, relay_ctl, relay_mixed, *ports = free_ports(4 + len(variants))
     nodes, listeners = [], []
     for (version, mode), port in zip(variants, ports, strict=True):
@@ -31,7 +32,10 @@ def verify(binary, original, target_port, versions):
         node = options | {"server": LOOPBACK}
         if version != 1 or mode:
             node["version"] = version
-        if mode:
+        if version == 6 and mode:
+            listener["mode"] = mode
+            node["mode"] = mode
+        elif mode:
             listener["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
             node["obfs-opts"] = {"mode": mode, **({"host": "fixture.test"} if version != 1 else {})}
         nodes.append(node)
@@ -85,7 +89,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--versions", type=int, nargs="+", choices=(1, 3, 4, 5), default=(1, 3))
+    parser.add_argument("--versions", type=int, nargs="+", choices=(1, 3, 4, 5, 6), default=(1, 3))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as resources:

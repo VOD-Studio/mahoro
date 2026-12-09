@@ -20,6 +20,7 @@ aes = "0.9"
 aes-gcm = "0.11"
 argon2 = { version = "0.6", default-features = false }
 base64 = "0.22"
+blake2 = "0.11"
 blake3 = "1.8"
 bytes = "1"
 ccm = { version = "0.6.1", default-features = false, features = ["alloc"] }

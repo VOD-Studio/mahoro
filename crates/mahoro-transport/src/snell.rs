@@ -15,10 +15,15 @@ use tokio::sync::Mutex;
 use crate::shadowsocks::{MAX_CHUNK_SIZE, SsCipherKind, SsStream};
 use crate::socks5::{ATYP_IPV4, ATYP_IPV6, SocksAddr};
 
+mod framed;
 mod pool;
 mod v4;
+mod v6;
+mod v6_profile;
 pub use pool::SnellPool;
 use v4::V4Stream;
+use v6::V6Stream;
+pub use v6::{V6Mode, validate_v6_psk};
 
 const COMMAND_CONNECT: u8 = 1;
 const COMMAND_CONNECT_REUSE: u8 = 5;
@@ -34,11 +39,13 @@ pub enum SnellVersion {
     V2,
     V3,
     V4,
+    V6(V6Mode),
 }
 
 enum Records<IO> {
     Legacy(Box<SsStream<IO>>),
     V4(Box<V4Stream<IO>>),
+    V6(Box<V6Stream<IO>>),
 }
 
 impl<IO> Records<IO> {
@@ -52,7 +59,8 @@ impl<IO> Records<IO> {
             SnellVersion::V2 | SnellVersion::V3 => {
                 Self::Legacy(Box::new(SsStream::snell(io, SsCipherKind::Aes128Gcm, psk)))
             }
-            SnellVersion::V4 => Self::V4(Box::new(V4Stream::new(io, psk))),
+            SnellVersion::V4 => Self::V4(Box::new(v4::stream(io, psk))),
+            SnellVersion::V6(mode) => Self::V6(Box::new(v6::stream(io, mode, psk))),
         }
     }
 
@@ -60,6 +68,7 @@ impl<IO> Records<IO> {
         match self {
             Self::Legacy(io) => io.queue_zero_chunk(),
             Self::V4(io) => io.queue_zero_chunk(),
+            Self::V6(io) => io.queue_zero_chunk(),
         }
     }
 }
@@ -73,6 +82,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for Records<IO> {
         match self.get_mut() {
             Self::Legacy(io) => Pin::new(io).poll_read(cx, output),
             Self::V4(io) => Pin::new(io).poll_read(cx, output),
+            Self::V6(io) => Pin::new(io).poll_read(cx, output),
         }
     }
 }
@@ -86,6 +96,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Records<IO> {
         match self.get_mut() {
             Self::Legacy(io) => Pin::new(io).poll_write(cx, data),
             Self::V4(io) => Pin::new(io).poll_write(cx, data),
+            Self::V6(io) => Pin::new(io).poll_write(cx, data),
         }
     }
 
@@ -93,6 +104,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Records<IO> {
         match self.get_mut() {
             Self::Legacy(io) => Pin::new(io).poll_flush(cx),
             Self::V4(io) => Pin::new(io).poll_flush(cx),
+            Self::V6(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -100,6 +112,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Records<IO> {
         match self.get_mut() {
             Self::Legacy(io) => Pin::new(io).poll_shutdown(cx),
             Self::V4(io) => Pin::new(io).poll_shutdown(cx),
+            Self::V6(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -255,19 +268,26 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> SnellDatagrams<IO> {
     pub async fn open(io: IO, version: SnellVersion, psk: Vec<u8>) -> io::Result<Self> {
         let request = [PROTOCOL_VERSION, COMMAND_UDP, 0];
         let mut stream = SnellClient::start(io, version, psk, &request).await?;
-        if matches!(version, SnellVersion::V4) {
+        if matches!(version, SnellVersion::V4 | SnellVersion::V6(_)) {
             if !poll_fn(|cx| stream.poll_reply(cx)).await? {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            if let Records::V4(io) = &mut stream.stream {
-                io.frame_datagrams();
+            match &mut stream.stream {
+                Records::V4(io) => io.frame_datagrams(),
+                Records::V6(io) => io.frame_datagrams(),
+                Records::Legacy(_) => {}
             }
         }
+        let capacity = if matches!(version, SnellVersion::V6(_)) {
+            usize::from(u16::MAX)
+        } else {
+            MAX_CHUNK_SIZE
+        };
         let (reader, writer) = split(stream);
         Ok(Self {
             reader: Mutex::new(DatagramReader {
                 stream: reader,
-                packet: vec![0; MAX_CHUNK_SIZE],
+                packet: vec![0; capacity],
             }),
             writer: Mutex::new(writer),
         })
