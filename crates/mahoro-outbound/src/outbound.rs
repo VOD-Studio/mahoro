@@ -2640,10 +2640,6 @@ fn parse_proxy_jls(
     if username.is_empty() && password.is_empty() {
         return Ok(None);
     }
-    let fingerprinted = matches!(proxy_type, ProxyType::AnyTls | ProxyType::Trojan);
-    if !fingerprinted && configured_browser_fingerprint(fields)? {
-        return Err("requested JLS client fingerprint is unavailable".to_owned());
-    }
     reject_conflicting_tls_options(fields, "jls-opts", &[("reality-opts", &["public-key"])])?;
     let sni_key = if proxy_type == ProxyType::Vmess {
         "servername"
@@ -2670,11 +2666,10 @@ fn parse_proxy_jls(
                     .collect()
             })
         });
-    if fingerprinted
-        && let Some(profile) = fields
-            .get_string_opt("client-fingerprint")
-            .map_err(|error| error.to_string())?
-            .filter(|profile| mahoro_tls::fingerprint::supported(profile))
+    if let Some(profile) = fields
+        .get_string_opt("client-fingerprint")
+        .map_err(|error| error.to_string())?
+        .filter(|profile| mahoro_tls::fingerprint::supported(profile))
     {
         FingerprintedJlsClient::new(&sni, &username, &password, alpn, profile)
             .map(TlsLayer::FingerprintedJls)

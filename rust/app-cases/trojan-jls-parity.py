@@ -2,7 +2,7 @@
 """Compare Trojan and VMess outbounds and named listeners over JLS with pinned mihomo."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import queue
@@ -209,6 +209,78 @@ def capture_jls(stack, proxies):
     return captures
 
 
+@contextmanager
+def jls_relay(executable, port, cover_port, alpn, read_event):
+    with subprocess.Popen([str(executable), f"{LOOPBACK}:{port}", f"{LOOPBACK}:{cover_port}", alpn],
+                          stdout=subprocess.PIPE, bufsize=0) as process:
+        try:
+            ready = read_event(process)
+            assert ready["event"] == "ready", ready
+            yield ready["port"]
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def verify_vmess_http(original, candidates, cover_port, udp_port):
+    http1 = runpy.run_path(str(CASES / "proxy-http1-parity.py"))
+    http2 = http1["parity"]
+    framing, vmess = http2["shared"], http2["vmess"]
+    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-jls-http-") as home, ExitStack() as stack:
+        executables = [Path(home, name) for name in ("jls-relay", "proxy-http2-relay")]
+        for executable in executables:
+            subprocess.run(["go", "build", "-mod=readonly", "-o", executable,
+                            CASES / "fixtures" / (executable.name + ".go")],
+                           cwd=http2["REFERENCE"], check=True, timeout=60)
+        ctl, mixed, inbound = free_ports(3)
+        server_config = f"mixed-port: {mixed}\nmode: direct\nlog-level: warning\nlisteners:"
+        server_config += vmess["listener"]("vmess", inbound)
+        stack.enter_context(daemon(original, server_config, ctl, mixed))
+        tcp_port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), framing["TcpEcho"])))
+        expected = None
+        for binary in (original, *candidates):
+            ctl, mixed = free_ports(2)
+            fallback = Path(home, "fallback")
+            with ExitStack() as relays:
+                http1_relay = http1["HttpRelay"](inbound)
+                http1_port = relays.enter_context(serving(http1_relay))
+                http2_relay, http2_port = relays.enter_context(http2["relay"](executables[1], inbound, False))
+                proxies = []
+                for network, port, alpn, profile in (
+                    ("http", http1_port, "http/1.1", "firefox"),
+                    ("h2", http2_port, "h2", "chrome"),
+                ):
+                    jls_port = relays.enter_context(jls_relay(executables[0], port, cover_port, alpn, http2["read_event"]))
+                    proxies.append({"name": network, "network": network, "type": "vmess", "server": LOOPBACK,
+                                    "port": jls_port, "uuid": vmess["UUID"], "alterId": 0, "cipher": "aes-128-gcm",
+                                    "udp": True, "tls": True, "servername": "localhost", "jls-opts": OUTER,
+                                    "alpn": ["http/1.1"], "client-fingerprint": profile})
+                captures = capture_jls(relays, proxies)
+                config = json.dumps({"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+                                     "proxies": proxies, "rules": ["MATCH,Choose"], "proxy-groups": [
+                                         {"name": "Choose", "type": "select", "proxies": ["http", "h2"]}]})
+                hellos = {}
+                with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+                    for name in ("http", "h2"):
+                        assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+                        framing["tcp_roundtrip"](mixed, tcp_port)
+                        framing["udp_roundtrip"](ctl, mixed, udp_port)
+                        for _ in range(2):
+                            if name == "http":
+                                http1["verify_request"](http1_relay, "vmess", False, "GET", ["/"], [LOOPBACK],
+                                                        {"User-Agent": ["Go-http-client/1.1"]})
+                            else:
+                                http2["check_request"](http2_relay, ["www.example.com"], "/", False)
+                        hello, _ = captures[name].hellos.get(timeout=5)
+                        assert dict(hello[-1])[16] == ALPN_WIRE["WebSocket" if name == "http" else "gRPC"], hello
+                        hellos[name] = hello
+            assert not fallback.exists() or not fallback.read_bytes(), binary
+            if expected is None:
+                expected = hellos
+            assert hellos == expected, (binary, hellos, expected)
+            print(f"{binary}: VMess JLS HTTP/1.1 and HTTP/2 TCP and UDP passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -243,6 +315,9 @@ def main():
             build = str(Path(args.build).resolve())
             actual = verify(build, build, cover, tcp, datagram, reference_client=False, **options)
             assert actual == expected, (actual, expected)
+        if args.protocol == "vmess" and args.fingerprints:
+            candidates = [str(Path(path).resolve()) for path in (args.build, args.front_door) if path]
+            verify_vmess_http(original, candidates, cover.server_address[1], datagram)
 
 
 if __name__ == "__main__":
