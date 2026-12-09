@@ -23,6 +23,7 @@ mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 FINGERPRINTS = ("safari16", "chrome120", "firefox120", "android", "chrome", "firefox", "safari", "ios", "edge", "qq")
 CHROME_FINGERPRINTS = ("chrome", "chrome120")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
+CBC_COVERS = ("tls12-cbc-ecdsa128", "tls12-cbc-ecdsa256", "tls12-cbc-rsa128", "tls12-cbc-rsa256")
 RANDOM_FINGERPRINTS = {
     (0x0A0A, 0x1301, 0x1302, 0x1303, 0xC02B): "chrome",
     (0x0A0A, 0x1302, 0x1303, 0x1301, 0xC02C): "safari",
@@ -184,7 +185,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
-        if profile == "traffic-h1-tls12-chacha":
+        if profile == "traffic-h1-tls12-chacha" or profile in CBC_COVERS:
             # A TLS 1.2 carrier without an explicit nonce needs application
             # records in both directions before TLSMirror can carry data.
             node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
@@ -260,7 +261,10 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--client-fingerprint", choices=(*FINGERPRINTS, "random"))
+    parser.add_argument("--tls12-cbc", action="store_true", help="compare a fixed fingerprint against TLS 1.2 CBC covers")
     args = parser.parse_args()
+    if args.tls12_cbc and args.client_fingerprint == "random":
+        parser.error("--tls12-cbc requires a fixed fingerprint")
     original = str(Path(args.original).resolve())
     binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
@@ -273,7 +277,10 @@ def main():
         if args.client_fingerprint == "random":
             compare_random(original, binaries, peer, tcp, target)
             return
-        for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS:
+        fingerprints = (args.client_fingerprint or "ios",) if args.tls12_cbc else (
+            (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS
+        )
+        for fingerprint in fingerprints:
             profiles = {
                 "android": ("tls12", "traffic-h1-tls12-chacha"),
                 "chrome": ("tls12", "mlkem", "x25519"),
@@ -284,6 +291,8 @@ def main():
                 "qq": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "firefox120": ("tls12", "ca", "p256"),
             }.get(fingerprint, ("tls12", "ca"))
+            if args.tls12_cbc:
+                profiles = CBC_COVERS
             for profile in profiles:
                 expectation = "P-256 rejection" if profile == "p256" else "TCP and UDP"
                 expected = exercise(original, original, peer, tcp, target, profile, fingerprint)

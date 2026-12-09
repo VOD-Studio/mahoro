@@ -3,7 +3,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::common_state::{CommonState, Side};
 use crate::conn::ConnectionRandoms;
@@ -155,47 +155,49 @@ impl ConnectionSecrets {
     /// Make a `MessageCipherPair` based on the given supported ciphersuite `self.suite`,
     /// and the session's `secrets`.
     pub(crate) fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
-        // Make a key block, and chop it up.
-        // Note: we don't implement any ciphersuites with nonzero mac_key_len.
         let key_block = self.make_key_block();
-        let shape = self.suite.aead_alg.key_block_shape();
+        let algorithm = self.suite.aead_alg;
+        let shape = algorithm.key_block_shape();
+        let (client_mac, key_block) = key_block.split_at(algorithm.mac_key_len());
+        let (server_mac, key_block) = key_block.split_at(algorithm.mac_key_len());
 
         let (client_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (server_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (client_write_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
         let (server_write_iv, extra) = key_block.split_at(shape.fixed_iv_len);
 
-        let (write_key, write_iv, read_key, read_iv) = match side {
+        let (write_key, write_iv, write_mac, read_key, read_iv, read_mac) = match side {
             Side::Client => (
                 client_write_key,
                 client_write_iv,
+                client_mac,
                 server_write_key,
                 server_write_iv,
+                server_mac,
             ),
             Side::Server => (
                 server_write_key,
                 server_write_iv,
+                server_mac,
                 client_write_key,
                 client_write_iv,
+                client_mac,
             ),
         };
 
         (
-            self.suite
-                .aead_alg
-                .decrypter(AeadKey::new(read_key), read_iv),
-            self.suite
-                .aead_alg
-                .encrypter(AeadKey::new(write_key), write_iv, extra),
+            algorithm.decrypter_with_mac_key(AeadKey::new(read_key), read_iv, read_mac),
+            algorithm.encrypter_with_mac_key(AeadKey::new(write_key), write_iv, extra, write_mac),
         )
     }
 
-    fn make_key_block(&self) -> Vec<u8> {
+    fn make_key_block(&self) -> Zeroizing<Vec<u8>> {
         let shape = self.suite.aead_alg.key_block_shape();
 
-        let len = (shape.enc_key_len + shape.fixed_iv_len) * 2 + shape.explicit_nonce_len;
+        let len = (self.suite.aead_alg.mac_key_len() + shape.enc_key_len + shape.fixed_iv_len) * 2
+            + shape.explicit_nonce_len;
 
-        let mut out = vec![0u8; len];
+        let mut out = Zeroizing::new(vec![0u8; len]);
 
         // NOTE: opposite order to above for no good reason.
         // Don't design security protocols on drugs, kids.
@@ -260,6 +262,9 @@ impl ConnectionSecrets {
     }
 
     pub(crate) fn extract_secrets(&self, side: Side) -> Result<PartiallyExtractedSecrets, Error> {
+        if self.suite.aead_alg.mac_key_len() != 0 {
+            return Err(crypto::cipher::UnsupportedOperationError.into());
+        }
         // Make a key block, and chop it up
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();

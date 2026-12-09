@@ -75,6 +75,8 @@
 - VMess 出站支持 `network: mekya` 和 `mekya-opts`。对照固定版本的 Go 命名入站，参考 mihomo、独立 Mahoro 和 Front Door 共通过 **12/12** 组实机用例，覆盖 h2c、TLS 协商的 HTTP/2 和 HTTP/1.1、证书固定、TCP 与三种 UDP 模式。通过 SOCKS5 `dialer-proxy` 实测两个 HTTP/2 连接服务同一出站的并发会话。各客户端通过 8 项配置校验，Front Door 实机回退日志为空。参考 Go 的 HTTP/1.1 首轮出现一次连接重置，重跑通过。[VMess Mekya 出站实机对照](app-cases/vmess-mekya-outbound-parity.py)
 - 命名 `vmess` 入站通过 `mekya-config` 启用。参考 mihomo、独立 Mahoro 和 Front Door 共通过 **20/20** 组实机对照，覆盖 h2c、TLS HTTP/2 和 HTTP/1.1、TCP 与三种 UDP 模式、并发会话及 SOCKS5 链路。核对错误响应体、缺省会话 ID、TLS 默认选择 HTTP/2、拒绝与 mKCP 或 WebSocket/gRPC 同时启用，以及同端口重载后清理旧 TCP 连接和拒绝旧凭据。原生会话表在收到后续请求时回收闲置超过 240 秒且已无活跃流的条目。Front Door 实机回退日志为空。[VMess Mekya 实机对照](app-cases/vmess-mekya-outbound-parity.py)
 - TLSMirror 已迁移主密钥生成与解码、TLS 记录读写、双向 AEAD、显式 nonce、填充及序列水印，通过 **168/168** 项固定版本 Go 线格式对照。真实承载连接通过 Rust↔Go **6/6** 种组合和普通 TLS 转发 **2/2** 种组合。覆盖 TLS 1.3、TLS 1.2 AES-GCM、证书校验、填充、序列水印和首次写入延时配置，每个方向发送 128 KiB。TLS 1.2 显式 nonce 模式使用记录序号作为 AES-GCM nonce 的显式部分。原生测试验证分段握手和回退字节各转发一次。[参考向量](app-cases/fixtures/tlsmirror-wire-vectors.txt) · [Go 互通探针](app-cases/fixtures/tlsmirror-stream-probe.go)
+
+- TLSMirror 指纹出站支持 TLS 1.2 ECDHE AES-128-CBC 和 AES-256-CBC，使用 HMAC-SHA1，兼容 ECDSA 与 RSA 服务端证书。固定版 Mihomo、独立 Mahoro 和 Front Door 在分别强制选择四种套件的 Go 服务端实测，每组均通过 ClientHello 抓包或基线记录、内嵌 HTTP/1.1 就绪和 TCP、UDP 转发，Front Door 回退日志为空。单元测试与独立 HMAC 实现对照了填充边界，验证了 256 字节填充和统一的解密失败结果。TLS 1.0、TLS 1.1、其他 CBC MAC 和静态 RSA 密钥交换仍待迁移。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [RFC 5246](https://datatracker.ietf.org/doc/html/rfc5246)
 - VMess 出站支持 `tlsmirror-opts`。独立二进制和 Front Door 各通过 **30/30** 项对照，涵盖 TCP、WebSocket、HTTPUpgrade、gRPC、mKCP、Mekya 和经 SOCKS5 拨号代理的 TCP 与 UDP 转发，以及证书指纹、证书名称覆盖和无效主密钥。Front Door 回退日志为空。[出站实机对照](app-cases/vmess-tlsmirror-outbound-parity.py)
 - 命名 VMess 入站支持 `tlsmirror-config`。Go 到独立 Rust、Go 到 Front Door、Rust 到 Rust 均通过七种配置的 TCP 与 UDP 实机对照。普通 TLS 1.2 和 1.3 通过 `dest` 转发，目标由规则或显式 SOCKS5 `proxy` 选择。重载主密钥会关闭就绪会话及普通 TLS 转发，同端口随后接受新密钥。与 ShadowTLS 同时启用时拒绝绑定。
 - TLSMirror 连接注册的承载层通过 **28/28** 项固定版本 Go 对照，覆盖服务器标识、请求密钥、Protobuf 编解码及错误输入。HTTP/2 确认通过 Rust↔Go **2/2** 种组合，并验证错误握手随机数、重复登记和连接关闭后的登记清理。VMess 入出站已接入 `connection-enrolment`。确认请求经同一 VMess 出站发往该监听器的注册目标，支持 SOCKS5 拨号代理。实机覆盖自拨保护、服务端未启用注册、普通 TLS 转发和同端口换密钥。固定版 Go 客户端在 gRPC 和 Mekya 注册用例中等待转发超时。Rust 客户端经独立控制连接对接 Go 服务端和 Rust 服务端均通过。[线格式向量](app-cases/fixtures/tlsmirror-wire-vectors.txt) · [Go 互通探针](app-cases/fixtures/tlsmirror-stream-probe.go)
@@ -411,6 +413,7 @@ python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --inbound --front-door
 python3 rust/app-cases/vmess-tlsmirror-enrollment-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --client-fingerprint random --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari16 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari --front-door rust/app/target/debug/mihomo

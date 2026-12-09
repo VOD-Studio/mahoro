@@ -75,8 +75,12 @@ fn connection(
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
+    let provider_config = Arc::make_mut(&mut provider);
+    provider_config
+        .cipher_suites
+        .extend_from_slice(crate::tls12_cbc::SUITES);
     if let Some(hybrid) = wire.hybrid_key_exchange {
-        Arc::make_mut(&mut provider).kx_groups.push(hybrid);
+        provider_config.kx_groups.push(hybrid);
     }
     let versions = if matches!(profile, BrowserProfile::Android11) {
         &[&rustls_shaped::version::TLS12]
