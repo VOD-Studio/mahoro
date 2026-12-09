@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::metadata::Metadata;
-use mahoro_common::structure::StructureDecoder;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::{ConnectedDatagram, DatagramIo, wildcard_addr};
 use mahoro_tls::client::{EchSource, TlsClientOptions};
@@ -78,6 +78,10 @@ impl Hysteria {
             fields
                 .get_string_opt(key)
                 .map_err(|error| error.to_string())
+        };
+        let bytes = |key| match fields.get(key) {
+            Some(DynValue::ByteString(bytes)) => Ok(bytes.clone()),
+            _ => text(key).map(|value| value.unwrap_or_default().into_bytes()),
         };
         let flag = |key| {
             fields
@@ -156,8 +160,9 @@ impl Hysteria {
             Some(value) => STANDARD
                 .decode(value.replace(['\r', '\n'], ""))
                 .map_err(|error| error.to_string())?,
-            None => text("auth-str")?.unwrap_or_default().into_bytes(),
+            None => bytes("auth-str")?,
         };
+        let obfs = bytes("obfs")?;
         let rate = |key, override_key, direction| {
             let value = text(key)?.ok_or_else(|| format!("missing required key '{key}'"))?;
             let rate = parse_bandwidth(&value);
@@ -196,9 +201,7 @@ impl Hysteria {
             client_files,
             transport,
             auth,
-            obfs_key: text("obfs")?
-                .filter(|value| !value.is_empty())
-                .map(String::into_bytes),
+            obfs_key: (!obfs.is_empty()).then_some(obfs),
             send_bps,
             receive_bps,
             interface: text("interface-name")?.filter(|value| !value.is_empty()),

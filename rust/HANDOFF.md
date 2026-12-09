@@ -367,6 +367,7 @@
 - 订阅链接实机用例共 **42/42**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、ShadowsocksR、Trojan、AnyTLS、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。AnyTLS **7/7**，覆盖百分号编码、显式空密码、重名、八进制端口、不带端口的链接被忽略，以及 `hpkp` 和 `insecure=1` 的校验行为。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。[订阅链接实机用例](app-cases/proxy-subscription-parity.py)
 - `ssr://` 订阅通过 **9/9** 项实机对照。文件和 HTTP 源覆盖标准和 URL-safe Base64、空名称、同名编号、八进制端口与无效链接。`origin` + `plain` 出站通过 TCP 和 UDP 验证 Unicode 和非 UTF-8 密码，失败刷新后继续使用旧节点。Go 解析对照另核对了 `obfs-param`、`protocol-param` 和默认 UDP。Front Door 回退日志为空。[固定版转换器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/common/convert/converter.go#L495-L552)
 - [链式拨号实机用例](app-cases/dialer-proxy-parity.py) 共 **11/11**。静态节点和 provider 节点的 TCP `dialer-proxy` 可命名代理或代理组。内外连接分别计数，控制面关闭上游连接会终止转发。配置重载和 `-t` 校验会拒绝找不到目标或存在循环的静态配置。
+- `hysteria://` 通过固定版 Mihomo、独立 Mahoro 和 Front Door 的 **6/6** 组实机验证。文件明文与 HTTP 无填充 Base64 订阅可导入并实际转发 TCP、UDP，覆盖同名编号、无效刷新后保留节点、IPv6 和八进制端口。保留非 UTF-8 鉴权与混淆密钥，核对 `upmbps`、`downmbps`、SNI、ALPN、WeChat 和 XPlus。Front Door 回退日志为空。[订阅实机对照](app-cases/hysteria-outbound-parity.py) · [固定版转换器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/common/convert/converter.go)
 - 订阅链接和链式拨号用例在独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 
 复现实机对照
@@ -439,7 +440,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**203/203**，另有 11 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**204/204**，另有 11 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - 控制面实机对照 **123/123**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。[控制面实机对照](app-cases/controller-parity.py)
 - `/dns/query` 的 `SVCB` 和 `HTTPS` 响应与固定版 Mihomo 对照 **6/6**。AliasMode 保留目标名的 ASCII 标签，ServiceMode 核对 ALPN、端口、地址提示、ECH、`dohpath`、`ohttp` 和私用参数。包含非 UTF-8 字节的 ALPN 在三个响应区段中原样转义。UDP 和 TCP DNS 监听器逐字节转发 ALPN，连续通过 UDP、TCP 和 REST 查询每种记录只触发一次上游请求。Hickory Proto 0.26.4 回移上游的字节存储改动，依赖库测试通过 **234/234**。[RFC 9460 §7.1](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1) · [依赖来源](../vendor/hickory-proto/MAHORO.md) · [DNS 转发实机对照](app-cases/dns-upstream-types-parity.py)
@@ -564,6 +565,7 @@ MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_
 MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer cargo test -p mahoro-transport hysteria -- --include-ignored --nocapture
 python3 rust/app-cases/hysteria-outbound-parity.py --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 python3 rust/app-cases/hysteria-outbound-parity.py --port-hopping --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
+python3 rust/app-cases/hysteria-outbound-parity.py --subscription --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 cargo test -p mahoro-transport tlsmirror
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --front-door rust/app/target/debug/mihomo
@@ -683,7 +685,7 @@ PY
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 Hysteria、TUIC 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 Hysteria 2、TUIC 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

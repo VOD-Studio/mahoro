@@ -2,8 +2,10 @@
 """Compare Hysteria 1 daemon outbounds with the pinned Go client on loopback."""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -30,7 +32,7 @@ def peer(binary, address, mode, extra):
     bind = f"[{address}]:0" if ":" in address else f"{address}:0"
     process = subprocess.Popen(
         [binary, bind, mode, "outbound"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={**os.environ, **extra, "MAHORO_HYSTERIA_OBFS": "fixture-obfs"}, text=True,
+        env={**os.environ, "MAHORO_HYSTERIA_OBFS": "fixture-obfs", **extra}, text=True,
     )
     events = []
     try:
@@ -280,14 +282,97 @@ def exercise(binary, original, peer_binary, address, mode, security, *,
         print(f"{Path(binary).name} {address} {mode} {security} routed={routed} hop_ports={hop_ports}: passed")
 
 
+def exercise_subscription(binary, original, peer_binary, *, over_http):
+    providers = runpy.run_path(str(CASES / "proxy-provider-parity.py"))
+    ctl, mixed = free_ports(2)
+    address = "::1" if over_http else LOOPBACK
+    protocol = "wechat-video" if over_http else "udp"
+    mode = "wechat-xplus" if over_http else "plain"
+    extra = {"MAHORO_HYSTERIA_OBFS": "", "MAHORO_HYSTERIA_ALPN": "hysteria-subscription"}
+    with (
+        tempfile.TemporaryDirectory(prefix="mahoro-hysteria-subscription-") as directory,
+        peer(peer_binary, address, mode, extra) as (port, cert, events),
+        ExitStack() as feeds,
+    ):
+        authority = f"[{address}]:0{port:o}" if over_http else f"{address}:{port}"
+        query = (
+            "?auth=h%00%FF&auth=ignored&up=600+Mbps&upmbps=1&down=&downmbps=960"
+            "&peer=localhost&alpn=hysteria-subscription,other&unrelated=%GG"
+            f"&protocol={protocol}"
+        )
+        if over_http:
+            query += "&obfs=%00fixture%FF&insecure=True"
+        uri = "HyStErIa://" + authority + "/"
+        feed = f"{uri}{query}#Hy%20URI\r\n{uri}{query}#Hy%20URI\r\n{uri}{query}#bad%GG\r\n".encode()
+        fixtures = {}
+        provider = {"type": "file", "path": "nodes.txt"}
+        if over_http:
+            encoded = base64.b64encode(feed).rstrip(b"=")
+            server = http.server.ThreadingHTTPServer((LOOPBACK, 0), providers["SubscriptionFeed"])
+            server.requests = []
+            server.responses = {"/nodes": (200, '"hysteria"', encoded, None)}
+            feed_port = feeds.enter_context(providers["serving"](server))
+            provider.update({"type": "http", "proxy": "DIRECT", "url": f"http://{LOOPBACK}:{feed_port}/nodes"})
+        else:
+            fixtures["nodes.txt"] = feed
+        ca = ssl.DER_cert_to_PEM_cert(cert)
+        config = {
+            "mixed-port": mixed, "ipv6": True, "log-level": "warning",
+            "tls": {"custom-certifactes": [ca]},
+            "proxy-providers": {"Nodes": provider},
+            "proxy-groups": [{"name": "Choice", "type": "select", "use": ["Nodes"]}],
+            "rules": ["MATCH,Choice"],
+        }
+        fallback = Path(directory, "fallback.log")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        if binary == original:
+            ca_file = Path(directory, "ca.pem")
+            ca_file.write_text(ca)
+            env["SSL_CERT_FILE"] = str(ca_file)
+        with daemon(binary, json.dumps(config), ctl, mixed, fixtures=fixtures, env=env) as home:
+            def read_nodes():
+                return request(ctl, "GET", "/providers/proxies/Nodes")
+
+            names = ["Hy URI", "Hy URI-01"]
+            _, _, contents = providers["wait_until"](
+                read_nodes,
+                lambda response: response[0] == 200 and len(response[2]["proxies"]) == len(names),
+                "provider did not load both Hysteria links",
+            )
+            nodes = contents["proxies"]
+            assert [node["name"] for node in nodes] == names, contents
+            assert all(node["type"] == "Hysteria" and node["udp"] for node in nodes), nodes
+            for name in names:
+                assert request(ctl, "PUT", "/proxies/Choice", body={"name": name})[0] == 204
+                with tcp(mixed, "echo.example") as stream, udp_client() as datagrams:
+                    tcp_echo(stream, b"via Hysteria URI")
+                    udp_echo(datagrams, mixed, address, b"UDP via Hysteria URI")
+            if over_http:
+                assert (home / "nodes.txt").read_bytes() == encoded
+                server.responses["/nodes"] = (200, '"invalid"', b"invalid subscription", None)
+            else:
+                (home / "nodes.txt").write_text("invalid subscription")
+            assert request(ctl, "PUT", "/providers/proxies/Nodes")[0] == 503
+            assert [node["name"] for node in read_nodes()[2]["proxies"]] == names
+        assert not fallback.exists() or not fallback.read_text(), fallback
+    assert len(events) == len(names), events
+    print(f"{Path(binary).name} {'HTTP Base64' if over_http else 'file plaintext'} Hysteria URI: passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peer", required=True)
     parser.add_argument("--original", required=True)
-    parser.add_argument("--port-hopping", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--port-hopping", action="store_true")
+    mode.add_argument("--subscription", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
     for binary in [args.original, *args.binaries]:
+        if args.subscription:
+            exercise_subscription(binary, args.original, args.peer, over_http=False)
+            exercise_subscription(binary, args.original, args.peer, over_http=True)
+            continue
         if args.port_hopping:
             exercise(binary, args.original, args.peer, LOOPBACK, "plain", "trusted", hop_ports=1)
             exercise(binary, args.original, args.peer, LOOPBACK, "plain", "trusted", hop_ports=3)

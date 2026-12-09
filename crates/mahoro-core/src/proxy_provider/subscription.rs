@@ -69,6 +69,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 "ssr" => shadowsocksr(body, &mut names),
                 "trojan" => trojan(body, &mut names),
                 "anytls" => anytls(body, &mut names),
+                "hysteria" => hysteria(body, &mut names),
                 "vless" => v2ray::xray(&scheme, body, &mut names),
                 "vmess" => v2ray::vmess(body, &mut names),
                 _ => None,
@@ -402,6 +403,81 @@ fn anytls(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> 
     ]))
 }
 
+fn hysteria(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let (without_fragment, fragment) = body.split_once('#').unwrap_or((body, ""));
+    let (location, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let (authority, path) = location.split_at(location.find('/').unwrap_or(location.len()));
+    let (host, port) = if !authority.ends_with(']')
+        && let Some((host, port)) = authority.rsplit_once(':')
+        && !port.contains('@')
+    {
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        (host, port)
+    } else {
+        (authority, "")
+    };
+    // Keep the original port text for Go's weak integer decoder. URL parsing does
+    // not reject malformed escapes in the query, which Go skips field by field.
+    let link = parse_uri(&format!("{host}{path}#{fragment}"))?;
+    let authority_host = host
+        .rsplit('@')
+        .next()?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    hostname(&link)?;
+    let server = unescape(authority_host);
+    let name = unique_name(
+        names,
+        unescape(link.fragment().unwrap_or_default()).into_owned(),
+    );
+
+    let mut values = HashMap::new();
+    for field in query.split('&') {
+        if field.contains(';') || !valid_url_escapes(field) {
+            continue;
+        }
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        let key = unescape(&key.replace('+', " ")).into_owned();
+        values
+            .entry(key)
+            .or_insert_with(|| percent_decode_str(&value.replace('+', " ")).collect::<Vec<u8>>());
+    }
+    let bytes = |key| values.get(key).map_or(&[][..], Vec::as_slice);
+    let get = |key| String::from_utf8_lossy(bytes(key));
+    let up = get("up");
+    let up_alias = get("upmbps");
+    let down = get("down");
+    let down_alias = get("downmbps");
+    let mut definition = Definition::from([
+        ("name".to_owned(), DynValue::String(name)),
+        ("type".to_owned(), text("hysteria")),
+        ("server".to_owned(), text(&server)),
+        ("port".to_owned(), text(port)),
+        ("sni".to_owned(), text(&get("peer"))),
+        ("protocol".to_owned(), text(&get("protocol"))),
+        (
+            "auth_str".to_owned(),
+            subscription_string(bytes("auth").to_vec()),
+        ),
+        (
+            "obfs".to_owned(),
+            subscription_string(bytes("obfs").to_vec()),
+        ),
+        ("up".to_owned(), text(nonempty(&up, &up_alias))),
+        ("down".to_owned(), text(nonempty(&down, &down_alias))),
+        (
+            "skip-cert-verify".to_owned(),
+            DynValue::Bool(go_bool(&get("insecure")).unwrap_or(false)),
+        ),
+    ]);
+    insert_alpn(&mut definition, &get("alpn"));
+    Some(definition)
+}
+
 fn websocket_options(
     definition: &mut Definition,
     network: &str,
@@ -500,6 +576,48 @@ fn text(value: &str) -> DynValue {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn hysteria_subscription_matches_go_url_fields() {
+        let input = concat!(
+            "HyStErIa://EXAMPLE.test:01234/?peer=localhost&auth=h%00%FF&auth=ignore",
+            "&up=600+Mbps&down=&downmbps=960&alpn=hysteria,other&junk=%GG&bad=skip;this&insecure=True#Node%20%2B\n",
+            "hysteria://[0:0:0:0:0:0:0:1]:443/?auth=%2B%2F&protocol=wechat-video",
+            "&obfs=%00fixture%FF&upmbps=600&down=960&insecure=0#Node%20%2B\n",
+            "hysteria://x.test?up=600&down=960\n",
+            "hysteria://x.test:441#bad%GG",
+        );
+        let definitions = convert(input.as_bytes()).unwrap();
+        let [first, second, third] = definitions.as_slice() else {
+            panic!("expected three Hysteria links");
+        };
+        assert_eq!(first.get("name"), Some(&text("Node +")));
+        assert_eq!(first.get("server"), Some(&text("EXAMPLE.test")));
+        assert_eq!(first.get("port"), Some(&text("01234")));
+        assert_eq!(
+            first.get("auth_str"),
+            Some(&DynValue::ByteString(b"h\0\xff".to_vec()))
+        );
+        assert_eq!(first.get("sni"), Some(&text("localhost")));
+        assert_eq!(first.get("up"), Some(&text("600 Mbps")));
+        assert_eq!(first.get("down"), Some(&text("960")));
+        assert_eq!(
+            first.get("alpn"),
+            Some(&DynValue::Seq(vec![text("hysteria"), text("other")]))
+        );
+        assert_eq!(first.get("skip-cert-verify"), Some(&DynValue::Bool(true)));
+        assert_eq!(second.get("name"), Some(&text("Node +-01")));
+        assert_eq!(second.get("server"), Some(&text("0:0:0:0:0:0:0:1")));
+        assert_eq!(second.get("protocol"), Some(&text("wechat-video")));
+        assert_eq!(second.get("auth_str"), Some(&text("+/")));
+        assert_eq!(
+            second.get("obfs"),
+            Some(&DynValue::ByteString(b"\0fixture\xff".to_vec()))
+        );
+        assert_eq!(second.get("skip-cert-verify"), Some(&DynValue::Bool(false)));
+        assert_eq!(third.get("name"), Some(&text("")));
+        assert_eq!(third.get("port"), Some(&text("")));
+    }
 
     #[test]
     fn ssr_keeps_reference_fields_and_skips_invalid_queries() {
