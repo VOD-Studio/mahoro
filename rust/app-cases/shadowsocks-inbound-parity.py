@@ -48,10 +48,9 @@ def session(ctl, name, network, user, chain, rule, *, inbound_port=None, **extra
         assert status == 200, snapshot
         for conn in snapshot["connections"] or []:
             meta = conn["metadata"]
-            if (meta["inboundName"], meta["network"], meta["inboundUser"]) == (name, network, user):
+            matches_port = inbound_port is None or meta["inboundPort"] == str(inbound_port)
+            if matches_port and (meta["inboundName"], meta["network"], meta["inboundUser"]) == (name, network, user):
                 assert meta["type"] == "ShadowSocks", meta
-                if inbound_port is not None:
-                    assert meta["inboundPort"] == str(inbound_port), meta
                 assert all(meta[key] == value for key, value in extra.items()), meta
                 assert (conn["chains"], conn["rule"]) == ([chain], rule), conn
                 return conn

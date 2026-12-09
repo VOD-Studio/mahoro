@@ -45,6 +45,9 @@ pub struct RunningConfig {
 pub trait ConfigRuntime: Send + Sync {
     fn current(&self) -> RunningConfig;
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>>;
+    fn shadowsocks_listener_config(&self) -> BoxFuture<'_, String> {
+        Box::pin(async { self.current().raw.ss_config.clone() })
+    }
     fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("External UI updating is unavailable".to_owned()) })
     }

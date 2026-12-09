@@ -27,7 +27,9 @@ pub struct ShadowsocksService {
 }
 
 enum Protocol {
-    Plain,
+    Plain {
+        embedded: bool,
+    },
     Stream(Arc<LegacyCipher>),
     Aead {
         cipher: SsCipherKind,
@@ -86,7 +88,7 @@ impl ShadowsocksService {
                 ));
             }
             Protocol::Stream(Arc::new(cipher))
-        } else if options.method != "none" {
+        } else if options.method != "none" && !options.method.eq_ignore_ascii_case("dummy") {
             return Err(format!(
                 "shadowsocks: unsupported method: {}",
                 options.method
@@ -97,13 +99,18 @@ impl ShadowsocksService {
                 options.method
             ));
         } else {
-            Protocol::Plain
+            Protocol::Plain {
+                embedded: options.method.eq_ignore_ascii_case("dummy"),
+            }
         };
         Ok(Self { protocol, users })
     }
 
     pub fn uses_shared_udp_sessions(&self) -> bool {
-        matches!(self.protocol, Protocol::Stream(_))
+        matches!(
+            self.protocol,
+            Protocol::Stream(_) | Protocol::Plain { embedded: true }
+        )
     }
 
     pub async fn handle_tcp(
@@ -130,7 +137,7 @@ impl ShadowsocksService {
                     .unwrap_or_default();
                 (&mut encrypted, target, user)
             }
-            Protocol::Plain => {
+            Protocol::Plain { .. } => {
                 let target = SocksAddr::read_async(&mut stream).await?;
                 (&mut stream, target, String::new())
             }
@@ -174,16 +181,18 @@ impl ShadowsocksService {
                             target,
                             Cow::Owned(payload),
                             self.users[index].clone(),
-                            UdpReplyFormat::Shadowsocks(Some((*cipher, keys[index].clone()))),
+                            UdpReplyFormat::ShadowsocksAead(*cipher, keys[index].clone()),
                         )
                     }
-                    Protocol::Plain => {
+                    Protocol::Plain { embedded } => {
                         let (target, end) = SocksAddr::decode_slice(packet).ok()?;
                         (
                             target,
                             Cow::Borrowed(&packet[end..]),
                             String::new(),
-                            UdpReplyFormat::Shadowsocks(None),
+                            UdpReplyFormat::ShadowsocksPlain {
+                                pin_reply: !embedded,
+                            },
                         )
                     }
                     Protocol::Stream(cipher) => {

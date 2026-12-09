@@ -10,8 +10,9 @@ use mahoro_common::constant::LogLevel;
 use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    NamedProxyProtocol, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig, RawConfig,
-    TunnelConfig, ValidatedConfig, parse_and_validate, split_tunnel_address,
+    GlobalShadowsocksConfig, NamedProxyProtocol, NamedTransparentConfig, NamedTransparentKind,
+    NamedTunnelConfig, RawConfig, TunnelConfig, ValidatedConfig, parse_and_validate,
+    split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
@@ -819,6 +820,7 @@ pub struct Executor {
     dns: Arc<Mutex<DnsListeners>>,
     tunnels: Arc<Mutex<TunnelListeners>>,
     named_proxy: Arc<Mutex<named_proxy::ProxyListeners>>,
+    global_shadowsocks: Arc<Mutex<named_proxy::GlobalShadowsocks>>,
     #[cfg(target_os = "linux")]
     firewall: Firewall,
     source: Arc<ConfigSource>,
@@ -896,6 +898,11 @@ impl Executor {
         named_proxy
             .update(config.named_proxy, rx.clone(), &home, &udp_sessions)
             .await;
+        let mut global_shadowsocks = named_proxy::GlobalShadowsocks::default();
+        let raw = sender.borrow().running.raw.clone();
+        global_shadowsocks
+            .update(&raw.ss_config, rx.clone(), &udp_sessions)
+            .await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(
@@ -914,6 +921,7 @@ impl Executor {
             dns: Arc::new(Mutex::new(dns)),
             tunnels: Arc::new(Mutex::new(tunnels)),
             named_proxy: Arc::new(Mutex::new(named_proxy)),
+            global_shadowsocks: Arc::new(Mutex::new(global_shadowsocks)),
             #[cfg(target_os = "linux")]
             firewall,
             source: Arc::new(source),
@@ -941,7 +949,6 @@ impl Executor {
                         .into_iter()
                         .flatten()
                         .any(|port| port != 0))
-                    || patch.ss_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.vmess_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.tun.as_ref().is_some_and(|v| v["enable"] == true)
                     || patch
@@ -956,10 +963,15 @@ impl Executor {
                     patch.sniffing = None;
                 }
                 let mut raw = (*old.raw).clone();
+                // Go uses the reported JSON string as the fallback PATCH value.
+                // It has no listener URL authority, so an omitted value closes it.
+                raw.ss_config.clear();
                 patch.apply_to(&mut raw);
                 let mut live = Live::new(raw, old.tunnel.clone()).await?;
                 live.sniffing_configured = configured;
-                self.replace_listeners(&mut listeners, live, false).await
+                self.replace_listeners(&mut listeners, live, false).await?;
+                self.update_global_shadowsocks().await;
+                Ok(())
             }
             ConfigChange::Reload {
                 path,
@@ -986,6 +998,7 @@ impl Executor {
                     raw.mixed_port = old.raw.mixed_port;
                     raw.redir_port = old.raw.redir_port;
                     raw.tproxy_port = old.raw.tproxy_port;
+                    raw.ss_config.clone_from(&old.raw.ss_config);
                     raw.allow_lan = old.raw.allow_lan;
                     raw.bind_address.clone_from(&old.raw.bind_address);
                     raw.skip_auth_prefixes
@@ -994,7 +1007,7 @@ impl Executor {
                     raw.lan_disallowed_ips
                         .clone_from(&old.raw.lan_disallowed_ips);
                 }
-                self.reload(&mut listeners, config, &old).await?;
+                self.reload(&mut listeners, config, &old, force).await?;
                 Ok(())
             }
         }
@@ -1010,7 +1023,8 @@ impl Executor {
         let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
         flags.overrides(&mut config.raw);
         crate::check_controller(&config.raw)?;
-        self.reload(&mut listeners, config, &self.current()).await
+        self.reload(&mut listeners, config, &self.current(), true)
+            .await
     }
 
     async fn reload(
@@ -1018,6 +1032,7 @@ impl Executor {
         listeners: &mut ListenerTasks,
         config: ValidatedConfig,
         old: &RunningConfig,
+        reload_global_shadowsocks: bool,
     ) -> Result<Arc<RawConfig>, String> {
         ensure_supported_inbounds(&config)?;
         #[cfg(target_os = "linux")]
@@ -1044,6 +1059,9 @@ impl Executor {
                 &self.udp_sessions,
             )
             .await;
+        if reload_global_shadowsocks {
+            self.update_global_shadowsocks().await;
+        }
         self.tunnels
             .lock()
             .await
@@ -1058,6 +1076,15 @@ impl Executor {
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
         Ok(self.current().raw)
+    }
+
+    async fn update_global_shadowsocks(&self) {
+        let raw = self.current().raw;
+        self.global_shadowsocks
+            .lock()
+            .await
+            .update(&raw.ss_config, self.live.subscribe(), &self.udp_sessions)
+            .await;
     }
 
     #[cfg(target_os = "linux")]
@@ -1264,6 +1291,10 @@ impl ConfigRuntime for Executor {
         self.live.borrow().running.clone()
     }
 
+    fn shadowsocks_listener_config(&self) -> BoxFuture<'_, String> {
+        Box::pin(async { self.global_shadowsocks.lock().await.controller_config() })
+    }
+
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {
@@ -1376,7 +1407,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     }
     if raw.tun.enable
         || raw.tuic_server.enable
-        || !raw.ss_config.is_empty()
+        || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
             !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "shadowsocks"))

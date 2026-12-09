@@ -83,6 +83,7 @@ fn nullable<T: serde::Serialize>(items: &[T]) -> Option<&[T]> {
 
 pub async fn get(State(state): State<Controller>) -> Json<Value> {
     let cfg = state.runtime.current().raw;
+    let ss_config = state.runtime.shadowsocks_listener_config().await;
     let tun = &cfg.tun;
     let tuic = &cfg.tuic_server;
     let mut users: Vec<_> = cfg
@@ -108,7 +109,7 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         },
         "tuic-server": {"enable": tuic.enable, "listen": tuic.listen, "certificate": tuic.certificate,
             "private-key": tuic.private_key, "ech-key": "", "mux-option": {"brutal": {"enabled": false}}},
-        "ss-config": cfg.ss_config, "vmess-config": cfg.vmess_config,
+        "ss-config": ss_config, "vmess-config": cfg.vmess_config,
         "authentication": nullable(&users), "skip-auth-prefixes": nullable(&cfg.skip_auth_prefixes),
         "lan-allowed-ips": nullable(&cfg.lan_allowed_ips), "lan-disallowed-ips": nullable(&cfg.lan_disallowed_ips),
         "allow-lan": cfg.allow_lan, "bind-address": cfg.bind_address,

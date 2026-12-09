@@ -2,13 +2,16 @@ mod tls;
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
-use mahoro_core::config::{NamedProxyConfig, NamedProxyProtocol, ShadowTls};
+use mahoro_core::config::{
+    GlobalShadowsocksConfig, NamedProxyConfig, NamedProxyProtocol, ShadowTls,
+};
 use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
@@ -22,9 +25,9 @@ use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::{BoundListener, ListenerTransport, Live, bind_endpoint, named_endpoint};
 
@@ -38,6 +41,97 @@ struct ActiveProxyListener {
     tasks: HashMap<(u16, ListenerTransport), JoinHandle<()>>,
     tls: Option<tls::ProxyTls>,
     auth: Authentication,
+}
+
+const GLOBAL_SS_NAME: &str = "DEFAULT-SHADOWSOCKS";
+
+#[derive(Default)]
+pub(super) struct GlobalShadowsocks {
+    config: Option<GlobalShadowsocksConfig>,
+    listeners: JoinSet<()>,
+}
+
+impl GlobalShadowsocks {
+    pub(super) fn controller_config(&self) -> String {
+        self.config
+            .as_ref()
+            .map_or_else(String::new, GlobalShadowsocksConfig::controller_config)
+    }
+
+    pub(super) async fn update(
+        &mut self,
+        value: &str,
+        live: watch::Receiver<Arc<Live>>,
+        shared_sessions: &SocksUdpSessions,
+    ) {
+        let desired = GlobalShadowsocksConfig::parse(value);
+        if desired == self.config {
+            return;
+        }
+        self.listeners.shutdown().await;
+        self.config = None;
+        let Some(config) = desired else { return };
+        match self.start(&config, live, shared_sessions).await {
+            Ok(()) => self.config = Some(config),
+            Err(error) => eprintln!("Start ShadowSocks server error: {error}"),
+        }
+    }
+
+    async fn start(
+        &mut self,
+        config: &GlobalShadowsocksConfig,
+        live: watch::Receiver<Arc<Live>>,
+        shared_sessions: &SocksUdpSessions,
+    ) -> Result<(), String> {
+        let service = Arc::new(ShadowsocksService::new(&config.options)?);
+        let sessions = shadowsocks_sessions(&service, shared_sessions);
+        let options = live.borrow().running.raw.tcp_listen_options();
+        let mut listeners = Vec::new();
+        for address in config.listen.split(',') {
+            for transport in [ListenerTransport::Udp, ListenerTransport::Tcp] {
+                let bound = bind_endpoint(address, transport, 0, options)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                listeners.push(bound);
+            }
+        }
+        for listener in listeners {
+            let service = service.clone();
+            let live = live.clone();
+            match listener {
+                BoundListener::Tcp(listener) => {
+                    self.listeners
+                        .spawn(serve_global_shadowsocks_tcp(listener, service, live));
+                }
+                BoundListener::Udp(socket) => {
+                    let sessions = sessions.clone();
+                    self.listeners.spawn(async move {
+                        let route = GLOBAL_SS_NAME.into();
+                        let result = service
+                            .serve_udp(socket, route, sessions, || {
+                                live.borrow().running.tunnel.clone()
+                            })
+                            .await;
+                        if let Err(error) = result {
+                            eprintln!("Listener {GLOBAL_SS_NAME} receive err: {error}");
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shadowsocks_sessions(
+    service: &ShadowsocksService,
+    shared: &SocksUdpSessions,
+) -> SocksUdpSessions {
+    if service.uses_shared_udp_sessions() {
+        shared.clone()
+    } else {
+        SocksUdpSessions::default()
+    }
 }
 
 #[derive(Clone)]
@@ -55,11 +149,7 @@ impl Authentication {
     ) -> Result<Self, String> {
         if let Some(options) = &config.shadowsocks {
             let service = ShadowsocksService::new(options)?;
-            let sessions = if service.uses_shared_udp_sessions() {
-                udp_sessions.clone()
-            } else {
-                SocksUdpSessions::default()
-            };
+            let sessions = shadowsocks_sessions(&service, udp_sessions);
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
             if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
@@ -245,6 +335,42 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     Ok(tls)
 }
 
+async fn next_connection(
+    listener: &TcpListener,
+    name: &str,
+) -> (TcpStream, SocketAddr, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                if let Ok(local) = stream.local_addr() {
+                    return (stream, peer, local);
+                }
+            }
+            Err(error) => {
+                eprintln!("Listener {name} accept err: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn serve_global_shadowsocks_tcp(
+    listener: TcpListener,
+    service: Arc<ShadowsocksService>,
+    live: watch::Receiver<Arc<Live>>,
+) {
+    loop {
+        let (stream, peer, local) = next_connection(&listener, GLOBAL_SS_NAME).await;
+        let service = service.clone();
+        let tunnel = live.borrow().running.tunnel.clone();
+        tokio::spawn(async move {
+            let _ = service
+                .handle_tcp(stream, peer, local, GLOBAL_SS_NAME.into(), tunnel)
+                .await;
+        });
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     config: Arc<NamedProxyConfig>,
@@ -253,17 +379,7 @@ async fn serve(
     tls: Option<tls::Acceptor>,
 ) {
     loop {
-        let (mut stream, peer) = match listener.accept().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                eprintln!("Listener {} accept err: {error}", config.listener.name);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let Ok(local) = stream.local_addr() else {
-            continue;
-        };
+        let (mut stream, peer, local) = next_connection(&listener, &config.listener.name).await;
         let current = live.borrow().clone();
         if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
             continue;

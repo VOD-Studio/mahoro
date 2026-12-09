@@ -28,12 +28,59 @@ pub struct NamedProxyConfig {
     pub shadowsocks: Option<NamedShadowsocks>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NamedShadowsocks {
     pub method: String,
     pub cipher: Option<SsCipherKind>,
     pub password: String,
     pub users: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for NamedShadowsocks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NamedShadowsocks")
+            .field("method", &self.method)
+            .field("cipher", &self.cipher)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NamedShadowsocks {
+    pub(super) fn new(method: String, password: String, users: Vec<(String, String)>) -> Self {
+        let cipher = match method.as_str() {
+            "aes-128-gcm"
+            | "aes-192-gcm"
+            | "aes-256-gcm"
+            | "aes-128-ccm"
+            | "aes-192-ccm"
+            | "aes-256-ccm"
+            | "chacha8-ietf-poly1305"
+            | "chacha20-ietf-poly1305"
+            | "xchacha8-ietf-poly1305"
+            | "xchacha20-ietf-poly1305"
+            | "2022-blake3-aes-128-gcm"
+            | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-aes-128-ccm"
+            | "2022-blake3-aes-256-ccm"
+            | "2022-blake3-chacha8-poly1305"
+            | "2022-blake3-chacha20-poly1305" => SsCipherKind::parse(&method).ok(),
+            _ => None,
+        };
+        Self {
+            method,
+            cipher,
+            password,
+            users,
+        }
+    }
+
+    pub(super) fn is_supported(&self) -> bool {
+        self.cipher.is_some()
+            || self.method == "none"
+            || self.method.eq_ignore_ascii_case("dummy")
+            || LegacyCipher::supports(&self.method)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -194,35 +241,11 @@ impl NamedProxyConfig {
             let users = collect_error(&mut errors, decode_shadowsocks_users(&fields));
             let udp = collect_error(&mut errors, decode_udp(&fields));
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            let cipher = match method.as_str() {
-                "aes-128-gcm"
-                | "aes-192-gcm"
-                | "aes-256-gcm"
-                | "aes-128-ccm"
-                | "aes-192-ccm"
-                | "aes-256-ccm"
-                | "chacha8-ietf-poly1305"
-                | "chacha20-ietf-poly1305"
-                | "xchacha8-ietf-poly1305"
-                | "xchacha20-ietf-poly1305"
-                | "2022-blake3-aes-128-gcm"
-                | "2022-blake3-aes-256-gcm"
-                | "2022-blake3-aes-128-ccm"
-                | "2022-blake3-aes-256-ccm"
-                | "2022-blake3-chacha8-poly1305"
-                | "2022-blake3-chacha20-poly1305" => SsCipherKind::parse(&method).ok(),
-                _ => None,
-            };
-            let extra_transport =
-                (cipher.is_none() && method != "none" && !LegacyCipher::supports(&method))
-                    || mux != MuxOptions::default()
-                    || shadowsocks_needs_extra_transport(&fields);
-            shadowsocks = Some(NamedShadowsocks {
-                method,
-                cipher,
-                password,
-                users,
-            });
+            let options = NamedShadowsocks::new(method, password, users);
+            let extra_transport = !options.is_supported()
+                || mux != MuxOptions::default()
+                || shadowsocks_needs_extra_transport(&fields);
+            shadowsocks = Some(options);
             NamedProxyProtocol::Shadowsocks {
                 udp,
                 extra_transport,

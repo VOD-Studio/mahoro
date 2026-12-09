@@ -20,11 +20,13 @@ use mahoro_rules::rule::{RuleError, RuleRef};
 use serde::Deserialize;
 
 mod diagnostic;
+mod global_shadowsocks;
 mod listen_address;
 mod named_proxy;
 mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
+pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use named_proxy::{
     NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, ShadowTls, ShadowTlsHandshake,
     ShadowTlsUser, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard,
