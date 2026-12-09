@@ -13,6 +13,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::{BufMut, BytesMut};
 use quinn_jls::{Connection, ConnectionError, Endpoint, RecvStream, SendStream};
+use quinn_proto_jls::congestion::{BbrProfile, ControllerSwitch, MetaBbrV1Config, MetaBbrV2Config};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 
@@ -35,6 +36,32 @@ const EXTENSION_BRUTAL: u64 = 0x6d69_686f_6d6f_0001;
 const EXTENSION_GET_STATS: u8 = 0;
 const EXTENSION_NOT_AVAILABLE: [u8; 2] = [1, 0];
 const CONNECTION_STATS_SIZE: u32 = 26;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BbrOptions {
+    MetaV1(i64),
+    MetaV2(MetaBbrV2Config),
+}
+
+impl BbrOptions {
+    pub fn from_config(controller: &str, cwnd: i64, profile: &str) -> Option<Self> {
+        match controller {
+            "bbr_meta_v1" => Some(Self::MetaV1(cwnd)),
+            "bbr" | "bbr_meta_v2" => Some(Self::MetaV2(MetaBbrV2Config::new(
+                cwnd,
+                BbrProfile::from_name(profile),
+            ))),
+            _ => None,
+        }
+    }
+
+    pub fn select(self, control: &ControllerSwitch) {
+        match self {
+            Self::MetaV1(cwnd) => control.select(Arc::new(MetaBbrV1Config::new(cwnd))),
+            Self::MetaV2(config) => control.select(Arc::new(config)),
+        }
+    }
+}
 
 pub fn parse_versions(values: &[String]) -> Result<Vec<u32>, String> {
     let mut versions = Vec::new();

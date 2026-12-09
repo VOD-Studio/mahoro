@@ -12,12 +12,15 @@ mod bbr;
 mod brutal;
 mod cubic;
 mod meta_bbr_v1;
+mod meta_bbr_v2;
+mod meta_pacer;
 mod new_reno;
 
 pub use bbr::{Bbr, BbrConfig};
 pub use brutal::{Brutal, BrutalConfig};
 pub use cubic::{Cubic, CubicConfig};
 pub use meta_bbr_v1::MetaBbrV1Config;
+pub use meta_bbr_v2::{BbrProfile, MetaBbrV2Config};
 pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers

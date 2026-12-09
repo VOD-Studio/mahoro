@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::shadowquic::{ServerBandwidth, ServerOptions, parse_versions};
+use mahoro_transport::shadowquic::{BbrOptions, ServerBandwidth, ServerOptions, parse_versions};
 
 use super::named_tunnel::{decode_flag, decode_text, go_kind};
 use super::split_tunnel_address;
@@ -52,8 +52,7 @@ impl NamedShadowQuic {
             &text("down")?,
             decode_flag(fields, "ignore-client-bandwidth", false)?,
         );
-        let unsupported_options =
-            !bandwidth.supported() || matches!(congestion.as_str(), "bbr" | "bbr_meta_v2");
+        let unsupported_options = !bandwidth.supported();
         let cwnd = fields
             .get_i64_opt("cwnd")
             .map_err(|error| error.to_string())?
@@ -79,7 +78,7 @@ impl NamedShadowQuic {
                 max_datagram_size: unsigned("max-datagram-frame-size", 1400)?,
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
                 new_reno: congestion == "new_reno",
-                bbr_meta_v1: (congestion == "bbr_meta_v1").then_some(cwnd),
+                bbr: BbrOptions::from_config(&congestion, cwnd, &text("bbr-profile")?),
                 bandwidth,
                 upstream_sni,
                 rate_limit,

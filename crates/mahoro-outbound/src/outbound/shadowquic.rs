@@ -10,9 +10,9 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
-use mahoro_transport::shadowquic::{Association, Session, parse_versions};
+use mahoro_transport::shadowquic::{Association, BbrOptions, Session, parse_versions};
 use mahoro_transport::socks5::SocksAddr;
-use quinn_jls::congestion::{ControllerSwitch, CubicConfig, MetaBbrV1Config, NewRenoConfig};
+use quinn_jls::congestion::{ControllerSwitch, CubicConfig, NewRenoConfig};
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::client::{ClientSessionMemoryCache, Resumption};
 use quinn_jls::{
@@ -45,7 +45,7 @@ pub(super) struct ShadowQuic {
     zero_rtt: bool,
     udp_over_stream: bool,
     transport: Arc<TransportConfig>,
-    bbr_meta_v1: Option<i64>,
+    bbr: Option<BbrOptions>,
     interface: Option<String>,
     mark: Option<u32>,
     preference: DirectIpPreference,
@@ -117,7 +117,7 @@ impl ShadowQuic {
         if flag("disable-mtu-discovery")? {
             transport.mtu_discovery_config(None);
         }
-        let mut bbr_meta_v1 = None;
+        let mut bbr = None;
         match text("congestion-controller")?.as_deref() {
             None | Some("" | "cubic") => {
                 transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
@@ -125,12 +125,11 @@ impl ShadowQuic {
             Some("new_reno") => {
                 transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
             }
-            Some("bbr_meta_v1") => {
-                bbr_meta_v1 = Some(integer("cwnd")?.unwrap_or_default());
+            Some(controller @ ("bbr" | "bbr_meta_v1" | "bbr_meta_v2")) => {
+                let cwnd = integer("cwnd")?.unwrap_or_default();
+                let profile = text("bbr-profile")?.unwrap_or_default();
+                bbr = BbrOptions::from_config(controller, cwnd, &profile);
                 transport.initial_mtu(1280);
-            }
-            Some("bbr" | "bbr_meta_v2") => {
-                return Err("ShadowQUIC BBR congestion control is unsupported".into());
             }
             _ => {} // The reference leaves its default controller in place for other names.
         }
@@ -146,7 +145,7 @@ impl ShadowQuic {
             alpn: alpn.into_iter().map(String::into_bytes).collect(),
             udp_over_stream: flag("udp-over-stream")?,
             transport: Arc::new(transport),
-            bbr_meta_v1,
+            bbr,
             interface: text("interface-name")?.filter(|name| !name.is_empty()),
             mark: integer("routing-mark")?
                 .map(|value| value as u32)
@@ -222,10 +221,10 @@ impl ShadowQuic {
         let original = self.versions[0];
         let deadline = Instant::now() + options.connect_timeout;
         let mut transport = self.transport.clone();
-        let controller = self.bbr_meta_v1.map(|cwnd| {
+        let controller = self.bbr.map(|bbr| {
             let control = ControllerSwitch::default();
             Arc::make_mut(&mut transport).congestion_controller_switch(control.clone());
-            (control, Arc::new(MetaBbrV1Config::new(cwnd)))
+            (control, bbr)
         });
         let (version, client) = timeout_at(deadline, async {
             let mut version = original;
@@ -269,8 +268,8 @@ impl ShadowQuic {
             }
         })
         .await??;
-        if let Some((control, config)) = controller {
-            control.select(config);
+        if let Some((control, bbr)) = controller {
+            bbr.select(&control);
         }
         let client = Arc::new(client);
         active.session = Some((version, client.clone()));

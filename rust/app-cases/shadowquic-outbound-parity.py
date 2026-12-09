@@ -33,7 +33,7 @@ def exchange_tcp(stream, payload):
     assert socks["read"](stream, len(payload)) == payload
 
 
-def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr_meta_v1=False):
+def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr=None, profile=None):
     for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
         for over_stream in (False, True):
             server_ctl, server_mixed, inbound = free_ports(3)
@@ -46,9 +46,11 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr_
                                "users": [{"username": USER, "password": PASSWORD}],
                                "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}],
             }
-            if bbr_meta_v1:
-                relay["listeners"][0].update({"congestion-controller": "bbr_meta_v1",
+            if bbr:
+                relay["listeners"][0].update({"congestion-controller": "bbr" if profile and over_stream else bbr,
                                                "cwnd": 8 if over_stream else 0})
+                if profile:
+                    relay["listeners"][0]["bbr-profile"] = profile
             with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-listener-") as directory, ExitStack() as servers:
                 listener_log = Path(directory, "fallback.log")
                 servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
@@ -64,8 +66,11 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr_
                              "congestion-controller": "new_reno" if over_stream else "cubic"}
                     if version == "v2" or over_stream:
                         proxy.update({"quic-versions": [version_label, version], "alpn": alpn})
-                    if bbr_meta_v1:
-                        proxy.update({"congestion-controller": "bbr_meta_v1", "cwnd": 8 if over_stream else 0})
+                    if bbr:
+                        proxy.update({"congestion-controller": "bbr" if profile and not over_stream else bbr,
+                                      "cwnd": 8 if over_stream else 0})
+                        if profile:
+                            proxy["bbr-profile"] = profile
                     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                               "proxies": [proxy], "rules": ["MATCH,Peer"]}
                     with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory, ExitStack() as proxies:
@@ -84,7 +89,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr_
                             assert status == 200 and info["type"] == "ShadowQuic" and info["udp"], info
                             first = flows.enter_context(tunnel(mixed, socks["target"]("localhost", tcp)))
                             exchange_tcp(first, b"first CONNECT")
-                            if bbr_meta_v1:
+                            if bbr:
                                 for value in (b"a", b"b", b"c"):
                                     exchange_tcp(first, value * (256 * 1024))
                             second = flows.enter_context(tunnel(mixed, socks["target"](LOOPBACK, tcp)))
@@ -122,7 +127,9 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy, bbr_
                                 assert len(hops) == 1 and hops[0]["destinationPort"] == str(inbound), hops
                         assert not log.exists() or not log.read_bytes(), log
                     route = " via SOCKS5" if dialer_proxy else ""
-                    congestion = " BBR Meta v1" if bbr_meta_v1 else ""
+                    congestion = f" {bbr}" if bbr else ""
+                    if profile:
+                        congestion += f" {profile}"
                     print(f"{binary} -> {listener}: {version}{congestion} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
                 assert not listener_log.exists() or not listener_log.read_bytes(), listener_log
@@ -135,7 +142,10 @@ def main():
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--inbound", action="store_true", help="exercise each binary as the listener")
     parser.add_argument("--dialer-proxy", action="store_true", help="send QUIC through a SOCKS5 UDP relay")
-    parser.add_argument("--bbr-meta-v1", action="store_true", help="exercise BBR Meta v1 with default and explicit cwnd")
+    congestion = parser.add_mutually_exclusive_group()
+    congestion.add_argument("--bbr-meta-v1", action="store_true", help="exercise BBR Meta v1 with default and explicit cwnd")
+    congestion.add_argument("--bbr-meta-v2", nargs="?", const="all", choices=("all", "conservative", "standard", "aggressive"),
+                            help="exercise one or all BBR Meta v2 profiles")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -145,8 +155,11 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
         alternate = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
         listeners = binaries if args.inbound else [original]
-        for listener in listeners:
-            verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy, args.bbr_meta_v1)
+        controller = "bbr_meta_v1" if args.bbr_meta_v1 else "bbr_meta_v2" if args.bbr_meta_v2 else None
+        profiles = ("conservative", "standard", "aggressive") if args.bbr_meta_v2 == "all" else (args.bbr_meta_v2,)
+        for profile in profiles:
+            for listener in listeners:
+                verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy, controller, profile)
 
 
 if __name__ == "__main__":

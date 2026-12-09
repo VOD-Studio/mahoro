@@ -1,0 +1,55 @@
+use crate::{Duration, Instant};
+
+use super::Pacing;
+
+const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
+/// Mihomo's shared QUIC token bucket for BBR Meta v2 and Brutal.
+#[derive(Debug, Clone)]
+pub(super) struct MetaPacer {
+    mtu: u16,
+    last_sent: Option<(Instant, u64)>,
+}
+
+impl MetaPacer {
+    pub(super) fn new(mtu: u16) -> Self {
+        Self {
+            mtu,
+            last_sent: None,
+        }
+    }
+
+    pub(super) fn update_mtu(&mut self, mtu: u16) {
+        self.mtu = mtu;
+    }
+
+    fn budget(&self, now: Instant, rate: u64) -> u64 {
+        let rate = u128::from(rate);
+        let burst = rate * (4 * MIN_PACING_DELAY).as_nanos() / NANOS_PER_SECOND;
+        let capacity = burst.max(10 * u128::from(self.mtu));
+        let Some((sent_at, after_send)) = self.last_sent else {
+            return capacity as u64;
+        };
+        let elapsed = now.saturating_duration_since(sent_at).as_nanos();
+        let refill = rate.saturating_mul(elapsed) / NANOS_PER_SECOND;
+        capacity.min(u128::from(after_send) + refill) as u64
+    }
+
+    pub(super) fn pacing(&self, now: Instant, needed: u64, rate: u64) -> Pacing {
+        if self.budget(now, rate) >= needed {
+            return Pacing::Ready;
+        }
+        let Some((sent_at, after_send)) = self.last_sent else {
+            return Pacing::WaitUntil(now + MIN_PACING_DELAY);
+        };
+        let missing = needed.saturating_sub(after_send);
+        let nanos = (u128::from(missing) * NANOS_PER_SECOND).div_ceil(u128::from(rate));
+        let wait = MIN_PACING_DELAY.max(Duration::from_nanos(nanos as u64));
+        Pacing::WaitUntil(sent_at + wait)
+    }
+
+    pub(super) fn sent(&mut self, now: Instant, bytes: u64, rate: u64) {
+        self.last_sent = Some((now, self.budget(now, rate).saturating_sub(bytes)));
+    }
+}

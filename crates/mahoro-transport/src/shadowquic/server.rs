@@ -10,11 +10,11 @@ use quinn_jls::crypto::rustls::{QuicServerConfig, mihomo_quic_provider};
 use quinn_jls::{
     Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
 };
-use quinn_proto_jls::congestion::{ControllerSwitch, MetaBbrV1Config};
+use quinn_proto_jls::congestion::ControllerSwitch;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::{BrutalServer, ServerBandwidth, Session};
+use super::{BbrOptions, BrutalServer, ServerBandwidth, Session};
 
 mod forward;
 use forward::Forwarder;
@@ -31,7 +31,7 @@ pub struct ServerOptions {
     pub max_datagram_size: u64,
     pub disable_mtu_discovery: bool,
     pub new_reno: bool,
-    pub bbr_meta_v1: Option<i64>,
+    pub bbr: Option<BbrOptions>,
     pub bandwidth: ServerBandwidth,
     pub upstream_sni: String,
     pub rate_limit: u64,
@@ -42,7 +42,7 @@ pub struct Server {
     endpoint: Endpoint,
     config: Arc<ServerConfig>,
     bandwidth: ServerBandwidth,
-    bbr_meta_v1: Option<i64>,
+    bbr: Option<BbrOptions>,
     zero_rtt: bool,
     _replies: JoinSet<()>,
 }
@@ -51,7 +51,7 @@ pub struct Incoming {
     inner: quinn_jls::Incoming,
     config: Arc<ServerConfig>,
     bandwidth: ServerBandwidth,
-    bbr_meta_v1: Option<i64>,
+    bbr: Option<BbrOptions>,
     zero_rtt: bool,
 }
 
@@ -95,7 +95,7 @@ impl Server {
         if options.new_reno {
             transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
         }
-        if options.bbr_meta_v1.is_some() {
+        if options.bbr.is_some() {
             transport.initial_mtu(1280);
         }
         let mut server = ServerConfig::with_crypto(Arc::new(crypto));
@@ -123,7 +123,7 @@ impl Server {
                 endpoint,
                 config: Arc::new(server),
                 bandwidth: options.bandwidth,
-                bbr_meta_v1: options.bbr_meta_v1,
+                bbr: options.bbr,
                 zero_rtt: options.zero_rtt,
                 _replies: replies,
             },
@@ -136,7 +136,7 @@ impl Server {
             inner: self.endpoint.accept().await?,
             config: self.config.clone(),
             bandwidth: self.bandwidth,
-            bbr_meta_v1: self.bbr_meta_v1,
+            bbr: self.bbr,
             zero_rtt: self.zero_rtt,
         })
     }
@@ -174,8 +174,8 @@ impl Incoming {
             connection.close(0u32.into(), b"JLS authentication failed");
             return None;
         };
-        if let Some(cwnd) = self.bbr_meta_v1 {
-            control.select(Arc::new(MetaBbrV1Config::new(cwnd)));
+        if let Some(bbr) = self.bbr {
+            bbr.select(&control);
         }
         let mut session = Session::new(None, connection);
         session.brutal = Some(BrutalServer {

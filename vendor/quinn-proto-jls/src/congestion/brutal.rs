@@ -1,14 +1,12 @@
 use std::{any::Any, num::NonZeroU64, sync::Arc};
 
-use super::{Controller, ControllerFactory, ControllerMetrics, Pacing};
+use super::{Controller, ControllerFactory, ControllerMetrics, Pacing, meta_pacer::MetaPacer};
 use crate::{Duration, Instant, connection::RttEstimator};
 
 const INITIAL_WINDOW: u64 = 10_240;
 const SAMPLE_SLOTS: usize = 5;
 const MIN_SAMPLES: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
-const MIN_PACING_DELAY: Duration = Duration::from_millis(1);
-const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 /// Builds fixed-bandwidth QUIC Brutal congestion controllers.
 #[derive(Debug, Clone)]
@@ -32,7 +30,7 @@ impl ControllerFactory for BrutalConfig {
             ack_rate: 1.0,
             smoothed_rtt: None,
             mtu: current_mtu,
-            last_sent: None,
+            pacer: MetaPacer::new(current_mtu),
         })
     }
 }
@@ -53,25 +51,12 @@ pub struct Brutal {
     ack_rate: f64,
     smoothed_rtt: Option<Duration>,
     mtu: u16,
-    // Timestamp and remaining tokens after the most recent packet.
-    last_sent: Option<(Instant, u64)>,
+    pacer: MetaPacer,
 }
 
 impl Brutal {
     fn bytes_per_second(&self) -> u64 {
         (self.target.get() as f64 / self.ack_rate) as u64
-    }
-
-    fn budget(&self, now: Instant) -> u64 {
-        let rate = u128::from(self.bytes_per_second());
-        let burst = rate * (4 * MIN_PACING_DELAY).as_nanos() / NANOS_PER_SECOND;
-        let capacity = burst.max(10 * u128::from(self.mtu));
-        let Some((sent_at, after_send)) = self.last_sent else {
-            return capacity as u64;
-        };
-        let elapsed = now.saturating_duration_since(sent_at).as_nanos();
-        let refill = rate.saturating_mul(elapsed) / NANOS_PER_SECOND;
-        capacity.min(u128::from(after_send) + refill) as u64
     }
 }
 
@@ -115,26 +100,18 @@ impl Controller for Brutal {
 
     fn pacing(&self, now: Instant, pending: u64, datagram_size: u64) -> Pacing {
         let needed = pending + datagram_size.max(u64::from(self.mtu));
-        if self.budget(now) >= needed {
-            return Pacing::Ready;
-        }
-
-        let (sent_at, after_send) = self.last_sent.expect("initial burst fits a datagram");
-        let missing = needed.saturating_sub(after_send);
-        let nanos =
-            (u128::from(missing) * NANOS_PER_SECOND).div_ceil(u128::from(self.bytes_per_second()));
-        let wait = MIN_PACING_DELAY.max(Duration::from_nanos(nanos as u64));
-        Pacing::WaitUntil(sent_at + wait)
+        self.pacer.pacing(now, needed, self.bytes_per_second())
     }
 
     fn on_paced_transmit(&mut self, now: Instant, bytes: u64) {
-        self.last_sent = Some((now, self.budget(now).saturating_sub(bytes)));
+        self.pacer.sent(now, bytes, self.bytes_per_second());
     }
 
     fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64) {}
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = new_mtu;
+        self.pacer.update_mtu(new_mtu);
     }
 
     fn window(&self) -> u64 {
