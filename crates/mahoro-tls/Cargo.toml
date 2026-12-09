@@ -21,6 +21,7 @@ cbc = { version = "0.2", features = ["zeroize"] }
 foreign-types = { version = "0.3", optional = true }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 hex = "0.4"
+hkdf = "0.13"
 hpke = { version = "0.15.2", features = ["aes", "nistp"] }
 mahoro-zstd.workspace = true
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }

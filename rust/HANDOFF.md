@@ -94,6 +94,8 @@
 
 - VMess TLSMirror 的 `client-fingerprint: random` 按固定版 Mihomo 的权重 6∶3∶2∶1，从 Chrome 133、Safari 26.3、iOS 14、Firefox 148 中选取一个预设，并在进程内复用。TLS 1.2 和 TLS 1.3 的实机对照将抓包与固定版 Go 的四个显式预设对比，同时验证切换到同一进程内的另一代理后，TCP 和 UDP 仍使用同一个预设。Front Door 回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
+- VMess TLSMirror 的 `client-fingerprint: randomized` 按固定版 Mihomo 的权重和种子算法生成套件、扩展顺序、签名算法、密钥份额及填充。同一进程复用生成结果，每次握手生成新的随机值和临时密钥。固定种子的完整 ClientHello 对照 **64/64**，只归一化随机值、会话 ID 字节和临时公钥。固定版 Mihomo、独立 Mahoro 和 Front Door 的 TLS 1.2、TLS 1.3 X25519、P-384 重试及代理切换实测共 **9/9**，回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [固定种子对照摘要](app-cases/fixtures/tlsmirror-randomized-hellos.txt)
+
 - VMess TLSMirror 的 `client-fingerprint: edge` 对应 Edge 85，保留固定的 ClientHello 扩展顺序、GREASE 和填充。独立 Mahoro 和 Front Door 均与固定版 Mihomo 完成 TLS 1.2 AES-GCM、ChaCha20-Poly1305、TLS 1.3 X25519 与 P-384 重试的握手及 TCP、UDP 对照，三组内嵌 HTTP 流量同样通过。Rust 握手测试验证 P-256 重试后可解码 Brotli 压缩证书。该预设缺少外层 ECH 扩展，配置 ECH 时在发送 ClientHello 前拒绝。Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 
 - VMess TLSMirror 的 `client-fingerprint: qq` 对应 QQ 11.1。实机抓包核对了固定顺序的 ClientHello，以及旧编号 `0x4469` 的 `h2` ALPS 通告。独立 Mahoro 和 Front Door 均通过 TLS 1.2 AES-GCM 与 ChaCha20-Poly1305、TLS 1.3 X25519 与 P-384 重试、TCP、UDP 和三组内嵌 HTTP 流量对照。握手测试验证 P-256 重试后的 Brotli 证书解码，以及配置 ECH 时在发送 ClientHello 前拒绝。Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
@@ -430,6 +432,8 @@ python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint ch
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --tls12-cbc --client-fingerprint 360 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --client-fingerprint random --front-door rust/app/target/debug/mihomo
+cargo test -p mahoro-tls seeded_client_hellos_match_pinned_mihomo_utls
+python3 rust/app-cases/vmess-tlsmirror-fingerprint-parity.py --client-fingerprint randomized --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari16 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint safari --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint ios --front-door rust/app/target/debug/mihomo

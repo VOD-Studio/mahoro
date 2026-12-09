@@ -1,5 +1,7 @@
 //! Browser ClientHello profiles for the shaped TLS client.
 
+mod randomized;
+
 use std::sync::{Arc, OnceLock};
 
 use hpke::Serializable;
@@ -33,7 +35,7 @@ const PSK_PRESETS: &[&str] = &["chrome_psk", "chrome_padding_psk_shuffle", "chro
 
 #[must_use]
 pub fn supported(name: &str) -> bool {
-    PSK_PRESETS.contains(&name) || BrowserProfile::named(name).is_some()
+    name == "randomized" || PSK_PRESETS.contains(&name) || BrowserProfile::named(name).is_some()
 }
 
 /// Connects with the selected browser preset. On failure, returns the carrier
@@ -67,16 +69,7 @@ fn connection(
     if PSK_PRESETS.contains(&name) {
         return Err(CaError::Tls("empty psk detected".to_owned()).into());
     }
-    let profile = BrowserProfile::named(name)
-        .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
-    let wire = profile.wire();
     let real_ech = options.ech.is_some();
-    if real_ech && !wire.extension_order.contains(&ECH) {
-        return Err(CaError::Tls(format!(
-            "ECH with the {name} client fingerprint is unavailable"
-        ))
-        .into());
-    }
     let mut provider = if sequence_nonces {
         crate::tls12_sequence::shaped_provider()
     } else {
@@ -87,22 +80,49 @@ fn connection(
         .cipher_suites
         .extend_from_slice(crate::tls12_cbc::SUITES);
     crate::ecdsa_sha512::configure(provider_config);
-    if let Some(hybrid) = wire.hybrid_key_exchange {
-        provider_config.kx_groups.push(hybrid);
-    }
-    if wire.groups.contains(&u16::from(NamedGroup::secp521r1)) {
-        provider_config.kx_groups.push(crate::p521_kx::GROUP);
-    }
-    let versions = if wire.versions.is_empty() {
-        &[&rustls_shaped::version::TLS12]
+    let unsupported_ech = || {
+        CaError::Tls(format!(
+            "ECH with the {name} client fingerprint is unavailable"
+        ))
+    };
+    let customizer: Arc<dyn ClientHelloCustomizer>;
+    let (tls13, cert_decompressors) = if name == "randomized" {
+        if real_ech {
+            return Err(unsupported_ech().into());
+        }
+        let randomized =
+            randomized::Randomized::process().map_err(|error| CaError::Tls(error.to_string()))?;
+        randomized.configure_groups(provider_config);
+        let tls13 = randomized.tls13();
+        customizer = randomized;
+        (tls13, &[][..])
     } else {
+        let profile = BrowserProfile::named(name).ok_or_else(|| {
+            CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable"))
+        })?;
+        let wire = profile.wire();
+        if real_ech && !wire.extension_order.contains(&ECH) {
+            return Err(unsupported_ech().into());
+        }
+        if let Some(hybrid) = wire.hybrid_key_exchange {
+            provider_config.kx_groups.push(hybrid);
+        }
+        if wire.groups.contains(&u16::from(NamedGroup::secp521r1)) {
+            provider_config.kx_groups.push(crate::p521_kx::GROUP);
+        }
+        customizer = Arc::new(Fingerprint { profile, real_ech });
+        (!wire.versions.is_empty(), wire.cert_decompressors)
+    };
+    let versions = if tls13 {
         rustls_shaped::DEFAULT_VERSIONS
+    } else {
+        &[&rustls_shaped::version::TLS12]
     };
     let mut config =
         shaped_client_config_with_ech(options, provider, versions, options.ech.as_ref())?;
-    config.cert_decompressors = wire.cert_decompressors.to_vec();
+    config.cert_decompressors = cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
-    config.client_hello_customizer = Some(Arc::new(Fingerprint { profile, real_ech }));
+    config.client_hello_customizer = Some(customizer);
     let name = options
         .server_name
         .as_deref()
@@ -819,6 +839,7 @@ mod tests {
             "360",
             "chrome_psk_shuffle",
             "chrome_pq",
+            "randomized",
         ] {
             let options = TlsClientOptions {
                 client_fingerprint: Some(profile.to_owned()),

@@ -9,9 +9,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -19,12 +21,14 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/transport/tlsmirror"
 	"github.com/metacubex/tls"
+	utls "github.com/metacubex/utls"
 )
 
 func main() {
@@ -36,9 +40,16 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: probe cover PROFILE | (client|server) PROFILE ADDRESS [CONTROL]")
+		return fmt.Errorf("usage: probe cover PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | randomized-hellos COUNT")
 	}
 	mode, profile := args[0], args[1]
+	if mode == "randomized-hellos" {
+		count, err := strconv.Atoi(profile)
+		if err != nil || count < 1 || count > 256 {
+			return fmt.Errorf("randomized-hellos requires a count from 1 to 256")
+		}
+		return randomizedHellos(count)
+	}
 	if mode == "cover" {
 		return serveCover(profile)
 	}
@@ -157,6 +168,52 @@ func run(args []string) error {
 	fmt.Println("passed")
 	_, err = io.Copy(io.Discard, os.Stdin)
 	return err
+}
+
+func randomizedHellos(count int) error {
+	weights := utls.DefaultWeights
+	weights.TLSVersMax_Set_VersionTLS13 = 1
+	weights.FirstKeyShare_Set_CurveP256 = 0
+	for n := 0; n < count; n++ {
+		var seed utls.PRNGSeed
+		copy(seed[:], bytes.Repeat([]byte{byte(n)}, len(seed)))
+		preset := utls.HelloRandomized
+		preset.Seed, preset.Weights = &seed, &weights
+		config := &utls.Config{ServerName: "localhost"}
+		if n%2 != 0 {
+			config.NextProtos = []string{"http/1.1"}
+		}
+		client := utls.UClient(nil, config, preset)
+		if err := client.BuildHandshakeState(); err != nil {
+			return fmt.Errorf("seed %d: %w", n, err)
+		}
+		hello := client.HandshakeState.Hello.Raw
+		normalizeRandomizedHello(hello)
+		fmt.Printf("%d %x\n", n, sha256.Sum256(hello))
+	}
+	return nil
+}
+
+func normalizeRandomizedHello(hello []byte) {
+	clear(hello[6:38])
+	offset := 39 + int(hello[38])
+	clear(hello[39:offset])
+	offset += 2 + int(binary.BigEndian.Uint16(hello[offset:]))
+	offset += 1 + int(hello[offset])
+	extensions := hello[offset+2:]
+	for len(extensions) > 0 {
+		kind := binary.BigEndian.Uint16(extensions)
+		end := 4 + int(binary.BigEndian.Uint16(extensions[2:]))
+		if kind == 51 {
+			shares := extensions[6:end]
+			for len(shares) > 0 {
+				end := 4 + int(binary.BigEndian.Uint16(shares[2:]))
+				clear(shares[4:end])
+				shares = shares[end:]
+			}
+		}
+		extensions = extensions[end:]
+	}
 }
 
 func serveEnrollment(ctx context.Context, listener net.Listener, key string) {
@@ -287,6 +344,18 @@ func serveCover(profile string) error {
 	case "traffic-h1-tls12", "traffic-h1-tls12-chacha":
 		httpProfile = "traffic-h1"
 		config.NextProtos = []string{"http/1.1"}
+	case "traffic-h1-tls12-randomized":
+		httpProfile = "traffic-h1"
+		config.NextProtos = []string{"http/1.1"}
+		config.MinVersion, config.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+		config.CipherSuites = []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+		}
 	case "traffic-h2":
 		config.NextProtos = []string{"h2"}
 	}

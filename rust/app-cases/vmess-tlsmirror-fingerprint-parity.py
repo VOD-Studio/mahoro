@@ -24,7 +24,7 @@ PSK_PRESETS = ("chrome_psk", "chrome_padding_psk_shuffle", "chrome_pq_psk")
 FINGERPRINTS = (
     "safari16", "chrome120", "firefox120", "android", "chrome", "firefox",
     "safari", "ios", "edge", "qq", "360", "chrome_psk_shuffle", "chrome_pq",
-    *PSK_PRESETS,
+    *PSK_PRESETS, "randomized",
 )
 CHROME_FINGERPRINTS = ("chrome", "chrome120", "chrome_psk_shuffle", "chrome_pq")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
@@ -201,7 +201,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
-        if profile == "traffic-h1-tls12-chacha" or profile.startswith("tls12-cbc-"):
+        if profile in ("traffic-h1-tls12-chacha", "traffic-h1-tls12-randomized") or profile.startswith("tls12-cbc-"):
             # A TLS 1.2 carrier without an explicit nonce needs application
             # records in both directions before TLSMirror can carry data.
             node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
@@ -217,7 +217,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         stack.enter_context(daemon(server, config(remote_mixed, listeners=[listener],
                                                   rules=["IN-USER,inside,DIRECT", "MATCH,REJECT"]),
                                    remote_ctl, remote_mixed, env=env))
-        if fingerprint == "random":
+        if fingerprint in ("random", "randomized"):
             alternate = node | {"name": "Alternate"}
             group = {"name": "Route", "type": "select", "proxies": ["Mirror", "Alternate"]}
             client_config = config(mixed, proxies=[node, alternate], rules=["MATCH,Route"],
@@ -255,7 +255,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             conn.sendall(payload)
             assert mux["read"](conn, len(payload)) == payload
             inspect(remote_ctl, "tcp", "Mirror", "inside", tcp)
-            if fingerprint == "random":
+            if fingerprint in ("random", "randomized"):
                 fixture["select"](ctl, "Alternate")
             sock = udp["start_client"](association, seconds=5)
             udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"TLSMirror UDP")
@@ -309,6 +309,13 @@ def main():
             (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS
         )
         for fingerprint in fingerprints:
+            if fingerprint == "randomized":
+                for binary in (original, *binaries):
+                    for profile in ("x25519", "p384", "traffic-h1-tls12-randomized"):
+                        exercise(binary, original, peer, tcp, target, profile, fingerprint)
+                        print(f"{binary}: randomized reused ClientHello shape across proxy selections and TCP/UDP ({profile})",
+                              flush=True)
+                continue
             if fingerprint in PSK_PRESETS:
                 for binary in (original, *binaries):
                     exercise(binary, original, peer, tcp, target, "x25519", fingerprint)
