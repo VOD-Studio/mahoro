@@ -2623,8 +2623,7 @@ fn parse_proxy_jls(
     fields: &StructureDecoder<'_>,
     server: &str,
     network: &StreamNetwork,
-    sni_key: &str,
-    fingerprinted: bool,
+    proxy_type: ProxyType,
 ) -> Result<Option<TlsLayer>, String> {
     let options = match fields.get("jls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
@@ -2641,10 +2640,16 @@ fn parse_proxy_jls(
     if username.is_empty() && password.is_empty() {
         return Ok(None);
     }
+    let fingerprinted = matches!(proxy_type, ProxyType::AnyTls | ProxyType::Trojan);
     if !fingerprinted && configured_browser_fingerprint(fields)? {
         return Err("requested JLS client fingerprint is unavailable".to_owned());
     }
     reject_conflicting_tls_options(fields, "jls-opts", &[("reality-opts", &["public-key"])])?;
+    let sni_key = if proxy_type == ProxyType::Vmess {
+        "servername"
+    } else {
+        "sni"
+    };
     let sni = fields
         .get_string_opt(sni_key)
         .map_err(|error| error.to_string())?
@@ -2655,7 +2660,16 @@ fn parse_proxy_jls(
         .map_err(|error| error.to_string())?;
     let alpn = stream_alpn(network, true)
         .map(|protocol| vec![protocol.to_owned()])
-        .or(configured_alpn);
+        .or(configured_alpn)
+        .or_else(|| {
+            (proxy_type == ProxyType::Trojan).then(|| {
+                trojan::DEFAULT_ALPN
+                    .iter()
+                    .copied()
+                    .map(str::to_owned)
+                    .collect()
+            })
+        });
     if fingerprinted
         && let Some(profile) = fields
             .get_string_opt("client-fingerprint")
@@ -2687,7 +2701,7 @@ fn parse_vmess_jls(
             return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
         }
     }
-    parse_proxy_jls(fields, host, network, "servername", false)
+    parse_proxy_jls(fields, host, network, ProxyType::Vmess)
 }
 
 fn parse_jls_plugin(
@@ -3379,9 +3393,12 @@ fn parse_base_proxy(
                     .get_string_opt("name-cert-verify")
                     .map_err(|error| error.to_string())?
                     .filter(|name| !name.is_empty());
-            } else if let Some(jls) =
-                parse_proxy_jls(&fields, &adapter.server, &adapter.network, "sni", false)?
-            {
+            } else if let Some(jls) = parse_proxy_jls(
+                &fields,
+                &adapter.server,
+                &adapter.network,
+                ProxyType::Trojan,
+            )? {
                 adapter.tls_layer = jls;
             }
             if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {

@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import queue
 import runpy
 import socket
 import socketserver
@@ -31,6 +32,9 @@ INNER = "loopback-trojan-password"
 VMESS_UUID = "62072a54-1446-4d88-b4ac-f12e7cfedaf3"
 OUTER = {"username": "outside", "password": "loopback-jls-password"}
 CARRIERS = (("TCP", "tcp"), ("WebSocket", "ws"), ("HTTPUpgrade", "httpupgrade"), ("gRPC", "grpc"))
+JLS_FINGERPRINTS = {"TCP": "firefox", "WebSocket": "chrome120", "HTTPUpgrade": "safari16", "gRPC": "chrome"}
+ALPN_WIRE = {"TCP": "000c02683208687474702f312e31", "WebSocket": "000908687474702f312e31",
+             "HTTPUpgrade": "000908687474702f312e31", "gRPC": "0003026832"}
 
 
 def check_vmess_configs(binary):
@@ -55,7 +59,7 @@ def check_vmess_configs(binary):
     print(f"{binary}: {len(cases)} VMess JLS config validation cases passed", flush=True)
 
 
-def verify(client, server, cover, tcp_port, udp_port, *, reference_client, protocol):
+def verify(client, server, cover, tcp_port, udp_port, *, reference_client, protocol, fingerprints=False):
     ctl, mixed, client_ctl, client_mixed, conflict, no_users, *ports = free_ports(6 + len(CARRIERS))
     vmess = protocol == "vmess"
     fields = {"uuid": VMESS_UUID} if vmess else {"password": INNER}
@@ -75,7 +79,8 @@ def verify(client, server, cover, tcp_port, udp_port, *, reference_client, proto
         else:
             proxy["sni"] = "localhost"
         if network == "tcp":
-            proxy["alpn"] = ["http/1.1"]
+            if not fingerprints:
+                proxy["alpn"] = ["http/1.1"]
             listener["jls-config"] = layer | {"alpn": ["http/1.1"]}
         if network in ("ws", "httpupgrade"):
             listener["ws-path"] = "/" + protocol
@@ -94,6 +99,10 @@ def verify(client, server, cover, tcp_port, udp_port, *, reference_client, proto
             if reference_client:
                 # The pinned Gun transport reads ALPN from uTLS, whose state type it supports.
                 proxy["client-fingerprint"] = "chrome120"
+        if fingerprints:
+            proxy["client-fingerprint"] = JLS_FINGERPRINTS[name]
+            if network != "tcp":
+                proxy["alpn"] = ["h2"] if network in ("ws", "httpupgrade") else ["http/1.1"]
         listeners.append(listener)
         proxies.append(proxy)
     listeners.extend([
@@ -118,16 +127,18 @@ proxies:
 rules: ['AND,((IN-USER,inside),(DST-PORT,{tcp_port})),Relay',
         'AND,((IN-USER,inside),(DST-PORT,{udp_port})),Datagram', 'MATCH,REJECT']
 """
-    client_config = f"""mixed-port: {client_mixed}
+    cert, key = cover.identity
+    fixtures = {"cover.pem": cert.read_bytes(), "cover.key": key.read_bytes()}
+    hellos = {}
+    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-jls-") as home, ExitStack() as taps:
+        captures = capture_jls(taps, proxies[:len(CARRIERS)]) if fingerprints else {}
+        client_config = f"""mixed-port: {client_mixed}
 mode: rule
 log-level: warning
 proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([proxy['name'] for proxy in proxies])}}}]
 rules: ['MATCH,Choose']
 """
-    cert, key = cover.identity
-    fixtures = {"cover.pem": cert.read_bytes(), "cover.key": key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-jls-") as home:
         fallback = Path(home, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with (daemon(server, server_config, ctl, mixed, fixtures, env=env),
@@ -150,6 +161,13 @@ rules: ['MATCH,Choose']
                     for transport, row in ingress.items():
                         assert row["metadata"]["type"] == protocol.capitalize() and row["metadata"]["inboundUser"] == "inside", row
                         assert row["chains"] == ["Relay" if transport == "tcp" else "Datagram"], row
+                if fingerprints:
+                    hello, _ = captures[name].hellos.get(timeout=5)
+                    extensions = dict(hello[-1])
+                    assert extensions[16] == ALPN_WIRE[name], (name, extensions)
+                    if name in ("WebSocket", "HTTPUpgrade"):
+                        assert 0x4469 not in extensions and 0x44CD not in extensions, extensions
+                    hellos[name] = hello
                 print(f"{client} -> {server}: {protocol} JLS {name} TCP and UDP passed", flush=True)
 
             for name in ("WrongInnerPassword", "WrongOuterPassword"):
@@ -174,6 +192,21 @@ rules: ['MATCH,Choose']
                 assert time.monotonic() - start >= 0.65
             print(f"{server}: {protocol} JLS TLS fallback and rate limit passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
+    return hellos
+
+
+def capture_jls(stack, proxies):
+    tls = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
+    captures = {}
+    for proxy in proxies:
+        capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), tls["Capture"])
+        capture.daemon_threads = True
+        capture.upstream = (LOOPBACK, proxy["port"])
+        capture.fingerprint = proxy["client-fingerprint"]
+        capture.hellos, capture.alerts = queue.Queue(), None
+        proxy["port"] = stack.enter_context(serving(capture))
+        captures[proxy["name"]] = capture
+    return captures
 
 
 def main():
@@ -182,6 +215,7 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("trojan", "vmess"), default="trojan")
+    parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     if args.protocol == "vmess":
@@ -196,15 +230,19 @@ def main():
         cover.context.set_servername_callback(lambda *_: cover.client_hello.set())
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["restls"]["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        verify(original, original, cover, tcp, datagram, reference_client=True, protocol=args.protocol)
+        options = {"protocol": args.protocol, "fingerprints": args.fingerprints}
+        expected = verify(original, original, cover, tcp, datagram, reference_client=True, **options)
         for binary in (args.build, args.front_door):
             if binary:
                 binary = str(Path(binary).resolve())
-                verify(original, binary, cover, tcp, datagram, reference_client=True, protocol=args.protocol)
-                verify(binary, original, cover, tcp, datagram, reference_client=False, protocol=args.protocol)
+                actual = verify(original, binary, cover, tcp, datagram, reference_client=True, **options)
+                assert actual == expected, (actual, expected)
+                actual = verify(binary, original, cover, tcp, datagram, reference_client=False, **options)
+                assert actual == expected, (actual, expected)
         if args.build:
             build = str(Path(args.build).resolve())
-            verify(build, build, cover, tcp, datagram, reference_client=False, protocol=args.protocol)
+            actual = verify(build, build, cover, tcp, datagram, reference_client=False, **options)
+            assert actual == expected, (actual, expected)
 
 
 if __name__ == "__main__":

@@ -100,7 +100,7 @@ impl AnyTlsAdapter {
         } else if let Some(layer) = parse_restls(&fields, true)? {
             TlsLayer::Restls(layer.with_browser_profile(&tls)?)
         } else if let Some(layer) =
-            parse_proxy_jls(&fields, &server, &StreamNetwork::Tcp, "sni", true)?
+            parse_proxy_jls(&fields, &server, &StreamNetwork::Tcp, ProxyType::AnyTls)?
         {
             layer
         } else {
