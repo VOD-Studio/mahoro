@@ -15,7 +15,7 @@ use crate::client::{EchMode, EchStatus};
 use crate::common_state::{CommonState, Protocol, Side};
 use crate::conn::{ConnectionCore, UnbufferedConnectionCommon};
 use crate::crypto::{CryptoProvider, SupportedKxGroup};
-use crate::enums::{CipherSuite, ProtocolVersion, SignatureScheme};
+use crate::enums::{AlertDescription, CipherSuite, ProtocolVersion, SignatureScheme};
 use crate::error::Error;
 use crate::kernel::KernelConnection;
 use crate::log::trace;
@@ -176,6 +176,12 @@ pub struct ClientConfig {
     ///
     /// The default is true.
     pub check_selected_alpn: bool,
+
+    /// Optional wire alert for server certificate validation failures.
+    ///
+    /// The default selects an alert from the verifier error. This override
+    /// applies to certificate policy and leaves handshake signature alerts intact.
+    pub server_cert_failure_alert: Option<AlertDescription>,
 
     /// How and when the client can resume a previous session.
     ///
@@ -491,6 +497,13 @@ impl ClientConfig {
         self.time_provider
             .current_time()
             .ok_or(Error::FailedToGetCurrentTime)
+    }
+
+    pub(super) fn send_server_cert_error(&self, common: &mut CommonState, error: Error) -> Error {
+        match self.server_cert_failure_alert {
+            Some(alert) => common.send_fatal_alert(alert, error),
+            None => common.send_cert_verify_error_alert(error),
+        }
     }
 }
 

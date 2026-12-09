@@ -145,6 +145,7 @@ fn connection(
     config.cert_decompressors = cert_decompressors.to_vec();
     config.resumption = Resumption::disabled();
     config.tls12_rsa_encryptor = Some(crate::tls12_rsa::ENCRYPTOR);
+    config.server_cert_failure_alert = Some(rustls_shaped::AlertDescription::BadCertificate);
     config.client_hello_customizer = Some(customizer);
     let name = options
         .server_name

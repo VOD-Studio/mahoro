@@ -1051,8 +1051,8 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
                 now,
             )
             .map_err(|err| {
-                cx.common
-                    .send_cert_verify_error_alert(err)
+                st.config
+                    .send_server_cert_error(cx.common, err)
             })?;
 
         // 2.

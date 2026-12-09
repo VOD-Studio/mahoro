@@ -1533,8 +1533,8 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
                 now,
             )
             .map_err(|err| {
-                cx.common
-                    .send_cert_verify_error_alert(err)
+                self.config
+                    .send_server_cert_error(cx.common, err)
             })?;
 
         // 2. Verify their signature on the handshake.

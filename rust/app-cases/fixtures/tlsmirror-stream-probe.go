@@ -41,7 +41,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: probe cover PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | randomized-hellos COUNT")
+		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | randomized-hellos COUNT")
 	}
 	mode, profile := args[0], args[1]
 	if mode == "randomized-hellos" {
@@ -51,8 +51,8 @@ func run(args []string) error {
 		}
 		return randomizedHellos(count)
 	}
-	if mode == "cover" {
-		return serveCover(profile, args[2:])
+	if mode == "cover" || mode == "cover-alert" {
+		return serveCover(profile, args[2:], mode == "cover-alert")
 	}
 	enrolled := profile == "enrolled"
 	extra := 0
@@ -240,7 +240,7 @@ func traffic(role byte) []byte {
 	return body
 }
 
-func serveCover(profile string, clientAuth []string) error {
+func serveCover(profile string, clientAuth []string, reportHandshake bool) error {
 	cbcSuite, rsaCertificate := cbcCoverSuite(profile)
 	rsaSuite := rsaCoverSuite(profile)
 	legacyVersion, legacySuite := legacyCoverSuite(profile)
@@ -417,7 +417,7 @@ func serveCover(profile string, clientAuth []string) error {
 	fmt.Println(listener.Addr())
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: trust})
 	fmt.Println(base64.StdEncoding.EncodeToString(certPEM))
-	if httpProfile == "traffic-h1" || httpProfile == "traffic-h2" {
+	if !reportHandshake && (httpProfile == "traffic-h1" || httpProfile == "traffic-h2") {
 		server := coverHTTPServer(httpProfile)
 		defer server.Close()
 		go func() { _ = server.Serve(listener) }()
@@ -432,6 +432,11 @@ func serveCover(profile string, clientAuth []string) error {
 			}
 			go func() {
 				defer conn.Close()
+				if reportHandshake {
+					_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+					fmt.Println(conn.(*tls.Conn).Handshake())
+					return
+				}
 				_, _ = io.Copy(conn, conn)
 			}()
 		}

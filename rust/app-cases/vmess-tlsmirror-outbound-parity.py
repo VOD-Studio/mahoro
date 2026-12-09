@@ -64,15 +64,20 @@ def check_configs(binary):
     print(f"{binary}: {len(variants)} VMess TLSMirror config cases passed", flush=True)
 
 
-def cover(stack, peer, profile, *client_auth):
-    process = subprocess.Popen([peer, "cover", profile, *client_auth],
+def start_cover(stack, peer, profile, *client_auth, command="cover"):
+    process = subprocess.Popen([peer, command, profile, *client_auth],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     stack.callback(process.wait, 5)
     stack.callback(process.stdin.close)
     stack.callback(process.stdout.close)
     address = process.stdout.readline().decode().strip()
     cert = base64.b64decode(process.stdout.readline()).decode()
-    return address, hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+    return process, address, hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+
+
+def cover(stack, peer, profile, *client_auth):
+    _, address, pin = start_cover(stack, peer, profile, *client_auth)
+    return address, pin
 
 
 def profiles(ports, covers, hop):

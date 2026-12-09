@@ -188,7 +188,7 @@ class Capture(socketserver.BaseRequestHandler):
 
 
 def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_factory=fixture["cover"],
-             client_identity=None, reject_client=False):
+             client_identity=None, reject_client=False, certificate_options=None):
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-fingerprint-") as home, ExitStack() as stack:
         address, pin = cover_factory(stack, peer, profile)
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
@@ -212,6 +212,8 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
+        if certificate_options:
+            node.update(certificate_options)
         if client_identity:
             certificate, key = client_identity
             node.update(certificate=certificate.read_text(), **{"private-key": key.read_text()})
@@ -342,6 +344,46 @@ def legacy_client_auth(original, binaries, peer, tcp, target, home):
                 print(f"{binary}: {version} client authentication passed ({name})", flush=True)
 
 
+def verify_certificate_alerts(original, binaries, peer, tcp, target):
+    wrong_pin = {"fingerprint": "00" * 32}
+    cases = (
+        ("tls10-rsa", "360", "wrong pin", wrong_pin),
+        ("tls11-ecdhe-rsa", "android", "wrong pin", wrong_pin),
+        ("tls12-static-rsa-gcm128", "ios", "wrong pin", wrong_pin),
+        ("x25519", "ios", "wrong pin", wrong_pin),
+        ("ca", "ios", "wrong pinned-chain name", {"name-cert-verify": "mismatch.test"}),
+        ("x25519", "ios", "untrusted CA with name override", {"fingerprint": ""}),
+        ("x25519", "ios", "untrusted CA", {"fingerprint": "", "name-cert-verify": ""}),
+    )
+    for profile, fingerprint, case, options in cases:
+        expected = None
+        for binary in (original, *binaries):
+            with ExitStack() as stack:
+                cover, address, pin = fixture["start_cover"](stack, peer, profile, command="cover-alert")
+
+                def reporting_cover(_stack, _peer, _profile):
+                    return address, pin
+
+                # Observe each implementation through its own relay, since the reference
+                # relay can also drop an alert from a native client on close.
+                hello = exercise(binary, binary, peer, tcp, target, profile, fingerprint,
+                                 cover_factory=reporting_cover, reject_client=True,
+                                 certificate_options=options)
+                cover.stdin.close()
+                assert cover.wait(timeout=5) == 0, (binary, profile, case)
+                alerts = set(cover.stdout.read().decode().splitlines())
+                bad_certificate = "remote error: tls: bad certificate"
+                allowed = {bad_certificate}
+                if binary == original:
+                    # The reference relay can close before flushing a queued alert.
+                    allowed.add("EOF")
+                assert bad_certificate in alerts and alerts <= allowed, (binary, profile, case, alerts)
+                if expected is None:
+                    expected = hello
+                assert hello == expected, (binary, profile, case, hello, expected)
+                print(f"{binary}: bad_certificate passed ({profile}, {case})", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -354,6 +396,7 @@ def main():
     covers.add_argument("--legacy-mtls", action="store_true", help="compare TLS 1.0 and 1.1 client authentication")
     covers.add_argument("--rc4", action="store_true", help="compare the 360 fingerprint on RC4/HMAC-SHA1 covers")
     covers.add_argument("--3des", dest="triple_des", action="store_true", help="compare 3DES-CBC/HMAC-SHA1 carriers")
+    covers.add_argument("--certificate-alerts", action="store_true", help="compare certificate verification alerts")
     args = parser.parse_args()
     if args.tls12_cbc and args.client_fingerprint == "random":
         parser.error("--tls12-cbc requires a fixed fingerprint")
@@ -365,6 +408,8 @@ def main():
         parser.error("--rc4 uses the 360 fingerprint")
     if args.triple_des and args.client_fingerprint and args.client_fingerprint not in TDES_COVERS:
         parser.error("--3des uses the ios and 360 fingerprints")
+    if args.certificate_alerts and args.client_fingerprint:
+        parser.error("--certificate-alerts uses fixed fingerprints for each cover")
     original = str(Path(args.original).resolve())
     binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
@@ -374,6 +419,9 @@ def main():
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
+        if args.certificate_alerts:
+            verify_certificate_alerts(original, binaries, peer, tcp, target)
+            return
         if args.legacy_mtls:
             legacy_client_auth(original, binaries, peer, tcp, target, home)
             return
