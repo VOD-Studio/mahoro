@@ -32,10 +32,20 @@ pub enum DynValue {
     Float(f64),
     /// UTF-8 string.
     String(String),
+    /// Go string bytes from a subscription field that is not valid UTF-8.
+    #[serde(skip_deserializing, serialize_with = "serialize_byte_string")]
+    ByteString(Vec<u8>),
     /// Sequence of dynamic values.
     Seq(Vec<DynValue>),
     /// Order-preserving string-keyed map.
     Map(IndexMap<String, DynValue>),
+}
+
+fn serialize_byte_string<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&String::from_utf8_lossy(bytes))
 }
 
 /// Errors produced by [`StructureDecoder`].

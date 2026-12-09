@@ -22,6 +22,23 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+const SSR_STANDARD_PADDED: GeneralPurpose =
+    ssr_base64(&alphabet::STANDARD, DecodePaddingMode::RequireCanonical);
+const SSR_STANDARD_RAW: GeneralPurpose =
+    ssr_base64(&alphabet::STANDARD, DecodePaddingMode::RequireNone);
+const SSR_URL_PADDED: GeneralPurpose =
+    ssr_base64(&alphabet::URL_SAFE, DecodePaddingMode::RequireCanonical);
+const SSR_URL_RAW: GeneralPurpose = ssr_base64(&alphabet::URL_SAFE, DecodePaddingMode::RequireNone);
+
+const fn ssr_base64(alphabet: &alphabet::Alphabet, padding: DecodePaddingMode) -> GeneralPurpose {
+    GeneralPurpose::new(
+        alphabet,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(padding),
+    )
+}
+
 // Characters left unescaped by Go's url.Userinfo.String.
 const USER_INFO: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -49,6 +66,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                     basic_proxy(&scheme, body, &mut names)
                 }
                 "ss" => shadowsocks(body, &mut names),
+                "ssr" => shadowsocksr(body, &mut names),
                 "trojan" => trojan(body, &mut names),
                 "anytls" => anytls(body, &mut names),
                 "vless" => v2ray::xray(&scheme, body, &mut names),
@@ -80,8 +98,7 @@ fn decode_base64(bytes: &[u8]) -> Cow<'_, [u8]> {
         .map_or(Cow::Borrowed(bytes), Cow::Owned)
 }
 
-fn parse_uri(body: &str) -> Option<Url> {
-    // A non-special URL scheme preserves explicit default ports and host casing.
+fn valid_url_escapes(body: &str) -> bool {
     let mut bytes = body.as_bytes().iter();
     while let Some(byte) = bytes.next() {
         if *byte == b'%'
@@ -90,9 +107,17 @@ fn parse_uri(body: &str) -> Option<Url> {
                 .zip(bytes.next())
                 .is_some_and(|(high, low)| high.is_ascii_hexdigit() && low.is_ascii_hexdigit())
         {
-            return None;
+            return false;
         }
     }
+    true
+}
+
+fn parse_uri(body: &str) -> Option<Url> {
+    if !valid_url_escapes(body) {
+        return None;
+    }
+    // A non-special URL scheme preserves explicit default ports and host casing.
     Url::parse(&format!("proxy://{body}")).ok()
 }
 
@@ -224,6 +249,71 @@ fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definit
         definition.insert("plugin-opts".to_owned(), DynValue::Map(fields));
     }
     Some(definition)
+}
+
+fn shadowsocksr(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    // The outer encoding chooses its padding mode by the original input length.
+    let engine = match (body.contains(['-', '_']), body.len().is_multiple_of(4)) {
+        (true, true) => &SSR_URL_PADDED,
+        (true, false) => &SSR_URL_RAW,
+        (false, true) => &SSR_STANDARD_PADDED,
+        (false, false) => &SSR_STANDARD_RAW,
+    };
+    let decoded = decode_ssr_field(body, engine)?;
+    let decoded = String::from_utf8_lossy(&decoded);
+    let (fields, query) = decoded.split_once("/?")?;
+    let [host, port, protocol, method, obfs, password] =
+        fields.splitn(7, ':').collect::<Vec<_>>().try_into().ok()?;
+    if query.contains(';') || !valid_url_escapes(query) {
+        return None;
+    }
+    let query = query.replace('+', "-").replace('/', "_");
+    let params = first_values(url::form_urlencoded::parse(query.as_bytes()));
+    let decode_raw = |value: &str| decode_ssr_field(value, &SSR_URL_RAW).unwrap_or_default();
+    let remark = decode_raw(query_text(&params, "remarks"));
+    let password = decode_raw(&password.replace('+', "-").replace('/', "_"));
+    let mut definition = Definition::from([
+        (
+            "name".to_owned(),
+            DynValue::String(unique_name(
+                names,
+                String::from_utf8_lossy(&remark).into_owned(),
+            )),
+        ),
+        ("type".to_owned(), text("ssr")),
+        ("server".to_owned(), text(host)),
+        ("port".to_owned(), text(port)),
+        ("cipher".to_owned(), text(method)),
+        ("password".to_owned(), subscription_string(password)),
+        ("obfs".to_owned(), text(obfs)),
+        ("protocol".to_owned(), text(protocol)),
+        ("udp".to_owned(), DynValue::Bool(true)),
+    ]);
+    for (parameter, property) in [
+        ("obfsparam", "obfs-param"),
+        ("protoparam", "protocol-param"),
+    ] {
+        let value = decode_raw(query_text(&params, parameter));
+        if !value.is_empty() {
+            definition.insert(property.to_owned(), subscription_string(value));
+        }
+    }
+    Some(definition)
+}
+
+fn decode_ssr_field(data: &str, engine: &GeneralPurpose) -> Option<Vec<u8>> {
+    if data.contains(['\r', '\n']) {
+        engine.decode(data.replace(['\r', '\n'], "")).ok()
+    } else {
+        engine.decode(data).ok()
+    }
+}
+
+fn subscription_string(data: Vec<u8>) -> DynValue {
+    match String::from_utf8(data) {
+        Ok(text) => DynValue::String(text),
+        Err(error) => DynValue::ByteString(error.into_bytes()),
+    }
 }
 
 fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
@@ -404,4 +494,43 @@ fn nonempty<'a>(value: &'a str, default: &'a str) -> &'a str {
 
 fn text(value: &str) -> DynValue {
     DynValue::String(value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn ssr_keeps_reference_fields_and_skips_invalid_queries() {
+        let field_prefix = "EXAMPLE.test:01234:origin:aes-128-cfb:plain:";
+        let input = [
+            "+/8/?remarks=Tm9kZQ&remarks=SWdub3JlZA&obfsparam=YWJjLys&protoparam=VGVzdA%3D%3D&uot=1",
+            "YQ==/?remarks=Tm9kZQ&protoparam=YWJj",
+            "eA/?",
+            "eA/?remarks=Tm9kZQ&ignored=%q0",
+            "eA/?remarks=Tm9kZQ;discard=1",
+        ]
+        .map(|fields| format!("ssr://{}", STANDARD.encode(format!("{field_prefix}{fields}"))))
+        .join("\r\n");
+        let definitions = convert(input.as_bytes()).unwrap();
+        let [first, second, third] = definitions.as_slice() else {
+            panic!("expected three SSR definitions, got {}", definitions.len());
+        };
+        assert_eq!(first.get("name"), Some(&text("Node")));
+        assert_eq!(first.get("server"), Some(&text("EXAMPLE.test")));
+        assert_eq!(first.get("port"), Some(&text("01234")));
+        assert_eq!(
+            first.get("password"),
+            Some(&DynValue::ByteString(vec![0xfb, 0xff]))
+        );
+        assert_eq!(first.get("obfs-param"), Some(&text("abc/+")));
+        assert_eq!(first.get("protocol-param"), None);
+        assert_eq!(first.get("udp"), Some(&DynValue::Bool(true)));
+        assert_eq!(first.get("udp-over-tcp"), None);
+        assert_eq!(second.get("name"), Some(&text("Node-01")));
+        assert_eq!(second.get("password"), Some(&text("")));
+        assert_eq!(second.get("protocol-param"), Some(&text("abc")));
+        assert_eq!(third.get("name"), Some(&text("")));
+    }
 }

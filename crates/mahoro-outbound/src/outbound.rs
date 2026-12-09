@@ -1494,7 +1494,10 @@ impl ShadowsocksAdapter {
     ) -> Result<Self, String> {
         let string = |key| fields.get_string(key).map_err(|error| error.to_string());
         let method = string("cipher")?;
-        let password = string("password")?;
+        let password = match fields.get("password") {
+            Some(DynValue::ByteString(bytes)) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+            _ => std::borrow::Cow::Owned(string("password")?.into_bytes()),
+        };
         let obfs = string("obfs")?;
         let protocol = string("protocol")?;
         let udp = fields

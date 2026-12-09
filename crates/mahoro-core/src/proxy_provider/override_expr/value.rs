@@ -288,7 +288,7 @@ pub(super) fn value_type(value: &DynValue) -> &'static str {
     match value {
         DynValue::Null => "!!null",
         DynValue::Bool(_) => "!!bool",
-        DynValue::String(_) => "!!str",
+        DynValue::String(_) | DynValue::ByteString(_) => "!!str",
         DynValue::Seq(_) => "!!seq",
         DynValue::Map(_) => "!!map",
         DynValue::Int(_) | DynValue::Uint(_) => "!!int",
@@ -331,6 +331,7 @@ pub(super) fn scalar_text(value: &DynValue) -> String {
         DynValue::Uint(value) => value.to_string(),
         DynValue::Float(value) => float_text(*value),
         DynValue::String(value) => value.clone(),
+        DynValue::ByteString(value) => String::from_utf8_lossy(value).into_owned(),
         _ => String::new(),
     }
 }

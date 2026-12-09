@@ -56,7 +56,7 @@ fn kind(value: &DynValue) -> &'static str {
         DynValue::Int(_) => "int",
         DynValue::Uint(_) => "uint64",
         DynValue::Float(_) => "float64",
-        DynValue::String(_) => "string",
+        DynValue::String(_) | DynValue::ByteString(_) => "string",
         DynValue::Seq(_) => "slice",
         DynValue::Map(_) => "map",
     }

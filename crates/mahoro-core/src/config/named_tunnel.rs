@@ -186,7 +186,7 @@ pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {
         Some(DynValue::Int(_)) => "int",
         Some(DynValue::Uint(_)) => "uint64",
         Some(DynValue::Float(_)) => "float64",
-        Some(DynValue::String(_)) => "string",
+        Some(DynValue::String(_) | DynValue::ByteString(_)) => "string",
         Some(DynValue::Seq(_)) => "[]interface {}",
         Some(DynValue::Map(_)) => "map[string]interface {}",
     }

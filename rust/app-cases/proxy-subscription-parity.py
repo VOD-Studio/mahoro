@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import http.server
 import json
@@ -11,6 +12,7 @@ import runpy
 import socketserver
 import ssl
 import tempfile
+from urllib.parse import quote_from_bytes
 
 providers = runpy.run_path(str(Path(__file__).with_name("proxy-provider-parity.py")))
 SocksRelay = providers["SocksRelay"]
@@ -198,6 +200,83 @@ rules: ["MATCH,choose"]
         assert cases["all share link forms"][2]["proxies"][1]["uot"]
         for name in names:
             cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")
+    return cases
+
+
+def shadowsocksr(original, binary):
+    socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
+    upstream_ctl, upstream_mixed, ss_port, binary_port, ctl, mixed = free_ports(6)
+    cipher, password = "aes-128-cfb", "密码:/+!"
+    binary_password = b"\xfb\xff\x80\x00key"
+    binary_profile = f"ss://{cipher}:{quote_from_bytes(binary_password, safe='')}@{LOOPBACK}:{binary_port}"
+    upstream = {
+        "mixed-port": upstream_mixed, "mode": "direct", "log-level": "warning",
+        "ss-config": binary_profile,
+        "listeners": [{"name": "ssr-fixture", "type": "shadowsocks", "listen": LOOPBACK,
+                       "port": ss_port, "cipher": cipher, "password": password}],
+    }
+
+    def link(port, key, query, *, urlsafe=False):
+        password_field = base64.b64encode(key).rstrip(b"=")
+        data = f"{LOOPBACK}:{port}:origin:{cipher}:plain:".encode() + password_field + b"/?" + query
+        if urlsafe:
+            return b"SSR://" + base64.urlsafe_b64encode(data).rstrip(b"=")
+        return b"ssr://" + base64.b64encode(data)
+
+    remark = base64.urlsafe_b64encode("SSR 节点".encode()).rstrip(b"=")
+    names = ["SSR 节点", "SSR 节点-01", "Binary", ""]
+    raw = b"\r\n".join([
+        link(ss_port, password.encode(), b"remarks=" + remark + b"&remarks=SWdub3JlZA&uot=1"),
+        link(f"0{ss_port:o}", password.encode(), b"remarks=" + remark + b"&obfsparam=YWJj", urlsafe=True),
+        link(binary_port, binary_password, b"remarks=QmluYXJ5&protoparam=YWJj"),
+        link(ss_port, password.encode(), b""),
+        link(ss_port, password.encode(), b"remarks=SWdub3JlZA&ignored=%GG"),
+        link(ss_port, password.encode(), b"remarks=SWdub3JlZA;ignored=1"),
+        b"ssr://" + base64.b64encode(b"missing slash and query"),
+        b"ssr://invalid-base64!!!!",
+        b"",
+    ])
+    encoded = base64.b64encode(raw)
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
+    server.requests = []
+    server.responses = {"/ssr": (200, '"ssr"', encoded, None)}
+    cases = {}
+    with (
+        serving(server) as feed_port,
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
+        serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])) as udp_port,
+        daemon(original, json.dumps(upstream), upstream_ctl, upstream_mixed),
+        tempfile.TemporaryDirectory(prefix="mahoro-ssr-subscription-") as directory,
+    ):
+        config = {
+            "mixed-port": mixed, "log-level": "warning",
+            "proxy-providers": {
+                "file": {"type": "file", "path": "ssr.txt"},
+                "http": {"type": "http", "path": "ssr-cache.txt", "proxy": "DIRECT",
+                         "url": f"http://{LOOPBACK}:{feed_port}/ssr"},
+            },
+            "proxy-groups": [{"name": "choose", "type": "select", "use": ["file", "http"]}],
+            "rules": ["MATCH,choose"],
+        }
+        fallback = Path(directory, "fallback.log")
+        with daemon(binary, json.dumps(config), ctl, mixed, {"ssr.txt": raw},
+                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}) as home:
+            for provider in ("file", "http"):
+                cases[f"{provider} SSR provider"] = provider_state(ctl, provider, names)
+                assert all(node["type"] == "ShadowsocksR" and node["udp"] and not node["uot"]
+                           for node in cases[f"{provider} SSR provider"][2]["proxies"])
+            assert (home / "ssr-cache.txt").read_bytes() == encoded
+            for name in names[:-1]:
+                cases[f"TCP via {name}"] = route_through(ctl, mixed, destination, "choose", name, "file")
+                with ExitStack() as stack:
+                    client = socks["start_client"](stack)
+                    socks["exchange"](client, mixed, socks["target"](LOOPBACK, udp_port), b"ssr")
+                cases[f"UDP via {name}"] = True
+            (home / "ssr.txt").write_bytes(b"ssr://invalid-base64!!!!")
+            status, _, result = request(ctl, "PUT", "/providers/proxies/file")
+            assert status == 503 and result["message"].endswith("convert v2ray subscribe error: format invalid")
+            cases["old SSR provider after invalid update"] = provider_state(ctl, "file", names)
+            assert not fallback.exists() or not fallback.read_bytes(), fallback
     return cases
 
 
@@ -441,11 +520,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss", "trojan", "anytls", "xray", "v2rayn"))
+    parser.add_argument("--case", choices=("basic", "ss", "ssr", "trojan", "anytls", "xray", "v2rayn"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
         "ss": lambda binary: shadowsocks(args.original, binary),
+        "ssr": lambda binary: shadowsocksr(args.original, binary),
         "trojan": lambda binary: trojan(args.original, binary),
         "anytls": lambda binary: anytls(args.original, binary),
         "xray": lambda binary: xray(args.original, binary),
