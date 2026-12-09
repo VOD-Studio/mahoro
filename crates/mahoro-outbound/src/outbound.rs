@@ -1168,9 +1168,15 @@ pub struct ShadowsocksAdapter {
     cipher: ShadowsocksCipher,
     udp: bool,
     udp_transport: ShadowsocksUdpTransport,
-    v2ray_plugin: Option<shadowsocks_plugin::V2rayPlugin>,
-    simple_obfs: Option<SimpleObfsOptions>,
+    plugin: Option<ShadowsocksPlugin>,
     delays: DelayStore,
+}
+
+#[derive(Debug)]
+enum ShadowsocksPlugin {
+    V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
+    SimpleObfs(SimpleObfsOptions),
+    Jls(JlsClient),
 }
 
 #[derive(Debug)]
@@ -1297,8 +1303,7 @@ impl ShadowsocksAdapter {
             cipher,
             udp,
             udp_transport: ShadowsocksUdpTransport::Datagram,
-            v2ray_plugin: None,
-            simple_obfs: None,
+            plugin: None,
             delays: DelayStore::new(),
         })
     }
@@ -1308,7 +1313,7 @@ impl ShadowsocksAdapter {
         target: &SocksAddr,
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
-        let mut stream = if let Some(plugin) = &self.v2ray_plugin {
+        let stream = if let Some(ShadowsocksPlugin::V2ray(plugin)) = &self.plugin {
             let tls = plugin.tls_for_connection().await?;
             dial_server_stream(
                 &self.server,
@@ -1322,12 +1327,12 @@ impl ShadowsocksAdapter {
             dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?
         };
         let peer = stream.as_ref().remote_ip();
-        if self.v2ray_plugin.as_ref().is_some_and(|plugin| plugin.mux) {
-            stream = Box::new(V2rayMux::new(stream));
-        }
-        if let Some(obfs) = &self.simple_obfs {
-            stream = obfs.wrap(stream, self.port)?;
-        }
+        let mut stream: BoxedStream = match &self.plugin {
+            Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
+            Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
+            Some(ShadowsocksPlugin::Jls(jls)) => Box::new(jls.connect(stream).await?),
+            _ => stream,
+        };
         let stream: BoxedStream = match &self.cipher {
             ShadowsocksCipher::Aead {
                 kind,
@@ -2221,6 +2226,39 @@ fn parse_trojan_jls(
     JlsClient::new(sni, &username, &password, alpn).map(Some)
 }
 
+fn parse_jls_plugin(
+    options: &StructureDecoder<'_>,
+    fields: &StructureDecoder<'_>,
+) -> Result<JlsClient, String> {
+    if configured_browser_fingerprint(fields)? {
+        return Err("requested JLS client fingerprint is unavailable".to_owned());
+    }
+    let text = |key| {
+        options
+            .get_string_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    };
+    JlsClient::new(
+        text("host")?,
+        &text("username")?,
+        &text("password")?,
+        parse_alpn(options)?,
+    )
+}
+
+fn parse_alpn(options: &StructureDecoder<'_>) -> Result<Option<Vec<String>>, String> {
+    if !matches!(
+        options.get("alpn"),
+        None | Some(DynValue::Null | DynValue::Seq(_))
+    ) {
+        return Err("'alpn' is not a slice".to_owned());
+    }
+    options
+        .get_string_slice_opt("alpn")
+        .map_err(|error| error.to_string())
+}
+
 fn validate_restls_fingerprint(fields: &StructureDecoder<'_>) -> Result<(), String> {
     let fingerprint = fields
         .get_string_opt("client-fingerprint")
@@ -2708,20 +2746,33 @@ pub fn parse_proxy_at(
             let password = get_str(map, "password")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
             let mut adapter = ShadowsocksAdapter::new(name, server, port, &cipher, &password, udp)?;
-            match get_str(map, "plugin").as_deref() {
-                Some("v2ray-plugin") => {
-                    adapter.v2ray_plugin = Some(shadowsocks_plugin::V2rayPlugin::parse(
+            let plugin = get_str(map, "plugin");
+            adapter.plugin = match plugin.as_deref() {
+                Some("v2ray-plugin") => Some(ShadowsocksPlugin::V2ray(Box::new(
+                    shadowsocks_plugin::V2rayPlugin::parse(
                         map.get("plugin-opts"),
                         &adapter.server,
                         port,
                         home,
-                    )?);
+                    )?,
+                ))),
+                Some("obfs") => Some(ShadowsocksPlugin::SimpleObfs(SimpleObfsOptions::parse(
+                    map.get("plugin-opts"),
+                )?)),
+                Some("jls") => {
+                    let empty = IndexMap::new();
+                    let options = match map.get("plugin-opts") {
+                        None | Some(DynValue::Null) => &empty,
+                        Some(DynValue::Map(options)) => options,
+                        Some(_) => return Err("JLS plugin options must be a mapping".to_owned()),
+                    };
+                    Some(ShadowsocksPlugin::Jls(parse_jls_plugin(
+                        &StructureDecoder::new_weak(options),
+                        &StructureDecoder::new_weak(map),
+                    )?))
                 }
-                Some("obfs") => {
-                    adapter.simple_obfs = Some(SimpleObfsOptions::parse(map.get("plugin-opts"))?);
-                }
-                _ => {}
-            }
+                _ => None,
+            };
             let version = StructureDecoder::new_weak(map)
                 .get_i64_opt("udp-over-tcp-version")
                 .map_err(|error| error.to_string())?
@@ -2731,7 +2782,7 @@ pub fn parse_proxy_at(
                 2 => UotVersion::V2,
                 _ => return Err(format!("unknown udp over tcp protocol version: {version}")),
             };
-            adapter.udp_transport = if get_str(map, "plugin").as_deref() == Some("kcptun") {
+            adapter.udp_transport = if plugin.as_deref() == Some("kcptun") {
                 ShadowsocksUdpTransport::Kcp
             } else if get_bool(map, "udp-over-tcp", false) {
                 ShadowsocksUdpTransport::Stream(version)

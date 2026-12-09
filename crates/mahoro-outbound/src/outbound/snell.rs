@@ -18,9 +18,8 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, ShadowTlsClient, SimpleObfsOptions, StreamTls, TlsLayer,
-    configured_browser_fingerprint, dial_server_transport, validate_restls_fingerprint,
-    validate_shadow_tls_fingerprint,
+    ClientKeyFiles, ShadowTlsClient, SimpleObfsOptions, StreamTls, TlsLayer, dial_server_transport,
+    parse_alpn, parse_jls_plugin, validate_restls_fingerprint, validate_shadow_tls_fingerprint,
 };
 
 pub(super) struct SnellAdapter {
@@ -62,22 +61,8 @@ impl SnellObfs {
                         .map(|tls| Some(Self::Tls(Box::new(tls))));
                 }
                 Some("jls") => {
-                    if configured_browser_fingerprint(fields)? {
-                        return Err("requested JLS client fingerprint is unavailable".to_owned());
-                    }
-                    let text = |key| {
-                        options
-                            .get_string_opt(key)
-                            .map(Option::unwrap_or_default)
-                            .map_err(|error| error.to_string())
-                    };
-                    return JlsClient::new(
-                        text("host")?,
-                        &text("username")?,
-                        &text("password")?,
-                        parse_alpn(&options)?,
-                    )
-                    .map(|client| Some(Self::Jls(client)));
+                    return parse_jls_plugin(&options, fields)
+                        .map(|client| Some(Self::Jls(client)));
                 }
                 Some("restls") => {
                     return SnellTls::restls(&options, fields)
@@ -173,18 +158,6 @@ impl SnellTls {
             key_files,
         })
     }
-}
-
-fn parse_alpn(options: &StructureDecoder<'_>) -> Result<Option<Vec<String>>, String> {
-    if !matches!(
-        options.get("alpn"),
-        None | Some(DynValue::Null | DynValue::Seq(_))
-    ) {
-        return Err("'alpn' is not a slice".to_owned());
-    }
-    options
-        .get_string_slice_opt("alpn")
-        .map_err(|error| error.to_string())
 }
 
 impl SnellAdapter {

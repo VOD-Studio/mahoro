@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named Shadowsocks listeners over JLS with pinned mihomo."""
+"""Compare Shadowsocks outbounds and named JLS listeners with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -67,7 +67,9 @@ def verify(client, server, cover, tcp_port, udp_port):
         listeners.extend((listener, listener | {"name": f"{name}-Uot", "port": stream_port, "udp": False}))
         node = {"name": name, "type": "ss", "server": LOOPBACK, "port": port,
                 "cipher": cipher, "password": client_password, "udp": True, "plugin": "jls",
-                "plugin-opts": OUTER | {"host": "localhost", "alpn": ALPN}}
+                "plugin-opts": OUTER | {"host": "localhost"}}
+        if name in ("Stream", "Plain"):
+            node["plugin-opts"]["alpn"] = ALPN
         proxies.append(node)
         proxies.extend(node | {"name": f"{name}-Uot{version}", "port": stream_port,
                                "udp-over-tcp": True, "udp-over-tcp-version": version}
@@ -169,9 +171,15 @@ def main():
         cover.context.set_servername_callback(lambda *_: cover.client_hello.set())
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        verify(original, original, cover, tcp, datagram)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), cover, tcp, datagram)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, cover, tcp, datagram)
+                verify(binary, original, cover, tcp, datagram)
+        if args.build:
+            build = str(Path(args.build).resolve())
+            verify(build, build, cover, tcp, datagram)
 
 
 if __name__ == "__main__":
