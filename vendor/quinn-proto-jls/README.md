@@ -4,6 +4,8 @@ Vendored from the crates.io `quinn-proto-jls` 0.4.1 release at source revision `
 
 Mahoro adds QUIC v2 packet types, TLS key selection, and Retry integrity. `EndpointConfig::supported_versions` can enable v1 and v2 on one endpoint. A valid Version Negotiation response can select a mutually supported version for a fresh handshake. When the peer sends authenticated `version_information`, a negotiating client verifies that it confirms the switch. The pinned mihomo peer omits this parameter, so ShadowQUIC also supports a legacy retry followed by normal JLS authentication. [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html) · [RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)
 
+ShadowQUIC builds its TLS configs with `crypto::rustls::mihomo_quic_provider`. For QUIC v2 JLS sessions with a peer that omits `version_information`, this provider uses the pinned Mihomo peer's `quic ku` label during 1-RTT key updates. All other derivations use the negotiated version's labels, and standard peers use `quicv2 ku` for v2 updates. The adapter delegates HKDF to ring without exporting the traffic secrets. The RFC 9369 vector and live key updates exercise the behavior against the pinned rustls-jls release. [RFC 9369 §3.3.2](https://www.rfc-editor.org/rfc/rfc9369.html#section-3.3.2)
+
 Mahoro supplies `EndpointConfig::jls_packet_forwarder` so a ShadowQUIC listener can hand unauthenticated traffic to the configured UDP tunnel. The hook receives captured datagrams, unsupported-version probes, and subsequent packets for the forwarding path. Known QUIC connections keep their own packet routes.
 
 `congestion::BrutalConfig` installs a fixed-bandwidth QUIC Brutal controller. It schedules sends with its own token bucket and adjusts the rate using recent ACK and loss counts. The token bucket starts with a ten-packet burst or four milliseconds of traffic, whichever is larger. The tests compare its window and pacing deadlines with the Brutal implementation in the pinned Mihomo source.
@@ -14,6 +16,7 @@ Mahoro supplies `EndpointConfig::jls_packet_forwarder` so a ShadowQUIC listener 
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml --target-dir target/quinn-proto-jls
 cargo build --manifest-path rust/app-cases/fixtures/shadowquic-carrier/Cargo.toml --target-dir target/quinn-proto-jls
 python3 rust/app-cases/shadowquic-carrier-parity.py
+python3 rust/app-cases/shadowquic-inbound-parity.py --key-updates
 go -C reference/mihomo run ../../rust/app-cases/fixtures/shadowquic-brutal-trace.go
 target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe brutal-loopback v1
 target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe brutal-loopback v2

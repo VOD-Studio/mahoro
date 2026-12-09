@@ -13,7 +13,7 @@ use mahoro_tls::time::NtpTime;
 use mahoro_transport::shadowquic::{Association, Session, parse_versions};
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{CubicConfig, NewRenoConfig};
-use quinn_jls::crypto::rustls::QuicClientConfig;
+use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::client::{ClientSessionMemoryCache, Resumption};
 use quinn_jls::{
     ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
@@ -264,12 +264,12 @@ impl ShadowQuic {
         let roots = rustls::RootCertStore {
             roots: client_trust_roots(custom_roots).roots,
         };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = rustls::ClientConfig::builder_with_details(provider, Arc::new(NtpTime))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut tls =
+            rustls::ClientConfig::builder_with_details(mihomo_quic_provider(), Arc::new(NtpTime))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(io::Error::other)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         tls.resumption = rustls::client::Resumption::disabled();
         tls.enable_early_data = self.zero_rtt;
         tls.alpn_protocols = self.alpn.clone();

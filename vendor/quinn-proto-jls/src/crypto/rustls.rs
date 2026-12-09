@@ -23,6 +23,11 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+#[cfg(feature = "rustls-ring")]
+mod mihomo_v2;
+#[cfg(feature = "rustls-ring")]
+pub use mihomo_v2::mihomo_quic_provider;
+
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
         match s {
@@ -37,6 +42,8 @@ pub struct TlsSession {
     version: Version,
     got_handshake_data: bool,
     next_secrets: Option<Secrets>,
+    #[cfg(feature = "rustls-ring")]
+    legacy_key_updates: bool,
     inner: Connection,
     suite: Suite,
 }
@@ -152,7 +159,25 @@ impl crypto::Session for TlsSession {
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
-        let keys = match self.inner.write_hs(buf)? {
+        #[cfg(feature = "rustls-ring")]
+        let change = {
+            let legacy = self.next_secrets.is_none()
+                && matches!(self.version, Version::V2)
+                && self.is_jls() == Some(true)
+                && self
+                    .transport_parameters()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|params| params.version_information.is_none());
+            let change = mihomo_v2::with_update_label(legacy, || self.inner.write_hs(buf));
+            if matches!(change, Some(KeyChange::OneRtt { .. })) {
+                self.legacy_key_updates = legacy;
+            }
+            change
+        };
+        #[cfg(not(feature = "rustls-ring"))]
+        let change = self.inner.write_hs(buf);
+        let keys = match change? {
             KeyChange::Handshake { keys } => keys,
             KeyChange::OneRtt { keys, next } => {
                 self.next_secrets = Some(next);
@@ -174,6 +199,10 @@ impl crypto::Session for TlsSession {
 
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
         let secrets = self.next_secrets.as_mut()?;
+        #[cfg(feature = "rustls-ring")]
+        let keys =
+            mihomo_v2::with_update_label(self.legacy_key_updates, || secrets.next_packet_keys());
+        #[cfg(not(feature = "rustls-ring"))]
         let keys = secrets.next_packet_keys();
         Some(KeyPair {
             local: Box::new(keys.local),
@@ -421,6 +450,8 @@ impl crypto::ClientConfig for QuicClientConfig {
             version,
             got_handshake_data: false,
             next_secrets: None,
+            #[cfg(feature = "rustls-ring")]
+            legacy_key_updates: false,
             inner: Connection::Client(
                 rustls::quic::ClientConnection::new(
                     self.inner.clone(),
@@ -595,6 +626,8 @@ impl crypto::ServerConfig for QuicServerConfig {
             version,
             got_handshake_data: false,
             next_secrets: None,
+            #[cfg(feature = "rustls-ring")]
+            legacy_key_updates: false,
             inner: Connection::Server(
                 rustls::quic::ServerConnection::new(inner.clone(), version, to_vec(params))
                     .unwrap(),

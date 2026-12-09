@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig, mihomo_quic_provider};
 use quinn_jls::{
     ClientConfig, Connection, Endpoint, EndpointConfig, ReadError, ReadToEndError, ServerConfig,
     TokioRuntime, TransportConfig, rustls,
@@ -39,7 +39,16 @@ fn connect_header(target_port: u16) -> [u8; 8] {
 }
 
 fn jls_tls(password: &str) -> rustls::ClientConfig {
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    jls_tls_with_provider(password, mihomo_quic_provider())
+}
+
+fn jls_tls_with_provider(
+    password: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> rustls::ClientConfig {
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("ring supplies TLS 1.3")
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -161,7 +170,6 @@ async fn brutal_inbound(
     port: u16,
     server_receive: u64,
     server_send: u64,
-    wire_only: bool,
 ) -> Result<()> {
     const OPCODE: u64 = 0x6d69_686f_6d6f_0001;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(PASSWORD))?));
@@ -211,9 +219,6 @@ async fn brutal_inbound(
         .await
         .map_err(|_| format!("no Brutal negotiation response for {receive} bytes/s"))??;
         assert_eq!(reply, response);
-        if wire_only {
-            continue;
-        }
         let before = tokio::time::timeout(Duration::from_secs(1), connection_stats(&connection))
             .await
             .map_err(|_| "no stats after Brutal negotiation")??;
@@ -243,9 +248,6 @@ async fn brutal_inbound(
             "Brutal listener echoed {PAYLOAD_LEN} bytes in {elapsed:?} at {send_rate} bytes/s"
         );
     }
-    if wire_only {
-        return Ok(());
-    }
 
     let new_connection = endpoint.connect_with(config, peer, SNI)?.await?;
     assert_eq!(new_connection.is_jls(), Some(true));
@@ -254,6 +256,52 @@ async fn brutal_inbound(
         ordinary < slow / 2,
         "independent session took {ordinary:?}, versus {slow:?}"
     );
+    Ok(())
+}
+
+async fn key_update_client(
+    version: u32,
+    peer: SocketAddr,
+    port: u16,
+    suite: &str,
+    standard: bool,
+) -> Result<()> {
+    let suite = match suite {
+        "aes128" => rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        "aes256" => rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        "chacha20" => rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        _ => return Err("unknown cipher suite".into()),
+    };
+    let mut provider = if standard {
+        rustls::crypto::ring::default_provider()
+    } else {
+        mihomo_quic_provider().as_ref().clone()
+    };
+    provider
+        .cipher_suites
+        .retain(|candidate| candidate.suite() == suite);
+    let tls = jls_tls_with_provider(PASSWORD, Arc::new(provider));
+    let crypto = QuicClientConfig::with_initial(
+        Arc::new(tls),
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(|suite| suite.quic_suite())
+            .unwrap(),
+    )?;
+    let mut config = ClientConfig::new(Arc::new(crypto));
+    config.version(version);
+    let endpoint = endpoint(version, None)?;
+    let connection = endpoint.connect_with(config, peer, SNI)?.await?;
+    assert_eq!(connection.is_jls(), Some(true));
+    connection.handshake_confirmed().await?;
+    assert_eq!(echo(&connection, port, false).await?, MESSAGE);
+    connection.force_key_update();
+    timed_echo(&connection, port, &vec![0x51; 384 * 1024]).await?;
+    // The first update completes after a packet in the new phase is acknowledged. Give
+    // both peers time to retire the previous phase on the loopback path.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    connection.force_key_update();
+    timed_echo(&connection, port, &vec![0x82; 384 * 1024]).await?;
     Ok(())
 }
 
@@ -358,7 +406,8 @@ fn jls_listener_config(early_data: bool) -> Result<ServerConfig> {
     let identity = rcgen::generate_simple_self_signed(vec![SNI.to_owned()])?;
     let certs = vec![identity.cert.der().clone()];
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut tls = rustls::ServerConfig::builder_with_provider(mihomo_quic_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key.into())?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -606,7 +655,16 @@ async fn main() -> Result<()> {
                     args.next().ok_or("missing target port")?.parse()?,
                     args.next().ok_or("missing receive rate")?.parse()?,
                     args.next().ok_or("missing send rate")?.parse()?,
-                    args.next().as_deref() == Some("wire-only"),
+                )
+                .await
+            }
+            "key-update-client" => {
+                key_update_client(
+                    version,
+                    args.next().ok_or("missing peer")?.parse()?,
+                    args.next().ok_or("missing target port")?.parse()?,
+                    &args.next().ok_or("missing cipher suite")?,
+                    args.next().as_deref() == Some("standard"),
                 )
                 .await
             }
@@ -632,7 +690,7 @@ async fn main() -> Result<()> {
                 .await
             }
             _ => Err(
-                "expected client, listener, cover-client, cover-listener, early-client, early-listener, stats, brutal-loopback, or brutal-inbound"
+                "expected client, listener, cover-client, cover-listener, early-client, early-listener, stats, brutal-loopback, brutal-inbound, or key-update-client"
                     .into(),
             ),
         }

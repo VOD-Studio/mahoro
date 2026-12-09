@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use mahoro_tls::jls::JlsServer;
 use quinn_jls::congestion::NewRenoConfig;
-use quinn_jls::crypto::rustls::QuicServerConfig;
+use quinn_jls::crypto::rustls::{QuicServerConfig, mihomo_quic_provider};
 use quinn_jls::udp::Transmit;
 use quinn_jls::{
     Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
@@ -310,7 +310,12 @@ impl Server {
         options: &ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<(Self, mpsc::Receiver<FallbackFlow>)> {
-        let mut tls = JlsServer::tls_config(&options.upstream_sni, users, &options.alpn)?;
+        let mut tls = JlsServer::tls_config_with_provider(
+            &options.upstream_sni,
+            users,
+            &options.alpn,
+            mihomo_quic_provider(),
+        )?;
         if options.zero_rtt {
             tls.max_early_data_size = u32::MAX;
         }

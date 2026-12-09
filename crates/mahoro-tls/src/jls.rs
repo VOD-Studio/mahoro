@@ -145,22 +145,35 @@ impl JlsServer {
         users: &[(String, String)],
         alpn: &[String],
     ) -> io::Result<ServerConfig> {
+        Self::tls_config_with_provider(
+            sni,
+            users,
+            alpn,
+            Arc::new(rustls_jls::crypto::ring::default_provider()),
+        )
+    }
+
+    /// Build the authenticated TLS 1.3 carrier with transport-specific cryptography.
+    pub fn tls_config_with_provider(
+        sni: &str,
+        users: &[(String, String)],
+        alpn: &[String],
+        provider: Arc<rustls_jls::crypto::CryptoProvider>,
+    ) -> io::Result<ServerConfig> {
         let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
         let certificate = rcgen::CertificateParams::default()
             .self_signed(&key)
             .map_err(io::Error::other)?;
-        let mut config = ServerConfig::builder_with_details(
-            Arc::new(rustls_jls::crypto::ring::default_provider()),
-            Arc::new(crate::time::NtpTime),
-        )
-        .with_protocol_versions(&[&TLS13])
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.der().clone()],
-            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        )
-        .map_err(io::Error::other)?;
+        let mut config =
+            ServerConfig::builder_with_details(provider, Arc::new(crate::time::NtpTime))
+                .with_protocol_versions(&[&TLS13])
+                .map_err(io::Error::other)?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certificate.der().clone()],
+                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                )
+                .map_err(io::Error::other)?;
         config.alpn_protocols = alpn
             .iter()
             .map(|protocol| protocol.as_bytes().to_vec())
