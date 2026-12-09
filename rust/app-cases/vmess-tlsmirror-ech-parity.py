@@ -21,9 +21,10 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 
 
-def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerprint, active, stale):
+def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerprint, active, stale,
+             *, force_p256=False):
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-ech-") as home, ExitStack() as stack:
-        relay, cover = stack.enter_context(ech["relay"](peer, tcp, cert, key, ech_keys))
+        relay, cover = stack.enter_context(ech["relay"](peer, tcp, cert, key, ech_keys, force_p256=force_p256))
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), wire["Capture"])
         capture.daemon_threads = True
         capture.upstream = LOOPBACK, cover
@@ -51,14 +52,26 @@ def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerpri
         group = {"name": "Route", "type": "select", "proxies": ["ECH", "Stale"]}
         client_config = config(mixed, proxies=[node, expired], rules=["MATCH,Route"], **{"proxy-groups": [group]})
         stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
+        if force_p256:
+            ech["h2"]["expect_rejected"](mixed, tcp)
+            event = ech["h2"]["read_event"](relay)
+            assert event == {
+                "event": "handshake", "outer": ech["OUTER"], "accepted": False,
+                "error": "tls: client didn't send one key share in second ClientHello",
+            }, event
+            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+            return capture.hellos.get(timeout=5)[0]
         with mux["grpc"]["tunnel"](mixed, tcp, b"VMess over TLSMirror and ECH"), ExitStack() as association:
             ech["accepted"](relay)
-            hello, _ = capture.hellos.get(timeout=5)
+            hello, tcp_order = capture.hellos.get(timeout=5)
             inspect(remote_ctl, "tcp", "Mirror", "inside", tcp)
             sock = udp["start_client"](association, seconds=5)
             udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"ECH datagram")
             ech["accepted"](relay)
-            assert capture.hellos.get(timeout=5)[0] == hello
+            udp_hello, udp_order = capture.hellos.get(timeout=5)
+            assert udp_hello == hello, (udp_hello, hello)
+            if fingerprint == "chrome120":
+                assert tcp_order != udp_order, tcp_order
             inspect(remote_ctl, "udp", "Mirror", "inside", target)
         fixture["select"](ctl, "Stale")
         ech["h2"]["expect_rejected"](mixed, tcp)
@@ -97,6 +110,14 @@ def main():
                 actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target, args.client_fingerprint, active, stale)
                 assert actual == expected, (actual, expected)
                 print(f"{client}: {args.client_fingerprint} ECH TCP, UDP and stale-key rejection passed", flush=True)
+        if args.client_fingerprint == "chrome120":
+            for binary in (original, args.build, args.front_door):
+                if binary:
+                    client = str(Path(binary).resolve())
+                    actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target,
+                                      args.client_fingerprint, active, stale, force_p256=True)
+                    assert actual == expected, (actual, expected)
+                    print(f"{client}: chrome120 ECH P-256 retry rejection passed", flush=True)
 
 
 if __name__ == "__main__":

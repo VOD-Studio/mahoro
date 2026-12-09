@@ -1230,6 +1230,7 @@ pub struct ClientHelloPlan {
     pub(crate) raw_extensions: Option<ClientHelloRawExtensions>,
     pub(crate) grease: Option<ClientHelloGreasePlan>,
     pub(crate) grease_ech: Option<EchGreaseConfig>,
+    pub(crate) retain_ech_key_shares_after_retry: bool,
     pub(crate) padding: Option<ClientHelloPaddingPlan>,
 }
 
@@ -1406,6 +1407,13 @@ impl ClientHelloPlan {
     /// for the connection.
     pub fn with_grease_ech(mut self, grease_ech: EchGreaseConfig) -> Self {
         self.grease_ech = Some(grease_ech);
+        self
+    }
+
+    /// Reproduce uTLS's reuse of the initial outer shares after an ECH-accepted
+    /// HelloRetryRequest. This is a compatibility control for pinned presets.
+    pub fn with_utls_ech_retry_key_shares(mut self) -> Self {
+        self.retain_ech_key_shares_after_retry = true;
         self
     }
 

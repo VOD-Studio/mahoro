@@ -1221,17 +1221,21 @@ impl ClientExtensions<'_> {
     /// This is every extension actually emitted, less the ones whose position
     /// is fixed by the protocol: the final extensions (PSK, and ECH when
     /// rustls itself is constructing it) and the ones named in
-    /// `contiguous_extensions`.
-    pub(crate) fn orderable_extension_types(&self) -> Vec<ExtensionType> {
+    /// `contiguous_extensions`. A custom order can explicitly place managed
+    /// ECH; PSK still stays last.
+    pub(crate) fn orderable_extension_types(&self, ordered_ech: bool) -> Vec<ExtensionType> {
         let mut orderable = self.collect_used_with_raw();
         orderable.retain(|ext| {
-            !self.is_final_extension(*ext) && !self.contiguous_extensions.contains(ext)
+            (!self.is_final_extension(*ext)
+                || ordered_ech && *ext == ExtensionType::EncryptedClientHello)
+                && !self.contiguous_extensions.contains(ext)
         });
         orderable
     }
 
     pub(crate) fn set_custom_order(&mut self, order: Vec<ExtensionType>) -> Result<(), Error> {
-        let mut required = self.orderable_extension_types();
+        let mut required =
+            self.orderable_extension_types(order.contains(&ExtensionType::EncryptedClientHello));
         required.sort_by_key(|ext| u16::from(*ext));
 
         let mut provided = order.clone();
@@ -1263,7 +1267,7 @@ impl ClientExtensions<'_> {
             exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
         }
         if self.encrypted_client_hello.is_some()
-            && !self.has_exact_extension(ExtensionType::EncryptedClientHello)
+            && !exts.contains(&ExtensionType::EncryptedClientHello)
         {
             exts.push(ExtensionType::EncryptedClientHello);
         }
@@ -1284,8 +1288,8 @@ impl ClientExtensions<'_> {
     /// - Second, extensions named in `self.contiguous_extensions`, in the order
     ///   given by that field.
     ///
-    /// - Lastly, any ECH and PSK extensions (in that order).  These
-    ///   are required to be last by the standard.
+    /// - Lastly, any managed ECH and PSK extensions in the default order.
+    ///   The pre_shared_key extension must remain last.
     fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
         let mut order = self.collect_used_with_raw();
 

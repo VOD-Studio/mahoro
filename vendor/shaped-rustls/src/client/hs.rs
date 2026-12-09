@@ -764,7 +764,7 @@ fn encoded_client_hello_len(payload: &ClientHelloPayload) -> usize {
     bytes.len()
 }
 
-fn finalize_padding_plan(
+pub(super) fn finalize_padding_plan(
     plan: Option<&ClientHelloPlan>,
     payload: &mut ClientHelloPayload,
 ) -> Result<(), Error> {
@@ -850,7 +850,8 @@ struct PlannedExtensionOrder {
 
 impl PlannedExtensionOrder {
     fn new(planned: Vec<ExtensionType>, exts: &ClientExtensions<'_>) -> Self {
-        let orderable = exts.orderable_extension_types();
+        let orderable =
+            exts.orderable_extension_types(planned.contains(&ExtensionType::EncryptedClientHello));
         let mut emitted = Vec::with_capacity(planned.len());
         let mut positions = Vec::with_capacity(planned.len() + 1);
 
@@ -948,7 +949,11 @@ fn apply_grease_plan(
             Some(order) => order.grease_position(extension.position()),
             None => {
                 let position = extension.position();
-                (position <= exts.orderable_extension_types().len()).then_some(position)
+                (position
+                    <= exts
+                        .orderable_extension_types(false)
+                        .len())
+                .then_some(position)
             }
         };
         let Some(position) = position else {
@@ -1254,23 +1259,41 @@ fn emit_client_hello_for_retry(
         apply_raw_key_share_plan(input.plan.as_ref(), &mut exts)?;
     }
     apply_padding_plan(input.plan.as_ref(), &mut exts)?;
-    // Every extension this ClientHello carries is decided by now, so the
-    // planned order can be reconciled with it -- which both the GREASE
-    // positions and the order itself are read against.
-    let extension_order = input
+    let seal_ech = matches!(
+        cx.data.ech_status,
+        EchStatus::NotOffered | EchStatus::Offered
+    ) && ech_state.is_some();
+    let planned_order = input
         .plan
         .as_ref()
-        .and_then(|plan| plan.extension_order.as_ref())
-        .map(|order| {
-            PlannedExtensionOrder::new(
+        .and_then(|plan| plan.extension_order.as_ref());
+    if let Some(state) = ech_state.as_ref().filter(|_| {
+        seal_ech
+            && planned_order.is_some_and(|order| {
                 order
                     .as_slice()
                     .iter()
-                    .map(|extension| ExtensionType::from(extension.0))
-                    .collect(),
-                &exts,
-            )
-        });
+                    .any(|extension| {
+                        ExtensionType::from(extension.0) == ExtensionType::EncryptedClientHello
+                    })
+            })
+    }) {
+        // Reserve ECH's slot before the order and GREASE positions are fixed.
+        exts.encrypted_client_hello = Some(state.outer_extension(Vec::new(), vec![0]));
+    }
+    // Every extension this ClientHello carries is decided by now, so the
+    // planned order can be reconciled with it -- which both the GREASE
+    // positions and the order itself are read against.
+    let extension_order = planned_order.map(|order| {
+        PlannedExtensionOrder::new(
+            order
+                .as_slice()
+                .iter()
+                .map(|extension| ExtensionType::from(extension.0))
+                .collect(),
+            &exts,
+        )
+    });
     apply_grease_plan(
         input.plan.as_ref(),
         &mut exts,
@@ -1331,7 +1354,8 @@ fn emit_client_hello_for_retry(
         // we need to replace the client hello payload with an ECH client hello payload.
         (EchStatus::NotOffered | EchStatus::Offered, Some(ech_state)) => {
             // Replace the client hello payload with an ECH client hello payload.
-            chp_payload = ech_state.ech_hello(chp_payload, retryreq, &tls13_session)?;
+            chp_payload =
+                ech_state.ech_hello(chp_payload, retryreq, &tls13_session, input.plan.as_ref())?;
             cx.data.ech_status = EchStatus::Offered;
             // Store the ECH extension in case we need to carry it forward in a subsequent hello.
             input.prev_ech_ext = chp_payload
@@ -1354,7 +1378,9 @@ fn emit_client_hello_for_retry(
         _ => {}
     }
 
-    finalize_padding_plan(input.plan.as_ref(), &mut chp_payload)?;
+    if !seal_ech {
+        finalize_padding_plan(input.plan.as_ref(), &mut chp_payload)?;
+    }
 
     // Note what extensions we sent.
     input.hello.sent_extensions = chp_payload

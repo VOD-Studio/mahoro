@@ -82,11 +82,13 @@
 
 - VMess TLSMirror 出站支持 `client-fingerprint: safari16`。独立 Mahoro 和 Front Door 在 TLS 1.2 AES-GCM 与 TLS 1.3 上均通过固定版 Mihomo 的 ClientHello 实机对照。对照归一化随机值与临时密钥，对比密码套件及扩展的顺序与内容。TCP、UDP 转发和三种内嵌 HTTP 流量用例均通过，Front Door 回退日志为空。[Safari 16 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
-- VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。Chrome 120 与真实 ECH 的组合待迁移。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
+- VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: firefox120`。TLS 1.2 AES-GCM 和 TLS 1.3 实机对照覆盖 ClientHello 扩展顺序、委托凭据通告、记录大小限制、双密钥份额，以及占位 ECH 的 AEAD 选项和 239 字节密文。参考 Mihomo 只保留首个 X25519 份额的私钥，服务端选择首包中的 P-256 时，独立 Mahoro 和 Front Door 均发送相同的 `illegal_parameter` 告警。TCP、UDP 和三组内嵌 HTTP 流量用例均通过，回退日志为空。[Firefox 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
 
 - Firefox 120 指纹可以和 VMess TLSMirror 的真实 ECH 一起使用。TCP 和 UDP 客户端均通过固定版 Mihomo 的 ECH 服务端校验，测试检查公开与私有 SNI、外层 ClientHello 扩展顺序和 ECH 密文长度，以及客户端拒绝失效密钥。TLS 后端保留压缩扩展的准确字节，使内层握手记录与服务端重建一致。uTLS 的内层加密套件过滤和填充仅在指纹连接启用。[真实 ECH 实机对照](app-cases/vmess-tlsmirror-ech-parity.py) · [本地后端改动](../vendor/shaped-rustls/MAHORO.md)
+
+- Chrome 120 指纹也支持 VMess TLSMirror 的真实 ECH。实机对照验证 ECH 扩展参与乱序，外层 ClientHello 的 GREASE 位置及填充与固定版 Mihomo 一致，TCP、UDP 转发和失效密钥拒绝均通过。强制 P-256 握手重试时，固定版 uTLS 在第二个外层 ClientHello 沿用首包的密钥份额。Rust 在该预设下复现此行为，服务端在两端均以 `illegal_parameter` 拒绝。[Chrome 120 真实 ECH 实机对照](app-cases/vmess-tlsmirror-ech-parity.py)
 
 - VMess TLSMirror 的 `client-fingerprint: android` 在 TLS 1.2 AES-GCM 和 ChaCha20-Poly1305 承载上与固定版 Mihomo 完成抓包和 TCP/UDP 对照。ClientHello 包含 32 字节会话 ID，省略 `supported_versions` 和 ALPN。ChaCha20-Poly1305 用例先通过内嵌 HTTP/1.1 产生双向应用数据。单元测试确认 TLS 1.3 握手仍要求 `supported_versions`。Go 基线另验证了 TLS 1.1 ECDHE-RSA CBC 转发，旧版 TLS 与仅提供旧 CBC 或 RSA 密钥交换套件的上游仍待迁移。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [流量生成器实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
@@ -397,6 +399,7 @@ python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint sa
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint chrome120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint firefox120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-ech-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/vmess-tlsmirror-ech-parity.py --client-fingerprint chrome120 --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-traffic-parity.py --client-fingerprint android --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --inbound --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo

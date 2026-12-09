@@ -7,6 +7,8 @@ use pki_types::{DnsName, EchConfigListBytes, ServerName};
 use subtle::ConstantTimeEq;
 
 use crate::CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV;
+use crate::client::ClientHelloPlan;
+use crate::client::hs::finalize_padding_plan;
 use crate::client::tls13;
 use crate::crypto::SecureRandom;
 use crate::crypto::hash::Hash;
@@ -19,7 +21,7 @@ use crate::msgs::enums::{ExtensionType, HpkeKem};
 use crate::msgs::handshake::{
     ClientExtensions, ClientHelloPayload, EchConfigContents, EchConfigPayload, Encoding,
     EncryptedClientHello, EncryptedClientHelloOuter, HandshakeMessagePayload, HandshakePayload,
-    HelloRetryRequest, HpkeKeyConfig, HpkeSymmetricCipherSuite, PresharedKeyBinder,
+    HelloRetryRequest, HpkeKeyConfig, HpkeSymmetricCipherSuite, KeyShareEntry, PresharedKeyBinder,
     PresharedKeyOffer, Random, ServerHelloPayload, ServerNamePayload,
 };
 use crate::msgs::message::{Message, MessagePayload};
@@ -339,6 +341,7 @@ pub(crate) struct EchState {
     // Whether a hello retry request accepted our ECH offer, if we received one. RFC 9849
     // section 6.1.4 makes that decision final.
     accepted_by_hello_retry_request: Option<bool>,
+    initial_outer_key_shares: Option<Vec<KeyShareEntry>>,
 }
 
 impl EchState {
@@ -385,6 +388,16 @@ impl EchState {
             enable_sni,
             sent_extensions: Vec::new(),
             accepted_by_hello_retry_request: None,
+            initial_outer_key_shares: None,
+        })
+    }
+
+    pub(super) fn outer_extension(&self, enc: Vec<u8>, payload: Vec<u8>) -> EncryptedClientHello {
+        EncryptedClientHello::Outer(EncryptedClientHelloOuter {
+            cipher_suite: self.cipher_suite,
+            config_id: self.config_id,
+            enc: PayloadU16::new(enc),
+            payload: PayloadU16::new(payload),
         })
     }
 
@@ -401,11 +414,26 @@ impl EchState {
         mut outer_hello: ClientHelloPayload,
         retry_req: Option<&HelloRetryRequest>,
         resuming: &Option<Retrieved<&persist::Tls13ClientSessionValue>>,
+        plan: Option<&ClientHelloPlan>,
     ) -> Result<ClientHelloPayload, Error> {
         trace!(
             "Preparing ECH offer {}",
             if retry_req.is_some() { "for retry" } else { "" }
         );
+
+        if plan.is_some_and(|plan| plan.retain_ech_key_shares_after_retry) {
+            if retry_req.is_none() {
+                self.initial_outer_key_shares
+                    .clone_from(&outer_hello.key_shares);
+            } else if retry_req.is_some_and(|retry| retry.key_share.is_some()) {
+                // The pinned uTLS marshals the retry's outer key_share from
+                // the first flight. The peer also sees those shares when it
+                // reconstructs the compressed inner key_share extension.
+                outer_hello
+                    .key_shares
+                    .clone_from(&self.initial_outer_key_shares);
+            }
+        }
 
         // Construct the encoded inner hello and update the transcript.
         let encoded_inner_hello = self.encode_inner_hello(&outer_hello, retry_req, resuming);
@@ -428,15 +456,6 @@ impl EchState {
             false => self.enc.0.clone(),
         };
 
-        fn outer_hello_ext(ctx: &EchState, enc: Vec<u8>, payload: Vec<u8>) -> EncryptedClientHello {
-            EncryptedClientHello::Outer(EncryptedClientHelloOuter {
-                cipher_suite: ctx.cipher_suite,
-                config_id: ctx.config_id,
-                enc: PayloadU16::new(enc),
-                payload: PayloadU16::new(payload),
-            })
-        }
-
         // The outer handshake is not permitted to resume a session. If we're resuming in the
         // inner handshake we remove the PSK extension from the outer hello, replacing it
         // with a GREASE PSK to implement the "ClientHello Malleability Mitigation" mentioned
@@ -445,9 +464,11 @@ impl EchState {
             self.grease_psk(psk_offer)?;
         }
 
-        // To compute the encoded AAD we add a placeholder extension with an empty payload.
+        // Finalize padding with the real ciphertext length before authenticating
+        // the outer ClientHello, then replace the placeholder without resizing.
         outer_hello.encrypted_client_hello =
-            Some(outer_hello_ext(self, enc.clone(), vec![0; payload_len]));
+            Some(self.outer_extension(enc.clone(), vec![0; payload_len]));
+        finalize_padding_plan(plan, &mut outer_hello)?;
 
         // Next we compute the proper extension payload.
         let payload = self
@@ -455,7 +476,7 @@ impl EchState {
             .seal(&outer_hello.get_encoding(), &encoded_inner_hello)?;
 
         // And then we replace the placeholder extension with the real one.
-        outer_hello.encrypted_client_hello = Some(outer_hello_ext(self, enc, payload));
+        outer_hello.encrypted_client_hello = Some(self.outer_extension(enc, payload));
 
         Ok(outer_hello)
     }
@@ -676,6 +697,7 @@ impl EchState {
                 ExtensionType::ExtendedMasterSecret
                     | ExtensionType::SessionTicket
                     | ExtensionType::ECPointFormats
+                    | ExtensionType::EncryptedClientHello
             ) {
                 continue;
             }
@@ -1039,7 +1061,7 @@ mod tests {
 
             // the server accepts our offer in its hello retry request...
             state
-                .ech_hello(outer_hello(), None, &None)
+                .ech_hello(outer_hello(), None, &None, None)
                 .unwrap();
             let hrr = accepting_hello_retry_request(&state, suite);
             assert!(
@@ -1049,7 +1071,7 @@ mod tests {
             );
             state.transcript_hrr_update(hash, &hrr_message(&hrr));
             state
-                .ech_hello(outer_hello(), Some(&hrr), &None)
+                .ech_hello(outer_hello(), Some(&hrr), &None, None)
                 .unwrap();
 
             // ...but its server hello does not confirm that acceptance
@@ -1079,7 +1101,7 @@ mod tests {
             // without a hello retry request, a confirming server hello accepts ECH
             let mut state = ech_state();
             state
-                .ech_hello(outer_hello(), None, &None)
+                .ech_hello(outer_hello(), None, &None, None)
                 .unwrap();
             let server_hello = confirming_server_hello(&state, &mut key_schedule, suite);
             let mut server_name = inner_name();
@@ -1101,7 +1123,7 @@ mod tests {
             // but after a rejecting hello retry request, a confirming server hello cannot revive it
             let mut state = ech_state();
             state
-                .ech_hello(outer_hello(), None, &None)
+                .ech_hello(outer_hello(), None, &None, None)
                 .unwrap();
             let hrr = hello_retry_request(suite, None);
             assert!(

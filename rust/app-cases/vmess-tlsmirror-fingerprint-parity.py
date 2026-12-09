@@ -103,6 +103,8 @@ def client_hello(header, message, fingerprint, real_ech=False):
         expected_padding = max(1, 512 - unpadded - 4) if 255 < unpadded < 512 else 0
         assert padding == expected_padding, (len(message), padding, expected_padding)
         entries = tuple(sorted(entries[1:tail]))
+        if real_ech and padding:
+            entries += ((21, padding),)
         order = tuple(kind for kind in order if kind not in (0x0A0A, 21))
     return (header[1:3].hex(), message[4:6].hex(), message[38], cipher_suites,
             compression.hex(), entries), order

@@ -59,7 +59,12 @@ fn connection(
     let profile = BrowserProfile::named(name)
         .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
     let real_ech = options.ech.is_some();
-    if real_ech && !matches!(profile, BrowserProfile::Firefox120) {
+    if real_ech
+        && !matches!(
+            profile,
+            BrowserProfile::Firefox120 | BrowserProfile::Chrome120
+        )
+    {
         return Err(CaError::Tls(format!(
             "ECH with the {name} client fingerprint is unavailable"
         ))
@@ -244,10 +249,14 @@ impl ClientHelloCustomizer for Fingerprint {
                 forced = forced
                     .with_session_ticket_request()
                     .with_signed_certificate_timestamp_empty();
-                exact.push(ClientHelloExactExtension::new(
-                    ECH,
-                    grease_ech(1, 144 + 32 * rand::random_range(0..4))?,
-                )?);
+                if self.real_ech {
+                    plan = plan.with_utls_ech_retry_key_shares();
+                } else {
+                    exact.push(ClientHelloExactExtension::new(
+                        ECH,
+                        grease_ech(1, 144 + 32 * rand::random_range(0..4))?,
+                    )?);
+                }
                 plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
                     ClientHelloRawExtension::new(ALPS, b"\x00\x03\x02h2".to_vec())?,
                 ])?);
