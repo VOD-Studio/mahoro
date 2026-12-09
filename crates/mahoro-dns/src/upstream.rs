@@ -51,12 +51,7 @@ impl<'a> FramedDnsQuery<'a> {
 
 pub type DnsIo<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
-/// A routed UDP socket bound to one upstream peer.
-pub trait DnsDatagram: Send + Sync {
-    fn peer(&self) -> SocketAddr;
-    fn send<'a>(&'a self, packet: &'a [u8]) -> DnsIo<'a, ()>;
-    fn recv<'a>(&'a self, packet: &'a mut [u8]) -> DnsIo<'a, usize>;
-}
+pub use mahoro_net::datagram_queue::ConnectedDatagram as DnsDatagram;
 
 /// Routes a DNS query through the configured outbound rules, proxy, or interface.
 pub trait UpstreamRouter: Debug + Send + Sync {

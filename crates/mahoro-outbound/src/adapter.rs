@@ -535,6 +535,7 @@ impl DialContext {
         context
     }
 
+    #[cfg(feature = "proto-wireguard")]
     pub(crate) fn has_upstream_proxy(&self) -> bool {
         self.upstream_proxy.is_some()
     }

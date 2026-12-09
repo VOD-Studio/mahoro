@@ -1,11 +1,12 @@
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
 use mahoro_dns::resolver::DnsResolver;
+use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
 use mahoro_transport::shadowquic::{Association, Client};
@@ -24,6 +25,8 @@ use crate::adapter::{
     DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
     resolve_direct_udp_target, resolve_udp_target, with_remote_ip,
 };
+
+mod routed_socket;
 
 pub(super) struct ShadowQuic {
     name: String,
@@ -79,9 +82,6 @@ impl ShadowQuic {
             if text(option)?.is_some_and(|value| !value.is_empty() && value != "0") {
                 return Err(format!("ShadowQUIC {option} is unsupported"));
             }
-        }
-        if text("dialer-proxy")?.is_some_and(|value| !value.is_empty()) {
-            return Err("ShadowQUIC dialer-proxy is unsupported".into());
         }
         if flag("zero-rtt")? {
             return Err("ShadowQUIC zero-rtt is unsupported".into());
@@ -149,12 +149,6 @@ impl ShadowQuic {
     }
 
     async fn client(&self, context: &DialContext) -> io::Result<Arc<Client>> {
-        if context.has_upstream_proxy() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "ShadowQUIC dialer-proxy is unsupported",
-            ));
-        }
         let mut active = self.active.lock().await;
         if let Some((previous, client)) = active.as_ref()
             && previous.matches(context)
@@ -180,14 +174,23 @@ impl ShadowQuic {
         if self.mark.is_some() {
             options.routing_mark = self.mark;
         }
-        let bind = match peer {
-            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-        };
-        let socket = context.dialer.bind_udp(bind, Some(&options))?.into_std()?;
         let mut endpoint_config = EndpointConfig::default();
         endpoint_config.supported_versions(vec![self.version]);
-        let endpoint = Endpoint::new(endpoint_config, None, socket, Arc::new(TokioRuntime))?;
+        let runtime = Arc::new(TokioRuntime);
+        let endpoint = if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
+            Endpoint::new_with_abstract_socket(
+                endpoint_config,
+                None,
+                Box::new(routed_socket::RoutedSocket::new(socket, peer)),
+                runtime,
+            )?
+        } else {
+            let socket = context
+                .dialer
+                .bind_udp(wildcard_addr(peer), Some(&options))?
+                .into_std()?;
+            Endpoint::new(endpoint_config, None, socket, runtime)?
+        };
         let config = self.client_config(context.custom_trust_certificates())?;
         let connecting = endpoint
             .connect_with(config, peer, &self.sni)

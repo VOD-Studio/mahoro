@@ -1,6 +1,7 @@
 //! Cross-platform dialer, interface binding, routing marks, NAT, process lookup, and protocol sniffer.
 
 pub mod auth;
+pub mod datagram_queue;
 pub mod dialer;
 pub mod interfaces;
 pub mod listener;

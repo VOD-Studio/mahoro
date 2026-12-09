@@ -33,7 +33,7 @@ def exchange_tcp(stream, payload):
     assert socks["read"](stream, len(payload)) == payload
 
 
-def verify(original, binaries, tcp, udp, alternate):
+def verify(original, binaries, tcp, udp, alternate, dialer_proxy):
     for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
         for over_stream in (False, True):
             server_ctl, server_mixed, inbound = free_ports(3)
@@ -48,6 +48,7 @@ def verify(original, binaries, tcp, udp, alternate):
             }
             with daemon(original, json.dumps(relay), server_ctl, server_mixed):
                 for binary in binaries:
+                    existing = {row["id"] for row in snapshot(server_ctl)["connections"] or []}
                     ctl, mixed = free_ports(2)
                     proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": inbound,
                              "username": USER, "password": PASSWORD, "sni": "localhost",
@@ -59,7 +60,14 @@ def verify(original, binaries, tcp, udp, alternate):
                         proxy.update({"quic-versions": [version_label, version], "alpn": alpn})
                     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                               "proxies": [proxy], "rules": ["MATCH,Peer"]}
-                    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory:
+                    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory, ExitStack() as proxies:
+                        if dialer_proxy:
+                            hop_ctl, hop_port = free_ports(2)
+                            hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
+                            proxies.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_port))
+                            config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
+                                                      "port": hop_port, "udp": True})
+                            proxy["dialer-proxy"] = "Hop"
                         log = Path(directory, "fallback.log")
                         with (daemon(binary, json.dumps(config), ctl, mixed,
                                      env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}),
@@ -71,7 +79,7 @@ def verify(original, binaries, tcp, udp, alternate):
                             second = flows.enter_context(tunnel(mixed, socks["target"](LOOPBACK, tcp)))
                             exchange_tcp(second, b"second CONNECT")
                             tcp_rows = [row["metadata"] for row in snapshot(server_ctl)["connections"] or []
-                                        if row["metadata"]["network"] == "tcp"]
+                                        if row["id"] not in existing and row["metadata"]["network"] == "tcp"]
                             assert len(tcp_rows) == 2, tcp_rows
                             assert {row["inboundUser"] for row in tcp_rows} == {USER}, tcp_rows
                             assert len({row["sourcePort"] for row in tcp_rows}) == 1, tcp_rows
@@ -95,8 +103,13 @@ def verify(original, binaries, tcp, udp, alternate):
                             exchange_tcp(first, b"TCP survives closed context")
                             socks["exchange"](left, mixed, target, b"reopened")
                             assert socks["connection"](ctl, left)["id"] != entry["id"]
+                            if dialer_proxy:
+                                hops = [row["metadata"] for row in snapshot(hop_ctl)["connections"] or []
+                                        if row["metadata"]["network"] == "udp"]
+                                assert len(hops) == 1 and hops[0]["destinationPort"] == str(inbound), hops
                         assert not log.exists() or not log.read_bytes(), log
-                    print(f"{binary}: {version} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'} passed",
+                    route = " via SOCKS5" if dialer_proxy else ""
+                    print(f"{binary}: {version} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
 
 
@@ -105,6 +118,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
+    parser.add_argument("--dialer-proxy", action="store_true", help="send QUIC through a SOCKS5 UDP relay")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -113,7 +127,7 @@ def main():
             (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
         alternate = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
-        verify(original, binaries, tcp, udp, alternate)
+        verify(original, binaries, tcp, udp, alternate, args.dialer_proxy)
 
 
 if __name__ == "__main__":
