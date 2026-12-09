@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **78 / 187**。Hysteria 1 单端口 TCP/UDP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **79 / 187**。Hysteria 1 单端口 TCP/UDP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -201,6 +201,7 @@
 - v3 客户端使用双向控制流维持 UDP 关联，并根据 QUIC DATAGRAM 上限拆分大报文。IPv4 普通 UDP 和 IPv6 WeChat XPlus 两组实机均通过空报文、24 KiB 报文、乱序和重复分片、域名与 IP、两条关联使用相同消息 ID、双向关闭与关联 ID 重用。Rust 独立维护每条关联的重组状态，报文上限为 65,535 字节。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
 - 鉴权成功后，服务端通告正数接收速率时切换到 Hysteria Brutal，速率为零时沿用握手的拥塞控制器。拥塞窗口、发送间隔、低 RTT、小于窗口边界的放行、ACK 样本阈值及丢包补偿，与固定版 Go 的 **12/12** 组取样一致。TCP 实机核对切换前后的控制器和补偿后的发送速率，UDP 重跑也通过。[Go 轨迹探针](app-cases/fixtures/hysteria-brutal-trace.go) · [固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/congestion/brutal.go)
 - `type: hysteria` 已接入出站。固定版 Mihomo、独立 Mahoro、Front Door 各通过 **7/7**，覆盖普通 UDP、XPlus UDP、两种 WeChat 模式、IPv4/IPv6、SOCKS5 `dialer-proxy`、并发 TCP 与 UDP 共用连接、服务端关闭后的重连，以及 12 KiB UDP 报文。核对 `auth` 覆盖 `auth-str`、速率别名、控制面类型和 TFO、CA、独立证书验证名、证书固定、ECH 与文件式双向 TLS，拒绝错误指纹或鉴权。Go 基准通过进程 CA 文件信任夹具证书，Rust 使用配置内的 CA。Front Door 回退日志为空。UDP 端口跳跃与 FakeTCP 待迁移。[出站实机对照](app-cases/hysteria-outbound-parity.py)
+- 路径 MTU 探测在 Linux、Android、Windows、macOS 和 iOS 上默认允许，在其他平台默认关闭。`disable-mtu-discovery: true` 在所有平台关闭探测。通过固定版 Go 的选中文件和 Rust 目标配置核对 7 种平台，包括 FreeBSD 与 OpenBSD 的关闭分支。Windows GNU 和 Android ARM64 出站通过交叉检查。[固定版平台开关](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/pmtud_fix)
 
 ## ShadowQUIC
 

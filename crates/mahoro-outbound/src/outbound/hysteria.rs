@@ -13,7 +13,7 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::client::{EchSource, TlsClientOptions};
 use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketCodec};
-use mahoro_transport::hysteria::{Association, Session};
+use mahoro_transport::hysteria::{Association, PATH_MTU_DISCOVERY_AVAILABLE, Session};
 use mahoro_transport::shadowquic::configure_receive_windows;
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::ControllerSwitch;
@@ -172,7 +172,7 @@ impl Hysteria {
         };
         configure_receive_windows(&mut transport, stream_window, connection_window);
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        if flag("disable-mtu-discovery")? {
+        if flag("disable-mtu-discovery")? || !PATH_MTU_DISCOVERY_AVAILABLE {
             transport.mtu_discovery_config(None);
         }
         Ok(Self {
