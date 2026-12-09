@@ -197,7 +197,7 @@ def main():
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
     scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
     scope.add_argument("--fingerprints-only", action="store_true", help="compare only fingerprinted TLS")
-    parser.add_argument("--fingerprint-carrier", choices=("TLS", "ShadowTLS3"))
+    parser.add_argument("--fingerprint-carrier", choices=("TLS", "ShadowTLS2", "ShadowTLS3"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -208,7 +208,14 @@ def main():
         binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door) if binary]
         security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
         if not args.base_only:
-            shadow_v3 = next(case for case in security[0] if case[0] == "ShadowTLS3")
+            shadow_modes = [case for case in security[0] if case[0] in ("ShadowTLS2", "ShadowTLS3")]
+            shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
+            cover = shadow["handshake_server"](stack, (cert, key), handler=Cover)
+            # Go can deliver late TLS 1.3 tickets as inner data after its handoff.
+            cover.context.num_tickets = 0
+            name, server, client = shadow_modes[0]
+            handshake = {"dest": f"{LOOPBACK}:{cover.server_address[1]}"}
+            shadow_modes[0] = (name, {"shadow-tls": server["shadow-tls"] | {"handshake": handshake}}, client)
         if not args.fingerprints_only:
             security[0].extend(
                 (f"{name}Chrome", server, client | {"client-fingerprint": "chrome"})
@@ -219,20 +226,21 @@ def main():
             for binary in binaries:
                 verify(binary, original, cert, key, first, second, echo, echo_v6, security)
         if not args.base_only:
-            compare_fingerprints(binaries, original, cert, key, first, echo, shadow_v3, args.fingerprint_carrier)
+            compare_fingerprints(binaries, original, cert, key, first, echo, shadow_modes, args.fingerprint_carrier)
 
 
-def compare_fingerprints(binaries, original, cert, key, target, echo, shadow_v3, selected):
+def compare_fingerprints(binaries, original, cert, key, target, echo, shadow_modes, selected):
     tls = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
-    for carrier, server_options, client_options in (("TLS", {}, {}), shadow_v3):
+    for carrier, server_options, client_options in (("TLS", {}, {}), *shadow_modes):
         if selected is not None and carrier != selected:
             continue
         cases = [(profile, {}) for profile in (*tls["FINGERPRINTS"], "random")]
+        if carrier in ("ShadowTLS2", "ShadowTLS3"):
+            cases.append(("chrome", {"alpn": ["http/1.1"]}))
         if carrier == "ShadowTLS3":
             # The pinned randomized client can fail its own reference handshake,
             # including a mismatched legacy session ID.
             cases = [(profile, options) for profile, options in cases if profile != "randomized"]
-            cases.append(("chrome", {"alpn": ["http/1.1"]}))
         for profile, options in cases:
             expected = None
             inbound = server_options
@@ -242,6 +250,15 @@ def compare_fingerprints(binaries, original, cert, key, target, echo, shadow_v3,
                 print(f"{binary}: AnyTLS {carrier} fingerprint {profile} {options or ''}", flush=True)
                 hello = verify_fingerprint(binary, original, cert, key, target, echo, tls, profile,
                                            inbound, client_options | options)
+                if hello is not None and carrier == "ShadowTLS2":
+                    extensions = dict(hello[-1])
+                    assert 0x11EC not in extensions[10]
+                    assert all(entry[0] != 0x11EC for entry in extensions.get(51, ()))
+                    if profile == "chrome_pq":
+                        assert 0x6399 in extensions[10]
+                        assert any(entry[0] == 0x6399 for entry in extensions[51])
+                    if options:
+                        assert extensions[16] == "000908687474702f312e31", extensions[16]
                 if binary == original:
                     expected = hello
                 elif profile not in ("random", "randomized"):
@@ -264,7 +281,7 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
         capture.daemon_threads = True
         capture.upstream = (LOOPBACK, port)
         capture.fingerprint, capture.hellos, capture.alerts = profile, queue.Queue(), None
-        capture.standard_order = "shadow-tls" in inbound
+        capture.standard_order = inbound.get("shadow-tls", {}).get("version") == 3
         capture_port = flows.enter_context(serving(capture))
         config = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,Browser"], "log-level": "warning",
                   "proxies": [node("Browser", capture_port, fingerprint, **client_options,

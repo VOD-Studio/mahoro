@@ -24,6 +24,7 @@ use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration, LoopbackRejection};
 use mahoro_tls::ca::parse_fingerprint;
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
+use mahoro_tls::fingerprint;
 use mahoro_tls::jls::JlsClient;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
@@ -351,20 +352,7 @@ async fn wrap_server_tls(
                     stream.into_inner().0.into_inner()
                 }
                 ShadowTlsClient::V2(password) => {
-                    let client = TlsClient::new(tls.options).map_err(io::Error::other)?;
-                    let stream = client
-                        .connect(V2ClientHandshake::new(tcp, password.as_bytes()), server)
-                        .await
-                        .map_err(io::Error::other)?;
-                    let (stream, mut tls) = stream.into_inner();
-                    Box::new(stream.into_stream(move |mut record| {
-                        while !record.is_empty() {
-                            if !matches!(tls.read_tls(&mut record), Ok(count) if count != 0) {
-                                return false;
-                            }
-                        }
-                        tls.process_new_packets().is_ok()
-                    }))
+                    connect_shadow_tls_v2(tcp, tls.options, server, password.as_bytes()).await?
                 }
                 ShadowTlsClient::V3(password) => {
                     let carrier = V3ClientHandshake::new(tcp, password.as_bytes());
@@ -395,6 +383,47 @@ async fn wrap_server_tls(
         peer,
         tls_h2,
     })
+}
+
+async fn connect_shadow_tls_v2(
+    tcp: BoxedStream,
+    options: &TlsClientOptions,
+    server: &str,
+    password: &[u8],
+) -> io::Result<BoxedStream> {
+    let handshake = V2ClientHandshake::new(tcp, password);
+    if options
+        .client_fingerprint
+        .as_deref()
+        .is_some_and(fingerprint::supported)
+    {
+        let (stream, mut tls) = fingerprint::connect_shadow_tls_v2(handshake, options, server)
+            .await
+            .map_err(|(error, _)| io::Error::other(error))?
+            .into_inner();
+        return Ok(Box::new(stream.into_stream(move |mut record| {
+            while !record.is_empty() {
+                if !matches!(tls.read_tls(&mut record), Ok(count) if count != 0) {
+                    return false;
+                }
+            }
+            tls.process_new_packets().is_ok()
+        })));
+    }
+    let client = TlsClient::new(options).map_err(io::Error::other)?;
+    let (stream, mut tls) = client
+        .connect(handshake, server)
+        .await
+        .map_err(io::Error::other)?
+        .into_inner();
+    Ok(Box::new(stream.into_stream(move |mut record| {
+        while !record.is_empty() {
+            if !matches!(tls.read_tls(&mut record), Ok(count) if count != 0) {
+                return false;
+            }
+        }
+        tls.process_new_packets().is_ok()
+    })))
 }
 
 async fn connect_standard_tls(
@@ -2387,7 +2416,7 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
 
 fn parse_shadow_tls(
     fields: &StructureDecoder<'_>,
-    fingerprinted_v3: bool,
+    allow_client_fingerprint: bool,
 ) -> Result<Option<ShadowTlsClient>, String> {
     let options = match fields.get("shadow-tls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
@@ -2406,7 +2435,7 @@ fn parse_shadow_tls(
         return Ok(None);
     }
     let client = ShadowTlsClient::new(if version == 0 { 2 } else { version }, password)?;
-    if !fingerprinted_v3 || !matches!(client, ShadowTlsClient::V3(_)) {
+    if !allow_client_fingerprint {
         validate_shadow_tls_fingerprint(&client, fields)?;
     }
     reject_conflicting_tls_options(

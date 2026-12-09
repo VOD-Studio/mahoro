@@ -135,7 +135,9 @@ def client_hello(header, message, fingerprint, real_ech=False, standard_order=Fa
         tail = -2 if padding else -1
         assert entries[tail] == (0x0A0A, "00"), entries
         unpadded = len(message) - padding - 4 if padding else len(message)
-        expected_padding = max(1, 512 - unpadded - 4) if 255 < unpadded < 512 else 0
+        # The pinned Chrome 133 preset omits the padding extension. Its
+        # ClientHello can fall below 512 bytes when ShadowTLS v2 removes MLKEM.
+        expected_padding = max(1, 512 - unpadded - 4) if fingerprint != "chrome" and 255 < unpadded < 512 else 0
         assert padding == expected_padding, (len(message), padding, expected_padding)
         entries = tuple(sorted(entries[1:tail]))
         if real_ech and padding:

@@ -107,7 +107,8 @@ impl AnyTlsAdapter {
         };
         let profile = tls.client_fingerprint.as_deref();
         let native_fingerprint = match tls_layer {
-            TlsLayer::Standard | TlsLayer::ShadowTls(ShadowTlsClient::V1) => true,
+            TlsLayer::Standard
+            | TlsLayer::ShadowTls(ShadowTlsClient::V1 | ShadowTlsClient::V2(_)) => true,
             TlsLayer::ShadowTls(ShadowTlsClient::V3(_)) => profile != Some("randomized"),
             _ => false,
         };

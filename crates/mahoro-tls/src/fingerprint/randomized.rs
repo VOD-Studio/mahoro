@@ -55,7 +55,7 @@ const CIPHERS: &[(u16, bool)] = &[
     (0xc007, true),
 ];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Randomized {
     suites: Vec<CipherSuite>,
     signatures: Vec<u16>,
@@ -66,6 +66,16 @@ pub(super) struct Randomized {
 }
 
 impl Randomized {
+    pub(super) fn configure_shadow_tls_v2(&mut self, http1_only: bool) {
+        self.groups
+            .retain(|&group| group != NamedGroup::X25519MLKEM768);
+        self.shares
+            .retain(|&group| group != NamedGroup::X25519MLKEM768);
+        if http1_only && !self.extensions.contains(&ALPN) {
+            self.extensions.push(ALPN);
+        }
+    }
+
     pub(super) fn process() -> Result<Arc<Self>, Error> {
         static PROFILE: OnceLock<Result<Arc<Randomized>, Error>> = OnceLock::new();
         PROFILE

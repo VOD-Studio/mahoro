@@ -49,7 +49,39 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let connection = match connection(options, host, sequence_nonces) {
+    connect_with_encoding(
+        carrier,
+        options,
+        host,
+        sequence_nonces,
+        HelloEncoding::Preset,
+    )
+    .await
+}
+
+/// Connects to a ShadowTLS v2 handshake peer with the selected browser preset.
+pub async fn connect_shadow_tls_v2<IO>(
+    carrier: IO,
+    options: &TlsClientOptions,
+    host: &str,
+) -> Result<ShapedStream<IO>, (TlsClientError, IO)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    connect_with_encoding(carrier, options, host, false, HelloEncoding::ShadowTlsV2).await
+}
+
+async fn connect_with_encoding<IO>(
+    carrier: IO,
+    options: &TlsClientOptions,
+    host: &str,
+    sequence_nonces: bool,
+    encoding: HelloEncoding,
+) -> Result<ShapedStream<IO>, (TlsClientError, IO)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let connection = match connection(options, host, sequence_nonces, encoding) {
         Ok(connection) => connection,
         Err(error) => return Err((error, carrier)),
     };
@@ -62,8 +94,9 @@ fn connection(
     options: &TlsClientOptions,
     host: &str,
     sequence_nonces: bool,
+    encoding: HelloEncoding,
 ) -> Result<ClientConnection, TlsClientError> {
-    let config = client_config(options, sequence_nonces, HelloEncoding::Preset)?;
+    let config = client_config(options, sequence_nonces, encoding)?;
     let name = options
         .server_name
         .as_deref()
@@ -122,8 +155,11 @@ pub(crate) fn client_config(
             )
             .into());
         }
-        let randomized =
+        let mut randomized =
             randomized::Randomized::process().map_err(|error| CaError::Tls(error.to_string()))?;
+        if encoding == HelloEncoding::ShadowTlsV2 {
+            Arc::make_mut(&mut randomized).configure_shadow_tls_v2(options.alpn == ["http/1.1"]);
+        }
         randomized.configure_groups(provider_config);
         let tls13 = randomized.tls13();
         let legacy_tls = randomized.legacy_tls();
@@ -137,7 +173,10 @@ pub(crate) fn client_config(
         if real_ech && !wire.extension_order.contains(&ECH) {
             return Err(unsupported_ech().into());
         }
-        if let Some(hybrid) = wire.hybrid_key_exchange {
+        if let Some(hybrid) = wire
+            .hybrid_key_exchange
+            .filter(|group| encoding.allows_group(group.name()))
+        {
             provider_config.kx_groups.push(hybrid);
         }
         if wire.groups.contains(&u16::from(NamedGroup::secp521r1)) {
@@ -169,7 +208,7 @@ pub(crate) fn client_config(
         options.ech.as_ref(),
         legacy_tls,
     )?;
-    if encoding == HelloEncoding::Preset {
+    if encoding != HelloEncoding::Standard {
         config.cert_decompressors = cert_decompressors.to_vec();
     }
     config.resumption = Resumption::disabled();
@@ -194,7 +233,15 @@ const SUPPORTED_VERSIONS: u16 = 43;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelloEncoding {
     Preset,
+    ShadowTlsV2,
     Standard,
+}
+
+impl HelloEncoding {
+    fn allows_group(self, group: NamedGroup) -> bool {
+        // uTLS rewrites supported_groups and key_share for ShadowTLS v2.
+        self != Self::ShadowTlsV2 || group != NamedGroup::X25519MLKEM768
+    }
 }
 
 // uTLS clears the preset encoding before setting the authenticated session ID.
@@ -486,6 +533,8 @@ impl ClientHelloCustomizer for Fingerprint {
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.profile.wire();
         let standard = self.encoding == HelloEncoding::Standard;
+        let http1_only =
+            self.encoding != HelloEncoding::Preset && context.alpn_protocols == [b"http/1.1"];
         let mut order = wire.extension_order.to_vec();
         let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
         let mut exact = vec![ClientHelloExactExtension::new(
@@ -494,6 +543,7 @@ impl ClientHelloCustomizer for Fingerprint {
         )?];
         let mut plan = ClientHelloPlan::new();
         let mut groups = wire.groups.to_vec();
+        groups.retain(|&group| self.encoding.allows_group(NamedGroup::from(group)));
         let mut versions = wire.versions.to_vec();
         match self.profile {
             BrowserProfile::Safari16 | BrowserProfile::Safari26 | BrowserProfile::Ios14 => {
@@ -685,6 +735,9 @@ impl ClientHelloCustomizer for Fingerprint {
             )?])?;
             plan = plan.with_raw_key_shares(shares).with_grease(grease);
         }
+        if http1_only && !order.contains(&16) {
+            order.push(16);
+        }
         let cipher_suites = wire
             .cipher_suites
             .iter()
@@ -697,7 +750,10 @@ impl ClientHelloCustomizer for Fingerprint {
                 .into_iter()
                 .map(ProtocolVersion::from)
                 .collect::<Vec<_>>();
-            let shares = if let Some(hybrid) = wire.hybrid_key_exchange {
+            let shares = if let Some(hybrid) = wire
+                .hybrid_key_exchange
+                .filter(|group| self.encoding.allows_group(group.name()))
+            {
                 vec![hybrid.name(), NamedGroup::X25519]
             } else {
                 vec![NamedGroup::X25519]
@@ -712,7 +768,7 @@ impl ClientHelloCustomizer for Fingerprint {
                     b"http/1.1".to_vec(),
                 ])?);
         }
-        if standard && context.alpn_protocols == [b"http/1.1"] {
+        if http1_only {
             plan = plan.with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
                 b"http/1.1".to_vec(),
             ])?);

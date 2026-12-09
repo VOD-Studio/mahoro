@@ -47,6 +47,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> ShapedStream<IO> {
         self.connection.alpn_protocol()
     }
 
+    /// Returns the carrier and TLS state for protocols that switch record formats.
+    pub fn into_inner(self) -> (IO, ClientConnection) {
+        (self.carrier, self.connection)
+    }
+
     fn drive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut io = PollIo {
             carrier: &mut self.carrier,
