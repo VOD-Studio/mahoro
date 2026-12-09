@@ -97,7 +97,7 @@ impl AnyTlsAdapter {
                 tls.alpn = ["h2", "http/1.1"].map(str::to_owned).to_vec();
             }
             TlsLayer::ShadowTls(layer)
-        } else if let Some(layer) = parse_restls(&fields)? {
+        } else if let Some(layer) = parse_restls(&fields, true)? {
             TlsLayer::Restls(layer)
         } else if let Some(layer) = parse_proxy_jls(&fields, &server, &StreamNetwork::Tcp, "sni")? {
             TlsLayer::Jls(layer)
@@ -108,6 +108,7 @@ impl AnyTlsAdapter {
         let profile = tls.client_fingerprint.as_deref();
         let native_fingerprint = match tls_layer {
             TlsLayer::Standard
+            | TlsLayer::Restls(_)
             | TlsLayer::ShadowTls(ShadowTlsClient::V1 | ShadowTlsClient::V2(_)) => true,
             TlsLayer::ShadowTls(ShadowTlsClient::V3(_)) => profile != Some("randomized"),
             _ => false,

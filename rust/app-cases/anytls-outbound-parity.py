@@ -197,7 +197,7 @@ def main():
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
     scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
     scope.add_argument("--fingerprints-only", action="store_true", help="compare only fingerprinted TLS")
-    parser.add_argument("--fingerprint-carrier", choices=("TLS", "ShadowTLS2", "ShadowTLS3"))
+    parser.add_argument("--fingerprint-carrier", choices=("TLS", "ShadowTLS2", "ShadowTLS3", "RestlsTLS12", "RestlsTLS13"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -206,16 +206,18 @@ def main():
                          for _ in range(2)]
         echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door) if binary]
-        security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
+        include_restls = args.restls or (args.fingerprint_carrier or "").startswith("Restls")
+        security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), include_restls)
         if not args.base_only:
-            shadow_modes = [case for case in security[0] if case[0] in ("ShadowTLS2", "ShadowTLS3")]
+            fingerprint_modes = [case for case in security[0]
+                                 if case[0] in ("ShadowTLS2", "ShadowTLS3") or case[0].startswith("Restls")]
             shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
             cover = shadow["handshake_server"](stack, (cert, key), handler=Cover)
             # Go can deliver late TLS 1.3 tickets as inner data after its handoff.
             cover.context.num_tickets = 0
-            name, server, client = shadow_modes[0]
+            name, server, client = fingerprint_modes[0]
             handshake = {"dest": f"{LOOPBACK}:{cover.server_address[1]}"}
-            shadow_modes[0] = (name, {"shadow-tls": server["shadow-tls"] | {"handshake": handshake}}, client)
+            fingerprint_modes[0] = (name, {"shadow-tls": server["shadow-tls"] | {"handshake": handshake}}, client)
         if not args.fingerprints_only:
             security[0].extend(
                 (f"{name}Chrome", server, client | {"client-fingerprint": "chrome"})
@@ -226,15 +228,17 @@ def main():
             for binary in binaries:
                 verify(binary, original, cert, key, first, second, echo, echo_v6, security)
         if not args.base_only:
-            compare_fingerprints(binaries, original, cert, key, first, echo, shadow_modes, args.fingerprint_carrier)
+            compare_fingerprints(binaries, original, cert, key, first, echo, fingerprint_modes, args.fingerprint_carrier)
 
 
-def compare_fingerprints(binaries, original, cert, key, target, echo, shadow_modes, selected):
+def compare_fingerprints(binaries, original, cert, key, target, echo, modes, selected):
     tls = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
-    for carrier, server_options, client_options in (("TLS", {}, {}), *shadow_modes):
+    for carrier, server_options, client_options in (("TLS", {}, {}), *modes):
         if selected is not None and carrier != selected:
             continue
         cases = [(profile, {}) for profile in (*tls["FINGERPRINTS"], "random")]
+        if carrier.startswith("Restls"):
+            cases = [(profile, {}) for profile in ("chrome", "firefox", "safari", "ios", "", "chrome120")]
         if carrier in ("ShadowTLS2", "ShadowTLS3"):
             cases.append(("chrome", {"alpn": ["http/1.1"]}))
         if carrier == "ShadowTLS3":
@@ -271,7 +275,8 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
     relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     inbound = listener(port) | server_options
-    if "shadow-tls" in inbound:
+    restls = "res-tls" in inbound
+    if "shadow-tls" in inbound or restls:
         del inbound["certificate"], inbound["private-key"]
     relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [inbound]}
     with ExitStack() as flows:
@@ -280,12 +285,19 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), tls["Capture"])
         capture.daemon_threads = True
         capture.upstream = (LOOPBACK, port)
-        capture.fingerprint, capture.hellos, capture.alerts = profile, queue.Queue(), None
+        capture.fingerprint = ({"firefox": "firefox105", "safari": "safari16", "ios": "ios"}
+                               .get(profile, "chrome_psk_shuffle") if restls else profile)
+        capture.hellos, capture.alerts = queue.Queue(), None
         capture.standard_order = inbound.get("shadow-tls", {}).get("version") == 3
         capture_port = flows.enter_context(serving(capture))
+        proxy = node("Browser", capture_port, fingerprint,
+                     **(client_options | {"client-fingerprint": profile, "disable-reuse": True}))
         config = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,Browser"], "log-level": "warning",
-                  "proxies": [node("Browser", capture_port, fingerprint, **client_options,
-                                   **{"client-fingerprint": profile, "disable-reuse": True})]}
+                  "proxies": [proxy]}
+        if restls:
+            # Give TCP and UDP each a fresh Go certificate-ticket cache to compare first handshakes.
+            config["proxies"].append(proxy | {"name": "Datagrams"})
+            config["rules"].insert(0, "NETWORK,udp,Datagrams")
         flows.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
         flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed,

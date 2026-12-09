@@ -18,7 +18,7 @@ use rustls_shaped::client::{
 use rustls_shaped::compress::{
     BROTLI_DECOMPRESSOR, CertDecompressor, DecompressionFailed, ZLIB_DECOMPRESSOR,
 };
-use rustls_shaped::crypto::SupportedKxGroup;
+use rustls_shaped::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls_shaped::pki_types::ServerName;
 use rustls_shaped::{
     CertificateCompressionAlgorithm, CipherSuite, ClientConfig, ClientConnection, Error,
@@ -113,18 +113,35 @@ pub(crate) fn client_config(
     sequence_nonces: bool,
     encoding: HelloEncoding,
 ) -> Result<ClientConfig, TlsClientError> {
-    let name = options.client_fingerprint.as_deref().unwrap_or_default();
-    // Mihomo sets neither ClientSessionCache nor OmitEmptyPsk for TLSMirror.
-    // uTLS rejects these presets before writing an empty PSK extension.
-    if PSK_PRESETS.contains(&name) {
-        return Err(CaError::Tls("empty psk detected".to_owned()).into());
-    }
-    let real_ech = options.ech.is_some();
-    let mut provider = if sequence_nonces {
+    let provider = if sequence_nonces {
         crate::tls12_sequence::shaped_provider()
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
+    configure_client(options, provider, sequence_nonces, encoding)
+}
+
+/// Builds the browser profile selected by the pinned Restls client.
+pub fn restls_client_config(
+    options: &TlsClientOptions,
+    provider: CryptoProvider,
+) -> Result<ClientConfig, TlsClientError> {
+    configure_client(options, Arc::new(provider), false, HelloEncoding::Restls)
+}
+
+fn configure_client(
+    options: &TlsClientOptions,
+    mut provider: Arc<CryptoProvider>,
+    sequence_nonces: bool,
+    encoding: HelloEncoding,
+) -> Result<ClientConfig, TlsClientError> {
+    let name = options.client_fingerprint.as_deref().unwrap_or_default();
+    // Mihomo sets neither ClientSessionCache nor OmitEmptyPsk for TLSMirror.
+    // uTLS rejects these presets before writing an empty PSK extension.
+    if encoding != HelloEncoding::Restls && PSK_PRESETS.contains(&name) {
+        return Err(CaError::Tls("empty psk detected".to_owned()).into());
+    }
+    let real_ech = options.ech.is_some();
     let provider_config = Arc::make_mut(&mut provider);
     provider_config
         .cipher_suites
@@ -145,7 +162,9 @@ pub(crate) fn client_config(
         ))
     };
     let customizer: Arc<dyn ClientHelloCustomizer>;
-    let (tls13, legacy_tls, cert_decompressors) = if name == "randomized" {
+    let (tls13, legacy_tls, cert_decompressors) = if name == "randomized"
+        && encoding != HelloEncoding::Restls
+    {
         if real_ech {
             return Err(unsupported_ech().into());
         }
@@ -166,9 +185,12 @@ pub(crate) fn client_config(
         customizer = randomized;
         (tls13, legacy_tls, &[][..])
     } else {
-        let profile = BrowserProfile::named(name).ok_or_else(|| {
-            CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable"))
-        })?;
+        let profile = if encoding == HelloEncoding::Restls {
+            Some(BrowserProfile::restls(name))
+        } else {
+            BrowserProfile::named(name)
+        }
+        .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
         let wire = profile.wire();
         if real_ech && !wire.extension_order.contains(&ECH) {
             return Err(unsupported_ech().into());
@@ -235,6 +257,7 @@ pub(crate) enum HelloEncoding {
     Preset,
     ShadowTlsV2,
     Standard,
+    Restls,
 }
 
 impl HelloEncoding {
@@ -264,12 +287,21 @@ enum BrowserProfile {
     Edge85,
     Qq11,
     Qihoo36075,
+    Firefox105,
     Firefox120,
     Firefox148,
     Android11,
 }
 
 impl BrowserProfile {
+    fn restls(name: &str) -> Self {
+        match name {
+            "firefox" => Self::Firefox105,
+            "safari" => Self::Safari16,
+            "ios" => Self::Ios14,
+            _ => Self::Chrome106,
+        }
+    }
     fn named(name: &str) -> Option<Self> {
         match name {
             "safari16" => Some(Self::Safari16),
@@ -313,6 +345,7 @@ impl BrowserProfile {
             Self::Edge85 => &EDGE85,
             Self::Qq11 => &QQ11,
             Self::Qihoo36075 => &QIHOO36075,
+            Self::Firefox105 => &FIREFOX105,
             Self::Firefox120 => &FIREFOX120,
             Self::Firefox148 => &FIREFOX148,
             Self::Android11 => &ANDROID11,
@@ -449,6 +482,27 @@ const QIHOO36075: WireProfile = WireProfile {
     hybrid_key_exchange: None,
 };
 
+const FIREFOX105: WireProfile = WireProfile {
+    extension_order: &[
+        0,
+        23,
+        65281,
+        10,
+        11,
+        35,
+        16,
+        5,
+        DELEGATED_CREDENTIALS,
+        51,
+        43,
+        13,
+        45,
+        RECORD_SIZE_LIMIT,
+        PADDING,
+    ],
+    ..FIREFOX120
+};
+
 const FIREFOX120: WireProfile = WireProfile {
     cipher_suites: &[
         0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
@@ -533,8 +587,10 @@ impl ClientHelloCustomizer for Fingerprint {
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.profile.wire();
         let standard = self.encoding == HelloEncoding::Standard;
-        let http1_only =
-            self.encoding != HelloEncoding::Preset && context.alpn_protocols == [b"http/1.1"];
+        let http1_only = matches!(
+            self.encoding,
+            HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard
+        ) && context.alpn_protocols == [b"http/1.1"];
         let mut order = wire.extension_order.to_vec();
         let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
         let mut exact = vec![ClientHelloExactExtension::new(
@@ -580,7 +636,9 @@ impl ClientHelloCustomizer for Fingerprint {
                     }
                 }
             }
-            BrowserProfile::Firefox120 | BrowserProfile::Firefox148 => {
+            BrowserProfile::Firefox105
+            | BrowserProfile::Firefox120
+            | BrowserProfile::Firefox148 => {
                 if matches!(self.profile, BrowserProfile::Firefox148) {
                     forced = forced.with_signed_certificate_timestamp_empty();
                     plan = plan.with_extensions(ClientHelloExtensionPlan::try_from(vec![
@@ -592,7 +650,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 } else {
                     forced = forced.with_session_ticket_request();
                 }
-                if !self.real_ech && !standard {
+                if !self.real_ech && !standard && wire.extension_order.contains(&ECH) {
                     exact.push(ClientHelloExactExtension::new(
                         ECH,
                         grease_ech(1 + 2 * rand::random_range(0..2), 239)?,
@@ -609,6 +667,9 @@ impl ClientHelloCustomizer for Fingerprint {
                             0x4001u16.to_be_bytes().to_vec(),
                         )?,
                     ])?);
+                }
+                if self.profile == BrowserProfile::Firefox105 {
+                    plan = plan.with_padding(ClientHelloPaddingPlan::boringssl(0)?);
                 }
                 // The pinned uTLS keeps only the first classical private key
                 // from the preset. A server selecting the initial P-256 share

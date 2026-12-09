@@ -7,6 +7,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use mahoro_tls::client::{TlsClientOptions, shaped_client_config};
+use mahoro_tls::fingerprint;
 use mahoro_tls::shaped;
 use rand::RngExt;
 use shaped::client::{
@@ -30,6 +31,7 @@ pub struct RestlsClient {
     script: Arc<[Line]>,
     tls12_hint: bool,
     force_tls12: bool,
+    browser_profile: bool,
 }
 
 impl std::fmt::Debug for RestlsClient {
@@ -55,7 +57,13 @@ impl RestlsClient {
             script: server_script(script)?,
             tls12_hint,
             force_tls12,
+            browser_profile: false,
         })
+    }
+
+    pub fn with_browser_profile(mut self) -> Self {
+        self.browser_profile = true;
+        self
     }
 
     pub async fn connect(
@@ -84,12 +92,19 @@ impl RestlsClient {
         } else {
             shaped::DEFAULT_VERSIONS
         };
-        let mut config = shaped_client_config(options, Arc::new(provider), versions)
-            .map_err(io::Error::other)?;
+        let mut config = if self.browser_profile && !self.force_tls12 {
+            fingerprint::restls_client_config(options, provider)
+        } else {
+            shaped_client_config(options, Arc::new(provider), versions)
+        }
+        .map_err(io::Error::other)?;
         // The backend compares resumed TLS 1.2 sessions against the original ID, while
         // Restls must replace that ID with a tag over the ticket and fresh key shares.
         config.resumption = Resumption::disabled();
-        config.client_hello_customizer = Some(Arc::new(signer));
+        config.client_hello_customizer = Some(Arc::new(RestlsHello {
+            profile: config.client_hello_customizer.take(),
+            signer,
+        }));
         let mut tls =
             shaped::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
 
@@ -169,16 +184,27 @@ impl std::fmt::Debug for SignHello {
     }
 }
 
-impl ClientHelloCustomizer for SignHello {
+#[derive(Debug)]
+struct RestlsHello {
+    profile: Option<Arc<dyn ClientHelloCustomizer>>,
+    signer: SignHello,
+}
+
+impl ClientHelloCustomizer for RestlsHello {
     fn build_client_hello_plan(
         &self,
-        _: ClientHelloContext<'_>,
+        context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, shaped::Error> {
-        let plan = match self {
-            Self::Tls12(id) => {
-                ClientHelloPlan::new().with_session_id(ClientHelloSessionId::try_from(id.to_vec())?)
+        let plan = match &self.profile {
+            Some(profile) => profile.build_client_hello_plan(context)?,
+            None => None,
+        }
+        .unwrap_or_else(ClientHelloPlan::new);
+        let plan = match &self.signer {
+            SignHello::Tls12(id) => {
+                plan.with_session_id(ClientHelloSessionId::try_from(id.to_vec())?)
             }
-            Self::Tls13(_) => ClientHelloPlan::new().with_finalizer(Arc::new(self.clone())),
+            SignHello::Tls13(_) => plan.with_finalizer(Arc::new(self.signer.clone())),
         };
         Ok(Some(plan))
     }

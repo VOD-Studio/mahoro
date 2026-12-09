@@ -2114,7 +2114,7 @@ impl VmessAdapter {
         };
         let (layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields, false)? {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
-        } else if let Some(restls) = parse_restls(fields)? {
+        } else if let Some(restls) = parse_restls(fields, false)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
         } else if let Some(jls) = parse_vmess_jls(fields, host, &self.network)? {
             (TlsLayer::Jls(jls), "JLS", "jls-opts")
@@ -2476,7 +2476,10 @@ fn reject_conflicting_tls_options(
     Ok(())
 }
 
-fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, String> {
+fn parse_restls(
+    fields: &StructureDecoder<'_>,
+    browser_profile: bool,
+) -> Result<Option<RestlsClient>, String> {
     let options = match fields.get("restls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
@@ -2496,7 +2499,9 @@ fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, S
     if password.is_empty() && hint.is_empty() && script.is_empty() {
         return Ok(None);
     }
-    validate_restls_fingerprint(fields)?;
+    if !browser_profile {
+        validate_restls_fingerprint(fields)?;
+    }
     reject_conflicting_tls_options(
         fields,
         "restls-opts",
@@ -2505,7 +2510,12 @@ fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, S
             ("reality-opts", &["public-key"]),
         ],
     )?;
-    RestlsClient::new(&password, &script, &hint, false).map(Some)
+    let client = RestlsClient::new(&password, &script, &hint, false)?;
+    Ok(Some(if browser_profile {
+        client.with_browser_profile()
+    } else {
+        client
+    }))
 }
 
 fn parse_restls_plugin(
@@ -3338,7 +3348,7 @@ fn parse_base_proxy(
                     text("private-key")?,
                     "ShadowTLS",
                 )?;
-            } else if let Some(restls) = parse_restls(&fields)? {
+            } else if let Some(restls) = parse_restls(&fields, false)? {
                 adapter.tls_layer = TlsLayer::Restls(restls);
                 adapter.tls.server_name = fields
                     .get_string_opt("sni")
