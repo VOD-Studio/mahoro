@@ -71,6 +71,7 @@
 - mKCP 数据报编解码通过 **17/17** Go 线格式对照，覆盖数据、ACK、控制段、组合段、截断、五种可选前缀、无种子的 FNV-1a 校验及带种子的 AES-GCM。Rust 逐字节匹配参考数据报，并拒绝错误种子和篡改后的数据报。[Go 向量生成器](app-cases/fixtures/mkcp-wire-probe.go) · [参考向量](app-cases/fixtures/mkcp-wire-vectors.txt)
 - mKCP 可靠流和 UDP 监听通过 **14/14** Go 双向互通，每个方向同时发送和接收 128 KiB。对照包含所有前缀、带种子的 AES-GCM 和丢包乱序。原生测试验证了有限读写缓冲、并发会话、监听关闭和 EOF 前交付剩余数据。Rust 拒绝超出 UDP 数据报上限的 MTU 与超过 1 秒的 TTI。[Go 互通对端](app-cases/fixtures/mkcp-stream-probe.go)
 - VMess 出站通过 `network: mkcp` 或 `network: kcp` 使用 `mkcp-opts`，命名入站通过 `mkcp-config` 启用 UDP 监听。参考 mihomo、独立 Mahoro 和 Front Door 的默认与 Linux `controller-ech` 构建各通过 **136/136** 项实机对照，覆盖明文、TLS 和 ECH、AEAD 和旧版 `alterId`、TCP 和三种 UDP 模式、独立 SOCKS5 `dialer-proxy`、拒绝未知 UUID 以及同端口改凭据后关闭旧会话。Front Door 回退日志为空。[VMess mKCP 实机对照](app-cases/vmess-inbound-parity.py)
+- Mekya 客户端传输已接通 mKCP。分包使用两字节大端长度，单个会话使用稳定的 `X-Session-ID`，按轮询间隔和首包后的写入延迟聚合请求，并按配置上限拆分请求。Rust 客户端与参考 Go 服务端在 HTTP/1.1 和 h2c 上均通过 128 KiB 双向同时传输，共 **2/2**。单个数据报无法装入请求时，Rust 结束该会话。VMess 配置、ALPN 选路与命名入站仍待接入。[Go 互通对端](app-cases/fixtures/mekya-client-probe.go)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -366,6 +367,8 @@ python3 rust/app-cases/trojan-restls-parity.py --protocol vmess --front-door rus
 python3 rust/app-cases/vmess-shadowtls-parity.py --front-door rust/app/target/debug/mihomo
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mkcp-go-peer ../../rust/app-cases/fixtures/mkcp-stream-probe.go)
 MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchanges_with_the_pinned_go_transport -- --ignored --nocapture
+(cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mekya-go-peer ../../rust/app-cases/fixtures/mekya-client-probe.go)
+MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_mekya_client_exchanges_with_the_pinned_go_listener -- --ignored --nocapture
 python3 rust/app-cases/vmess-inbound-parity.py --mkcp --legacy --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo

@@ -4,6 +4,7 @@ pub mod grpc;
 pub mod h2stream;
 pub mod http1stream;
 mod http_path;
+pub mod mekya;
 pub mod mkcp;
 pub mod packet_stream;
 pub mod packetaddr;

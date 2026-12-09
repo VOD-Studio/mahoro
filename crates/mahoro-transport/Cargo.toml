@@ -33,6 +33,8 @@ h2 = "0.4"
 hex = "0.4"
 hmac = "0.13"
 http = "1"
+http-body = "1"
+http-body-util = "0.1"
 httparse = "1"
 httpdate = "1"
 idna = "1"
@@ -51,4 +53,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 tokio-util = { version = "0.7", features = ["compat"] }
 uuid = { version = "1.29", features = ["v4"] }
 yamux = "0.14.1"
+
+[dev-dependencies]
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 
