@@ -19,7 +19,7 @@ const WATERMARK_KEY: &[u8] =
 const WATERMARK_NONCE: &[u8] =
     b"v2ray-xv64FXUU-GxMn8UYz-bTy6UDeE:tlsmirror-sequence-watermark-noncemask";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     ClientToServer,
     ServerToClient,

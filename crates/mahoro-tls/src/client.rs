@@ -113,7 +113,24 @@ impl TlsClient {
 
     /// Builds a connector restricted to TLS 1.2.
     pub fn new_tls12(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
-        let config = Self::rustls_config_for_version(opts, opts.certificate_name.as_deref(), true)?;
+        let config = Self::rustls_config_for_version(
+            opts,
+            opts.certificate_name.as_deref(),
+            true,
+            default_crypto_provider(),
+        )?;
+        Ok(Self::from_rustls_config(config, opts.server_name.clone()))
+    }
+
+    /// Builds a connector with sequence-based explicit nonces for the TLS 1.2
+    /// AES-GCM suites used by TLSMirror.
+    pub fn new_with_tls12_sequence_nonces(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
+        let config = Self::rustls_config_for_version(
+            opts,
+            opts.certificate_name.as_deref(),
+            false,
+            crate::tls12_sequence::provider(),
+        )?;
         Ok(Self::from_rustls_config(config, opts.server_name.clone()))
     }
 
@@ -130,15 +147,15 @@ impl TlsClient {
         opts: &TlsClientOptions,
         certificate_name: Option<&str>,
     ) -> Result<ClientConfig, TlsClientError> {
-        Self::rustls_config_for_version(opts, certificate_name, false)
+        Self::rustls_config_for_version(opts, certificate_name, false, default_crypto_provider())
     }
 
     fn rustls_config_for_version(
         opts: &TlsClientOptions,
         certificate_name: Option<&str>,
         tls12_only: bool,
+        provider: Arc<CryptoProvider>,
     ) -> Result<ClientConfig, TlsClientError> {
-        let provider = default_crypto_provider();
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
         let builder = match &opts.ech {
             Some(_) if tls12_only => {

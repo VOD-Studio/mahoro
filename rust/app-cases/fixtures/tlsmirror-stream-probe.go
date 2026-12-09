@@ -1,0 +1,183 @@
+// Loopback peer for the Rust TLSMirror stream interoperability test.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"time"
+
+	"github.com/metacubex/mihomo/transport/tlsmirror"
+	"github.com/metacubex/tls"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: probe cover PROFILE | (client|server) PROFILE ADDRESS")
+	}
+	mode, profile := args[0], args[1]
+	if mode == "cover" {
+		return serveCover(profile)
+	}
+	if len(args) != 3 {
+		return fmt.Errorf("missing peer address")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i)
+	}
+	config := tlsmirror.Config{PrimaryKey: base64.StdEncoding.EncodeToString(key[:])}
+	if profile != "basic" {
+		config.TransportLayerPadding.Enabled = true
+		config.SequenceWatermarkingEnabled = true
+		config.DeferInstanceDerivedWrite.BaseNanoseconds = uint64(25 * time.Millisecond)
+	}
+	if profile == "tls12" {
+		config.ExplicitNonceCipherSuites = tlsmirror.RecommendedExplicitNonceCipherSuites
+	}
+	dialer := net.Dialer{}
+	var conn net.Conn
+	var err error
+	switch mode {
+	case "server":
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		fmt.Println(listener.Addr())
+		carrier, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		defer carrier.Close()
+		forward, err := dialer.DialContext(ctx, "tcp", args[2])
+		if err != nil {
+			return err
+		}
+		defer forward.Close()
+		conn, err = tlsmirror.ServeConnReady(ctx, carrier, forward, config)
+		if err != nil {
+			return err
+		}
+	case "client":
+		carrier, err := dialer.DialContext(ctx, "tcp", args[2])
+		if err != nil {
+			return err
+		}
+		defer carrier.Close()
+		conn, err = tlsmirror.Dial(ctx, carrier, tlsmirror.ClientConfig{
+			Config: config, ServerName: "localhost", SkipCertVerify: true,
+		})
+		if err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown mode %q", mode)
+	}
+	defer conn.Close()
+	local, remote := byte('S'), byte('C')
+	if mode == "client" {
+		local, remote = remote, local
+	}
+	if err = conn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
+		return err
+	}
+	written := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(conn, bytes.NewReader(traffic(local)))
+		written <- err
+	}()
+	expected := traffic(remote)
+	actual := make([]byte, len(expected))
+	if _, err = io.ReadFull(conn, actual); err != nil {
+		return err
+	}
+	if !bytes.Equal(actual, expected) {
+		return fmt.Errorf("unexpected traffic from %c", remote)
+	}
+	if err = <-written; err != nil {
+		return err
+	}
+	fmt.Println("passed")
+	_, err = io.Copy(io.Discard, os.Stdin)
+	return err
+}
+
+func traffic(role byte) []byte {
+	body := make([]byte, 128*1024)
+	for i := range body {
+		body[i] = role + byte(i^(i>>8)^(i>>16))
+	}
+	return body
+}
+
+func serveCover(profile string) error {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if err != nil {
+		return err
+	}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: key}},
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+	}
+	if profile == "tls12" {
+		config.MinVersion = tls.VersionTLS12
+		config.MaxVersion = tls.VersionTLS12
+		config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+	}
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", config)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	fmt.Println(listener.Addr())
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	fmt.Println(base64.StdEncoding.EncodeToString(certPEM))
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	_, err = io.Copy(io.Discard, os.Stdin)
+	return err
+}

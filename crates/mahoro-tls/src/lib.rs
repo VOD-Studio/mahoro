@@ -4,6 +4,7 @@
 pub mod ca;
 pub mod client;
 mod client_hello;
+mod tls12_sequence;
 pub use rustls_shaped as shaped;
 pub mod ech;
 mod ech_hpke;
