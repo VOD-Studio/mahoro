@@ -91,6 +91,11 @@ impl LegacyCipher {
         Some(Self { kind, key })
     }
 
+    pub(super) fn with_key(method: &str, key: Vec<u8>) -> Option<Self> {
+        let kind = Kind::parse(method)?;
+        Some(Self { kind, key })
+    }
+
     pub fn wrap<IO>(&self, io: IO) -> LegacyStream<IO> {
         LegacyStream::new(io, self.clone())
     }

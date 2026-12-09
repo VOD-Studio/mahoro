@@ -35,6 +35,7 @@ use mahoro_transport::restls::RestlsClient;
 use mahoro_transport::shadow_tls::{
     V1ClientStream, V2ClientHandshake, V3ClientHandshake, finalize_client_hello,
 };
+use mahoro_transport::shadowsocks::embedded::EmbeddedCipher;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::simple_obfs::{self, SimpleObfsMode};
@@ -1519,21 +1520,26 @@ impl ShadowsocksAdapter {
                 format!("{server}:{port}")
             }
         };
-        let cipher = if matches!(method.as_str(), "none" | "dummy") {
-            ShadowsocksCipher::Plain
-        } else if let Some(cipher) = LegacyCipher::parse(&method, password.as_ref()) {
-            ShadowsocksCipher::Stream(cipher)
-        } else if method.eq_ignore_ascii_case("dummy")
-            || SsCipherKind::parse_embedded_aead(&method).is_some()
-        {
-            return Err(format!(
-                "{method} is not none or a supported stream cipher in ssr"
-            ));
+        let embedded_name = if method == "none" {
+            "dummy"
         } else {
-            return Err(format!(
-                "ssr {} cipher: {method} initialize error: cipher not supported",
-                address()
-            ));
+            method.as_str()
+        };
+        let embedded =
+            EmbeddedCipher::pick(embedded_name, &[], password.as_ref()).map_err(|error| {
+                format!(
+                    "ssr {} cipher: {method} initialize error: {error}",
+                    address()
+                )
+            })?;
+        let cipher = match embedded {
+            EmbeddedCipher::Plain if embedded_name == "dummy" => ShadowsocksCipher::Plain,
+            EmbeddedCipher::Legacy(cipher) => ShadowsocksCipher::Stream(cipher),
+            _ => {
+                return Err(format!(
+                    "{method} is not none or a supported stream cipher in ssr"
+                ));
+            }
         };
         let legacy = match &cipher {
             ShadowsocksCipher::Stream(cipher) => Some(cipher),

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::InboundType;
 use mahoro_core::config::NamedShadowsocks;
 use mahoro_core::tunnel::Tunnel;
+use mahoro_transport::shadowsocks::embedded::EmbeddedCipher;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{
     Ss2022TcpServer, Ss2022UdpServer, SsCipherKind, SsStream, decrypt_udp_packet,
@@ -83,36 +84,33 @@ impl ShadowsocksService {
                 }
             }
             Protocol::Aead { cipher, keys }
-        } else if let Some(cipher) = options.embedded_aead {
-            if !options.users.is_empty() {
-                return Err(format!(
-                    "shadowsocks: users is not supported for method: {}",
-                    options.method
-                ));
-            }
-            let key = Arc::from(evp_bytes_to_key_md5(&options.password, cipher.key_len()));
-            Protocol::EmbeddedAead { cipher, key }
-        } else if let Some(cipher) = LegacyCipher::parse(&options.method, &options.password) {
-            if !options.users.is_empty() {
-                return Err(format!(
-                    "shadowsocks: users is not supported for method: {}",
-                    options.method
-                ));
-            }
-            Protocol::Stream(Arc::new(cipher))
-        } else if options.method != "none" && !options.method.eq_ignore_ascii_case("dummy") {
-            return Err(format!(
-                "shadowsocks: unsupported method: {}",
-                options.method
-            ));
-        } else if !options.users.is_empty() {
-            return Err(format!(
-                "shadowsocks: users is not supported for method: {}",
-                options.method
-            ));
         } else {
-            Protocol::Plain {
-                embedded: options.method.eq_ignore_ascii_case("dummy"),
+            let embedded = if let Some(cipher) = options.embedded_aead {
+                EmbeddedCipher::Aead(
+                    cipher,
+                    evp_bytes_to_key_md5(&options.password, cipher.key_len()),
+                )
+            } else if options.method == "none" {
+                EmbeddedCipher::Plain
+            } else {
+                EmbeddedCipher::pick(&options.method, &[], &options.password)
+                    .map_err(|_| format!("shadowsocks: unsupported method: {}", options.method))?
+            };
+            if !options.users.is_empty() {
+                return Err(format!(
+                    "shadowsocks: users is not supported for method: {}",
+                    options.method
+                ));
+            }
+            match embedded {
+                EmbeddedCipher::Plain => Protocol::Plain {
+                    embedded: options.method != "none",
+                },
+                EmbeddedCipher::Legacy(cipher) => Protocol::Stream(Arc::new(cipher)),
+                EmbeddedCipher::Aead(cipher, key) => Protocol::EmbeddedAead {
+                    cipher,
+                    key: key.into(),
+                },
             }
         };
         Ok(Self {

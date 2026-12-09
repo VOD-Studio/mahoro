@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **72 / 187**。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **73 / 187**。Shadowsocks 内嵌核心已完成，覆盖加密方法注册表和密钥派生。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -229,6 +229,7 @@
 
 ## Shadowsocks
 
+- 内嵌核心的 `ListCipher` 与 `Kdf` 通过 rust-anything 门禁，**61/61** 条固定版 Go 记录逐字节匹配，零长度 KDF 在桥接端保留 Go 的 nil 输出。原生 `PickCipher` 对照通过 **224/224** 组，覆盖 20 个常规方法、`DUMMY`、别名与大小写、二进制密码、显式密钥和长度错误。SSR、Trojan-SS、内嵌 AEAD 与顶层 `ss-config` 的 TCP 和 UDP 实机回归通过。cgo 微基准的耗时几何平均为直接 Go 调用的 3.9 倍，守护进程通过 Cargo 直接调用 Rust。[差分 crate](units/ss-core-rs/README.md) · [选择向量](app-cases/fixtures/shadowsocks-core-vectors.txt) · [固定版 Go 核心](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/shadowsocks/core/cipher.go)
 - ShadowsocksR 公共工具的 MD5、SHA-1 和完整 HMAC 输出通过 rust-anything 门禁，固定版 Go 录制的 **241/241** 条有效用例逐字节一致。XorShift128Plus 验证 **72/72** 组 Go 种子向量，每组比较八个输出。随机填充验证 **5/5** 组追加长度与前缀保留。生产路径直接调用 Rust。含跨语言开销的 cgo 微基准耗时几何平均为直接调用 Go 的 3.0 倍。[差分 crate](units/ssr-tools-rs/README.md) · [Go 参考向量](app-cases/fixtures/ssr-tools-vectors.txt)
 - ShadowsocksR 出站支持 `tls1.2_ticket_auth` 和 `tls1.2_ticket_fastauth`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **12/12** 组实机对照，覆盖两种名称、ClientHello 和 Finished 的 HMAC、连接间 client ID 复用、SNI 列表和数字结尾时的空 SNI、ticket 长度、应用记录分片、Auth Chain 的 5 字节混淆开销、大流量、半关闭及 UDP。握手继续沿用固定版要求的单次首读认证。Front Door 回退日志为空。[实机对照](app-cases/ssr-auth-parity.py) · [固定版 TLS ticket](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/obfs/tls1.2_ticket_auth.go)
 - ShadowsocksR 出站支持 `random_head`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **5/5** 组实机对照，覆盖首部 CRC32 校验、服务端回包前暂存目标和加密数据、回包后的大数据传输、TCP 半关闭及 UDP。Rust 在暂存量达到 64 KiB 时等待回包再继续写入，独立测试覆盖写端取消后读端仍能被唤醒。Front Door 回退日志为空。[实机对照](app-cases/ssr-auth-parity.py) · [固定版 Random Head](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/ssr/obfs/random_head.go)

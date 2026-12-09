@@ -2,7 +2,7 @@ use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_transport::shadowsocks::SsCipherKind;
-use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
+use mahoro_transport::shadowsocks::embedded::EmbeddedCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
@@ -225,8 +225,7 @@ impl NamedShadowsocks {
         self.cipher.is_some()
             || self.embedded_aead.is_some()
             || self.method == "none"
-            || self.method.eq_ignore_ascii_case("dummy")
-            || LegacyCipher::supports(&self.method)
+            || EmbeddedCipher::supports(&self.method)
     }
 }
 

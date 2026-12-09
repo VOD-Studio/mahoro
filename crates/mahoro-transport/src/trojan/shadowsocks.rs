@@ -7,29 +7,24 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::shadowsocks::shadowstream::{LegacyCipher, LegacyStream};
-use crate::shadowsocks::{SsCipherKind, SsStream};
+use crate::shadowsocks::SsStream;
+use crate::shadowsocks::embedded::EmbeddedCipher;
+use crate::shadowsocks::shadowstream::LegacyStream;
 
-pub struct TrojanCipher(Cipher);
+pub struct TrojanCipher(EmbeddedCipher);
 
 pub enum TrojanEncryption {
     Aead,
     Legacy,
 }
 
-enum Cipher {
-    Plain,
-    Aead(SsCipherKind, Vec<u8>),
-    Legacy(LegacyCipher),
-}
-
 impl fmt::Debug for TrojanCipher {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = output.debug_tuple("TrojanCipher");
         match &self.0 {
-            Cipher::Plain => debug.field(&"DUMMY"),
-            Cipher::Aead(kind, _) => debug.field(kind),
-            Cipher::Legacy(cipher) => debug.field(cipher),
+            EmbeddedCipher::Plain => debug.field(&"DUMMY"),
+            EmbeddedCipher::Aead(kind, _) => debug.field(kind),
+            EmbeddedCipher::Legacy(cipher) => debug.field(cipher),
         }
         .finish()
     }
@@ -38,9 +33,9 @@ impl fmt::Debug for TrojanCipher {
 impl TrojanCipher {
     pub fn encryption(&self) -> Option<TrojanEncryption> {
         match self.0 {
-            Cipher::Plain => None,
-            Cipher::Aead(..) => Some(TrojanEncryption::Aead),
-            Cipher::Legacy(_) => Some(TrojanEncryption::Legacy),
+            EmbeddedCipher::Plain => None,
+            EmbeddedCipher::Aead(..) => Some(TrojanEncryption::Aead),
+            EmbeddedCipher::Legacy(_) => Some(TrojanEncryption::Legacy),
         }
     }
 
@@ -53,28 +48,18 @@ impl TrojanCipher {
         } else {
             method
         };
-        if method.eq_ignore_ascii_case("dummy") {
-            return Ok(Self(Cipher::Plain));
-        }
-        if let Some(cipher) = SsCipherKind::parse_embedded_aead(method) {
-            let key = cipher
-                .derive_master_key(password)
-                .map_err(|error| error.to_string())?;
-            return Ok(Self(Cipher::Aead(cipher, key)));
-        }
-        if let Some(cipher) = LegacyCipher::parse(method, password) {
-            return Ok(Self(Cipher::Legacy(cipher)));
-        }
-        Err("cipher not supported".to_owned())
+        EmbeddedCipher::pick(method, &[], password.as_bytes())
+            .map(Self)
+            .map_err(|error| error.to_string())
     }
 
     pub fn wrap<IO>(&self, io: IO) -> TrojanStream<IO> {
         TrojanStream(match &self.0 {
-            Cipher::Plain => Stream::Plain(io),
-            Cipher::Aead(cipher, key) => {
+            EmbeddedCipher::Plain => Stream::Plain(io),
+            EmbeddedCipher::Aead(cipher, key) => {
                 Stream::Aead(Box::new(SsStream::embedded(io, *cipher, key.clone())))
             }
-            Cipher::Legacy(cipher) => Stream::Legacy(Box::new(cipher.wrap(io))),
+            EmbeddedCipher::Legacy(cipher) => Stream::Legacy(Box::new(cipher.wrap(io))),
         })
     }
 }

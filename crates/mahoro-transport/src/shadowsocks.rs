@@ -23,7 +23,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::socks5::SocksAddr;
 
+pub mod embedded;
 pub mod shadowstream;
+pub use mahoro_crypto::shadowsocks::evp_bytes_to_key_md5;
 mod ss2022_tcp;
 mod ss2022_udp;
 pub use ss2022_tcp::Ss2022TcpServer;
@@ -89,9 +91,14 @@ impl SsCipherKind {
     /// Selects a classic AEAD cipher from mihomo's embedded registry.
     #[must_use]
     pub fn parse_embedded_aead(name: &str) -> Option<Self> {
-        if name != name.trim() {
+        let spec = mahoro_crypto::shadowsocks::cipher_by_name(name)?;
+        if spec.family != mahoro_crypto::shadowsocks::Family::Aead {
             return None;
         }
+        Self::from_embedded_name(spec.name)
+    }
+
+    fn from_embedded_name(name: &str) -> Option<Self> {
         match Self::parse(name).ok()? {
             // The embedded implementation maps this alias to XChaCha20.
             Self::Xchacha8IetfPoly1305 => Some(Self::Xchacha20IetfPoly1305),
@@ -942,24 +949,6 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
         }
         Pin::new(&mut this.io).poll_shutdown(cx)
     }
-}
-
-/// OpenSSL `EVP_BytesToKey` with MD5 (Shadowsocks legacy AEAD master key derivation).
-pub fn evp_bytes_to_key_md5(password: &[u8], key_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(key_len + 16);
-    let mut prev: Option<[u8; 16]> = None;
-    while out.len() < key_len {
-        let mut input = Vec::with_capacity(16 + password.len());
-        if let Some(p) = prev {
-            input.extend_from_slice(&p);
-        }
-        input.extend_from_slice(password);
-        let digest = md5_rfc1321(&input);
-        out.extend_from_slice(&digest);
-        prev = Some(digest);
-    }
-    out.truncate(key_len);
-    out
 }
 
 /// RFC 5869 HKDF-SHA1 for Shadowsocks AEAD `ss-subkey` derivation (pure-Rust).

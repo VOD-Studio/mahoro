@@ -1,0 +1,61 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../../../reference/mihomo",
+  "unit": "transport/shadowsocks/core/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "ss-core-rs",
+  "exports": [
+    {
+      "name": "ListCipher",
+      "file": "transport/shadowsocks/core/cipher.go",
+      "line": 79,
+      "params": [],
+      "returns": "string[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]string)",
+      "prototype": "func ListCipher() []string"
+    },
+    {
+      "name": "Kdf",
+      "file": "transport/shadowsocks/core/cipher.go",
+      "line": 175,
+      "params": [
+        {
+          "name": "password",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "keyLen",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]byte)",
+      "prototype": "func Kdf(password string, keyLen int) []byte"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "PickCipher",
+      "file": "transport/shadowsocks/core/cipher.go",
+      "line": 92,
+      "reason": "uses the type `Cipher`, which is not a struct of plain fields declared in this file"
+    }
+  ],
+  "end_state": "scaffold"
+}
