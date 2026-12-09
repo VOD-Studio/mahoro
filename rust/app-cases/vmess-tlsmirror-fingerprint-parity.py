@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the Safari 16 ClientHello on live TLSMirror carriers."""
+"""Compare browser ClientHello profiles on live TLSMirror carriers."""
 
 import argparse
 from contextlib import ExitStack
@@ -52,13 +52,25 @@ def extensions(wire):
                 groups.append((grease(group), size, data[4:size + 4].hex() if grease(group) == 0x0A0A else ""))
                 data = data[size + 4:]
             data = tuple(groups)
+        elif kind == 0xFE0D:
+            assert data[:5] == bytes.fromhex("0000010001"), data.hex()
+            key_size = int.from_bytes(data[6:8])
+            assert key_size == 32 and any(data[8:8 + key_size]), data.hex()
+            payload = data[8 + key_size:]
+            payload_size = int.from_bytes(payload[:2])
+            assert payload_size in (144, 176, 208, 240), data.hex()
+            assert len(payload) == payload_size + 2 and any(payload[2:]), data.hex()
+            data = (data[:5].hex(), key_size)
+        elif kind == 21:
+            assert data and not any(data), data.hex()
+            data = len(data)
         else:
             data = data.hex()
         entries.append((grease(kind), data))
     return tuple(entries)
 
 
-def client_hello(header, message):
+def client_hello(header, message, fingerprint):
     assert header[0] == 22 and message[0] == 1
     assert int.from_bytes(message[1:4]) == len(message) - 4
     offset = 39 + message[38]
@@ -69,8 +81,20 @@ def client_hello(header, message):
     compression = message[offset + 1:offset + 1 + size]
     offset += 1 + size
     assert int.from_bytes(message[offset:offset + 2]) == len(message) - offset - 2
+    entries = extensions(message[offset + 2:])
+    order = tuple(kind for kind, _ in entries)
+    if fingerprint == "chrome120":
+        assert entries[0] == (0x0A0A, ""), entries
+        padding = entries[-1][1] if entries[-1][0] == 21 else 0
+        tail = -2 if padding else -1
+        assert entries[tail] == (0x0A0A, "00"), entries
+        unpadded = len(message) - padding - 4 if padding else len(message)
+        expected_padding = max(1, 512 - unpadded - 4) if 255 < unpadded < 512 else 0
+        assert padding == expected_padding, (len(message), padding, expected_padding)
+        entries = tuple(sorted(entries[1:tail]))
+        order = tuple(kind for kind in order if kind not in (0x0A0A, 21))
     return (header[1:3].hex(), message[4:6].hex(), message[38], cipher_suites,
-            compression.hex(), extensions(message[offset + 2:]))
+            compression.hex(), entries), order
 
 
 class Capture(socketserver.BaseRequestHandler):
@@ -79,7 +103,7 @@ class Capture(socketserver.BaseRequestHandler):
         self.request.settimeout(5)
         header = reader(self.request, 5)
         hello = reader(self.request, int.from_bytes(header[3:]))
-        self.server.hellos.put(client_hello(header, hello))
+        self.server.hellos.put(client_hello(header, hello, self.server.fingerprint))
         with socket.create_connection(self.server.upstream, timeout=5) as cover:
             cover.sendall(header + hello)
             # Propagate half-closes and keep the other direction available for replies.
@@ -96,25 +120,26 @@ class Capture(socketserver.BaseRequestHandler):
                         routes.pop(source).shutdown(socket.SHUT_WR)
 
 
-def exercise(client, server, peer, tcp, target, profile):
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-safari16-") as home, ExitStack() as stack:
+def exercise(client, server, peer, tcp, target, profile, fingerprint):
+    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-fingerprint-") as home, ExitStack() as stack:
         address, pin = fixture["cover"](stack, peer, profile)
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
         capture.daemon_threads = True
         host, port = address.rsplit(":", 1)
         capture.upstream = host, int(port)
         capture.hellos = queue.Queue()
+        capture.fingerprint = fingerprint
         capture_port = stack.enter_context(serving(capture))
         ctl, mixed, remote_ctl, remote_mixed, port = free_ports(5)
         options = {"primary-key": fixture["KEY"], "transport-layer-padding": {"enabled": True},
                    "sequence-watermarking-enabled": True}
         if profile == "tls12":
             options["explicit-nonce-ciphersuites"] = [49195]
-        node = fixture["node"]("Safari", port) | {
-            "client-fingerprint": "safari16", "tlsmirror-opts": options, "fingerprint": pin,
+        node = fixture["node"]("Mirror", port) | {
+            "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
-        listener = {"type": "vmess", "name": "Safari", "listen": LOOPBACK, "port": port,
+        listener = {"type": "vmess", "name": "Mirror", "listen": LOOPBACK, "port": port,
                     "users": [{"username": "inside", "uuid": UUID}],
                     "tlsmirror-config": options | {"dest": f"{LOOPBACK}:{capture_port}", "proxy": "DIRECT"}}
         fallback = Path(home, "fallback.log")
@@ -122,18 +147,23 @@ def exercise(client, server, peer, tcp, target, profile):
         stack.enter_context(daemon(server, config(remote_mixed, listeners=[listener],
                                                   rules=["IN-USER,inside,DIRECT", "MATCH,REJECT"]),
                                    remote_ctl, remote_mixed, env=env))
-        stack.enter_context(daemon(client, config(mixed, proxies=[node], rules=["MATCH,Safari"]),
+        stack.enter_context(daemon(client, config(mixed, proxies=[node], rules=["MATCH,Mirror"]),
                                    ctl, mixed, env=env))
-        with mux["grpc"]["tunnel"](mixed, tcp, b"TLSMirror with Safari 16") as conn, ExitStack() as association:
-            tcp_hello = capture.hellos.get(timeout=5)
+        with mux["grpc"]["tunnel"](mixed, tcp, b"TLSMirror TCP") as conn, ExitStack() as association:
+            tcp_hello, tcp_order = capture.hellos.get(timeout=5)
             payload = bytes(range(256)) * 512
             conn.sendall(payload)
             assert mux["read"](conn, len(payload)) == payload
-            inspect(remote_ctl, "tcp", "Safari", "inside", tcp)
+            inspect(remote_ctl, "tcp", "Mirror", "inside", tcp)
             sock = udp["start_client"](association, seconds=5)
-            udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"Safari 16 UDP")
-            inspect(remote_ctl, "udp", "Safari", "inside", target)
-            assert capture.hellos.get(timeout=5) == tcp_hello
+            udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"TLSMirror UDP")
+            inspect(remote_ctl, "udp", "Mirror", "inside", target)
+            udp_hello, udp_order = capture.hellos.get(timeout=5)
+            assert tcp_hello == udp_hello, (tcp_hello, udp_hello)
+            if fingerprint == "chrome120":
+                # With 16 independently shuffled extensions, repeating an entire
+                # order is vanishingly unlikely across two fresh TLS connections.
+                assert tcp_order != udp_order, tcp_order
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         return tcp_hello
 
@@ -143,24 +173,26 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--client-fingerprint", choices=("safari16", "chrome120"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    with tempfile.TemporaryDirectory(prefix="mahoro-safari16-peer-") as home, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
         peer = str(Path(home, "peer"))
         subprocess.run(["go", "build", "-mod=readonly", "-o", peer,
                         str(CASES / "fixtures/tlsmirror-stream-probe.go")],
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for profile in ("tls12", "ca"):
-            expected = exercise(original, original, peer, tcp, target, profile)
-            print(f"{original}: Safari 16 TCP and UDP passed ({profile})", flush=True)
-            for binary in (args.build, args.front_door):
-                if binary:
-                    client = str(Path(binary).resolve())
-                    actual = exercise(client, original, peer, tcp, target, profile)
-                    assert actual == expected, (profile, actual, expected)
-                    print(f"{client}: Safari 16 ClientHello, TCP and UDP passed ({profile})", flush=True)
+        for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else ("safari16", "chrome120"):
+            for profile in ("tls12", "ca"):
+                expected = exercise(original, original, peer, tcp, target, profile, fingerprint)
+                print(f"{original}: {fingerprint} TCP and UDP passed ({profile})", flush=True)
+                for binary in (args.build, args.front_door):
+                    if binary:
+                        client = str(Path(binary).resolve())
+                        actual = exercise(client, original, peer, tcp, target, profile, fingerprint)
+                        assert actual == expected, (fingerprint, profile, actual, expected)
+                        print(f"{client}: {fingerprint} ClientHello, TCP and UDP passed ({profile})", flush=True)
 
 
 if __name__ == "__main__":

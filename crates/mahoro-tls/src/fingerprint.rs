@@ -2,16 +2,22 @@
 
 use std::sync::Arc;
 
+use hpke::Serializable;
+use hpke::kem::{Kem, X25519HkdfSha256};
 use rustls_shaped::client::{
     ClientHelloAdvertisedCipherSuites, ClientHelloAdvertisedSupportedGroups,
     ClientHelloAdvertisedSupportedVersions, ClientHelloAlpnProtocols, ClientHelloContext,
     ClientHelloCustomizer, ClientHelloExactExtension, ClientHelloExactExtensions,
     ClientHelloExtensionOrder, ClientHelloForcedExtensions, ClientHelloGreaseExtension,
     ClientHelloGreasePlan, ClientHelloKeySharePlan, ClientHelloPaddingPlan, ClientHelloPlan,
-    ClientHelloRawKeyShare, ClientHelloRawKeyShares, Resumption,
+    ClientHelloRawExtension, ClientHelloRawExtensions, ClientHelloRawKeyShare,
+    ClientHelloRawKeyShares, Resumption,
 };
 use rustls_shaped::pki_types::ServerName;
-use rustls_shaped::{CipherSuite, ClientConnection, Error, NamedGroup, ProtocolVersion};
+use rustls_shaped::{
+    CertificateCompressionAlgorithm, CipherSuite, ClientConnection, Error, NamedGroup,
+    ProtocolVersion,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::ca::CaError;
@@ -21,7 +27,7 @@ pub use crate::shaped_stream::ShapedStream;
 
 #[must_use]
 pub fn supported(name: &str) -> bool {
-    name == "safari16"
+    BrowserProfile::named(name).is_some()
 }
 
 /// Connects with the browser preset chosen in `TlsClientOptions::client_fingerprint`.
@@ -34,16 +40,13 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let profile = options.client_fingerprint.as_deref().unwrap_or_default();
-    if !supported(profile) {
-        return Err(
-            CaError::Tls(format!("TLS client fingerprint {profile:?} is unavailable")).into(),
-        );
-    }
+    let name = options.client_fingerprint.as_deref().unwrap_or_default();
+    let profile = BrowserProfile::named(name)
+        .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
     if options.ech.is_some() {
-        return Err(CaError::Tls(
-            "ECH with the safari16 client fingerprint is unavailable".to_owned(),
-        )
+        return Err(CaError::Tls(format!(
+            "ECH with the {name} client fingerprint is unavailable"
+        ))
         .into());
     }
     let provider = if sequence_nonces {
@@ -52,9 +55,13 @@ where
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
     let mut config = shaped_client_config(options, provider, rustls_shaped::DEFAULT_VERSIONS)?;
-    config.cert_decompressors = rustls_shaped::compress::default_cert_decompressors().to_vec();
+    config.cert_decompressors = rustls_shaped::compress::default_cert_decompressors()
+        .iter()
+        .copied()
+        .filter(|decompressor| decompressor.algorithm() == profile.wire().cert_compression)
+        .collect();
     config.resumption = Resumption::disabled();
-    config.client_hello_customizer = Some(Arc::new(Safari16));
+    config.client_hello_customizer = Some(Arc::new(profile));
     let name = options
         .server_name
         .as_deref()
@@ -67,91 +74,177 @@ where
     Ok(ShapedStream::connect(carrier, connection).await?)
 }
 
-#[derive(Debug)]
-struct Safari16;
+const ALPS: u16 = 0x4469;
+const ECH: u16 = 0xfe0d;
+const PADDING: u16 = 21;
 
-impl ClientHelloCustomizer for Safari16 {
+#[derive(Clone, Copy, Debug)]
+enum BrowserProfile {
+    Safari16,
+    Chrome120,
+}
+
+impl BrowserProfile {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "safari16" => Some(Self::Safari16),
+            "chrome120" => Some(Self::Chrome120),
+            _ => None,
+        }
+    }
+
+    fn wire(self) -> &'static WireProfile {
+        match self {
+            Self::Safari16 => &SAFARI16,
+            Self::Chrome120 => &CHROME120,
+        }
+    }
+}
+
+struct WireProfile {
+    cipher_suites: &'static [u16],
+    signatures: &'static [u16],
+    groups: &'static [u16],
+    versions: &'static [u16],
+    extension_order: &'static [u16],
+    cert_compression: CertificateCompressionAlgorithm,
+}
+
+// Wire fields from Mihomo's pinned uTLS HelloSafari_16_0 and HelloChrome_120.
+const SAFARI16: WireProfile = WireProfile {
+    cipher_suites: &[
+        0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
+        0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ],
+    signatures: &[
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+    ],
+    groups: &[29, 23, 24, 25],
+    versions: &[0x0304, 0x0303, 0x0302, 0x0301],
+    extension_order: &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
+    cert_compression: CertificateCompressionAlgorithm::Zlib,
+};
+
+const CHROME120: WireProfile = WireProfile {
+    cipher_suites: &[
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
+    ],
+    signatures: &[
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+    ],
+    groups: &[29, 23, 24],
+    versions: &[0x0304, 0x0303],
+    extension_order: &[
+        0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, ALPS, ECH,
+    ],
+    cert_compression: CertificateCompressionAlgorithm::Brotli,
+};
+
+impl ClientHelloCustomizer for BrowserProfile {
     fn build_client_hello_plan(
         &self,
-        context: ClientHelloContext<'_>,
+        _context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
-        // Cipher suites, signature schemes and extension order from Mihomo's
-        // pinned uTLS HelloSafari_16_0 preset (transport and record fixtures).
-        let mut random = [0; 5];
-        getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
-        let [suite, extension, group, versions, end] = random.map(grease);
-        let end = if end == extension {
-            grease(random[4].wrapping_add(1))
-        } else {
-            end
-        };
-        let last = if matches!(context.server_name, ServerName::DnsName(_)) {
-            13
-        } else {
-            12
-        };
-        let grease = ClientHelloGreasePlan::new(suite)?
-            .with_cipher_suite_position(0)
-            .with_extension(ClientHelloGreaseExtension::new(extension, 0, Vec::new())?)?
-            .with_extension(ClientHelloGreaseExtension::new(end, last, vec![0])?)?;
-        let cipher_suites = [
-            0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
-            0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
-        ];
-        let signatures: [u16; 11] = [
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
-        ];
-        // Safari advertises legacy SHA-1 signatures. Keep the wire list without
-        // changing the certificate verifier's set of accepted algorithms.
-        let mut signature_body = ((signatures.len() * 2) as u16).to_be_bytes().to_vec();
-        signature_body.extend(signatures.into_iter().flat_map(u16::to_be_bytes));
-        let exact = ClientHelloExactExtensions::try_from(vec![ClientHelloExactExtension::new(
-            13,
-            signature_body,
-        )?])?;
-        let order = vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27, 21];
-        let forced = ClientHelloForcedExtensions::new()
+        let wire = self.wire();
+        let mut order = wire.extension_order.to_vec();
+        let mut forced = ClientHelloForcedExtensions::new()
             .with_renegotiation_info_empty()
             .with_signed_certificate_timestamp_empty();
-        let groups = [group, 29, 23, 24, 25];
-        let versions = [versions, 0x0304, 0x0303, 0x0302, 0x0301];
+        let mut exact = Vec::new();
+        let mut plan = ClientHelloPlan::new();
+        if matches!(self, Self::Chrome120) {
+            forced = forced.with_session_ticket_request();
+            exact.push(ClientHelloExactExtension::new(ECH, chrome_grease_ech()?)?);
+            plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(vec![
+                ClientHelloRawExtension::new(ALPS, b"\x00\x03\x02h2".to_vec())?,
+            ])?);
+            // The leading GREASE extension participates in the shuffle's
+            // index selection but stays in place, as it does in uTLS.
+            for index in (1..=order.len()).rev() {
+                let other = rand::random_range(0..=index);
+                if other != 0 {
+                    order.swap(index - 1, other - 1);
+                }
+            }
+        }
+
+        // Preserve the advertised list, which includes legacy SHA-1 in Safari,
+        // without changing the certificate verifier's accepted algorithms.
+        let mut signature_body = ((wire.signatures.len() * 2) as u16).to_be_bytes().to_vec();
+        signature_body.extend(wire.signatures.iter().copied().flat_map(u16::to_be_bytes));
+        exact.push(ClientHelloExactExtension::new(13, signature_body)?);
+
+        let mut random = [0; 5];
+        getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
+        let [suite, first, group, version, mut last] = random.map(grease);
+        if last == first {
+            last = grease(random[4].wrapping_add(1));
+        }
+        let grease = ClientHelloGreasePlan::new(suite)?
+            .with_cipher_suite_position(0)
+            .with_extension(ClientHelloGreaseExtension::new(first, 0, Vec::new())?)?
+            .with_extension(ClientHelloGreaseExtension::new(last, order.len(), vec![0])?)?;
+        order.push(PADDING);
         let shares = ClientHelloRawKeyShares::try_from(vec![ClientHelloRawKeyShare::new_at(
             0,
             NamedGroup::from(group),
             vec![0],
         )?])?;
+        let cipher_suites = wire
+            .cipher_suites
+            .iter()
+            .copied()
+            .map(CipherSuite::from)
+            .collect::<Vec<_>>();
+        let groups = std::iter::once(group)
+            .chain(wire.groups.iter().copied())
+            .map(NamedGroup::from)
+            .collect::<Vec<_>>();
+        let versions = std::iter::once(version)
+            .chain(wire.versions.iter().copied())
+            .map(ProtocolVersion::from)
+            .collect::<Vec<_>>();
         Ok(Some(
-            ClientHelloPlan::new()
-                .with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(
-                    cipher_suites
-                        .into_iter()
-                        .map(CipherSuite::from)
-                        .collect::<Vec<_>>(),
-                )?)
-                .with_exact_extensions(exact)
-                .with_extension_order(ClientHelloExtensionOrder::try_from(order)?)
-                .with_forced_extensions(forced)
-                .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
-                    b"h2".to_vec(),
-                    b"http/1.1".to_vec(),
-                ])?)
-                .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
-                    groups.into_iter().map(NamedGroup::from).collect::<Vec<_>>(),
-                )?)
-                .with_advertised_supported_versions(
-                    ClientHelloAdvertisedSupportedVersions::try_from(
-                        versions
-                            .into_iter()
-                            .map(ProtocolVersion::from)
-                            .collect::<Vec<_>>(),
-                    )?,
-                )
-                .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?)
-                .with_raw_key_shares(shares)
-                .with_grease(grease)
-                .with_padding(ClientHelloPaddingPlan::boringssl(0)?),
+            plan.with_advertised_cipher_suites(ClientHelloAdvertisedCipherSuites::try_from(
+                cipher_suites,
+            )?)
+            .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?)
+            .with_extension_order(ClientHelloExtensionOrder::try_from(order)?)
+            .with_forced_extensions(forced)
+            .with_alpn_protocols(ClientHelloAlpnProtocols::try_from(vec![
+                b"h2".to_vec(),
+                b"http/1.1".to_vec(),
+            ])?)
+            .with_advertised_supported_groups(ClientHelloAdvertisedSupportedGroups::try_from(
+                groups,
+            )?)
+            .with_advertised_supported_versions(ClientHelloAdvertisedSupportedVersions::try_from(
+                versions,
+            )?)
+            .with_key_share_plan(ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519])?)
+            .with_raw_key_shares(shares)
+            .with_grease(grease)
+            .with_padding(ClientHelloPaddingPlan::boringssl(0)?),
         ))
     }
+}
+
+fn chrome_grease_ech() -> Result<Vec<u8>, Error> {
+    // GREASE ECH carries a fresh X25519 public key and an opaque dummy payload.
+    let (_, key) = X25519HkdfSha256::gen_keypair();
+    let key = key.to_bytes();
+    let mut random = [0; 242];
+    getrandom::fill(&mut random).map_err(|error| Error::General(error.to_string()))?;
+    let payload_size = 144 + 32 * u16::from(random[0] & 3);
+    let mut body = Vec::with_capacity(10 + key.len() + usize::from(payload_size));
+    // Outer ClientHello, HKDF-SHA256, AES-128-GCM, random config ID.
+    body.extend([0, 0, 1, 0, 1, random[1]]);
+    body.extend((key.len() as u16).to_be_bytes());
+    body.extend_from_slice(&key);
+    body.extend(payload_size.to_be_bytes());
+    body.extend_from_slice(&random[2..2 + usize::from(payload_size)]);
+    Ok(body)
 }
 
 fn grease(byte: u8) -> u16 {
@@ -161,8 +254,84 @@ fn grease(byte: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls_shaped::compress::{CertCompressor, CompressionFailed, CompressionLevel};
+    use rustls_shaped::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio_rustls::TlsAcceptor;
+
+    #[derive(Debug)]
+    struct Brotli;
+
+    static BROTLI_USED: AtomicBool = AtomicBool::new(false);
+
+    impl CertCompressor for Brotli {
+        fn compress(
+            &self,
+            input: Vec<u8>,
+            level: CompressionLevel,
+        ) -> Result<Vec<u8>, CompressionFailed> {
+            let compressor = rustls_shaped::compress::default_cert_compressors()
+                .iter()
+                .find(|compressor| compressor.algorithm() == self.algorithm())
+                .unwrap();
+            let compressed = compressor.compress(input, level)?;
+            BROTLI_USED.store(true, Ordering::Relaxed);
+            Ok(compressed)
+        }
+
+        fn algorithm(&self) -> CertificateCompressionAlgorithm {
+            CertificateCompressionAlgorithm::Brotli
+        }
+    }
+
+    #[tokio::test]
+    async fn chrome120_decodes_brotli_certificate_after_retry() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let options = TlsClientOptions {
+            client_fingerprint: Some("chrome120".to_owned()),
+            custom_ca_pems: vec![cert.cert.pem()],
+            disable_embed_ca: true,
+            ..Default::default()
+        };
+        let mut provider = rustls_shaped::crypto::ring::default_provider();
+        // The client initially sends an X25519 share. Force a HelloRetryRequest
+        // for P-256 before the server sends its Brotli-compressed certificate.
+        provider
+            .kx_groups
+            .retain(|group| group.name() == NamedGroup::secp256r1);
+        let mut server = rustls_shaped::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls_shaped::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
+            )
+            .unwrap();
+        server.cert_compressors = vec![&Brotli];
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::task::spawn_blocking(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let connection = rustls_shaped::ServerConnection::new(Arc::new(server)).unwrap();
+            let mut stream = rustls_shaped::StreamOwned::new(connection, socket);
+            let mut payload = [0];
+            stream.read_exact(&mut payload).unwrap();
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+            assert!(BROTLI_USED.load(Ordering::Relaxed));
+        });
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut client = connect(socket, &options, "localhost", false).await.unwrap();
+        client.write_all(&[42]).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 42);
+        peer.await.unwrap();
+    }
 
     #[tokio::test]
     async fn exchanges_application_data_after_client_half_close() {
