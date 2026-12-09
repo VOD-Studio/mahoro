@@ -38,11 +38,11 @@ class Cover(tls["TLSEcho"]):
                 raise
 
 
-def verify(client, server, cover, tcp_port, udp_port, *, reference_client=False):
+def verify(client, server, cover, tcp_port, udp_port, *, reference_client=False, fingerprints=False):
     ctl, mixed, client_ctl, client_mixed, port_a, port_b = free_ports(6)
     users = [{"username": name, "password": f"fixture-{name}"} for name in ("alice", "bob")]
     cases = [
-        ("V3", 3, port_a, users[0], "localhost", None),
+        ("V3", 3, port_a, users[0], "localhost", "firefox" if fingerprints else None),
         ("V6", 6, port_b, users[1], "relay.test", "chrome120"),
     ]
     listeners, proxies = [], []
@@ -57,7 +57,7 @@ def verify(client, server, cover, tcp_port, udp_port, *, reference_client=False)
         if version == 6:
             obfs["alpn"] = ["http/1.1"]
         proxy = settings | {"server": LOOPBACK, "obfs-opts": obfs, "reuse": version == 6}
-        if fingerprint and reference_client:
+        if fingerprint and (reference_client or fingerprints):
             proxy["client-fingerprint"] = fingerprint
         listeners.append(settings | {"listen": LOOPBACK, "jls-config": jls})
         proxies.append(proxy)
@@ -72,14 +72,22 @@ proxies: [{{name: Cover, type: direct}}, {{name: Alice, type: direct}}, {{name: 
 rules: ['IN-USER,alice,Alice', 'IN-USER,bob,Bob', 'MATCH,REJECT']
 listeners: {json.dumps(listeners)}
 """
-    client_config = f"""mixed-port: {client_mixed}
+    hellos = {}
+    with tempfile.TemporaryDirectory(prefix="mahoro-snell-jls-") as home, ExitStack() as taps:
+        captures = {}
+        if fingerprints:
+            probe = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
+            for proxy in proxies[:len(cases)]:
+                captures[proxy["name"]], proxy["port"] = probe["capture_client_hello"](
+                    taps, proxy["port"], proxy["client-fingerprint"],
+                )
+        client_config = f"""mixed-port: {client_mixed}
 mode: rule
 log-level: warning
 proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: [V3, V6, WrongPassword]}}]
 rules: ['MATCH,Choose']
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-snell-jls-") as home:
         fallback = Path(home, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with (daemon(server, relay_config, ctl, mixed, env=env),
@@ -111,6 +119,12 @@ rules: ['MATCH,Choose']
                             reuse["exchange"](reused, b"reused through JLS")
                             assert reuse["ingress"](ctl, name, tcp_port) == carrier_port
                             reuse["finish"](reused)
+                if fingerprints:
+                    hello, _ = captures[name].hellos.get(timeout=5)
+                    extensions = dict(hello[-1])
+                    expected_alpn = "000908687474702f312e31" if version == 6 else "000c02683208687474702f312e31"
+                    assert extensions[16] == expected_alpn, (name, extensions)
+                    hellos[name] = hello
                 print(f"{client} -> {server}: {name} authenticated TCP and UDP passed", flush=True)
 
             assert request(client_ctl, "PUT", "/proxies/Choose", {"name": "WrongPassword"})[0] == 204
@@ -129,6 +143,7 @@ rules: ['MATCH,Choose']
             print(f"{client} -> {server}: wrong credential rejected, TLS fallback and rate limit passed",
                   flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
+    return hellos
 
 
 def main():
@@ -136,6 +151,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -147,13 +163,16 @@ def main():
         echo_tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["tcp"]["Echo"])))
         echo_udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         case = (cover, echo_tcp, echo_udp)
-        verify(original, original, *case, reference_client=True)
+        options = {"fingerprints": args.fingerprints}
+        expected = verify(original, original, *case, reference_client=True, **options)
         for binary in (args.build, args.front_door):
             if binary:
                 binary = str(Path(binary).resolve())
-                verify(original, binary, *case, reference_client=True)
-                verify(binary, original, *case)
-                verify(binary, binary, *case)
+                actual = verify(original, binary, *case, reference_client=True, **options)
+                assert actual == expected, (actual, expected)
+                for server in (original, binary):
+                    actual = verify(binary, server, *case, **options)
+                    assert actual == expected, (actual, expected)
 
 
 if __name__ == "__main__":

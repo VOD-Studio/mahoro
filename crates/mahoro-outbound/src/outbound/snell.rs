@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_tls::jls::JlsClient;
 use mahoro_transport::snell::{
     SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
 };
@@ -16,8 +15,8 @@ use crate::adapter::{
 };
 
 use super::{
-    SimpleObfsOptions, TlsPlugin, dial_server_transport, parse_jls_plugin, parse_restls_plugin,
-    parse_shadow_tls_plugin,
+    JlsTransport, SimpleObfsOptions, TlsPlugin, dial_server_transport, parse_jls_plugin,
+    parse_restls_plugin, parse_shadow_tls_plugin,
 };
 
 pub(super) struct SnellAdapter {
@@ -35,7 +34,7 @@ pub(super) struct SnellAdapter {
 enum SnellObfs {
     Simple(SimpleObfsOptions),
     Tls(Box<TlsPlugin>),
-    Jls(JlsClient),
+    Jls(JlsTransport),
 }
 
 impl SnellObfs {
@@ -149,7 +148,7 @@ impl SnellAdapter {
             dial_server_transport(&self.server, self.port, None, false, ctx).await?;
         let stream = match &self.obfs {
             Some(SnellObfs::Simple(obfs)) => obfs.wrap(stream, self.port)?,
-            Some(SnellObfs::Jls(jls)) => Box::new(jls.connect(stream).await?),
+            Some(SnellObfs::Jls(jls)) => jls.connect(stream, ctx).await?.0,
             _ => stream,
         };
         Ok((stream, peer))

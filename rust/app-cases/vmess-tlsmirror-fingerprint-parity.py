@@ -147,6 +147,15 @@ def client_hello(header, message, fingerprint, real_ech=False, standard_order=Fa
             compression.hex(), entries), order
 
 
+def capture_client_hello(stack, port, fingerprint):
+    capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
+    capture.daemon_threads = True
+    capture.upstream = (LOOPBACK, port)
+    capture.fingerprint = fingerprint
+    capture.hellos, capture.alerts = queue.Queue(), None
+    return capture, stack.enter_context(serving(capture))
+
+
 class Capture(socketserver.BaseRequestHandler):
     def handle(self):
         reader = mux["read"]

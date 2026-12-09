@@ -156,9 +156,37 @@ enum TlsLayer {
     Standard,
     ShadowTls(ShadowTlsClient),
     Restls(RestlsClient),
-    Jls(JlsClient),
-    FingerprintedJls(FingerprintedJlsClient),
+    Jls(JlsTransport),
     TlsMirror(tlsmirror::Client),
+}
+
+#[derive(Debug)]
+enum JlsTransport {
+    Standard(JlsClient),
+    Fingerprinted(FingerprintedJlsClient),
+}
+
+impl JlsTransport {
+    async fn connect(
+        &self,
+        stream: BoxedStream,
+        ctx: &DialContext,
+    ) -> io::Result<(BoxedStream, bool)> {
+        match self {
+            Self::Standard(client) => {
+                let stream = client.connect(stream).await?;
+                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                Ok((Box::new(stream), h2))
+            }
+            Self::Fingerprinted(client) => {
+                let stream = client
+                    .connect(stream, ctx.custom_trust_certificates())
+                    .await?;
+                let h2 = stream.alpn_protocol() == Some(b"h2");
+                Ok((Box::new(stream), h2))
+            }
+        }
+    }
 }
 
 impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
@@ -314,26 +342,13 @@ async fn wrap_server_tls(
     let peer = tcp.as_ref().remote_ip();
 
     let (stream, tls_h2): (BoxedStream, _) = if let Some(tls) = tls {
-        if let TlsLayer::FingerprintedJls(jls) = tls.layer {
-            let stream = jls.connect(tcp, ctx.custom_trust_certificates()).await?;
-            let h2 = stream.alpn_protocol() == Some(b"h2");
-            if require_h2_alpn && !h2 {
-                return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
-            }
-            return Ok(ServerTransport {
-                stream: Box::new(stream),
-                peer,
-                tls_h2: Some(h2),
-            });
-        }
         if let TlsLayer::Jls(jls) = tls.layer {
-            let stream = jls.connect(tcp).await?;
-            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            let (stream, h2) = jls.connect(tcp, ctx).await?;
             if require_h2_alpn && !h2 {
                 return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
             }
             return Ok(ServerTransport {
-                stream: Box::new(stream),
+                stream,
                 peer,
                 tls_h2: Some(h2),
             });
@@ -1315,7 +1330,7 @@ pub struct ShadowsocksAdapter {
 enum ShadowsocksPlugin {
     V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
     SimpleObfs(SimpleObfsOptions),
-    Jls(JlsClient),
+    Jls(JlsTransport),
     Tls(Box<TlsPlugin>),
 }
 
@@ -1505,7 +1520,7 @@ impl ShadowsocksAdapter {
         let mut stream: BoxedStream = match &self.plugin {
             Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
             Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
-            Some(ShadowsocksPlugin::Jls(jls)) => Box::new(jls.connect(stream).await?),
+            Some(ShadowsocksPlugin::Jls(jls)) => jls.connect(stream, ctx).await?.0,
             _ => stream,
         };
         let stream: BoxedStream = match &self.cipher {
@@ -2666,18 +2681,27 @@ fn parse_proxy_jls(
                     .collect()
             })
         });
+    parse_jls_transport(sni, &username, &password, alpn, fields)
+        .map(TlsLayer::Jls)
+        .map(Some)
+}
+
+fn parse_jls_transport(
+    sni: String,
+    username: &str,
+    password: &str,
+    alpn: Option<Vec<String>>,
+    fields: &StructureDecoder<'_>,
+) -> Result<JlsTransport, String> {
     if let Some(profile) = fields
         .get_string_opt("client-fingerprint")
         .map_err(|error| error.to_string())?
         .filter(|profile| mahoro_tls::fingerprint::supported(profile))
     {
-        FingerprintedJlsClient::new(&sni, &username, &password, alpn, profile)
-            .map(TlsLayer::FingerprintedJls)
-            .map(Some)
+        FingerprintedJlsClient::new(&sni, username, password, alpn, profile)
+            .map(JlsTransport::Fingerprinted)
     } else {
-        JlsClient::new(sni, &username, &password, alpn)
-            .map(TlsLayer::Jls)
-            .map(Some)
+        JlsClient::new(sni, username, password, alpn).map(JlsTransport::Standard)
     }
 }
 
@@ -2702,21 +2726,19 @@ fn parse_vmess_jls(
 fn parse_jls_plugin(
     options: &StructureDecoder<'_>,
     fields: &StructureDecoder<'_>,
-) -> Result<JlsClient, String> {
-    if configured_browser_fingerprint(fields)? {
-        return Err("requested JLS client fingerprint is unavailable".to_owned());
-    }
+) -> Result<JlsTransport, String> {
     let text = |key| {
         options
             .get_string_opt(key)
             .map(Option::unwrap_or_default)
             .map_err(|error| error.to_string())
     };
-    JlsClient::new(
+    parse_jls_transport(
         text("host")?,
         &text("username")?,
         &text("password")?,
         parse_alpn(options)?,
+        fields,
     )
 }
 
@@ -3280,9 +3302,13 @@ fn parse_base_proxy(
                         Some(DynValue::Map(options)) => options,
                         Some(_) => return Err("JLS plugin options must be a mapping".to_owned()),
                     };
+                    let fields = StructureDecoder::new_weak(map);
+                    if configured_browser_fingerprint(&fields)? {
+                        return Err("requested JLS client fingerprint is unavailable".to_owned());
+                    }
                     Some(ShadowsocksPlugin::Jls(parse_jls_plugin(
                         &StructureDecoder::new_weak(options),
-                        &StructureDecoder::new_weak(map),
+                        &fields,
                     )?))
                 }
                 Some(mode @ ("restls" | "shadow-tls")) => {

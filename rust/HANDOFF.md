@@ -246,7 +246,7 @@
 
 - Snell 命名入站支持 `jls-config`。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **3/3**，包括 Snell v3 与 v6 的 TCP/UDP 用户路由、v6 连接复用，以及普通 TLS 转发和限速。v6 用例使用参考客户端的 Chrome 120 指纹。握手使用固定版本的 `rustls-jls`，回落连接由 Mahoro 隧道路由处理。Front Door 回退日志为空。[JLS 入站对照](app-cases/snell-jls-parity.py) · [Rust JLS 库](https://github.com/spongebob888/rustls-jls)
 
-- Snell 出站支持 `obfs-opts.mode: jls`。独立 Mahoro 和 Front Door 对照参考 mihomo 双向各通过 **3/3**，纯 Rust 两端也通过 **3/3**。实测覆盖默认和显式 ALPN、Snell v3/v6 的 TCP/UDP、v6 连接复用、错误凭据以及普通 TLS 转发限速。单元测试验证客户端即使完成受信任的普通 TLS 握手，也会因未完成 JLS 鉴权而拒绝转发。原生对照回退日志为空。指定 Chrome 120 等浏览器指纹的 JLS 出站仍由 Front Door 交给参考 mihomo。[JLS 双向对照](app-cases/snell-jls-parity.py)
+- Snell 出站支持 `obfs-opts.mode: jls`。独立 Mahoro 和 Front Door 对照参考 mihomo 双向各通过 **3/3**，纯 Rust 两端也通过 **3/3**。实测覆盖默认和显式 ALPN、Snell v3/v6 的 TCP/UDP、v6 连接复用、错误凭据以及普通 TLS 转发限速。Firefox 和 Chrome 120 的浏览器握手通过 **21/21** 项实机对照，归一化 ClientHello 与参考版一致。Front Door 回退日志为空。[JLS 双向对照](app-cases/snell-jls-parity.py)
 
 - Snell 命名入站支持 `res-tls`。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **4/4**，覆盖 TLS 1.2 会话恢复、TLS 1.3、TCP/UDP、Snell v6 连接复用、Restls 脚本、普通 TLS 和非 TLS 回落，以及回落速率限制。Front Door 回退日志为空。Snell 监听器单元完成，其他监听器的 Restls 接入仍待迁移。[Restls 入站对照](app-cases/snell-restls-parity.py) · [Restls 协议](https://github.com/3andne/restls)
 

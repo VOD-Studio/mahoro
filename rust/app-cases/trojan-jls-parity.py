@@ -5,7 +5,6 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
-import queue
 import runpy
 import socket
 import socketserver
@@ -199,13 +198,9 @@ def capture_jls(stack, proxies):
     tls = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
     captures = {}
     for proxy in proxies:
-        capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), tls["Capture"])
-        capture.daemon_threads = True
-        capture.upstream = (LOOPBACK, proxy["port"])
-        capture.fingerprint = proxy["client-fingerprint"]
-        capture.hellos, capture.alerts = queue.Queue(), None
-        proxy["port"] = stack.enter_context(serving(capture))
-        captures[proxy["name"]] = capture
+        captures[proxy["name"]], proxy["port"] = tls["capture_client_hello"](
+            stack, proxy["port"], proxy["client-fingerprint"],
+        )
     return captures
 
 
