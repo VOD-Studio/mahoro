@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named Shadowsocks listeners over ShadowTLS with pinned mihomo."""
+"""Compare Shadowsocks outbounds and named ShadowTLS listeners with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -28,15 +28,17 @@ PROFILES = [(1, "mutual"), (2, "legacy"), (2, "modern-v2"), (3, "legacy"), (3, "
 CIPHERS = [(*method, *profile) for method, profile in zip(METHODS, PROFILES, strict=True)]
 
 
-def verify(client, server, covers, client_identity, tcp_port, udp_port):
+def verify(client, server, covers, client_identity, tcp_port, udp_port, *, reference_client):
     ctl, mixed, client_ctl, client_mixed, conflict, *ports = free_ports(5 + 2 * len(CIPHERS))
     tcp_ports, stream_ports = ports[:len(CIPHERS)], ports[len(CIPHERS):]
     upstreams = {name: {"dest": f"{LOOPBACK}:{cover.server_address[1]}", "proxy": "Cover"}
                  for name, cover in covers.items()}
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(covers["modern"].identity[0].read_text())).hexdigest()
+    ciphers = [case[:-1] + ("modern",) if case[-1] == "modern-v2" and not reference_client else case
+               for case in CIPHERS]
     listeners, proxies = [], []
     for (name, cipher, password, inner, version, cover), port, stream_port in zip(
-            CIPHERS, tcp_ports, stream_ports, strict=True):
+            ciphers, tcp_ports, stream_ports, strict=True):
         obfs = {"host": "localhost", "password": PASSWORD, "skip-cert-verify": True}
         if name != "Stream":
             obfs["version"] = version
@@ -97,7 +99,7 @@ rules: ['MATCH,Choose']
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with (daemon(server, server_config, ctl, mixed, env=env),
               daemon(client, client_config, client_ctl, client_mixed, credentials, env=env)):
-            for name, _, _, inner, version, cover in CIPHERS:
+            for name, _, _, inner, version, cover in ciphers:
                 user = "inner" if inner else "outer" if version == 3 else ""
                 select(client_ctl, name)
                 with proxy_client(client_mixed, tcp_port, "socks5") as stream:
@@ -176,9 +178,15 @@ def main():
             covers[name] = cover
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        verify(original, original, covers, client_identity, tcp, datagram, reference_client=True)
+        for binary in (args.build, args.front_door):
             if binary:
-                verify(original, str(Path(binary).resolve()), covers, client_identity, tcp, datagram)
+                binary = str(Path(binary).resolve())
+                verify(original, binary, covers, client_identity, tcp, datagram, reference_client=True)
+                verify(binary, original, covers, client_identity, tcp, datagram, reference_client=False)
+        if args.build:
+            build = str(Path(args.build).resolve())
+            verify(build, build, covers, client_identity, tcp, datagram, reference_client=False)
 
 
 if __name__ == "__main__":

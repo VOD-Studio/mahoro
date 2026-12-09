@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_tls::client::TlsClientOptions;
 use mahoro_tls::jls::JlsClient;
 use mahoro_transport::snell::{
     SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
@@ -17,8 +16,8 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, ShadowTlsClient, SimpleObfsOptions, StreamTls, TlsLayer, dial_server_transport,
-    parse_alpn, parse_jls_plugin, parse_restls_plugin, validate_shadow_tls_fingerprint,
+    SimpleObfsOptions, TlsPlugin, dial_server_transport, parse_jls_plugin, parse_restls_plugin,
+    parse_shadow_tls_plugin,
 };
 
 pub(super) struct SnellAdapter {
@@ -35,14 +34,8 @@ pub(super) struct SnellAdapter {
 
 enum SnellObfs {
     Simple(SimpleObfsOptions),
-    Tls(Box<SnellTls>),
+    Tls(Box<TlsPlugin>),
     Jls(JlsClient),
-}
-
-struct SnellTls {
-    layer: TlsLayer,
-    options: TlsClientOptions,
-    key_files: Option<ClientKeyFiles>,
 }
 
 impl SnellObfs {
@@ -56,7 +49,7 @@ impl SnellObfs {
                 .as_deref()
             {
                 Some("shadow-tls") => {
-                    return SnellTls::shadow_tls(&options, fields, home)
+                    return parse_shadow_tls_plugin(&options, fields, home)
                         .map(|tls| Some(Self::Tls(Box::new(tls))));
                 }
                 Some("jls") => {
@@ -64,73 +57,13 @@ impl SnellObfs {
                         .map(|client| Some(Self::Jls(client)));
                 }
                 Some("restls") => {
-                    return SnellTls::restls(&options, fields)
+                    return parse_restls_plugin(&options, fields)
                         .map(|tls| Some(Self::Tls(Box::new(tls))));
                 }
                 _ => {}
             }
         }
         Ok(SimpleObfsOptions::parse_optional(value)?.map(Self::Simple))
-    }
-}
-
-impl SnellTls {
-    fn restls(
-        options: &StructureDecoder<'_>,
-        fields: &StructureDecoder<'_>,
-    ) -> Result<Self, String> {
-        let restls = parse_restls_plugin(options, fields)?;
-        Ok(Self {
-            layer: TlsLayer::Restls(restls.client),
-            options: restls.options,
-            key_files: None,
-        })
-    }
-
-    fn shadow_tls(
-        options: &StructureDecoder<'_>,
-        fields: &StructureDecoder<'_>,
-        home: &Path,
-    ) -> Result<Self, String> {
-        let text = |key| {
-            options
-                .get_string_opt(key)
-                .map_err(|error| error.to_string())
-        };
-        if options.get("host").is_none() {
-            return Err("snell ShadowTLS requires an obfs-opts host".to_owned());
-        }
-        let version = options
-            .get_i64_opt("version")
-            .map_err(|error| error.to_string())?
-            .unwrap_or(2);
-        let client = ShadowTlsClient::new(version, text("password")?.unwrap_or_default())?;
-        validate_shadow_tls_fingerprint(&client, fields)?;
-        let alpn =
-            parse_alpn(options)?.unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
-        let mut tls = TlsClientOptions {
-            server_name: text("host")?,
-            certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
-            alpn,
-            skip_cert_verify: options
-                .get_bool_opt("skip-cert-verify")
-                .map_err(|error| error.to_string())?
-                .unwrap_or_default(),
-            fingerprint: text("fingerprint")?,
-            ..TlsClientOptions::default()
-        };
-        let key_files = ClientKeyFiles::configure(
-            &mut tls,
-            home,
-            text("certificate")?,
-            text("private-key")?,
-            "ShadowTLS",
-        )?;
-        Ok(Self {
-            layer: TlsLayer::ShadowTls(client),
-            options: tls,
-            key_files,
-        })
     }
 }
 
@@ -210,12 +143,7 @@ impl SnellAdapter {
         ctx: &DialContext,
     ) -> io::Result<(BoxedStream, Option<IpAddr>)> {
         if let Some(SnellObfs::Tls(tls)) = &self.obfs {
-            let options = ClientKeyFiles::tls_options(&tls.options, tls.key_files.as_ref()).await?;
-            let tls = StreamTls {
-                options: &options,
-                layer: &tls.layer,
-            };
-            return dial_server_transport(&self.server, self.port, Some(tls), false, ctx).await;
+            return tls.dial(&self.server, self.port, ctx).await;
         }
         let (stream, peer) =
             dial_server_transport(&self.server, self.port, None, false, ctx).await?;

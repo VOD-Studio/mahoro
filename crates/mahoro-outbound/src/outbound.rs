@@ -1178,13 +1178,30 @@ enum ShadowsocksPlugin {
     V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
     SimpleObfs(SimpleObfsOptions),
     Jls(JlsClient),
-    Restls(Box<RestlsPlugin>),
+    Tls(Box<TlsPlugin>),
 }
 
 #[derive(Debug)]
-struct RestlsPlugin {
-    client: RestlsClient,
+struct TlsPlugin {
+    layer: TlsLayer,
     options: TlsClientOptions,
+    key_files: Option<ClientKeyFiles>,
+}
+
+impl TlsPlugin {
+    async fn dial(
+        &self,
+        server: &str,
+        port: u16,
+        ctx: &DialContext,
+    ) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+        let options = ClientKeyFiles::tls_options(&self.options, self.key_files.as_ref()).await?;
+        let tls = StreamTls {
+            options: &options,
+            layer: &self.layer,
+        };
+        dial_server_transport(server, port, Some(tls), false, ctx).await
+    }
 }
 
 #[derive(Debug)]
@@ -1321,30 +1338,29 @@ impl ShadowsocksAdapter {
         target: &SocksAddr,
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
-        let stream = if let Some(ShadowsocksPlugin::V2ray(plugin)) = &self.plugin {
-            let tls = plugin.tls_for_connection().await?;
-            dial_server_stream(
-                &self.server,
-                self.port,
-                tls.as_deref().map(StreamTls::from),
-                &plugin.network,
-                ctx,
-            )
-            .await?
-        } else {
-            dial_server_stream(&self.server, self.port, None, &StreamNetwork::Tcp, ctx).await?
+        let (stream, peer) = match &self.plugin {
+            Some(ShadowsocksPlugin::V2ray(plugin)) => {
+                let tls = plugin.tls_for_connection().await?;
+                let stream = dial_server_stream(
+                    &self.server,
+                    self.port,
+                    tls.as_deref().map(StreamTls::from),
+                    &plugin.network,
+                    ctx,
+                )
+                .await?;
+                let peer = stream.as_ref().remote_ip();
+                (stream, peer)
+            }
+            Some(ShadowsocksPlugin::Tls(plugin)) => {
+                plugin.dial(&self.server, self.port, ctx).await?
+            }
+            _ => dial_server_transport(&self.server, self.port, None, false, ctx).await?,
         };
-        let peer = stream.as_ref().remote_ip();
         let mut stream: BoxedStream = match &self.plugin {
             Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
             Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
             Some(ShadowsocksPlugin::Jls(jls)) => Box::new(jls.connect(stream).await?),
-            Some(ShadowsocksPlugin::Restls(restls)) => Box::new(
-                restls
-                    .client
-                    .connect(stream, &restls.options, &self.server)
-                    .await?,
-            ),
             _ => stream,
         };
         let stream: BoxedStream = match &self.cipher {
@@ -2205,7 +2221,7 @@ fn parse_restls(fields: &StructureDecoder<'_>) -> Result<Option<RestlsClient>, S
 fn parse_restls_plugin(
     options: &StructureDecoder<'_>,
     fields: &StructureDecoder<'_>,
-) -> Result<RestlsPlugin, String> {
+) -> Result<TlsPlugin, String> {
     let unset: Vec<_> = ["host", "password", "version-hint"]
         .into_iter()
         .filter(|key| options.get(key).is_none())
@@ -2243,7 +2259,56 @@ fn parse_restls_plugin(
         fingerprint,
         ..TlsClientOptions::default()
     };
-    Ok(RestlsPlugin { client, options })
+    Ok(TlsPlugin {
+        layer: TlsLayer::Restls(client),
+        options,
+        key_files: None,
+    })
+}
+
+fn parse_shadow_tls_plugin(
+    options: &StructureDecoder<'_>,
+    fields: &StructureDecoder<'_>,
+    home: &Path,
+) -> Result<TlsPlugin, String> {
+    let text = |key| {
+        options
+            .get_string_opt(key)
+            .map_err(|error| error.to_string())
+    };
+    if options.get("host").is_none() {
+        return Err("'' has unset fields: host".to_owned());
+    }
+    let version = options
+        .get_i64_opt("version")
+        .map_err(|error| error.to_string())?
+        .unwrap_or(2);
+    let client = ShadowTlsClient::new(version, text("password")?.unwrap_or_default())?;
+    validate_shadow_tls_fingerprint(&client, fields)?;
+    let alpn = parse_alpn(options)?.unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
+    let mut tls = TlsClientOptions {
+        server_name: text("host")?,
+        certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
+        alpn,
+        skip_cert_verify: options
+            .get_bool_opt("skip-cert-verify")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default(),
+        fingerprint: text("fingerprint")?,
+        ..TlsClientOptions::default()
+    };
+    let key_files = ClientKeyFiles::configure(
+        &mut tls,
+        home,
+        text("certificate")?,
+        text("private-key")?,
+        "ShadowTLS",
+    )?;
+    Ok(TlsPlugin {
+        layer: TlsLayer::ShadowTls(client),
+        options: tls,
+        key_files,
+    })
 }
 
 fn parse_trojan_jls(
@@ -2829,26 +2894,29 @@ pub fn parse_proxy_at(
                         &StructureDecoder::new_weak(map),
                     )?))
                 }
-                Some("restls") => {
+                Some(mode @ ("restls" | "shadow-tls")) => {
                     let empty = IndexMap::new();
                     let options = match map.get("plugin-opts") {
                         None | Some(DynValue::Null) => &empty,
                         Some(DynValue::Map(options)) => options,
-                        Some(_) => return Err("Restls plugin options must be a mapping".to_owned()),
+                        Some(_) => return Err(format!("{mode} plugin options must be a mapping")),
                     };
                     let address = if adapter.server.contains(':') {
                         format!("[{}]:{port}", adapter.server)
                     } else {
                         format!("{}:{port}", adapter.server)
                     };
-                    let restls = parse_restls_plugin(
-                        &StructureDecoder::new_weak(options),
-                        &StructureDecoder::new_weak(map),
-                    )
+                    let options = StructureDecoder::new_weak(options);
+                    let fields = StructureDecoder::new_weak(map);
+                    let tls = if mode == "restls" {
+                        parse_restls_plugin(&options, &fields)
+                    } else {
+                        parse_shadow_tls_plugin(&options, &fields, home)
+                    }
                     .map_err(|error| {
-                        format!("ss {address} initialize restls-plugin error: {error}")
+                        format!("ss {address} initialize {mode}-plugin error: {error}")
                     })?;
-                    Some(ShadowsocksPlugin::Restls(Box::new(restls)))
+                    Some(ShadowsocksPlugin::Tls(Box::new(tls)))
                 }
                 _ => None,
             };
