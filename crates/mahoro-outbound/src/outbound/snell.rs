@@ -1,9 +1,10 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_transport::snell::{LegacyClient, LegacyDatagrams, LegacyVersion};
+use mahoro_transport::snell::{LegacyClient, LegacyDatagrams, LegacyPool, LegacyVersion};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
@@ -20,6 +21,7 @@ pub(super) struct SnellAdapter {
     udp: bool,
     psk: Vec<u8>,
     obfs: Option<SimpleObfsOptions>,
+    pool: Option<Arc<LegacyPool<BoxedStream>>>,
     delays: DelayStore,
 }
 
@@ -30,14 +32,15 @@ impl SnellAdapter {
         port: u16,
         fields: &StructureDecoder<'_>,
     ) -> Result<Self, String> {
-        let version = fields
+        let requested_version = fields
             .get_i64_opt("version")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        let version = match version {
+        let version = match requested_version {
             0 | 1 => LegacyVersion::V1,
+            2 => LegacyVersion::V2,
             3 => LegacyVersion::V3,
-            _ => return Err(format!("unsupported Snell version: {version}")),
+            _ => return Err(format!("unsupported Snell version: {requested_version}")),
         };
         if fields
             .get_string_opt("mode")
@@ -50,8 +53,9 @@ impl SnellAdapter {
             .get_bool_opt("udp")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        if udp && matches!(version, LegacyVersion::V1) {
-            return Err("snell version 1 not support UDP".to_owned());
+        if udp && !matches!(version, LegacyVersion::V3) {
+            let version = requested_version.max(1);
+            return Err(format!("snell version {version} not support UDP"));
         }
         let psk = fields
             .get_string_opt("psk")
@@ -66,6 +70,7 @@ impl SnellAdapter {
             udp,
             psk,
             obfs: SimpleObfsOptions::parse_optional(fields.get("obfs-opts"))?,
+            pool: matches!(version, LegacyVersion::V2).then(Arc::default),
             delays: DelayStore::new(),
         })
     }
@@ -103,12 +108,24 @@ impl ProxyAdapter for SnellAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            let host = metadata.host_or_ip();
+            if let Some(pool) = &self.pool {
+                let (stream, peer) = pool
+                    .connect(
+                        &self.psk,
+                        &host,
+                        metadata.dst_port,
+                        self.connect_transport(ctx),
+                    )
+                    .await?;
+                return Ok(with_remote_ip(Box::new(stream), peer));
+            }
             let (stream, peer) = self.connect_transport(ctx).await?;
             let stream = LegacyClient::connect(
                 stream,
                 self.version,
                 self.psk.clone(),
-                &metadata.host_or_ip(),
+                &host,
                 metadata.dst_port,
             )
             .await?;

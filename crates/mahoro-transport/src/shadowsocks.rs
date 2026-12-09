@@ -439,6 +439,17 @@ enum StreamFormat {
     Snell,
 }
 
+#[derive(Debug)]
+pub(crate) struct ZeroChunk;
+
+impl std::fmt::Display for ZeroChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("zero chunk")
+    }
+}
+
+impl std::error::Error for ZeroChunk {}
+
 impl<IO> SsStream<IO> {
     pub(crate) fn new(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
         Self {
@@ -487,6 +498,30 @@ impl<IO> SsStream<IO> {
         }
         let subkey = self.kind.derive_subkey(&self.master_key, salt);
         Ok(AeadInstance::new(self.kind, &subkey))
+    }
+
+    fn init_writer(&mut self) -> io::Result<()> {
+        if self.write_aead.is_none() {
+            let mut salt = vec![0u8; self.salt_len()];
+            rand::rng().fill(salt.as_mut_slice());
+            self.write_aead = Some(self.session_cipher(&salt)?);
+            self.write_buf.extend_from_slice(&salt);
+            self.write_nonce = [0; MAX_NONCE_SIZE];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_zero_chunk(&mut self) -> io::Result<()> {
+        self.init_writer()?;
+        let aead = self
+            .write_aead
+            .as_ref()
+            .expect("initialized by init_writer");
+        // An empty embedded record has an encrypted length but no payload tag.
+        let header = aead.seal(&self.write_nonce, &[0; 2]);
+        increment_nonce_le(&mut self.write_nonce);
+        self.write_buf.extend_from_slice(&header);
+        Ok(())
     }
 
     fn process_read_buffer(&mut self) -> io::Result<()> {
@@ -556,7 +591,7 @@ impl<IO> SsStream<IO> {
                         size & MAX_CHUNK_SIZE
                     };
                     if !matches!(self.format, StreamFormat::Sing) && payload_len == 0 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "zero chunk"));
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, ZeroChunk));
                     }
                     let next_nonce = *nonce;
                     // Transition state by swapping placeholder
@@ -760,7 +795,8 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                 return Poll::Ready(Ok(()));
             }
             if let Some(error) = this.read_error.take() {
-                this.eof = true;
+                this.eof = !matches!(this.format, StreamFormat::Snell)
+                    || !error.get_ref().is_some_and(|cause| cause.is::<ZeroChunk>());
                 return Poll::Ready(Err(error));
             }
             if !this.read_raw.is_empty() {
@@ -822,16 +858,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
             return Poll::Ready(Ok(0));
         }
 
-        // Lazy-emit salt on first write
-        if this.write_aead.is_none() {
-            let salt_len = this.salt_len();
-            let mut salt = vec![0u8; salt_len];
-            rand::rng().fill(&mut salt[..]);
-            this.write_aead = Some(this.session_cipher(&salt)?);
-            this.write_buf.extend_from_slice(&salt);
-            this.write_nonce = [0u8; MAX_NONCE_SIZE];
-        }
-
+        this.init_writer()?;
         let max_chunk = if this.kind.is_ss2022() {
             u16::MAX as usize
         } else {

@@ -14,7 +14,11 @@ use tokio::sync::Mutex;
 use crate::shadowsocks::{MAX_CHUNK_SIZE, SsCipherKind, SsStream};
 use crate::socks5::{ATYP_IPV4, ATYP_IPV6, SocksAddr};
 
+mod pool;
+pub use pool::LegacyPool;
+
 const COMMAND_CONNECT: u8 = 1;
+const COMMAND_CONNECT_REUSE: u8 = 5;
 const COMMAND_UDP: u8 = 6;
 const UDP_FORWARD: u8 = 1;
 const COMMAND_TUNNEL: u8 = 0;
@@ -24,6 +28,7 @@ const PROTOCOL_VERSION: u8 = 1;
 #[derive(Clone, Copy)]
 pub enum LegacyVersion {
     V1,
+    V2,
     V3,
 }
 
@@ -31,7 +36,7 @@ impl LegacyVersion {
     fn cipher(self) -> SsCipherKind {
         match self {
             Self::V1 => SsCipherKind::Chacha20IetfPoly1305,
-            Self::V3 => SsCipherKind::Aes128Gcm,
+            Self::V2 | Self::V3 => SsCipherKind::Aes128Gcm,
         }
     }
 }
@@ -60,13 +65,7 @@ impl<IO: AsyncWrite + Unpin> LegacyClient<IO> {
         host: &str,
         port: u16,
     ) -> io::Result<Self> {
-        let host_length = u8::try_from(host.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Snell host exceeds 255 bytes")
-        })?;
-        let mut request = Vec::with_capacity(host.len() + 6);
-        request.extend_from_slice(&[PROTOCOL_VERSION, COMMAND_CONNECT, 0, host_length]);
-        request.extend_from_slice(host.as_bytes());
-        request.extend_from_slice(&port.to_be_bytes());
+        let request = connect_request(version, host, port)?;
         Self::start(io, version, psk, &request).await
     }
 
@@ -84,6 +83,21 @@ impl<IO: AsyncWrite + Unpin> LegacyClient<IO> {
             reply: Some(Vec::with_capacity(3)),
         })
     }
+}
+
+fn connect_request(version: LegacyVersion, host: &str, port: u16) -> io::Result<Vec<u8>> {
+    let host_length = u8::try_from(host.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Snell host exceeds 255 bytes"))?;
+    let command = if matches!(version, LegacyVersion::V2) {
+        COMMAND_CONNECT_REUSE
+    } else {
+        COMMAND_CONNECT
+    };
+    let mut request = Vec::with_capacity(host.len() + 6);
+    request.extend_from_slice(&[PROTOCOL_VERSION, command, 0, host_length]);
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&port.to_be_bytes());
+    Ok(request)
 }
 
 impl<IO: AsyncRead + Unpin> AsyncRead for LegacyClient<IO> {

@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **53 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **23/23**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks simple-obfs 双向实机各 **8/8**，Snell v1/v3 TCP 出站实机 **6/6**、v3 UDP 出站 **4/4**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **106/106**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **55 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **23/23**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks simple-obfs 双向实机各 **8/8**，Snell v1/v3 TCP 出站实机 **6/6**、v2 连接复用 **3/3**、v3 UDP 出站 **4/4**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **109/109**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
 
@@ -99,7 +99,7 @@
 | 0 | `component/ech/echparser/` | 127 | 63 | 2 (0) | native-rust + app-replay | done (ParseECHConfig/ParseECHConfigList in mahoro-tls::ech) |
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | open |
 | 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | done (Linux listener and outbound dialer negotiation, plain-peer and disabled-kernel fallback, provider overrides and named upstream transport verified) |
-| 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | open |
+| 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | done (FIFO, idle-age eviction and capacity verified in the Rust implementation used by Snell) |
 | 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | done (HostsTable trie + /etc/hosts mtime cache in mahoro-dns::hosts) |
 | 0 | `component/slowdown/` | 114 | 61 | 2 (0) | native-rust + app-replay | open |
 | 0 | `ntp/` | 19 | 84 | 3 (0) | native-rust + app-replay | open |
@@ -119,7 +119,7 @@
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (async DnsResolver, TTL cache, ordered nameserver policy and implicit system resolver) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP, tcp-concurrent race, Linux MPTCP and outbound Fast Open) |
-| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | in_progress (All ten embedded methods verified on TCP and UDP, including the XChaCha8 alias, and the shared Trojan-SS reader verified. Snell zero-length write path pending.) |
+| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | done (All ten embedded methods verified on TCP and UDP, including the XChaCha8 alias. Shared Trojan-SS reader and authenticated Snell empty records verified.) |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | in_progress (All ten stream methods verified for Shadowsocks TCP and UDP in both directions. Trojan-SS shares the stream adapter. SSR write IV access pending.) |
 | 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | done (SHA-224 hex header + TCP/UDP packet codec in mahoro-transport::trojan) |
 | 4 | `transport/vless/vision/` | 554 | 11 | 2 (0) | native-rust + app-replay | open |
@@ -155,7 +155,7 @@
 | 9 | `listener/config/` | 846 | 28 | 0 (0) | native-rust + app-replay | open |
 | 9 | `transport/gun/` | 538 | 0 | 8 (2) | native-rust + app-replay | in_progress (VMess, VLESS and Trojan gRPC outbounds verified with TCP/UDP, connection and stream limits and idle PING. Server verifies multiplexed Trojan TCP/UDP over h2c, TLS and Linux ECH; VMess/VLESS inbound integration pending.) |
 | 9 | `transport/v2ray-plugin/` | 213 | 35 | 2 (0) | native-rust + app-replay | done (Shadowsocks WebSocket, HTTPUpgrade, early data, single-session Mux, inline and file-backed mTLS with credential rotation, and outbound ECH verified) |
-| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (ShadowTLS v1/v2/v3 for Trojan, TCP DIRECT/HTTP/SOCKS5/SS-AEAD/SS2022/SS-none/Snell-v1/v3/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/SS-none/Snell-v3/Trojan/VLESS/VMess, TCP and UDP reject actions, named reject/direct, SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, REMATCH and Linux outbound Fast Open verified) |
+| 10 | `adapter/outbound/` | 10656 | 0 | 42 (0) | native-rust + app-replay | in_progress (ShadowTLS v1/v2/v3 for Trojan, TCP DIRECT/HTTP/SOCKS5/SS-AEAD/SS2022/SS-none/Snell-v1/v2/v3/Trojan/VLESS/VMess, UDP DIRECT/SOCKS5/SS-AEAD/SS2022/SS-none/Snell-v3/Trojan/VLESS/VMess, TCP and UDP reject actions, named reject/direct, SS UDP-over-TCP, VLESS and VMess XUDP/packetaddr, dialer-proxy, REMATCH and Linux outbound Fast Open verified) |
 | 10 | `listener/http/` | 452 | 27 | 5 (0) | native-rust + app-replay | done (CONNECT, Basic auth, framed HTTP forwarding, connection reuse, TLS origins and Upgrade verified) |
 | 10 | `listener/socks/` | 286 | 49 | 6 (0) | native-rust + app-replay | in_progress (SOCKS TCP, UDP association and shared sessions verified, including named listeners with local authentication, TLS, route overrides and reload. Password method selection matches mihomo with configured users.) |
 | 11 | `adapter/` | 517 | 33 | 5 (0) | native-rust + app-replay | done (ProxyAdapter trait, ProxyInfo JSON, DelayStore, url_test_delay in mahoro-outbound::adapter) |
@@ -190,7 +190,7 @@
 | 3 | `transport/anytls/padding/` | 84 | 74 | 2 (0) | native-rust + app-replay | open |
 | 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | open |
 | 5 | `transport/hysteria/conns/faketcp/` | 590 | 0 | 5 (0) | native-rust + app-replay | open |
-| 5 | `transport/snell/` | 2101 | 0 | 19 (2) | native-rust + app-replay | in_progress (v1/v3 TCP egress through plain TCP, HTTP obfs and TLS obfs verified against mihomo. v3 UDP egress, including both obfs modes and a SOCKS5 dialer, verified. v2 reuse and v4/v5/v6 record layers pending.) |
+| 5 | `transport/snell/` | 2101 | 0 | 19 (2) | native-rust + app-replay | in_progress (v1/v3 TCP egress through plain TCP, HTTP obfs and TLS obfs verified against mihomo. v3 UDP egress, including both obfs modes and a SOCKS5 dialer, verified. v2 connection reuse verified with ordered and concurrent requests, both obfs modes and cancellation. v4/v5/v6 record layers pending.) |
 | 6 | `transport/hysteria/transport/` | 77 | 70 | 0 (0) | native-rust + app-replay | open |
 | 6 | `transport/ssr/protocol/` | 1005 | 0 | 1 (0) | native-rust + app-replay | open |
 | 7 | `listener/redir/` | 246 | 22 | 1 (0) | native-rust + app-replay | in_progress (Linux named and top-level TCP REDIR verified with real IPv4 and IPv6 netfilter redirects; top-level UDP uses the native TPROXY listener; BSD platforms pending) |
