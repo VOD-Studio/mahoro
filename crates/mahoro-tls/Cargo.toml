@@ -26,6 +26,7 @@ mahoro-zstd.workspace = true
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 openssl = { version = "0.10.82", optional = true }
 openssl-sys = { version = "0.9.118", optional = true }
+p521 = { version = "0.14", default-features = false, features = ["ecdh"] }
 pem = { version = "4", optional = true }
 rand = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

@@ -185,7 +185,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             "client-fingerprint": fingerprint, "tlsmirror-opts": options, "fingerprint": pin,
             "name-cert-verify": "localhost", "alpn": ["http/1.1"],
         }
-        if profile == "traffic-h1-tls12-chacha" or profile in CBC_COVERS:
+        if profile == "traffic-h1-tls12-chacha" or profile.startswith("tls12-cbc-"):
             # A TLS 1.2 carrier without an explicit nonce needs application
             # records in both directions before TLSMirror can carry data.
             node["tlsmirror-opts"] = options | {"embedded-traffic-generator": {"steps": [{
@@ -286,7 +286,7 @@ def main():
                 "chrome": ("tls12", "mlkem", "x25519"),
                 "firefox": ("tls12", "mlkem", "x25519", "p256", "p384"),
                 "safari": ("tls12", "mlkem", "x25519", "p384"),
-                "ios": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
+                "ios": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384", "p521", "tls12-cbc-ecdsa128-p521"),
                 "edge": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "qq": ("tls12", "traffic-h1-tls12-chacha", "ca", "p384"),
                 "firefox120": ("tls12", "ca", "p256"),

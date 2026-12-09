@@ -82,6 +82,9 @@ fn connection(
     if let Some(hybrid) = wire.hybrid_key_exchange {
         provider_config.kx_groups.push(hybrid);
     }
+    if wire.groups.contains(&u16::from(NamedGroup::secp521r1)) {
+        provider_config.kx_groups.push(crate::p521_kx::GROUP);
+    }
     let versions = if matches!(profile, BrowserProfile::Android11) {
         &[&rustls_shaped::version::TLS12]
     } else {
