@@ -49,6 +49,7 @@ async fn serve(
         .shadowquic
         .as_ref()
         .expect("ShadowQUIC listener options");
+    let zero_rtt = options.server.zero_rtt;
     let target = split_tunnel_address(&options.upstream).and_then(|(host, port)| {
         port.parse()
             .ok()
@@ -65,7 +66,7 @@ async fn serve(
                 let config = config.clone();
                 let live = live.clone();
                 tasks.spawn(async move {
-                    let Some((session, user)) = Server::authenticate(incoming).await else { return };
+                    let Some((session, user)) = Server::authenticate(incoming, zero_rtt).await else { return };
                     let mut streams = JoinSet::new();
                     loop {
                         tokio::select! {

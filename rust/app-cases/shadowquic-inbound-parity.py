@@ -157,6 +157,39 @@ def verify_dual_listener(probe, binary, target):
     print(f"{binary}: v1 and v2 accepted by the same listening endpoint", flush=True)
 
 
+def verify_early_data(probe, binary, version, target, scenario):
+    ctl, mixed, inbound = free_ports(3)
+    versions = ["v1", "v2"] if scenario == "cross-version" else [version]
+    listener = {"name": "Early", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                "quic-versions": versions, "zero-rtt": scenario != "disabled",
+                "users": [{"username": USER, "password": PASSWORD}],
+                "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}
+    config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
+              "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"], "listeners": [listener]}
+    command = [probe, "early-client", version, f"{LOOPBACK}:{inbound}", str(target), scenario]
+    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-early-") as directory:
+        log = Path(directory, "fallback.log")
+        with daemon(binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+            if scenario == "reload":
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+                    try:
+                        assert select.select([process.stdout], [], [], 5)[0], "ticket was not received"
+                        assert process.stdout.readline().strip() == "ticket ready"
+                        listener["max-idle-time"] = 15000
+                        result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
+                        assert result[0] == 204, result
+                        process.communicate(input="continue\n", timeout=6)
+                        assert process.returncode == 0
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=5)
+            else:
+                subprocess.run(command, check=True, timeout=6)
+        assert not log.exists() or not log.read_bytes(), log
+    print(f"{binary}: {version} 0-RTT {scenario} passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -164,7 +197,9 @@ def main():
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--probe", default="target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe")
     parser.add_argument("--version-probes", action="store_true", help="include locally unsupported QUIC versions")
-    parser.add_argument("--negotiate", action="store_true", help="compare the configured version order and retry")
+    test_mode = parser.add_mutually_exclusive_group()
+    test_mode.add_argument("--negotiate", action="store_true", help="compare the configured version order and retry")
+    test_mode.add_argument("--early-data", action="store_true", help="test 0-RTT and ticket rejection")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -176,7 +211,13 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), carrier["socks"]["Echo"])))
         for version in ("v1", "v2"):
             for binary in binaries:
-                if args.negotiate:
+                if args.early_data:
+                    scenarios = ["resume", "disabled", "reload"]
+                    if binary != original:
+                        scenarios.append("cross-version")
+                    for scenario in scenarios:
+                        verify_early_data(probe, binary, version, tcp, scenario)
+                elif args.negotiate:
                     for client in binaries:
                         for behavior in ("configured preference", "negotiated retry"):
                             verify_version_probe(probe, binary, client, version, tcp, udp, behavior,

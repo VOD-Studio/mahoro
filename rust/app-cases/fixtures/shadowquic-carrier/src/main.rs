@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_jls::{
-    ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, rustls,
+    ClientConfig, Connection, Endpoint, EndpointConfig, ReadError, ReadToEndError, ServerConfig,
+    TokioRuntime, rustls,
 };
 use quinn_proto_jls::QUIC_VERSION_2;
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
+use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 
 const SNI: &str = "localhost";
 const USER: &str = "loopback-user";
@@ -34,6 +36,15 @@ fn connect_header(target_port: u16) -> [u8; 8] {
     [1, 1, 127, 0, 0, 1, high, low]
 }
 
+fn jls_tls(password: &str) -> rustls::ClientConfig {
+    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.jls_config = rustls::jls::JlsClientConfig::new(password, USER);
+    tls
+}
+
 async fn client(
     version: u32,
     peer: SocketAddr,
@@ -41,12 +52,7 @@ async fn client(
     password: &str,
     check_stats: bool,
 ) -> Result<()> {
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    tls.jls_config = rustls::jls::JlsClientConfig::new(password, USER);
-    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(password))?));
     config.version(version);
     let endpoint = endpoint(version, None)?;
     let connection = endpoint.connect_with(config, peer, SNI)?.await?;
@@ -56,11 +62,7 @@ async fn client(
     } else {
         None
     };
-    let (mut send, mut receive) = connection.open_bi().await?;
-    send.write_all(&connect_header(target_port)).await?;
-    send.write_all(MESSAGE).await?;
-    send.finish()?;
-    assert_eq!(receive.read_to_end(MESSAGE.len()).await?, MESSAGE);
+    assert_eq!(echo(&connection, target_port, false).await?, MESSAGE);
     if let Some(before) = before {
         assert!(connection_stats(&connection).await? > before);
         for (opcode, subcommand) in [(1, Some(1)), (2, Some(0)), (3, None)] {
@@ -69,6 +71,78 @@ async fn client(
     }
     // Keep the endpoint alive while it sends the ACK for the response FIN.
     let _ = tokio::time::timeout(Duration::from_millis(200), connection.closed()).await;
+    Ok(())
+}
+
+async fn echo(connection: &Connection, port: u16, early: bool) -> Result<Vec<u8>> {
+    let (mut send, mut receive) = connection.open_bi().await?;
+    assert_eq!(receive.is_0rtt(), early);
+    send.write_all(&connect_header(port)).await?;
+    send.write_all(MESSAGE).await?;
+    send.finish()?;
+    Ok(receive.read_to_end(MESSAGE.len()).await?)
+}
+
+async fn early_client(version: u32, peer: SocketAddr, target: u16, scenario: &str) -> Result<()> {
+    let cache = Arc::new(ClientSessionMemoryCache::new(8));
+    let name = ServerName::try_from(SNI)?;
+    let mut tls = jls_tls(PASSWORD);
+    tls.enable_early_data = true;
+    tls.resumption = Resumption::store(cache.clone());
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.version(version);
+    let initial = endpoint(version, None)?;
+    let connection = initial.connect_with(config.clone(), peer, SNI)?.await?;
+    assert_eq!(connection.is_jls(), Some(true));
+    assert_eq!(echo(&connection, target, false).await?, MESSAGE);
+    connection.handshake_confirmed().await?;
+    loop {
+        if let Some(ticket) = cache.take_tls13_ticket(&name) {
+            cache.insert_tls13_ticket(name.clone(), ticket);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    connection.close(0u32.into(), b"finished first connection");
+    if scenario == "reload" {
+        println!("ticket ready");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+    }
+    let resume_version = if scenario == "cross-version" {
+        if version == 1 { QUIC_VERSION_2 } else { 1 }
+    } else {
+        version
+    };
+    config.version(resume_version);
+    let resume = endpoint(resume_version, None)?;
+    let connecting = resume.connect_with(config, peer, SNI)?;
+    if scenario == "disabled" {
+        let connection = connecting
+            .into_0rtt()
+            .expect_err("unexpected 0-RTT keys")
+            .await?;
+        assert_eq!(connection.is_jls(), Some(true));
+        assert_eq!(echo(&connection, target, false).await?, MESSAGE);
+        return Ok(());
+    }
+    let connection = connecting.into_0rtt().map_err(|_| "missing early keys")?;
+    let response = echo(&connection, target, true).await;
+    connection.authenticated().await?;
+    assert_eq!(connection.is_jls(), Some(true));
+    if scenario == "resume" {
+        assert_eq!(response?, MESSAGE);
+    } else {
+        let error = response.expect_err("server unexpectedly accepted early data");
+        assert!(
+            matches!(
+                error.downcast_ref::<ReadToEndError>(),
+                Some(ReadToEndError::Read(ReadError::ZeroRttRejected))
+            ),
+            "{error}"
+        );
+        assert_eq!(echo(&connection, target, false).await?, MESSAGE);
+    }
     Ok(())
 }
 
@@ -214,6 +288,15 @@ async fn main() -> Result<()> {
                 .await
             }
             "listener" => listener(version).await,
+            "early-client" => {
+                early_client(
+                    version,
+                    args.next().ok_or("missing peer")?.parse()?,
+                    args.next().ok_or("missing target port")?.parse()?,
+                    &args.next().ok_or("missing early data scenario")?,
+                )
+                .await
+            }
             "cover-client" => {
                 cover_client(
                     version,
@@ -223,7 +306,10 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
-            _ => Err("expected client, listener, cover-client, cover-listener, or stats".into()),
+            _ => Err(
+                "expected client, listener, cover-client, cover-listener, early-client, or stats"
+                    .into(),
+            ),
         }
     };
     tokio::time::timeout(Duration::from_secs(4), run).await?

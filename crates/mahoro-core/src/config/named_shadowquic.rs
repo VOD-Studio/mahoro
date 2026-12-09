@@ -47,11 +47,11 @@ impl NamedShadowQuic {
         }
         let versions = parse_versions(&strings(fields, "quic-versions")?)?;
         let congestion = text("congestion-controller")?;
-        let unsupported_options = decode_flag(fields, "zero-rtt", false)?
-            || matches!(congestion.as_str(), "bbr" | "bbr_meta_v1" | "bbr_meta_v2")
-            || !matches!(text("up")?.as_str(), "" | "0")
-            || !matches!(text("down")?.as_str(), "" | "0")
-            || decode_flag(fields, "ignore-client-bandwidth", false)?;
+        let unsupported_options =
+            matches!(congestion.as_str(), "bbr" | "bbr_meta_v1" | "bbr_meta_v2")
+                || !matches!(text("up")?.as_str(), "" | "0")
+                || !matches!(text("down")?.as_str(), "" | "0")
+                || decode_flag(fields, "ignore-client-bandwidth", false)?;
         let upstream_sni = if sni.is_empty() {
             let host = split_tunnel_address(&upstream).map_or(upstream.as_str(), |(host, _)| host);
             if host.contains(':') || host.parse::<IpAddr>().is_ok() {
@@ -66,6 +66,7 @@ impl NamedShadowQuic {
             server: ServerOptions {
                 alpn,
                 versions,
+                zero_rtt: decode_flag(fields, "zero-rtt", false)?,
                 max_idle_time: Duration::from_millis(unsigned("max-idle-time", 30_000)?),
                 stream_window: unsigned("recv-window-conn", 15 * 1024 * 1024 / 10)?,
                 connection_window: unsigned("recv-window", 64 * 1024 * 1024 / 10)?,

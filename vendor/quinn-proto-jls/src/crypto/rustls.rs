@@ -495,6 +495,7 @@ impl std::error::Error for NoInitialCipherSuite {}
 /// [single]: crate::config::ServerConfig::with_single_cert()
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
+    v2_inner: Option<Arc<rustls::ServerConfig>>,
     initial: Suite,
 }
 
@@ -509,6 +510,7 @@ impl QuicServerConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            v2_inner: None,
         })
     }
 
@@ -520,9 +522,19 @@ impl QuicServerConfig {
         initial: Suite,
     ) -> Result<Self, NoInitialCipherSuite> {
         match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial, v2_inner: None }),
             _ => Err(NoInitialCipherSuite { specific: true }),
         }
+    }
+
+    /// Give QUIC v2 a separate stateful TLS session cache.
+    ///
+    /// Call this when enabling early data on an endpoint that also serves QUIC v1.
+    pub fn with_separate_v2_sessions(mut self, capacity: usize) -> Self {
+        let mut tls = self.inner.as_ref().clone();
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(capacity);
+        self.v2_inner = Some(Arc::new(tls));
+        self
     }
 
     /// Initialize a sane QUIC-compatible TLS server configuration
@@ -561,6 +573,7 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .ok_or(NoInitialCipherSuite { specific: false })?,
             inner,
+            v2_inner: None,
         })
     }
 }
@@ -571,6 +584,11 @@ impl crypto::ServerConfig for QuicServerConfig {
         version: u32,
         params: &TransportParameters,
     ) -> Box<dyn crypto::Session> {
+        let inner = if version == crate::QUIC_VERSION_2 {
+            self.v2_inner.as_ref().unwrap_or(&self.inner)
+        } else {
+            &self.inner
+        };
         // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
         let version = interpret_version(version).unwrap();
         Box::new(TlsSession {
@@ -578,7 +596,7 @@ impl crypto::ServerConfig for QuicServerConfig {
             got_handshake_data: false,
             next_secrets: None,
             inner: Connection::Server(
-                rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
+                rustls::quic::ServerConnection::new(inner.clone(), version, to_vec(params))
                     .unwrap(),
             ),
             suite: self.initial,

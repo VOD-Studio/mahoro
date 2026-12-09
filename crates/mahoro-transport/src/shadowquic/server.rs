@@ -29,6 +29,7 @@ const MIN_BURST: f64 = 1452.0;
 pub struct ServerOptions {
     pub alpn: Vec<String>,
     pub versions: Vec<u32>,
+    pub zero_rtt: bool,
     pub max_idle_time: Duration,
     pub stream_window: u64,
     pub connection_window: u64,
@@ -297,8 +298,14 @@ impl Server {
         options: &ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<(Self, mpsc::Receiver<FallbackFlow>)> {
-        let tls = JlsServer::tls_config(&options.upstream_sni, users, &options.alpn)?;
-        let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+        let mut tls = JlsServer::tls_config(&options.upstream_sni, users, &options.alpn)?;
+        if options.zero_rtt {
+            tls.max_early_data_size = u32::MAX;
+        }
+        let mut crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
+        if options.zero_rtt && options.versions.len() > 1 {
+            crypto = crypto.with_separate_v2_sessions(256);
+        }
         let mut transport = TransportConfig::default();
         let max_streams = u32::MAX.into();
         transport
@@ -365,8 +372,26 @@ impl Server {
         self.endpoint.accept().await
     }
 
-    pub async fn authenticate(incoming: quinn_jls::Incoming) -> Option<(Arc<Session>, String)> {
-        let connection = incoming.await.ok()?;
+    pub async fn authenticate(
+        incoming: quinn_jls::Incoming,
+        zero_rtt: bool,
+    ) -> Option<(Arc<Session>, String)> {
+        let connecting = incoming.accept().ok()?;
+        let connection = if zero_rtt {
+            match connecting.into_0rtt() {
+                Ok(connection) => {
+                    // The TLS backend consumes the stateful ticket and verifies its binder
+                    // before installing early keys. Wait if JLS has not classified the peer yet.
+                    if connection.jls_chosen_user().is_none() {
+                        connection.authenticated().await.ok()?;
+                    }
+                    connection
+                }
+                Err(connecting) => connecting.await.ok()?,
+            }
+        } else {
+            connecting.await.ok()?
+        };
         let Some(user) = connection.jls_chosen_user() else {
             connection.close(0u32.into(), b"JLS authentication failed");
             return None;
