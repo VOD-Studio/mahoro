@@ -1938,6 +1938,7 @@ pub struct VmessAdapter {
     security: VmessSecurity,
     options: VmessOptions,
     tls: Option<TlsClientOptions>,
+    tls_layer: TlsLayer,
     network: StreamNetwork,
     udp: bool,
     udp_mode: VmessUdpMode,
@@ -1974,6 +1975,7 @@ impl VmessAdapter {
             security,
             options: VmessOptions::default(),
             tls,
+            tls_layer: TlsLayer::Standard,
             network,
             udp,
             udp_mode: VmessUdpMode::Fixed,
@@ -1985,7 +1987,10 @@ impl VmessAdapter {
         dial_server_stream(
             &self.server,
             self.port,
-            self.tls.as_ref().map(StreamTls::from),
+            self.tls.as_ref().map(|options| StreamTls {
+                options,
+                layer: &self.tls_layer,
+            }),
             &self.network,
             ctx,
         )
@@ -2344,10 +2349,11 @@ fn parse_shadow_tls_plugin(
     })
 }
 
-fn parse_trojan_jls(
+fn parse_proxy_jls(
     fields: &StructureDecoder<'_>,
     server: &str,
     network: &StreamNetwork,
+    sni_key: &str,
 ) -> Result<Option<JlsClient>, String> {
     let options = match fields.get("jls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
@@ -2369,7 +2375,7 @@ fn parse_trojan_jls(
     }
     reject_conflicting_tls_options(fields, "jls-opts", &[("reality-opts", &["public-key"])])?;
     let sni = fields
-        .get_string_opt("sni")
+        .get_string_opt(sni_key)
         .map_err(|error| error.to_string())?
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| server.to_owned());
@@ -2380,6 +2386,38 @@ fn parse_trojan_jls(
         .map(|protocol| vec![protocol.to_owned()])
         .or(configured_alpn);
     JlsClient::new(sni, &username, &password, alpn).map(Some)
+}
+
+fn parse_vmess_jls(
+    fields: &StructureDecoder<'_>,
+    server: &str,
+    network: &StreamNetwork,
+    tls_enabled: bool,
+) -> Result<Option<JlsClient>, String> {
+    if let Some(DynValue::Map(options)) = fields.get("jls-opts") {
+        let options = StructureDecoder::new_proxy_or_inbound(options);
+        let unset: Vec<_> = ["password", "username"]
+            .into_iter()
+            .filter(|key| options.get(key).is_none())
+            .collect();
+        if !unset.is_empty() {
+            return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
+        }
+    }
+    let host = match network {
+        StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) if !ws.host.is_empty() => &ws.host,
+        _ => server,
+    };
+    let Some(jls) = parse_proxy_jls(fields, host, network, "servername")? else {
+        return Ok(None);
+    };
+    parse_shadow_tls(fields)?;
+    parse_restls(fields)?;
+    reject_conflicting_tls_options(fields, "jls-opts", &[("tlsmirror-opts", &["primary-key"])])?;
+    if !tls_enabled {
+        return Err("JLS requires TLS".to_owned());
+    }
+    Ok(Some(jls))
 }
 
 fn parse_jls_plugin(
@@ -3049,7 +3087,8 @@ fn parse_base_proxy(
                     .get_string_opt("name-cert-verify")
                     .map_err(|error| error.to_string())?
                     .filter(|name| !name.is_empty());
-            } else if let Some(jls) = parse_trojan_jls(&fields, &adapter.server, &adapter.network)?
+            } else if let Some(jls) =
+                parse_proxy_jls(&fields, &adapter.server, &adapter.network, "sni")?
             {
                 adapter.tls_layer = TlsLayer::Jls(jls);
             }
@@ -3090,6 +3129,15 @@ fn parse_base_proxy(
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;
+            let fields = StructureDecoder::new_proxy_or_inbound(map);
+            if let Some(jls) = parse_vmess_jls(
+                &fields,
+                &adapter.server,
+                &adapter.network,
+                adapter.tls.is_some(),
+            )? {
+                adapter.tls_layer = TlsLayer::Jls(jls);
+            }
             adapter.options.global_padding = get_bool(map, "global-padding", false);
             adapter.options.authenticated_length = get_bool(map, "authenticated-length", false);
             if let Some(raw) = get_str(map, "alterId") {

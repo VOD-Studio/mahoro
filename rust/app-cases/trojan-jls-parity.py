@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Trojan outbounds and named listeners over JLS with pinned mihomo."""
+"""Compare Trojan and VMess outbounds and named listeners over JLS with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -9,6 +9,7 @@ import runpy
 import socket
 import socketserver
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -27,28 +28,65 @@ LOOPBACK, GREETING, PAYLOAD, daemon, free_ports, proxy_client, read, request, se
 udp = snell["udp"]
 RATE = snell["FALLBACK_RATE"]
 INNER = "loopback-trojan-password"
+VMESS_UUID = "62072a54-1446-4d88-b4ac-f12e7cfedaf3"
 OUTER = {"username": "outside", "password": "loopback-jls-password"}
 CARRIERS = (("TCP", "tcp"), ("WebSocket", "ws"), ("HTTPUpgrade", "httpupgrade"), ("gRPC", "grpc"))
 
 
-def verify(client, server, cover, tcp_port, udp_port, *, reference_client):
+def check_vmess_configs(binary):
+    node = {"name": "Local", "type": "vmess", "server": LOOPBACK, "port": 33445, "alterId": 0,
+            "uuid": VMESS_UUID, "cipher": "aes-128-gcm", "tls": True,
+            "servername": "localhost", "jls-opts": OUTER}
+    cases = (
+        ({}, True),
+        ({"tls": False}, False),
+        ({"shadow-tls-opts": {"version": 2, "password": "fixture"}}, False),
+        ({"jls-opts": {}}, False),
+        ({"jls-opts": {"username": ""}}, False),
+        ({"tls": False, "jls-opts": {"username": "", "password": ""}}, True),
+    )
+    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-jls-config-") as home:
+        path = Path(home, "config.yaml")
+        for changes, valid in cases:
+            path.write_text(json.dumps({"proxies": [node | changes]}))
+            result = subprocess.run([binary, "-d", home, "-f", str(path), "-t"],
+                                    capture_output=True, timeout=5, text=True)
+            assert (result.returncode == 0) == valid, (binary, changes, result.stdout, result.stderr)
+    print(f"{binary}: {len(cases)} VMess JLS config validation cases passed", flush=True)
+
+
+def verify(client, server, cover, tcp_port, udp_port, *, reference_client, protocol):
     ctl, mixed, client_ctl, client_mixed, conflict, no_users, *ports = free_ports(6 + len(CARRIERS))
-    base = {"type": "trojan", "listen": LOOPBACK,
-            "users": [{"username": "inside", "password": INNER}]}
+    vmess = protocol == "vmess"
+    fields = {"uuid": VMESS_UUID} if vmess else {"password": INNER}
+    base = {"type": protocol, "listen": LOOPBACK, "users": [{"username": "inside", **fields}]}
+    if vmess:
+        base["users"][0]["alterId"] = 1
     layer = {"enable": True, "dest": f"{LOOPBACK}:{cover.server_address[1]}", "sni": "localhost",
              "users": [OUTER], "proxy": "Cover", "rate-limit": RATE}
     listeners, proxies = [], []
     for (name, network), port in zip(CARRIERS, ports, strict=True):
         listener = base | {"name": name, "port": port, "jls-config": layer}
-        proxy = {"name": name, "type": "trojan", "server": LOOPBACK, "port": port,
-                 "udp": True, "password": INNER, "sni": "localhost", "jls-opts": OUTER}
+        proxy = {"name": name, "type": protocol, "server": LOOPBACK, "port": port,
+                 "udp": True, **fields, "jls-opts": OUTER}
+        if vmess:
+            proxy.update({"tls": True, "cipher": "aes-128-gcm", "servername": "localhost",
+                          "alterId": int(network in ("tcp", "httpupgrade"))})
+        else:
+            proxy["sni"] = "localhost"
         if network == "tcp":
             proxy["alpn"] = ["http/1.1"]
             listener["jls-config"] = layer | {"alpn": ["http/1.1"]}
         if network in ("ws", "httpupgrade"):
-            listener["ws-path"] = "/trojan"
+            listener["ws-path"] = "/" + protocol
             proxy["network"] = "ws"
-            proxy["ws-opts"] = {"path": "/trojan", "v2ray-http-upgrade": network == "httpupgrade"}
+            proxy["ws-opts"] = {"path": "/" + protocol, "v2ray-http-upgrade": network == "httpupgrade"}
+            if vmess:
+                proxy["ws-opts"].update({"max-early-data": 8, "early-data-header-name": "Sec-WebSocket-Protocol",
+                                         "v2ray-http-upgrade-fast-open": network == "httpupgrade"})
+            if vmess and network == "ws":
+                del proxy["servername"]
+                proxy["ws-opts"]["headers"] = {"Host": "localhost"}
         if network == "grpc":
             listener["grpc-service-name"] = "Bridge"
             proxy["network"] = "grpc"
@@ -63,9 +101,10 @@ def verify(client, server, cover, tcp_port, udp_port, *, reference_client):
                 "certificate": "cover.pem", "private-key": "cover.key"},
         base | {"name": "NoUsers", "port": no_users, "jls-config": layer | {"users": []}},
     ])
+    wrong_inner = {"uuid": "654b2ec0-9de5-4969-a188-b68df2f90878"} if vmess else {"password": "wrong"}
     proxies.extend([
         proxies[0] | {"name": "WrongOuterPassword", "jls-opts": OUTER | {"password": "wrong"}},
-        proxies[0] | {"name": "WrongInnerPassword", "password": "wrong"},
+        proxies[0] | {"name": "WrongInnerPassword"} | wrong_inner,
     ])
     server_config = f"""mixed-port: {mixed}
 mode: rule
@@ -88,7 +127,7 @@ rules: ['MATCH,Choose']
 """
     cert, key = cover.identity
     fixtures = {"cover.pem": cert.read_bytes(), "cover.key": key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-jls-") as home:
+    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-jls-") as home:
         fallback = Path(home, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with (daemon(server, server_config, ctl, mixed, fixtures, env=env),
@@ -97,18 +136,21 @@ rules: ['MATCH,Choose']
                 assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 with ExitStack() as flows:
                     stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
+                    if vmess:
+                        stream.sendall(PAYLOAD)
                     assert read(stream, len(GREETING)) == GREETING
-                    stream.sendall(PAYLOAD)
+                    if not vmess:
+                        stream.sendall(PAYLOAD)
                     assert read(stream, len(PAYLOAD)) == PAYLOAD
                     sock = udp["start_client"](flows, seconds=5)
-                    udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"jls trojan udp")
+                    udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"jls udp")
                     ingress = {row["metadata"]["network"]: row for row in snapshot(ctl)["connections"]
                                if row["metadata"]["inboundName"] == name}
                     assert set(ingress) == {"tcp", "udp"}, ingress
-                    for protocol, row in ingress.items():
-                        assert row["metadata"]["type"] == "Trojan" and row["metadata"]["inboundUser"] == "inside", row
-                        assert row["chains"] == ["Relay" if protocol == "tcp" else "Datagram"], row
-                print(f"{client} -> {server}: Trojan JLS {name} TCP and UDP passed", flush=True)
+                    for transport, row in ingress.items():
+                        assert row["metadata"]["type"] == protocol.capitalize() and row["metadata"]["inboundUser"] == "inside", row
+                        assert row["chains"] == ["Relay" if transport == "tcp" else "Datagram"], row
+                print(f"{client} -> {server}: {protocol} JLS {name} TCP and UDP passed", flush=True)
 
             for name in ("WrongInnerPassword", "WrongOuterPassword"):
                 cover.client_hello.clear()
@@ -120,7 +162,7 @@ rules: ['MATCH,Choose']
                     assert cover.client_hello.wait(2), "outer authentication error did not route fallback"
             for port in (conflict, no_users):
                 trojan["tunnel"]["closed"](port)
-            print(f"{server}: Trojan and JLS credentials and listener security validation passed", flush=True)
+            print(f"{server}: {protocol} and JLS credentials and listener security validation passed", flush=True)
 
             context = ssl._create_unverified_context()
             with (socket.create_connection((LOOPBACK, ports[0]), timeout=5) as raw,
@@ -130,7 +172,7 @@ rules: ['MATCH,Choose']
                 stream.sendall(payload)
                 assert read(stream, len(payload)) == payload
                 assert time.monotonic() - start >= 0.65
-            print(f"{server}: Trojan JLS TLS fallback and rate limit passed", flush=True)
+            print(f"{server}: {protocol} JLS TLS fallback and rate limit passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
@@ -139,8 +181,13 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--protocol", choices=("trojan", "vmess"), default="trojan")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
+    if args.protocol == "vmess":
+        for binary in (args.original, args.build, args.front_door):
+            if binary:
+                check_vmess_configs(str(Path(binary).resolve()))
     with ExitStack() as stack:
         tls = snell["tls"]
         certificate = tls["v1"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
@@ -149,15 +196,15 @@ def main():
         cover.context.set_servername_callback(lambda *_: cover.client_hello.set())
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["restls"]["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        verify(original, original, cover, tcp, datagram, reference_client=True)
+        verify(original, original, cover, tcp, datagram, reference_client=True, protocol=args.protocol)
         for binary in (args.build, args.front_door):
             if binary:
                 binary = str(Path(binary).resolve())
-                verify(original, binary, cover, tcp, datagram, reference_client=True)
-                verify(binary, original, cover, tcp, datagram, reference_client=False)
+                verify(original, binary, cover, tcp, datagram, reference_client=True, protocol=args.protocol)
+                verify(binary, original, cover, tcp, datagram, reference_client=False, protocol=args.protocol)
         if args.build:
             build = str(Path(args.build).resolve())
-            verify(build, build, cover, tcp, datagram, reference_client=False)
+            verify(build, build, cover, tcp, datagram, reference_client=False, protocol=args.protocol)
 
 
 if __name__ == "__main__":
