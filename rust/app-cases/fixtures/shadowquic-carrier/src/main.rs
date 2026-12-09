@@ -1,14 +1,16 @@
 use std::error::Error;
 use std::net::{SocketAddr, UdpSocket};
+use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_jls::{
     ClientConfig, Connection, Endpoint, EndpointConfig, ReadError, ReadToEndError, ServerConfig,
-    TokioRuntime, rustls,
+    TokioRuntime, TransportConfig, rustls,
 };
 use quinn_proto_jls::QUIC_VERSION_2;
+use quinn_proto_jls::congestion::BrutalConfig;
 use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 
@@ -81,6 +83,53 @@ async fn echo(connection: &Connection, port: u16, early: bool) -> Result<Vec<u8>
     send.write_all(MESSAGE).await?;
     send.finish()?;
     Ok(receive.read_to_end(MESSAGE.len()).await?)
+}
+
+async fn brutal_loopback(version: u32) -> Result<()> {
+    const PAYLOAD_LEN: usize = 128 * 1024;
+    const RATE: u64 = 500_000;
+
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(1280).mtu_discovery_config(None);
+    transport
+        .congestion_controller_factory(Arc::new(BrutalConfig::new(NonZeroU64::new(RATE).unwrap())));
+    let transport = Arc::new(transport);
+
+    let mut server_config = jls_listener_config(false)?;
+    server_config.transport_config(transport.clone());
+    let server = endpoint(version, Some(server_config))?;
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(PASSWORD))?));
+    config.version(version).transport_config(transport);
+    let client = endpoint(version, None)?;
+    let connecting = client.connect_with(config, server.local_addr()?, SNI)?;
+
+    let serve = async {
+        let connection = server.accept().await.ok_or("missing JLS session")?.await?;
+        assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
+        let (mut send, mut receive) = connection.accept_bi().await?;
+        let payload = receive.read_to_end(PAYLOAD_LEN).await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+        send.stopped().await?;
+        Result::Ok(())
+    };
+    let round_trip = async {
+        let connection = connecting.await?;
+        assert_eq!(connection.is_jls(), Some(true));
+        let payload = vec![0x5b; PAYLOAD_LEN];
+        let start = Instant::now();
+        let (mut send, mut receive) = connection.open_bi().await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+        assert_eq!(receive.read_to_end(PAYLOAD_LEN).await?, payload);
+        let duration = start.elapsed();
+        assert!(duration >= Duration::from_millis(400), "{duration:?}");
+        println!("Brutal {PAYLOAD_LEN} bytes in each direction in {duration:?}");
+        let _ = tokio::time::timeout(Duration::from_millis(50), connection.closed()).await;
+        Result::Ok(())
+    };
+    tokio::try_join!(serve, round_trip)?;
+    Ok(())
 }
 
 async fn early_client(version: u32, peer: SocketAddr, target: u16, scenario: &str) -> Result<()> {
@@ -414,6 +463,7 @@ async fn main() -> Result<()> {
                 .await
             }
             "listener" => listener(version).await,
+            "brutal-loopback" => brutal_loopback(version).await,
             "early-listener" => {
                 early_listener(version, &args.next().ok_or("missing early data scenario")?).await
             }
@@ -436,7 +486,7 @@ async fn main() -> Result<()> {
                 .await
             }
             _ => Err(
-                "expected client, listener, cover-client, cover-listener, early-client, early-listener, or stats"
+                "expected client, listener, cover-client, cover-listener, early-client, early-listener, stats, or brutal-loopback"
                     .into(),
             ),
         }

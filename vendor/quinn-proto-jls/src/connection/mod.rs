@@ -20,6 +20,7 @@ use crate::{
     TransportErrorCode, VarInt,
     cid_queue::CidQueue,
     coding::BufMutExt,
+    congestion::Pacing,
     config::{ServerConfig, TransportConfig},
     connection::spaces::LostPacket,
     crypto::{self, KeyPair, Keys, PacketKey},
@@ -641,8 +642,12 @@ impl Connection {
                     } as u64;
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
-                    let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
+                    let datagram_size = segment_size as u64;
+                    if !self.path.congestion.can_send(
+                        self.path.in_flight.bytes,
+                        untracked_bytes,
+                        datagram_size,
+                    ) {
                         space_idx += 1;
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -652,14 +657,22 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
+                    let pacing = self
+                        .path
+                        .congestion
+                        .pacing(now, untracked_bytes, datagram_size);
+                    let delay = match pacing {
+                        Pacing::WaitUntil(deadline) => Some(deadline),
+                        Pacing::Ready if self.path.pacing.max_bytes_per_second().is_none() => None,
+                        _ => self.path.pacing.delay(
+                            self.path.rtt.get(),
+                            datagram_size + untracked_bytes,
+                            self.path.current_mtu(),
+                            self.path.congestion.window(),
+                            now,
+                        ),
+                    };
+                    if let Some(delay) = delay {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -1546,6 +1559,7 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut acked_on_path = 0;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1557,6 +1571,9 @@ impl Connection {
                     self.spaces[space].pending_acks.subtract_below(acked);
                 }
                 ack_eliciting_acked |= info.ack_eliciting;
+                if info.ack_eliciting && self.path.is_in_flight(&info) {
+                    acked_on_path += 1;
+                }
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
@@ -1598,7 +1615,8 @@ impl Connection {
         }
 
         // Must be called before crypto/pto_count are clobbered
-        self.detect_lost_packets(now, space, true);
+        let lost_on_path = self.detect_lost_packets(now, space, true);
+        self.report_packet_feedback(now, acked_on_path, lost_on_path);
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
@@ -1737,7 +1755,8 @@ impl Connection {
     fn on_loss_detection_timeout(&mut self, now: Instant) {
         if let Some((_, pn_space)) = self.loss_time_and_space() {
             // Time threshold loss Detection
-            self.detect_lost_packets(now, pn_space, false);
+            let lost_on_path = self.detect_lost_packets(now, pn_space, false);
+            self.report_packet_feedback(now, 0, lost_on_path);
             self.set_loss_detection_timer(now);
             return;
         }
@@ -1768,7 +1787,15 @@ impl Connection {
         self.set_loss_detection_timer(now);
     }
 
-    fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
+    fn report_packet_feedback(&mut self, now: Instant, acked: u64, lost: u64) {
+        if (acked != 0 || lost != 0) && self.path.challenge.is_none() {
+            self.path
+                .congestion
+                .on_packet_feedback(now, acked, lost, &self.path.rtt);
+        }
+    }
+
+    fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) -> u64 {
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
@@ -1844,6 +1871,8 @@ impl Connection {
 
         self.drain_lost_packets(now, pn_space);
 
+        let mut lost_on_path = 0;
+
         // OnPacketsLost
         if let Some(largest_lost) = lost_packets.last().cloned() {
             let mut lost_ack_eliciting = false;
@@ -1873,6 +1902,9 @@ impl Connection {
 
                 let in_flight = self.path.is_in_flight(&info);
                 lost_ack_eliciting |= in_flight;
+                if in_flight && info.ack_eliciting {
+                    lost_on_path += 1;
+                }
                 self.remove_in_flight(&info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
@@ -1914,10 +1946,14 @@ impl Connection {
         // Handle a lost MTU probe
         if let Some(packet) = lost_mtu_probe {
             let info = self.spaces[SpaceId::Data].take(packet).unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
+            if self.path.is_in_flight(&info) {
+                lost_on_path += 1;
+            }
             self.remove_in_flight(&info);
             self.path.mtud.on_probe_lost();
             self.stats.path.lost_plpmtud_probes += 1;
         }
+        lost_on_path
     }
 
     fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {

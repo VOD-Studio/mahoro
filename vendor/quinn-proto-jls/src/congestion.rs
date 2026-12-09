@@ -6,10 +6,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 mod bbr;
+mod brutal;
 mod cubic;
 mod new_reno;
 
 pub use bbr::{Bbr, BbrConfig};
+pub use brutal::{Brutal, BrutalConfig};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
@@ -66,6 +68,25 @@ pub trait Controller: Send + Sync {
     /// of packet reordering) are acknowledged after the congestion event was raised.
     fn on_spurious_congestion_event(&mut self) {}
 
+    /// Reports newly acknowledged and lost packets on the current path after updating its RTT.
+    #[allow(unused_variables)]
+    fn on_packet_feedback(&mut self, now: Instant, acked: u64, lost: u64, rtt: &RttEstimator) {}
+
+    /// Returns whether the next datagram fits the congestion controller's send allowance.
+    fn can_send(&self, in_flight: u64, pending: u64, datagram_size: u64) -> bool {
+        in_flight + pending + datagram_size <= self.window()
+    }
+
+    /// Allows a controller to choose the pacing deadline for the next datagram.
+    #[allow(unused_variables)]
+    fn pacing(&self, now: Instant, pending: u64, datagram_size: u64) -> Pacing {
+        Pacing::Default
+    }
+
+    /// Charges the encoded size of a transmitted packet to a controller's pacer.
+    #[allow(unused_variables)]
+    fn on_paced_transmit(&mut self, now: Instant, bytes: u64) {}
+
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
 
@@ -91,6 +112,16 @@ pub trait Controller: Send + Sync {
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+/// A congestion controller's pacing decision for the next datagram.
+pub enum Pacing {
+    /// Use the transport's window-based pacer.
+    Default,
+    /// The controller's pacing budget allows sending now.
+    Ready,
+    /// Wait for the controller's pacing budget to refill.
+    WaitUntil(Instant),
 }
 
 /// Common congestion controller metrics

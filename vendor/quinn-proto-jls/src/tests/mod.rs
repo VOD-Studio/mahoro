@@ -849,6 +849,58 @@ fn congestion() {
 }
 
 #[test]
+fn brutal_paces_quic_with_packet_loss_feedback() {
+    use std::num::NonZeroU64;
+
+    let _guard = subscribe();
+    const RATE: u64 = 1_000_000;
+    const MTU: u16 = 1280;
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(MTU).mtu_discovery_config(None);
+    transport.congestion_controller_factory(Arc::new(congestion::BrutalConfig::new(
+        NonZeroU64::new(RATE).unwrap(),
+    )));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    let (client_ch, server_ch) = pair.connect_with(config);
+
+    pair.time += Duration::from_millis(25);
+    let start = pair.time;
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let payload = vec![0x42; 192 * 1024];
+    let mut send = pair.client_send(client_ch, stream);
+    assert_eq!(send.write(&payload).unwrap(), payload.len());
+    send.finish().unwrap();
+
+    pair.client.drive(pair.time, pair.server.addr);
+    // The Brutal burst is ten datagrams. The current cwnd could send more than twice that.
+    assert_eq!(pair.client.outbound.len(), 10);
+    let _ = pair.client.outbound.pop_front().unwrap(); // Lose one packet before the first ACK.
+    assert_eq!(
+        pair.client.next_wakeup(),
+        Some(start + Duration::from_micros(1280)),
+    );
+    pair.drive();
+
+    let client = pair.client_conn_mut(client_ch);
+    assert_eq!(client.stats().path.lost_packets, 1);
+    let pace = client.congestion_state().metrics().pacing_rate.unwrap();
+    assert!(pace > RATE * 8 && pace < RATE * 10);
+    assert!(pair.time - start >= Duration::from_millis(150));
+
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream));
+    let mut recv = pair.server_recv(server_ch, stream);
+    let mut chunks = recv.read(true).unwrap();
+    let mut received = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    assert_eq!(received, payload);
+}
+
+#[test]
 fn full_initial_window() {
     let _guard = subscribe();
 

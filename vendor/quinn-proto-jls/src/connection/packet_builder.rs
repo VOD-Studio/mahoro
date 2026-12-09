@@ -217,6 +217,7 @@ impl PacketBuilder {
             return;
         };
 
+        conn.path.congestion.on_paced_transmit(now, size as u64);
         let size = match padded || ack_eliciting {
             true => size as u16,
             false => 0,
