@@ -15,12 +15,12 @@ use mahoro_core::config::{
 use mahoro_inbound::ProxyRoute;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
+use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
 use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_inbound::snell::SnellService;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::trojan::{
     TrojanConnection, TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
-    relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3,
 };
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -410,13 +410,15 @@ async fn serve(
                 Some(tls::Acceptor::Rustls(tls_config)) => {
                     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
+                        let _ =
+                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
                     }
                 }
                 #[cfg(feature = "controller-ech")]
                 Some(tls::Acceptor::Ech(acceptor)) => {
                     if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                        let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
+                        let _ =
+                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
                     }
                 }
                 None => match &config.shadow_tls {
@@ -429,8 +431,8 @@ async fn serve(
                         .await
                         .is_ok()
                         {
-                            let _ =
-                                handle_proxy(stream, connection, &config, &auth, &current).await;
+                            let _ = handle_proxy(stream, connection, &config, &auth, &current, "")
+                                .await;
                         }
                     }
                     Some(ShadowTls::V2(options)) => {
@@ -438,21 +440,23 @@ async fn serve(
                             relay_shadow_tls_v2(stream, options, current.running.tunnel.clone())
                                 .await
                         {
-                            let _ =
-                                handle_proxy(stream, connection, &config, &auth, &current).await;
+                            let _ = handle_proxy(stream, connection, &config, &auth, &current, "")
+                                .await;
                         }
                     }
                     Some(ShadowTls::V3(options)) => {
-                        if let Ok(Some(stream)) =
+                        if let Ok(Some((stream, user))) =
                             relay_shadow_tls_v3(stream, options, current.running.tunnel.clone())
                                 .await
                         {
                             let _ =
-                                handle_proxy(stream, connection, &config, &auth, &current).await;
+                                handle_proxy(stream, connection, &config, &auth, &current, user)
+                                    .await;
                         }
                     }
                     None => {
-                        let _ = handle_proxy(stream, connection, &config, &auth, &current).await;
+                        let _ =
+                            handle_proxy(stream, connection, &config, &auth, &current, "").await;
                     }
                 },
             }
@@ -475,6 +479,7 @@ async fn handle_proxy<IO>(
     config: &NamedProxyConfig,
     auth: &Authentication,
     current: &Live,
+    transport_user: &str,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -487,7 +492,9 @@ where
             return service.handle_tcp(stream, peer, local, route, tunnel).await;
         }
         Authentication::Snell(service) => {
-            return service.handle_tcp(stream, peer, local, route, tunnel).await;
+            return service
+                .handle_tcp(stream, peer, local, route, tunnel, transport_user)
+                .await;
         }
         Authentication::Trojan(users) => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {

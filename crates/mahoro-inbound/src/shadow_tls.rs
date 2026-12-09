@@ -1,3 +1,5 @@
+//! ShadowTLS handshakes routed through the inbound tunnel.
+
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -40,18 +42,21 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     mut client: IO,
     options: &ShadowTlsV3,
     tunnel: Arc<Tunnel>,
-) -> io::Result<Option<shadow_tls::V3Stream<IO>>> {
+) -> io::Result<Option<(shadow_tls::V3Stream<IO>, &str)>> {
     let mut hello = Vec::new();
     let name = shadow_tls::read_client_hello(&mut client, &mut hello)
         .await?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ShadowTLS v3 requires SNI"))?
         .to_owned();
-    let password = shadow_tls::authenticate_client_hello(
+    let user = shadow_tls::authenticate_client_hello(
         &hello,
-        options.users.iter().map(|user| user.password.as_str()),
+        options
+            .users
+            .iter()
+            .map(|user| (user, user.password.as_str())),
     );
     let wildcard = options.wildcard == ShadowTlsWildcard::All
-        || (options.wildcard == ShadowTlsWildcard::Authed && password.is_some());
+        || (options.wildcard == ShadowTlsWildcard::Authed && user.is_some());
     let upstream = if let Some(handshake) = options.by_server_name.get(&name) {
         dial_handshake(handshake, tunnel)?
     } else if wildcard {
@@ -68,7 +73,9 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     } else {
         dial_handshake(&options.handshake, tunnel)?
     };
-    shadow_tls::relay_v3(client, upstream, hello, password, options.strict).await
+    let password = user.map(|user| user.password.as_str());
+    let stream = shadow_tls::relay_v3(client, upstream, hello, password, options.strict).await?;
+    Ok(stream.map(|stream| (stream, user.map_or("", |user| user.name.as_str()))))
 }
 
 fn dial_handshake(handshake: &ShadowTlsHandshake, tunnel: Arc<Tunnel>) -> io::Result<DuplexStream> {

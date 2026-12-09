@@ -4,6 +4,7 @@
 
 pub mod http;
 pub mod mixed;
+pub mod shadow_tls;
 pub mod shadowsocks;
 pub mod snell;
 pub mod socks;

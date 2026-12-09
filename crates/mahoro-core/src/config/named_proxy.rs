@@ -349,8 +349,9 @@ impl NamedProxyConfig {
                 mode,
                 obfs_mode,
             });
+            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             NamedProxyProtocol::Snell {
-                extra_transport: encrypted_transport_needed(&fields, false),
+                extra_transport: encrypted_transport_needed(&fields, shadow_tls.is_some()),
             }
         } else {
             NamedProxyProtocol::Http

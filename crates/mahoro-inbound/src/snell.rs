@@ -44,6 +44,7 @@ impl SnellService {
         local: SocketAddr,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
+        transport_user: &str,
     ) -> io::Result<()> {
         let mut http;
         let mut tls;
@@ -58,15 +59,14 @@ impl SnellService {
             }
             None => &mut stream,
         };
-        let metadata = |target: &SocksAddr, client_id| {
-            let mut metadata = socks_addr_to_metadata(
-                target,
-                InboundType::Snell,
-                peer,
-                local,
-                route.name,
-                client_id,
-            );
+        let metadata = |target: &SocksAddr, client_id: String| {
+            let user = if client_id.is_empty() {
+                transport_user.to_owned()
+            } else {
+                client_id
+            };
+            let mut metadata =
+                socks_addr_to_metadata(target, InboundType::Snell, peer, local, route.name, user);
             metadata.special_proxy = route.proxy.to_owned();
             metadata.special_rules = route.rule.to_owned();
             metadata

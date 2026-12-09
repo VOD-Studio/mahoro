@@ -39,11 +39,11 @@ pub fn finalize_client_hello(hello: &mut [u8], password: &[u8]) -> io::Result<()
     Ok(())
 }
 
-/// Finds the configured password whose MAC matches the ClientHello session ID.
-pub fn authenticate_client_hello<'a>(
+/// Finds the configured user whose password authenticates the ClientHello session ID.
+pub fn authenticate_client_hello<'a, User>(
     record: &[u8],
-    passwords: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
+    users: impl IntoIterator<Item = (User, &'a str)>,
+) -> Option<User> {
     let id_end = SESSION_LEN_OFFSET + 1 + SESSION_LEN;
     if record.len() < id_end
         || record[0] != HANDSHAKE
@@ -53,13 +53,14 @@ pub fn authenticate_client_hello<'a>(
         return None;
     }
     let tag_start = id_end - TAG_LEN;
-    passwords.into_iter().find(|password| {
+    users.into_iter().find_map(|(user, password)| {
         let mut mac = new_mac(password.as_bytes());
         mac.update(&record[HEADER_LEN..tag_start]);
         mac.update(&[0; TAG_LEN]);
         mac.update(&record[id_end..]);
         mac.verify_truncated_left(&record[tag_start..id_end])
-            .is_ok()
+            .ok()
+            .map(|()| user)
     })
 }
 

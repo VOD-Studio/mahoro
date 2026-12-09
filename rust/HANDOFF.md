@@ -129,7 +129,9 @@
 
 - Snell v6 出站支持默认、`unshaped` 和显式配置的 `unsafe-raw`。独立 Mahoro 和 Front Door 与参考 mihomo 各通过 TCP **3/3**、UDP **4/4**、复用 **3/3**，涵盖确认后转发、SOCKS5 上游、跨目标复用、并发隔离和取消后重建。默认记录层用固定盐对照参考 Go 的 32 组 PSK 和 384 条记录，覆盖全部填充生成和交错分支，记录字节及分帧上限摘要一致。Front Door 回退日志为空。
 
-- Go mihomo 客户端连接独立 Mahoro 和 Front Door 的 Snell v1–v6 命名入站，各通过 TCP **15/15**、UDP **16/16** 和复用 **12/12**。用例覆盖默认 v4、v1–v5 HTTP/TLS obfs、v6 三种模式、IPv4 最大载荷和 IPv6、跨目标复用及控制面取消。额外实测覆盖 **15/15** 配置校验、端口占用时回滚、释放端口后重试，以及移动端口和更换 PSK 后存量 TCP 连接继续转发。单元测试覆盖 Ping/Pong、客户端 ID、认证结束帧和域名 UDP 请求。Front Door 回退日志为空。Snell 的 ShadowTLS、Restls 和 JLS 承载仍待迁移。[TCP 对照](app-cases/snell-tcp-parity.py) [UDP 对照](app-cases/snell-udp-parity.py) [复用对照](app-cases/snell-reuse-parity.py)
+- Go mihomo 客户端连接独立 Mahoro 和 Front Door 的 Snell v1–v6 命名入站，各通过 TCP **15/15**、UDP **16/16** 和复用 **12/12**。用例覆盖默认 v4、v1–v5 HTTP/TLS obfs、v6 三种模式、IPv4 最大载荷和 IPv6、跨目标复用及控制面取消。额外实测覆盖 **15/15** 配置校验、端口占用时回滚、释放端口后重试，以及移动端口和更换 PSK 后存量 TCP 连接继续转发。单元测试覆盖 Ping/Pong、客户端 ID、认证结束帧和域名 UDP 请求。Front Door 回退日志为空。[TCP 对照](app-cases/snell-tcp-parity.py) [UDP 对照](app-cases/snell-udp-parity.py) [复用对照](app-cases/snell-reuse-parity.py)
+
+- Snell 命名入站接入 ShadowTLS v1/v2/v3。独立 Mahoro 和 Front Door 使用参考 mihomo 客户端各通过 **5/5**，每项均检查 TCP 和 UDP。用例覆盖 TLS 1.2/1.3、Snell v3–v6、精确 SNI、两名 v3 用户的独立路由和普通 TLS 回落。Snell 提供客户端 ID 时优先采用该 ID。Front Door 回退日志为空。Snell 出站的 ShadowTLS 以及双向 Restls 和 JLS 仍待迁移。[ShadowTLS 入站对照](app-cases/snell-shadowtls-parity.py)
 
 ## SOCKS5 UDP
 
