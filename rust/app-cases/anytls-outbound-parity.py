@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import queue
 import runpy
 import socketserver
 import ssl
@@ -195,41 +196,78 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
     scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
+    scope.add_argument("--fingerprints-only", action="store_true", help="compare only fingerprinted TLS")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
         cert, key = stack.enter_context(provider["loopback_certificate"](CERTIFICATE_NAME))
-        security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
         first, second = [stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
                          for _ in range(2)]
         echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        echo_v6 = stack.enter_context(serving(udp["EchoV6"](("::1", 0), udp["Echo"])))
-        for binary in (original, args.build, args.front_door):
-            if binary:
-                verify(str(Path(binary).resolve()), original, cert, key, first, second, echo, echo_v6, security)
-        if args.front_door:
-            verify_fingerprint_fallback(str(Path(args.front_door).resolve()), original, cert, key, first, echo)
+        binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door) if binary]
+        if not args.fingerprints_only:
+            security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
+            security[0].extend(
+                (f"{name}Chrome", server, client | {"client-fingerprint": "chrome"})
+                for name, server, client in tuple(security[0])
+                if name in ("ECH", "MutualTLS", "ShadowTLS1")
+            )
+            echo_v6 = stack.enter_context(serving(udp["EchoV6"](("::1", 0), udp["Echo"])))
+            for binary in binaries:
+                verify(binary, original, cert, key, first, second, echo, echo_v6, security)
+        if not args.base_only:
+            compare_fingerprints(binaries, original, cert, key, first, echo)
 
 
-def verify_fingerprint_fallback(binary, original, cert, key, target, echo):
+def compare_fingerprints(binaries, original, cert, key, target, echo):
+    tls = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
+    for profile in (*tls["FINGERPRINTS"], "random"):
+        expected = None
+        for binary in binaries:
+            print(f"{binary}: AnyTLS fingerprint {profile}", flush=True)
+            hello = verify_fingerprint(binary, original, cert, key, target, echo, tls, profile)
+            if binary == original:
+                expected = hello
+            elif profile not in ("random", "randomized"):
+                assert hello == expected, (profile, expected, hello)
+    print(f"AnyTLS fingerprint parity passed for {len(tls['FINGERPRINTS']) + 1} profiles per binary", flush=True)
+
+
+def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile):
     relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [listener(port)]}
-    config = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,Browser"],
-              "proxies": [node("Browser", port, fingerprint, **{"client-fingerprint": "chrome"})]}
     with ExitStack() as flows:
         directory = flows.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-browser-"))
         fallback = Path(directory, "fallback.log")
+        capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), tls["Capture"])
+        capture.daemon_threads = True
+        capture.upstream = (LOOPBACK, port)
+        capture.fingerprint, capture.hellos, capture.alerts = profile, queue.Queue(), None
+        capture_port = flows.enter_context(serving(capture))
+        config = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,Browser"], "log-level": "warning",
+                  "proxies": [node("Browser", capture_port, fingerprint,
+                                   **{"client-fingerprint": profile, "disable-reuse": True})]}
         flows.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
         flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
-        stream = flows.enter_context(proxy_client(mixed, target, "socks5"))
-        reuse["exchange"](stream, b"explicit browser fingerprint")
-        sock = udp["start_client"](flows, seconds=5)
-        udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"UDP through fallback")
-        assert len(fallback.read_text().splitlines()) == 1
-    print("Front Door: explicit Chrome fingerprint forwarded by pinned Mihomo", flush=True)
+        if profile in tls["PSK_PRESETS"]:
+            tls["vmess"]["brutal"]["failed_tunnel"](mixed, target)
+            sock = udp["start_client"](flows, seconds=0.6)
+            udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"empty PSK")
+            assert capture.hellos.empty(), "empty PSK sent a ClientHello"
+            hello = None
+        else:
+            stream = flows.enter_context(proxy_client(mixed, target, "socks5"))
+            reuse["exchange"](stream, b"fingerprinted AnyTLS TCP")
+            hello, _ = capture.hellos.get(timeout=5)
+            sock = udp["start_client"](flows, seconds=5)
+            udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"fingerprinted AnyTLS UDP")
+            udp_hello, _ = capture.hellos.get(timeout=5)
+            assert hello == udp_hello, (hello, udp_hello)
+        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        return hello
 
 
 if __name__ == "__main__":

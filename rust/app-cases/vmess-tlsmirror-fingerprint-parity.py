@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack, suppress
+import errno
 from pathlib import Path
 import queue
 import runpy
@@ -175,7 +176,11 @@ class Capture(socketserver.BaseRequestHandler):
                             self.read_alerts(records)
                         routes[source].sendall(data)
                     else:
-                        routes.pop(source).shutdown(socket.SHUT_WR)
+                        try:
+                            routes.pop(source).shutdown(socket.SHUT_WR)
+                        except OSError as error:
+                            if error.errno != errno.ENOTCONN:
+                                raise
 
     def read_alerts(self, records):
         while len(records) >= 5:

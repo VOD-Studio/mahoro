@@ -8,6 +8,7 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_tls::client::TlsClientOptions;
+use mahoro_tls::fingerprint;
 use mahoro_transport::anytls::{PoolOptions, SessionPool};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::uot::{UotClient, UotVersion};
@@ -18,7 +19,7 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, configured_browser_fingerprint, ech,
+    ClientKeyFiles, ShadowTlsClient, StreamNetwork, StreamTls, TlsLayer, ech,
     metadata_to_socks_addr, parse_proxy_jls, parse_restls, parse_shadow_tls, parse_tls_opts,
     resolve_target_addrs, wrap_server_tls,
 };
@@ -89,10 +90,8 @@ impl AnyTlsAdapter {
             .filter(|sni| !sni.is_empty())
             .or_else(|| Some(server.clone()));
         tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
+        tls.client_fingerprint = text("client-fingerprint")?;
         let ech = ech::parse(map.get("ech-opts"))?;
-        if configured_browser_fingerprint(&fields)? {
-            return Err("requested AnyTLS client fingerprint is unavailable".to_owned());
-        }
         let tls_layer = if let Some(layer) = parse_shadow_tls(&fields)? {
             if !map.contains_key("alpn") {
                 tls.alpn = ["h2", "http/1.1"].map(str::to_owned).to_vec();
@@ -106,6 +105,18 @@ impl AnyTlsAdapter {
             tls.ech = ech;
             TlsLayer::Standard
         };
+        if !matches!(
+            tls_layer,
+            TlsLayer::Standard | TlsLayer::ShadowTls(ShadowTlsClient::V1)
+        ) && tls
+            .client_fingerprint
+            .as_deref()
+            .is_some_and(fingerprint::supported)
+        {
+            return Err(
+                "requested AnyTLS client fingerprint is unavailable for this TLS layer".to_owned(),
+            );
+        }
         let client_key_files = if matches!(tls_layer, TlsLayer::Standard | TlsLayer::ShadowTls(_)) {
             ClientKeyFiles::configure(
                 &mut tls,
@@ -167,6 +178,19 @@ impl AnyTlsAdapter {
             };
         let options =
             ClientKeyFiles::tls_options(&self.tls, self.client_key_files.as_ref()).await?;
+        if matches!(self.tls_layer, TlsLayer::Standard)
+            && options
+                .client_fingerprint
+                .as_deref()
+                .is_some_and(fingerprint::supported)
+        {
+            let peer = tcp.remote_ip();
+            let options = ech::resolve(&options, &self.server, ctx).await?;
+            let stream = fingerprint::connect(tcp, &options, &self.server, false)
+                .await
+                .map_err(|(error, _)| io::Error::other(error))?;
+            return Ok((Box::new(stream), peer));
+        }
         let tls = StreamTls {
             options: &options,
             layer: &self.tls_layer,
