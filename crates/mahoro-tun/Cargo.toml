@@ -15,11 +15,14 @@ workspace = true
 default = ["tun-userspace"]
 tun-userspace = []
 android-cmfa = []
-ip-stack = ["dep:futures-util", "dep:ipnet", "dep:tokio", "dep:tokio-smoltcp", "dep:tokio-util"]
+ip-stack = ["dep:bytes", "dep:futures-util", "dep:getrandom", "dep:ipnet", "dep:tcpip", "dep:tokio", "dep:tokio-smoltcp", "dep:tokio-util"]
 [dependencies]
+bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
+getrandom = { version = "0.4", optional = true }
 ipnet = { version = "2", optional = true }
-tokio = { version = "1", features = ["macros", "sync"], optional = true }
+tcpip = { version = "0.2", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync"], optional = true }
 tokio-smoltcp = { version = "=0.5.2", default-features = false, features = ["proto-ipv4", "proto-ipv6"], optional = true }
 tokio-util = { version = "0.7", optional = true }
 

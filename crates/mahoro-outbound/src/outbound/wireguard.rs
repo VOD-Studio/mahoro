@@ -20,7 +20,7 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{IpFamily, NameServer};
 use mahoro_net::dialer::DialOptions;
-use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpStream};
+use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpCongestion, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio::time::Instant;
@@ -39,6 +39,7 @@ pub(super) struct WireGuard {
     peers: Vec<PeerConfig>,
     keepalive: Option<u16>,
     mtu: u16,
+    congestion: Option<TcpCongestion>,
     udp: bool,
     preference: DirectIpPreference,
     nameservers: Vec<NameServer>,
@@ -76,24 +77,7 @@ impl WireGuard {
         let refresh_interval = number(config, "refresh-server-ip-interval")?;
         let refresh_interval =
             (refresh_interval != 0).then(|| Duration::from_secs(refresh_interval.max(0) as u64));
-        if let Some(DynValue::Map(stack)) = config.get("ip-stack") {
-            let config = StructureDecoder::new_weak(stack);
-            let mode = string(&config, "mode")?.to_lowercase();
-            if !matches!(mode.as_str(), "" | "auto" | "mips" | "gvisor") {
-                return Err(format!(
-                    "invalid IP stack mode {mode:?}; expected auto, gvisor, or mips"
-                ));
-            }
-            if mode == "gvisor" && !mahoro_tun::feature_tags().contains(&"with_gvisor") {
-                return Err("gVisor IP stack requires the with_gvisor build tag".to_owned());
-            }
-            if !string(&config, "congestion-controller")?.is_empty() {
-                return Err(
-                    "WireGuard congestion-controller overrides are not available in this build"
-                        .to_owned(),
-                );
-            }
-        }
+        let congestion = tcp_congestion(config)?;
         let reserved = reserved(config)?.unwrap_or_default();
         let local_addresses = local_addresses(config)?;
         let private_key = StaticSecret::from(key(&string(config, "private-key")?, "private key")?);
@@ -148,6 +132,7 @@ impl WireGuard {
             local_addresses,
             peers,
             mtu,
+            congestion,
             keepalive: (keepalive != 0).then_some(keepalive),
             udp: flag(config, "udp")?,
             preference: DirectIpPreference::from_config(&string(config, "ip-version")?),
@@ -257,7 +242,8 @@ impl WireGuard {
             }
             peers.push(peer);
         }
-        let (stack, input, output) = IpStack::open(&self.local_addresses, self.mtu);
+        let (stack, input, output) =
+            IpStack::open(&self.local_addresses, self.mtu, self.congestion)?;
         let mut options: DialOptions = context.dialer.default_options().clone();
         if self.interface.is_some() {
             options.interface_name.clone_from(&self.interface);
@@ -365,6 +351,42 @@ fn string(config: &StructureDecoder<'_>, name: &str) -> Result<String, String> {
         .get_string_opt(name)
         .map(|value| value.unwrap_or_default())
         .map_err(|error| error.to_string())
+}
+
+fn tcp_congestion(config: &StructureDecoder<'_>) -> Result<Option<TcpCongestion>, String> {
+    let config = match config.get("ip-stack") {
+        Some(DynValue::Map(stack)) => StructureDecoder::new_weak(stack),
+        None | Some(DynValue::Null) => return Ok(Some(TcpCongestion::Cubic)),
+        _ => return Err("invalid IP stack configuration".to_owned()),
+    };
+    let mode = string(&config, "mode")?.to_lowercase();
+    if !matches!(mode.as_str(), "" | "auto" | "mips" | "gvisor") {
+        return Err(format!(
+            "invalid IP stack mode {mode:?}; expected auto, gvisor, or mips"
+        ));
+    }
+    if mode == "gvisor" && !mahoro_tun::feature_tags().contains(&"with_gvisor") {
+        return Err("gVisor IP stack requires the with_gvisor build tag".to_owned());
+    }
+    let controller = string(&config, "congestion-controller")?.to_lowercase();
+    let congestion = match controller.as_str() {
+        "" | "cubic" => Some(TcpCongestion::Cubic),
+        "reno" => Some(TcpCongestion::Reno),
+        "bbr3" => Some(TcpCongestion::Bbr3),
+        "bbr" if mode == "gvisor" => None,
+        "bbr" => {
+            return Err(
+                "WireGuard BBR congestion controller is not available in this build".to_owned(),
+            );
+        }
+        _ => {
+            return Err(format!(
+                "invalid IP stack congestion controller {controller:?}; expected cubic, reno, bbr, or bbr3"
+            ));
+        }
+    };
+    // The reference gVisor stack uses its own TCP defaults regardless of this setting.
+    Ok(congestion.filter(|_| mode != "gvisor"))
 }
 
 fn list(config: &StructureDecoder<'_>, name: &str) -> Result<Vec<String>, String> {

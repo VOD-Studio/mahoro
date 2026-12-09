@@ -91,7 +91,7 @@ def node(peer):
             "pre-shared-key": peer["psk"]}
 
 
-def config(mixed, first, second=None, upstream=None):
+def config(mixed, first, second=None, upstream=None, ip_stack=None):
     wg = {"name": "wg", "type": "wireguard", "private-key": first["private"],
           "ip": "10.173.0.2/32", "ipv6": "fd73::2/128", "udp": True, "mtu": 1408,
           "persistent-keepalive": 1}
@@ -104,6 +104,8 @@ def config(mixed, first, second=None, upstream=None):
     if upstream:
         wg["dialer-proxy"] = upstream["name"]
         proxies.append(upstream)
+    if ip_stack is not None:
+        wg["ip-stack"] = ip_stack
     return json.dumps({"mixed-port": mixed, "ipv6": True, "proxies": proxies,
                        "log-level": "debug", "rules": ["MATCH,wg"]})
 
@@ -138,12 +140,15 @@ def check_udp(mixed, services):
             assert client.recvfrom(4096) == (response, (LOOPBACK, mixed))
 
 
-def verify(binary, first, fallback_log, second=None, upstream=None):
+def verify(binary, first, fallback_log, second=None, upstream=None, ip_stack=None):
     mixed, controller_port = free_ports(2)
-    name = "multi-peer" if second else "SOCKS5 upstream" if upstream else "single peer"
+    if ip_stack:
+        name = f"congestion {ip_stack['congestion-controller']} ({ip_stack.get('mode', 'auto')})"
+    else:
+        name = "multi-peer" if second else "SOCKS5 upstream" if upstream else "single peer"
     print(f"{binary.name}: testing {name}", flush=True)
     services = [first["echo"][0], second["echo"][1]] if second else first["echo"]
-    with daemon(str(binary), config(mixed, first, second, upstream), controller_port, mixed,
+    with daemon(str(binary), config(mixed, first, second, upstream, ip_stack), controller_port, mixed,
                 env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}):
         status, _, description = request(controller_port, "GET", "/proxies/wg")
         assert status == 200 and description["type"] == "WireGuard" and description["udp"] is True
@@ -152,6 +157,22 @@ def verify(binary, first, fallback_log, second=None, upstream=None):
         check_udp(mixed, services)
     assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
     print(f"{binary.name}: {name} IPv4/IPv6 TCP and UDP passed", flush=True)
+
+
+def verify_congestion(binary, fixture, fallback_log):
+    with peer(fixture, "10.173.0.1", "fd73::1") as first:
+        for options in ({"mode": "auto", "congestion-controller": "reno"},
+                        {"mode": "MiPs", "congestion-controller": "CuBiC"},
+                        {"congestion-controller": "bbr3"},
+                        {"mode": "gvisor", "congestion-controller": "bbr"}):
+            verify(binary, first, fallback_log, ip_stack=options)
+        with tempfile.TemporaryDirectory(prefix="mahoro-wg-config-") as home:
+            path = Path(home, "config.yaml")
+            path.write_text(config(0, first, ip_stack={"congestion-controller": "unknown"}))
+            result = subprocess.run([str(binary), "-d", home, "-f", str(path), "-t"],
+                                    capture_output=True, text=True, timeout=5)
+            diagnostic = (result.stdout + result.stderr).replace(r'\"', '"')
+            assert result.returncode != 0 and 'invalid IP stack congestion controller "unknown"' in diagnostic, diagnostic
 
 
 class EndpointForwarder(socketserver.BaseRequestHandler):
@@ -407,7 +428,9 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
-    parser.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
+    selection.add_argument("--only-congestion", action="store_true", help="only run congestion control cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -416,6 +439,9 @@ def main():
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+            if args.only_congestion:
+                verify_congestion(binary, fixture, fallback_log)
+                continue
             if not args.only_dns:
                 with peer(fixture, "10.173.0.1", "fd73::1") as first:
                     verify(binary, first, fallback_log)
@@ -427,6 +453,7 @@ def main():
                 for use_relay in (False, True):
                     verify_refresh(binary, fixture, fallback_log, use_relay)
                 verify_reconnect(binary, fixture, fallback_log)
+                verify_congestion(binary, fixture, fallback_log)
             for protocol in ("udp", "tcp", "tls"):
                 verify_remote_dns(binary, fixture, fallback_log, protocol)
 

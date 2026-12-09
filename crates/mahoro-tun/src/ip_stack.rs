@@ -7,8 +7,8 @@ use std::task::{Context, Poll};
 
 use futures_util::{Sink, Stream};
 use ipnet::IpNet;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
-pub use tokio_smoltcp::TcpStream;
 use tokio_smoltcp::device::AsyncDevice;
 use tokio_smoltcp::smoltcp::{
     iface::Config,
@@ -18,9 +18,29 @@ use tokio_smoltcp::smoltcp::{
 use tokio_smoltcp::{Net, NetConfig, UdpSocket};
 use tokio_util::sync::PollSender;
 
+mod paced;
+
 const QUEUE: usize = 128;
 
-pub struct IpStack {
+#[derive(Clone, Copy, Debug)]
+pub enum TcpCongestion {
+    Reno,
+    Cubic,
+    Bbr3,
+}
+
+pub trait IpStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> IpStream for T {}
+pub type TcpStream = Box<dyn IpStream>;
+
+pub struct IpStack(Stack);
+
+enum Stack {
+    Smoltcp(SmoltcpStack),
+    Paced(paced::Stack),
+}
+
+struct SmoltcpStack {
     v4: Option<Net>,
     v6: Option<Net>,
 }
@@ -45,9 +65,22 @@ impl IpInput {
 }
 
 impl IpStack {
-    pub fn open(addrs: &[IpNet], mtu: u16) -> (Self, IpInput, mpsc::Receiver<Vec<u8>>) {
+    pub fn open(
+        addrs: &[IpNet],
+        mtu: u16,
+        congestion: Option<TcpCongestion>,
+    ) -> io::Result<(Self, IpInput, mpsc::Receiver<Vec<u8>>)> {
         let (tx, rx) = mpsc::channel(QUEUE);
-        let mut stack = Self { v4: None, v6: None };
+        if let Some(congestion) = congestion {
+            let (input, incoming) = mpsc::channel(QUEUE);
+            let stack = paced::Stack::open(addrs, mtu, congestion, incoming, tx)?;
+            let input = IpInput {
+                v4: Some(input.clone()),
+                v6: Some(input),
+            };
+            return Ok((Self(Stack::Paced(stack)), input, rx));
+        }
+        let mut stack = SmoltcpStack { v4: None, v6: None };
         let mut input = IpInput { v4: None, v6: None };
         for addr in addrs {
             let (net, tx_input) = open_network(*addr, mtu, tx.clone());
@@ -62,10 +95,26 @@ impl IpStack {
                 }
             }
         }
-        (stack, input, rx)
+        Ok((Self(Stack::Smoltcp(stack)), input, rx))
     }
 
     pub async fn connect_tcp(&self, address: SocketAddr) -> io::Result<TcpStream> {
+        match &self.0 {
+            Stack::Smoltcp(stack) => Ok(Box::new(stack.connect_tcp(address).await?)),
+            Stack::Paced(stack) => Ok(Box::new(stack.connect_tcp(address).await?)),
+        }
+    }
+
+    pub async fn bind_udp(&self) -> io::Result<IpDatagram> {
+        match &self.0 {
+            Stack::Smoltcp(stack) => Ok(IpDatagram(Datagram::Smoltcp(stack.bind_udp().await?))),
+            Stack::Paced(stack) => Ok(IpDatagram(Datagram::Paced(stack.bind_udp()?))),
+        }
+    }
+}
+
+impl SmoltcpStack {
+    async fn connect_tcp(&self, address: SocketAddr) -> io::Result<tokio_smoltcp::TcpStream> {
         let stack = if address.is_ipv4() {
             &self.v4
         } else {
@@ -78,7 +127,7 @@ impl IpStack {
             .await
     }
 
-    pub async fn bind_udp(&self) -> io::Result<IpDatagram> {
+    async fn bind_udp(&self) -> io::Result<SmoltcpDatagram> {
         let v4 = match &self.v4 {
             Some(net) => Some(net.udp_bind((Ipv4Addr::UNSPECIFIED, 0).into()).await?),
             None => None,
@@ -92,17 +141,50 @@ impl IpStack {
             Some(net) => Some(net.udp_bind((Ipv6Addr::UNSPECIFIED, port).into()).await?),
             None => None,
         };
-        Ok(IpDatagram { v4, v6 })
+        Ok(SmoltcpDatagram { v4, v6 })
     }
 }
 
-pub struct IpDatagram {
+pub struct IpDatagram(Datagram);
+
+enum Datagram {
+    Smoltcp(SmoltcpDatagram),
+    Paced(tcpip::UdpSocket),
+}
+
+struct SmoltcpDatagram {
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
 }
 
 impl IpDatagram {
     pub async fn send_to(&self, bytes: &[u8], address: SocketAddr) -> io::Result<usize> {
+        match &self.0 {
+            Datagram::Smoltcp(socket) => socket.send_to(bytes, address).await,
+            Datagram::Paced(socket) => {
+                socket
+                    .send_to(bytes::Bytes::copy_from_slice(bytes), address)
+                    .await?;
+                Ok(bytes.len())
+            }
+        }
+    }
+
+    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match &self.0 {
+            Datagram::Smoltcp(socket) => socket.recv_from(buffer).await,
+            Datagram::Paced(socket) => {
+                let packet = socket.recv().await?;
+                let length = buffer.len().min(packet.payload.len());
+                buffer[..length].copy_from_slice(&packet.payload[..length]);
+                Ok((length, packet.src))
+            }
+        }
+    }
+}
+
+impl SmoltcpDatagram {
+    async fn send_to(&self, bytes: &[u8], address: SocketAddr) -> io::Result<usize> {
         let socket = if address.is_ipv4() {
             &self.v4
         } else {
@@ -115,7 +197,7 @@ impl IpDatagram {
             .await
     }
 
-    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         std::future::poll_fn(|cx| {
             for socket in self.v4.iter().chain(&self.v6) {
                 if let Poll::Ready(result) = socket.poll_recv_from(cx, buffer) {
