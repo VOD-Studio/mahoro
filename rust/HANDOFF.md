@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **77 / 187**。Hysteria 1 已验证 UDP 承载、v3 鉴权与 TCP/UDP 会话，并接通鉴权后的 Brutal 切换。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **78 / 187**。Hysteria 1 单端口 TCP/UDP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -199,7 +199,8 @@
 - `wechat-video` 承载使用 13 字节前缀，同一套接字的发送端共用递增序列号，到达 32 位上限后回绕。启用和省略 XPlus 密钥时，IPv4 和 IPv6 各通过固定版 Go 的 QUIC 流与数据报回显，共 **4/4**。Go 对端同时检查收到的头部固定字段，Rust 单元测试校验序列号的字节序和回绕。[固定版 WeChat UDP](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/conns/wechat/obfs.go)
 - v3 客户端完成控制流鉴权与 TCP 请求。同一 QUIC 会话并发处理常规确认和 Fast Open，固定版 Go 对端核对二进制凭据、两个方向的带宽、域名和 IPv6 目标、目标拒绝以及半关闭后的 128 KiB 回显。普通 UDP、XPlus UDP、WeChat 和 WeChat XPlus 共 **4/4** 组通过，另实测错误凭据触发 QUIC 应用关闭码 2。Rust 对超过 65,535 字节的凭据和目标名返回输入错误。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/core/protocol.go)
 - v3 客户端使用双向控制流维持 UDP 关联，并根据 QUIC DATAGRAM 上限拆分大报文。IPv4 普通 UDP 和 IPv6 WeChat XPlus 两组实机均通过空报文、24 KiB 报文、乱序和重复分片、域名与 IP、两条关联使用相同消息 ID、双向关闭与关联 ID 重用。Rust 独立维护每条关联的重组状态，报文上限为 65,535 字节。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
-- 鉴权成功后，服务端通告正数接收速率时切换到 Hysteria Brutal，速率为零时沿用握手的拥塞控制器。拥塞窗口、发送间隔、低 RTT、小于窗口边界的放行、ACK 样本阈值及丢包补偿，与固定版 Go 的 **12/12** 组取样一致。TCP 实机核对切换前后的控制器和补偿后的发送速率，UDP 重跑也通过。守护进程出站接入及会话重连仍待迁移。[Go 轨迹探针](app-cases/fixtures/hysteria-brutal-trace.go) · [固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/congestion/brutal.go)
+- 鉴权成功后，服务端通告正数接收速率时切换到 Hysteria Brutal，速率为零时沿用握手的拥塞控制器。拥塞窗口、发送间隔、低 RTT、小于窗口边界的放行、ACK 样本阈值及丢包补偿，与固定版 Go 的 **12/12** 组取样一致。TCP 实机核对切换前后的控制器和补偿后的发送速率，UDP 重跑也通过。[Go 轨迹探针](app-cases/fixtures/hysteria-brutal-trace.go) · [固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/congestion/brutal.go)
+- `type: hysteria` 已接入出站。固定版 Mihomo、独立 Mahoro、Front Door 各通过 **7/7**，覆盖普通 UDP、XPlus UDP、两种 WeChat 模式、IPv4/IPv6、SOCKS5 `dialer-proxy`、并发 TCP 与 UDP 共用连接、服务端关闭后的重连，以及 12 KiB UDP 报文。核对 `auth` 覆盖 `auth-str`、速率别名、控制面类型和 TFO、CA、独立证书验证名、证书固定、ECH 与文件式双向 TLS，拒绝错误指纹或鉴权。Go 基准通过进程 CA 文件信任夹具证书，Rust 使用配置内的 CA。Front Door 回退日志为空。UDP 端口跳跃与 FakeTCP 待迁移。[出站实机对照](app-cases/hysteria-outbound-parity.py)
 
 ## ShadowQUIC
 
@@ -559,6 +560,7 @@ MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchang
 MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_mekya_client_exchanges_with_the_pinned_go_listener -- --ignored --nocapture
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-hysteria-udp-go-peer ../../rust/app-cases/fixtures/hysteria-udp-peer.go)
 MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer cargo test -p mahoro-transport hysteria -- --include-ignored --nocapture
+python3 rust/app-cases/hysteria-outbound-parity.py --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 cargo test -p mahoro-transport tlsmirror
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --front-door rust/app/target/debug/mihomo

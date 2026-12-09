@@ -25,7 +25,7 @@ use quinn_jls::{
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 
-use super::metadata_to_socks_addr;
+use super::{metadata_to_socks_addr, quic_socket::RoutedSocket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
@@ -33,7 +33,6 @@ use crate::adapter::{
 };
 
 mod resumption;
-mod routed_socket;
 use resumption::SessionTickets;
 
 pub(super) struct ShadowQuic {
@@ -209,7 +208,7 @@ impl ShadowQuic {
             Endpoint::new_with_abstract_socket(
                 endpoint_config,
                 None,
-                Box::new(routed_socket::RoutedSocket::new(socket, peer)),
+                Box::new(RoutedSocket::new(socket, peer)),
                 runtime,
             )?
         } else {

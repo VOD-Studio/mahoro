@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/hysteria/conns/udp"
 	"github.com/metacubex/mihomo/transport/hysteria/conns/wechat"
@@ -64,6 +65,9 @@ func (c checkWeChatHeader) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func wrap(socket net.PacketConn, mode string) net.PacketConn {
 	key := []byte{0, 'f', 'i', 'x', 't', 'u', 'r', 'e', 255}
+	if value := os.Getenv("MAHORO_HYSTERIA_OBFS"); value != "" {
+		key = []byte(value)
+	}
 	switch mode {
 	case "plain":
 		return socket
@@ -87,15 +91,35 @@ func main() {
 	defer socket.Close()
 
 	cert := certificate()
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert}, NextProtos: []string{"hysteria"}, MinVersion: tls.VersionTLS13,
+	}
+	if alpn := os.Getenv("MAHORO_HYSTERIA_ALPN"); alpn != "" {
+		tlsConfig.NextProtos = []string{alpn}
+	}
+	if names := os.Getenv("MAHORO_HYSTERIA_ECH_KEY"); names != "" {
+		check(ech.LoadECHKey(names, tlsConfig))
+	}
+	if ca := os.Getenv("MAHORO_HYSTERIA_CLIENT_CA"); ca != "" {
+		tlsConfig.ClientCAs = x509.NewCertPool()
+		if !tlsConfig.ClientCAs.AppendCertsFromPEM([]byte(ca)) {
+			panic("invalid Hysteria fixture client CA")
+		}
+		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	}
 	listener, err := quic.Listen(
 		wrap(socket, os.Args[2]),
-		&tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"hysteria"}},
+		tlsConfig,
 		&quic.Config{EnableDatagrams: true, DisablePathMTUDiscovery: true},
 	)
 	check(err)
 	defer listener.Close()
 	fmt.Println(listener.Addr())
 	fmt.Println(hex.EncodeToString(cert.Certificate[0]))
+	if os.Args[3] == "outbound" {
+		serveOutbound(listener)
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -156,7 +180,11 @@ func authenticate(ctx context.Context, conn *quic.Conn) bool {
 	if hello.SendBPS != 75_000_000 || hello.RecvBPS != 120_000_000 {
 		panic(fmt.Sprintf("unexpected Hysteria rates %d/%d", hello.SendBPS, hello.RecvBPS))
 	}
-	if !bytes.Equal(hello.Auth, []byte{'h', 0, 255}) {
+	expectedAuth := []byte{'h', 0, 255}
+	if value := os.Getenv("MAHORO_HYSTERIA_AUTH"); value != "" {
+		expectedAuth = []byte(value)
+	}
+	if !bytes.Equal(hello.Auth, expectedAuth) {
 		check(core.WriteServerHello(control, core.ServerHello{Message: "invalid fixture credentials"}))
 		waitClosed(ctx, conn)
 		var closed *quic.ApplicationError
@@ -170,6 +198,77 @@ func authenticate(ctx context.Context, conn *quic.Conn) bool {
 		OK: true, SendBPS: 93_000_000, RecvBPS: 64_000_000, Message: "welcome",
 	}))
 	return true
+}
+
+func serveOutbound(listener *quic.Listener) {
+	for id := 1; ; id++ {
+		conn, err := listener.Accept(context.Background())
+		check(err)
+		go proxyConnection(conn, id)
+	}
+}
+
+func proxyConnection(conn *quic.Conn, id int) {
+	ctx, cancel := context.WithTimeout(conn.Context(), 10*time.Second)
+	defer cancel()
+	if !authenticate(ctx, conn) {
+		return
+	}
+	state := conn.ConnectionState().TLS
+	fmt.Printf("authenticated %d %s %t %d\n", id, state.ServerName, state.ECHAccepted, len(state.PeerCertificates))
+	go func() {
+		for {
+			wire, err := conn.ReceiveDatagram(conn.Context())
+			if err != nil {
+				return
+			}
+			if err := conn.SendDatagram(wire); err != nil {
+				fmt.Fprintf(os.Stderr, "echo Hysteria datagram: %v\n", err)
+				return
+			}
+		}
+	}()
+	var nextID uint32 = 1
+	for {
+		stream, err := conn.AcceptStream(conn.Context())
+		if err != nil {
+			return
+		}
+		go handleProxyStream(conn, stream, nextID)
+		nextID++
+	}
+}
+
+func handleProxyStream(conn *quic.Conn, stream *quic.Stream, id uint32) {
+	defer stream.Close()
+	request, err := core.ReadClientRequest(stream)
+	if err != nil {
+		return
+	}
+	if request.UDP {
+		if request.Host != "" || request.Port != 0 {
+			panic("unexpected target in Hysteria UDP association request")
+		}
+		if core.WriteServerResponse(stream, core.ServerResponse{OK: true, UDPSessionID: id}) == nil {
+			io.Copy(io.Discard, stream)
+		}
+		return
+	}
+	if request.Host == "reconnect.example" {
+		if core.WriteServerResponse(stream, core.ServerResponse{OK: true}) == nil {
+			stream.Write([]byte("reconnect"))
+			stream.Close()
+			time.AfterFunc(100*time.Millisecond, func() { conn.CloseWithError(0, "fixture reconnect") })
+		}
+		return
+	}
+	if request.Host != "echo.example" || request.Port != 8080 {
+		core.WriteServerResponse(stream, core.ServerResponse{Message: "unexpected Hysteria target"})
+		return
+	}
+	if core.WriteServerResponse(stream, core.ServerResponse{OK: true}) == nil {
+		io.Copy(stream, stream)
+	}
 }
 
 func echoTCP(stream *quic.Stream) {

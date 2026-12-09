@@ -214,10 +214,20 @@ mod shaped {
     adapt_hpke!(rustls_shaped);
 }
 
+mod quic {
+    use super::*;
+
+    adapt_hpke!(rustls_jls);
+}
+
 pub(crate) fn all_suites() -> &'static [&'static dyn rustls::crypto::hpke::Hpke] {
     standard::all_suites()
 }
 
 pub(crate) fn shaped_suites() -> &'static [&'static dyn rustls_shaped::crypto::hpke::Hpke] {
     shaped::all_suites()
+}
+
+pub(crate) fn quic_suites() -> &'static [&'static dyn rustls_jls::crypto::hpke::Hpke] {
+    quic::all_suites()
 }

@@ -232,25 +232,36 @@ pub(crate) fn custom_certificate_verifier(
     certificate_name: Option<&str>,
     provider: Arc<CryptoProvider>,
 ) -> Result<Option<Arc<dyn ServerCertVerifier>>, TlsClientError> {
-    let verifier: Arc<dyn ServerCertVerifier> =
-        if let Some(fp) = opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty()) {
-            Arc::new(FingerprintVerifier::new(fp, certificate_name, provider)?)
-        } else if let Some(name) = certificate_name {
-            let server_name = ServerName::try_from(name.to_owned())
-                .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
-            let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?;
-            let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|error| CaError::Tls(error.to_string()))?;
-            Arc::new(NamedServerVerifier {
-                server_name,
-                verifier,
-            })
-        } else if opts.skip_cert_verify {
-            Arc::new(InsecureSkipVerify::new(provider))
-        } else {
-            return Ok(None);
-        };
+    custom_certificate_verifier_with_roots(opts, certificate_name, provider, || {
+        build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)
+    })
+}
+
+pub(crate) fn custom_certificate_verifier_with_roots(
+    opts: &TlsClientOptions,
+    certificate_name: Option<&str>,
+    provider: Arc<CryptoProvider>,
+    roots: impl FnOnce() -> Result<rustls::RootCertStore, CaError>,
+) -> Result<Option<Arc<dyn ServerCertVerifier>>, TlsClientError> {
+    let verifier: Arc<dyn ServerCertVerifier> = if let Some(fp) =
+        opts.fingerprint.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        Arc::new(FingerprintVerifier::new(fp, certificate_name, provider)?)
+    } else if let Some(name) = certificate_name {
+        let server_name = ServerName::try_from(name.to_owned())
+            .map_err(|_| TlsClientError::InvalidServerName(name.to_owned()))?;
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots()?), provider)
+            .build()
+            .map_err(|error| CaError::Tls(error.to_string()))?;
+        Arc::new(NamedServerVerifier {
+            server_name,
+            verifier,
+        })
+    } else if opts.skip_cert_verify {
+        Arc::new(InsecureSkipVerify::new(provider))
+    } else {
+        return Ok(None);
+    };
     Ok(Some(verifier))
 }
 

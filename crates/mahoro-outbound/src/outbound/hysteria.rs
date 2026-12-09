@@ -1,0 +1,447 @@
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use mahoro_common::bandwidth::parse_bandwidth;
+use mahoro_common::metadata::Metadata;
+use mahoro_common::structure::StructureDecoder;
+use mahoro_dns::resolver::DnsResolver;
+use mahoro_net::datagram_queue::wildcard_addr;
+use mahoro_tls::client::{EchSource, TlsClientOptions};
+use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketCodec};
+use mahoro_transport::hysteria::{Association, Session};
+use mahoro_transport::shadowquic::configure_receive_windows;
+use mahoro_transport::socks5::SocksAddr;
+use quinn_jls::congestion::ControllerSwitch;
+use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
+use quinn_jls::{
+    ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
+};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+use super::quic_socket::RoutedSocket;
+use super::{ClientKeyFiles, ech};
+use crate::adapter::{
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
+    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
+    resolve_direct_udp_target, resolve_udp_target, with_pending_handshake, with_remote_ip,
+};
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Udp,
+    WeChat,
+}
+
+pub(super) struct Hysteria {
+    name: String,
+    server: String,
+    port: u16,
+    protocol: Protocol,
+    tls: TlsClientOptions,
+    client_files: Option<ClientKeyFiles>,
+    transport: TransportConfig,
+    auth: Vec<u8>,
+    obfs_key: Option<Vec<u8>>,
+    send_bps: u64,
+    receive_bps: u64,
+    interface: Option<String>,
+    mark: Option<u32>,
+    preference: DirectIpPreference,
+    fast_open: bool,
+    active: Mutex<Option<Active>>,
+    delays: DelayStore,
+}
+
+struct Active {
+    context: PooledDialContext,
+    roots: Vec<String>,
+    session: Arc<Session>,
+}
+
+impl Hysteria {
+    pub(super) fn from_config(
+        name: String,
+        server: String,
+        port: u16,
+        fields: &StructureDecoder<'_>,
+        home: &Path,
+    ) -> Result<Self, String> {
+        let text = |key| {
+            fields
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())
+        };
+        let flag = |key| {
+            fields
+                .get_bool_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        let integer = |key| {
+            fields
+                .get_i64_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        let window = |key| {
+            let value = integer(key)?;
+            u64::try_from(value)
+                .ok()
+                .and_then(|value| VarInt::from_u64(value).ok())
+                .ok_or_else(|| format!("invalid Hysteria {key}: {value}"))
+        };
+        let protocol = text("obfs-protocol")?
+            .filter(|value| !value.is_empty())
+            .or(text("protocol")?)
+            .unwrap_or_default();
+        let protocol = match protocol.as_str() {
+            "" | "udp" => Protocol::Udp,
+            "wechat-video" => Protocol::WeChat,
+            other => return Err(format!("unsupported Hysteria transport protocol: {other}")),
+        };
+        if matches!(protocol, Protocol::Udp)
+            && text("ports")?.is_some_and(|ports| !ports.is_empty())
+        {
+            return Err("Hysteria UDP port hopping is unsupported".to_owned());
+        }
+        let mut tls = TlsClientOptions {
+            server_name: text("sni")?.filter(|value| !value.is_empty()),
+            certificate_name: text("name-cert-verify")?.filter(|value| !value.is_empty()),
+            alpn: fields
+                .get_string_slice_opt("alpn")
+                .map_err(|error| error.to_string())?
+                .unwrap_or_else(|| vec!["hysteria".to_owned()]),
+            skip_cert_verify: flag("skip-cert-verify")?,
+            fingerprint: text("fingerprint")?.filter(|value| !value.is_empty()),
+            ech: ech::parse(fields.get("ech-opts"))?,
+            ..Default::default()
+        };
+        let client_files = ClientKeyFiles::configure(
+            &mut tls,
+            home,
+            text("certificate")?,
+            text("private-key")?,
+            "Hysteria",
+        )?;
+        if let Some(fingerprint) = &tls.fingerprint {
+            mahoro_tls::ca::parse_fingerprint(fingerprint).map_err(|error| error.to_string())?;
+        }
+        if matches!(tls.ech, Some(EchSource::Config(_))) || tls.client_cert_pem.is_some() {
+            // Validate static credentials and ECH lists during configuration testing.
+            let mut static_tls = tls.clone();
+            if matches!(static_tls.ech, Some(EchSource::Dns(_))) {
+                static_tls.ech = None;
+            }
+            mahoro_tls::quic::client_config(&static_tls, mihomo_quic_provider())
+                .map_err(|error| error.to_string())?;
+        }
+        let auth = match text("auth")?.filter(|value| !value.is_empty()) {
+            Some(value) => STANDARD
+                .decode(value.replace(['\r', '\n'], ""))
+                .map_err(|error| error.to_string())?,
+            None => text("auth-str")?.unwrap_or_default().into_bytes(),
+        };
+        let rate = |key, override_key, direction| {
+            let value = text(key)?.ok_or_else(|| format!("missing required key '{key}'"))?;
+            let rate = parse_bandwidth(&value);
+            if rate == 0 {
+                return Err(format!("invaild {direction} speed: {value}"));
+            }
+            let override_rate = integer(override_key)?;
+            Ok(if override_rate == 0 {
+                rate
+            } else {
+                override_rate.wrapping_mul(125_000) as u64
+            })
+        };
+        let send_bps = rate("up", "up-speed", "upload")?;
+        let receive_bps = rate("down", "down-speed", "download")?;
+        let mut transport = TransportConfig::default();
+        let connection_window = window("recv-window")?;
+        // Mihomo uses its default stream windows whenever recv-window is unset.
+        let stream_window = if connection_window == 0u32.into() {
+            0u32.into()
+        } else {
+            window("recv-window-conn")?
+        };
+        configure_receive_windows(&mut transport, stream_window, connection_window);
+        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        if flag("disable-mtu-discovery")? {
+            transport.mtu_discovery_config(None);
+        }
+        Ok(Self {
+            name,
+            server,
+            port,
+            protocol,
+            tls,
+            client_files,
+            transport,
+            auth,
+            obfs_key: text("obfs")?
+                .filter(|value| !value.is_empty())
+                .map(String::into_bytes),
+            send_bps,
+            receive_bps,
+            interface: text("interface-name")?.filter(|value| !value.is_empty()),
+            mark: Some(integer("routing-mark")? as u32).filter(|mark| *mark != 0),
+            preference: DirectIpPreference::from_config(&text("ip-version")?.unwrap_or_default()),
+            fast_open: flag("fast-open")?,
+            active: Mutex::default(),
+            delays: DelayStore::default(),
+        })
+    }
+
+    fn codec(&self) -> Option<PacketCodec> {
+        match self.protocol {
+            Protocol::Udp => self.obfs_key.as_deref().map(PacketCodec::xplus),
+            Protocol::WeChat => Some(PacketCodec::wechat(self.obfs_key.as_deref())),
+        }
+    }
+
+    async fn session(&self, context: &DialContext) -> io::Result<Arc<Session>> {
+        let mut active = self.active.lock().await;
+        let roots = context.custom_trust_certificates();
+        if let Some(carrier) = active.as_ref()
+            && carrier.context.matches(context)
+            && carrier.roots == roots
+            && !carrier.session.is_closed()
+        {
+            return Ok(carrier.session.clone());
+        }
+        let session = self.open_session(context, roots).await?;
+        *active = Some(Active {
+            context: PooledDialContext::new(context),
+            roots: roots.to_vec(),
+            session: session.clone(),
+        });
+        Ok(session)
+    }
+
+    async fn open_session(
+        &self,
+        context: &DialContext,
+        roots: &[String],
+    ) -> io::Result<Arc<Session>> {
+        let mut options = context.dialer.default_options().clone();
+        options.interface_name = self.interface.clone().or(options.interface_name);
+        options.routing_mark = self.mark.or(options.routing_mark);
+        timeout(options.connect_timeout, async {
+            let peer = resolve_direct_udp_target(
+                context.resolver.proxy_server(),
+                &Metadata {
+                    host: self.server.clone(),
+                    dst_ip: self.server.parse().ok(),
+                    dst_port: self.port,
+                    ..Default::default()
+                },
+                self.preference,
+            )
+            .await?;
+            let tls = ech::resolve(&self.tls, &self.server, context).await?;
+            let tls = ClientKeyFiles::tls_options(&tls, self.client_files.as_ref()).await?;
+            let mut tls = tls.into_owned();
+            tls.custom_ca_pems.extend_from_slice(roots);
+            let sni = tls.server_name.as_deref().unwrap_or(&self.server);
+            let tls_config = mahoro_tls::quic::client_config(&tls, mihomo_quic_provider())
+                .map_err(io::Error::other)?;
+            let crypto = QuicClientConfig::try_from(tls_config).map_err(io::Error::other)?;
+            let controller = ControllerSwitch::default();
+            let mut transport = self.transport.clone();
+            transport.congestion_controller_switch(controller.clone());
+            let mut config = ClientConfig::new(Arc::new(crypto));
+            config.transport_config(Arc::new(transport));
+
+            let endpoint_config = EndpointConfig::default();
+            let runtime = Arc::new(TokioRuntime);
+            let codec = self.codec();
+            let endpoint = if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
+                Endpoint::new_with_abstract_socket(
+                    endpoint_config,
+                    None,
+                    Box::new(RoutedSocket::with_codec(socket, peer, codec)),
+                    runtime,
+                )?
+            } else {
+                let socket = context
+                    .dialer
+                    .bind_udp(wildcard_addr(peer), Some(&options))?;
+                if let Some(codec) = codec {
+                    Endpoint::new_with_abstract_socket(
+                        endpoint_config,
+                        None,
+                        Box::new(ObfuscatedSocket::new(socket, codec)),
+                        runtime,
+                    )?
+                } else {
+                    Endpoint::new(endpoint_config, None, socket.into_std()?, runtime)?
+                }
+            };
+            let connection = endpoint
+                .connect_with(config, peer, sni)
+                .map_err(io::Error::other)?
+                .await
+                .map_err(io::Error::other)?;
+            Session::authenticate(
+                endpoint,
+                connection,
+                &controller,
+                self.send_bps,
+                self.receive_bps,
+                &self.auth,
+            )
+            .await
+        })
+        .await?
+    }
+
+    async fn request<T, Fut>(
+        &self,
+        context: &DialContext,
+        open: impl Fn(Arc<Session>) -> Fut,
+    ) -> io::Result<(Arc<Session>, T)>
+    where
+        Fut: Future<Output = io::Result<T>>,
+    {
+        let session = self.session(context).await?;
+        match open(session.clone()).await {
+            Ok(stream) => Ok((session, stream)),
+            Err(error)
+                if session.is_closed()
+                    && error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<ConnectionError>()) =>
+            {
+                let session = self.session(context).await?;
+                let stream = open(session.clone()).await?;
+                Ok((session, stream))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl ProxyAdapter for Hysteria {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn proxy_type(&self) -> ProxyType {
+        ProxyType::Hysteria
+    }
+    fn support_udp(&self) -> bool {
+        true
+    }
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delays.history()
+    }
+    fn record_delay(&self, delay: u16) {
+        self.delays.push(delay);
+    }
+    fn delay_store(&self) -> Option<&DelayStore> {
+        Some(&self.delays)
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let destination = super::metadata_to_socks_addr(metadata)?;
+            let host = match &destination {
+                SocksAddr::Domain(host, _) => host.clone(),
+                SocksAddr::Ipv4(ip, _) => ip.to_string(),
+                SocksAddr::Ipv6(ip, _) => ip.to_string(),
+            };
+            let host = host.as_str();
+            let port = destination.port();
+            let (session, stream) = self
+                .request(context, |session| async move {
+                    session.connect(host, port, self.fast_open).await
+                })
+                .await?;
+            let peer = Some(session.remote_addr().ip());
+            Ok(if self.fast_open {
+                with_pending_handshake(Box::new(stream), peer)
+            } else {
+                with_remote_ip(Box::new(stream), peer)
+            })
+        })
+    }
+
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let (session, association) = self
+                .request(context, |session| async move { session.associate().await })
+                .await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(HysteriaDatagram {
+                    association,
+                    resolver: context.resolver.clone(),
+                }),
+                destination,
+                direct_ip_preference: None,
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: session.remote_addr().ip().to_string(),
+            })
+        })
+    }
+}
+
+struct HysteriaDatagram {
+    association: Association,
+    resolver: Arc<DnsResolver>,
+}
+
+impl DatagramSocket for HysteriaDatagram {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            self.association
+                .send_to(payload, &target.ip().to_string(), target.port())
+                .await
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            let (packet, address) = self.association.recv_from().await?;
+            let source = match address {
+                SocksAddr::Domain(host, dst_port) => {
+                    resolve_udp_target(
+                        &self.resolver,
+                        &Metadata {
+                            host,
+                            dst_port,
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                }
+                SocksAddr::Ipv4(ip, port) => (ip, port).into(),
+                SocksAddr::Ipv6(ip, port) => (ip, port).into(),
+            };
+            let len = buffer.len().min(packet.len());
+            buffer[..len].copy_from_slice(&packet[..len]);
+            Ok((len, source))
+        })
+    }
+}

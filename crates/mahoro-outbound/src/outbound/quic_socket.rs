@@ -1,10 +1,12 @@
+use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use mahoro_net::datagram_queue::{ConnectedDatagram, DatagramIo, DatagramQueue, wildcard_addr};
+use mahoro_transport::hysteria::udp::PacketCodec;
 use quinn_jls::udp::{RecvMeta, Transmit};
 use quinn_jls::{AsyncUdpSocket, UdpSender};
 use tokio_util::sync::PollSender;
@@ -14,6 +16,7 @@ use crate::adapter::DatagramSocket;
 struct ConnectedProxy {
     socket: Box<dyn DatagramSocket>,
     peer: SocketAddr,
+    codec: Option<Arc<PacketCodec>>,
 }
 
 impl ConnectedDatagram for ConnectedProxy {
@@ -37,6 +40,15 @@ impl ConnectedDatagram for ConnectedProxy {
                 if peer.ip().to_canonical() == self.peer.ip().to_canonical()
                     && peer.port() == self.peer.port()
                 {
+                    if let Some(codec) = &self.codec {
+                        let wire = packet.get_mut(..size).ok_or(io::ErrorKind::InvalidData)?;
+                        let Some(payload) = codec.decode(wire) else {
+                            continue;
+                        };
+                        let len = payload.len();
+                        packet.copy_within(size - len..size, 0);
+                        return Ok(len);
+                    }
                     return Ok(size);
                 }
             }
@@ -44,23 +56,48 @@ impl ConnectedDatagram for ConnectedProxy {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct RoutedSocket(DatagramQueue);
+pub(super) struct RoutedSocket {
+    queue: DatagramQueue,
+    codec: Option<Arc<PacketCodec>>,
+}
+
+impl fmt::Debug for RoutedSocket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RoutedSocket")
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
 
 impl RoutedSocket {
     pub(super) fn new(socket: Box<dyn DatagramSocket>, peer: SocketAddr) -> Self {
-        Self(DatagramQueue::new(Box::new(ConnectedProxy {
-            socket,
-            peer,
-        })))
+        Self::with_codec(socket, peer, None)
+    }
+
+    pub(super) fn with_codec(
+        socket: Box<dyn DatagramSocket>,
+        peer: SocketAddr,
+        codec: Option<PacketCodec>,
+    ) -> Self {
+        let codec = codec.map(Arc::new);
+        Self {
+            queue: DatagramQueue::new(Box::new(ConnectedProxy {
+                socket,
+                peer,
+                codec: codec.clone(),
+            })),
+            codec,
+        }
     }
 }
 
 impl AsyncUdpSocket for RoutedSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
         Box::pin(RoutedSender {
-            sender: Mutex::new(PollSender::new(self.0.sender())),
-            peer: self.0.peer(),
+            sender: Mutex::new(PollSender::new(self.queue.sender())),
+            peer: self.queue.peer(),
+            codec: self.codec.clone(),
         })
     }
 
@@ -70,24 +107,33 @@ impl AsyncUdpSocket for RoutedSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let len = ready!(self.0.poll_recv(cx, &mut bufs[0]))?;
+        let len = ready!(self.queue.poll_recv(cx, &mut bufs[0]))?;
         let metadata = &mut meta[0];
         *metadata = RecvMeta::default();
-        metadata.addr = self.0.peer();
+        metadata.addr = self.queue.peer();
         metadata.len = len;
         metadata.stride = len;
         Poll::Ready(Ok(1))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(wildcard_addr(self.0.peer()))
+        Ok(wildcard_addr(self.queue.peer()))
     }
 }
 
-#[derive(Debug)]
 struct RoutedSender {
     sender: Mutex<PollSender<Vec<u8>>>,
     peer: SocketAddr,
+    codec: Option<Arc<PacketCodec>>,
+}
+
+impl fmt::Debug for RoutedSender {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RoutedSender")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UdpSender for RoutedSender {
@@ -101,10 +147,21 @@ impl UdpSender for RoutedSender {
                 "QUIC packet targets a different UDP peer",
             )));
         }
-        let sender = self.sender.get_mut().expect("ShadowQUIC UDP writer lock");
+        let this = self.as_mut().get_mut();
+        let sender = this.sender.get_mut().expect("routed QUIC writer lock");
         ready!(sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let packet = if let Some(codec) = &this.codec {
+            let mut packet = Vec::new();
+            if let Err(error) = codec.encode(transmit.contents, &mut packet) {
+                sender.abort_send();
+                return Poll::Ready(Err(error));
+            }
+            packet
+        } else {
+            transmit.contents.to_vec()
+        };
         sender
-            .send_item(transmit.contents.to_vec())
+            .send_item(packet)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         Poll::Ready(Ok(()))
     }

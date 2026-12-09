@@ -24,20 +24,16 @@ pub struct ObfuscatedSocket {
 
 impl ObfuscatedSocket {
     pub fn xplus(socket: UdpSocket, key: &[u8]) -> Self {
-        Self::new(socket, Some(key), None)
+        Self::new(socket, PacketCodec::xplus(key))
     }
 
     pub fn wechat(socket: UdpSocket, key: Option<&[u8]>) -> Self {
-        Self::new(socket, key, Some(Sequence::new()))
+        Self::new(socket, PacketCodec::wechat(key))
     }
 
-    fn new(socket: UdpSocket, key: Option<&[u8]>, wechat: Option<Sequence>) -> Self {
+    pub fn new(socket: UdpSocket, codec: PacketCodec) -> Self {
         Self {
-            inner: Arc::new(Socket {
-                udp: socket,
-                xplus: key.map(XPlus::new),
-                wechat,
-            }),
+            inner: Arc::new(Socket { udp: socket, codec }),
             packet: vec![0; MAX_WIRE_PACKET],
         }
     }
@@ -45,17 +41,45 @@ impl ObfuscatedSocket {
 
 struct Socket {
     udp: UdpSocket,
+    codec: PacketCodec,
+}
+
+/// Hysteria UDP framing for both direct and proxied datagrams.
+pub struct PacketCodec {
     xplus: Option<XPlus>,
     wechat: Option<Sequence>,
 }
 
-impl Socket {
+impl PacketCodec {
+    pub fn xplus(key: &[u8]) -> Self {
+        Self {
+            xplus: Some(XPlus::new(key)),
+            wechat: None,
+        }
+    }
+
+    pub fn wechat(key: Option<&[u8]>) -> Self {
+        Self {
+            xplus: key.map(XPlus::new),
+            wechat: Some(Sequence::new()),
+        }
+    }
+
     fn overhead(&self) -> usize {
         self.wechat.as_ref().map_or(0, |_| HEADER_LEN)
             + self.xplus.as_ref().map_or(0, |_| XPLUS_SALT_LEN)
     }
 
-    fn encode(&self, payload: &[u8], mut output: &mut [u8]) {
+    pub fn encode(&self, payload: &[u8], packet: &mut Vec<u8>) -> io::Result<()> {
+        let overhead = self.overhead();
+        if payload.len() > MAX_WIRE_PACKET - overhead {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Hysteria datagram is too large",
+            ));
+        }
+        packet.resize(payload.len() + overhead, 0);
+        let mut output = packet.as_mut_slice();
         if let Some(sequence) = &self.wechat {
             let (header, body) = output.split_at_mut(HEADER_LEN);
             header.copy_from_slice(&sequence.header());
@@ -66,9 +90,10 @@ impl Socket {
         } else {
             Dummy::encode(payload, output);
         }
+        Ok(())
     }
 
-    fn decode<'a>(&self, mut packet: &'a mut [u8]) -> Option<&'a [u8]> {
+    pub fn decode<'a>(&self, mut packet: &'a mut [u8]) -> Option<&'a [u8]> {
         if self.wechat.is_some() {
             packet = packet.get_mut(HEADER_LEN..)?;
         }
@@ -110,7 +135,7 @@ impl AsyncUdpSocket for ObfuscatedSocket {
         for _ in 0..32 {
             let mut buffer = ReadBuf::new(&mut self.packet);
             let addr = ready!(self.inner.udp.poll_recv_from(cx, &mut buffer))?;
-            if let Some(payload) = self.inner.decode(buffer.filled_mut())
+            if let Some(payload) = self.inner.codec.decode(buffer.filled_mut())
                 && let Some(output) = output.get_mut(..payload.len())
             {
                 output.copy_from_slice(payload);
@@ -154,11 +179,9 @@ impl UdpSender for ObfuscatedSender {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let payload = transmit.contents;
-        let overhead = this.socket.overhead();
         if transmit
             .segment_size
             .is_some_and(|size| size < payload.len())
-            || payload.len() > MAX_WIRE_PACKET - overhead
         {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -166,14 +189,13 @@ impl UdpSender for ObfuscatedSender {
             )));
         }
 
-        this.packet.resize(payload.len() + overhead, 0);
         loop {
             if let Some(writable) = this.writable.as_mut() {
                 let result = ready!(writable.as_mut().poll(cx));
                 this.writable = None;
                 result?;
             }
-            this.socket.encode(payload, &mut this.packet);
+            this.socket.codec.encode(payload, &mut this.packet)?;
             match this
                 .socket
                 .udp

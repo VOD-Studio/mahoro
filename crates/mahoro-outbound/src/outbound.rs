@@ -76,7 +76,9 @@ use crate::adapter::{
 
 mod anytls;
 mod ech;
+mod hysteria;
 mod mekya;
+mod quic_socket;
 mod rematch;
 mod shadowquic;
 mod shadowsocks_plugin;
@@ -3424,7 +3426,11 @@ fn parse_base_proxy(
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
     let fast_open = decoder
-        .get_bool_opt("tfo")
+        .get_bool_opt(if proxy_type == "hysteria" {
+            "fast-open"
+        } else {
+            "tfo"
+        })
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
     if proxy_type == "reject" {
@@ -3487,6 +3493,9 @@ fn parse_base_proxy(
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "anytls" => Arc::new(anytls::AnyTlsAdapter::from_config(
             name, server, port, map, home,
+        )?),
+        "hysteria" => Arc::new(hysteria::Hysteria::from_config(
+            name, server, port, &decoder, home,
         )?),
         "snell" => Arc::new(snell::SnellAdapter::from_config(
             name, server, port, &decoder, home,
