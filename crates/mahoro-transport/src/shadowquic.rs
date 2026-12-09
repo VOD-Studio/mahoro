@@ -21,7 +21,9 @@ use brutal::BrutalServer;
 pub use brutal::ServerBandwidth;
 pub use datagrams::Association;
 use datagrams::Datagrams;
-pub use server::{FallbackFlow, Incoming, Server, ServerOptions};
+pub use server::{
+    FALLBACK_IDLE_TIMEOUT, FallbackFlow, FallbackReply, Incoming, Server, ServerOptions,
+};
 
 const CONNECT: u8 = 1;
 const ASSOCIATE_DATAGRAM: u8 = 3;

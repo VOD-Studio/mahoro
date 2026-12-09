@@ -290,6 +290,66 @@ def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavi
     print(f"{client_binary} -> {binary}: {version} listener, {behavior}{route} passed", flush=True)
 
 
+def verify_path_migration(probe, binary, original, version, via_socks):
+    with tempfile.TemporaryDirectory(prefix="shadowquic-migration-") as directory, ExitStack() as stack:
+        certificate = str(Path(directory, "cover.der"))
+        cover = stack.enter_context(cover_listener(probe, version, certificate))
+        upstream = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        upstream.bind((LOOPBACK, 0))
+        upstream_port = upstream.getsockname()[1]
+        ctl, mixed, inbound = free_ports(3)
+        options = {"addr": f"{LOOPBACK}:{upstream_port}", "sni": "localhost"}
+        listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                    "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                    "jls-upstream": options}
+        config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
+                  "rules": [f"DST-PORT,{upstream_port},DIRECT", "MATCH,REJECT"]}
+        if via_socks:
+            hop_ctl, hop_port = free_ports(2)
+            hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
+            stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_port))
+            options["proxy"] = "Hop"
+            config["rules"] = ["MATCH,REJECT"]
+            config["proxies"] = [{"name": "Hop", "type": "socks5", "server": LOOPBACK,
+                                  "port": hop_port, "udp": True}]
+        log = Path(directory, "fallback.log")
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+
+        # Preserve a distinct socket towards the cover server for each upstream source address.
+        paths, clients, replied = {}, {}, set()
+        command = [probe, "migrate-cover-client", version, f"{LOOPBACK}:{inbound}", certificate]
+        with subprocess.Popen(command) as process:
+            try:
+                deadline = time.monotonic() + 6
+                while process.poll() is None and time.monotonic() < deadline:
+                    for sock in select.select([upstream, *clients], [], [], 0.05)[0]:
+                        payload, address = sock.recvfrom(65535)
+                        if sock is upstream:
+                            if address not in paths:
+                                relay = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                                relay.connect((LOOPBACK, cover))
+                                paths[address] = relay
+                                clients[relay] = address
+                            paths[address].send(payload)
+                        else:
+                            client = clients[sock]
+                            upstream.sendto(payload, client)
+                            replied.add(client)
+                assert process.wait(timeout=0.1) == 0, command
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        assert set(paths) == replied and len(paths) == 3, (list(paths), replied)
+        connections = [row for row in snapshot(ctl)["connections"] or []
+                       if row["metadata"]["destinationPort"] == str(upstream_port)]
+        assert len(connections) == 3, connections
+        assert all(row["chains"] == (["Hop"] if via_socks else ["DIRECT"]) for row in connections), connections
+        assert not log.exists() or not log.read_bytes(), log
+    route = "SOCKS5 UDP" if via_socks else "direct UDP"
+    print(f"{binary}: {version} same stream across two UDP port changes via {route} passed", flush=True)
+
+
 def verify_dual_listener(probe, binary, target):
     ctl, mixed, inbound = free_ports(3)
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
@@ -441,6 +501,7 @@ def main():
     test_mode.add_argument("--brutal", action="store_true", help="verify fixed-rate negotiation on named listeners")
     test_mode.add_argument("--key-updates", action="store_true", help="verify long streams across QUIC key changes")
     test_mode.add_argument("--fragmented-initials", action="store_true", help="verify ClientHello across several datagrams")
+    test_mode.add_argument("--path-migration", action="store_true", help="verify two UDP path changes on a live stream")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -454,6 +515,9 @@ def main():
             for binary in binaries:
                 if args.fragmented_initials:
                     verify_fragmented_initials(probe, binary, version, tcp)
+                elif args.path_migration:
+                    for via_socks in (False, True):
+                        verify_path_migration(probe, binary, original, version, via_socks)
                 elif args.brutal:
                     verify_brutal(probe, binary, version, tcp)
                 elif args.key_updates:

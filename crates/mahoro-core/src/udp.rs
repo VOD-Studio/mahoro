@@ -36,6 +36,7 @@ pub struct UdpPacket<R> {
 #[derive(Clone, Copy)]
 pub enum UdpSessionLifetime {
     Ingress,
+    IngressWithIdleTimeout(Duration),
     IdleTimeout,
 }
 
@@ -105,6 +106,7 @@ impl Tunnel {
         first: UdpPacket<R>,
         mut packets: mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
+        on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
         if !self.accepts_udp_target(&first.target) {
@@ -162,7 +164,7 @@ impl Tunnel {
                     break;
                 };
                 // A reused session sends replies through the last processed ingress.
-                *reply.lock().expect("UDP reply target") = packet.reply;
+                *reply.lock().expect("UDP reply target") = packet.reply.clone();
                 let addr = match destinations.get(&packet.target).copied() {
                     Some(addr) => Some(addr),
                     None => Self::resolve_udp_packet(
@@ -184,6 +186,7 @@ impl Tunnel {
                             .or_insert(original.ip().to_canonical());
                     }
                     if let Ok(size) = socket.send_to(&packet.payload, addr).await {
+                        on_upload(&packet.reply);
                         tracker.0.record_upload(size as i64);
                         activity.notify_one();
                     }
@@ -194,10 +197,14 @@ impl Tunnel {
             }
             Ok(())
         };
+        let idle_timeout = match lifetime {
+            UdpSessionLifetime::IngressWithIdleTimeout(timeout) => timeout,
+            _ => IDLE_TIMEOUT,
+        };
         let download = async {
             let mut buffer = vec![0; u16::MAX as usize];
             loop {
-                let received = timeout(IDLE_TIMEOUT, async {
+                let received = timeout(idle_timeout, async {
                     tokio::select! {
                         packet = socket.recv_from(&mut buffer) => Some(packet),
                         () = activity.notified() => None,

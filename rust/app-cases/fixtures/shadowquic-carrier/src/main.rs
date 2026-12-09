@@ -588,8 +588,10 @@ async fn cover_listener(version: u32, certificate: &str, reject_proxy_traffic: b
         tokio::spawn(async move {
             let connection = incoming.await?;
             let (mut send, mut receive) = connection.accept_bi().await?;
-            let payload = receive.read_to_end(256).await?;
-            send.write_all(&payload).await?;
+            let mut buffer = [0; 256];
+            while let Some(count) = receive.read(&mut buffer).await? {
+                send.write_all(&buffer[..count]).await?;
+            }
             send.finish()?;
             send.stopped().await?;
             Result::Ok(())
@@ -604,6 +606,7 @@ async fn cover_client(
     certificate: &str,
     password: Option<String>,
     fragmented: bool,
+    migrate: bool,
 ) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(std::fs::read(certificate)?.into())?;
@@ -620,9 +623,38 @@ async fn cover_client(
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.version(version);
     let endpoint = endpoint(version, None)?;
+    // Keep the old sockets reserved so each rebind uses a distinct client port.
+    let mut sockets = Vec::new();
+    if migrate {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        sockets.push(socket.try_clone()?);
+        endpoint.rebind(socket)?;
+    }
     let connection = endpoint.connect_with(config, peer, SNI)?.await?;
     assert_ne!(connection.is_jls(), Some(true));
     let (mut send, mut receive) = connection.open_bi().await?;
+    if migrate {
+        let mut local = endpoint.local_addr()?;
+        let mut echoed = [0; MESSAGE.len()];
+        send.write_all(MESSAGE).await?;
+        receive.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, MESSAGE);
+        for payload in [b"first migrated path".as_slice(), b"second migrated path"] {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            sockets.push(socket.try_clone()?);
+            endpoint.rebind(socket)?;
+            let rebound = endpoint.local_addr()?;
+            assert_ne!(local, rebound);
+            local = rebound;
+            send.write_all(payload).await?;
+            let mut echoed = vec![0; payload.len()];
+            receive.read_exact(&mut echoed).await?;
+            assert_eq!(echoed, payload);
+        }
+        send.finish()?;
+        assert!(receive.read_to_end(0).await?.is_empty());
+        return Ok(());
+    }
     send.write_all(MESSAGE).await?;
     send.finish()?;
     assert_eq!(receive.read_to_end(MESSAGE.len()).await?, MESSAGE);
@@ -696,13 +728,14 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
-            "cover-client" | "fragmented-cover-client" => {
+            "cover-client" | "fragmented-cover-client" | "migrate-cover-client" => {
                 cover_client(
                     version,
                     args.next().ok_or("missing peer")?.parse()?,
                     &args.next().ok_or("missing certificate path")?,
                     args.next(),
                     mode == "fragmented-cover-client",
+                    mode == "migrate-cover-client",
                 )
                 .await
             }

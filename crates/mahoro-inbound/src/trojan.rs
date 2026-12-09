@@ -567,6 +567,7 @@ pub(crate) async fn route_datagrams(
                         first,
                         packets,
                         UdpSessionLifetime::IdleTimeout,
+                        |()| {},
                         |(), source, payload| {
                             let replies = &replies;
                             async move {

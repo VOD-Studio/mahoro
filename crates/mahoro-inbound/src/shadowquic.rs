@@ -5,7 +5,9 @@ use std::sync::Arc;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
-use mahoro_transport::shadowquic::{Association, FallbackFlow, Request};
+use mahoro_transport::shadowquic::{
+    Association, FALLBACK_IDLE_TIMEOUT, FallbackFlow, FallbackReply, Request,
+};
 use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::mpsc;
@@ -92,18 +94,19 @@ pub async fn forward_fallback(
     } else if let SocksAddr::Domain(host, _) = &target {
         metadata.host.clone_from(host);
     }
-    let packet = |payload| UdpPacket {
+    let packet = |(payload, reply)| UdpPacket {
         target: target.clone(),
         payload,
-        reply: flow.reply.clone(),
+        reply,
         resolver: tunnel.resolver().clone(),
     };
-    let Some(first) = flow.packets.recv().await else {
+    let Some(first) = flow.recv().await else {
         return Ok(());
     };
+    let expected_upstream = target.to_socket_addr().map(crate::canonical_socket_addr);
     let (send, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
     let upload = async {
-        while let Some(payload) = flow.packets.recv().await {
+        while let Some(payload) = flow.recv().await {
             send.send(packet(payload)).await.map_err(io::Error::other)?;
         }
         Ok(())
@@ -111,8 +114,14 @@ pub async fn forward_fallback(
     tokio::select! {
         result = upload => result,
         result = tunnel.handle_udp(
-            metadata, packet(first), packets, UdpSessionLifetime::Ingress,
-            |reply, _, payload| async move { reply.send(payload).await },
+            metadata, packet(first), packets, UdpSessionLifetime::IngressWithIdleTimeout(FALLBACK_IDLE_TIMEOUT),
+            FallbackReply::uploaded,
+            move |reply, from, payload| async move {
+                if expected_upstream.is_none_or(|address| address == crate::canonical_socket_addr(from)) {
+                    reply.send(payload).await?;
+                }
+                Ok(())
+            },
         ) => result,
     }
 }

@@ -224,7 +224,17 @@ impl Endpoint {
                     src_ip: local_ip,
                 }));
             }
-            Err((e, _)) => {
+            Err((e, data)) => {
+                if let Some(forwarder) = &self.config.jls_packet_forwarder {
+                    if forwarder.forward(remote, local_ip, &data, &[]) {
+                        return None;
+                    }
+                    // A short header with the greased fixed bit can fail local decoding.
+                    if data.first().is_some_and(|first| first & 0xc0 == 0) {
+                        forwarder.probe_path(remote, local_ip, &data);
+                        return None;
+                    }
+                }
                 trace!("malformed header: {}", e);
                 return None;
             }
@@ -293,6 +303,10 @@ impl Endpoint {
                 "ignoring non-initial long header packet for unknown connection {}",
                 dst_cid
             );
+            None
+        } else if let Some(forwarder) = &self.config.jls_packet_forwarder {
+            // The upstream can use stateless reset or its own authenticated path validation.
+            forwarder.probe_path(remote, local_ip, event.first_decode.data());
             None
         } else if !event.first_decode.is_initial()
             && self.local_cid_generator.validate(dst_cid).is_err()
@@ -1245,6 +1259,9 @@ pub trait JlsPacketForwarder: Send + Sync {
         source: ConnectionId,
         data: &[u8],
     );
+
+    /// Let the upstream validate an unmatched short-header packet on a new UDP path.
+    fn probe_path(&self, _remote: SocketAddr, _local: Option<IpAddr>, _data: &[u8]) {}
 
     /// Forward a later datagram when a route exists. Both slices belong to the same datagram.
     fn forward(&self, remote: SocketAddr, local: Option<IpAddr>, first: &[u8], rest: &[u8]) -> bool;

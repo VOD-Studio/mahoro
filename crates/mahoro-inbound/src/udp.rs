@@ -300,6 +300,7 @@ impl UdpSessions {
                     packet,
                     packets,
                     UdpSessionLifetime::Ingress,
+                    |_| {},
                     |reply, origin, payload| {
                         write_back.send(pinned_reply.clone().unwrap_or(reply), origin, payload)
                     },
