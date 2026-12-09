@@ -68,7 +68,8 @@
 - VMess 出站通过 `jls-opts` 启用 JLS，命名入站通过 `jls-config` 接入。双向互通和纯 Rust 两端共通过 **36/36**，覆盖 TCP、WebSocket、HTTPUpgrade 和 gRPC 上的 TCP/UDP、AEAD 与旧版握手、早期数据和 HTTPUpgrade 首包预发送。实测内外层凭据独立，普通 TLS 回落限速生效。配置校验覆盖 TLS 要求、缺少凭据字段和互斥安全选项。原生用例的 Front Door 回退日志为空。参考版的 gRPC 客户端使用 `chrome120` 获取 ALPN，Rust 根据实际协商结果校验 `h2`。[VMess JLS 双向实机对照](app-cases/trojan-jls-parity.py)
 - VMess 出站接入 `restls-opts`，命名入站通过 `res-tls` 接入。双向互通和纯 Rust 两端的 **42/42** 实机覆盖 TLS 1.2 和 TLS 1.3、TCP、WebSocket、HTTPUpgrade、gRPC、独立的证书验证名和证书固定。命名入站验证了 Go 客户端的 TLS 1.2 票据恢复、普通 TLS 与非 TLS 回落，并拒绝无证书的客户端证书认证配置。原生 TLS 1.2 出站使用完整握手。连接参考版入站时，Restls 与 HTTPUpgrade Fast Open 的组合偶发断流。互通矩阵使用 Go 的常规升级和 Rust 的 Fast Open，Rust 到 Go 方向偶发连接重置后重跑通过。显式 Chrome 指纹通过 Front Door 的参考配置检查。原生用例的 Front Door 回退日志为空。[VMess Restls 实机对照](app-cases/trojan-restls-parity.py)
 - VMess 的 `shadow-tls-opts` 与命名入站的 `shadow-tls` 已通过 v1、v2、v3 实机互通。参考 mihomo、独立 Mahoro 和 Front Door 双向及纯 Rust 两端共 **102/102**，覆盖四种载体上的 TCP/UDP、AEAD 与旧版握手、TLS 1.2/1.3、ALPN、早期数据、证书固定及文件和内联 PEM 客户端证书。v3 验证了精确 SNI、独立内外层认证和普通 TLS 回落。原生用例的 Front Door 回退日志为空，浏览器指纹仿真仍待迁移。[VMess ShadowTLS 实机对照](app-cases/vmess-shadowtls-parity.py)
-- mKCP 已迁移数据报编解码。固定版本的 Go 参考实现生成 **17** 个可复现向量，覆盖数据、ACK、控制段、组合段、截断、五种可选数据包前缀、无种子的 FNV-1a 校验及带种子的 AES-GCM。Rust 逐字节匹配参考数据报，并验证错误种子和篡改数据报的拒绝路径。可靠流、UDP 监听和 VMess 接入仍待迁移。[Go 向量生成器](app-cases/fixtures/mkcp-wire-probe.go) · [参考向量](app-cases/fixtures/mkcp-wire-vectors.txt)
+- mKCP 数据报编解码通过 **17/17** Go 线格式对照，覆盖数据、ACK、控制段、组合段、截断、五种可选前缀、无种子的 FNV-1a 校验及带种子的 AES-GCM。Rust 逐字节匹配参考数据报，并拒绝错误种子和篡改后的数据报。[Go 向量生成器](app-cases/fixtures/mkcp-wire-probe.go) · [参考向量](app-cases/fixtures/mkcp-wire-vectors.txt)
+- mKCP 可靠流和 UDP 监听通过 **14/14** Go 双向互通，每个方向同时发送和接收 128 KiB。对照包含所有前缀、带种子的 AES-GCM 和丢包乱序。原生测试验证了有限读写缓冲、并发会话、监听关闭和 EOF 前交付剩余数据。Rust 拒绝超出 UDP 数据报上限的 MTU 与超过 1 秒的 TTI。VMess 配置与入出站仍待接入。[Go 互通对端](app-cases/fixtures/mkcp-stream-probe.go)
 - [VMess 和 VLESS HTTP/2 实机验证](app-cases/proxy-http2-parity.py) 覆盖明文和 TLS、`h2-opts` 的默认 Host 与路径转义、独立的 TLS SNI、通过 SOCKS5 上游连接，以及大包双向 TCP 和 UDP。参考版、Rust 原生内核和 Front Door 共同验证 8 项。参考版的 VLESS UDP 并发读写可能各自发起 HTTP/2 请求，Rust 原生内核和 Front Door 另有 2 项 VLESS UDP 用例，均通过 mihomo 入站中继收发数据。
 - VMess、VLESS 和 Trojan 出站支持 `network: grpc`，复用 HTTP/2 连接并保留各自的 TCP 和 UDP 协议。实机对照覆盖明文 HTTP/2、TLS ALPN、SOCKS5 `dialer-proxy`、请求路径与 User-Agent、连接和流数配置、空闲 PING 及拒绝响应。独立 Mahoro、Front Door 和参考 mihomo 均通过，Front Door 回退日志为空。[出站 gRPC 实机对照](app-cases/proxy-grpc-parity.py)
 - 出站代理支持 `smux.enabled` 的默认 H2Mux，支持 TCP 和带目标地址的 UDP 子流、填充、TCP 半关闭、连接数和流数配置及 `only-tcp`。实机矩阵 **35/35** 覆盖 Shadowsocks、Trojan、inline provider、`statistic` 底层连接和 provider 链展示，以及关闭底层连接后的重连。Front Door 回退日志为空。共享 HTTP/2 连接池的 gRPC 实机回归通过。[出站 H2Mux 实机对照](app-cases/sing-mux-outbound-parity.py) · [mihomo 出站配置](https://wiki.metacubex.one/en/config/proxies/#smux)
@@ -361,6 +362,8 @@ python3 rust/app-cases/vmess-global-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/trojan-jls-parity.py --protocol vmess --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-restls-parity.py --protocol vmess --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-shadowtls-parity.py --front-door rust/app/target/debug/mihomo
+(cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mkcp-go-peer ../../rust/app-cases/fixtures/mkcp-stream-probe.go)
+MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchanges_with_the_pinned_go_transport -- --ignored --nocapture
 python3 rust/app-cases/proxy-http2-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-grpc-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/sing-mux-outbound-parity.py --front-door rust/app/target/debug/mihomo
