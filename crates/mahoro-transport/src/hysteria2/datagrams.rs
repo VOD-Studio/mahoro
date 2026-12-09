@@ -10,11 +10,12 @@ use lru::LruCache;
 use quinn_jls::{Connection, SendDatagramError, VarInt};
 use quinn_proto_jls::coding::Codec;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 use crate::socks5::SocksAddr;
 
 use super::Session;
+use super::server::{Request, UdpOptions, UdpRequest};
 
 const MAX_PACKET: usize = 4096;
 const MAX_ADDRESS: usize = 2048;
@@ -40,6 +41,25 @@ struct Route {
     partial: LruCache<u16, Assembly>,
 }
 
+impl Route {
+    fn new() -> (Self, mpsc::Receiver<Packet>) {
+        let (incoming, receiver) = mpsc::channel(64);
+        (
+            Self {
+                incoming,
+                partial: LruCache::new(MAX_PARTIAL_PACKETS),
+            },
+            receiver,
+        )
+    }
+
+    fn deliver(&mut self, fragment: Fragment) {
+        if let Some(packet) = self.reassemble(fragment) {
+            let _ = self.incoming.try_send(packet);
+        }
+    }
+}
+
 impl Datagrams {
     pub(super) fn new(connection: &Connection) -> Arc<Self> {
         let state = Arc::new(Self {
@@ -62,21 +82,13 @@ impl Datagrams {
         let id = routes.next;
         routes.next = id.wrapping_add(1);
 
-        let (sender, incoming) = mpsc::channel(64);
-        routes.active.insert(
-            id,
-            Route {
-                incoming: sender,
-                partial: LruCache::new(MAX_PARTIAL_PACKETS),
-            },
-        );
+        let (route, incoming) = Route::new();
+        routes.active.insert(id, route);
         Ok(Association {
-            id,
-            udp_mtu: NonZeroUsize::new(udp_mtu).map_or(DEFAULT_UDP_MTU, NonZeroUsize::get),
-            next_packet: AtomicU32::new(0),
+            sender: DatagramSender::new(id, udp_mtu, &session.connection),
             incoming: AsyncMutex::new(incoming),
             datagrams: self.clone(),
-            session: session.clone(),
+            _session: session.clone(),
         })
     }
 
@@ -90,9 +102,8 @@ impl Datagrams {
             if let Some(route) = routes
                 .as_mut()
                 .and_then(|routes| routes.active.get_mut(&id))
-                && let Some(packet) = route.reassemble(fragment)
             {
-                let _ = route.incoming.try_send(packet);
+                route.deliver(fragment);
             }
         }
         *self.routes.lock().expect("Hysteria 2 UDP routes") = None;
@@ -101,16 +112,45 @@ impl Datagrams {
 
 /// A Hysteria 2 UDP association multiplexed over the authenticated connection.
 pub struct Association {
-    id: u32,
-    udp_mtu: usize,
-    next_packet: AtomicU32,
+    sender: DatagramSender,
     incoming: AsyncMutex<mpsc::Receiver<Packet>>,
     datagrams: Arc<Datagrams>,
-    session: Arc<Session>,
+    _session: Arc<Session>,
 }
 
 impl Association {
     pub async fn send_to(&self, payload: &[u8], destination: &SocksAddr) -> io::Result<usize> {
+        self.sender.send_to(payload, destination).await
+    }
+
+    pub async fn recv_from(&self) -> io::Result<(Bytes, SocksAddr)> {
+        self.incoming
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+struct DatagramSender {
+    id: u32,
+    udp_mtu: usize,
+    next_packet: AtomicU32,
+    connection: Connection,
+}
+
+impl DatagramSender {
+    fn new(id: u32, udp_mtu: usize, connection: &Connection) -> Self {
+        Self {
+            id,
+            udp_mtu: NonZeroUsize::new(udp_mtu).map_or(DEFAULT_UDP_MTU, NonZeroUsize::get),
+            next_packet: AtomicU32::new(0),
+            connection: connection.clone(),
+        }
+    }
+
+    async fn send_to(&self, payload: &[u8], destination: &SocksAddr) -> io::Result<usize> {
         let address = destination.to_string();
         if address.len() > MAX_ADDRESS || payload.len() > MAX_PACKET {
             return Err(io::Error::new(
@@ -153,8 +193,7 @@ impl Association {
     }
 
     fn datagram_limit(&self) -> io::Result<usize> {
-        self.session
-            .connection
+        self.connection
             .max_datagram_size()
             .map(|available| available.min(self.udp_mtu))
             .ok_or(io::ErrorKind::BrokenPipe.into())
@@ -181,21 +220,9 @@ impl Association {
             header[6] = index;
             wire.put_slice(header);
             wire.put_slice(&payload[start..end]);
-            self.session
-                .connection
-                .send_datagram_wait(wire.freeze())
-                .await?;
+            self.connection.send_datagram_wait(wire.freeze()).await?;
         }
         Ok(())
-    }
-
-    pub async fn recv_from(&self) -> io::Result<(Bytes, SocksAddr)> {
-        self.incoming
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(io::ErrorKind::BrokenPipe.into())
     }
 }
 
@@ -208,8 +235,106 @@ impl Drop for Association {
             .expect("Hysteria 2 UDP routes")
             .as_mut()
         {
-            routes.active.remove(&self.id);
+            routes.active.remove(&self.sender.id);
         }
+    }
+}
+
+/// Server side of a client-selected Hysteria 2 datagram association.
+pub struct ServerAssociation {
+    sender: DatagramSender,
+    incoming: AsyncMutex<mpsc::Receiver<Packet>>,
+    activity: Mutex<Instant>,
+    idle_timeout: Duration,
+    closed: mpsc::UnboundedSender<u32>,
+}
+
+impl ServerAssociation {
+    pub async fn send_to(&self, payload: &[u8], destination: &SocksAddr) -> io::Result<usize> {
+        let len = self.sender.send_to(payload, destination).await?;
+        self.touch();
+        Ok(len)
+    }
+
+    pub async fn recv_from(&self) -> io::Result<(Bytes, SocksAddr)> {
+        let mut incoming = self.incoming.lock().await;
+        loop {
+            let expires =
+                *self.activity.lock().expect("Hysteria 2 UDP activity") + self.idle_timeout;
+            match timeout_at(expires, incoming.recv()).await {
+                Ok(Some(packet)) => {
+                    self.touch();
+                    return Ok(packet);
+                }
+                Ok(None) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Err(_)
+                    if Instant::now()
+                        >= *self.activity.lock().expect("Hysteria 2 UDP activity")
+                            + self.idle_timeout =>
+                {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn touch(&self) {
+        *self.activity.lock().expect("Hysteria 2 UDP activity") = Instant::now();
+    }
+}
+
+impl Drop for ServerAssociation {
+    fn drop(&mut self) {
+        let _ = self.closed.send(self.sender.id);
+    }
+}
+
+pub(super) async fn receive_server(
+    connection: Connection,
+    options: UdpOptions,
+    authenticated: Arc<std::sync::OnceLock<Arc<str>>>,
+    requests: mpsc::Sender<Request>,
+) {
+    let (closed, mut removed) = mpsc::unbounded_channel();
+    let mut routes = HashMap::<u32, Route>::new();
+    loop {
+        let packet = tokio::select! {
+            biased;
+            Some(id) = removed.recv() => {
+                routes.remove(&id);
+                continue;
+            }
+            packet = connection.read_datagram() => {
+                let Ok(packet) = packet else { return };
+                packet
+            }
+        };
+        let Some(user) = authenticated.get() else {
+            continue;
+        };
+        let Some((id, fragment)) = Fragment::decode(packet) else {
+            connection.close(0u32.into(), b"");
+            return;
+        };
+        let route = routes.entry(id).or_insert_with(|| {
+            let (route, incoming) = Route::new();
+            let association = ServerAssociation {
+                sender: DatagramSender::new(id, options.mtu, &connection),
+                incoming: AsyncMutex::new(incoming),
+                activity: Mutex::new(Instant::now()),
+                idle_timeout: options.idle_timeout,
+                closed: closed.clone(),
+            };
+            let _ = requests.try_send(Request::Udp(UdpRequest {
+                peer: connection.remote_address(),
+                local_ip: connection.local_ip(),
+                user: user.clone(),
+                association,
+            }));
+            route
+        });
+        route.deliver(fragment);
     }
 }
 

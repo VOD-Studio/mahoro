@@ -3,10 +3,11 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use h3::server::RequestStream;
-use http::{Method, Request, Response, StatusCode};
+use http::{Method, Request as HttpRequest, Response, StatusCode};
 use quinn_jls::congestion::{BbrProfile, BrutalConfig, ControllerSwitch, MetaBbrV2Config};
 use quinn_jls::crypto::rustls::QuicServerConfig;
 use quinn_jls::rustls::ServerConfig as TlsConfig;
@@ -21,6 +22,7 @@ use crate::hysteria::udp::{ObfuscatedSocket, PacketCodec};
 use crate::socks5::SocksAddr;
 
 use super::client::padding;
+use super::datagrams::{ServerAssociation, receive_server};
 use super::http3::{Bidi, Http3Connection};
 use super::tcp::{self, ServerStream};
 
@@ -32,6 +34,13 @@ pub struct ServerOptions {
     pub ignore_client_bandwidth: bool,
     pub congestion_window: i64,
     pub bbr_profile: BbrProfile,
+    pub udp: Option<UdpOptions>,
+}
+
+#[derive(Clone, Copy)]
+pub struct UdpOptions {
+    pub mtu: usize,
+    pub idle_timeout: Duration,
 }
 
 pub struct Server {
@@ -46,6 +55,7 @@ struct Policy {
     receive_bps: u64,
     ignore_client_bandwidth: bool,
     bbr: MetaBbrV2Config,
+    udp: Option<UdpOptions>,
 }
 
 pub struct Incoming {
@@ -62,6 +72,18 @@ pub struct TcpRequest {
     pub stream: ServerStream,
 }
 
+pub struct UdpRequest {
+    pub peer: SocketAddr,
+    pub local_ip: Option<IpAddr>,
+    pub user: Arc<str>,
+    pub association: ServerAssociation,
+}
+
+pub enum Request {
+    Tcp(TcpRequest),
+    Udp(UdpRequest),
+}
+
 impl Server {
     pub fn bind(
         socket: UdpSocket,
@@ -72,7 +94,9 @@ impl Server {
         let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = options.transport;
-        transport.datagram_receive_buffer_size(None);
+        if options.udp.is_none() {
+            transport.datagram_receive_buffer_size(None);
+        }
         config.transport_config(Arc::new(transport));
         let config = Arc::new(config);
 
@@ -108,6 +132,7 @@ impl Server {
                 receive_bps: options.receive_bps,
                 ignore_client_bandwidth: options.ignore_client_bandwidth,
                 bbr: MetaBbrV2Config::new(options.congestion_window, options.bbr_profile),
+                udp: options.udp,
             }),
             config,
         })
@@ -131,7 +156,7 @@ impl Server {
 }
 
 impl Incoming {
-    pub async fn run(self, requests: mpsc::Sender<TcpRequest>) -> io::Result<()> {
+    pub async fn run(self, requests: mpsc::Sender<Request>) -> io::Result<()> {
         let switch = ControllerSwitch::default();
         let mut config = (*self.config).clone();
         let mut transport = (*config.transport).clone();
@@ -149,8 +174,11 @@ impl Incoming {
             connection.clone(),
             authenticated.clone(),
             http_streams,
-            requests,
+            requests.clone(),
         );
+        let udp = self.options.udp.map(|options| {
+            receive_server(connection.clone(), options, authenticated.clone(), requests)
+        });
         let http = http_session(
             connection.clone(),
             self.options,
@@ -161,6 +189,9 @@ impl Incoming {
         let result = tokio::select! {
             result = http => result,
             () = route => Ok(()),
+            () = async {
+                if let Some(udp) = udp { udp.await } else { std::future::pending().await }
+            } => Ok(()),
         };
         connection.close(0u32.into(), b"");
         result
@@ -171,7 +202,7 @@ async fn dispatch(
     connection: Connection,
     authenticated: Arc<OnceLock<Arc<str>>>,
     http: mpsc::Sender<Bidi>,
-    requests: mpsc::Sender<TcpRequest>,
+    requests: mpsc::Sender<Request>,
 ) {
     let mut streams = JoinSet::new();
     loop {
@@ -192,13 +223,13 @@ async fn dispatch(
                     }
                     let Some(user) = authenticated.get() else { return };
                     let Ok(target) = tcp::read_target(&mut receive).await else { return };
-                    let _ = requests.send(TcpRequest {
+                    let _ = requests.send(Request::Tcp(TcpRequest {
                         peer: connection.remote_address(),
                         local_ip: connection.local_ip(),
                         user: user.clone(),
                         target,
                         stream: ServerStream::new(send, receive),
-                    }).await;
+                    })).await;
                 });
             }
         }
@@ -229,7 +260,7 @@ async fn http_session(
                 requests.spawn(async move {
                     let (request, stream) = request.resolve_request().await?;
                     let reply = options.authenticate(request, &controller, &authenticated);
-                    send_response(stream, reply).await
+                    send_response(stream, reply, options.udp.is_some()).await
                 });
             }
         }
@@ -239,7 +270,7 @@ async fn http_session(
 impl Policy {
     fn authenticate(
         &self,
-        request: Request<()>,
+        request: HttpRequest<()>,
         controller: &ControllerSwitch,
         authenticated: &OnceLock<Arc<str>>,
     ) -> Option<String> {
@@ -293,12 +324,13 @@ impl Policy {
 async fn send_response(
     mut stream: RequestStream<Bidi, Bytes>,
     advertised: Option<String>,
+    udp_enabled: bool,
 ) -> Result<(), h3::error::StreamError> {
     let response = match advertised.as_deref() {
         Some(rate) => Response::builder()
             .status(233)
             .header("hysteria-cc-rx", rate)
-            .header("hysteria-udp", "false")
+            .header("hysteria-udp", if udp_enabled { "true" } else { "false" })
             .header("hysteria-padding", padding(256..2048)),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -335,6 +367,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
     async fn pinned_hysteria2_client_authenticates_and_routes_tcp() {
+        pinned_client(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
+    async fn pinned_hysteria2_client_multiplexes_udp_and_reuses_an_idle_id() {
+        pinned_client(true).await;
+    }
+
+    async fn pinned_client(udp: bool) {
         let executable = std::env::var_os("MAHORO_HYSTERIA_UDP_PEER").unwrap();
         let material = Command::new(&executable)
             .arg("hysteria2-certificate")
@@ -365,6 +407,10 @@ mod tests {
                     ignore_client_bandwidth: false,
                     congestion_window: 0,
                     bbr_profile: BbrProfile::Standard,
+                    udp: udp.then_some(UdpOptions {
+                        mtu: 600,
+                        idle_timeout: Duration::from_millis(350),
+                    }),
                 },
                 &[("fixture-user".to_owned(), "fixture-密码".to_owned())],
             )
@@ -386,7 +432,13 @@ mod tests {
             let certificate = certificate.to_owned();
             let probe = tokio::task::spawn_blocking(move || {
                 Command::new(executable)
-                    .args(["hysteria2-client", &destination, mode, &certificate])
+                    .args([
+                        "hysteria2-client",
+                        &destination,
+                        mode,
+                        &certificate,
+                        if udp { "udp" } else { "tcp" },
+                    ])
                     .output()
                     .unwrap()
             });
@@ -394,23 +446,40 @@ mod tests {
                 let mut tasks = JoinSet::new();
                 let mut targets = Vec::new();
                 let mut source = None;
-                for _ in 0..3 {
+                for _ in 0..if udp { 6 } else { 3 } {
                     let request = incoming.recv().await.unwrap();
-                    assert_eq!(&*request.user, "fixture-user");
-                    assert!(source.get_or_insert(request.peer) == &request.peer);
-                    assert!(request.local_ip.is_none_or(|ip| ip.is_loopback()));
-                    let target = request.target.to_string();
-                    let reject = target == "reject.invalid:80";
-                    targets.push(target);
-                    tasks.spawn(async move {
-                        if reject {
-                            request.stream.reject("fixture rejected target").await
-                        } else {
-                            let (mut read, mut write) = tokio::io::split(request.stream);
-                            tokio::io::copy(&mut read, &mut write).await?;
-                            write.shutdown().await
+                    let (user, peer, local_ip) = match request {
+                        Request::Tcp(request) => {
+                            let target = request.target.to_string();
+                            let reject = target == "reject.invalid:80";
+                            targets.push(target);
+                            tasks.spawn(async move {
+                                if reject {
+                                    request.stream.reject("fixture rejected target").await
+                                } else {
+                                    let (mut read, mut write) = tokio::io::split(request.stream);
+                                    tokio::io::copy(&mut read, &mut write).await?;
+                                    write.shutdown().await
+                                }
+                            });
+                            (request.user, request.peer, request.local_ip)
                         }
-                    });
+                        Request::Udp(request) => {
+                            tasks.spawn(async move {
+                                while let Ok((bytes, target)) =
+                                    request.association.recv_from().await
+                                {
+                                    assert_eq!(target.to_string(), "[2001:db8::10]:5353");
+                                    request.association.send_to(&bytes, &target).await?;
+                                }
+                                Ok(())
+                            });
+                            (request.user, request.peer, request.local_ip)
+                        }
+                    };
+                    assert_eq!(&*user, "fixture-user");
+                    assert!(source.get_or_insert(peer) == &peer);
+                    assert!(local_ip.is_none_or(|ip| ip.is_loopback()));
                 }
                 targets.sort();
                 assert_eq!(
@@ -440,7 +509,10 @@ mod tests {
             .unwrap();
             accept.abort();
             let _ = accept.await;
-            eprintln!("{address}: pinned Go client exchanged Hysteria 2 TCP over {mode}");
+            eprintln!(
+                "{address}: pinned Go client exchanged Hysteria 2 {} over {mode}",
+                if udp { "TCP and UDP" } else { "TCP" }
+            );
         }
     }
 }

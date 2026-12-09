@@ -105,7 +105,7 @@ func main() {
 		fmt.Printf("%x\n%x\n", cert.Certificate[0], key)
 		return
 	case "hysteria2-client":
-		probeHysteria2(os.Args[2], os.Args[3], os.Args[4])
+		probeHysteria2(os.Args[2], os.Args[3], os.Args[4], len(os.Args) > 5 && os.Args[5] == "udp")
 		return
 	}
 	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
@@ -168,7 +168,7 @@ func main() {
 	}
 }
 
-func probeHysteria2(address, mode, certHex string) {
+func probeHysteria2(address, mode, certHex string, udpEnabled bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	certDER, err := hex.DecodeString(certHex)
@@ -232,6 +232,7 @@ func probeHysteria2(address, mode, certHex string) {
 	check(err)
 	defer client.CloseWithError(os.ErrClosed)
 	var group sync.WaitGroup
+	group.Go(func() { probeHysteria2UDP(ctx, client, udpEnabled) })
 	for _, target := range []string{"echo.example:443", "[2001:db8::2]:8443", "reject.invalid:80"} {
 		group.Go(func() {
 			conn, err := client.DialConn(ctx, M.ParseSocksaddr(target))
@@ -262,6 +263,50 @@ func probeHysteria2(address, mode, certHex string) {
 		})
 	}
 	group.Wait()
+}
+
+func probeHysteria2UDP(ctx context.Context, client *hysteria2.Client, enabled bool) {
+	first, err := client.ListenPacket(ctx)
+	if !enabled {
+		if err == nil || !strings.Contains(err.Error(), "UDP disabled by server") {
+			panic(fmt.Sprintf("expected UDP to be disabled: %v", err))
+		}
+		return
+	}
+	check(err)
+	defer first.Close()
+	second, err := client.ListenPacket(ctx)
+	check(err)
+	defer second.Close()
+	addr := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("[2001:db8::10]:5353"))
+	deadline, _ := ctx.Deadline()
+	check(first.SetReadDeadline(deadline))
+	check(second.SetReadDeadline(deadline))
+	write := func(conn net.PacketConn, payload []byte) {
+		n, err := conn.WriteTo(payload, addr)
+		check(err)
+		if n != len(payload) {
+			panic("short Hysteria 2 UDP send")
+		}
+	}
+	read := func(conn net.PacketConn, payload []byte) {
+		buffer := make([]byte, 4096)
+		n, from, err := conn.ReadFrom(buffer)
+		check(err)
+		if from.String() != addr.String() || !bytes.Equal(buffer[:n], payload) {
+			panic(fmt.Sprintf("Hysteria 2 UDP associated the wrong datagram: %s, %d bytes", from, n))
+		}
+	}
+	one, two := bytes.Repeat([]byte{0x42}, 4096), bytes.Repeat([]byte{0x9f}, 3998)
+	write(first, one)
+	write(second, two)
+	read(second, two)
+	read(first, one)
+	write(first, nil)
+	read(first, nil)
+	time.Sleep(750 * time.Millisecond)
+	write(first, []byte("same id after idle expiry"))
+	read(first, []byte("same id after idle expiry"))
 }
 
 func serveHysteria2(socket net.PacketConn, tlsConfig *tls.Config, mode, scenario string) {
