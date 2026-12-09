@@ -80,7 +80,7 @@ def tcp_echo(stream, payload):
 
 
 @contextmanager
-def hop_relay(address, port, count):
+def hop_relay(address, port, count, *, keep_source=False):
     """Expose several ports and preserve the client's changing path to the real Go listener."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     done = threading.Event()
@@ -109,12 +109,15 @@ def hop_relay(address, port, count):
                             continue
                         packet, client = current.recvfrom(65535)
                         route = (current, client)
-                        upstream = relayed.get(route)
+                        key = client if keep_source else route
+                        upstream = relayed.get(key)
                         if upstream is None:
                             upstream = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
                             upstream.connect((address, port))
                             selector.register(upstream, selectors.EVENT_READ, route)
-                            relayed[route] = upstream
+                            relayed[key] = upstream
+                        elif keep_source:
+                            selector.modify(upstream, selectors.EVENT_READ, route)
                         upstream.send(packet)
             except OSError as error:
                 errors.append(error)

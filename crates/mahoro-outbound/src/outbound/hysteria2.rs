@@ -26,6 +26,10 @@ use crate::adapter::{
     resolve_direct_udp_target, resolve_udp_target, with_pending_handshake,
 };
 
+mod hopping;
+
+use hopping::Hopping;
+
 const DEFAULT_STREAM_WINDOW: u64 = 8 * 1024 * 1024;
 const DEFAULT_CONNECTION_WINDOW: u64 = 20 * 1024 * 1024;
 
@@ -43,6 +47,7 @@ struct CarrierConfig {
     tls: TlsClientOptions,
     client_files: Option<ClientKeyFiles>,
     transport: TransportConfig,
+    hopping: Option<Hopping>,
     obfs_key: Option<Vec<u8>>,
     password: String,
     send_bps: u64,
@@ -87,9 +92,13 @@ impl Hysteria2 {
         };
         let nonempty = |key| text(key).map(|value| value.filter(|value| !value.is_empty()));
 
-        if nonempty("ports")?.is_some() {
-            return Err("Hysteria 2 port hopping is not supported".to_owned());
-        }
+        let hopping = Hopping::parse(
+            &text("ports")?.unwrap_or_default(),
+            &text("hop-interval")?.unwrap_or_default(),
+        )?;
+        let port = hopping
+            .as_ref()
+            .map_or(port, |hopping| hopping.logical_port(port));
         if port == 0 {
             return Err("invalid port".to_owned());
         }
@@ -184,6 +193,7 @@ impl Hysteria2 {
             tls,
             client_files,
             transport,
+            hopping,
             obfs_key,
             password: text("password")?.unwrap_or_default(),
             send_bps: bandwidth("up")?,
@@ -282,12 +292,21 @@ impl CarrierConfig {
         config.transport_config(Arc::new(transport));
 
         let codec = self.obfs_key.as_deref().map(PacketCodec::salamander);
-        let endpoint = quic_socket::open_endpoint(context, peer, &options, codec).await?;
+        let (endpoint, start_hopping) = if let Some(hopping) = &self.hopping {
+            let (endpoint, start) = hopping.endpoint(context, peer, &options, codec).await?;
+            (endpoint, Some(start))
+        } else {
+            (
+                quic_socket::open_endpoint(context, peer, &options, codec).await?,
+                None,
+            )
+        };
         let connection = endpoint
             .connect_with(config, peer, sni)
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
+        let start_hopping = start_hopping.map(|start| (start, connection.clone()));
         let session = Session::authenticate_with_timeout(
             endpoint,
             connection,
@@ -303,6 +322,9 @@ impl CarrierConfig {
             controller.select(Arc::new(BrutalConfig::new(rate)));
         } else {
             controller.select(Arc::new(self.bbr));
+        }
+        if let Some((start, connection)) = start_hopping {
+            let _ = start.send(connection);
         }
         Ok(session)
     }

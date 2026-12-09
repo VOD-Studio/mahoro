@@ -212,7 +212,9 @@
 
 - Hysteria 2 UDP 业务使用客户端分配的会话 ID，通过同一条 QUIC 连接收发。固定版 `sing-quic` 服务实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，覆盖两条并发关联、空数据报、4 KiB 分片与重组、域名和 IPv6 目标、服务端停用 UDP、超限拒绝及连接关闭。单元测试核对两组交错 ID、乱序和重复分片。Rust 每条关联最多缓存 64 组未完成的分片，十秒未活动的分片状态失效。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
 
-- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。端口跳跃、Gecko、Realm 和命名入站仍待迁移。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
+- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。Gecko、Realm 和命名入站仍待迁移。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
+
+- Hysteria 2 出站支持 `ports` 列表和区间，可省略 `port`。`hop-interval` 默认 30 秒，最小 5 秒，支持以区间随机取样。鉴权完成后切换远端端口，继续使用同一个本地 UDP 套接字或 SOCKS5 UDP 关联。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **3/3** 组，覆盖 IPv4、IPv6 Salamander 和经 SOCKS5 转发。实机观察到至少两个目标端口和同一个源端口，切换后的原有 TCP 流及两条 UDP 关联均继续转发。Front Door 回退日志为空。[端口跳跃实机对照](app-cases/hysteria2-outbound-parity.py)
 
 ## ShadowQUIC
 
@@ -450,7 +452,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**207/207**，另有 14 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**208/208**，另有 14 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - 控制面实机对照 **123/123**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。[控制面实机对照](app-cases/controller-parity.py)
 - `/dns/query` 的 `SVCB` 和 `HTTPS` 响应与固定版 Mihomo 对照 **6/6**。AliasMode 保留目标名的 ASCII 标签，ServiceMode 核对 ALPN、端口、地址提示、ECH、`dohpath`、`ohttp` 和私用参数。包含非 UTF-8 字节的 ALPN 在三个响应区段中原样转义。UDP 和 TCP DNS 监听器逐字节转发 ALPN，连续通过 UDP、TCP 和 REST 查询每种记录只触发一次上游请求。Hickory Proto 0.26.4 回移上游的字节存储改动，依赖库测试通过 **234/234**。[RFC 9460 §7.1](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1) · [依赖来源](../vendor/hickory-proto/MAHORO.md) · [DNS 转发实机对照](app-cases/dns-upstream-types-parity.py)

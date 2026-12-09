@@ -27,6 +27,7 @@ pub struct Ports {
 #[derive(Debug, Clone)]
 struct PortRange {
     start: u16,
+    end: u16,
     end_index: usize,
 }
 
@@ -35,7 +36,6 @@ impl FromStr for Ports {
 
     fn from_str(text: &str) -> io::Result<Self> {
         let mut ranges = Vec::new();
-        let mut count = 0_usize;
         for item in text.split(',') {
             let parse = |value: &str| {
                 if value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -54,19 +54,41 @@ impl FromStr for Ports {
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
                 (port, port)
             };
-            count = count
-                .checked_add(usize::from(end) - usize::from(start) + 1)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many ports"))?;
-            ranges.push(PortRange {
-                start,
-                end_index: count,
-            });
+            ranges.push((start, end));
         }
-        Ok(Self { ranges, count })
+        Self::from_ranges(ranges)
     }
 }
 
 impl Ports {
+    pub fn from_ranges(ranges: impl IntoIterator<Item = (u16, u16)>) -> io::Result<Self> {
+        let mut count = 0_usize;
+        let ranges = ranges
+            .into_iter()
+            .map(|(a, b)| {
+                let (start, end) = (a.min(b), a.max(b));
+                count = count
+                    .checked_add(usize::from(end) - usize::from(start) + 1)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many ports"))?;
+                Ok(PortRange {
+                    start,
+                    end,
+                    end_index: count,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if ranges.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no ports"));
+        }
+        Ok(Self { ranges, count })
+    }
+
+    pub fn contains(&self, port: u16) -> bool {
+        self.ranges
+            .iter()
+            .any(|range| (range.start..=range.end).contains(&port))
+    }
+
     /// Uses a stable peer port for QUIC when the user supplied only a port list.
     pub fn logical_port(&self, configured: u16) -> u16 {
         if configured != 0 {
@@ -87,7 +109,7 @@ impl Ports {
         self.ranges[range].start + (index - start) as u16
     }
 
-    fn choose(&self, mut peer: SocketAddr) -> SocketAddr {
+    pub fn choose(&self, mut peer: SocketAddr) -> SocketAddr {
         peer.set_port(self.port_at(rand::random_range(0..self.count)));
         peer
     }

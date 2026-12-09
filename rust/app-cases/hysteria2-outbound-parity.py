@@ -12,11 +12,13 @@ import socketserver
 import ssl
 import subprocess
 import tempfile
+import time
 
 
 CASES = Path(__file__).resolve().parent
 socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
-make_client_certificate = runpy.run_path(str(CASES / "hysteria-outbound-parity.py"))["make_client_certificate"]
+hysteria = runpy.run_path(str(CASES / "hysteria-outbound-parity.py"))
+make_client_certificate, hop_relay = (hysteria[name] for name in ("make_client_certificate", "hop_relay"))
 daemon, free_ports, request, serving, read, target, exchange = (
     socks[name] for name in ("daemon", "free_ports", "request", "serving", "read", "target", "exchange")
 )
@@ -75,7 +77,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     ctl, mixed, server_ctl, server_mixed, server_port, hop_ctl, hop_mixed = free_ports(7)
     cert, key = certificate_paths
     pem = cert.read_text()
-    peer_ip = "::1" if case == "v6-salamander" else LOOPBACK
+    peer_ip = "::1" if case in ("v6-salamander", "hop-v6") else LOOPBACK
     listener = {
         "type": "hysteria2", "name": "HY-SERVER", "listen": peer_ip, "port": server_port,
         "users": {"fixture": PASSWORD}, "certificate": pem, "private-key": key.read_text(),
@@ -86,7 +88,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     }
     fixtures = {}
 
-    if case in ("v6-salamander", "dialer-proxy"):
+    if case in ("v6-salamander", "dialer-proxy", "hop-v6", "hop-socks"):
         framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"}
         listener.update(framing)
         proxy.update(framing)
@@ -107,6 +109,8 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         proxy["dialer-proxy"] = "SOCKS"
         proxy["alpn"] = listener["alpn"] = ["hy2-loopback"]
         proxy.update({"sni": "hidden.test", "name-cert-verify": "localhost"})
+    if case == "hop-socks":
+        proxy["dialer-proxy"] = "SOCKS"
     if case == "wrong-password":
         proxy["password"] = "invalid"
     if case == "empty-alpn":
@@ -140,7 +144,13 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     }
     with ExitStack() as stack:
         stack.enter_context(daemon(original, json.dumps(server), server_ctl, server_mixed, env=env))
-        if case == "dialer-proxy":
+        if case.startswith("hop-"):
+            ports, paths = stack.enter_context(hop_relay(peer_ip, server_port, 8, keep_source=True))
+            delimiter = "/" if case == "hop-v6" else ","
+            proxy["ports"] = delimiter.join(map(str, ports))
+            proxy["hop-interval"] = "5-6" if case == "hop-v6" else 1
+            del proxy["port"]
+        if "dialer-proxy" in proxy:
             hop = {"mixed-port": hop_mixed, "mode": "direct", "ipv6": True}
             stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed, env=env))
             config["proxies"].append({
@@ -173,6 +183,15 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
             assert len(set(sources)) == 2, sources
             assert sources[0] == exchange(clients[0], mixed, dst, b"same UDP association")
             tcp_echo(second, b"TCP after UDP")
+            if case.startswith("hop-"):
+                deadline = time.monotonic() + 25
+                while paths()[1] < 2 and time.monotonic() < deadline:
+                    tcp_echo(first, b"TCP across hop")
+                    assert sources[0] == exchange(clients[0], mixed, dst, b"UDP across hop")
+                    time.sleep(0.25)
+                assert paths()[0] == 1 and paths()[1] >= 2, paths()
+                tcp_echo(second, b"same TCP stream after hop")
+                assert sources[1] == exchange(clients[1], mixed, dst, b"same UDP association after hop")
     assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: {case} passed", flush=True)
 
@@ -180,15 +199,19 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
+    parser.add_argument("--port-hopping", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
         cert = certificate(directory)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
         udp = stack.enter_context(serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), socks["Echo"])))
+        cases = ("hop-v4", "hop-v6", "hop-socks") if args.port_hopping else (
+            "fixed-bandwidth", "v6-salamander", "dialer-proxy", "empty-alpn", "ech-mtls",
+            "wrong-password", "wrong-pin",
+        )
         for binary in [args.original, *args.binaries]:
-            for case in ("fixed-bandwidth", "v6-salamander", "dialer-proxy", "empty-alpn", "ech-mtls",
-                         "wrong-password", "wrong-pin"):
+            for case in cases:
                 exercise(binary, args.original, case, directory, tcp, udp, cert)
 
 

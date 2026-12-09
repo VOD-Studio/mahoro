@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
-proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:rand", "dep:tracing"]
+proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = []
 proto-openvpn = []
 proto-tailscale = []
@@ -45,7 +45,7 @@ mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, default-features = false, features = ["ip-stack"], optional = true }
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 quinn-jls.workspace = true
-rand = { version = "0.10", optional = true }
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = "0.7"
