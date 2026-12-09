@@ -29,9 +29,11 @@ use crate::client::{TlsClientError, TlsClientOptions};
 use crate::client_hello::shaped_client_config_with_ech;
 pub use crate::shaped_stream::ShapedStream;
 
+const PSK_PRESETS: &[&str] = &["chrome_psk", "chrome_padding_psk_shuffle", "chrome_pq_psk"];
+
 #[must_use]
 pub fn supported(name: &str) -> bool {
-    BrowserProfile::named(name).is_some()
+    PSK_PRESETS.contains(&name) || BrowserProfile::named(name).is_some()
 }
 
 /// Connects with the selected browser preset. On failure, returns the carrier
@@ -60,6 +62,11 @@ fn connection(
     sequence_nonces: bool,
 ) -> Result<ClientConnection, TlsClientError> {
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
+    // Mihomo sets neither ClientSessionCache nor OmitEmptyPsk for TLSMirror.
+    // uTLS rejects these presets before writing an empty PSK extension.
+    if PSK_PRESETS.contains(&name) {
+        return Err(CaError::Tls("empty psk detected".to_owned()).into());
+    }
     let profile = BrowserProfile::named(name)
         .ok_or_else(|| CaError::Tls(format!("TLS client fingerprint {name:?} is unavailable")))?;
     let wire = profile.wire();
@@ -759,6 +766,26 @@ mod tests {
     async fn firefox148_decodes_zstd_certificate_with_the_reused_x25519_share() {
         handshake_with_compressed_certificate("firefox", NamedGroup::X25519, &Zstd).await;
         assert!(ZSTD_USED.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn psk_presets_reject_before_emitting_a_client_hello() {
+        for &profile in PSK_PRESETS {
+            assert!(supported(profile));
+            let options = TlsClientOptions {
+                client_fingerprint: Some(profile.to_owned()),
+                ..Default::default()
+            };
+            let (carrier, mut peer) = duplex(8192);
+            let Err((TlsClientError::Ca(CaError::Tls(reason)), carrier)) =
+                connect(carrier, &options, "cover.example", false).await
+            else {
+                panic!("{profile} should reject the empty PSK");
+            };
+            assert_eq!(reason, "empty psk detected");
+            drop(carrier);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        }
     }
 
     #[tokio::test]

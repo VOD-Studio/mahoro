@@ -100,6 +100,8 @@
 
 - VMess TLSMirror 的 `client-fingerprint: chrome_psk_shuffle` 对应固定版 Mihomo 的 Chrome 106 Shuffle。实机抓包核对 GREASE 位置、扩展乱序、BoringSSL 填充、旧编号的 ALPS 与 Brotli 证书压缩通告。固定版 Mihomo、独立 Mahoro 和 Front Door 在 TLS 1.2 AES-GCM 与 CBC、TLS 1.3 X25519 与 P-384 重试下完成 TCP、UDP 转发，共 **12/12**。内嵌 HTTP/1.1、HTTP/2 和 HTTP/2 后台下载用例 **9/9** 通过，Front Door 回退日志为空。[握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py) · [内嵌流量实机对照](app-cases/vmess-tlsmirror-traffic-parity.py)
 
+- VMess TLSMirror 复现 `chrome_psk`、`chrome_padding_psk_shuffle`、`chrome_pq_psk` 的空 PSK 失败。固定版 Mihomo 的 TLSMirror 不配置客户端会话缓存，uTLS 在发送 ClientHello 前以空 PSK 拒绝连接。固定版 Mihomo、独立 Mahoro 和 Front Door 的 TCP、UDP 拒绝实测共 **9/9**，上游未收到 ClientHello，Front Door 回退日志为空。[实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)
+
 - TLSMirror 支持服务端参与的 TLS 1.3 ALPS 协商。服务端在 EncryptedExtensions 中回送 ALPS 时，Mahoro 检查 ALPN 是否在通告列表内，并在客户端 Finished 前以同一编号提交空设置，与固定版 Mihomo 一致。AWS-LC 服务端实测覆盖 Chrome 120 与 QQ 11.1 的 `0x4469` 和 Chrome 133 的 `0x44cd`，固定版 Go、独立 Mahoro 和 Front Door 均完成 ALPS 握手及 TCP、UDP 转发，回退日志为空。[ALPS 实机对照](app-cases/vmess-tlsmirror-alps-parity.py) · [TLS ALPS 草案](https://vasilvv.github.io/tls-alps/draft-vvv-tls-alps.html)
 
 - VMess TLSMirror 出站支持 `client-fingerprint: chrome120`。TLS 1.2 AES-GCM 与 TLS 1.3 实机对照覆盖扩展乱序、GREASE 位置与占位 ECH 长度、ALPS 通告、填充和 Brotli 证书压缩算法通告。独立 Mahoro 与 Front Door 均通过 TCP/UDP 和三组内嵌 HTTP 流量用例，回退日志为空。独立 TLS 握手测试验证 P-256 重试后能解压 Brotli 证书。[Chrome 120 握手实机对照](app-cases/vmess-tlsmirror-fingerprint-parity.py)

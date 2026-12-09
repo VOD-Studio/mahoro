@@ -20,9 +20,11 @@ LOOPBACK, UUID, daemon, serving, free_ports, config, inspect = (
     fixture[name] for name in ("LOOPBACK", "UUID", "daemon", "serving", "free_ports", "config", "inspect")
 )
 mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
+PSK_PRESETS = ("chrome_psk", "chrome_padding_psk_shuffle", "chrome_pq_psk")
 FINGERPRINTS = (
     "safari16", "chrome120", "firefox120", "android", "chrome", "firefox",
     "safari", "ios", "edge", "qq", "360", "chrome_psk_shuffle",
+    *PSK_PRESETS,
 )
 CHROME_FINGERPRINTS = ("chrome", "chrome120", "chrome_psk_shuffle")
 FIREFOX_FINGERPRINTS = ("firefox", "firefox120")
@@ -137,6 +139,11 @@ class Capture(socketserver.BaseRequestHandler):
     def handle(self):
         reader = mux["read"]
         self.request.settimeout(5)
+        if self.server.fingerprint in PSK_PRESETS:
+            data = self.request.recv(1)
+            if data:
+                self.server.hellos.put(data)
+            return
         header = reader(self.request, 5)
         hello = reader(self.request, int.from_bytes(header[3:]))
         self.server.hellos.put(client_hello(
@@ -215,6 +222,18 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         else:
             client_config = config(mixed, proxies=[node], rules=["MATCH,Mirror"])
         stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
+        if fingerprint in PSK_PRESETS:
+            vmess["brutal"]["failed_tunnel"](mixed, tcp)
+            sock = udp["start_client"](stack, seconds=0.5)
+            try:
+                udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"empty PSK")
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("TLSMirror forwarded UDP with an empty PSK")
+            assert capture.hellos.empty(), "TLSMirror sent bytes to the cover with an empty PSK"
+            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+            return
         if capture.alerts is not None:
             with socket.create_connection((LOOPBACK, mixed), timeout=5) as conn:
                 conn.sendall(b"\x05\x01\x00")
@@ -287,6 +306,11 @@ def main():
             (args.client_fingerprint,) if args.client_fingerprint else FINGERPRINTS
         )
         for fingerprint in fingerprints:
+            if fingerprint in PSK_PRESETS:
+                for binary in (original, *binaries):
+                    exercise(binary, original, peer, tcp, target, "x25519", fingerprint)
+                    print(f"{binary}: {fingerprint} empty PSK rejected before ClientHello", flush=True)
+                continue
             profiles = {
                 "android": ("tls12", "traffic-h1-tls12-chacha"),
                 "chrome": ("tls12", "mlkem", "x25519"),
