@@ -1,5 +1,8 @@
 //! Cross-platform TUN device, smoltcp userspace TCP/IP stack, and OS route automation.
 
+#[cfg(feature = "ip-stack")]
+pub mod ip_stack;
+
 /// Returns enabled TUN compile-time feature tags (aligned with mihomo build tags).
 pub fn feature_tags() -> Vec<&'static str> {
     let mut tags = Vec::new();

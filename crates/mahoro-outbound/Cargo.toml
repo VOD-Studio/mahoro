@@ -13,7 +13,7 @@ workspace = true
 
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
-proto-wireguard = []
+proto-wireguard = ["dep:gotatun", "dep:mahoro-tun", "dep:ipnet"]
 proto-easytier = []
 proto-openvpn = []
 proto-tailscale = []
@@ -26,18 +26,21 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 fancy-regex = "0.21"
+gotatun = { version = "=0.7.0", default-features = false, features = ["device", "ring"], optional = true }
 http = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 indexmap = "2"
+ipnet = { version = "2", optional = true }
 lru.workspace = true
 mahoro-common.workspace = true
 mahoro-dns.workspace = true
 mahoro-net.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
+mahoro-tun = { workspace = true, default-features = false, features = ["ip-stack"], optional = true }
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tower-service = "0.3"
 uuid = { version = "1.29", features = ["v4"] }

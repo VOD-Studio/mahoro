@@ -76,6 +76,8 @@ mod sing_mux;
 mod snell;
 mod tlsmirror;
 mod websocket;
+#[cfg(feature = "proto-wireguard")]
+mod wireguard;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
 async fn resolve_target_addrs(
@@ -3086,6 +3088,17 @@ fn parse_base_proxy(
     if proxy_type == "rematch" {
         let target = RematchTarget::from_config(&name, &decoder)?;
         return Ok(Arc::new(rematch::RematchAdapter::new(name, target)));
+    }
+    #[cfg(feature = "proto-wireguard")]
+    if proxy_type == "wireguard" {
+        let adapter = wireguard::WireGuard::from_config(name, &decoder)?;
+        let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
     }
     if proxy_type == "direct" {
         let string = |key| {

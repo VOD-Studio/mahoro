@@ -46,8 +46,8 @@ mahoro-tls = { path = "crates/mahoro-tls" }
 mahoro-rules = { path = "crates/mahoro-rules" }
 mahoro-zstd = { package = "zstd", version = "=0.13.6", path = "crates/mahoro-zstd" }
 mahoro-transport = { path = "crates/mahoro-transport" }
-mahoro-outbound = { path = "crates/mahoro-outbound" }
-mahoro-tun = { path = "crates/mahoro-tun" }
+mahoro-outbound = { path = "crates/mahoro-outbound", default-features = false }
+mahoro-tun = { path = "crates/mahoro-tun", default-features = false }
 mahoro-core = { path = "crates/mahoro-core" }
 
 [profile.release]

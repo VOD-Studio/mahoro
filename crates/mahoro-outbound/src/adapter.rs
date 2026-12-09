@@ -212,6 +212,7 @@ pub enum ProxyType {
     Vmess,
     Vless,
     Trojan,
+    WireGuard,
     Selector,
     Fallback,
     UrlTest,
@@ -239,6 +240,7 @@ impl ProxyType {
             Self::Vmess => "Vmess",
             Self::Vless => "Vless",
             Self::Trojan => "Trojan",
+            Self::WireGuard => "WireGuard",
             Self::Selector => "Selector",
             Self::Fallback => "Fallback",
             Self::UrlTest => "URLTest",
@@ -517,6 +519,11 @@ impl DialContext {
         let mut context = self.clone();
         context.upstream_proxy = Some(name.clone());
         context
+    }
+
+    #[cfg(feature = "proto-wireguard")]
+    pub(crate) fn has_upstream_proxy(&self) -> bool {
+        self.upstream_proxy.is_some()
     }
 
     pub(crate) fn capture_brutal_socket(&self, tcp: &TcpConnection) {
