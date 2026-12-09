@@ -1,13 +1,20 @@
+use std::fmt::Write as _;
 use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use hickory_proto::op::{Message, Query as DnsQuestion};
-use hickory_proto::rr::{Name, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::{Value, json};
 
 use crate::{ApiError, Controller};
+
+// Hickory preserves these record types and their RDATA as opaque wire data.
+const NINFO: RecordType = RecordType::Unknown(56);
+const SPF: RecordType = RecordType::Unknown(99);
+const UINFO: RecordType = RecordType::Unknown(100);
+const AVC: RecordType = RecordType::Unknown(258);
 
 pub async fn query(
     State(state): State<Controller>,
@@ -29,6 +36,10 @@ pub async fn query(
     };
     let record_type = match param("type") {
         "" => RecordType::A,
+        "NINFO" => NINFO,
+        "SPF" => SPF,
+        "UINFO" => UINFO,
+        "AVC" => AVC,
         value => RecordType::from_str(value)
             .ok()
             .filter(|t| t.to_string() == value)
@@ -73,7 +84,67 @@ pub async fn query(
 
 fn record_json(record: &Record) -> Value {
     json!({"name": record.name.to_utf8(), "type": u16::from(record.record_type()),
-        "TTL": record.ttl, "data": record.data.to_string()})
+        "TTL": record.ttl, "data": record_data(&record.data)})
+}
+
+fn record_data(data: &RData) -> String {
+    match data {
+        RData::TXT(txt) => format_text_fields(txt.txt_data.iter().map(AsRef::as_ref)),
+        RData::HINFO(info) => format_text_fields([info.cpu.as_ref(), info.os.as_ref()]),
+        RData::NAPTR(naptr) => {
+            let fields = format_text_fields([
+                naptr.flags.as_ref(),
+                naptr.services.as_ref(),
+                naptr.regexp.as_ref(),
+            ]);
+            format!(
+                "{} {} {fields} {}",
+                naptr.order, naptr.preference, naptr.replacement
+            )
+        }
+        RData::Unknown {
+            code: code @ (NINFO | SPF | UINFO | AVC),
+            rdata,
+        } => format_wire_text(&rdata.anything, *code == UINFO).unwrap_or_else(|| data.to_string()),
+        _ => data.to_string(),
+    }
+}
+
+fn format_wire_text(mut wire: &[u8], single: bool) -> Option<String> {
+    let mut fields = Vec::new();
+    while let Some((&length, rest)) = wire.split_first() {
+        let (field, remaining) = rest.split_at_checked(usize::from(length))?;
+        fields.push(field);
+        wire = remaining;
+    }
+    if single && fields.len() != 1 {
+        return None;
+    }
+    Some(format_text_fields(fields))
+}
+
+fn format_text_fields<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> String {
+    let mut text = String::new();
+    for bytes in fields {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push('"');
+        for &byte in bytes {
+            match byte {
+                b'"' | b'\\' => {
+                    text.push('\\');
+                    text.push(char::from(byte));
+                }
+                b' '..=b'~' => text.push(char::from(byte)),
+                _ => {
+                    let _ = write!(text, "\\{byte:03}");
+                }
+            }
+        }
+        text.push('"');
+    }
+    text
 }
 
 pub async fn flush_fakeip(State(state): State<Controller>) -> Result<StatusCode, ApiError> {
