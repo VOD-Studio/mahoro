@@ -188,7 +188,7 @@
 | 2 | `transport/hysteria/conns/wechat/` | 84 | 67 | 1 (0) | native-rust + app-replay | open |
 | 2 | `transport/ssr/obfs/` | 702 | 17 | 1 (0) | native-rust + app-replay | open |
 | 3 | `transport/anytls/padding/` | 84 | 74 | 2 (0) | native-rust + app-replay | done (26 byte-exact Go cases and bidirectional session negotiation; updated scheme applies to subsequent authentication and records) |
-| 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | done (native authenticated client and server sessions, bidirectional 128 KiB transfers, multiple streams, dial-report errors, heartbeat replies, SYNACK deadlines, idle reuse and expiry, and daemon inbound and outbound interoperability with pinned Go) |
+| 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | done (native authenticated client and server sessions, bidirectional 128 KiB transfers, multiple streams, dial-report errors, heartbeat replies, session-wide SYNACK deadline replacement and cancellation at the ACK header, idle reuse and expiry, and daemon inbound and outbound interoperability with pinned Go) |
 | 5 | `transport/hysteria/conns/faketcp/` | 590 | 0 | 5 (0) | native-rust + app-replay | open |
 | 5 | `transport/snell/` | 2101 | 0 | 19 (2) | native-rust + app-replay | done (v1–v6 TCP, v2/v4/v5/v6 reuse and v3/v4/v5/v6 UDP verified with live mihomo in both directions. HTTP/TLS obfs verified through v5. All three v6 modes verified, including byte-exact Go profile vectors. Inbound request parsing, Ping/Pong, client ID and UDP reply framing covered.) |
 | 6 | `transport/hysteria/transport/` | 77 | 70 | 0 (0) | native-rust + app-replay | open |

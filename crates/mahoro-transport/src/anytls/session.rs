@@ -13,8 +13,8 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{PaddingScheme, read_authentication};
 use crate::socks5::SocksAddr;
@@ -118,22 +118,11 @@ impl ClientSession {
         append_frame(&mut record, DATA, id, &address)?;
 
         let session = &client.session;
-        let (ack, watch) = if id > 1 && session.version.load(Relaxed) >= 2 {
-            let (send, receive) = oneshot::channel();
-            (Some(send), Some(receive))
-        } else {
-            (None, None)
-        };
         let mut stream = session
-            .register(id, ack, Some(client.clone()))
+            .register(id, Some(client.clone()))
             .ok_or(io::ErrorKind::BrokenPipe)?;
-        if let Some(watch) = watch {
-            let closed = session.closed.clone();
-            tokio::spawn(async move {
-                if timeout(OPEN_TIMEOUT, watch).await.is_err() {
-                    closed.cancel();
-                }
-            });
+        if id > 1 && session.version.load(Relaxed) >= 2 {
+            session.watch_open();
         }
         let result = timeout(WRITE_TIMEOUT, async {
             session.send(Outgoing::Record(record)).await?;
@@ -202,7 +191,6 @@ enum Outgoing {
 struct Peer {
     input: mpsc::Sender<Bytes>,
     error: Arc<Mutex<Option<String>>>,
-    ack: Option<oneshot::Sender<()>>,
     lease: Option<pool::Lease>,
 }
 
@@ -210,6 +198,7 @@ struct Session {
     peers: Mutex<HashMap<u32, Peer>>,
     outgoing: mpsc::Sender<Outgoing>,
     version: AtomicU8,
+    open_watch: Mutex<Option<DropGuard>>,
     closed: CancellationToken,
 }
 
@@ -229,17 +218,13 @@ impl Session {
             peers: Mutex::default(),
             outgoing,
             version: AtomicU8::new(0),
+            open_watch: Mutex::default(),
             closed: CancellationToken::new(),
         };
         (Arc::new(session), receiver)
     }
 
-    fn register(
-        self: &Arc<Self>,
-        id: u32,
-        ack: Option<oneshot::Sender<()>>,
-        client: Option<Arc<ClientInner>>,
-    ) -> Option<Stream> {
+    fn register(self: &Arc<Self>, id: u32, client: Option<Arc<ClientInner>>) -> Option<Stream> {
         let mut peers = self.peers.lock().unwrap();
         if self.closed.is_cancelled() {
             return None;
@@ -252,10 +237,22 @@ impl Session {
         slot.insert(Peer {
             input,
             error: error.clone(),
-            ack,
             lease: None,
         });
         Some(Stream::new(id, self.clone(), reader, error, client))
+    }
+
+    fn watch_open(&self) {
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        let closed = self.closed.clone();
+        let watch = closed.child_token();
+        // Replacing the guard cancels the previous session-wide watcher.
+        *self.open_watch.lock().unwrap() = Some(watch.clone().drop_guard());
+        tokio::spawn(async move {
+            if timeout_at(deadline, watch.cancelled()).await.is_err() {
+                closed.cancel();
+            }
+        });
     }
 
     async fn send(&self, record: Outgoing) -> io::Result<()> {
@@ -343,6 +340,10 @@ async fn receive(
         reader.read_exact(&mut header[1..]).await?;
         let [command, a, b, c, d, high, low] = header;
         let id = u32::from_be_bytes([a, b, c, d]);
+        if command == SYN_ACK && matches!(role, Role::Client(_)) {
+            // An ACK stops the timer before the optional error body is read.
+            drop(session.open_watch.lock().unwrap().take());
+        }
         let mut data = vec![0; usize::from(u16::from_be_bytes([high, low]))];
         reader.read_exact(&mut data).await?;
         match (command, role) {
@@ -356,7 +357,7 @@ async fn receive(
                     ));
                 }
                 if let Some(open) = &on_open
-                    && let Some(stream) = session.register(id, None, None)
+                    && let Some(stream) = session.register(id, None)
                 {
                     open(stream);
                 }
@@ -396,25 +397,11 @@ async fn receive(
             (FIN, _) => {
                 session.peers.lock().unwrap().remove(&id);
             }
-            (SYN_ACK, Role::Client(_)) => {
-                let rejected = {
-                    let mut peers = session.peers.lock().unwrap();
-                    if let Some(peer) = peers.get_mut(&id) {
-                        if let Some(ack) = peer.ack.take() {
-                            let _ = ack.send(());
-                        }
-                        if !data.is_empty() {
-                            *peer.error.lock().unwrap() =
-                                Some(format!("remote: {}", String::from_utf8_lossy(&data)));
-                        }
-                    }
-                    if data.is_empty() {
-                        None
-                    } else {
-                        peers.remove(&id)
-                    }
-                };
+            (SYN_ACK, Role::Client(_)) if !data.is_empty() => {
+                let rejected = session.peers.lock().unwrap().remove(&id);
                 if let Some(peer) = rejected {
+                    *peer.error.lock().unwrap() =
+                        Some(format!("remote: {}", String::from_utf8_lossy(&data)));
                     let result = session.control(FIN, id, &[]).await;
                     if result.is_err() {
                         session.closed.cancel();

@@ -83,22 +83,27 @@ func serve() {
 	}
 }
 
+func dial(address string, scheme *atomic.Pointer[padding.PaddingFactory]) *session.Session {
+	conn, err := net.DialTimeout("tcp4", address, 5*time.Second)
+	check(err)
+	check(conn.SetDeadline(time.Now().Add(10 * time.Second)))
+	length := scheme.Load().GenerateRecordPayloadSizes(0)[0]
+	auth := make([]byte, 34+length)
+	digest := sha256.Sum256([]byte(password))
+	copy(auth, digest[:])
+	binary.BigEndian.PutUint16(auth[32:], uint16(length))
+	_, err = conn.Write(auth)
+	check(err)
+	carrier := session.NewClientSession(conn, scheme, "mihomo-fixture")
+	carrier.Run()
+	return carrier
+}
+
 func client(address string) {
 	var scheme atomic.Pointer[padding.PaddingFactory]
 	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &scheme)
 	for _, count := range []int{3, 1} {
-		conn, err := net.DialTimeout("tcp4", address, 5*time.Second)
-		check(err)
-		check(conn.SetDeadline(time.Now().Add(10 * time.Second)))
-		length := scheme.Load().GenerateRecordPayloadSizes(0)[0]
-		auth := make([]byte, 34+length)
-		digest := sha256.Sum256([]byte(password))
-		copy(auth, digest[:])
-		binary.BigEndian.PutUint16(auth[32:], uint16(length))
-		_, err = conn.Write(auth)
-		check(err)
-		carrier := session.NewClientSession(conn, &scheme, "mihomo-fixture")
-		carrier.Run()
+		carrier := dial(address, &scheme)
 		for index := 0; index < count; index++ {
 			stream, err := carrier.OpenStream()
 			check(err)
@@ -129,13 +134,42 @@ func client(address string) {
 	}
 }
 
+func openWatch(address string) {
+	var scheme atomic.Pointer[padding.PaddingFactory]
+	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &scheme)
+	carrier := dial(address, &scheme)
+	open := func() *session.Stream {
+		stream, err := carrier.OpenStream()
+		check(err)
+		check(M.SocksaddrSerializer.WriteAddrPort(stream, M.ParseSocksaddr("[2001:db8::1]:443")))
+		return stream
+	}
+	readMarker := func(stream *session.Stream, marker byte) {
+		var data [1]byte
+		_, err := io.ReadFull(stream, data[:])
+		check(err)
+		if data[0] != marker {
+			check(fmt.Errorf("expected marker %q, received %q", marker, data[0]))
+		}
+	}
+	first := open()
+	readMarker(first, '1')
+	open()
+	readMarker(first, '2')
+	third := open()
+	readMarker(third, '3')
+	check(carrier.Close())
+}
+
 func main() {
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "serve":
 		serve()
 	case len(os.Args) == 3 && os.Args[1] == "client":
 		client(os.Args[2])
+	case len(os.Args) == 3 && os.Args[1] == "open-watch":
+		openWatch(os.Args[2])
 	default:
-		check(errors.New("expected serve or client ADDRESS"))
+		check(errors.New("expected serve, client ADDRESS, or open-watch ADDRESS"))
 	}
 }

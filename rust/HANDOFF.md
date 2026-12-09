@@ -272,6 +272,7 @@
 
 - Rust 已实现 AnyTLS 认证首包、填充方案与 MD5 摘要、会话记录分包及 `cmdWaste`。固定版 Mihomo 两次录制与 Rust **26/26** 逐字节匹配，覆盖缺省方案、重复键、无效条目、结束计数、分包边界、纯填充及 `c` 检查标记。另验证了随机区间上界、分片读取和长度字段边界。[对照脚本](app-cases/anytls-padding-parity.py) · [Go 录制](app-cases/fixtures/anytls-padding-vectors.txt)
 - Rust 客户端和服务端会话均在回环 TCP 上与固定版 Mihomo 互通。成功的逻辑流同时双向各传输 128 KiB，覆盖单会话连续流、拨号拒绝后继续开流、填充更新及新会话复用协商结果。Rust 回归额外覆盖并发流、心跳、缺少客户端设置或密码错误时拒绝，以及后续流等待 SYNACK 超时后关闭会话。[会话实机对照](app-cases/anytls-session-parity.py)
+- 固定版 Mihomo 和 Rust 均通过会话级 SYNACK 计时对照。新 SYN 替换上一次计时，收到任意流 ID 的 ACK 头即可取消计时，迟到的错误正文仍会继续读取。测试让两个逻辑流先后打开，跨过旧计时和新计时各自的截止时刻后仍成功收发。[会话实机对照](app-cases/anytls-session-parity.py)
 - 客户端空闲池按载体创建顺序优先复用最新会话。固定版 Mihomo 和 Rust 均验证了恰好达到空闲期限时保留，以及优先保留较新的载体以满足最少空闲数。Rust 回归还覆盖定时回收、远端 FIN 后立即归还载体、`disable-reuse`、关闭活跃和空闲载体及取消待完成拨号。[空闲池对照](app-cases/anytls-session-parity.py)
 - `type: anytls` 出站接入 TCP 和 UDP-over-TCP v2。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过十四组 TCP/UDP 场景，覆盖证书固定、文件式 mTLS、ECH、ShadowTLS v1–v3、JLS、Restls TLS 1.2 和 1.3、IPv4/IPv6 UDP、命名 SOCKS5 上游以及复用和禁用复用。控制面核对了类型与 `uot`，并验证拒绝错误密码和证书指纹，以及 `udp: false` 时继续匹配后续规则。[出站实机对照](app-cases/anytls-outbound-parity.py)
 - 普通 AnyTLS TLS 的十八个 `client-fingerprint` 选项均通过原生实机验证。十三种固定预设的 ClientHello 经归一化后与固定版 Mihomo 一致，`random` 和 `randomized` 验证了进程内一致性，三种空 PSK 预设均在发出 ClientHello 前拒绝连接。Chrome 与 ECH、mTLS 组合的 TCP 和 UDP 均通过，ShadowTLS v1 继续采用参考版的 TLS 1.2 握手行为。测试中 Front Door 无回退。[指纹实机对照](app-cases/anytls-outbound-parity.py)

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex, split};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const PASSWORD: &[u8] = b"mahoro-anytls-fixture";
 const CUSTOM: &[u8] = b"stop=5\n0=9-9\n1=181-181,c,241-241\n2=55-55,c,110-110";
@@ -219,6 +219,69 @@ async fn missing_ack_for_reused_stream_closes_session() {
     .unwrap();
 }
 
+async fn next_non_padding_record(peer: &mut (impl AsyncRead + Unpin)) -> (u8, u32, Vec<u8>) {
+    loop {
+        let frame = read_frame(peer).await;
+        if frame.0 != 0 {
+            return frame;
+        }
+    }
+}
+
+async fn expect_open(peer: &mut (impl AsyncRead + Unpin), id: u32) {
+    assert_eq!(next_non_padding_record(peer).await, (1, id, Vec::new()));
+    let (command, stream, address) = next_non_padding_record(peer).await;
+    assert_eq!(
+        (command, stream, address),
+        (2, id, ipv6_destination().to_bytes().unwrap())
+    );
+}
+
+async fn open_watch_peer(mut peer: impl AsyncRead + AsyncWrite + Unpin) {
+    read_authentication(&mut peer, check_user).await.unwrap();
+    assert_eq!(read_frame(&mut peer).await.0, 4);
+    expect_open(&mut peer, 1).await;
+    write_frame(&mut peer, 6, 0, b"stop=0").await;
+    write_frame(&mut peer, 10, 0, b"v=2").await;
+    write_frame(&mut peer, 2, 1, b"1").await;
+
+    expect_open(&mut peer, 2).await;
+    let interval = Duration::from_millis(1650);
+    sleep(interval).await;
+    write_frame(&mut peer, 2, 1, b"2").await;
+    expect_open(&mut peer, 3).await;
+
+    // The third SYN replaces the second's deadline. An ACK for any stream
+    // cancels the new deadline while its payload is still in flight.
+    sleep(interval).await;
+    peer.write_all(&[7, 0, 0, 0, 99, 0, 1]).await.unwrap();
+    sleep(interval).await;
+    peer.write_all(b"x").await.unwrap();
+    write_frame(&mut peer, 2, 3, b"3").await;
+}
+
+#[tokio::test]
+async fn latest_open_deadline_is_cancelled_by_any_ack_header() {
+    timeout(WAIT, async {
+        let (client, peer) = duplex(256);
+        let padding = ClientPadding::new(PaddingScheme::parse(b"stop=0").unwrap());
+        let client = ClientSession::start(client, PASSWORD, padding, "mahoro-fixture")
+            .await
+            .unwrap();
+        let exchange = async {
+            let mut first = client.open(&ipv6_destination()).await.unwrap();
+            assert_eq!(first.read_u8().await.unwrap(), b'1');
+            let _second = client.open(&ipv6_destination()).await.unwrap();
+            assert_eq!(first.read_u8().await.unwrap(), b'2');
+            let mut third = client.open(&ipv6_destination()).await.unwrap();
+            assert_eq!(third.read_u8().await.unwrap(), b'3');
+        };
+        tokio::join!(open_watch_peer(peer), exchange);
+    })
+    .await
+    .unwrap();
+}
+
 struct Probe(Child);
 
 impl Probe {
@@ -280,6 +343,17 @@ async fn pinned_mihomo_interop() {
                 .await
                 .unwrap();
         }
+        go.wait().await;
+
+        let go = Probe(
+            Command::new(&fixture)
+                .arg("open-watch")
+                .arg(listener.local_addr().unwrap().to_string())
+                .spawn()
+                .unwrap(),
+        );
+        let (socket, _) = listener.accept().await.unwrap();
+        open_watch_peer(socket).await;
         go.wait().await;
     })
     .await
