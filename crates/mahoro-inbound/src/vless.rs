@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::InboundType;
 use mahoro_core::tunnel::Tunnel;
+use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::response_prefix::ResponsePrefix;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::vless::{self, CMD_MUX, CMD_TCP, CMD_UDP};
 
+use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{relay_fixed_udp, relay_sing_tcp, relay_vmess_mux};
 use crate::{ProxyConnection, ProxyRoute};
@@ -26,6 +28,33 @@ impl VlessService {
             users: users.iter().cloned().collect(),
             mux,
         }
+    }
+
+    pub async fn handle_grpc(
+        self: &Arc<Self>,
+        stream: impl MuxStream,
+        mut connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        service: &str,
+    ) -> io::Result<()> {
+        let name: Arc<str> = Arc::from(route.name);
+        let rule: Arc<str> = Arc::from(route.rule);
+        let proxy: Arc<str> = Arc::from(route.proxy);
+        connection.brutal = Carrier::grpc();
+        serve_grpc(stream, service, move |stream| {
+            let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
+            let (listener, tunnel, connection) = (self.clone(), tunnel.clone(), connection.clone());
+            async move {
+                let route = ProxyRoute {
+                    name: &name,
+                    rule: &rule,
+                    proxy: &proxy,
+                };
+                let _ = listener.handle_tcp(stream, connection, route, tunnel).await;
+            }
+        })
+        .await
     }
 
     pub async fn handle_tcp(

@@ -579,6 +579,11 @@ where
             return handle_trojan_route(stream, connection, route, users, tunnel).await;
         }
         Authentication::Vless(service) => {
+            if !config.grpc_service_name.is_empty() {
+                return service
+                    .handle_grpc(stream, connection, route, tunnel, &config.grpc_service_name)
+                    .await;
+            }
             return service.handle_tcp(stream, connection, route, tunnel).await;
         }
         Authentication::Local(users) => Some(users.as_ref()),

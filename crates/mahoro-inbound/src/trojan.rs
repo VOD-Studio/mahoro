@@ -123,7 +123,7 @@ where
     let name: Arc<str> = Arc::from(route.name);
     let rule: Arc<str> = Arc::from(route.rule);
     let proxy: Arc<str> = Arc::from(route.proxy);
-    connection.brutal = Carrier::nested("*gun.h2ConnWrapper", "*gun.Conn");
+    connection.brutal = Carrier::grpc();
     serve_grpc(stream, service, move |stream| {
         let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
         let (auth, tunnel) = (auth.clone(), tunnel.clone());
