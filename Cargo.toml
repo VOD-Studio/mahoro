@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/quinn-proto-jls",
     "vendor/shaped-rustls",
 ]
 members = [

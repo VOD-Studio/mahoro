@@ -193,6 +193,10 @@
 - Trojan-SS 的入站 `ss-option` 和出站 `ss-opts` 支持参考 mihomo 的 10 种 AEAD、10 种旧版流加密及 `DUMMY`。独立 Mahoro、Front Door 与参考 mihomo 的各方向均通过 23 项 TCP/UDP 用例，另外验证了无证书入站、错误凭据及不支持的算法。Front Door 回退日志为空。[Trojan-SS 实机对照](app-cases/trojan-ss-parity.py)
 - Trojan 传输断开后，空闲 UDP 会话保留到 60 秒超时，控制面可以提前关闭该会话。实机脚本的 `--verify-expiry` 会等待会话自然过期。[Trojan UDP 生命周期实机对照](app-cases/trojan-inbound-parity.py)
 
+## ShadowQUIC
+
+- `quinn-proto-jls` 0.4.1 的本地依赖支持显式选择 QUIC v2，接入 v2 长包头、Retry 完整性和握手版本校验。QUIC v1/v2 各通过四组回环实测，覆盖固定版 mihomo 双向 JLS 鉴权、错误密码、Retry 及 TCP CONNECT。依赖测试通过 **363/363**，文档测试通过 **3/3**。ShadowQUIC 出入站、UDP 关联及自动版本协商仍待接入。 [依赖与复测命令](../vendor/quinn-proto-jls/README.md) · [实机对照](app-cases/shadowquic-carrier-parity.py)
+
 ## VLESS UDP
 
 - [实机对照](app-cases/vless-udp-parity.py) **5/5**，覆盖默认 XUDP、显式 `packetaddr`、`packet` 别名、TCP/WebSocket/HTTPUpgrade 和 SOCKS5 `dialer-proxy`。两种数据报模式均验证 IPv6、Hosts 解析、多目标、流量统计和连接关闭。
