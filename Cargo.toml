@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/hickory-proto",
     "vendor/quinn-proto-jls",
     "vendor/shaped-rustls",
 ]
@@ -38,6 +39,7 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+hickory-proto = "=0.26.4"
 lru = { version = "0.18.5", default-features = false }
 mahoro-common = { path = "crates/mahoro-common" }
 mahoro-crypto = { path = "crates/mahoro-crypto" }
@@ -61,4 +63,5 @@ panic = "abort"
 [patch.crates-io]
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.
 zstd = { path = "crates/mahoro-zstd" }
+hickory-proto = { path = "vendor/hickory-proto" }
 quinn-proto-jls = { path = "vendor/quinn-proto-jls" }

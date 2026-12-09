@@ -11,17 +11,19 @@ import struct
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
-daemon, free_ports, request, serving, LOOPBACK, name_end, question, udp_query = (
+daemon, free_ports, request, serving, LOOPBACK, name_end, question, tcp_query, udp_query = (
     dns[name] for name in (
-        "daemon", "free_ports", "request", "serving", "LOOPBACK", "name_end", "question", "udp_query",
+        "daemon", "free_ports", "request", "serving", "LOOPBACK", "name_end", "question", "tcp_query", "udp_query",
     )
 )
+BINARY_ALPN = b"\x00\x01\x00" + struct.pack("!HH", 1, 5) + b"\x02h2\x01\xff"
 RECORD_DATA = {
     1: socket.inet_pton(socket.AF_INET, "192.0.2.98"),
     16: b"\x04test",
     18: b"\x00\x01\x03afs\x04test\x00",
     28: socket.inet_pton(socket.AF_INET6, "2001:db8::98"),
-    65: b"\x00\x01\x00",
+    64: BINARY_ALPN,
+    65: BINARY_ALPN,
     65280: b"\x01\x02",
 }
 
@@ -33,7 +35,10 @@ class Upstream(socketserver.BaseRequestHandler):
         kind, _ = struct.unpack_from("!2H", wire, end)
         first_label = wire[13:13 + wire[12]]
         self.server.queries[first_label, kind] += 1
-        types = (kind, 28, 65) if kind != 28 else (28,)
+        if first_label == b"binary" or kind == 28:
+            types = (kind,)
+        else:
+            types = (kind, 28, 65)
         section = b"".join(
             b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 60, len(RECORD_DATA[kind])) + RECORD_DATA[kind]
             for kind in types
@@ -42,9 +47,9 @@ class Upstream(socketserver.BaseRequestHandler):
         sock.sendto(response + wire[12:end + 4] + section * 3, self.client_address)
 
 
-def lookup(port, name, kind):
+def lookup(port, name, kind, *, tcp=None):
     query = question(name, kind)
-    reply = udp_query(port, query)
+    reply = udp_query(port, query) if tcp is None else tcp_query(tcp, query)
     assert reply[:2] == query[:2], reply.hex()
     flags, questions, *counts = struct.unpack_from("!5H", reply, 2)
     assert flags & 0x8000 and questions == 1 and flags & 0xf == 0, reply.hex()
@@ -55,7 +60,10 @@ def lookup(port, name, kind):
         for _ in range(count):
             offset = name_end(reply, offset)
             kind, _, _, length = struct.unpack_from("!HHIH", reply, offset)
-            offset += 10 + length
+            offset += 10
+            if kind in (64, 65):
+                assert reply[offset:offset + length] == BINARY_ALPN, (name, reply.hex())
+            offset += length
             records.append(kind)
         sections.append(records)
     assert offset == len(reply), reply.hex()
@@ -107,7 +115,17 @@ dns:
         assert request(ctl, "PUT", "/configs", {"payload": plain})[0] == 204
         assert lookup(listen, "blocks-v6.test", 28)[1] == [[28]] * 3
         assert queries[b"blocks-v6", 28] == 1, queries
-    print(f"{binary}: per-upstream DNS query suppression, response sections and reload passed")
+
+        for kind, query_type in ((64, "SVCB"), (65, "HTTPS")):
+            assert lookup(listen, "binary.test", kind)[1] == [[kind]] * 3
+            with socket.create_connection((LOOPBACK, listen), timeout=2) as client:
+                assert lookup(listen, "binary.test", kind, tcp=client)[1] == [[kind]] * 3
+            status, _, body = request(ctl, "GET", f"/dns/query?name=binary.test&type={query_type}")
+            assert status == 200, (query_type, status, body)
+            for section in ("Answer", "Authority", "Additional"):
+                assert body[section][0]["data"] == r'1 . alpn="h2,\255"', body
+            assert queries[b"binary", kind] == 1, queries
+    print(f"{binary}: per-upstream DNS filtering, reload and cached binary ALPN over UDP, TCP and REST passed")
 
 
 def main():

@@ -162,7 +162,7 @@ fn format_service_binding(binding: &SVCB) -> String {
                     if index != 0 {
                         text.push(',');
                     }
-                    for byte in protocol.bytes() {
+                    for &byte in protocol {
                         // List delimiters need both list-level and DNS string escaping.
                         match byte {
                             b',' => text.push_str(r"\\\044"),

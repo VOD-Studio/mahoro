@@ -93,6 +93,9 @@ class DnsTarget(socketserver.BaseRequestHandler):
         data = self.samples.get(query_type)
         if query_type in (64, 65) and question.startswith(b"\x05alias"):
             data = b"\x00\x00" + dns_strings(b"Target", b"xn--bcher-kva", b"test", b"")
+        if query_type in (64, 65) and question.startswith(b"\x06binary"):
+            alpn = dns_strings(b"h2", b"\xff", b"\x80,\x00\\")
+            data = b"\x00\x01\x00" + struct.pack("!HH", 1, len(alpn)) + alpn
         if data is None:
             query_type, data = 1, socket.inet_aton("192.0.2.8")
         rr = b"\xc0\x0c" + struct.pack("!HHIH", query_type, 1, 60, len(data)) + data
@@ -383,6 +386,7 @@ rules:
         for kind in ("SVCB", "HTTPS"):
             case(f"DNS {kind} AliasMode", "GET", f"/dns/query?name=alias.example.test&type={kind}")
             case(f"DNS {kind} ServiceMode", "GET", f"/dns/query?name=service.example.test&type={kind}")
+            case(f"DNS {kind} binary ALPN", "GET", f"/dns/query?name=binary.example.test&type={kind}")
         case("invalid DNS type", "GET", "/dns/query?name=api.example.test&type=a")
         case("flush fakeip", "POST", "/cache/fakeip/flush")
         case("flush DNS", "POST", "/cache/dns/flush")
