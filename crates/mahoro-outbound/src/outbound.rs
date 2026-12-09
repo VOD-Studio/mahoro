@@ -69,6 +69,7 @@ use crate::adapter::{
 };
 
 mod ech;
+mod mekya;
 mod rematch;
 mod shadowsocks_plugin;
 mod sing_mux;
@@ -268,6 +269,23 @@ async fn dial_server_transport(
     require_h2_alpn: bool,
     ctx: &DialContext,
 ) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+    let transport = dial_server_with_alpn(server, port, tls, require_h2_alpn, ctx).await?;
+    Ok((transport.stream, transport.peer))
+}
+
+struct ServerTransport {
+    stream: BoxedStream,
+    peer: Option<IpAddr>,
+    tls_h2: Option<bool>,
+}
+
+async fn dial_server_with_alpn(
+    server: &str,
+    port: u16,
+    tls: Option<StreamTls<'_>>,
+    require_h2_alpn: bool,
+    ctx: &DialContext,
+) -> io::Result<ServerTransport> {
     let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
         stream
     } else {
@@ -278,17 +296,26 @@ async fn dial_server_transport(
     };
     let peer = tcp.as_ref().remote_ip();
 
-    let stream: BoxedStream = if let Some(tls) = tls {
+    let (stream, tls_h2): (BoxedStream, _) = if let Some(tls) = tls {
         if let TlsLayer::Jls(jls) = tls.layer {
             let stream = jls.connect(tcp).await?;
-            if require_h2_alpn && stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            if require_h2_alpn && !h2 {
                 return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
             }
-            return Ok((Box::new(stream), peer));
+            return Ok(ServerTransport {
+                stream: Box::new(stream),
+                peer,
+                tls_h2: Some(h2),
+            });
         }
         if let TlsLayer::Restls(restls) = tls.layer {
             let stream = restls.connect(tcp, tls.options, server).await?;
-            return Ok((Box::new(stream), peer));
+            return Ok(ServerTransport {
+                stream: Box::new(stream),
+                peer,
+                tls_h2: None,
+            });
         }
         if let TlsLayer::ShadowTls(shadow_tls) = tls.layer {
             let stream: BoxedStream = match shadow_tls {
@@ -328,13 +355,23 @@ async fn dial_server_transport(
                     Box::new(stream.into_stream()?)
                 }
             };
-            return Ok((stream, peer));
+            return Ok(ServerTransport {
+                stream,
+                peer,
+                tls_h2: None,
+            });
         }
-        connect_standard_tls(tcp, tls.options, server, require_h2_alpn, ctx).await?
+        let (stream, h2) =
+            connect_standard_tls(tcp, tls.options, server, require_h2_alpn, ctx).await?;
+        (stream, Some(h2))
     } else {
-        tcp
+        (tcp, None)
     };
-    Ok((stream, peer))
+    Ok(ServerTransport {
+        stream,
+        peer,
+        tls_h2,
+    })
 }
 
 async fn connect_standard_tls(
@@ -343,17 +380,18 @@ async fn connect_standard_tls(
     server: &str,
     require_h2_alpn: bool,
     ctx: &DialContext,
-) -> io::Result<BoxedStream> {
+) -> io::Result<(BoxedStream, bool)> {
     let options = ech::resolve(options, server, ctx).await?;
     let stream = TlsClient::new(&options)
         .map_err(io::Error::other)?
         .connect(stream, server)
         .await
         .map_err(io::Error::other)?;
-    if require_h2_alpn && stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    if require_h2_alpn && !h2 {
         return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
     }
-    Ok(Box::new(stream))
+    Ok((Box::new(stream), h2))
 }
 
 fn stream_alpn(network: &StreamNetwork, wrapped_tls: bool) -> Option<&'static str> {
@@ -1959,10 +1997,11 @@ pub struct VmessAdapter {
     security: VmessSecurity,
     options: VmessOptions,
     tls: Option<TlsClientOptions>,
-    tls_layer: TlsLayer,
+    tls_layer: Arc<TlsLayer>,
     client_key_files: Option<ClientKeyFiles>,
     network: StreamNetwork,
     mkcp: Option<mkcp::Config>,
+    mekya: Option<mekya::Client>,
     udp: bool,
     udp_mode: VmessUdpMode,
     delays: DelayStore,
@@ -1998,10 +2037,11 @@ impl VmessAdapter {
             security,
             options: VmessOptions::default(),
             tls,
-            tls_layer: TlsLayer::Standard,
+            tls_layer: Arc::new(TlsLayer::Standard),
             client_key_files: None,
             network,
             mkcp: None,
+            mekya: None,
             udp,
             udp_mode: VmessUdpMode::Fixed,
             delays: DelayStore::new(),
@@ -2058,11 +2098,14 @@ impl VmessAdapter {
                 name,
             )?;
         }
-        self.tls_layer = layer;
+        self.tls_layer = Arc::new(layer);
         Ok(())
     }
 
     async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        if let Some(client) = &self.mekya {
+            return client.connect(self, ctx);
+        }
         let options = match &self.tls {
             Some(tls) => {
                 Some(ClientKeyFiles::tls_options(tls, self.client_key_files.as_ref()).await?)
@@ -2078,7 +2121,8 @@ impl VmessAdapter {
                     DEFAULT_TCP_TIMEOUT,
                     connect_standard_tls(stream, options, &self.server, false, ctx),
                 )
-                .await??;
+                .await??
+                .0;
             }
             return Ok(with_remote_ip(stream, Some(peer)));
         }
@@ -3259,6 +3303,30 @@ fn parse_base_proxy(
                 adapter.mkcp = Some(mkcp);
             }
             adapter.configure_tls_layer(&fields, home)?;
+            if get_str(map, "network").as_deref() == Some("mekya") {
+                adapter.mekya = Some(mekya::Client::decode(&fields, &adapter.server, port)?);
+                if let Some(tls) = &mut adapter.tls {
+                    if tls.alpn.is_empty() {
+                        tls.alpn = vec!["h2".to_owned(), "http/1.1".to_owned()];
+                    }
+                    if matches!(adapter.tls_layer.as_ref(), TlsLayer::Standard) {
+                        let text = |key| {
+                            fields
+                                .get_string_opt(key)
+                                .map_err(|error| error.to_string())
+                        };
+                        tls.certificate_name =
+                            text("name-cert-verify")?.filter(|name| !name.is_empty());
+                        adapter.client_key_files = ClientKeyFiles::configure(
+                            tls,
+                            home,
+                            text("certificate")?,
+                            text("private-key")?,
+                            "VMess Mekya",
+                        )?;
+                    }
+                }
+            }
             adapter.options.global_padding = get_bool(map, "global-padding", false);
             adapter.options.authenticated_length = get_bool(map, "authenticated-length", false);
             if let Some(raw) = get_str(map, "alterId") {

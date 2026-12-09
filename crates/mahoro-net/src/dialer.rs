@@ -24,7 +24,7 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 
 /// Per-dial socket options mirroring `component/dialer.option`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialOptions {
     /// Outbound network interface name (`interface-name`).
     pub interface_name: Option<String>,
@@ -63,7 +63,7 @@ impl Default for DialOptions {
 }
 
 /// Async outbound TCP/UDP dialer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dialer {
     default_options: DialOptions,
     tcp_concurrent: bool,

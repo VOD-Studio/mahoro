@@ -23,8 +23,12 @@ proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 fancy-regex = "0.21"
+http = "1"
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 indexmap = "2"
 lru.workspace = true
 mahoro-common.workspace = true
@@ -35,4 +39,5 @@ mahoro-transport.workspace = true
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+tower-service = "0.3"
 uuid = { version = "1.29", features = ["v4"] }

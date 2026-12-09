@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -408,6 +408,47 @@ pub struct DialContext {
     upstream_proxy: Option<Arc<str>>,
     visited_proxies: Vec<Arc<str>>,
     pub(crate) brutal_socket: Option<Arc<Mutex<Option<BrutalSocket>>>>,
+}
+
+/// The routing context retained by a connection pool. The runtime itself owns the
+/// configured adapters, so pooled connections must not keep that runtime alive.
+#[derive(Clone)]
+pub(crate) struct PooledDialContext {
+    context: DialContext,
+    runtime: Option<Weak<dyn ProxyDialer>>,
+}
+
+impl PooledDialContext {
+    pub(crate) fn new(context: &DialContext) -> Self {
+        let mut context = context.without_brutal_socket().into_owned();
+        let runtime = context.proxy_dialer.take().as_ref().map(Arc::downgrade);
+        Self { context, runtime }
+    }
+
+    pub(crate) fn matches(&self, context: &DialContext) -> bool {
+        if self.context.dialer != context.dialer
+            || !Arc::ptr_eq(&self.context.resolver, &context.resolver)
+            || self.context.upstream_proxy != context.upstream_proxy
+        {
+            return false;
+        }
+        if context.upstream_proxy.is_none() {
+            return true;
+        }
+        let same_runtime = match (&self.runtime, &context.proxy_dialer) {
+            (Some(previous), Some(current)) => previous.ptr_eq(&Arc::downgrade(current)),
+            (None, None) => true,
+            _ => false,
+        };
+        same_runtime && self.context.visited_proxies == context.visited_proxies
+    }
+
+    pub(crate) fn context(&self) -> DialContext {
+        DialContext {
+            proxy_dialer: self.runtime.as_ref().and_then(Weak::upgrade),
+            ..self.context.clone()
+        }
+    }
 }
 
 /// Dials through a named proxy in the active configuration.
