@@ -13,7 +13,7 @@ use mahoro_transport::{mekya, mkcp};
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
 };
-use super::{ConfigError, RawTls};
+use super::{ConfigError, NamedShadowQuic, RawTls};
 
 /// Proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub struct NamedProxyConfig {
     pub tlsmirror: Option<TlsMirrorListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
+    pub shadowquic: Option<NamedShadowQuic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +335,7 @@ pub enum NamedProxyProtocol {
     Snell {
         extra_transport: bool,
     },
+    ShadowQuic,
 }
 
 impl NamedProxyConfig {
@@ -349,12 +351,14 @@ impl NamedProxyConfig {
         let is_vmess = kind == "vmess";
         let is_shadowsocks = kind == "shadowsocks";
         let is_snell = kind == "snell";
+        let is_shadowquic = kind == "shadowquic";
         if !trojan
             && !is_anytls
             && !is_vless
             && !is_vmess
             && !is_shadowsocks
             && !is_snell
+            && !is_shadowquic
             && !matches!(fields.get("reality-config"), None | Some(DynValue::Null))
         {
             return Err(ConfigError::Validation(format!(
@@ -388,6 +392,7 @@ impl NamedProxyConfig {
         let mut tlsmirror = None;
         let mut shadowsocks = None;
         let mut snell = None;
+        let mut shadowquic = None;
         let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
@@ -396,6 +401,10 @@ impl NamedProxyConfig {
             } else {
                 NamedProxyProtocol::Mixed { udp }
             }
+        } else if is_shadowquic {
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            shadowquic = collect_error(&mut errors, NamedShadowQuic::decode(&fields).map(Some));
+            NamedProxyProtocol::ShadowQuic
         } else if trojan {
             trojan_ss = collect_error(
                 &mut errors,
@@ -565,7 +574,7 @@ impl NamedProxyConfig {
             NamedProxyProtocol::Http
         };
         let mut text = |key| collect_error(&mut errors, decode_text(&fields, key, key));
-        let tls = if is_shadowsocks || is_snell {
+        let tls = if is_shadowsocks || is_snell || is_shadowquic {
             RawTls::default()
         } else {
             RawTls {
@@ -579,6 +588,8 @@ impl NamedProxyConfig {
         };
         let required: &[&str] = if trojan || is_vless || is_vmess {
             &["name", "users"]
+        } else if is_shadowquic {
+            &["jls-upstream", "name"]
         } else if is_shadowsocks {
             &["cipher", "name"]
         } else if is_snell {
@@ -623,6 +634,7 @@ impl NamedProxyConfig {
             tlsmirror,
             shadowsocks,
             snell,
+            shadowquic,
         })
     }
 }

@@ -26,6 +26,7 @@ mod global_shadowsocks;
 mod global_vmess;
 mod listen_address;
 mod named_proxy;
+mod named_shadowquic;
 mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
@@ -36,6 +37,7 @@ pub use named_proxy::{
     NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2,
     ShadowTlsV3, ShadowTlsWildcard, TlsMirrorListener,
 };
+pub use named_shadowquic::NamedShadowQuic;
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
 };
@@ -800,6 +802,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "anytls"
                         | "shadowsocks"
                         | "snell"
+                        | "shadowquic"
                         | "vless"
                         | "vmess"
                 ) =>

@@ -136,6 +136,15 @@ pub enum Accepted<IO> {
 
 impl JlsServer {
     pub fn new(sni: &str, users: &[(String, String)], alpn: &[String]) -> io::Result<Self> {
+        Self::tls_config(sni, users, alpn).map(|config| Self(Arc::new(config)))
+    }
+
+    /// Build the authenticated TLS 1.3 carrier used by both TCP and QUIC.
+    pub fn tls_config(
+        sni: &str,
+        users: &[(String, String)],
+        alpn: &[String],
+    ) -> io::Result<ServerConfig> {
         let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
         let certificate = rcgen::CertificateParams::default()
             .self_signed(&key)
@@ -165,7 +174,7 @@ impl JlsServer {
             upstream_sni: (!sni.is_empty()).then(|| sni.to_owned()),
             ..JlsServerConfig::default()
         });
-        Ok(Self(Arc::new(config)))
+        Ok(config)
     }
 
     pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(

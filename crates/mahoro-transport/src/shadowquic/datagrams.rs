@@ -10,7 +10,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 use crate::socks5::SocksAddr;
 
-use super::Client;
+use super::Session;
 
 const ASSOCIATION_QUEUE: usize = 128;
 const PENDING_PER_CONTEXT: usize = 32;
@@ -214,7 +214,7 @@ struct SendRoute {
 
 impl Association {
     pub(super) fn new(
-        client: &Arc<Client>,
+        session: &Arc<Session>,
         send: SendStream,
         receive: RecvStream,
         over_stream: bool,
@@ -222,15 +222,15 @@ impl Association {
         let (requests, outgoing) = mpsc::channel(ASSOCIATION_QUEUE);
         let (sender, incoming) = mpsc::channel(ASSOCIATION_QUEUE);
         let routes = ReceiveRoutes {
-            state: client.datagrams.clone(),
+            state: session.datagrams.clone(),
             sender,
             ids: HashSet::new(),
         };
-        let client = client.clone();
+        let session = session.clone();
         tokio::spawn(async move {
             // One task owns writes to each control stream so cancellation cannot split its frames.
             tokio::select! {
-                () = send_packets(&client, outgoing, send, over_stream) => {},
+                () = send_packets(&session, outgoing, send, over_stream) => {},
                 _ = routes.read_control(receive) => {},
             }
         });
@@ -272,7 +272,7 @@ impl Association {
 }
 
 async fn send_packets(
-    client: &Client,
+    session: &Session,
     mut requests: mpsc::Receiver<SendRequest>,
     mut control: SendStream,
     over_stream: bool,
@@ -282,7 +282,7 @@ async fn send_packets(
         let route = match targets.entry(request.target) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let Ok(id) = client.datagrams.allocate() else {
+                let Ok(id) = session.datagrams.allocate() else {
                     let _ = request
                         .complete
                         .send(Err(io::Error::other("shadowquic: too many udp contexts")));
@@ -301,12 +301,12 @@ async fn send_packets(
             }
         };
         let result = if over_stream {
-            send_on_stream(&client.connection, route, &request.payload).await
+            send_on_stream(&session.connection, route, &request.payload).await
         } else {
             let mut packet = BytesMut::with_capacity(2 + request.payload.len());
             packet.put_u16(route.id.id);
             packet.extend_from_slice(&request.payload);
-            client
+            session
                 .connection
                 .send_datagram(packet.freeze())
                 .map_err(io::Error::other)

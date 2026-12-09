@@ -72,7 +72,7 @@ pub use crate::frame::{ApplicationClose, ConnectionClose, Datagram, FrameType};
 mod endpoint;
 pub use crate::endpoint::{
     AcceptError, Accepted, Accepting, ConnectError, ConnectionHandle, DatagramEvent, Endpoint,
-    Incoming, RetryError,
+    Incoming, JlsPacketForwarder, RetryError,
 };
 
 mod packet;

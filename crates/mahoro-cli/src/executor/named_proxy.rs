@@ -1,3 +1,4 @@
+mod shadowquic;
 mod tls;
 
 use std::collections::HashMap;
@@ -331,6 +332,7 @@ impl ProxyListeners {
                 NamedProxyProtocol::Vmess { .. } if active.config.mkcp.is_some() => {
                     &[ListenerTransport::Udp]
                 }
+                NamedProxyProtocol::ShadowQuic => &[ListenerTransport::Udp],
                 _ => &[ListenerTransport::Tcp],
             };
             let bindings = base.ports.iter().cloned().flatten().flat_map(|port| {
@@ -355,6 +357,7 @@ impl ProxyListeners {
                             if matches!(auth, Authentication::Snell(_))
                                 || active.config.mkcp.is_some()
                                 || active.config.mekya.is_some()
+                                || active.config.shadowquic.is_some()
                             {
                                 bound.clear();
                             }
@@ -423,6 +426,18 @@ impl ProxyListeners {
                             active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                             closing,
                         ))
+                    }
+                    (BoundListener::Udp(socket), None, _) if active.config.shadowquic.is_some() => {
+                        match shadowquic::spawn(socket, active.config.clone(), live.clone()) {
+                            Ok((task, close)) => {
+                                stop = Some(close);
+                                task
+                            }
+                            Err(error) => {
+                                eprintln!("Listener {} listen err: {error}", base.name);
+                                continue;
+                            }
+                        }
                     }
                     (BoundListener::Udp(socket), None, _) => {
                         let config = active.config.clone();
@@ -947,7 +962,8 @@ where
         | NamedProxyProtocol::Vless { .. }
         | NamedProxyProtocol::Vmess { .. }
         | NamedProxyProtocol::Shadowsocks { .. }
-        | NamedProxyProtocol::Snell { .. } => {
+        | NamedProxyProtocol::Snell { .. }
+        | NamedProxyProtocol::ShadowQuic => {
             unreachable!()
         }
     }

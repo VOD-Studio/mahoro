@@ -18,7 +18,7 @@ use crate::NoneTokenLog;
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use crate::crypto::rustls::{QuicServerConfig, configured_provider};
 use crate::{
-    DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
+    DEFAULT_SUPPORTED_VERSIONS, Duration, JlsPacketForwarder, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
     TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
     cid_generator::{ConnectionIdGenerator, HashedConnectionIdGenerator},
     crypto::{self, HandshakeTokenKey, HmacKey},
@@ -48,6 +48,7 @@ pub struct EndpointConfig {
     pub(crate) min_reset_interval: Duration,
     /// Optional seed to be used internally for random number generation
     pub(crate) rng_seed: Option<[u8; 32]>,
+    pub(crate) jls_packet_forwarder: Option<Arc<dyn JlsPacketForwarder>>,
 }
 
 impl EndpointConfig {
@@ -63,6 +64,7 @@ impl EndpointConfig {
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
+            jls_packet_forwarder: None,
         }
     }
 
@@ -121,6 +123,12 @@ impl EndpointConfig {
     /// Override supported QUIC versions
     pub fn supported_versions(&mut self, supported_versions: Vec<u32>) -> &mut Self {
         self.supported_versions = supported_versions;
+        self
+    }
+
+    /// Send unauthenticated JLS datagrams to an application-managed upstream.
+    pub fn jls_packet_forwarder(&mut self, forwarder: Arc<dyn JlsPacketForwarder>) -> &mut Self {
+        self.jls_packet_forwarder = Some(forwarder);
         self
     }
 

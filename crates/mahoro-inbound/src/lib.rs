@@ -9,6 +9,7 @@ pub mod jls;
 pub mod mixed;
 pub mod restls;
 pub mod shadow_tls;
+pub mod shadowquic;
 pub mod shadowsocks;
 pub mod snell;
 pub mod socks;

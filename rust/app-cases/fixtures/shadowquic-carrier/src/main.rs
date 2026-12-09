@@ -13,7 +13,7 @@ const USER: &str = "loopback-user";
 const PASSWORD: &str = "loopback-password";
 const MESSAGE: &[u8] = b"shadowquic roundtrip";
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn endpoint(version: u32, server: Option<ServerConfig>) -> Result<Endpoint> {
     let mut config = EndpointConfig::default();
@@ -90,6 +90,59 @@ async fn listener(version: u32) -> Result<()> {
     Ok(())
 }
 
+async fn cover_listener(version: u32, certificate: &str) -> Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec![SNI.to_owned()])?;
+    let cert = identity.cert.der().clone();
+    std::fs::write(certificate, &cert)?;
+    let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())?;
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    let endpoint = endpoint(version, Some(server))?;
+    println!("{}", endpoint.local_addr()?.port());
+    while let Some(incoming) = endpoint.accept().await {
+        tokio::spawn(async move {
+            let connection = incoming.await?;
+            let (mut send, mut receive) = connection.accept_bi().await?;
+            let payload = receive.read_to_end(256).await?;
+            send.write_all(&payload).await?;
+            send.finish()?;
+            send.stopped().await?;
+            Result::Ok(())
+        });
+    }
+    Ok(())
+}
+
+async fn cover_client(
+    version: u32,
+    peer: SocketAddr,
+    certificate: &str,
+    password: Option<String>,
+) -> Result<()> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(std::fs::read(certificate)?.into())?;
+    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    if let Some(password) = password {
+        tls.jls_config = rustls::jls::JlsClientConfig::new(&password, USER);
+    }
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.version(version);
+    let endpoint = endpoint(version, None)?;
+    let connection = endpoint.connect_with(config, peer, SNI)?.await?;
+    assert_ne!(connection.is_jls(), Some(true));
+    let (mut send, mut receive) = connection.open_bi().await?;
+    send.write_all(MESSAGE).await?;
+    send.finish()?;
+    assert_eq!(receive.read_to_end(MESSAGE.len()).await?, MESSAGE);
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -102,6 +155,9 @@ async fn main() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| "crypto provider already initialized")?;
+    if mode == "cover-listener" {
+        return cover_listener(version, &args.next().ok_or("missing certificate path")?).await;
+    }
     let run = async {
         match mode.as_str() {
             "client" => {
@@ -114,7 +170,16 @@ async fn main() -> Result<()> {
                 .await
             }
             "listener" => listener(version).await,
-            _ => Err("expected client or listener".into()),
+            "cover-client" => {
+                cover_client(
+                    version,
+                    args.next().ok_or("missing peer")?.parse()?,
+                    &args.next().ok_or("missing certificate path")?,
+                    args.next(),
+                )
+                .await
+            }
+            _ => Err("expected client, listener, cover-client, or cover-listener".into()),
         }
     };
     tokio::time::timeout(Duration::from_secs(4), run).await?

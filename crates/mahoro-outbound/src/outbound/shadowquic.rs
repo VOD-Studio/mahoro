@@ -9,14 +9,13 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
-use mahoro_transport::shadowquic::{Association, Client};
+use mahoro_transport::shadowquic::{Association, Session, parse_version};
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{CubicConfig, NewRenoConfig};
 use quinn_jls::crypto::rustls::QuicClientConfig;
 use quinn_jls::{
     ClientConfig, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt, rustls,
 };
-use quinn_proto_jls::QUIC_VERSION_2;
 use tokio::sync::Mutex;
 
 use super::metadata_to_socks_addr;
@@ -42,7 +41,7 @@ pub(super) struct ShadowQuic {
     interface: Option<String>,
     mark: Option<u32>,
     preference: DirectIpPreference,
-    active: Mutex<Option<(PooledDialContext, Arc<Client>)>>,
+    active: Mutex<Option<(PooledDialContext, Arc<Session>)>>,
     delays: DelayStore,
 }
 
@@ -148,7 +147,7 @@ impl ShadowQuic {
         })
     }
 
-    async fn client(&self, context: &DialContext) -> io::Result<Arc<Client>> {
+    async fn client(&self, context: &DialContext) -> io::Result<Arc<Session>> {
         let mut active = self.active.lock().await;
         if let Some((previous, client)) = active.as_ref()
             && previous.matches(context)
@@ -205,7 +204,7 @@ impl ShadowQuic {
                 "shadowquic: JLS authentication failed",
             ));
         }
-        let client = Arc::new(Client::new(endpoint, connection));
+        let client = Arc::new(Session::client(endpoint, connection));
         *active = Some((PooledDialContext::new(context), client.clone()));
         Ok(client)
     }
@@ -229,16 +228,6 @@ impl ShadowQuic {
             .version(self.version)
             .transport_config(self.transport.clone());
         Ok(config)
-    }
-}
-
-fn parse_version(value: &str) -> Result<u32, String> {
-    match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "v1" | "1" | "rfc9000" | "rfc-9000" => Ok(1),
-        "v2" | "2" | "rfc9369" | "rfc-9369" => Ok(QUIC_VERSION_2),
-        _ => Err(format!(
-            "unsupported QUIC version {value:?} (supported: v1, v2)"
-        )),
     }
 }
 

@@ -240,6 +240,20 @@ impl Endpoint {
                     ConnectionEvent(ConnectionEventInner::Datagram(event)),
                 )),
             }
+        } else if self
+            .config
+            .jls_packet_forwarder
+            .as_ref()
+            .is_some_and(|forwarder| {
+                forwarder.forward(
+                    remote,
+                    local_ip,
+                    event.first_decode.data(),
+                    event.remaining.as_deref().unwrap_or_default(),
+                )
+            })
+        {
+            None
         } else if event.first_decode.initial_header().is_some() {
             // Potentially create a new connection
             tracing::trace!("initial packet received");
@@ -860,14 +874,21 @@ impl Endpoint {
                     let conn_meta = self.connections.remove(ch.0);
                     self.index.remove(&conn_meta);
 
-                    buf.extend_from_slice(&fwd_buf);
+                    let (upstream_addr, response) =
+                        if let Some(forwarder) = &self.config.jls_packet_forwarder {
+                            forwarder.start(addresses.remote, addresses.local_ip, &fwd_buf, &trans_vec);
+                            (None, Vec::new())
+                        } else {
+                            buf.extend_from_slice(&fwd_buf);
+                            (conn.crypto_session().jls_upstream_addr(), trans_vec)
+                        };
 
                     return Err(Box::new(AcceptError {
                         cause: ConnectionError::JlsAuthFailed(crate::connection::JlsAuthInner {
-                            upstream_addr: conn.crypto_session().jls_upstream_addr(),
+                            upstream_addr,
                             remote_addr: addresses.remote,
                         }),
-                        response: trans_vec,
+                        response,
                     }));
                 }
                 // JLS Check End
@@ -1183,6 +1204,15 @@ impl Endpoint {
 
         len > (space - reserve)
     }
+}
+
+/// A nonblocking application hook for routing unauthenticated JLS traffic.
+pub trait JlsPacketForwarder: Send + Sync {
+    /// Begin forwarding captured packets. The transmit sizes delimit the original datagrams.
+    fn start(&self, remote: SocketAddr, local: Option<IpAddr>, data: &[u8], packets: &[Transmit]);
+
+    /// Forward a later datagram when a route exists. Both slices belong to the same datagram.
+    fn forward(&self, remote: SocketAddr, local: Option<IpAddr>, first: &[u8], rest: &[u8]) -> bool;
 }
 
 impl fmt::Debug for Endpoint {

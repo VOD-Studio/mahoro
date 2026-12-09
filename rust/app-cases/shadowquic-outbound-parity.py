@@ -33,7 +33,7 @@ def exchange_tcp(stream, payload):
     assert socks["read"](stream, len(payload)) == payload
 
 
-def verify(original, binaries, tcp, udp, alternate, dialer_proxy):
+def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy):
     for version, version_label in (("v1", "1"), ("v2", " RFC_9369 ")):
         for over_stream in (False, True):
             server_ctl, server_mixed, inbound = free_ports(3)
@@ -46,7 +46,10 @@ def verify(original, binaries, tcp, udp, alternate, dialer_proxy):
                                "users": [{"username": USER, "password": PASSWORD}],
                                "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}],
             }
-            with daemon(original, json.dumps(relay), server_ctl, server_mixed):
+            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-listener-") as directory, ExitStack() as servers:
+                listener_log = Path(directory, "fallback.log")
+                servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
+                                             env={"RUST_ANYTHING_FALLBACK_LOG": str(listener_log)}))
                 for binary in binaries:
                     existing = {row["id"] for row in snapshot(server_ctl)["connections"] or []}
                     ctl, mixed = free_ports(2)
@@ -82,6 +85,8 @@ def verify(original, binaries, tcp, udp, alternate, dialer_proxy):
                                         if row["id"] not in existing and row["metadata"]["network"] == "tcp"]
                             assert len(tcp_rows) == 2, tcp_rows
                             assert {row["inboundUser"] for row in tcp_rows} == {USER}, tcp_rows
+                            assert {row["inboundName"] for row in tcp_rows} == {"Relay"}, tcp_rows
+                            assert {row["type"] for row in tcp_rows} == {"ShadowQuic"}, tcp_rows
                             assert len({row["sourcePort"] for row in tcp_rows}) == 1, tcp_rows
 
                             left = socks["start_client"](flows, seconds=5)
@@ -109,8 +114,9 @@ def verify(original, binaries, tcp, udp, alternate, dialer_proxy):
                                 assert len(hops) == 1 and hops[0]["destinationPort"] == str(inbound), hops
                         assert not log.exists() or not log.read_bytes(), log
                     route = " via SOCKS5" if dialer_proxy else ""
-                    print(f"{binary}: {version} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
+                    print(f"{binary} -> {listener}: {version} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
+                assert not listener_log.exists() or not listener_log.read_bytes(), listener_log
 
 
 def main():
@@ -118,6 +124,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
+    parser.add_argument("--inbound", action="store_true", help="exercise each binary as the listener")
     parser.add_argument("--dialer-proxy", action="store_true", help="send QUIC through a SOCKS5 UDP relay")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -127,7 +134,9 @@ def main():
             (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
         alternate = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
-        verify(original, binaries, tcp, udp, alternate, args.dialer_proxy)
+        listeners = binaries if args.inbound else [original]
+        for listener in listeners:
+            verify(original, listener, binaries, tcp, udp, alternate, args.dialer_proxy)
 
 
 if __name__ == "__main__":
