@@ -11,6 +11,7 @@ use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_net::transparent;
+use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{Ss2022UdpReply, SsCipherKind, encrypt_udp_packet};
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
@@ -25,6 +26,7 @@ pub(crate) enum UdpReplyFormat {
     Raw,
     Socks5,
     Shadowsocks(Option<(SsCipherKind, Arc<[u8]>)>),
+    ShadowsocksStream(Arc<LegacyCipher>),
     Shadowsocks2022(Arc<Ss2022UdpReply>),
 }
 
@@ -334,6 +336,9 @@ impl WriteBack {
                         let mut packet = SocksAddr::from_socket_addr(origin).to_bytes()?;
                         packet.extend_from_slice(&payload);
                         packet
+                    }
+                    UdpReplyFormat::ShadowsocksStream(cipher) => {
+                        cipher.encrypt_udp(&SocksAddr::from_socket_addr(origin), &payload)?
                     }
                     UdpReplyFormat::Shadowsocks2022(_) => unreachable!("roaming UDP reply"),
                 };

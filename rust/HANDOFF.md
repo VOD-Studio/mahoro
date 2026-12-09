@@ -102,6 +102,7 @@
 ## Shadowsocks
 
 - 命名入站支持十种传统 AEAD 加密方法及显式配置的 `none`。参考 mihomo 客户端对照验证了 TCP、原生 UDP、UDP-over-TCP、多用户选路、错误密码、跨端口 UDP 回包、连接统计与凭据热重载。省略 `udp` 时默认启用。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[命名入站实机对照](app-cases/shadowsocks-inbound-parity.py)
+- 传统流加密的十种方法已接入 Shadowsocks 命名入站和出站，与 Trojan-SS 共用字节流实现。双向实机对照各 **10/10**，覆盖 AES-CTR、AES-CFB、RC4-MD5 和三种 ChaCha20 方法、TCP 半关闭、IPv6 UDP、空数据报与配置重载。内嵌监听的 UDP 回包从最近收到数据的监听端口发送，使用同一客户端源地址的会话复用出站。Trojan-SS 的 `XChaCha8` 名称仍按内嵌 Go 注册表使用 20 轮算法。[传统流加密双向实机对照](app-cases/shadowsocks-stream-parity.py) · [Trojan-SS 回归](app-cases/trojan-ss-parity.py)
 - Shadowsocks 2022 命名入站支持参考 mihomo 的六种 TCP 加密方法。实机对照 **11/11**，覆盖 AES-GCM 和 AES-CCM 多用户身份、长 PSK 归一化、跨端口拒绝重复请求、服务端先发数据、跨帧转发、TCP 半关闭和配置重载。[Shadowsocks 2022 TCP 入站实机对照](app-cases/shadowsocks-2022-inbound-parity.py)
 - Shadowsocks 2022 原生 UDP 入站实机 **10/10**，覆盖六种加密方法及四种 AES 多用户配置。用例验证同一会话换源端口和监听端口时继续转发、从首次接收端口回包、同源不同会话隔离、认证失败、重复数据报、控制面关闭后重建转发及计数。独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[Shadowsocks 2022 UDP 入站实机对照](app-cases/shadowsocks-2022-udp-inbound-parity.py)
 - AES-128-GCM、AES-256-GCM、ChaCha20-IETF-Poly1305 和 XChaCha8-IETF-Poly1305 已接通原生 UDP 出站。[实机对照](app-cases/shadowsocks-udp-parity.py) 使用 mihomo 加密中继验证 IPv4、IPv6、多目标复用、Hosts、空数据报、连接计数与关闭，以及通过 SOCKS5 `dialer-proxy` 转发。
@@ -210,7 +211,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签及 `/version`。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**95/95**。Windows GNU 目标的 CLI 通过交叉检查。
+- 本轮工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**97/97**。Windows GNU 目标的 CLI 通过交叉检查。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - [实机对照脚本](app-cases/controller-parity.py) 启动独立的 Mahoro 和参考 mihomo，控制面 **78/78**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS A 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。
 - 独立进程实测还覆盖了 TLS 证书校验与鉴权、Unix socket、端口冲突回滚、热换监听地址、SIGHUP 和存储重启持久化。
@@ -296,6 +297,7 @@ python3 rust/app-cases/shadowsocks-v2ray-plugin-parity.py --front-door rust/app/
 python3 rust/app-cases/shadowsocks-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-2022-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowsocks-2022-udp-inbound-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/shadowsocks-stream-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ech-parity.py --front-door rust/app/target/debug/mihomo
 ```
 

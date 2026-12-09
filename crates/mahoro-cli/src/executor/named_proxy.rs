@@ -49,13 +49,18 @@ enum Authentication {
 }
 
 impl Authentication {
-    fn from_config(config: &NamedProxyConfig) -> Result<Self, String> {
+    fn from_config(
+        config: &NamedProxyConfig,
+        udp_sessions: &SocksUdpSessions,
+    ) -> Result<Self, String> {
         if let Some(options) = &config.shadowsocks {
             let service = ShadowsocksService::new(options)?;
-            Ok(Self::Shadowsocks(
-                Arc::new(service),
-                SocksUdpSessions::default(),
-            ))
+            let sessions = if service.uses_shared_udp_sessions() {
+                udp_sessions.clone()
+            } else {
+                SocksUdpSessions::default()
+            };
+            Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
             if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
                 return Err("TCP Brutal is only supported on Linux".to_owned());
@@ -109,7 +114,7 @@ impl ProxyListeners {
             let active = match self.entries.entry(config.listener.name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let auth = match Authentication::from_config(&config) {
+                    let auth = match Authentication::from_config(&config, udp_sessions) {
                         Ok(auth) => auth,
                         Err(error) => {
                             eprintln!("Listener {} listen err: {error}", config.listener.name);

@@ -1,7 +1,5 @@
 //! The optional Shadowsocks cipher layer around a Trojan byte stream.
 
-mod legacy;
-
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -9,8 +7,8 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::shadowsocks::shadowstream::{LegacyCipher, LegacyStream};
 use crate::shadowsocks::{SsCipherKind, SsStream};
-use legacy::{LegacyCipher, LegacyStream};
 
 pub struct TrojanCipher(Cipher);
 
@@ -85,9 +83,7 @@ impl TrojanCipher {
             Cipher::Aead(cipher, key) => {
                 Stream::Aead(Box::new(SsStream::new(io, *cipher, key.clone())))
             }
-            Cipher::Legacy(cipher) => {
-                Stream::Legacy(Box::new(LegacyStream::new(io, cipher.clone())))
-            }
+            Cipher::Legacy(cipher) => Stream::Legacy(Box::new(cipher.wrap(io))),
         })
     }
 }

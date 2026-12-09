@@ -8,6 +8,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::InboundType;
 use mahoro_core::config::NamedShadowsocks;
 use mahoro_core::tunnel::Tunnel;
+use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{
     Ss2022TcpServer, Ss2022UdpServer, SsCipherKind, SsStream, decrypt_udp_packet,
 };
@@ -27,6 +28,7 @@ pub struct ShadowsocksService {
 
 enum Protocol {
     Plain,
+    Stream(Arc<LegacyCipher>),
     Aead {
         cipher: SsCipherKind,
         keys: Vec<Arc<[u8]>>,
@@ -76,6 +78,14 @@ impl ShadowsocksService {
                 }
             }
             Protocol::Aead { cipher, keys }
+        } else if let Some(cipher) = LegacyCipher::parse(&options.method, &options.password) {
+            if !options.users.is_empty() {
+                return Err(format!(
+                    "shadowsocks: users is not supported for method: {}",
+                    options.method
+                ));
+            }
+            Protocol::Stream(Arc::new(cipher))
         } else if options.method != "none" {
             return Err(format!(
                 "shadowsocks: unsupported method: {}",
@@ -92,6 +102,10 @@ impl ShadowsocksService {
         Ok(Self { protocol, users })
     }
 
+    pub fn uses_shared_udp_sessions(&self) -> bool {
+        matches!(self.protocol, Protocol::Stream(_))
+    }
+
     pub async fn handle_tcp(
         &self,
         mut stream: impl MuxStream,
@@ -101,6 +115,7 @@ impl ShadowsocksService {
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
         let mut encrypted;
+        let mut legacy;
         let (stream, target, user): (&mut dyn MuxStream, _, _) = match &self.protocol {
             Protocol::Aead { cipher, keys } => {
                 let (io, target, key) = SsStream::accept_aead(stream, *cipher, keys).await?;
@@ -118,6 +133,11 @@ impl ShadowsocksService {
             Protocol::Plain => {
                 let target = SocksAddr::read_async(&mut stream).await?;
                 (&mut stream, target, String::new())
+            }
+            Protocol::Stream(cipher) => {
+                let (io, target) = cipher.accept(stream).await?;
+                legacy = io;
+                (&mut legacy, target, String::new())
             }
         };
         let mut metadata = socks_addr_to_metadata(
@@ -164,6 +184,15 @@ impl ShadowsocksService {
                             Cow::Borrowed(&packet[end..]),
                             String::new(),
                             UdpReplyFormat::Shadowsocks(None),
+                        )
+                    }
+                    Protocol::Stream(cipher) => {
+                        let (target, payload) = cipher.decrypt_udp(packet).ok()?;
+                        (
+                            target,
+                            Cow::Owned(payload),
+                            String::new(),
+                            UdpReplyFormat::ShadowsocksStream(cipher.clone()),
                         )
                     }
                     Protocol::Aead2022 { udp, .. } => {

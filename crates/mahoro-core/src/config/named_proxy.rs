@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_transport::shadowsocks::SsCipherKind;
+use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 
 use super::named_tunnel::{
@@ -212,9 +213,10 @@ impl NamedProxyConfig {
                 | "2022-blake3-chacha20-poly1305" => SsCipherKind::parse(&method).ok(),
                 _ => None,
             };
-            let extra_transport = (cipher.is_none() && method != "none")
-                || mux != MuxOptions::default()
-                || shadowsocks_needs_extra_transport(&fields);
+            let extra_transport =
+                (cipher.is_none() && method != "none" && !LegacyCipher::supports(&method))
+                    || mux != MuxOptions::default()
+                    || shadowsocks_needs_extra_transport(&fields);
             shadowsocks = Some(NamedShadowsocks {
                 method,
                 cipher,

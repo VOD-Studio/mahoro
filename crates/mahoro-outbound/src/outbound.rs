@@ -30,6 +30,7 @@ use mahoro_transport::packetaddr::{self, PacketAddr};
 use mahoro_transport::shadow_tls::{
     V1ClientStream, V2ClientHandshake, V3ClientHandshake, finalize_client_hello,
 };
+use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
 use mahoro_transport::socks5::{
     CMD_CONNECT, CMD_UDP_ASSOCIATE, Socks5User, SocksAddr, client_handshake, decode_udp_packet,
@@ -1127,13 +1128,21 @@ pub struct ShadowsocksAdapter {
     name: String,
     server: String,
     port: u16,
-    cipher: SsCipherKind,
-    master_key: Vec<u8>,
-    identity_keys: Vec<Vec<u8>>,
+    cipher: ShadowsocksCipher,
     udp: bool,
     udp_transport: ShadowsocksUdpTransport,
     v2ray_plugin: Option<shadowsocks_plugin::V2rayPlugin>,
     delays: DelayStore,
+}
+
+#[derive(Debug)]
+enum ShadowsocksCipher {
+    Aead {
+        kind: SsCipherKind,
+        key: Vec<u8>,
+        identities: Vec<Vec<u8>>,
+    },
+    Stream(LegacyCipher),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1152,31 +1161,53 @@ impl ShadowsocksAdapter {
         password: &str,
         udp: bool,
     ) -> Result<Self, String> {
-        let cipher = SsCipherKind::parse(cipher_name).map_err(|e| e.to_string())?;
-        let (identities, password) = if cipher.supports_ss2022_identities() {
-            password
-                .rsplit_once(':')
-                .map_or((None, password), |(identities, key)| {
-                    (Some(identities), key)
-                })
-        } else {
-            (None, password)
+        let cipher = match SsCipherKind::parse(cipher_name) {
+            Ok(kind) => {
+                let (identities, password) = if kind.supports_ss2022_identities() {
+                    password
+                        .rsplit_once(':')
+                        .map_or((None, password), |(identities, key)| {
+                            (Some(identities), key)
+                        })
+                } else {
+                    (None, password)
+                };
+                let key = kind
+                    .derive_master_key(password)
+                    .map_err(|error| error.to_string())?;
+                let identities = identities
+                    .into_iter()
+                    .flat_map(|keys| keys.split(':'))
+                    .map(|key| {
+                        kind.derive_master_key(key)
+                            .map_err(|error| error.to_string())
+                    })
+                    .collect::<Result<_, _>>()?;
+                ShadowsocksCipher::Aead {
+                    kind,
+                    key,
+                    identities,
+                }
+            }
+            Err(error) => {
+                if cipher_name.bytes().any(|byte| byte.is_ascii_uppercase())
+                    || !LegacyCipher::supports(cipher_name)
+                {
+                    return Err(error.to_string());
+                }
+                if password.is_empty() {
+                    return Err("missing password".to_owned());
+                }
+                let cipher =
+                    LegacyCipher::parse(cipher_name, password).ok_or_else(|| error.to_string())?;
+                ShadowsocksCipher::Stream(cipher)
+            }
         };
-        let master_key = cipher
-            .derive_master_key(password)
-            .map_err(|e| e.to_string())?;
-        let identity_keys = identities
-            .into_iter()
-            .flat_map(|keys| keys.split(':'))
-            .map(|key| cipher.derive_master_key(key).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
         Ok(Self {
             name,
             server,
             port,
             cipher,
-            master_key,
-            identity_keys,
             udp,
             udp_transport: ShadowsocksUdpTransport::Datagram,
             v2ray_plugin: None,
@@ -1206,15 +1237,15 @@ impl ShadowsocksAdapter {
         if self.v2ray_plugin.as_ref().is_some_and(|plugin| plugin.mux) {
             stream = Box::new(V2rayMux::new(stream));
         }
-        let ss = SsStream::connect(
-            stream,
-            self.cipher,
-            self.master_key.clone(),
-            &self.identity_keys,
-            target,
-        )
-        .await?;
-        Ok(with_remote_ip(Box::new(ss), peer))
+        let stream: BoxedStream = match &self.cipher {
+            ShadowsocksCipher::Aead {
+                kind,
+                key,
+                identities,
+            } => Box::new(SsStream::connect(stream, *kind, key.clone(), identities, target).await?),
+            ShadowsocksCipher::Stream(cipher) => Box::new(cipher.connect(stream, target).await?),
+        };
+        Ok(with_remote_ip(stream, peer))
     }
 }
 
@@ -1224,7 +1255,8 @@ struct ShadowsocksDatagram {
 }
 
 enum ShadowsocksUdpCipher {
-    Legacy { kind: SsCipherKind, key: Vec<u8> },
+    Aead { kind: SsCipherKind, key: Vec<u8> },
+    Stream(LegacyCipher),
     Ss2022(Box<Ss2022Udp>),
 }
 
@@ -1254,9 +1286,10 @@ impl DatagramSocket for ShadowsocksDatagram {
         Box::pin(async move {
             let target = SocksAddr::from_socket_addr(target);
             let packet = match &self.cipher {
-                ShadowsocksUdpCipher::Legacy { kind, key } => {
+                ShadowsocksUdpCipher::Aead { kind, key } => {
                     shadowsocks::encrypt_udp_packet(*kind, key, &target, payload)?
                 }
+                ShadowsocksUdpCipher::Stream(cipher) => cipher.encrypt_udp(&target, payload)?,
                 ShadowsocksUdpCipher::Ss2022(session) => session.encrypt(&target, payload)?,
             };
             self.relay.send(&packet).await?;
@@ -1272,9 +1305,10 @@ impl DatagramSocket for ShadowsocksDatagram {
             let size = self.relay.recv(buffer).await?;
             let packet = &buffer[..size];
             let (source, payload) = match &self.cipher {
-                ShadowsocksUdpCipher::Legacy { kind, key } => {
+                ShadowsocksUdpCipher::Aead { kind, key } => {
                     shadowsocks::decrypt_udp_packet(*kind, key, packet)?
                 }
+                ShadowsocksUdpCipher::Stream(cipher) => cipher.decrypt_udp(packet)?,
                 ShadowsocksUdpCipher::Ss2022(session) => session.decrypt(packet)?,
             };
             let source = source.to_socket_addr().ok_or_else(|| {
@@ -1341,16 +1375,20 @@ impl ProxyAdapter for ShadowsocksAdapter {
                     let relay =
                         DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx)
                             .await?;
-                    let cipher = if self.cipher.is_ss2022() {
-                        ShadowsocksUdpCipher::Ss2022(Box::new(Ss2022Udp::new(
-                            self.cipher,
-                            &self.master_key,
-                            &self.identity_keys,
-                        )?))
-                    } else {
-                        ShadowsocksUdpCipher::Legacy {
-                            kind: self.cipher,
-                            key: self.master_key.clone(),
+                    let cipher = match &self.cipher {
+                        ShadowsocksCipher::Aead {
+                            kind,
+                            key,
+                            identities,
+                        } if kind.is_ss2022() => ShadowsocksUdpCipher::Ss2022(Box::new(
+                            Ss2022Udp::new(*kind, key, identities)?,
+                        )),
+                        ShadowsocksCipher::Aead { kind, key, .. } => ShadowsocksUdpCipher::Aead {
+                            kind: *kind,
+                            key: key.clone(),
+                        },
+                        ShadowsocksCipher::Stream(cipher) => {
+                            ShadowsocksUdpCipher::Stream(cipher.clone())
                         }
                     };
                     Box::new(ShadowsocksDatagram { relay, cipher })

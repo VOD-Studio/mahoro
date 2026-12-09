@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::socks5::SocksAddr;
 
+pub mod shadowstream;
 mod ss2022_tcp;
 mod ss2022_udp;
 pub use ss2022_tcp::Ss2022TcpServer;

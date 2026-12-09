@@ -1,3 +1,6 @@
+//! Legacy Shadowsocks stream ciphers use an independent IV in each TCP
+//! direction and a fresh cipher for each UDP datagram.
+
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -11,9 +14,11 @@ use ctr::Ctr128BE;
 use md5::{Digest, Md5};
 use rand::RngExt;
 use rc4::Rc4;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::shadowsocks::evp_bytes_to_key_md5;
+use crate::socks5::SocksAddr;
+
+use super::evp_bytes_to_key_md5;
 
 const MAX_IV_LEN: usize = 24;
 const WRITE_CHUNK_LEN: usize = 16 * 1024;
@@ -35,10 +40,29 @@ enum Kind {
     XChaCha20,
 }
 
+impl Kind {
+    fn parse(method: &str) -> Option<Self> {
+        match method.to_ascii_uppercase().as_str() {
+            "AES-128-CTR" => Some(Self::AesCtr(AesSize::Aes128)),
+            "AES-192-CTR" => Some(Self::AesCtr(AesSize::Aes192)),
+            "AES-256-CTR" => Some(Self::AesCtr(AesSize::Aes256)),
+            "AES-128-CFB" => Some(Self::AesCfb(AesSize::Aes128)),
+            "AES-192-CFB" => Some(Self::AesCfb(AesSize::Aes192)),
+            "AES-256-CFB" => Some(Self::AesCfb(AesSize::Aes256)),
+            "RC4-MD5" => Some(Self::Rc4Md5),
+            "CHACHA20" => Some(Self::ChaCha20Legacy),
+            "CHACHA20-IETF" => Some(Self::ChaCha20Ietf),
+            "XCHACHA20" => Some(Self::XChaCha20),
+            _ => None,
+        }
+    }
+}
+
 type Transform = Box<dyn FnMut(&mut [u8]) -> io::Result<()> + Send + Sync>;
 
+/// A legacy Shadowsocks method and its password-derived key.
 #[derive(Clone)]
-pub(super) struct LegacyCipher {
+pub struct LegacyCipher {
     kind: Kind,
     key: Vec<u8>,
 }
@@ -50,20 +74,14 @@ impl fmt::Debug for LegacyCipher {
 }
 
 impl LegacyCipher {
-    pub(super) fn parse(method: &str, password: &str) -> Option<Self> {
-        let kind = match method.to_ascii_uppercase().as_str() {
-            "AES-128-CTR" => Kind::AesCtr(AesSize::Aes128),
-            "AES-192-CTR" => Kind::AesCtr(AesSize::Aes192),
-            "AES-256-CTR" => Kind::AesCtr(AesSize::Aes256),
-            "AES-128-CFB" => Kind::AesCfb(AesSize::Aes128),
-            "AES-192-CFB" => Kind::AesCfb(AesSize::Aes192),
-            "AES-256-CFB" => Kind::AesCfb(AesSize::Aes256),
-            "RC4-MD5" => Kind::Rc4Md5,
-            "CHACHA20" => Kind::ChaCha20Legacy,
-            "CHACHA20-IETF" => Kind::ChaCha20Ietf,
-            "XCHACHA20" => Kind::XChaCha20,
-            _ => return None,
-        };
+    #[must_use]
+    pub fn supports(method: &str) -> bool {
+        Kind::parse(method).is_some()
+    }
+
+    #[must_use]
+    pub fn parse(method: &str, password: &str) -> Option<Self> {
+        let kind = Kind::parse(method)?;
         let key_len = match kind {
             Kind::AesCtr(AesSize::Aes128) | Kind::AesCfb(AesSize::Aes128) | Kind::Rc4Md5 => 16,
             Kind::AesCtr(AesSize::Aes192) | Kind::AesCfb(AesSize::Aes192) => 24,
@@ -71,6 +89,57 @@ impl LegacyCipher {
         };
         let key = evp_bytes_to_key_md5(password.as_bytes(), key_len);
         Some(Self { kind, key })
+    }
+
+    pub fn wrap<IO>(&self, io: IO) -> LegacyStream<IO> {
+        LegacyStream::new(io, self.clone())
+    }
+
+    /// Writes the encrypted Shadowsocks destination and returns the connected stream.
+    pub async fn connect<IO: AsyncWrite + Unpin>(
+        &self,
+        io: IO,
+        target: &SocksAddr,
+    ) -> io::Result<LegacyStream<IO>> {
+        let mut stream = self.wrap(io);
+        stream.write_all(&target.to_bytes()?).await?;
+        stream.flush().await?;
+        Ok(stream)
+    }
+
+    /// Reads the encrypted Shadowsocks destination and returns the accepted stream.
+    pub async fn accept<IO: AsyncRead + Unpin>(
+        &self,
+        io: IO,
+    ) -> io::Result<(LegacyStream<IO>, SocksAddr)> {
+        let mut stream = self.wrap(io);
+        let target = SocksAddr::read_async(&mut stream).await?;
+        Ok((stream, target))
+    }
+
+    pub fn encrypt_udp(&self, target: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
+        let iv_len = self.iv_len();
+        let mut packet = vec![0; iv_len];
+        rand::rng().fill(packet.as_mut_slice());
+        target.encode(&mut packet)?;
+        packet.extend_from_slice(payload);
+        let (iv, plaintext) = packet.split_at_mut(iv_len);
+        self.transform(iv, true)(plaintext)?;
+        Ok(packet)
+    }
+
+    pub fn decrypt_udp(&self, packet: &[u8]) -> io::Result<(SocksAddr, Vec<u8>)> {
+        let (iv, ciphertext) = packet.split_at_checked(self.iv_len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short Shadowsocks stream UDP IV",
+            )
+        })?;
+        let mut body = ciphertext.to_vec();
+        self.transform(iv, false)(&mut body)?;
+        let (target, consumed) = SocksAddr::decode_slice(&body)?;
+        body.drain(..consumed);
+        Ok((target, body))
     }
 
     fn iv_len(&self) -> usize {
@@ -96,7 +165,7 @@ impl LegacyCipher {
                 // Mihomo carries the low counter into the first four IV bytes.
                 let high = u32::from_le_bytes(iv[..4].try_into().expect("valid IETF IV"));
                 let mut cipher = ChaCha20LegacyCore::new_from_slices(key, &iv[4..])
-                    .expect("Trojan-SS key and IV match the cipher");
+                    .expect("Shadowsocks key and IV match the cipher");
                 cipher.set_block_pos(u64::from(high) << 32);
                 stream_transform(ChaCha20Legacy::from_core(cipher))
             }
@@ -119,14 +188,14 @@ fn stream_with_iv<C: KeyIvInit + StreamCipher + Send + Sync + 'static>(
     key: &[u8],
     iv: &[u8],
 ) -> Transform {
-    stream_transform(C::new_from_slices(key, iv).expect("Trojan-SS key and IV match the cipher"))
+    stream_transform(C::new_from_slices(key, iv).expect("Shadowsocks key and IV match the cipher"))
 }
 
 fn stream_transform(mut cipher: impl StreamCipher + Send + Sync + 'static) -> Transform {
     Box::new(move |data| {
         cipher
             .try_apply_keystream(data)
-            .map_err(|_| io::Error::other("Trojan-SS stream cipher exhausted"))
+            .map_err(|_| io::Error::other("Shadowsocks stream cipher exhausted"))
     })
 }
 
@@ -137,14 +206,14 @@ fn cfb<C: BlockCipherEncrypt + KeyInit + Send + Sync + 'static>(
 ) -> Transform {
     if encrypt {
         let mut cipher = BufEncryptor::<C>::new_from_slices(key, iv)
-            .expect("Trojan-SS key and IV match AES-CFB");
+            .expect("Shadowsocks key and IV match AES-CFB");
         Box::new(move |data| {
             cipher.encrypt(data);
             Ok(())
         })
     } else {
         let mut cipher = BufDecryptor::<C>::new_from_slices(key, iv)
-            .expect("Trojan-SS key and IV match AES-CFB");
+            .expect("Shadowsocks key and IV match AES-CFB");
         Box::new(move |data| {
             cipher.decrypt(data);
             Ok(())
@@ -152,7 +221,8 @@ fn cfb<C: BlockCipherEncrypt + KeyInit + Send + Sync + 'static>(
     }
 }
 
-pub(super) struct LegacyStream<IO> {
+/// A byte stream with independent read and write cipher state.
+pub struct LegacyStream<IO> {
     io: IO,
     cipher: LegacyCipher,
     read_iv: [u8; MAX_IV_LEN],
@@ -164,7 +234,7 @@ pub(super) struct LegacyStream<IO> {
 }
 
 impl<IO> LegacyStream<IO> {
-    pub(super) fn new(io: IO, cipher: LegacyCipher) -> Self {
+    fn new(io: IO, cipher: LegacyCipher) -> Self {
         Self {
             io,
             cipher,
@@ -199,7 +269,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for LegacyStream<IO> {
                     } else {
                         Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "partial Trojan-SS IV",
+                            "partial Shadowsocks stream IV",
                         ))
                     });
                 }
@@ -212,7 +282,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for LegacyStream<IO> {
         let transform = stream
             .reader
             .as_mut()
-            .expect("Trojan-SS reader initialized");
+            .expect("Shadowsocks stream reader initialized");
         Poll::Ready(transform(&mut output.filled_mut()[offset..]))
     }
 }
@@ -254,7 +324,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyStream<IO> {
         let transform = stream
             .writer
             .as_mut()
-            .expect("Trojan-SS writer initialized");
+            .expect("Shadowsocks stream writer initialized");
         if let Err(error) = transform(&mut stream.pending[offset..]) {
             stream.pending.clear();
             return Poll::Ready(Err(error));
@@ -275,5 +345,53 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for LegacyStream<IO> {
         let stream = self.get_mut();
         ready!(stream.poll_send_pending(cx))?;
         Pin::new(&mut stream.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_wrappers_preserve_data_across_fragmented_io() {
+        let cipher = LegacyCipher::parse("aes-192-cfb", "secret").unwrap();
+        let target = SocksAddr::parse_host_port("localhost", 8080);
+        let (left, right) = tokio::io::duplex(5);
+
+        let client = async {
+            let mut stream = cipher.connect(left, &target).await.unwrap();
+            stream.write_all(b"request").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut response = [0; 8];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"response");
+        };
+        let server = async {
+            let (mut stream, address) = cipher.accept(right).await.unwrap();
+            assert_eq!(address, target);
+            let mut request = [0; 7];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"request");
+            stream.write_all(b"response").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        tokio::join!(client, server);
+    }
+
+    #[test]
+    fn datagrams_use_independent_ivs_and_keep_empty_payloads() {
+        let cipher = LegacyCipher::parse("CHACHA20-IETF", "secret").unwrap();
+        let target = SocksAddr::parse_host_port("::1", 53);
+        let first = cipher.encrypt_udp(&target, &[]).unwrap();
+        let second = cipher.encrypt_udp(&target, &[]).unwrap();
+        assert_ne!(&first[..12], &second[..12]);
+        assert_eq!(
+            cipher.decrypt_udp(&first).unwrap(),
+            (target.clone(), vec![])
+        );
+        assert_eq!(cipher.decrypt_udp(&second).unwrap(), (target, vec![]));
+        assert!(cipher.decrypt_udp(&first[..11]).is_err());
     }
 }
