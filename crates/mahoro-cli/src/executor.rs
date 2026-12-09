@@ -821,6 +821,7 @@ pub struct Executor {
     tunnels: Arc<Mutex<TunnelListeners>>,
     named_proxy: Arc<Mutex<named_proxy::ProxyListeners>>,
     global_shadowsocks: Arc<Mutex<named_proxy::GlobalShadowsocks>>,
+    global_vmess: Arc<Mutex<named_proxy::GlobalVmess>>,
     #[cfg(target_os = "linux")]
     firewall: Firewall,
     source: Arc<ConfigSource>,
@@ -903,6 +904,8 @@ impl Executor {
         global_shadowsocks
             .update(&raw.ss_config, rx.clone(), &udp_sessions)
             .await;
+        let mut global_vmess = named_proxy::GlobalVmess::default();
+        global_vmess.update(&raw.vmess_config, rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(
@@ -922,6 +925,7 @@ impl Executor {
             tunnels: Arc::new(Mutex::new(tunnels)),
             named_proxy: Arc::new(Mutex::new(named_proxy)),
             global_shadowsocks: Arc::new(Mutex::new(global_shadowsocks)),
+            global_vmess: Arc::new(Mutex::new(global_vmess)),
             #[cfg(target_os = "linux")]
             firewall,
             source: Arc::new(source),
@@ -949,7 +953,6 @@ impl Executor {
                         .into_iter()
                         .flatten()
                         .any(|port| port != 0))
-                    || patch.vmess_config.as_ref().is_some_and(|s| !s.is_empty())
                     || patch.tun.as_ref().is_some_and(|v| v["enable"] == true)
                     || patch
                         .tuic_server
@@ -963,14 +966,15 @@ impl Executor {
                     patch.sniffing = None;
                 }
                 let mut raw = (*old.raw).clone();
-                // Go uses the reported JSON string as the fallback PATCH value.
-                // It has no listener URL authority, so an omitted value closes it.
+                // Go uses each listener's reported JSON as its fallback PATCH value.
+                // Parsing that string as a listener URL closes the listener.
                 raw.ss_config.clear();
+                raw.vmess_config.clear();
                 patch.apply_to(&mut raw);
                 let mut live = Live::new(raw, old.tunnel.clone()).await?;
                 live.sniffing_configured = configured;
                 self.replace_listeners(&mut listeners, live, false).await?;
-                self.update_global_shadowsocks().await;
+                self.update_global_proxies().await;
                 Ok(())
             }
             ConfigChange::Reload {
@@ -999,6 +1003,7 @@ impl Executor {
                     raw.redir_port = old.raw.redir_port;
                     raw.tproxy_port = old.raw.tproxy_port;
                     raw.ss_config.clone_from(&old.raw.ss_config);
+                    raw.vmess_config.clone_from(&old.raw.vmess_config);
                     raw.allow_lan = old.raw.allow_lan;
                     raw.bind_address.clone_from(&old.raw.bind_address);
                     raw.skip_auth_prefixes
@@ -1032,7 +1037,7 @@ impl Executor {
         listeners: &mut ListenerTasks,
         config: ValidatedConfig,
         old: &RunningConfig,
-        reload_global_shadowsocks: bool,
+        reload_global_proxies: bool,
     ) -> Result<Arc<RawConfig>, String> {
         ensure_supported_inbounds(&config)?;
         #[cfg(target_os = "linux")]
@@ -1059,8 +1064,8 @@ impl Executor {
                 &self.udp_sessions,
             )
             .await;
-        if reload_global_shadowsocks {
-            self.update_global_shadowsocks().await;
+        if reload_global_proxies {
+            self.update_global_proxies().await;
         }
         self.tunnels
             .lock()
@@ -1078,12 +1083,17 @@ impl Executor {
         Ok(self.current().raw)
     }
 
-    async fn update_global_shadowsocks(&self) {
+    async fn update_global_proxies(&self) {
         let raw = self.current().raw;
         self.global_shadowsocks
             .lock()
             .await
             .update(&raw.ss_config, self.live.subscribe(), &self.udp_sessions)
+            .await;
+        self.global_vmess
+            .lock()
+            .await
+            .update(&raw.vmess_config, self.live.subscribe())
             .await;
     }
 
@@ -1295,6 +1305,10 @@ impl ConfigRuntime for Executor {
         Box::pin(async { self.global_shadowsocks.lock().await.controller_config() })
     }
 
+    fn vmess_listener_config(&self) -> BoxFuture<'_, String> {
+        Box::pin(async { self.global_vmess.lock().await.controller_config() })
+    }
+
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {
@@ -1408,7 +1422,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     if raw.tun.enable
         || raw.tuic_server.enable
         || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
-        || !raw.vmess_config.is_empty()
         || raw.listeners.iter().any(|listener| {
             !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "shadowsocks" | "snell" | "vless" | "vmess"))
         })

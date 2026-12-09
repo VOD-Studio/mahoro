@@ -48,6 +48,9 @@ pub trait ConfigRuntime: Send + Sync {
     fn shadowsocks_listener_config(&self) -> BoxFuture<'_, String> {
         Box::pin(async { self.current().raw.ss_config.clone() })
     }
+    fn vmess_listener_config(&self) -> BoxFuture<'_, String> {
+        Box::pin(async { self.current().raw.vmess_config.clone() })
+    }
     fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("External UI updating is unavailable".to_owned()) })
     }

@@ -1,8 +1,6 @@
 //! Top-level Shadowsocks listener URL and controller representation.
 
-use std::net::Ipv6Addr;
-
-use percent_encoding::percent_decode_str;
+use super::global_listener::{ListenerUrl, go_json_string, go_utf8};
 
 use super::NamedShadowsocks;
 
@@ -27,45 +25,15 @@ pub struct GlobalShadowsocksConfig {
 impl GlobalShadowsocksConfig {
     /// Extracts the listener authority and credentials in the same form as mhurl.
     pub fn parse(value: &str) -> Option<Self> {
-        let (value, fragment) = value.split_once('#').unwrap_or((value, ""));
-        if value.bytes().any(|byte| byte.is_ascii_control()) || !valid_escapes(fragment) {
+        let ListenerUrl {
+            listen,
+            username,
+            password,
+        } = ListenerUrl::parse(value)?;
+        let method = String::from_utf8(username).ok()?;
+        if method.is_empty() || listen.is_empty() {
             return None;
         }
-        let value = value.split_once('?').map_or(value, |(url, _)| url);
-        let value = if let Some(authority) = value.strip_prefix("//") {
-            authority
-        } else {
-            let (scheme, authority) = value.split_once("://")?;
-            let mut scheme = scheme.bytes();
-            if !scheme.next()?.is_ascii_alphabetic()
-                || !scheme.all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
-            {
-                return None;
-            }
-            authority
-        };
-        let (authority, path) = value.split_once('/').unwrap_or((value, ""));
-        let (userinfo, hosts) = authority.rsplit_once('@')?;
-        if hosts.is_empty()
-            || !valid_escapes(path)
-            || !valid_escapes(userinfo)
-            || !userinfo
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&byte))
-        {
-            return None;
-        }
-        let (method, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-        let method = percent_decode_str(method).decode_utf8().ok()?.into_owned();
-        if method.is_empty() {
-            return None;
-        }
-        let password = percent_decode_str(password).collect();
-        let listen = hosts
-            .split(',')
-            .map(parse_host)
-            .collect::<Option<Vec<_>>>()?
-            .join(",");
         Some(Self {
             listen,
             options: NamedShadowsocks::new(method, password, Vec::new()),
@@ -87,106 +55,6 @@ impl GlobalShadowsocksConfig {
             go_json_string(&self.options.method),
         )
     }
-}
-
-fn go_utf8(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len());
-    for chunk in bytes.utf8_chunks() {
-        text.push_str(chunk.valid());
-        // encoding/json consumes one byte for each UTF-8 decoding error.
-        text.extend(std::iter::repeat_n('\u{fffd}', chunk.invalid().len()));
-    }
-    text
-}
-
-fn parse_host(value: &str) -> Option<String> {
-    if let Some(literal) = value.strip_prefix('[') {
-        let (host, port) = literal.rsplit_once(']')?;
-        if literal.contains('[') || !valid_optional_port(port) {
-            return None;
-        }
-        let (ip, zone) = host
-            .split_once("%25")
-            .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
-        let ip = unescape_host(ip, false)?;
-        ip.parse::<Ipv6Addr>().ok()?;
-        let zone = if let Some(zone) = zone {
-            let zone = unescape_host(zone, true)?;
-            if zone.is_empty() {
-                return None;
-            }
-            format!("%{zone}")
-        } else {
-            String::new()
-        };
-        Some(format!("[{ip}{zone}]{port}"))
-    } else {
-        if value.contains('[') {
-            return None;
-        }
-        let port = &value[value.find(':').unwrap_or(value.len())..];
-        if !valid_optional_port(port) {
-            return None;
-        }
-        unescape_host(value, false)
-    }
-}
-
-fn valid_optional_port(value: &str) -> bool {
-    value.is_empty()
-        || value
-            .strip_prefix(':')
-            .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn valid_escapes(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.iter().enumerate().all(|(index, byte)| {
-        *byte != b'%'
-            || bytes
-                .get(index + 1..index + 3)
-                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-    })
-}
-
-fn host_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || br#"!"$&'()*+,-.:;=<>[]_~"#.contains(&byte)
-}
-
-fn unescape_host(value: &str, zone: bool) -> Option<String> {
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let high = char::from(bytes.next()?).to_digit(16)?;
-            let low = char::from(bytes.next()?).to_digit(16)?;
-            let decoded = ((high << 4) | low) as u8;
-            let valid = decoded == b'%'
-                || if zone {
-                    decoded == b' ' || host_byte(decoded)
-                } else {
-                    !decoded.is_ascii()
-                };
-            if !valid {
-                return None;
-            }
-        } else if byte.is_ascii() && !host_byte(byte) {
-            return None;
-        }
-    }
-    percent_decode_str(value)
-        .decode_utf8()
-        .ok()
-        .map(|host| host.into_owned())
-}
-
-fn go_json_string(value: &str) -> String {
-    serde_json::to_string(value)
-        .expect("JSON string encoding is infallible")
-        .replace('<', r"\u003c")
-        .replace('>', r"\u003e")
-        .replace('&', r"\u0026")
-        .replace('\u{2028}', r"\u2028")
-        .replace('\u{2029}', r"\u2029")
 }
 
 #[cfg(test)]

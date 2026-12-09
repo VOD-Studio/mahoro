@@ -10,7 +10,7 @@ use std::time::Duration;
 #[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
 use mahoro_core::config::{
-    GlobalShadowsocksConfig, NamedProxyConfig, NamedProxyProtocol, ShadowTls,
+    GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol, ShadowTls,
 };
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mixed::handle_mixed_route;
@@ -47,6 +47,7 @@ struct ActiveProxyListener {
 }
 
 const GLOBAL_SS_NAME: &str = "DEFAULT-SHADOWSOCKS";
+const GLOBAL_VMESS_NAME: &str = "DEFAULT-VMESS";
 
 #[derive(Default)]
 pub(super) struct GlobalShadowsocks {
@@ -121,6 +122,61 @@ impl GlobalShadowsocks {
                     });
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GlobalVmess {
+    config: Option<GlobalVmessConfig>,
+    listeners: JoinSet<()>,
+}
+
+impl GlobalVmess {
+    pub(super) fn controller_config(&self) -> String {
+        self.config
+            .as_ref()
+            .map_or_else(String::new, GlobalVmessConfig::controller_config)
+    }
+
+    pub(super) async fn update(&mut self, value: &str, live: watch::Receiver<Arc<Live>>) {
+        let desired = GlobalVmessConfig::parse(value);
+        if desired == self.config {
+            return;
+        }
+        self.listeners.shutdown().await;
+        self.config = None;
+        let Some(config) = desired else { return };
+        match self.start(&config, live).await {
+            Ok(()) => self.config = Some(config),
+            Err(error) => eprintln!("Start Vmess server error: {error}"),
+        }
+    }
+
+    async fn start(
+        &mut self,
+        config: &GlobalVmessConfig,
+        live: watch::Receiver<Arc<Live>>,
+    ) -> io::Result<()> {
+        let options = live.borrow().running.raw.tcp_listen_options();
+        let mut listeners = Vec::new();
+        for address in config.listen.split(',') {
+            let endpoint = if address.is_empty() { ":0" } else { address };
+            let BoundListener::Tcp(listener) =
+                bind_endpoint(endpoint, ListenerTransport::Tcp, 0, options).await?
+            else {
+                unreachable!("TCP bind returned UDP")
+            };
+            listeners.push(listener);
+        }
+        let service = Arc::new(VmessService::with_alter_ids(
+            &[config.user()],
+            Default::default(),
+        ));
+        for listener in listeners {
+            self.listeners
+                .spawn(serve_global_vmess(listener, service.clone(), live.clone()));
         }
         Ok(())
     }
@@ -431,6 +487,24 @@ async fn serve_global_shadowsocks_tcp(
             let connection = ProxyConnection::new(peer, local, None);
             let _ = service
                 .handle_tcp(stream, connection, GLOBAL_SS_NAME.into(), tunnel, "")
+                .await;
+        });
+    }
+}
+
+async fn serve_global_vmess(
+    listener: TcpListener,
+    service: Arc<VmessService>,
+    live: watch::Receiver<Arc<Live>>,
+) {
+    loop {
+        let (stream, peer, local) = next_connection(&listener, GLOBAL_VMESS_NAME).await;
+        let service = service.clone();
+        let tunnel = live.borrow().running.tunnel.clone();
+        tokio::spawn(async move {
+            let connection = ProxyConnection::new(peer, local, None);
+            let _ = service
+                .handle_tcp(stream, connection, GLOBAL_VMESS_NAME.into(), tunnel)
                 .await;
         });
     }
