@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
 use mahoro_common::constant::LogLevel;
@@ -27,23 +28,23 @@ fn snapshot(state: &Controller) -> Result<Value, serde_json::Error> {
 pub async fn connections(
     State(state): State<Controller>,
     Query(query): Query<Vec<(String, String)>>,
-    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    if !is_websocket(request.headers()) {
-        return Ok(Json(snapshot(&state).map_err(ApiError::timestamp)?).into_response());
-    }
+    let ws = match websocket_upgrade(&request, ws) {
+        Some(Ok(ws)) => ws,
+        Some(Err(response)) => return Ok(response),
+        None => return Ok(Json(snapshot(&state).map_err(ApiError::timestamp)?).into_response()),
+    };
     let ms = param(&query, "interval")
         .filter(|s| !s.is_empty())
         .map_or(Ok(1000), str::parse::<u64>)
         .ok()
         .filter(|&ms| ms > 0 && ms <= i64::MAX as u64 / 1_000_000)
         .ok_or_else(ApiError::bad_request)?;
-    Ok(stream_response(
-        Some(ws),
-        periodic(Duration::from_millis(ms), true, move |_| snapshot(&state))
-            .scan((), |_, sample| std::future::ready(sample.ok())),
-    ))
+    let samples = periodic(Duration::from_millis(ms), true, move |_| snapshot(&state))
+        .scan((), |_, sample| std::future::ready(sample.ok()));
+    Ok(ws.on_upgrade(move |socket| send_ws(socket, samples)))
 }
 
 pub async fn close(State(state): State<Controller>, Path(id): Path<String>) -> StatusCode {
@@ -58,11 +59,11 @@ pub async fn close_all(State(state): State<Controller>) -> StatusCode {
 
 pub async fn traffic(
     State(state): State<Controller>,
-    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     request: Request,
 ) -> Response {
     stream_response(
-        is_websocket(request.headers()).then_some(ws),
+        websocket_upgrade(&request, ws),
         periodic(Duration::from_secs(1), false, move |_| {
             let tunnel = state.tunnel();
             let stats = tunnel.stats();
@@ -75,11 +76,11 @@ pub async fn traffic(
 
 pub async fn memory(
     State(state): State<Controller>,
-    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     request: Request,
 ) -> Response {
     stream_response(
-        is_websocket(request.headers()).then_some(ws),
+        websocket_upgrade(&request, ws),
         periodic(Duration::from_secs(1), false, move |first| {
             let usage = state.tunnel().stats().memory_usage();
             json!({"inuse": if first { 0 } else { usage.inuse }, "oslimit": usage.oslimit})
@@ -90,7 +91,7 @@ pub async fn memory(
 pub async fn logs(
     State(state): State<Controller>,
     Query(query): Query<Vec<(String, String)>>,
-    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     request: Request,
 ) -> Result<Response, ApiError> {
     let level = match param(&query, "level").unwrap_or_default() {
@@ -124,10 +125,7 @@ pub async fn logs(
             }
         }
     });
-    Ok(stream_response(
-        is_websocket(request.headers()).then_some(ws),
-        stream,
-    ))
+    Ok(stream_response(websocket_upgrade(&request, ws), stream))
 }
 
 fn param<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -158,13 +156,73 @@ fn periodic<T>(
     )
 }
 
+fn websocket_upgrade(
+    request: &Request,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Option<Result<WebSocketUpgrade, Response>> {
+    if !is_websocket(request.headers()) {
+        return None;
+    }
+
+    Some(match handshake_error(request) {
+        Some(response) => Err(response),
+        None => upgrade.map_err(IntoResponse::into_response),
+    })
+}
+
+fn handshake_error(request: &Request) -> Option<Response> {
+    let headers = request.headers();
+    if request.version() < Version::HTTP_11 {
+        return Some(
+            (
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                "handshake error: bad HTTP protocol version",
+            )
+                .into_response(),
+        );
+    }
+    let host = request.uri().authority().is_some()
+        || headers
+            .get(header::HOST)
+            .is_some_and(|host| !host.is_empty());
+    let connection = headers.get(header::CONNECTION).is_some_and(|value| {
+        std::str::from_utf8(value.as_bytes())
+            .is_ok_and(|value| value.to_ascii_lowercase().contains("upgrade"))
+    });
+    let key = headers.get(header::SEC_WEBSOCKET_KEY);
+    let version = headers.get(header::SEC_WEBSOCKET_VERSION);
+    let message = if !host {
+        "handshake error: bad Host header"
+    } else if !connection {
+        "handshake error: bad Connection header"
+    } else if !key.is_some_and(|key| key.len() == 24) {
+        "handshake error: bad Sec-WebSocket-Key header"
+    } else if version.is_some_and(|version| version == "13") {
+        return None;
+    } else {
+        let message = "handshake error: bad Sec-WebSocket-Version header";
+        if version.is_some_and(|version| !version.is_empty()) {
+            return Some(
+                (
+                    StatusCode::UPGRADE_REQUIRED,
+                    [(header::SEC_WEBSOCKET_VERSION, "13")],
+                    message,
+                )
+                    .into_response(),
+            );
+        }
+        message
+    };
+    Some((StatusCode::BAD_REQUEST, message).into_response())
+}
+
 fn stream_response(
-    ws: Option<Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>>,
+    ws: Option<Result<WebSocketUpgrade, Response>>,
     samples: impl Stream<Item = Value> + Send + 'static,
 ) -> Response {
     match ws {
         Some(Ok(ws)) => ws.on_upgrade(move |socket| send_ws(socket, samples)),
-        Some(Err(err)) => err.into_response(),
+        Some(Err(response)) => response,
         None => {
             let samples = samples.map(|sample| {
                 Ok::<_, std::convert::Infallible>(Bytes::from(format!("{sample}\n")))

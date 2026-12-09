@@ -27,9 +27,11 @@ LOOPBACK = "127.0.0.1"
 SECRET = "wave-2e-loopback"
 BEARER = f"Bearer {SECRET}"
 TOKEN_QUERY = f"token={SECRET}"
+WEBSOCKET_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 SELECTOR = "/proxies/Choose%2FProxy"
 HEADERS = {
     "content-type",
+    "sec-websocket-version",
     "vary",
     "access-control-allow-origin",
     "access-control-allow-headers",
@@ -137,13 +139,15 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
                         process.wait()
 
 
-def request(port, method, path, body=None, auth=BEARER, headers=None):
+def request(port, method, path, body=None, auth=BEARER, headers=None, *, http10=False):
     fields = {} if headers is None else dict(headers)
     if auth is not None:
         fields["Authorization"] = auth
     if isinstance(body, dict):
         body = json.dumps(body)
     connection = http.client.HTTPConnection(LOOPBACK, port, timeout=5)
+    if http10:
+        connection._http_vsn, connection._http_vsn_str = 10, "HTTP/1.0"
     try:
         connection.request(method, path, body, fields)
         response = connection.getresponse()
@@ -163,7 +167,7 @@ def request(port, method, path, body=None, auth=BEARER, headers=None):
 
 @contextlib.contextmanager
 def websocket(port, path, auth=None):
-    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    key = WEBSOCKET_KEY
     with socket.create_connection((LOOPBACK, port), timeout=5) as client, client.makefile("rb") as reader:
         headers = [
             f"GET {path} HTTP/1.1", f"Host: {LOOPBACK}:{port}", "Upgrade: websocket",
@@ -271,8 +275,8 @@ rules:
     delay_query = urllib.parse.urlencode({"url": f"http://{LOOPBACK}:{http_port}/delay", "timeout": "1000", "expected": "200-299"})
     cases = {}
     with daemon(binary, config, port, mixed):
-        def case(name, method, path, body=None, *, auth=BEARER, headers=None, dynamic=None):
-            result = request(port, method, path, body, auth, headers)
+        def case(name, method, path, body=None, *, auth=BEARER, headers=None, dynamic=None, http10=False):
+            result = request(port, method, path, body, auth, headers, http10=http10)
             cases[name] = set_dynamic_fields(result, dynamic) if dynamic else result
             return result[2]
 
@@ -292,6 +296,24 @@ rules:
                      "Access-Control-Request-Private-Network": "true"}
         case("CORS preflight", "OPTIONS", "/configs", auth=None, headers=preflight)
         case("CORS denied header", "OPTIONS", "/configs", auth=None, headers={**preflight, "Access-Control-Request-Headers": "x-other"})
+        upgrade = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": WEBSOCKET_KEY,
+                   "Sec-WebSocket-Version": "13"}
+        for path in ("/connections", "/traffic", "/memory", "/logs"):
+            for name, header, value in (
+                ("unsupported version", "Sec-WebSocket-Version", "12"),
+                ("missing version", "Sec-WebSocket-Version", None),
+                ("missing key", "Sec-WebSocket-Key", None),
+                ("short key", "Sec-WebSocket-Key", "short"),
+                ("missing Connection", "Connection", None),
+                ("empty Host", "Host", ""),
+            ):
+                headers = {**upgrade, header: value}
+                case(f"{path} WebSocket {name}", "GET", path,
+                     headers={key: val for key, val in headers.items() if val is not None})
+            case(f"{path} WebSocket HTTP/1.0", "GET", path,
+                 headers={**upgrade, "Host": LOOPBACK}, http10=True)
+            case(f"{path} WebSocket unauthorized", "GET", path, auth=None,
+                 headers={**upgrade, "Sec-WebSocket-Version": "12"})
         case("configs", "GET", "/configs")
         case("invalid PATCH", "PATCH", "/configs", {"mode": "invalid"})
         case("patch configs", "PATCH", "/configs", {"mode": "GLOBAL", "sniffing": True})
