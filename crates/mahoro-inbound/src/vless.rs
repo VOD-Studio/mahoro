@@ -15,7 +15,8 @@ use mahoro_transport::vless::{self, CMD_MUX, CMD_TCP, CMD_UDP};
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{relay_fixed_udp, relay_sing_tcp, relay_vmess_mux};
-use crate::{ProxyConnection, ProxyRoute};
+use crate::web_upgrade::{self, ProxyHttp};
+use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
 pub struct VlessService {
     users: HashMap<[u8; 16], String>,
@@ -27,6 +28,30 @@ impl VlessService {
         Self {
             users: users.iter().cloned().collect(),
             mux,
+        }
+    }
+
+    pub async fn handle_http(
+        self: &Arc<Self>,
+        stream: impl MuxStream + 'static,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        options: ProxyHttpOptions<'_>,
+    ) -> io::Result<()> {
+        match web_upgrade::accept(stream, &options).await? {
+            Some(ProxyHttp::Grpc(stream)) => {
+                self.handle_grpc(stream, connection, route, tunnel, options.grpc_service)
+                    .await
+            }
+            Some(ProxyHttp::Upgrade(mut stream)) => {
+                let result = self
+                    .handle_tcp(&mut stream, connection, route, tunnel)
+                    .await;
+                stream.finish().await;
+                result
+            }
+            None => Ok(()),
         }
     }
 

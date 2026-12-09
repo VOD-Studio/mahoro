@@ -32,8 +32,10 @@ def arguments(executable, port, service, secure, ech_config):
 
 
 @contextmanager
-def probe(executable, port, service, secure, ech_config):
+def probe(executable, port, service, secure, ech_config, *, tls_bridge=False):
     args = arguments(executable, port, service, secure, ech_config)
+    if tls_bridge:
+        args.append("-tls-bridge")
     with subprocess.Popen(args, stdout=subprocess.PIPE, bufsize=0) as process:
         try:
             event = h2["read_event"](process)

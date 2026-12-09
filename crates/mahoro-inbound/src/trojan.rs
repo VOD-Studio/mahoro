@@ -6,12 +6,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
-use mahoro_transport::grpc::{H2_PREFACE, serve_grpc};
+use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
 use mahoro_transport::sing_mux::{self, MuxOptions, MuxStream, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
@@ -22,19 +21,14 @@ use mahoro_transport::trojan::{
 };
 use mahoro_transport::uot::UotVersion;
 use mahoro_transport::v2ray_mux::server as vmess_mux;
-use mahoro_transport::ws::WsStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-pub use crate::ProxyConnection as TrojanConnection;
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
-use crate::{PrefixedStream, ProxyConnection, ProxyRoute, web_upgrade};
-
-pub struct TrojanHttpOptions<'a> {
-    pub websocket_path: &'a str,
-    pub grpc_service: &'a str,
-}
+use crate::web_upgrade::{self, ProxyHttp};
+pub use crate::{ProxyConnection as TrojanConnection, ProxyHttpOptions as TrojanHttpOptions};
+use crate::{ProxyConnection, ProxyRoute};
 
 #[derive(Clone)]
 struct MuxContext {
@@ -49,7 +43,7 @@ impl MuxContext {
 }
 
 pub async fn handle_trojan_http<IO>(
-    mut stream: IO,
+    stream: IO,
     connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: Arc<TrojanUsers>,
@@ -59,54 +53,25 @@ pub async fn handle_trojan_http<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (h2, prefix) = if options.websocket_path.is_empty() {
-        (true, Vec::new())
-    } else if options.grpc_service.is_empty() {
-        (false, Vec::new())
-    } else {
-        tokio::time::timeout(Duration::from_secs(30), peek_protocol(&mut stream)).await??
-    };
-    let stream = PrefixedStream::new(prefix, stream);
-    if h2 {
-        return handle_trojan_grpc(
-            stream,
-            connection,
-            route,
-            auth,
-            tunnel,
-            options.grpc_service,
-        )
-        .await;
-    }
-    let Some(upgrade) = web_upgrade::serve(stream, options.websocket_path).await? else {
-        return Ok(());
-    };
-    if upgrade.framed {
-        let mut framed = WsStream::new(upgrade.stream, false).with_close_on_shutdown();
-        let stream = PrefixedStream::new(upgrade.early_data, &mut framed);
-        let result = handle_trojan_route(stream, connection, route, &auth, tunnel).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), framed.shutdown()).await;
-        result
-    } else {
-        let stream = PrefixedStream::new(upgrade.early_data, upgrade.stream);
-        handle_trojan_route(stream, connection, route, &auth, tunnel).await
-    }
-}
-
-async fn peek_protocol(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, Vec<u8>)> {
-    let mut prefix = [0; H2_PREFACE.len()];
-    let mut count = 0;
-    while count < prefix.len() {
-        let read = io.read(&mut prefix[count..]).await?;
-        if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+    match web_upgrade::accept(stream, &options).await? {
+        Some(ProxyHttp::Grpc(stream)) => {
+            handle_trojan_grpc(
+                stream,
+                connection,
+                route,
+                auth,
+                tunnel,
+                options.grpc_service,
+            )
+            .await
         }
-        count += read;
-        if !H2_PREFACE.starts_with(&prefix[..count]) {
-            return Ok((false, prefix[..count].to_vec()));
+        Some(ProxyHttp::Upgrade(mut stream)) => {
+            let result = handle_trojan_route(&mut stream, connection, route, &auth, tunnel).await;
+            stream.finish().await;
+            result
         }
+        None => Ok(()),
     }
-    Ok((true, prefix.to_vec()))
 }
 
 async fn handle_trojan_grpc<IO>(

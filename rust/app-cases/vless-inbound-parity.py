@@ -25,12 +25,16 @@ UUID = "4a07b40a-4d43-4136-a19a-e45d2271641a"
 ALIAS = "named-vless-credential"
 
 
-def handshake(wire, credential, command, destination=b"", addons=b""):
+def request_header(credential, command, destination=b"", addons=b""):
     try:
         user_id = uuid.UUID(credential)
     except ValueError:
         user_id = uuid.uuid5(uuid.UUID(int=0), credential)
-    wire.sendall(b"\0" + user_id.bytes + bytes([len(addons)]) + addons + bytes([command]) + destination)
+    return b"\0" + user_id.bytes + bytes([len(addons)]) + addons + bytes([command]) + destination
+
+
+def handshake(wire, credential, command, destination=b"", addons=b""):
+    wire.sendall(request_header(credential, command, destination, addons))
 
 
 class Reply:

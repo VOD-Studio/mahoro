@@ -105,8 +105,9 @@
 ## VLESS UDP
 
 - [实机对照](app-cases/vless-udp-parity.py) **5/5**，覆盖默认 XUDP、显式 `packetaddr`、`packet` 别名、TCP/WebSocket/HTTPUpgrade 和 SOCKS5 `dialer-proxy`。两种数据报模式均验证 IPv6、Hosts 解析、多目标、流量统计和连接关闭。
-- 命名 VLESS 入站接通明文与 TLS，按 UUID 或映射后的字符串凭据鉴权。参考 mihomo、独立 Mahoro 和 Front Door 的 **27/27** 对照覆盖 TCP 半关闭、固定目标 UDP、`packetaddr`、Mux.Cool/XUDP、sing-mux、用户路由及热重载。Front Door 回退日志为空。WebSocket、Vision 和额外传输仍待迁移。[VLESS 入站实机对照](app-cases/vless-inbound-parity.py)
+- 命名 VLESS 入站接通明文与 TLS，按 UUID 或映射后的字符串凭据鉴权。参考 mihomo、独立 Mahoro 和 Front Door 的 **27/27** 对照覆盖 TCP 半关闭、固定目标 UDP、`packetaddr`、Mux.Cool/XUDP、sing-mux、用户路由及热重载。Front Door 回退日志为空。Vision 和额外传输仍待迁移。[VLESS 入站实机对照](app-cases/vless-inbound-parity.py)
 - 命名 VLESS 通过 `grpc-service-name` 接入明文 HTTP/2、TLS 和 Linux `controller-ech`。参考 mihomo、独立 Mahoro 与 Front Door 对照覆盖命名服务、自定义路径、路径热重载、同一连接中的 TCP、独立 UDP 和 XUDP、连接元数据、错误凭据隔离与无效请求的 404。Front Door 回退日志为空。[VLESS gRPC 入站实机对照](app-cases/trojan-grpc-inbound-parity.py) · [参考 gRPC 接入](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/sing_vless/server.go)
+- 命名 VLESS 的 `ws-path` 支持 WebSocket 和原始 HTTPUpgrade，可与 gRPC 共用明文或 TLS 监听端口。参考 mihomo、独立 Mahoro 和 Front Door 对照覆盖 Xray 早期数据、流水线首包、Ping、分片、大帧增量转发、认证失败、路由匹配和 TCP/UDP。Linux `controller-ech` 实测确认 ECH 被接受且协商到 HTTP/1.1 后，两种升级均成功。Front Door 回退日志为空。[VLESS WebSocket 入站实机对照](app-cases/trojan-websocket-inbound-parity.py) · [参考 HTTP 升级实现](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/vmess/websocket.go)
 - XUDP 的读取测试覆盖保活帧、取消读取后恢复半帧，以及中继结束会话。VLESS 和 VMess 共用 XUDP 帧处理。
 
 ## Shadowsocks
@@ -326,6 +327,7 @@ python3 rust/app-cases/controller-ech-parity.py --front-door rust/app/target/deb
 python3 rust/app-cases/named-http-ech-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-grpc-inbound-parity.py --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-grpc-inbound-parity.py --protocol vless --ech --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-websocket-inbound-parity.py --protocol vless --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-websocket-inbound-parity.py --ech --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-socks-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-socks-parity.py --kind mixed --front-door rust/app/target/debug/mihomo
@@ -348,6 +350,7 @@ python3 rust/app-cases/sing-mux-outbound-parity.py --protocol yamux --front-door
 python3 rust/app-cases/sing-mux-outbound-brutal-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vless-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-grpc-inbound-parity.py --protocol vless --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-websocket-inbound-parity.py --protocol vless --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/yamux-outbound-keepalive-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-http1-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/proxy-ws-early-data-parity.py --front-door rust/app/target/debug/mihomo

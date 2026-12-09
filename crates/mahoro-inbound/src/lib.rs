@@ -16,6 +16,7 @@ pub mod tunnel;
 pub mod udp;
 pub mod vless;
 mod web_upgrade;
+pub use web_upgrade::ProxyHttpOptions;
 
 use std::io;
 use std::net::SocketAddr;

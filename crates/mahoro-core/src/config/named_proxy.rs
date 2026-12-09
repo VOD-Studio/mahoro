@@ -416,7 +416,6 @@ impl NamedProxyConfig {
             NamedProxyProtocol::Vless {
                 allow_insecure,
                 extra_transport: vision
-                    || !websocket_path.is_empty()
                     || !matches!(decryption.as_str(), "" | "none")
                     || xhttp
                     || tls_proxy_needs_extra_transport(

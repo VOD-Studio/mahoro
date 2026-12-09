@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io;
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -21,17 +23,118 @@ use hyper::service::service_fn;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mahoro_transport::ws::compute_ws_accept;
+use mahoro_transport::grpc::H2_PREFACE;
+use mahoro_transport::ws::{WsStream, compute_ws_accept};
 use percent_encoding::percent_decode_str;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::timeout;
 
-pub(crate) struct ProxyUpgrade {
-    pub stream: TokioIo<Upgraded>,
-    pub framed: bool,
-    pub early_data: Vec<u8>,
+use crate::PrefixedStream;
+
+pub struct ProxyHttpOptions<'a> {
+    pub websocket_path: &'a str,
+    pub grpc_service: &'a str,
 }
 
-pub(crate) async fn serve<IO>(io: IO, pattern: &str) -> io::Result<Option<ProxyUpgrade>>
+pub(crate) enum ProxyHttp<IO> {
+    Grpc(PrefixedStream<IO>),
+    Upgrade(ProxyUpgrade),
+}
+
+pub(crate) enum ProxyUpgrade {
+    Raw(PrefixedStream<TokioIo<Upgraded>>),
+    Framed(PrefixedStream<WsStream<TokioIo<Upgraded>>>),
+}
+
+impl ProxyUpgrade {
+    pub(crate) async fn finish(&mut self) {
+        if let Self::Framed(stream) = self {
+            let _ = timeout(Duration::from_secs(5), stream.shutdown()).await;
+        }
+    }
+}
+
+impl AsyncRead for ProxyUpgrade {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Raw(stream) => Pin::new(stream).poll_read(cx, buffer),
+            Self::Framed(stream) => Pin::new(stream).poll_read(cx, buffer),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyUpgrade {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Raw(stream) => Pin::new(stream).poll_write(cx, data),
+            Self::Framed(stream) => Pin::new(stream).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Raw(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Framed(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Raw(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Framed(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+pub(crate) async fn accept<IO>(
+    mut io: IO,
+    options: &ProxyHttpOptions<'_>,
+) -> io::Result<Option<ProxyHttp<IO>>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (h2, prefix) = if options.websocket_path.is_empty() {
+        (true, Vec::new())
+    } else if options.grpc_service.is_empty() {
+        (false, Vec::new())
+    } else {
+        timeout(Duration::from_secs(30), peek_protocol(&mut io)).await??
+    };
+    let stream = PrefixedStream::new(prefix, io);
+    if h2 {
+        Ok(Some(ProxyHttp::Grpc(stream)))
+    } else {
+        serve(stream, options.websocket_path)
+            .await
+            .map(|upgrade| upgrade.map(ProxyHttp::Upgrade))
+    }
+}
+
+async fn peek_protocol(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, Vec<u8>)> {
+    let mut prefix = [0; H2_PREFACE.len()];
+    let mut count = 0;
+    while count < prefix.len() {
+        let read = io.read(&mut prefix[count..]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        count += read;
+        if !H2_PREFACE.starts_with(&prefix[..count]) {
+            return Ok((false, prefix[..count].to_vec()));
+        }
+    }
+    Ok((true, prefix.to_vec()))
+}
+
+async fn serve<IO>(io: IO, pattern: &str) -> io::Result<Option<ProxyUpgrade>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -51,11 +154,13 @@ where
         return Ok(None);
     };
     let stream = TokioIo::new(upgrade.await.map_err(io::Error::other)?);
-    Ok(Some(ProxyUpgrade {
-        stream,
-        framed,
-        early_data,
-    }))
+    let stream = if framed {
+        let framed = WsStream::new(stream, false).with_close_on_shutdown();
+        ProxyUpgrade::Framed(PrefixedStream::new(early_data, framed))
+    } else {
+        ProxyUpgrade::Raw(PrefixedStream::new(early_data, stream))
+    };
+    Ok(Some(stream))
 }
 
 type PendingUpgrade = (OnUpgrade, bool, Vec<u8>);
@@ -106,17 +211,18 @@ fn handle(
         return response;
     }
     let headers = request.headers();
-    if !headers
+    let Some(protocol) = headers
         .get(UPGRADE)
-        .is_some_and(|value| value == "websocket")
-    {
+        .filter(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    else {
         return response(StatusCode::BAD_REQUEST, "expected websocket upgrade\n");
-    }
+    };
     let key = headers
         .get(SEC_WEBSOCKET_KEY)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    let accept = (!key.is_empty()).then(|| compute_ws_accept(key));
+    let raw = protocol == "websocket" && key.is_empty();
+    let accept = (!raw).then(|| compute_ws_accept(key));
     let early_data = headers
         .get(SEC_WEBSOCKET_PROTOCOL)
         .and_then(|header| header.to_str().ok())

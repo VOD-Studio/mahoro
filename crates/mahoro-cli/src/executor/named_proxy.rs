@@ -22,7 +22,7 @@ use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
 use mahoro_inbound::vless::VlessService;
-use mahoro_inbound::{ProxyConnection, ProxyRoute};
+use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
@@ -579,9 +579,18 @@ where
             return handle_trojan_route(stream, connection, route, users, tunnel).await;
         }
         Authentication::Vless(service) => {
-            if !config.grpc_service_name.is_empty() {
+            if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return service
-                    .handle_grpc(stream, connection, route, tunnel, &config.grpc_service_name)
+                    .handle_http(
+                        stream,
+                        connection,
+                        route,
+                        tunnel,
+                        ProxyHttpOptions {
+                            websocket_path: &config.websocket_path,
+                            grpc_service: &config.grpc_service_name,
+                        },
+                    )
                     .await;
             }
             return service.handle_tcp(stream, connection, route, tunnel).await;
