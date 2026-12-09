@@ -188,7 +188,7 @@
 | 2 | `transport/hysteria/conns/wechat/` | 84 | 67 | 1 (0) | native-rust + app-replay | open |
 | 2 | `transport/ssr/obfs/` | 702 | 17 | 1 (0) | native-rust + app-replay | open |
 | 3 | `transport/anytls/padding/` | 84 | 74 | 2 (0) | native-rust + app-replay | done (26 byte-exact Go cases and bidirectional session negotiation; updated scheme applies to subsequent authentication and records) |
-| 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | in_progress (native authenticated client and server sessions, bidirectional 128 KiB transfers with Go, multiple stream IDs, dial-report errors, heartbeat replies and SYNACK deadlines. Idle-session reuse, scheduled expiry, minimum retention and shutdown verified. Daemon integration pending.) |
+| 4 | `transport/anytls/session/` | 798 | 0 | 3 (0) | native-rust + app-replay | in_progress (native authenticated client and server sessions, bidirectional 128 KiB transfers with Go, multiple stream IDs, dial-report errors, heartbeat replies and SYNACK deadlines. Idle-session reuse, scheduled expiry, minimum retention, shutdown and real outbound carriers verified. Daemon inbound integration pending.) |
 | 5 | `transport/hysteria/conns/faketcp/` | 590 | 0 | 5 (0) | native-rust + app-replay | open |
 | 5 | `transport/snell/` | 2101 | 0 | 19 (2) | native-rust + app-replay | done (v1–v6 TCP, v2/v4/v5/v6 reuse and v3/v4/v5/v6 UDP verified with live mihomo in both directions. HTTP/TLS obfs verified through v5. All three v6 modes verified, including byte-exact Go profile vectors. Inbound request parsing, Ping/Pong, client ID and UDP reply framing covered.) |
 | 6 | `transport/hysteria/transport/` | 77 | 70 | 0 (0) | native-rust + app-replay | open |
@@ -199,7 +199,7 @@
 | 7 | `transport/shadowtls/` | 1240 | 0 | 6 (0) | native-rust + app-replay | in_progress (v1/v2/v3 Trojan, Snell, Shadowsocks and VMess clients and servers verified in both directions. v3 verified with authenticated records, TLS fallback, alerts, mutual TLS and HelloRetryRequest. Native browser fingerprints and integration with other protocols pending.) |
 | 8 | `listener/reality/` | 102 | 58 | 0 (0) | native-rust + app-replay | open |
 | 8 | `listener/sing/` | 395 | 0 | 8 (0) | native-rust + app-replay | in_progress (Trojan and named Shadowsocks sing-mux SMUX, H2Mux and YAMux, TCP and both UDP framing modes, padding, YAMux keepalive, TCP Brutal negotiation, UDP-over-TCP v1/v2, V2Fly packetaddr and VMess Mux verified.) |
-| 9 | `transport/anytls/` | 89 | 61 | 1 (0) | native-rust + app-replay | open |
+| 9 | `transport/anytls/` | 89 | 61 | 1 (0) | native-rust + app-replay | in_progress (daemon outbounds verified against pinned Mihomo for TCP and UDP-over-TCP v2, TLS, mTLS, ECH, ShadowTLS v1–v3 and JLS, including reuse and dialer-proxy. Browser fingerprints use the Go fallback. Restls fixture remains unverified.) |
 | 10 | `listener/hysteria2_realm/` | 749 | 0 | 2 (1) | cgo-eligible | open |
 | 10 | `listener/shadowtls/` | 69 | 74 | 2 (0) | native-rust + app-replay | in_progress (v1/v2/v3 Trojan, Snell, Shadowsocks and VMess listeners verified, including v3 exact SNI routing, TLS fallback and Snell and Shadowsocks user-based routing. Trojan wildcard SNI verified. Other listener integrations pending.) |
 | 10 | `listener/sing_hysteria2/` | 273 | 28 | 1 (0) | native-rust + app-replay | open |

@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Exercise AnyTLS outbounds through a pinned Mihomo listener over loopback."""
+
+import argparse
+from contextlib import ExitStack
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import socketserver
+import ssl
+import tempfile
+
+
+CASES = Path(__file__).resolve().parent
+tcp = runpy.run_path(str(CASES / "shadowsocks-tcp-parity.py"))
+udp = runpy.run_path(str(CASES / "socks-udp-parity.py"))
+reuse = runpy.run_path(str(CASES / "snell-reuse-parity.py"))
+provider = runpy.run_path(str(CASES / "proxy-provider-parity.py"))
+daemon, free_ports, proxy_client, read, request, serving, LOOPBACK = (
+    tcp[name] for name in ("daemon", "free_ports", "proxy_client", "read", "request", "serving", "LOOPBACK")
+)
+PASSWORD = "anytls-outbound-fixture"
+CERTIFICATE_NAME = "verified.fixture.test"
+
+
+def listener(port):
+    return {
+        "name": "Peer", "type": "anytls", "listen": LOOPBACK, "port": port,
+        "users": {"fixture": PASSWORD}, "certificate": "cert.pem", "private-key": "key.pem",
+        "padding-scheme": "stop=4\n0=9-9\n1=171-171,c,201-201\n2=100-100",
+    }
+
+
+def node(name, port, fingerprint, **overrides):
+    return {
+        "name": name, "type": "anytls", "server": LOOPBACK, "port": port, "password": PASSWORD,
+        "udp": True, "sni": "outer.fixture.test", "name-cert-verify": CERTIFICATE_NAME,
+        "fingerprint": fingerprint, "client-metadata": "anytls-parity-fixture",
+    } | overrides
+
+
+def verify_tcp_reuse(mixed, ctl, relay_ctl, primary, alternate, reuse_enabled):
+    with proxy_client(mixed, primary, "socks5") as first:
+        reuse["exchange"](first, b"first AnyTLS logical stream")
+        initial = reuse["ingress"](relay_ctl, "Peer", primary)
+        source = str(first.getsockname()[1])
+        reuse["finish"](first)
+    reuse["wait_for_close"](ctl, source)
+    with proxy_client(mixed, alternate, "socks5") as second:
+        reuse["exchange"](second, b"second AnyTLS logical stream")
+        subsequent = reuse["ingress"](relay_ctl, "Peer", alternate)
+        assert (initial == subsequent) == reuse_enabled, (initial, subsequent, reuse_enabled)
+        with proxy_client(mixed, primary, "socks5") as concurrent:
+            reuse["exchange"](concurrent, b"concurrent AnyTLS logical stream")
+            assert reuse["ingress"](relay_ctl, "Peer", primary) != subsequent
+            reuse["finish"](concurrent)
+        second.sendall(b"still active")
+        assert read(second, 12) == b"still active"
+        reuse["finish"](second)
+
+
+class Cover(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            with self.server.context.wrap_socket(self.request, server_side=True) as stream:
+                while data := stream.recv(4096):
+                    stream.sendall(data)
+        except (ConnectionResetError, BrokenPipeError, ssl.SSLError):
+            pass
+
+
+def tls_cases(stack, original, identity, include_restls):
+    ech = runpy.run_path(str(CASES / "controller-ech-parity.py"))
+    shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
+    cover = shadow["handshake_server"](stack, identity, handler=Cover)
+    destination = f"{LOOPBACK}:{cover.server_address[1]}"
+    outer_password = "anytls-outer-fixture"
+    user = {"username": "outer", "password": outer_password}
+    ech_config, ech_key = ech["ech_key"](original)
+    directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-mtls-")))
+    ca, client, _ = ech["mtls"]["credentials"](directory)
+    modes = [
+        (f"ShadowTLS{version}", {
+            "shadow-tls": {"enable": True, "version": version, "password": outer_password,
+                           "handshake": {"dest": destination}, "strict-mode": version == 3}
+                          | ({"users": [{"name": "outer", "password": outer_password}]} if version == 3 else {}),
+        }, {"shadow-tls-opts": {"version": version, "password": outer_password}})
+        for version in (1, 2, 3)
+    ]
+    modes.extend([
+        ("JLS", {"jls-config": {"enable": True, "dest": destination, "sni": CERTIFICATE_NAME, "users": [user]}},
+         {"jls-opts": user, "sni": CERTIFICATE_NAME}),
+        ("ECH", {"ech-key": ech_key}, {"ech-opts": {"enable": True, "config": ech_config}, "sni": CERTIFICATE_NAME}),
+        ("MutualTLS", {"client-auth-type": "require-and-verify", "client-auth-cert": "client-ca.pem"},
+         {"certificate": "client.pem", "private-key": "client.key"}),
+    ])
+    if include_restls:
+        legacy = shadow["handshake_server"](stack, identity, handler=Cover)
+        legacy.context.maximum_version = ssl.TLSVersion.TLSv1_2
+        legacy.context.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256")
+        legacy.context.set_ecdh_curve("X25519")
+        script = "250?20,350~100,600"
+        modes.append(("RestlsTLS12", {
+            "res-tls": {"enable": True, "password": outer_password,
+                        "dest": f"{LOOPBACK}:{legacy.server_address[1]}", "proxy": "DIRECT", "restls-script": script},
+        }, {"sni": CERTIFICATE_NAME, "alpn": ["http/1.1"],
+            "res-tls-opts": {"password": outer_password, "version-hint": "tls12", "restls-script": script}}))
+    return modes, {"client-ca.pem": ca.read_bytes()}, {"client.pem": client[0].read_bytes(), "client.key": client[1].read_bytes()}
+
+
+def verify(binary, original, cert, key, first, second, echo, echo_v6, security):
+    modes, relay_files, client_files = security
+    relay_ctl, relay_mixed, port, ctl, mixed, hop_ctl, hop_mixed, *tls_ports = free_ports(7 + len(modes))
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    nodes = [
+        node("Pooled", port, fingerprint),
+        node("Dedicated", port, fingerprint, **{"disable-reuse": True}),
+        node("Chained", port, fingerprint, **{"dialer-proxy": "Hop"}),
+        node("WrongPassword", port, fingerprint, password="wrong"),
+        node("WrongPin", port, "00" * 32),
+        node("TcpOnly", port, fingerprint, udp=False),
+    ]
+    listeners = [listener(port)]
+    for (name, server_options, client_options), tls_port in zip(modes, tls_ports, strict=True):
+        bind = listener(tls_port) | {"name": name} | server_options
+        if any(field in bind for field in ("shadow-tls", "res-tls", "jls-config")):
+            del bind["certificate"], bind["private-key"]
+        listeners.append(bind)
+        nodes.append(node(name, tls_port, fingerprint, **client_options))
+    config = {
+        "mixed-port": mixed, "mode": "rule", "ipv6": True, "log-level": "warning",
+        "proxies": [{"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": hop_mixed}, *nodes],
+        "proxy-groups": [{"name": "Choose", "type": "select", "proxies": [item["name"] for item in nodes]}],
+        "hosts": {"udp.fixture.test": LOOPBACK}, "rules": ["MATCH,Choose", "MATCH,REJECT"],
+    }
+    relay = {"mixed-port": relay_mixed, "mode": "direct", "ipv6": True, "log-level": "warning",
+             "listeners": listeners}
+    hop = {"mixed-port": hop_mixed, "mode": "direct", "log-level": "warning"}
+    with ExitStack() as stack:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-outbound-"))
+        fallback = Path(directory, "fallback.log")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
+                                   relay_files | {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
+        stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, client_files, env=env))
+
+        for name in ("Pooled", "Dedicated", "Chained"):
+            status, _, desc = request(ctl, "GET", f"/proxies/{name}")
+            assert status == 200 and desc["type"] == "AnyTLS" and desc["udp"] is True and desc["uot"] is True, desc
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            verify_tcp_reuse(mixed, ctl, relay_ctl, first, second, name != "Dedicated")
+            with ExitStack() as flows:
+                sock = udp["start_client"](flows, seconds=5)
+                dst = udp["target"](LOOPBACK, echo)
+                source = udp["exchange"](sock, mixed, dst, b"IPv4 through AnyTLS")
+                assert udp["exchange"](sock, mixed, dst, b"") == source
+                named = udp["target"]("udp.fixture.test", echo)
+                assert udp["exchange"](sock, mixed, named, b"resolved", origin=dst) == source
+                udp["exchange"](sock, mixed, udp["target"]("::1", echo_v6), b"IPv6 through AnyTLS")
+                entry = udp["connection"](ctl, sock)
+                assert name in entry["chains"], entry
+                assert request(ctl, "DELETE", "/connections/" + entry["id"])[0] == 204
+            print(f"{Path(binary).name}: {name} AnyTLS TCP, UDP and carrier lifetime passed", flush=True)
+
+        for name, _, _ in modes:
+            print(f"{Path(binary).name}: checking AnyTLS {name}", flush=True)
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with ExitStack() as flows:
+                stream = flows.enter_context(proxy_client(mixed, first, "socks5"))
+                reuse["exchange"](stream, b"AnyTLS over " + name.encode())
+                reuse["ingress"](relay_ctl, name, first)
+                sock = udp["start_client"](flows, seconds=5)
+                udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"UDP on same transport type")
+                assert name in udp["connection"](ctl, sock)["chains"]
+            print(f"{Path(binary).name}: AnyTLS {name} TCP and UDP passed", flush=True)
+
+        for name in ("WrongPassword", "WrongPin", "TcpOnly"):
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            if name == "TcpOnly":
+                assert request(ctl, "GET", "/proxies/TcpOnly")[2]["udp"] is False
+            with ExitStack() as flows:
+                sock = udp["start_client"](flows, seconds=0.7)
+                payload = b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"must not transit"
+                udp["no_reply"](sock, mixed, payload)
+        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        print(f"{Path(binary).name}: wrong password, wrong certificate pin and disabled UDP passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="target/debug/mihomo")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
+    scope.add_argument("--restls", action="store_true", help="also run the unresolved Restls loopback probe")
+    args = parser.parse_args()
+    original = str(Path(args.original).resolve())
+    with ExitStack() as stack:
+        cert, key = stack.enter_context(provider["loopback_certificate"](CERTIFICATE_NAME))
+        security = ([], {}, {}) if args.base_only else tls_cases(stack, original, (cert, key), args.restls)
+        first, second = [stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
+                         for _ in range(2)]
+        echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
+        echo_v6 = stack.enter_context(serving(udp["EchoV6"](("::1", 0), udp["Echo"])))
+        for binary in (original, args.build, args.front_door):
+            if binary:
+                verify(str(Path(binary).resolve()), original, cert, key, first, second, echo, echo_v6, security)
+        if args.front_door:
+            verify_fingerprint_fallback(str(Path(args.front_door).resolve()), original, cert, key, first, echo)
+
+
+def verify_fingerprint_fallback(binary, original, cert, key, target, echo):
+    relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [listener(port)]}
+    config = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,Browser"],
+              "proxies": [node("Browser", port, fingerprint, **{"client-fingerprint": "chrome"})]}
+    with ExitStack() as flows:
+        directory = flows.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-browser-"))
+        fallback = Path(directory, "fallback.log")
+        flows.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
+                                   {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
+        flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stream = flows.enter_context(proxy_client(mixed, target, "socks5"))
+        reuse["exchange"](stream, b"explicit browser fingerprint")
+        sock = udp["start_client"](flows, seconds=5)
+        udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"UDP through fallback")
+        assert len(fallback.read_text().splitlines()) == 1
+    print("Front Door: explicit Chrome fingerprint forwarded by pinned Mihomo", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -70,7 +70,11 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Result
         || (!group && flag("udp-over-tcp"))
         || matches!(
             info.proxy_type,
-            ProxyType::Snell | ProxyType::Trojan | ProxyType::Vless | ProxyType::Vmess
+            ProxyType::Snell
+                | ProxyType::Trojan
+                | ProxyType::Vless
+                | ProxyType::Vmess
+                | ProxyType::AnyTls
         );
     let xudp = match info.proxy_type {
         ProxyType::Vless => {

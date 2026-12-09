@@ -68,6 +68,7 @@ use crate::adapter::{
     with_remote_ip,
 };
 
+mod anytls;
 mod ech;
 mod mekya;
 mod rematch;
@@ -298,6 +299,16 @@ async fn dial_server_with_alpn(
         ctx.capture_brutal_socket(&tcp);
         Box::new(tcp)
     };
+    wrap_server_tls(tcp, server, tls, require_h2_alpn, ctx).await
+}
+
+async fn wrap_server_tls(
+    tcp: BoxedStream,
+    server: &str,
+    tls: Option<StreamTls<'_>>,
+    require_h2_alpn: bool,
+    ctx: &DialContext,
+) -> io::Result<ServerTransport> {
     let peer = tcp.as_ref().remote_ip();
 
     let (stream, tls_h2): (BoxedStream, _) = if let Some(tls) = tls {
@@ -3132,6 +3143,9 @@ fn parse_base_proxy(
     let udp = get_bool(map, "udp", false);
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
+        "anytls" => Arc::new(anytls::AnyTlsAdapter::from_config(
+            name, server, port, map, home,
+        )?),
         "snell" => Arc::new(snell::SnellAdapter::from_config(
             name, server, port, &decoder, home,
         )?),
