@@ -32,6 +32,7 @@ pub struct NamedProxyConfig {
 pub struct NamedShadowsocks {
     pub method: String,
     pub cipher: Option<SsCipherKind>,
+    pub embedded_aead: Option<SsCipherKind>,
     pub password: Vec<u8>,
     pub users: Vec<(String, String)>,
 }
@@ -42,6 +43,7 @@ impl std::fmt::Debug for NamedShadowsocks {
             .debug_struct("NamedShadowsocks")
             .field("method", &self.method)
             .field("cipher", &self.cipher)
+            .field("embedded_aead", &self.embedded_aead)
             .finish_non_exhaustive()
     }
 }
@@ -68,6 +70,11 @@ impl NamedShadowsocks {
             _ => None,
         };
         Self {
+            embedded_aead: if cipher.is_none() {
+                SsCipherKind::parse_embedded_aead(&method)
+            } else {
+                None
+            },
             method,
             cipher,
             password,
@@ -77,6 +84,7 @@ impl NamedShadowsocks {
 
     pub(super) fn is_supported(&self) -> bool {
         self.cipher.is_some()
+            || self.embedded_aead.is_some()
             || self.method == "none"
             || self.method.eq_ignore_ascii_case("dummy")
             || LegacyCipher::supports(&self.method)

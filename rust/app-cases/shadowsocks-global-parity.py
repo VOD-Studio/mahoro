@@ -87,6 +87,7 @@ rules: ["MATCH,DIRECT"]
         ("startup", first, "aes-128-gcm", START_PASSWORD, LOOPBACK),
         ("startup-v6", second, "aes-128-gcm", START_PASSWORD, "::1"),
         ("legacy", legacy, "aes-128-cfb", "legacy", LOOPBACK),
+        ("embedded", legacy, "aes-128-gcm", "alias", LOOPBACK),
         ("current", current, "2022-blake3-aes-128-gcm", SS2022_KEY, LOOPBACK),
         ("dummy", dummy, "none", "placeholder", LOOPBACK),
         ("named-a", named_a, "aes-128-gcm", "named", LOOPBACK),
@@ -177,6 +178,11 @@ rules: ["MATCH,Choose"]
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unused:
                     unused.bind((LOOPBACK, blocked))
             traffic("named-b", named_b, "Named")
+
+            alias = profile("AEAD_AES_128_GCM", "alias", f"{LOOPBACK}:{legacy}")
+            assert request(ctl, "PATCH", "/configs", {"ss-config": alias})[0] == 204
+            active("AEAD_AES_128_GCM", "alias", f"{LOOPBACK}:{legacy}")
+            traffic("embedded", legacy)
 
             encoded = quote_from_bytes(BINARY_PASSWORD, safe="")
             binary_config = f"ss://aes-128-ctr:{encoded}@{LOOPBACK}:{legacy}"

@@ -56,23 +56,14 @@ impl TrojanCipher {
         if method.eq_ignore_ascii_case("dummy") {
             return Ok(Self(Cipher::Plain));
         }
-        if method == method.trim() {
-            if let Ok(cipher) = SsCipherKind::parse(method)
-                && !cipher.is_ss2022()
-            {
-                // The embedded mihomo cipher registry uses 20 rounds for this alias.
-                let cipher = match cipher {
-                    SsCipherKind::Xchacha8IetfPoly1305 => SsCipherKind::Xchacha20IetfPoly1305,
-                    cipher => cipher,
-                };
-                let key = cipher
-                    .derive_master_key(password)
-                    .map_err(|error| error.to_string())?;
-                return Ok(Self(Cipher::Aead(cipher, key)));
-            }
-            if let Some(cipher) = LegacyCipher::parse(method, password) {
-                return Ok(Self(Cipher::Legacy(cipher)));
-            }
+        if let Some(cipher) = SsCipherKind::parse_embedded_aead(method) {
+            let key = cipher
+                .derive_master_key(password)
+                .map_err(|error| error.to_string())?;
+            return Ok(Self(Cipher::Aead(cipher, key)));
+        }
+        if let Some(cipher) = LegacyCipher::parse(method, password) {
+            return Ok(Self(Cipher::Legacy(cipher)));
         }
         Err("cipher not supported".to_owned())
     }
@@ -81,7 +72,7 @@ impl TrojanCipher {
         TrojanStream(match &self.0 {
             Cipher::Plain => Stream::Plain(io),
             Cipher::Aead(cipher, key) => {
-                Stream::Aead(Box::new(SsStream::new(io, *cipher, key.clone())))
+                Stream::Aead(Box::new(SsStream::embedded(io, *cipher, key.clone())))
             }
             Cipher::Legacy(cipher) => Stream::Legacy(Box::new(cipher.wrap(io))),
         })

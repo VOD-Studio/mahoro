@@ -4,7 +4,7 @@
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
 - **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-010）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **20/20**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，传统流加密双向实机各 **10/10**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **100/100**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
+- 整单元进度 **52 / 187**。VMess UDP 实机 **7/7**，Trojan UDP 和 VLESS UDP 实机各 **5/5**，Shadowsocks 2022 TCP 入站和出站实机各 **11/11**，2022 UDP 入站实机 **10/10**，Shadowsocks UDP 出站实机 **20/20**（含 UDP-over-TCP），传统 AEAD 和 `none` 命名入站实机 **11/11**，内嵌 AEAD 别名实机 **20/20**，传统流加密双向实机各 **10/10**，Shadowsocks `v2ray-plugin` 实机 **9/9**，出站 ECH 实机 **11/11**。代理 provider 实机 **70/70**，`override-expr` 参考差分 **112/112** 和实机对照 **9/9**，常用 URI/Base64 订阅 **26/26**，TCP `dialer-proxy` **11/11**。规则 provider 回归 **33/33**，工作区 **101/101**，控制面 **78/78**。Front Door 历史回放 **20/20**，Go 回退率 **0.0% (0/20)**。见 [HANDOFF.md](HANDOFF.md)。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
 - **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
 
@@ -119,7 +119,7 @@
 | 3 | `common/net/` | 769 | 0 | 18 (4) | cgo-eligible | open |
 | 3 | `component/resolver/` | 551 | 5 | 42 (4) | cgo-eligible | done (async DnsResolver, TTL cache, ordered nameserver policy and implicit system resolver) |
 | 4 | `component/dialer/` | 1009 | 0 | 26 (1) | cgo-eligible | done (async TCP/UDP, tcp-concurrent race, Linux MPTCP and outbound Fast Open) |
-| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | in_progress (AES-128/256-GCM and ChaCha20-IETF-Poly1305 interoperable, others pending) |
+| 4 | `transport/shadowsocks/shadowaead/` | 431 | 4 | 12 (0) | native-rust + app-replay | in_progress (All ten embedded methods verified on TCP and UDP, including the XChaCha8 alias, and the shared Trojan-SS reader verified. Snell zero-length write path pending.) |
 | 4 | `transport/shadowsocks/shadowstream/` | 351 | 26 | 13 (0) | native-rust + app-replay | in_progress (All ten stream methods verified for Shadowsocks TCP and UDP in both directions. Trojan-SS shares the stream adapter. SSR write IV access pending.) |
 | 4 | `transport/trojan/` | 195 | 48 | 5 (1) | cgo-eligible | done (SHA-224 hex header + TCP/UDP packet codec in mahoro-transport::trojan) |
 | 4 | `transport/vless/vision/` | 554 | 11 | 2 (0) | native-rust + app-replay | open |
@@ -206,7 +206,7 @@
 | 10 | `listener/sing_tun/` | 1044 | 0 | 2 (1) | cgo-eligible | open |
 | 10 | `listener/tuic/` | 206 | 40 | 1 (0) | native-rust + app-replay | open |
 | 11 | `listener/anytls/` | 234 | 34 | 1 (0) | native-rust + app-replay | open |
-| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | in_progress (Named and global legacy stream and DUMMY listeners verified, including source-based UDP routing and reply updates across listener ports. Global `ss-config` startup, byte-valued credentials, control schema, PATCH and forced reload verified. Embedded AEAD aliases and transport wrappers pending.) |
+| 11 | `listener/shadowsocks/` | 295 | 43 | 4 (1) | cgo-eligible | in_progress (Named and global legacy stream, embedded AEAD and DUMMY listeners verified. Source-based UDP routing and reply updates across listener ports verified. Global `ss-config` lifecycle and status verified. Transport wrappers pending.) |
 | 11 | `listener/sing_vless/` | 571 | 0 | 2 (0) | native-rust + app-replay | open |
 | 11 | `listener/sing_vmess/` | 334 | 24 | 3 (1) | cgo-eligible | open |
 | 11 | `listener/snell/` | 402 | 33 | 1 (0) | native-rust + app-replay | open |

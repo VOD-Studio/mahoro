@@ -25,8 +25,14 @@ use crate::tunnel::TunnelRoute;
 pub(crate) enum UdpReplyFormat {
     Raw,
     Socks5,
-    ShadowsocksAead(SsCipherKind, Arc<[u8]>),
-    ShadowsocksPlain { pin_reply: bool },
+    ShadowsocksAead {
+        cipher: SsCipherKind,
+        key: Arc<[u8]>,
+        pin_reply: bool,
+    },
+    ShadowsocksPlain {
+        pin_reply: bool,
+    },
     ShadowsocksStream(Arc<LegacyCipher>),
     Shadowsocks2022(Arc<Ss2022UdpReply>),
 }
@@ -274,8 +280,10 @@ impl UdpSessions {
             let pinned_reply = matches!(
                 &packet.reply,
                 Reply::Listener {
-                    format: UdpReplyFormat::ShadowsocksAead(..)
-                        | UdpReplyFormat::ShadowsocksPlain { pin_reply: true },
+                    format: UdpReplyFormat::ShadowsocksAead {
+                        pin_reply: true,
+                        ..
+                    } | UdpReplyFormat::ShadowsocksPlain { pin_reply: true },
                     ..
                 }
             )
@@ -328,7 +336,7 @@ impl WriteBack {
                     UdpReplyFormat::Socks5 => {
                         socks5::encode_udp_packet(&SocksAddr::from_socket_addr(origin), &payload)?
                     }
-                    UdpReplyFormat::ShadowsocksAead(cipher, key) => encrypt_udp_packet(
+                    UdpReplyFormat::ShadowsocksAead { cipher, key, .. } => encrypt_udp_packet(
                         cipher,
                         &key,
                         &SocksAddr::from_socket_addr(origin),

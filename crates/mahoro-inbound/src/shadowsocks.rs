@@ -36,6 +36,10 @@ enum Protocol {
         cipher: SsCipherKind,
         keys: Vec<Arc<[u8]>>,
     },
+    EmbeddedAead {
+        cipher: SsCipherKind,
+        key: Arc<[u8]>,
+    },
     Aead2022 {
         tcp: Ss2022TcpServer,
         udp: Box<Ss2022UdpServer>,
@@ -78,6 +82,15 @@ impl ShadowsocksService {
                 }
             }
             Protocol::Aead { cipher, keys }
+        } else if let Some(cipher) = options.embedded_aead {
+            if !options.users.is_empty() {
+                return Err(format!(
+                    "shadowsocks: users is not supported for method: {}",
+                    options.method
+                ));
+            }
+            let key = Arc::from(evp_bytes_to_key_md5(&options.password, cipher.key_len()));
+            Protocol::EmbeddedAead { cipher, key }
         } else if let Some(cipher) = LegacyCipher::parse(&options.method, &options.password) {
             if !options.users.is_empty() {
                 return Err(format!(
@@ -107,7 +120,9 @@ impl ShadowsocksService {
     pub fn uses_shared_udp_sessions(&self) -> bool {
         matches!(
             self.protocol,
-            Protocol::Stream(_) | Protocol::Plain { embedded: true }
+            Protocol::Stream(_)
+                | Protocol::EmbeddedAead { .. }
+                | Protocol::Plain { embedded: true }
         )
     }
 
@@ -126,6 +141,11 @@ impl ShadowsocksService {
                 let (io, target, key) = SsStream::accept_aead(stream, *cipher, keys).await?;
                 encrypted = io;
                 (&mut encrypted, target, self.users[key].clone())
+            }
+            Protocol::EmbeddedAead { cipher, key } => {
+                let (io, target) = SsStream::accept_embedded(stream, *cipher, key).await?;
+                encrypted = io;
+                (&mut encrypted, target, String::new())
             }
             Protocol::Aead2022 { tcp, .. } => {
                 let (io, target, user) = tcp.accept(stream).await?;
@@ -179,7 +199,24 @@ impl ShadowsocksService {
                             target,
                             Cow::Owned(payload),
                             self.users[index].clone(),
-                            UdpReplyFormat::ShadowsocksAead(*cipher, keys[index].clone()),
+                            UdpReplyFormat::ShadowsocksAead {
+                                cipher: *cipher,
+                                key: keys[index].clone(),
+                                pin_reply: true,
+                            },
+                        )
+                    }
+                    Protocol::EmbeddedAead { cipher, key } => {
+                        let (target, payload) = decrypt_udp_packet(*cipher, key, packet).ok()?;
+                        (
+                            target,
+                            Cow::Owned(payload),
+                            String::new(),
+                            UdpReplyFormat::ShadowsocksAead {
+                                cipher: *cipher,
+                                key: key.clone(),
+                                pin_reply: false,
+                            },
                         )
                     }
                     Protocol::Plain { embedded } => {

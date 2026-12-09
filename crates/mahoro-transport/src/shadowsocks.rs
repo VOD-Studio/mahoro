@@ -86,6 +86,20 @@ impl SsCipherKind {
         }
     }
 
+    /// Selects a classic AEAD cipher from mihomo's embedded registry.
+    #[must_use]
+    pub fn parse_embedded_aead(name: &str) -> Option<Self> {
+        if name != name.trim() {
+            return None;
+        }
+        match Self::parse(name).ok()? {
+            // The embedded implementation maps this alias to XChaCha20.
+            Self::Xchacha8IetfPoly1305 => Some(Self::Xchacha20IetfPoly1305),
+            kind if !kind.is_ss2022() => Some(kind),
+            _ => None,
+        }
+    }
+
     /// Key and salt length in bytes.
     #[must_use]
     pub const fn key_len(self) -> usize {
@@ -405,9 +419,11 @@ pub struct SsStream<IO> {
     io: IO,
     kind: SsCipherKind,
     master_key: Vec<u8>,
+    embedded: bool,
     read_state: ReadState,
     read_raw: Vec<u8>,
     read_plain: VecDeque<u8>,
+    read_error: Option<io::Error>,
     eof: bool,
     write_aead: Option<AeadInstance>,
     response_request_salt: Option<Vec<u8>>,
@@ -422,15 +438,24 @@ impl<IO> SsStream<IO> {
             io,
             kind,
             master_key,
+            embedded: false,
             read_state: ReadState::Salt,
             read_raw: Vec::with_capacity(4096),
             read_plain: VecDeque::new(),
+            read_error: None,
             eof: false,
             write_aead: None,
             response_request_salt: None,
             write_nonce: [0u8; MAX_NONCE_SIZE],
             write_buf: Vec::new(),
             write_pos: 0,
+        }
+    }
+
+    pub(crate) fn embedded(io: IO, kind: SsCipherKind, master_key: Vec<u8>) -> Self {
+        Self {
+            embedded: true,
+            ..Self::new(io, kind, master_key)
         }
     }
 
@@ -501,6 +526,9 @@ impl<IO> SsStream<IO> {
                     } else {
                         size & MAX_CHUNK_SIZE
                     };
+                    if self.embedded && payload_len == 0 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "zero chunk"));
+                    }
                     let next_nonce = *nonce;
                     // Transition state by swapping placeholder
                     let prev = std::mem::replace(&mut self.read_state, ReadState::Salt);
@@ -542,6 +570,23 @@ impl<IO> SsStream<IO> {
 }
 
 impl<IO: AsyncRead + Unpin> SsStream<IO> {
+    /// Accepts a classic request using the embedded Shadowsocks record reader.
+    pub async fn accept_embedded(
+        io: IO,
+        kind: SsCipherKind,
+        key: &[u8],
+    ) -> io::Result<(Self, SocksAddr)> {
+        if kind.is_ss2022() || key.len() != kind.key_len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid embedded Shadowsocks stream cipher or key",
+            ));
+        }
+        let mut stream = Self::embedded(io, kind, key.to_vec());
+        let target = SocksAddr::read_async(&mut stream).await?;
+        Ok((stream, target))
+    }
+
     /// Accepts a legacy AEAD request and returns the target and matching master key's index.
     pub async fn accept_aead(
         mut io: IO,
@@ -681,6 +726,10 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
             if this.eof {
                 return Poll::Ready(Ok(()));
             }
+            if let Some(error) = this.read_error.take() {
+                this.eof = true;
+                return Poll::Ready(Err(error));
+            }
             let mut tmp = [0u8; 4096];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
@@ -701,8 +750,8 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                         return Poll::Ready(Ok(()));
                     }
                     this.read_raw.extend_from_slice(filled);
-                    if let Err(e) = this.process_read_buffer() {
-                        return Poll::Ready(Err(e));
+                    if let Err(error) = this.process_read_buffer() {
+                        this.read_error = Some(error);
                     }
                 }
             }
@@ -1130,6 +1179,37 @@ mod tests {
             assert_eq!(back, msg);
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_aead_masks_length_and_delivers_buffered_data_before_zero_chunk() {
+        let kind = SsCipherKind::parse_embedded_aead("AEAD_AES_128_GCM").unwrap();
+        let key = kind.derive_master_key("fixture").unwrap();
+        let salt = vec![0x51; kind.key_len()];
+        let aead = AeadInstance::new(kind, &kind.derive_subkey(&key, &salt));
+        let target = SocksAddr::parse_host_port("127.0.0.1", 8080);
+        let mut plain = target.to_bytes().unwrap();
+        plain.extend_from_slice(b"payload");
+        let mut nonce = [0; MAX_NONCE_SIZE];
+        let mut wire = salt;
+        let length = 0x8000 | plain.len() as u16;
+        wire.extend(aead.seal(&nonce, &length.to_be_bytes()));
+        increment_nonce_le(&mut nonce);
+        wire.extend(aead.seal(&nonce, &plain));
+        increment_nonce_le(&mut nonce);
+        wire.extend(aead.seal(&nonce, &0_u16.to_be_bytes()));
+
+        let (mut stream, accepted) = SsStream::accept_embedded(wire.as_slice(), kind, &key)
+            .await
+            .unwrap();
+        assert_eq!(accepted, target);
+        let mut data = [0; 7];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"payload");
+        assert_eq!(
+            stream.read_u8().await.unwrap_err().to_string(),
+            "zero chunk"
+        );
     }
 
     #[tokio::test]

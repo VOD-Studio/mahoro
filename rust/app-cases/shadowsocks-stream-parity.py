@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare legacy Shadowsocks stream ciphers in both directions against mihomo."""
+"""Compare legacy stream ciphers and embedded AEAD aliases against mihomo."""
 
 import argparse
 from contextlib import ExitStack
@@ -30,23 +30,34 @@ METHODS = (
     "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
     "rc4-md5", "chacha20", "chacha20-ietf", "xchacha20",
 )
+AEAD_METHODS = (
+    ("aes-128-gcm", "AEAD_AES_128_GCM", "aes-128-gcm"),
+    ("aes-192-gcm", "AEAD_AES_192_GCM", "aes-192-gcm"),
+    ("aes-256-gcm", "AEAD_AES_256_GCM", "aes-256-gcm"),
+    ("aes-128-ccm", "AEAD_AES_128_CCM", "aes-128-ccm"),
+    ("aes-192-ccm", "AEAD_AES_192_CCM", "aes-192-ccm"),
+    ("aes-256-ccm", "AEAD_AES_256_CCM", "aes-256-ccm"),
+    ("chacha8-ietf-poly1305", "AEAD_CHACHA8_POLY1305", "chacha8-ietf-poly1305"),
+    ("chacha20-ietf-poly1305", "AEAD_CHACHA20_POLY1305", "chacha20-ietf-poly1305"),
+    ("xchacha8-ietf-poly1305", "AEAD_XCHACHA8_POLY1305", "xchacha20-ietf-poly1305"),
+    ("xchacha20-ietf-poly1305", "AEAD_XCHACHA20_POLY1305", "xchacha20-ietf-poly1305"),
+)
 
 
-def verify(relay_binary, client_binary, endpoint, destinations):
-    ctl, mixed, client_ctl, client_mixed, other, bad, *ports = free_ports(6 + len(METHODS))
+def verify(relay_binary, client_binary, endpoint, destinations, methods):
+    ctl, mixed, client_ctl, client_mixed, other, bad, *ports = free_ports(6 + len(methods))
     base = {"type": "shadowsocks", "listen": LOOPBACK, "proxy": "Relay"}
     listeners = []
     proxies = []
-    for index, (method, port) in enumerate(zip(METHODS, ports, strict=True)):
+    for index, ((listener_cipher, method), port) in enumerate(zip(methods, ports, strict=True)):
         name = f"ss-{index}"
-        listener_cipher = method.upper() if index % 2 == 0 else method
         listen_port = f"{port}/{other}" if index == 0 else port
         password = f"stream-{index}"
         listeners.append(base | {"name": name, "port": listen_port, "cipher": listener_cipher,
                                  "password": password})
         proxies.append({"name": name, "type": "ss", "server": LOOPBACK, "port": port,
                         "cipher": method, "password": password, "udp": True})
-    listeners.append(base | {"name": "UnsupportedUsers", "port": bad, "cipher": METHODS[0],
+    listeners.append(base | {"name": "UnsupportedUsers", "port": bad, "cipher": methods[0][0],
                              "users": {"account": "password"}})
     proxies.append(proxies[0] | {"name": "reloaded", "password": "changed"})
 
@@ -79,7 +90,7 @@ rules: ["MATCH,Choose"]
         classic["tunnel"]["closed"](bad)
 
         first, second, ipv6 = destinations
-        for index, (method, port) in enumerate(zip(METHODS, ports, strict=True)):
+        for index, ((listener_cipher, method), port) in enumerate(zip(methods, ports, strict=True)):
             name = f"ss-{index}"
             select(client_ctl, name)
             with proxy_client(client_mixed, endpoint, "socks5") as client, ExitStack() as streams:
@@ -98,7 +109,8 @@ rules: ["MATCH,Choose"]
                 assert (entry["upload"], entry["download"]) == (10, 16), entry
                 client.shutdown(socket.SHUT_WR)
                 assert not client.recv(1)
-            print(f"{relay_binary} via {client_binary}: {method} TCP and UDP passed", flush=True)
+            print(f"{relay_binary} via {client_binary}: {listener_cipher} / {method} TCP and UDP passed",
+                  flush=True)
 
         select(client_ctl, "wire")
         with ExitStack() as udp:
@@ -136,20 +148,27 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--embedded-aead", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
+    if args.embedded_aead:
+        methods = [(alias, outbound) for method, registry, outbound in AEAD_METHODS
+                   for alias in (method.upper(), registry)]
+    else:
+        methods = [(method.upper() if index % 2 == 0 else method, method)
+                   for index, method in enumerate(METHODS)]
     with ExitStack() as stack:
         endpoint = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
         udp = [stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
                for _ in range(2)]
         ipv6 = stack.enter_context(serving(socks["EchoV6"](("::1", 0), socks["Echo"])))
         destinations = [*(target(LOOPBACK, port) for port in udp), target("::1", ipv6)]
-        verify(original, original, endpoint, destinations)
+        verify(original, original, endpoint, destinations, methods)
         for candidate in (args.build, args.front_door):
             if candidate:
                 candidate = str(Path(candidate).resolve())
-                verify(candidate, original, endpoint, destinations)
-                verify(original, candidate, endpoint, destinations)
+                verify(candidate, original, endpoint, destinations, methods)
+                verify(original, candidate, endpoint, destinations, methods)
 
 
 if __name__ == "__main__":
