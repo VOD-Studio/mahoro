@@ -12,7 +12,6 @@ pub struct NamedShadowQuic {
     pub server: ServerOptions,
     pub upstream: String,
     pub proxy: String,
-    pub unsupported_options: bool,
 }
 
 impl NamedShadowQuic {
@@ -47,16 +46,18 @@ impl NamedShadowQuic {
         }
         let versions = parse_versions(&strings(fields, "quic-versions")?)?;
         let congestion = text("congestion-controller")?;
-        let bandwidth = ServerBandwidth::from_config(
-            &text("up")?,
-            &text("down")?,
-            decode_flag(fields, "ignore-client-bandwidth", false)?,
-        );
-        let unsupported_options = !bandwidth.supported();
         let cwnd = fields
             .get_i64_opt("cwnd")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
+        let profile = text("bbr-profile")?;
+        let bandwidth = ServerBandwidth::from_config(
+            &text("up")?,
+            &text("down")?,
+            decode_flag(fields, "ignore-client-bandwidth", false)?,
+            cwnd,
+            &profile,
+        );
         let upstream_sni = if sni.is_empty() {
             let host = split_tunnel_address(&upstream).map_or(upstream.as_str(), |(host, _)| host);
             if host.contains(':') || host.parse::<IpAddr>().is_ok() {
@@ -78,14 +79,13 @@ impl NamedShadowQuic {
                 max_datagram_size: unsigned("max-datagram-frame-size", 1400)?,
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
                 new_reno: congestion == "new_reno",
-                bbr: BbrOptions::from_config(&congestion, cwnd, &text("bbr-profile")?),
+                bbr: BbrOptions::from_config(&congestion, cwnd, &profile),
                 bandwidth,
                 upstream_sni,
                 rate_limit,
             },
             upstream,
             proxy,
-            unsupported_options,
         })
     }
 }

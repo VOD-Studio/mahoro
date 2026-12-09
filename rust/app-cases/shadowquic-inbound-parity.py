@@ -88,11 +88,16 @@ def verify_brutal(probe, binary, version, target):
         ("fixed", {"ignore-client-bandwidth": True, "down": "8 Mbps"}, 1_000_000, 0),
         ("capped", {"ignore-client-bandwidth": True, "down": "8 Mbps", "up": "512 KBps"},
          1_000_000, 512_000),
+        ("up only", {"up": "128 KBps"}, 0, 128_000),
+        ("down only", {"down": "8 Mbps"}, 1_000_000, 0),
+        ("up and down", {"up": "512 KBps", "down": "8 Mbps"}, 1_000_000, 512_000),
+        ("automatic", {"ignore-client-bandwidth": True}, 0, 0),
+        ("automatic with up", {"ignore-client-bandwidth": True, "up": "512 KBps"}, 0, 512_000),
     ):
         ctl, mixed, port = free_ports(3)
         listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": port,
                     "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
-                    "disable-mtu-discovery": True,
+                    "disable-mtu-discovery": True, "cwnd": 8, "bbr-profile": "conservative",
                     "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}, **options}
         config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
                   "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
@@ -101,7 +106,8 @@ def verify_brutal(probe, binary, version, target):
             with daemon(binary, json.dumps(config), ctl, mixed,
                         env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
                 subprocess.run([probe, "brutal-inbound", version, f"{LOOPBACK}:{port}",
-                                str(target), str(rx), str(tx)], check=True, timeout=6)
+                                str(target), str(rx), str(tx),
+                                str(options.get("ignore-client-bandwidth", False)).lower()], check=True, timeout=6)
                 assert not log.exists() or not log.read_bytes(), log
         print(f"{binary}: {version} {name} Brutal negotiation passed", flush=True)
 
@@ -498,7 +504,7 @@ def main():
     test_mode.add_argument("--negotiate", action="store_true", help="compare the configured version order and retry")
     test_mode.add_argument("--early-data", action="store_true", help="test 0-RTT and ticket rejection")
     test_mode.add_argument("--early-outbound", action="store_true", help="verify outbound early streams")
-    test_mode.add_argument("--brutal", action="store_true", help="verify fixed-rate negotiation on named listeners")
+    test_mode.add_argument("--brutal", action="store_true", help="verify fixed and automatic negotiation on named listeners")
     test_mode.add_argument("--key-updates", action="store_true", help="verify long streams across QUIC key changes")
     test_mode.add_argument("--fragmented-initials", action="store_true", help="verify ClientHello across several datagrams")
     test_mode.add_argument("--path-migration", action="store_true", help="verify two UDP path changes on a live stream")

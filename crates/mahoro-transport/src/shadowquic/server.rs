@@ -77,6 +77,7 @@ impl Server {
         let mut transport = TransportConfig::default();
         let max_streams = u32::MAX.into();
         transport
+            .initial_mtu(1280)
             .max_idle_timeout(Some(
                 options.max_idle_time.try_into().map_err(io::Error::other)?,
             ))
@@ -94,9 +95,6 @@ impl Server {
         }
         if options.new_reno {
             transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
-        }
-        if options.bbr.is_some() {
-            transport.initial_mtu(1280);
         }
         let mut server = ServerConfig::with_crypto(Arc::new(crypto));
         server.transport_config(Arc::new(transport));

@@ -181,6 +181,7 @@ async fn brutal_inbound(
     port: u16,
     server_receive: u64,
     server_send: u64,
+    ignore_client_bandwidth: bool,
 ) -> Result<()> {
     const OPCODE: u64 = 0x6d69_686f_6d6f_0001;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(PASSWORD))?));
@@ -200,7 +201,7 @@ async fn brutal_inbound(
         vec![1, 0, 0, 65],
         vec![1, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1],
     ];
-    if server_receive != 0 {
+    if ignore_client_bandwidth && server_receive != 0 {
         malformed.push(vec![1, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
     for request in malformed {
@@ -215,21 +216,35 @@ async fn brutal_inbound(
 
     const PAYLOAD_LEN: usize = 96 * 1024;
     let payload = vec![0x73; PAYLOAD_LEN];
+    let request = |rate: u64, length: u8| {
+        let mut request = vec![1, 0x95, 0, length];
+        request.extend_from_slice(&rate.to_be_bytes());
+        request.resize(4 + usize::from(length), 0xcc);
+        request
+    };
+    let response = |automatic: bool| {
+        let mut response = vec![1, u8::from(automatic), 0, 8];
+        response.extend_from_slice(&server_receive.to_be_bytes());
+        response
+    };
+    if ignore_client_bandwidth && server_receive == 0 {
+        for client_receive in [0, 250_000, 2_000_000] {
+            let reply = extension(&connection, OPCODE, &request(client_receive, 64)).await?;
+            assert_eq!(reply, response(true));
+            timed_echo(&connection, port, &payload).await?;
+        }
+        return Ok(());
+    }
     let mut slow = Duration::ZERO;
-    let mut response = vec![1, 0, 0, 8];
-    response.extend_from_slice(&server_receive.to_be_bytes());
     for (receive, length) in [(250_000u64, 64), (2_000_000, 8)] {
         // Unrecognized flags and trailing payload bytes are reserved for future extensions.
-        let mut request = vec![1, 0x95, 0, length];
-        request.extend_from_slice(&receive.to_be_bytes());
-        request.resize(4 + usize::from(length), 0xcc);
         let reply = tokio::time::timeout(
             Duration::from_secs(1),
-            extension(&connection, OPCODE, &request),
+            extension(&connection, OPCODE, &request(receive, length)),
         )
         .await
         .map_err(|_| format!("no Brutal negotiation response for {receive} bytes/s"))??;
-        assert_eq!(reply, response);
+        assert_eq!(reply, response(false));
         let before = tokio::time::timeout(Duration::from_secs(1), connection_stats(&connection))
             .await
             .map_err(|_| "no stats after Brutal negotiation")??;
@@ -260,6 +275,21 @@ async fn brutal_inbound(
         );
     }
 
+    if !ignore_client_bandwidth {
+        assert_eq!(
+            extension(&connection, OPCODE, &request(250_000, 8)).await?,
+            response(false)
+        );
+        assert_eq!(
+            extension(&connection, OPCODE, &request(0, 8)).await?,
+            response(true)
+        );
+        let automatic = timed_echo(&connection, port, &payload).await?;
+        assert!(
+            automatic < slow / 2,
+            "automatic BBR took {automatic:?}, versus {slow:?} under Brutal"
+        );
+    }
     let new_connection = endpoint.connect_with(config, peer, SNI)?.await?;
     assert_eq!(new_connection.is_jls(), Some(true));
     let ordinary = timed_echo(&new_connection, port, &payload).await?;
@@ -703,6 +733,9 @@ async fn main() -> Result<()> {
                     args.next().ok_or("missing target port")?.parse()?,
                     args.next().ok_or("missing receive rate")?.parse()?,
                     args.next().ok_or("missing send rate")?.parse()?,
+                    args.next()
+                        .ok_or("missing ignore-client-bandwidth")?
+                        .parse()?,
                 )
                 .await
             }

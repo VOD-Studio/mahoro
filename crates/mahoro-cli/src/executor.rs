@@ -1462,14 +1462,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         return Err("requested inbound type is unavailable".to_owned());
     }
     if config.named_proxy.iter().any(|proxy| {
-        proxy
-            .shadowquic
-            .as_ref()
-            .is_some_and(|shadowquic| shadowquic.unsupported_options)
-    }) {
-        return Err("requested ShadowQUIC inbound transport is unavailable".to_owned());
-    }
-    if config.named_proxy.iter().any(|proxy| {
         matches!(
             proxy.protocol,
             NamedProxyProtocol::Trojan {

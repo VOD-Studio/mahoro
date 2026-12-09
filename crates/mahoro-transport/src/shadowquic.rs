@@ -47,12 +47,13 @@ impl BbrOptions {
     pub fn from_config(controller: &str, cwnd: i64, profile: &str) -> Option<Self> {
         match controller {
             "bbr_meta_v1" => Some(Self::MetaV1(cwnd)),
-            "bbr" | "bbr_meta_v2" => Some(Self::MetaV2(MetaBbrV2Config::new(
-                cwnd,
-                BbrProfile::from_name(profile),
-            ))),
+            "bbr" | "bbr_meta_v2" => Some(Self::automatic(cwnd, profile)),
             _ => None,
         }
+    }
+
+    pub(super) fn automatic(cwnd: i64, profile: &str) -> Self {
+        Self::MetaV2(MetaBbrV2Config::new(cwnd, BbrProfile::from_name(profile)))
     }
 
     pub fn select(self, control: &ControllerSwitch) {
