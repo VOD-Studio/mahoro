@@ -62,8 +62,13 @@ async fn client(
     target_port: u16,
     password: &str,
     check_stats: bool,
+    fragmented: bool,
 ) -> Result<()> {
-    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(jls_tls(password))?));
+    let mut tls = jls_tls(password);
+    if fragmented {
+        fragment_client_hello(&mut tls);
+    }
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.version(version);
     let endpoint = endpoint(version, None)?;
     let connection = endpoint.connect_with(config, peer, SNI)?.await?;
@@ -86,6 +91,12 @@ async fn client(
     // Keep the endpoint alive while it sends the ACK for the response FIN.
     let _ = tokio::time::timeout(Duration::from_millis(200), connection.closed()).await;
     Ok(())
+}
+
+fn fragment_client_hello(tls: &mut rustls::ClientConfig) {
+    // Fill three Initial datagrams while retaining an ALPN that the listener recognizes.
+    tls.alpn_protocols
+        .extend((0..22).map(|i| format!("other-{i:02}-{}", "x".repeat(126)).into_bytes()));
 }
 
 async fn echo(connection: &Connection, port: u16, early: bool) -> Result<Vec<u8>> {
@@ -592,6 +603,7 @@ async fn cover_client(
     peer: SocketAddr,
     certificate: &str,
     password: Option<String>,
+    fragmented: bool,
 ) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(std::fs::read(certificate)?.into())?;
@@ -599,6 +611,9 @@ async fn cover_client(
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    if fragmented {
+        fragment_client_hello(&mut tls);
+    }
     if let Some(password) = password {
         tls.jls_config = rustls::jls::JlsClientConfig::new(&password, USER);
     }
@@ -636,13 +651,14 @@ async fn main() -> Result<()> {
     }
     let run = async {
         match mode.as_str() {
-            "client" | "stats" => {
+            "client" | "stats" | "fragmented-client" => {
                 client(
                     version,
                     args.next().ok_or("missing peer")?.parse()?,
                     args.next().ok_or("missing target port")?.parse()?,
                     &args.next().ok_or("missing password")?,
                     mode == "stats",
+                    mode == "fragmented-client",
                 )
                 .await
             }
@@ -680,19 +696,17 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
-            "cover-client" => {
+            "cover-client" | "fragmented-cover-client" => {
                 cover_client(
                     version,
                     args.next().ok_or("missing peer")?.parse()?,
                     &args.next().ok_or("missing certificate path")?,
                     args.next(),
+                    mode == "fragmented-cover-client",
                 )
                 .await
             }
-            _ => Err(
-                "expected client, listener, cover-client, cover-listener, early-client, early-listener, stats, brutal-loopback, brutal-inbound, or key-update-client"
-                    .into(),
-            ),
+            _ => Err("expected a client, listener, or parity probe mode".into()),
         }
     };
     tokio::time::timeout(Duration::from_secs(4), run).await?

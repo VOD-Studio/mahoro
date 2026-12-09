@@ -43,7 +43,10 @@ impl EndpointEvent {
     ///
     /// Useful for determining when connection-related event loop state can be freed.
     pub fn is_drained(&self) -> bool {
-        self.0 == EndpointEventInner::Drained
+        matches!(
+            self.0,
+            EndpointEventInner::Drained | EndpointEventInner::JlsFallback,
+        )
     }
 }
 
@@ -51,6 +54,10 @@ impl EndpointEvent {
 pub(crate) enum EndpointEventInner {
     /// The connection has been drained
     Drained,
+    /// The connection authenticated and the captured JLS handshake can be discarded.
+    JlsAuthenticated,
+    /// The connection has been drained and its captured JLS handshake must be forwarded.
+    JlsFallback,
     /// The reset token and/or address eligible for generating resets has been updated
     ResetToken(SocketAddr, ResetToken),
     /// The connection needs connection identifiers

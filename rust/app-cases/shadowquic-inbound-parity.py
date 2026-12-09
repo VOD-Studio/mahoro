@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import select
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -138,6 +139,95 @@ def verify_key_updates(probe, binary, binaries, version, target):
                     assert not client_log.exists() or not client_log.read_bytes(), client_log
                 print(f"{client} -> {binary}: {version} 768 KiB echoed across key updates", flush=True)
             assert not server_log.exists() or not server_log.read_bytes(), server_log
+
+
+def verify_fragmented_initials(probe, binary, version, target):
+    cases = [(sequence, authentication)
+             for sequence in ((0, 1, 2), (1, 0, 1, 2))
+             for authentication in ("authenticated", "ordinary", "wrong password")]
+    cases.append(((0, *(1,) * 131, 2), "ordinary"))
+    for sequence, authentication in cases:
+        with tempfile.TemporaryDirectory(prefix="shadowquic-initials-") as directory, ExitStack() as stack:
+            certificate = str(Path(directory, "cover.der"))
+            cover_port = stack.enter_context(cover_listener(probe, version, certificate))
+            cover = (LOOPBACK, cover_port)
+            upstream = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            upstream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            upstream.bind((LOOPBACK, 0))
+            relay = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            relay.bind((LOOPBACK, 0))
+            ctl, mixed, port = free_ports(3)
+            peer = (LOOPBACK, port)
+            listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": port,
+                        "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                        "jls-upstream": {"addr": f"{LOOPBACK}:{upstream.getsockname()[1]}", "sni": "localhost"}}
+            config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
+                      "rules": [f"IN-USER,{USER},DIRECT", f"DST-PORT,{upstream.getsockname()[1]},DIRECT",
+                                "MATCH,REJECT"]}
+            log = Path(directory, "fallback.log")
+            stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                       env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+            via = f"{LOOPBACK}:{relay.getsockname()[1]}"
+            if authentication == "authenticated":
+                command = [probe, "fragmented-client", version, via, str(target), PASSWORD]
+            else:
+                command = [probe, "fragmented-cover-client", version, via, certificate]
+                if authentication == "wrong password":
+                    command.append("wrong-password")
+            with subprocess.Popen(command) as client:
+                try:
+                    check_fragmented_initials(relay, upstream, peer, cover, client, sequence,
+                                              forwards=authentication != "authenticated")
+                finally:
+                    if client.poll() is None:
+                        client.terminate()
+                        client.wait(timeout=2)
+            assert not log.exists() or not log.read_bytes(), log
+        case = {3: "ordered", 4: "reordered and duplicated"}.get(len(sequence), "replay queue saturation")
+        print(f"{binary}: {version} {case} Initials, {authentication} passed", flush=True)
+
+
+def check_fragmented_initials(relay, upstream, peer, cover, process, sequence, forwards):
+    relay.settimeout(2)
+    initial = [relay.recvfrom(65535) for _ in range(3)]
+    client = initial[0][1]
+    assert all(address == client and packet[0] & 0x80 and len(packet) >= 1200
+               for packet, address in initial), initial
+    wire = [initial[index][0] for index in sequence]
+    for packet in wire[:-1]:
+        relay.sendto(packet, peer)
+        if len(wire) > 4:
+            time.sleep(0.0005)
+    ready, _, _ = select.select([relay, upstream], [], [], 0.08)
+    assert not ready, "listener sent a packet or opened a fallback before the last ClientHello fragment"
+    relay.sendto(wire[-1], peer)
+
+    replay = []
+    upstream_peer = None
+    deadline = time.monotonic() + 5
+    while process.poll() is None and time.monotonic() < deadline:
+        ready, _, _ = select.select([relay, upstream], [], [], 0.05)
+        for incoming in ready:
+            data, address = incoming.recvfrom(65535)
+            if incoming == relay:
+                assert address in (client, peer), address
+                relay.sendto(data, peer if address == client else client)
+            elif address == cover:
+                assert upstream_peer is not None
+                upstream.sendto(data, upstream_peer)
+            else:
+                assert forwards, "authenticated ClientHello reached the cover upstream"
+                if len(replay) < len(wire):
+                    replay.append(data)
+                upstream_peer = address
+                upstream.sendto(data, cover)
+    assert process.poll() == 0, "fragmented ClientHello round trip failed"
+    if len(wire) > 4:
+        # The upstream's live UDP queue may shed part of the burst. Timing determines how much
+        # is admitted. Verify the original prefix and the completed handshake after saturation.
+        assert replay[:2] == wire[:2], "replay did not start with the original Initials"
+    else:
+        assert replay == (wire if forwards else []), "forwarding changed the original datagrams"
 
 
 def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavior, hop_binary=None):
@@ -350,6 +440,7 @@ def main():
     test_mode.add_argument("--early-outbound", action="store_true", help="verify outbound early streams")
     test_mode.add_argument("--brutal", action="store_true", help="verify fixed-rate negotiation on named listeners")
     test_mode.add_argument("--key-updates", action="store_true", help="verify long streams across QUIC key changes")
+    test_mode.add_argument("--fragmented-initials", action="store_true", help="verify ClientHello across several datagrams")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
@@ -361,7 +452,9 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), carrier["socks"]["Echo"])))
         for version in ("v1", "v2"):
             for binary in binaries:
-                if args.brutal:
+                if args.fragmented_initials:
+                    verify_fragmented_initials(probe, binary, version, tcp)
+                elif args.brutal:
                     verify_brutal(probe, binary, version, tcp)
                 elif args.key_updates:
                     verify_key_updates(probe, binary, binaries, version, tcp)

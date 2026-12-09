@@ -209,6 +209,8 @@ pub struct Connection {
     early_1rtt: Vec<EarlyPacket>,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
+    // A server using an application JLS upstream holds back output until authentication.
+    jls_authentication_pending: bool,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
     packet_number_filter: PacketNumberFilter,
 
@@ -276,6 +278,9 @@ impl Connection {
         let path_validated = side_args.path_validated();
         let connection_side = ConnectionSide::from(side_args);
         let side = connection_side.side();
+        let jls_authentication_pending = side.is_server()
+            && endpoint_config.jls_packet_forwarder.is_some()
+            && crypto.is_jls_enabled();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(init_cid, side)),
             ..PacketSpace::new(now)
@@ -337,6 +342,7 @@ impl Connection {
             authentication_failures: 0,
             early_1rtt: Vec::new(),
             error: None,
+            jls_authentication_pending,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
                 false => PacketNumberFilter::new(&mut rng),
@@ -474,6 +480,9 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        if self.jls_authentication_pending {
+            return None;
+        }
         self.apply_controller_switch(now);
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
@@ -2182,7 +2191,11 @@ impl Connection {
             false,
         );
 
-        self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+        let result = self.process_decrypted_packet(now, remote, Some(packet_number), packet.into());
+        if result.is_err() && self.finish_jls_authentication(&result) {
+            return Ok(());
+        }
+        result?;
         self.finish_packet(now, remote, Ok(()), false, false);
         if let Some(data) = remaining {
             self.handle_coalesced(now, remote, ecn, data);
@@ -2405,6 +2418,10 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // The endpoint still owns and will forward any queued datagrams for a rejected handshake.
+        if self.jls_fallback_reason().is_some() {
+            return;
+        }
         if partial_decode.long_version().is_some_and(|version| {
             version != self.version
                 && (version == crate::QUIC_VERSION_2 || self.version == crate::QUIC_VERSION_2)
@@ -2619,6 +2636,9 @@ impl Connection {
         was_closed: bool,
         was_drained: bool,
     ) {
+        if self.finish_jls_authentication(&result) {
+            return;
+        }
         // State transitions for error cases
         if let Err(ConnectionError::Reset) = result
             && matches!(self.state, State::Draining | State::Drained)
@@ -4023,12 +4043,51 @@ impl Connection {
         }
     }
 
+    pub(crate) fn jls_authentication_pending(&self) -> bool {
+        self.jls_authentication_pending
+    }
+
+    pub(crate) fn jls_fallback_reason(&self) -> Option<&ConnectionError> {
+        self.error
+            .as_ref()
+            .filter(|reason| matches!(reason, ConnectionError::JlsAuthFailed(_)))
+    }
+
+    // Returns true when the local connection is replaced by the fallback route.
+    fn finish_jls_authentication(&mut self, result: &Result<(), ConnectionError>) -> bool {
+        if !self.jls_authentication_pending {
+            return false;
+        }
+
+        match self.crypto.is_jls() {
+            Some(true) => {
+                self.jls_authentication_pending = false;
+                self.endpoint_events.push_back(EndpointEventInner::JlsAuthenticated);
+                return false;
+            }
+            None if !matches!(result, Err(ConnectionError::TransportError(_))) => return false,
+            _ => {}
+        }
+
+        self.jls_authentication_pending = false;
+        self.kill(ConnectionError::JlsAuthFailed(JlsAuthInner {
+            upstream_addr: None,
+            remote_addr: self.path.remote,
+        }));
+        true
+    }
+
     /// Terminate the connection instantly, without sending a close packet
     fn kill(&mut self, reason: ConnectionError) {
         self.close_common();
+        let event = if matches!(reason, ConnectionError::JlsAuthFailed(_)) {
+            EndpointEventInner::JlsFallback
+        } else {
+            EndpointEventInner::Drained
+        };
         self.error = Some(reason);
         self.state = State::Drained;
-        self.endpoint_events.push_back(EndpointEventInner::Drained);
+        self.endpoint_events.push_back(event);
     }
 
     /// Storage size required for the largest packet known to be supported by the current path

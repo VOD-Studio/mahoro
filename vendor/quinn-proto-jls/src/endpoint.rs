@@ -17,6 +17,9 @@ use slab::Slab;
 use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
+mod jls_capture;
+use jls_capture::{Capture, JlsCaptures};
+
 use crate::{
     Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
     Side, Transmit, TransportConfig, TransportError,
@@ -54,6 +57,7 @@ pub struct Endpoint {
     /// Buffered Initial and 0-RTT messages for pending incoming connections
     incoming_buffers: Slab<IncomingBuffer>,
     all_incoming_buffers_total_bytes: u64,
+    jls_captures: JlsCaptures,
 }
 
 impl Endpoint {
@@ -84,6 +88,7 @@ impl Endpoint {
             last_stateless_reset: None,
             incoming_buffers: Slab::new(),
             all_incoming_buffers_total_bytes: 0,
+            jls_captures: JlsCaptures::default(),
         }
     }
 
@@ -124,18 +129,27 @@ impl Endpoint {
                     }
                 }
             }
-            Drained => {
-                if let Some(conn) = self.connections.try_remove(ch.0) {
-                    self.index.remove(&conn);
-                } else {
-                    // This indicates a bug in downstream code, which could cause spurious
-                    // connection loss instead of this error if the CID was (re)allocated prior to
-                    // the illegal call.
-                    error!(id = ch.0, "unknown connection drained");
-                }
+            JlsAuthenticated => {
+                self.jls_captures.take(ch);
             }
+            Drained | JlsFallback => self.remove_connection(ch, event.0 == JlsFallback),
         }
         None
+    }
+
+    fn remove_connection(&mut self, ch: ConnectionHandle, forward: bool) {
+        let Some(conn) = self.connections.try_remove(ch.0) else {
+            // An unexpected duplicate notification could remove a reused connection handle.
+            error!(id = ch.0, "unknown connection drained");
+            return;
+        };
+        self.index.remove(&conn);
+        if let Some(capture) = self.jls_captures.take(ch)
+            && forward
+            && let Some(forwarder) = &self.config.jls_packet_forwarder
+        {
+            capture.forward(forwarder.as_ref());
+        }
     }
 
     /// Process an incoming UDP datagram
@@ -242,10 +256,19 @@ impl Endpoint {
 
                     None
                 }
-                RouteDatagramTo::Connection(ch) => Some(DatagramEvent::ConnectionEvent(
-                    ch,
-                    ConnectionEvent(ConnectionEventInner::Datagram(event)),
-                )),
+                RouteDatagramTo::Connection(ch) => {
+                    self.jls_captures.append(
+                        ch,
+                        addresses,
+                        ecn,
+                        event.first_decode.data(),
+                        event.remaining.as_deref().unwrap_or_default(),
+                    );
+                    Some(DatagramEvent::ConnectionEvent(
+                        ch,
+                        ConnectionEvent(ConnectionEventInner::Datagram(event)),
+                    ))
+                }
             }
         } else if self
             .config
@@ -731,6 +754,7 @@ impl Endpoint {
             crypto,
             incoming_idx,
             improper_drop_warner,
+            original_datagram,
             ..
         } = incoming;
         improper_drop_warner.dismiss();
@@ -758,36 +782,6 @@ impl Endpoint {
                 path_validated: remote_address_validated,
             },
         };
-        // For JLS forward
-        let (fwd_buf, trans_vec) = {
-            let mut trans_vec = std::vec![];
-            let mut fwd_buf = std::vec![];
-            fwd_buf.extend_from_slice(&incoming.original_datagram);
-            let trans = Transmit {
-                destination: incoming.addresses.remote, // This will be replaced later by jls upstream address
-                ecn: incoming.ecn,
-                size: fwd_buf.len(),
-                segment_size: None,
-                src_ip: None,
-            };
-            trans_vec.push(trans);
-            for event in &self.incoming_buffers[incoming.incoming_idx].datagrams {
-                let pos = fwd_buf.len();
-                fwd_buf.extend_from_slice(event.first_decode.data());
-                fwd_buf.extend_from_slice(event.remaining.as_ref().unwrap_or(&BytesMut::new()));
-                let trans = Transmit {
-                    destination: event.remote, // Will be replaced later by jls upstream address
-                    ecn: event.ecn,
-                    size: fwd_buf.len() - pos,
-                    segment_size: None,
-                    src_ip: None,
-                };
-                trans_vec.push(trans);
-            }
-            (fwd_buf, trans_vec)
-        };
-        // End of JLS forward preparation
-
         Ok(Accepting {
             incoming_idx,
             packet_number,
@@ -799,7 +793,7 @@ impl Endpoint {
             params,
             args,
             guard: AcceptDropGuard,
-            jls_buf: (fwd_buf, trans_vec),
+            original_datagram,
         })
     }
 
@@ -826,7 +820,8 @@ impl Endpoint {
             crypto,
             result,
             guard,
-            jls_buf,
+            original_datagram,
+            ecn,
         } = accepted;
         guard.dismiss();
 
@@ -869,39 +864,59 @@ impl Endpoint {
         );
         trace!(id = ch.0, icid = %init_cid, "new connection");
 
+        if conn.jls_authentication_pending() || conn.jls_fallback_reason().is_some() {
+            self.jls_captures.begin(ch, addresses);
+            self.jls_captures
+                .append(ch, addresses, ecn, &original_datagram, &[]);
+        }
+        let mut legacy_capture = (self.config.jls_packet_forwarder.is_none()
+            && conn.crypto_session().is_jls_enabled()
+            && conn.crypto_session().is_jls() != Some(true))
+            .then(|| {
+                let mut capture = Capture::new(addresses);
+                capture.append(addresses.remote, ecn, &original_datagram, &[]);
+                capture
+            });
+
         for event in incoming_buffer.datagrams {
+            let first = event.first_decode.data();
+            let rest = event.remaining.as_deref().unwrap_or_default();
+            self.jls_captures.append(
+                ch,
+                FourTuple { remote: event.remote, ..addresses },
+                event.ecn,
+                first,
+                rest,
+            );
+            if let Some(capture) = &mut legacy_capture {
+                capture.append(event.remote, event.ecn, first, rest);
+            }
             conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
         }
 
-                debug!("jls state:{:?}", conn.crypto_session().is_jls());
-                // JLS Check
-                // This requires the client hello must be fully received in the first packet
-                // Or the connection will be forwarded
-                if conn.crypto_session().is_jls_enabled() &&
-                conn.crypto_session().is_jls() == Some(false) {
-                    let (fwd_buf,trans_vec) = jls_buf;
-                    debug!("Accept JLS connection failed");
-                    let conn_meta = self.connections.remove(ch.0);
-                    self.index.remove(&conn_meta);
-
-                    let (upstream_addr, response) =
-                        if let Some(forwarder) = &self.config.jls_packet_forwarder {
-                            forwarder.start(addresses.remote, addresses.local_ip, &fwd_buf, &trans_vec);
-                            (None, Vec::new())
-                        } else {
-                            buf.extend_from_slice(&fwd_buf);
-                            (conn.crypto_session().jls_upstream_addr(), trans_vec)
-                        };
-
-                    return Err(Box::new(AcceptError {
-                        cause: ConnectionError::JlsAuthFailed(crate::connection::JlsAuthInner {
-                            upstream_addr,
-                            remote_addr: addresses.remote,
-                        }),
-                        response,
-                    }));
-                }
-                // JLS Check End
+        if let Some(cause) = conn.jls_fallback_reason() {
+            self.remove_connection(ch, true);
+            return Err(Box::new(AcceptError {
+                cause: cause.clone(),
+                response: Vec::new(),
+            }));
+        }
+        if !conn.jls_authentication_pending() {
+            self.jls_captures.take(ch);
+        }
+        if let Some(capture) = legacy_capture
+            && conn.crypto_session().is_jls() == Some(false)
+        {
+            self.remove_connection(ch, false);
+            buf.extend_from_slice(&capture.data);
+            return Err(Box::new(AcceptError {
+                cause: ConnectionError::JlsAuthFailed(crate::connection::JlsAuthInner {
+                    upstream_addr: conn.crypto_session().jls_upstream_addr(),
+                    remote_addr: addresses.remote,
+                }),
+                response: capture.datagrams,
+            }));
+        }
 
         Ok((ch, conn))
     }
@@ -1599,8 +1614,7 @@ pub struct Accepting {
     params: TransportParameters,
     args: ConnectionArgs,
     guard: AcceptDropGuard,
-    // JLS
-    jls_buf: (Vec<u8>, Vec<Transmit>),
+    original_datagram: BytesMut,
 }
 
 impl Accepting {
@@ -1621,7 +1635,7 @@ impl Accepting {
             params,
             args,
             guard,
-            jls_buf,
+            original_datagram,
         } = self;
         // Copy out what `finish_accept` needs before `args` is consumed
         let &ConnectionArgs {
@@ -1653,7 +1667,8 @@ impl Accepting {
             crypto,
             result,
             guard,
-            jls_buf,
+            original_datagram,
+            ecn,
         }
     }
 }
@@ -1687,8 +1702,9 @@ pub struct Accepted {
     crypto: Keys,
     result: Result<Connection, ConnectionError>,
     guard: AcceptDropGuard,
-    // JLS
-    jls_buf: (Vec<u8>, Vec<Transmit>)
+    // Preserve the wire image from before header removal.
+    original_datagram: BytesMut,
+    ecn: Option<EcnCodepoint>,
 }
 
 impl fmt::Debug for Accepted {

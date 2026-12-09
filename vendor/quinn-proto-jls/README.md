@@ -8,6 +8,8 @@ ShadowQUIC builds its TLS configs with `crypto::rustls::mihomo_quic_provider`. F
 
 Mahoro supplies `EndpointConfig::jls_packet_forwarder` so a ShadowQUIC listener can hand unauthenticated traffic to the configured UDP tunnel. The hook receives captured datagrams, unsupported-version probes, and subsequent packets for the forwarding path. Known QUIC connections keep their own packet routes.
 
+For a JLS listener with this hook, the endpoint retains original datagrams until the TLS ClientHello has been reassembled and authenticated. The local connection waits before sending handshake traffic. Successful authentication releases the capture. Failed authentication removes the local route and replays the captured datagrams in arrival order. Captures are bounded per connection, per source IP and per endpoint. [RFC 9000 §7.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.5) · [RFC 9001 §4.3](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.3)
+
 `congestion::BrutalConfig` installs a fixed-bandwidth QUIC Brutal controller. It schedules sends with its own token bucket and adjusts the rate using recent ACK and loss counts. The token bucket starts with a ten-packet burst or four milliseconds of traffic, whichever is larger. The tests compare its window and pacing deadlines with the Brutal implementation in the pinned Mihomo source.
 
 `TransportConfig::congestion_controller_switch` can associate a separate selection handle with each connection. A selection replaces the send controller and its pacing state on the next QUIC driver poll. Existing streams, RTT history and in-flight packets carry over. The loopback probe switches from CUBIC to Brutal while an authenticated stream is open.
@@ -17,6 +19,7 @@ cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml --target-dir target
 cargo build --manifest-path rust/app-cases/fixtures/shadowquic-carrier/Cargo.toml --target-dir target/quinn-proto-jls
 python3 rust/app-cases/shadowquic-carrier-parity.py
 python3 rust/app-cases/shadowquic-inbound-parity.py --key-updates
+python3 rust/app-cases/shadowquic-inbound-parity.py --fragmented-initials
 go -C reference/mihomo run ../../rust/app-cases/fixtures/shadowquic-brutal-trace.go
 target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe brutal-loopback v1
 target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe brutal-loopback v2
