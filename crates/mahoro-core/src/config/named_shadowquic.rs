@@ -52,8 +52,12 @@ impl NamedShadowQuic {
             &text("down")?,
             decode_flag(fields, "ignore-client-bandwidth", false)?,
         );
-        let unsupported_options = !bandwidth.supported()
-            || matches!(congestion.as_str(), "bbr" | "bbr_meta_v1" | "bbr_meta_v2");
+        let unsupported_options =
+            !bandwidth.supported() || matches!(congestion.as_str(), "bbr" | "bbr_meta_v2");
+        let cwnd = fields
+            .get_i64_opt("cwnd")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
         let upstream_sni = if sni.is_empty() {
             let host = split_tunnel_address(&upstream).map_or(upstream.as_str(), |(host, _)| host);
             if host.contains(':') || host.parse::<IpAddr>().is_ok() {
@@ -75,6 +79,7 @@ impl NamedShadowQuic {
                 max_datagram_size: unsigned("max-datagram-frame-size", 1400)?,
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
                 new_reno: congestion == "new_reno",
+                bbr_meta_v1: (congestion == "bbr_meta_v1").then_some(cwnd),
                 bandwidth,
                 upstream_sni,
                 rate_limit,

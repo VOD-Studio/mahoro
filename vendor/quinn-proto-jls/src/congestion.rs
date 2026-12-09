@@ -1,7 +1,7 @@
 //! Logic for controlling the rate at which data is sent
 
 use crate::Instant;
-use crate::connection::RttEstimator;
+use crate::{connection::RttEstimator, packet::SpaceId};
 use std::any::Any;
 use std::sync::{
     Arc, Mutex,
@@ -11,11 +11,13 @@ use std::sync::{
 mod bbr;
 mod brutal;
 mod cubic;
+mod meta_bbr_v1;
 mod new_reno;
 
 pub use bbr::{Bbr, BbrConfig};
 pub use brutal::{Brutal, BrutalConfig};
 pub use cubic::{Cubic, CubicConfig};
+pub use meta_bbr_v1::MetaBbrV1Config;
 pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers
@@ -23,6 +25,27 @@ pub trait Controller: Send + Sync {
     /// One or more packets were just sent
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
+
+    /// Record the time and amount of data in flight after an individual packet was sent.
+    #[allow(unused_variables)]
+    fn on_tracked_send(&mut self, now: Instant, packet: TrackedPacket, in_flight: u64, bytes: u64) {
+    }
+
+    /// Record delivery of an individual congestion-controlled packet before RTT is updated.
+    #[allow(unused_variables)]
+    fn on_tracked_ack(&mut self, packet: TrackedPacket, bytes: u64) {}
+
+    /// Record loss of an individual congestion-controlled packet.
+    #[allow(unused_variables)]
+    fn on_tracked_loss(&mut self, packet: TrackedPacket, bytes: u64) {}
+
+    /// Discard tracked sends when a packet number space is reset or retired.
+    #[allow(unused_variables)]
+    fn on_tracking_reset(&mut self, space: u8) {}
+
+    /// Finish processing a batch of delivered and lost packets with the updated RTT.
+    #[allow(unused_variables)]
+    fn on_recovery_batch(&mut self, now: Instant, prior_in_flight: u64, rtt: &RttEstimator) {}
 
     /// Packet deliveries were confirmed
     ///
@@ -119,6 +142,22 @@ pub trait Controller: Send + Sync {
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+/// Uniquely identifies a packet across a connection's packet number spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrackedPacket {
+    space: u8,
+    number: u64,
+}
+
+impl TrackedPacket {
+    pub(crate) fn new(space: SpaceId, number: u64) -> Self {
+        Self {
+            space: space as u8,
+            number,
+        }
+    }
 }
 
 /// A congestion controller's pacing decision for the next datagram.

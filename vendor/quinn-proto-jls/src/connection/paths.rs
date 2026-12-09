@@ -114,7 +114,10 @@ impl PathData {
         generation: u64,
         now: Instant,
     ) -> Self {
-        let congestion = prev.congestion.clone_box();
+        let mut congestion = prev.congestion.clone_box();
+        for space in SpaceId::iter() {
+            congestion.on_tracking_reset(space as u8);
+        }
         let smoothed_rtt = prev.rtt.get();
         Self {
             remote,

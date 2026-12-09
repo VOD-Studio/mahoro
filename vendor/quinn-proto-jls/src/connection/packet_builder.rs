@@ -235,6 +235,14 @@ impl PacketBuilder {
 
         conn.path
             .sent(exact_number, packet, &mut conn.spaces[space_id]);
+        if conn.path.challenge.is_none() {
+            conn.path.congestion.on_tracked_send(
+                now,
+                crate::congestion::TrackedPacket::new(space_id, exact_number),
+                conn.path.in_flight.bytes,
+                if ack_eliciting { u64::from(size) } else { 0 },
+            );
+        }
         conn.stats.path.sent_packets += 1;
         conn.reset_keep_alive(now);
         if size != 0 {

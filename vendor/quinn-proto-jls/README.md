@@ -12,6 +12,8 @@ For a JLS listener with this hook, the endpoint retains original datagrams until
 
 `congestion::BrutalConfig` installs a fixed-bandwidth QUIC Brutal controller. It schedules sends with its own token bucket and adjusts the rate using recent ACK and loss counts. The token bucket starts with a ten-packet burst or four milliseconds of traffic, whichever is larger. The tests compare its window and pacing deadlines with the Brutal implementation in the pinned Mihomo source.
 
+`congestion::MetaBbrV1Config` implements the QUIC controller selected by Mihomo's `bbr_meta_v1` option. The pinned sender bases its pacer on the congestion window and smoothed RTT. It uses individual packet feedback for round tracking, RTT probing, ACK aggregation and loss recovery. Compare the recorded Go trace against the Rust test, and exercise the named inbound and outbound with the loopback script. [Pinned Mihomo controller](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/congestion/bbr_sender.go)
+
 `TransportConfig::congestion_controller_switch` can associate a separate selection handle with each connection. A selection replaces the send controller and its pacing state on the next QUIC driver poll. Existing streams, RTT history and in-flight packets carry over. The loopback probe switches from CUBIC to Brutal while an authenticated stream is open.
 
 ```sh
@@ -21,6 +23,9 @@ python3 rust/app-cases/shadowquic-carrier-parity.py
 python3 rust/app-cases/shadowquic-inbound-parity.py --key-updates
 python3 rust/app-cases/shadowquic-inbound-parity.py --fragmented-initials
 go -C reference/mihomo run ../../rust/app-cases/fixtures/shadowquic-brutal-trace.go
+go -C reference/mihomo run ../../rust/app-cases/fixtures/shadowquic-bbr-v1-trace.go
+python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --bbr-meta-v1
+python3 rust/app-cases/shadowquic-outbound-parity.py --inbound --bbr-meta-v1 --dialer-proxy
 target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe brutal-loopback v1
 target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe brutal-loopback v2
 ```
