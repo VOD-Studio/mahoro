@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use mahoro_dns::server::relay_dns_packet;
 use url::form_urlencoded;
 
-use crate::Controller;
+use crate::{Controller, plain_not_found};
 
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
@@ -22,14 +22,17 @@ impl Mount {
         Self(path.starts_with('/').then(|| Arc::from(path)))
     }
 
-    pub(crate) async fn handle(self, state: Controller, request: Request) -> Response {
-        let path = request.uri().path();
-        if !self.0.as_deref().is_some_and(|mount| {
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        self.0.as_deref().is_some_and(|mount| {
             path.strip_prefix(mount).is_some_and(|rest| {
                 mount.ends_with('/') || rest.is_empty() || rest.starts_with('/')
             })
-        }) {
-            return (StatusCode::NOT_FOUND, "404 page not found\n").into_response();
+        })
+    }
+
+    pub(crate) async fn handle(self, state: Controller, request: Request) -> Response {
+        if !self.matches(request.uri().path()) {
+            return plain_not_found();
         }
         let current = state.runtime.current();
         if !current.raw.dns.enable {

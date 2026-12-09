@@ -67,7 +67,7 @@
 - Android 命令行构建支持 IPv4/IPv6 的 TCP 和 UDP 进程归属。套接字诊断失败或返回 UID 0 时尝试 `/proc/net`，按端口匹配并优先使用同地址的记录。进程名从 `/proc/PID/cmdline` 读取，按套接字 inode 查找失败且 UID 已知时按 UID 查找。Android 的 `process` 和 `processPath` 均返回进程名。
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 在 Android API 37 x86_64 模拟器的 ADB shell 中各通过 **40/40**，Front Door 回退日志为空。独立测试模拟诊断失败和 UID 0 返回，用真实 IPv4/IPv6 套接字验证 `/proc/net` 回退及仅按端口匹配。Android x86_64 和 ARM64 目标通过严格 Clippy。普通 Android 应用沙箱的 `/proc/net` 访问受系统限制。[Android 进程规则对照](app-cases/process-routing-android-parity.py) · [Android 应用沙箱的 `/proc/net` 限制](https://developer.android.com/about/versions/10/privacy/changes#proc-net-filesystem)
 - 宿主可通过 `mahoro_core::process::set_package_name_resolver` 安装或替换包名回调，也可清除注册。CMFA 直接调用回调，普通构建在系统进程归属成功后调用。回调可同时写入 UID，收到入站提供的原始端点。原始端点不出现在控制面连接 JSON 中。[回调探针](../crates/mahoro-cli/examples/package-resolver-probe.rs) · [Android VPN 连接 UID 查询](https://developer.android.com/reference/android/net/ConnectivityManager#getConnectionOwnerUid(int,%20java.net.InetSocketAddress,%20java.net.InetSocketAddress))
-- Linux 默认构建和 CMFA 构建的 Go/Rust 对照共通过 **120/120**，覆盖回调错误、空包名、缺省回调、规则短路以及配置热切换。Android 模拟器中，Go 和 Rust 的 CMFA 构建各通过 **6/6**。`VpnService` 宿主与 TUN fd/protect 集成、Android CMFA 的控制面路由限制及 macOS 和 FreeBSD 进程后端待迁移。[包名回调对照](app-cases/package-resolver-parity.py)
+- Linux 默认构建和 CMFA 构建的 Go/Rust 对照共通过 **120/120**，覆盖回调错误、空包名、缺省回调、规则短路以及配置热切换。Android 模拟器中，Go 和 Rust 的 CMFA 构建各通过 **6/6**。`VpnService` 宿主与 TUN fd/protect 集成及 macOS 和 FreeBSD 进程后端待迁移。[包名回调对照](app-cases/package-resolver-parity.py)
 
 ## VMess
 
@@ -306,6 +306,7 @@ python3 rust/app-cases/rule-provider-parity.py
 ## Wave 2E 交付
 
 - `mahoro-api` 提供版本、配置查询与热更新、代理和代理组选择及延迟测试、规则开关、连接快照及关闭、DNS 查询、缓存清理和持久化存储。连接、流量、内存和日志支持 WebSocket。控制面支持 Bearer、WebSocket 查询令牌和 CORS。
+- Android 的 `android-cmfa` 构建默认启用嵌入式控制面。`/configs` 和 `/rules` 允许查询，写方法在鉴权后返回 405。规则禁用、Geo 数据更新和核心升级路径在鉴权后返回 404，`/restart` 直接返回 404。面板更新、存储、WebSocket 和公开 DoH 继续服务。Android API 37 x86_64 模拟器中，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **92/92**，Front Door 回退日志为空。两个普通 Android 构建各通过 **4/4** 个配置和重启路由检查。[CMFA 控制面对照](app-cases/controller-cmfa-parity.py)
 - `external-doh-server` 在配置的绝对路径上挂载公开的 DNS GET 和 POST，沿用控制面的 CORS。挂载路径在监听器启动时确定，后续请求使用热重载后的 DNS 配置。[DoH 实机对照](app-cases/controller-doh-parity.py) **38/38**，覆盖 HTTPS 证书校验、Bearer 边界、Hosts、FakeIP、无效报文、EDNS、512 与 2048 字节应答上限，以及 DNS 停用和恢复。
 - 独立守护进程提供 `POST /restart`。发送 JSON 响应后释放监听器，并以原参数和环境重新启动。[重启实机对照](app-cases/controller-restart-parity.py) 通过 TCP、TLS 和 Unix socket 核对鉴权、应答完整性、WebSocket 存续期间的重启、PID 保留、磁盘配置重读及启动和关闭脚本。Windows 重启分支仍待实机验证。
 - 独立守护进程的 `POST /upgrade` 支持 `release`、`alpha` 和自动通道，以及 `force=true`。安装前校验压缩包、保留现有可执行文件的权限并写入 `meta-backup`。完成安装后返回 JSON 并重启，下载和解包失败时继续使用原进程及文件。[内核升级实机对照](app-cases/controller-core-upgrade-parity.py)

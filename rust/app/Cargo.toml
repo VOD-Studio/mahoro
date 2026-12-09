@@ -10,6 +10,7 @@ name = "mihomo"
 path = "src/main.rs"
 
 [features]
+android-cmfa = ["mahoro-cli/android-cmfa"]
 controller-ech = ["mahoro-cli/controller-ech"]
 
 [dependencies]

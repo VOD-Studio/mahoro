@@ -18,7 +18,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
@@ -72,6 +72,7 @@ pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
     logs: broadcast::Sender<LogEvent>,
     local_socket: bool,
+    embed_mode: bool,
     restart: Option<Arc<Restart>>,
 }
 
@@ -102,6 +103,7 @@ impl Controller {
             runtime,
             logs: broadcast::channel(1024).0,
             local_socket: false,
+            embed_mode: cfg!(all(target_os = "android", feature = "android-cmfa")),
             restart: None,
         }
     }
@@ -112,6 +114,12 @@ impl Controller {
             sender: restart,
             pending: Mutex::new(false),
         }));
+        self
+    }
+
+    /// Overrides the platform default for the embedded controller route set.
+    pub fn with_embed_mode(mut self, enabled: bool) -> Self {
+        self.embed_mode = enabled;
         self
     }
 
@@ -155,7 +163,16 @@ impl Controller {
 
     /// Builds a router with the listener's authentication policy, CORS and mounts.
     pub fn router_with_config(self, raw: &RawConfig) -> Router {
-        let configs = get(configs::get).patch(configs::patch).put(configs::put);
+        let (configs, rule_list) = if self.embed_mode {
+            let only_get = || async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) };
+            let read_only = any(only_get).head(only_get);
+            (read_only.clone().get(configs::get), read_only.get(rules))
+        } else {
+            (
+                get(configs::get).patch(configs::patch).put(configs::put),
+                get(rules),
+            )
+        };
         let proxy = get(proxies::get)
             .put(proxies::select)
             .delete(proxies::unfix)
@@ -207,9 +224,8 @@ impl Controller {
             .route("/providers/rules/", get(rule_providers::list))
             .route("/providers/rules/{name}", rule_providers::detail())
             .route("/providers/rules/{name}/", rule_providers::detail())
-            .route("/rules", get(rules))
-            .route("/rules/", get(rules))
-            .route("/rules/disable", patch(disable_rules))
+            .route("/rules", rule_list.clone())
+            .route("/rules/", rule_list)
             .route("/connections", connections.clone())
             .route("/connections/", connections)
             .route("/connections/{id}", axum::routing::delete(streams::close))
@@ -224,7 +240,10 @@ impl Controller {
                 "/storage/{key}",
                 get(get_storage).put(put_storage).delete(delete_storage),
             );
-        if self.restart.is_some() {
+        if !self.embed_mode {
+            router = router.route("/rules/disable", patch(disable_rules));
+        }
+        if !self.embed_mode && self.restart.is_some() {
             router = router
                 .route("/upgrade", post(upgrade_core))
                 .route("/upgrade/", post(upgrade_core))
@@ -233,9 +252,9 @@ impl Controller {
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
         }
-        let secret = if self.local_socket { "" } else { &raw.secret };
+        let secret = Arc::<str>::from(if self.local_socket { "" } else { &raw.secret });
         router = router.route_layer(middleware::from_fn_with_state(
-            Arc::<str>::from(secret),
+            Arc::clone(&secret),
             authenticate,
         ));
         let ui = &raw.external_ui;
@@ -249,7 +268,9 @@ impl Controller {
         }
         let mount = doh::Mount::new(&raw.external_doh_server);
         router
-            .fallback(move |State(state), request| mount.clone().handle(state, request))
+            .fallback(move |State(state), request| {
+                controller_fallback(state, mount.clone(), Arc::clone(&secret), request)
+            })
             .layer(middleware::from_fn_with_state(
                 Arc::new(raw.external_controller_cors.clone()),
                 cors,
@@ -260,6 +281,37 @@ impl Controller {
     fn tunnel(&self) -> Arc<Tunnel> {
         self.runtime.current().tunnel
     }
+}
+
+async fn controller_fallback(
+    state: Controller,
+    doh: doh::Mount,
+    secret: Arc<str>,
+    request: Request,
+) -> Response {
+    let path = request.uri().path();
+    // The embedded reference still authenticates misses inside these mounts.
+    // A public DoH mount may occupy an otherwise unregistered path.
+    if state.embed_mode
+        && matches!(
+            path.split('/').nth(1),
+            Some("configs" | "rules" | "upgrade")
+        )
+        && !doh.matches(path)
+        && !authorized(&secret, &request)
+    {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    doh.handle(state, request).await
+}
+
+fn plain_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        "404 page not found\n",
+    )
+        .into_response()
 }
 
 async fn version() -> Json<Value> {
@@ -383,8 +435,15 @@ async fn authenticate(State(secret): State<Arc<str>>, request: Request, next: Ne
     {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    if secret.is_empty() {
+    if authorized(&secret, &request) {
         return next.run(request).await;
+    }
+    ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized").into_response()
+}
+
+fn authorized(secret: &str, request: &Request) -> bool {
+    if secret.is_empty() {
+        return true;
     }
     let query_token = is_websocket(request.headers())
         .then(|| Query::<Vec<(String, String)>>::try_from_uri(request.uri()).ok())
@@ -397,14 +456,10 @@ async fn authenticate(State(secret): State<Arc<str>>, request: Request, next: Ne
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if query_token
+    query_token
         .as_deref()
         .or(header_token)
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(secret.as_bytes())))
-    {
-        return next.run(request).await;
-    }
-    ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized").into_response()
 }
 
 fn allowed_origin(cfg: &RawCors, origin: &HeaderValue) -> Option<HeaderValue> {
