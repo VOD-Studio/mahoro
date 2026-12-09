@@ -3138,8 +3138,16 @@ fn parse_base_proxy(
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
-    let port =
-        get_u16(map, "port").ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
+    let port = if proxy_type == "anytls" {
+        decoder
+            .get_i64_opt("port")
+            .ok()
+            .flatten()
+            .and_then(|port| u16::try_from(port).ok())
+    } else {
+        get_u16(map, "port")
+    }
+    .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {

@@ -273,7 +273,7 @@
 - Rust 已实现 AnyTLS 认证首包、填充方案与 MD5 摘要、会话记录分包及 `cmdWaste`。固定版 Mihomo 两次录制与 Rust **26/26** 逐字节匹配，覆盖缺省方案、重复键、无效条目、结束计数、分包边界、纯填充及 `c` 检查标记。另验证了随机区间上界、分片读取和长度字段边界。[对照脚本](app-cases/anytls-padding-parity.py) · [Go 录制](app-cases/fixtures/anytls-padding-vectors.txt)
 - Rust 客户端和服务端会话均在回环 TCP 上与固定版 Mihomo 互通。成功的逻辑流同时双向各传输 128 KiB，覆盖单会话连续流、拨号拒绝后继续开流、填充更新及新会话复用协商结果。Rust 回归额外覆盖并发流、心跳、缺少客户端设置或密码错误时拒绝，以及后续流等待 SYNACK 超时后关闭会话。[会话实机对照](app-cases/anytls-session-parity.py)
 - 客户端空闲池按载体创建顺序优先复用最新会话。固定版 Mihomo 和 Rust 均验证了恰好达到空闲期限时保留，以及优先保留较新的载体以满足最少空闲数。Rust 回归还覆盖定时回收、远端 FIN 后立即归还载体、`disable-reuse`、关闭活跃和空闲载体及取消待完成拨号。[空闲池对照](app-cases/anytls-session-parity.py)
-- `type: anytls` 出站接入 TCP 和 UDP-over-TCP v2。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过十一组 TCP/UDP 场景，覆盖证书固定、文件式 mTLS、ECH、ShadowTLS v1–v3、JLS、Restls TLS 1.2 和 1.3、IPv4/IPv6 UDP、命名 SOCKS5 上游以及复用和禁用复用。Restls 夹具已修正为出站字段 `restls-opts`，两个 TLS 版本的原生出站均与参考入站互通。控制面核对了类型与 `uot`，并验证拒绝错误密码和证书指纹，以及 `udp: false` 时继续匹配后续规则。显式 Chrome 指纹通过 Front Door 调用参考版。订阅链接仍待接通。[出站实机对照](app-cases/anytls-outbound-parity.py)
+- `type: anytls` 出站接入 TCP 和 UDP-over-TCP v2。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过十一组 TCP/UDP 场景，覆盖证书固定、文件式 mTLS、ECH、ShadowTLS v1–v3、JLS、Restls TLS 1.2 和 1.3、IPv4/IPv6 UDP、命名 SOCKS5 上游以及复用和禁用复用。Restls 夹具已修正为出站字段 `restls-opts`，两个 TLS 版本的原生出站均与参考入站互通。控制面核对了类型与 `uot`，并验证拒绝错误密码和证书指纹，以及 `udp: false` 时继续匹配后续规则。显式 Chrome 指纹通过 Front Door 调用参考版。[出站实机对照](app-cases/anytls-outbound-parity.py)
 - 命名 AnyTLS 入站支持 `users` 映射、`IN-USER` 路由、明文显式启用和自定义填充方案。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过独立客户端的 TCP、传统 UDP-over-TCP、v2 已连接 UDP、错误密码和凭据重载检查。重载保留已认证的载体及其逻辑流，新建载体采用更新后的凭据。固定版 Mihomo 客户端与三种服务端各通过十一组 TCP/UDP 场景，含 TLS、mTLS、ECH、ShadowTLS v1–v3、JLS 和 Restls TLS 1.2/1.3。Front Door 无回退。[入站实机对照](app-cases/anytls-inbound-parity.py)
 
 ## 隧道拨号重试
@@ -308,7 +308,7 @@
 - 内建 `REJECT`、命名 `type: reject` 和作为最终出站时的 `PASS-RULE` 向 TCP 客户端返回 EOF。代理组内的 `REJECT-DROP` 将 EOF 延后 60 秒，发包、半关闭和控制面删除连接均会先移除连接记录。UDP 直接丢弃。实机核对了静态和 provider 节点、连接链、字节统计、自然到期以及 `-t`，Front Door 无回退。[拒绝出站实机对照](app-cases/reject-outbound-parity.py)
 - [代理 provider 实机用例](app-cases/proxy-provider-parity.py) 共 **70/70**。其中 inline 17/17、文件 12/12、HTTP/HTTPS 14/14、健康检查 8/8、健康选路 5/5、代理组探测注册 4/4、静态代理组探测 10/10。静态代理组通过 Compatible provider 执行探测，支持默认周期、手动检查、lazy 和超时。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 - `override-expr` 在常规字段覆盖和节点改名之后按顺序执行。验证覆盖路径更新、过滤与多结果管道、集合变换、正则匹配和插值。[Go 录制对照](app-cases/override-expr.jsonl) **112/112**，[实机用例](app-cases/override-expr-parity.py) **9/9**，包括语法和求值错误、文件更新、失败后保留节点与实际拨号。极端正则和 YAML 样式的逐字节等价仍待扩大验证。
-- [订阅链接实机用例](app-cases/proxy-subscription-parity.py) 共 **26/26**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。
+- 订阅链接实机用例共 **33/33**。文件和 HTTP 源可导入明文及 Base64 URI 列表，已验证 HTTP/HTTPS、SOCKS、Shadowsocks、Trojan、AnyTLS、VLESS 和 VMess 链接。覆盖 SIP002、旧版 SS、Xray AEAD 与 V2RayN JSON。用例验证实际 TCP 转发，包括 Trojan TLS/WebSocket/HTTPUpgrade 与 VLESS、VMess 的 TCP/WebSocket。AnyTLS 新增 **7/7**，覆盖百分号编码、显式空密码、重名、八进制端口、不带端口的链接被忽略，以及 `hpkp` 和 `insecure=1` 的校验行为，Front Door 无回退。无效订阅用例对比 HTTP 状态和转换错误后缀，YAML 解析错误前缀仍有差异。[订阅链接实机用例](app-cases/proxy-subscription-parity.py)
 - [链式拨号实机用例](app-cases/dialer-proxy-parity.py) 共 **11/11**。静态节点和 provider 节点的 TCP `dialer-proxy` 可命名代理或代理组。内外连接分别计数，控制面关闭上游连接会终止转发。配置重载和 `-t` 校验会拒绝找不到目标或存在循环的静态配置。
 - 订阅链接和链式拨号用例在独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。
 
@@ -601,7 +601,7 @@ PY
 
 ## 后续兼容范围
 
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC、AnyTLS 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。
+- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 SSR、Hysteria、TUIC 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

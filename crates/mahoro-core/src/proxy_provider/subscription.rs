@@ -50,6 +50,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 }
                 "ss" => shadowsocks(body, &mut names),
                 "trojan" => trojan(body, &mut names),
+                "anytls" => anytls(body, &mut names),
                 "vless" => v2ray::xray(&scheme, body, &mut names),
                 "vmess" => v2ray::vmess(body, &mut names),
                 _ => None,
@@ -263,6 +264,52 @@ fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> 
         _ => {}
     }
     Some(definition)
+}
+
+fn anytls(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let (authority, suffix) = body.split_at(authority_end);
+    let (authority_without_port, port) = authority.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // The provider's weak integer decoder applies Go's base inference to the raw port.
+    let link = parse_uri(&format!("{authority_without_port}{suffix}"))?;
+    let server = hostname(&link).filter(|server| !server.is_empty())?;
+    let username = unescape(link.username());
+    let explicit_password = authority_without_port
+        .rsplit_once('@')
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'));
+    let password = match link.password() {
+        Some(password) => unescape(password),
+        None if explicit_password => Cow::Borrowed(""),
+        None => username.clone(),
+    };
+    let fragment = unescape(link.fragment().unwrap_or_default());
+    let name = if fragment.is_empty() {
+        format!("{server}:{port}")
+    } else {
+        fragment.into_owned()
+    };
+    let query = query_values(&link);
+    Some(Definition::from([
+        (
+            "name".to_owned(),
+            DynValue::String(unique_name(names, name)),
+        ),
+        ("type".to_owned(), text("anytls")),
+        ("server".to_owned(), text(server)),
+        ("port".to_owned(), text(port)),
+        ("username".to_owned(), text(&username)),
+        ("password".to_owned(), text(&password)),
+        ("sni".to_owned(), text(query_text(&query, "sni"))),
+        ("fingerprint".to_owned(), text(query_text(&query, "hpkp"))),
+        (
+            "skip-cert-verify".to_owned(),
+            DynValue::Bool(query_text(&query, "insecure") == "1"),
+        ),
+        ("udp".to_owned(), DynValue::Bool(true)),
+    ]))
 }
 
 fn websocket_options(

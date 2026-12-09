@@ -3,11 +3,14 @@
 
 import argparse
 import base64
+import hashlib
 import http.server
 import json
 from pathlib import Path
 import runpy
 import socketserver
+import ssl
+import tempfile
 
 providers = runpy.run_path(str(Path(__file__).with_name("proxy-provider-parity.py")))
 SocksRelay = providers["SocksRelay"]
@@ -309,6 +312,68 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def anytls(original, binary):
+    upstream_ctl, upstream_mixed, inbound, ctl, mixed = free_ports(5)
+    upstream = {
+        "mixed-port": upstream_mixed, "mode": "direct", "log-level": "warning",
+        "listeners": [{"name": "anytls-fixture", "type": "anytls", "listen": LOOPBACK, "port": inbound,
+                       "certificate": "cert.pem", "private-key": "key.pem",
+                       "users": {"uri": "fixture:@+", "empty": ""}}],
+    }
+    config = {"mixed-port": mixed, "log-level": "warning",
+              "proxy-providers": {"plain": {"type": "file", "path": "plain.txt"},
+                                  "encoded": {"type": "file", "path": "encoded.txt"}},
+              "proxy-groups": [{"name": "choose", "type": "select", "use": ["plain"]}],
+              "rules": ["MATCH,choose"]}
+    authority = f"{LOOPBACK}:{inbound}"
+    octal_authority = f"{LOOPBACK}:0{inbound:o}"
+    with (
+        loopback_certificate() as (cert, key),
+        tempfile.TemporaryDirectory(prefix="mahoro-anytls-subscription-") as directory,
+        daemon(original, json.dumps(upstream), upstream_ctl, upstream_mixed,
+               {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}),
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
+    ):
+        pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+        feed = "\n".join([
+            f"ANYTLS://fixture%3A%40%2B@{authority}/?sni=localhost&hpkp={pin}#AnyTLS%20Node",
+            f"anytls://user:fixture%3A%40%2B@{authority}?insecure=1&insecure=0#AnyTLS%20Node",
+            f"anytls://user:@{octal_authority}?insecure=1",
+            f"anytls://fixture%3A%40%2B@{authority}?hpkp={'00' * 32}#WrongPin",
+            f"anytls://fixture%3A%40%2B@{authority}?insecure=true#InvalidInsecureValue",
+            f"anytls://fixture@{LOOPBACK}#MissingPort",
+            f"anytls://bad%escape@{authority}#InvalidEscape",
+        ]).encode()
+        fallback = Path(directory, "fallback.log")
+        files = {"plain.txt": feed, "encoded.txt": base64.b64encode(feed).rstrip(b"=")}
+        with daemon(binary, json.dumps(config), ctl, mixed, files,
+                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            usable = ["AnyTLS Node", "AnyTLS Node-01", octal_authority]
+            rejected = ["WrongPin", "InvalidInsecureValue"]
+            cases = {f"{name} AnyTLS provider": provider_state(ctl, name, usable + rejected)
+                     for name in ("plain", "encoded")}
+            for _, _, result in cases.values():
+                assert all(node["type"] == "AnyTLS" and node["udp"] and node["uot"]
+                           for node in result["proxies"]), result
+                result["proxies"][2]["name"] = "Generated endpoint name"
+            for name in usable:
+                route = route_through(ctl, mixed, destination, "choose", name, "plain")
+                if name == octal_authority:
+                    route["chains"][0] = "Generated endpoint name"
+                cases[f"routed via {route['chains'][0]}"] = route
+            for name in rejected:
+                assert request(ctl, "PUT", "/proxies/choose", body={"name": name})[0] == 204
+                with proxy_client(mixed, destination, "http") as stream:
+                    stream.sendall(b"ping")
+                    try:
+                        assert stream.recv(1) == b"", name
+                    except ConnectionResetError:
+                        pass
+                cases[f"rejected {name}"] = True
+            assert not fallback.exists() or not fallback.read_bytes(), fallback
+    return cases
+
+
 def v2rayn(original, binary):
     upstream_ctl, upstream_mixed, raw_tcp, websocket, ctl, mixed = free_ports(6)
     uuid = "e2712f4e-92be-41b7-b100-f2275abd9112"
@@ -376,12 +441,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss", "trojan", "xray", "v2rayn"))
+    parser.add_argument("--case", choices=("basic", "ss", "trojan", "anytls", "xray", "v2rayn"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
         "ss": lambda binary: shadowsocks(args.original, binary),
         "trojan": lambda binary: trojan(args.original, binary),
+        "anytls": lambda binary: anytls(args.original, binary),
         "xray": lambda binary: xray(args.original, binary),
         "v2rayn": lambda binary: v2rayn(args.original, binary),
     }
