@@ -380,12 +380,18 @@ impl NamedProxyConfig {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
             let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
+            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             jls = parse_jls(fields.get("jls-config"));
             restls = parse_restls(fields.get("res-tls"));
             let extra_transport = !options.is_supported()
                 || mux != MuxOptions::default()
                 || simple_obfs.is_err()
-                || shadowsocks_needs_extra_transport(&fields, jls.is_some(), restls.is_some());
+                || shadowsocks_needs_extra_transport(
+                    &fields,
+                    shadow_tls.is_some(),
+                    jls.is_some(),
+                    restls.is_some(),
+                );
             options.simple_obfs = simple_obfs.ok().flatten();
             shadowsocks = Some(options);
             NamedProxyProtocol::Shadowsocks {
@@ -541,10 +547,11 @@ fn decode_shadowsocks_users(
 
 fn shadowsocks_needs_extra_transport(
     fields: &StructureDecoder<'_>,
+    native_shadow_tls: bool,
     native_jls: bool,
     native_restls: bool,
 ) -> bool {
-    encrypted_transport_needed(fields, false, native_jls, native_restls)
+    encrypted_transport_needed(fields, native_shadow_tls, native_jls, native_restls)
         || !valid_optional_map(fields.get("kcp-tun"), |layer| {
             disabled(layer)
                 && valid_text(layer, &["key", "crypt", "mode"])
