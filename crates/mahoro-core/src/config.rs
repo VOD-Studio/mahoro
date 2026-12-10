@@ -31,6 +31,7 @@ mod named_hysteria2;
 mod named_proxy;
 mod named_realm;
 mod named_shadowquic;
+mod named_tuic;
 mod named_tunnel;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
@@ -44,6 +45,7 @@ pub use named_proxy::{
 };
 pub use named_realm::NamedRealm;
 pub use named_shadowquic::NamedShadowQuic;
+pub use named_tuic::{NamedTuic, build_server_options as tuic_server_options};
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
 };
@@ -556,19 +558,37 @@ impl Default for RawTun {
     }
 }
 
-/// `tuic-server:` section.
-#[derive(Debug, Clone, Deserialize)]
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// `tuic-server:` section (`config.RawTuicServer` + `listener/config.TuicServer`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawTuicServer {
     pub enable: bool,
     pub listen: String,
+    #[serde(deserialize_with = "null_default")]
+    pub token: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
+    pub users: std::collections::BTreeMap<String, String>,
     pub certificate: String,
     pub private_key: String,
+    pub client_auth_type: String,
+    pub client_auth_cert: String,
+    pub ech_key: String,
     pub congestion_controller: String,
     pub max_idle_time: i32,
     pub authentication_timeout: i32,
+    #[serde(deserialize_with = "null_default")]
     pub alpn: Vec<String>,
     pub max_udp_relay_packet_size: i32,
+    pub cwnd: i32,
+    pub bbr_profile: String,
 }
 
 impl Default for RawTuicServer {
@@ -576,14 +596,131 @@ impl Default for RawTuicServer {
         Self {
             enable: false,
             listen: String::new(),
+            token: Vec::new(),
+            users: std::collections::BTreeMap::new(),
             certificate: String::new(),
             private_key: String::new(),
+            client_auth_type: String::new(),
+            client_auth_cert: String::new(),
+            ech_key: String::new(),
             congestion_controller: String::new(),
             max_idle_time: 15_000,
             authentication_timeout: 1_000,
             alpn: vec!["h3".to_owned()],
             max_udp_relay_packet_size: 1_500,
+            cwnd: 0,
+            bbr_profile: String::new(),
         }
+    }
+}
+
+impl RawTuicServer {
+    /// Returns the normalized active configuration stored by `listener/tuic/server.go`.
+    #[must_use]
+    pub fn normalized_active(&self) -> Self {
+        let mut active = self.clone();
+        if active.max_idle_time == 0 {
+            active.max_idle_time = 15_000;
+        }
+        if active.authentication_timeout == 0 {
+            active.authentication_timeout = 1_000;
+        }
+        if active.cwnd == 0 {
+            active.cwnd = 32;
+        }
+        let configured = usize::try_from(active.max_udp_relay_packet_size).unwrap_or_default();
+        let (packet_size, _) = mahoro_transport::tuic::server::datagram_limits(configured);
+        active.max_udp_relay_packet_size = packet_size as i32;
+        active
+    }
+
+    /// Controller `GET /configs` JSON matching `listener/config.TuicServer`.
+    #[must_use]
+    pub fn controller_json(&self) -> serde_json::Value {
+        let mut object = serde_json::Map::new();
+        object.insert("enable".to_owned(), serde_json::json!(self.enable));
+        object.insert("listen".to_owned(), serde_json::json!(self.listen));
+        if !self.token.is_empty() {
+            object.insert("token".to_owned(), serde_json::json!(self.token));
+        }
+        if !self.users.is_empty() {
+            object.insert("users".to_owned(), serde_json::json!(self.users));
+        }
+        object.insert(
+            "certificate".to_owned(),
+            serde_json::json!(self.certificate),
+        );
+        object.insert(
+            "private-key".to_owned(),
+            serde_json::json!(self.private_key),
+        );
+        if !self.client_auth_type.is_empty() {
+            object.insert(
+                "client-auth-type".to_owned(),
+                serde_json::json!(self.client_auth_type),
+            );
+        }
+        if !self.client_auth_cert.is_empty() {
+            object.insert(
+                "client-auth-cert".to_owned(),
+                serde_json::json!(self.client_auth_cert),
+            );
+        }
+        object.insert("ech-key".to_owned(), serde_json::json!(self.ech_key));
+        if !self.congestion_controller.is_empty() {
+            object.insert(
+                "congestion-controller".to_owned(),
+                serde_json::json!(self.congestion_controller),
+            );
+        }
+        if self.max_idle_time != 0 {
+            object.insert(
+                "max-idle-time".to_owned(),
+                serde_json::json!(self.max_idle_time),
+            );
+        }
+        if self.authentication_timeout != 0 {
+            object.insert(
+                "authentication-timeout".to_owned(),
+                serde_json::json!(self.authentication_timeout),
+            );
+        }
+        if !self.alpn.is_empty() {
+            object.insert("alpn".to_owned(), serde_json::json!(self.alpn));
+        }
+        if self.max_udp_relay_packet_size != 0 {
+            object.insert(
+                "max-udp-relay-packet-size".to_owned(),
+                serde_json::json!(self.max_udp_relay_packet_size),
+            );
+        }
+        if self.cwnd != 0 {
+            object.insert("cwnd".to_owned(), serde_json::json!(self.cwnd));
+        }
+        if !self.bbr_profile.is_empty() {
+            object.insert(
+                "bbr-profile".to_owned(),
+                serde_json::json!(self.bbr_profile),
+            );
+        }
+        object.insert(
+            "mux-option".to_owned(),
+            serde_json::json!({"brutal": {"enabled": false}}),
+        );
+        serde_json::Value::Object(object)
+    }
+
+    /// Inactive `GET /configs` JSON (`LC.TuicServer{Enable: false}`).
+    #[must_use]
+    pub fn disabled_controller_json() -> serde_json::Value {
+        serde_json::json!({
+            "enable": false,
+            "listen": "",
+            "certificate": "",
+            "private-key": "",
+            "ech-key": "",
+            "mux-option": {"brutal": {"enabled": false}},
+        })
     }
 }
 
@@ -811,6 +948,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "shadowquic"
                         | "hysteria2"
                         | "hysteria2-realm"
+                        | "tuic"
                         | "vless"
                         | "vmess"
                 ) =>

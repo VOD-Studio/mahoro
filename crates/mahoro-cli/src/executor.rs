@@ -11,7 +11,7 @@ use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, NamedProxyProtocol, NamedTransparentConfig, NamedTransparentKind,
-    NamedTunnelConfig, RawConfig, TunnelConfig, ValidatedConfig, parse_and_validate,
+    NamedTunnelConfig, RawConfig, RawTuicServer, TunnelConfig, ValidatedConfig, parse_and_validate,
     split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
@@ -822,6 +822,7 @@ pub struct Executor {
     named_proxy: Arc<Mutex<named_proxy::ProxyListeners>>,
     global_shadowsocks: Arc<Mutex<named_proxy::GlobalShadowsocks>>,
     global_vmess: Arc<Mutex<named_proxy::GlobalVmess>>,
+    global_tuic: Arc<Mutex<named_proxy::GlobalTuic>>,
     #[cfg(target_os = "linux")]
     firewall: Firewall,
     source: Arc<ConfigSource>,
@@ -906,6 +907,10 @@ impl Executor {
             .await;
         let mut global_vmess = named_proxy::GlobalVmess::default();
         global_vmess.update(&raw.vmess_config, rx.clone()).await;
+        let mut global_tuic = named_proxy::GlobalTuic::default();
+        global_tuic
+            .update(&raw.tuic_server, rx.clone(), &home)
+            .await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(
@@ -926,6 +931,7 @@ impl Executor {
             named_proxy: Arc::new(Mutex::new(named_proxy)),
             global_shadowsocks: Arc::new(Mutex::new(global_shadowsocks)),
             global_vmess: Arc::new(Mutex::new(global_vmess)),
+            global_tuic: Arc::new(Mutex::new(global_tuic)),
             #[cfg(target_os = "linux")]
             firewall,
             source: Arc::new(source),
@@ -943,21 +949,16 @@ impl Executor {
         let old = self.current();
         match change {
             ConfigChange::Patch(mut patch) => {
-                if patch.tun.as_ref().is_some_and(|v| !v.is_object())
-                    || patch.tuic_server.as_ref().is_some_and(|v| !v.is_object())
-                {
+                if patch.tun.as_ref().is_some_and(|v| !v.is_object()) {
                     return Err("Body invalid".to_owned());
                 }
+                let tuic_patch = patch.take_tuic_server_patch().map_err(str::to_owned)?;
                 if (!cfg!(any(target_os = "linux", target_os = "android"))
                     && [patch.redir_port, patch.tproxy_port]
                         .into_iter()
                         .flatten()
                         .any(|port| port != 0))
                     || patch.tun.as_ref().is_some_and(|v| v["enable"] == true)
-                    || patch
-                        .tuic_server
-                        .as_ref()
-                        .is_some_and(|v| v["enable"] == true)
                 {
                     return Err("requested inbound type is unavailable".to_owned());
                 }
@@ -971,6 +972,9 @@ impl Executor {
                 raw.ss_config.clear();
                 raw.vmess_config.clear();
                 patch.apply_to(&mut raw);
+                if let Some(tuic_patch) = tuic_patch {
+                    tuic_patch.apply_to(&mut raw.tuic_server);
+                }
                 let mut live = Live::new(raw, old.tunnel.clone()).await?;
                 live.sniffing_configured = configured;
                 self.replace_listeners(&mut listeners, live, false).await?;
@@ -1004,6 +1008,7 @@ impl Executor {
                     raw.tproxy_port = old.raw.tproxy_port;
                     raw.ss_config.clone_from(&old.raw.ss_config);
                     raw.vmess_config.clone_from(&old.raw.vmess_config);
+                    raw.tuic_server.clone_from(&old.raw.tuic_server);
                     raw.allow_lan = old.raw.allow_lan;
                     raw.bind_address.clone_from(&old.raw.bind_address);
                     raw.skip_auth_prefixes
@@ -1094,6 +1099,11 @@ impl Executor {
             .lock()
             .await
             .update(&raw.vmess_config, self.live.subscribe())
+            .await;
+        self.global_tuic
+            .lock()
+            .await
+            .update(&raw.tuic_server, self.live.subscribe(), &self.home)
             .await;
     }
 
@@ -1342,6 +1352,10 @@ impl ConfigRuntime for Executor {
         Box::pin(async { self.global_vmess.lock().await.controller_config() })
     }
 
+    fn tuic_listener_config(&self) -> BoxFuture<'_, Option<RawTuicServer>> {
+        Box::pin(async { self.global_tuic.lock().await.controller_config() })
+    }
+
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {
@@ -1453,10 +1467,9 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         return Err("transparent listeners are unavailable on this platform".to_owned());
     }
     if raw.tun.enable
-        || raw.tuic_server.enable
         || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());

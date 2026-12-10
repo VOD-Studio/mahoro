@@ -22,7 +22,7 @@ use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
-use mahoro_core::config::{RawConfig, RawCors};
+use mahoro_core::config::{RawConfig, RawCors, RawTuicServer};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_outbound::adapter::BoxFuture;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -32,7 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tower_http::services::ServeDir;
 
-pub use configs::{ConfigChange, ConfigPatch};
+pub use configs::{ConfigChange, ConfigPatch, TuicServerPatch};
 
 /// The config and tunnel currently serving new inbound connections.
 #[derive(Clone)]
@@ -50,6 +50,9 @@ pub trait ConfigRuntime: Send + Sync {
     }
     fn vmess_listener_config(&self) -> BoxFuture<'_, String> {
         Box::pin(async { self.current().raw.vmess_config.clone() })
+    }
+    fn tuic_listener_config(&self) -> BoxFuture<'_, Option<RawTuicServer>> {
+        Box::pin(async { None })
     }
     fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("External UI updating is unavailable".to_owned()) })

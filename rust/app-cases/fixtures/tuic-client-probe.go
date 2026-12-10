@@ -11,11 +11,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
@@ -104,14 +106,33 @@ func main() {
 		NextProtos: []string{"h3"},
 		MinVersion: tls.VersionTLS13,
 	}
+	if echConfig := os.Getenv("MAHORO_TUIC_ECH_CONFIG"); echConfig != "" {
+		raw, err := base64.StdEncoding.DecodeString(echConfig)
+		check(err)
+		tlsConfig.EncryptedClientHelloConfigList = raw
+	}
 	dial := dialFn(addr, tlsConfig)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	tcpMeta := &C.Metadata{Host: "echo.example", DstPort: 443}
+	if target := os.Getenv("MAHORO_TUIC_TCP_TARGET"); target != "" {
+		host, portStr, err := net.SplitHostPort(target)
+		check(err)
+		port, err := strconv.Atoi(portStr)
+		check(err)
+		tcpMeta = &C.Metadata{Host: host, DstPort: uint16(port)}
+	}
 	refusedMeta := &C.Metadata{Host: "refused.example", DstPort: 443}
 	udpDst := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 5353}
 	udpDst6 := &net.UDPAddr{IP: net.ParseIP("::1"), Port: 5354}
+	if target := os.Getenv("MAHORO_TUIC_UDP_TARGET"); target != "" {
+		resolved, err := net.ResolveUDPAddr("udp", target)
+		check(err)
+		udpDst = resolved
+		udpDst6 = resolved
+	}
+	checkRefused := os.Getenv("MAHORO_TUIC_SKIP_REFUSED") == ""
 
 	// 1. v5 native mode: TCP + fragmented UDP
 	v5Native := tuic.NewClientV5(&tuic.ClientOptionV5{
@@ -157,9 +178,11 @@ func main() {
 	conn, err = v4Native.DialContext(ctx, tcpMeta)
 	check(err)
 	echoTCP(conn, pattern(64*1024, 0x44))
-	if bad, err := v4Native.DialContext(ctx, refusedMeta); err == nil {
-		_ = bad.Close()
-		panic("expected v4 refused target error")
+	if checkRefused {
+		if bad, err := v4Native.DialContext(ctx, refusedMeta); err == nil {
+			_ = bad.Close()
+			panic("expected v4 refused target error")
+		}
 	}
 	pc, err = v4Native.ListenPacket(ctx, &C.Metadata{})
 	check(err)

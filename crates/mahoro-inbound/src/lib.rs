@@ -17,6 +17,7 @@ pub mod snell;
 pub mod socks;
 pub mod tlsmirror;
 pub mod trojan;
+pub mod tuic;
 pub mod tunnel;
 pub mod udp;
 pub mod vless;

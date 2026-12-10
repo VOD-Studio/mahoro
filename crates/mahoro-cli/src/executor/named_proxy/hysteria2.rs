@@ -27,7 +27,7 @@ pub(super) fn spawn(
         .as_ref()
         .expect("Hysteria 2 listener options");
     let (tls, reload) =
-        tls::load_quic(home, &config.tls, &options.alpn).map_err(io::Error::other)?;
+        tls::load_quic(home, &config.tls, &options.alpn, false).map_err(io::Error::other)?;
     let local = socket.local_addr()?;
     let varint = |value| VarInt::try_from(value).map_err(io::Error::other);
     let mut transport = TransportConfig::default();

@@ -2,6 +2,9 @@ mod hysteria2;
 mod realm;
 mod shadowquic;
 mod tls;
+mod tuic;
+
+pub(super) use tuic::GlobalTuic;
 
 use std::collections::HashMap;
 use std::io;
@@ -343,9 +346,9 @@ impl ProxyListeners {
                 NamedProxyProtocol::Vmess { .. } if active.config.mkcp.is_some() => {
                     &[ListenerTransport::Udp]
                 }
-                NamedProxyProtocol::ShadowQuic | NamedProxyProtocol::Hysteria2 => {
-                    &[ListenerTransport::Udp]
-                }
+                NamedProxyProtocol::ShadowQuic
+                | NamedProxyProtocol::Hysteria2
+                | NamedProxyProtocol::Tuic => &[ListenerTransport::Udp],
                 _ => &[ListenerTransport::Tcp],
             };
             let bindings = base.ports.iter().cloned().flatten().flat_map(|port| {
@@ -372,6 +375,7 @@ impl ProxyListeners {
                                 || active.config.mekya.is_some()
                                 || active.config.shadowquic.is_some()
                                 || active.config.hysteria2.is_some()
+                                || active.config.tuic.is_some()
                                 || active.realm.is_some()
                             {
                                 bound.clear();
@@ -477,6 +481,18 @@ impl ProxyListeners {
                             }
                         }
                     }
+                    (BoundListener::Udp(socket), None, _) if active.config.tuic.is_some() => {
+                        match tuic::spawn(socket, active.config.clone(), live.clone(), home) {
+                            Ok((task, close)) => {
+                                stop = Some(close);
+                                task
+                            }
+                            Err(error) => {
+                                eprintln!("Listener {} listen err: {error}", base.name);
+                                continue;
+                            }
+                        }
+                    }
                     (BoundListener::Udp(socket), None, _) => {
                         let config = active.config.clone();
                         let udp_sessions = udp_sessions.clone();
@@ -516,7 +532,7 @@ impl Drop for ProxyListeners {
 }
 
 fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyTls>, String> {
-    if config.hysteria2.is_some() {
+    if config.hysteria2.is_some() || config.tuic.is_some() {
         return Ok(None);
     }
     if config.mekya.is_some() {
@@ -1006,6 +1022,7 @@ where
         | NamedProxyProtocol::Snell { .. }
         | NamedProxyProtocol::ShadowQuic
         | NamedProxyProtocol::Hysteria2
+        | NamedProxyProtocol::Tuic
         | NamedProxyProtocol::Realm => {
             unreachable!()
         }

@@ -13,7 +13,7 @@ use mahoro_transport::{mekya, mkcp};
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
 };
-use super::{ConfigError, NamedHysteria2, NamedShadowQuic, RawTls, named_hysteria2};
+use super::{ConfigError, NamedHysteria2, NamedShadowQuic, NamedTuic, RawTls, named_hysteria2};
 
 /// Proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub struct NamedProxyConfig {
     pub snell: Option<NamedSnell>,
     pub shadowquic: Option<NamedShadowQuic>,
     pub hysteria2: Option<NamedHysteria2>,
+    pub tuic: Option<NamedTuic>,
     pub realm: Option<super::NamedRealm>,
 }
 
@@ -338,6 +339,7 @@ pub enum NamedProxyProtocol {
     },
     ShadowQuic,
     Hysteria2,
+    Tuic,
     Realm,
 }
 
@@ -356,6 +358,7 @@ impl NamedProxyConfig {
         let is_snell = kind == "snell";
         let is_shadowquic = kind == "shadowquic";
         let is_hysteria2 = kind == "hysteria2";
+        let is_tuic = kind == "tuic";
         let is_realm = kind == "hysteria2-realm";
         if !trojan
             && !is_anytls
@@ -378,7 +381,7 @@ impl NamedProxyConfig {
         };
         let users = if is_anytls {
             decode_anytls_users(fields.get("users"), &mut errors)
-        } else if is_hysteria2 {
+        } else if is_hysteria2 || is_tuic {
             collect_error(&mut errors, named_hysteria2::users(fields.get("users")))
         } else if is_shadowsocks || is_snell || is_vless || is_vmess || is_realm {
             None
@@ -401,6 +404,7 @@ impl NamedProxyConfig {
         let mut snell = None;
         let mut shadowquic = None;
         let mut hysteria2 = None;
+        let mut tuic = None;
         let mut realm = None;
         let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
@@ -418,6 +422,10 @@ impl NamedProxyConfig {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             hysteria2 = collect_error(&mut errors, NamedHysteria2::decode(&fields).map(Some));
             NamedProxyProtocol::Hysteria2
+        } else if is_tuic {
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            tuic = collect_error(&mut errors, NamedTuic::decode(&fields).map(Some));
+            NamedProxyProtocol::Tuic
         } else if is_realm {
             realm = collect_error(&mut errors, super::NamedRealm::decode(&fields).map(Some));
             NamedProxyProtocol::Realm
@@ -606,7 +614,7 @@ impl NamedProxyConfig {
             &["name", "users"]
         } else if is_shadowquic {
             &["jls-upstream", "name"]
-        } else if is_hysteria2 {
+        } else if is_hysteria2 || is_tuic {
             &["certificate", "name", "private-key"]
         } else if is_realm {
             &["name", "token"]
@@ -656,6 +664,7 @@ impl NamedProxyConfig {
             snell,
             shadowquic,
             hysteria2,
+            tuic,
             realm,
         })
     }

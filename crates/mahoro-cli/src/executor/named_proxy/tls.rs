@@ -24,7 +24,12 @@ use crate::tls_files::{CertificateReload, watched_path};
 
 type QuicTls = (Arc<dyn QuicCryptoConfig>, Option<CertificateReload>);
 
-pub(super) fn load_quic(home: &Path, options: &RawTls, alpn: &[String]) -> Result<QuicTls, String> {
+pub(super) fn load_quic(
+    home: &Path,
+    options: &RawTls,
+    alpn: &[String],
+    allow_0rtt: bool,
+) -> Result<QuicTls, String> {
     let mode = ClientAuthMode::from_config(
         &options.client_auth_type,
         !options.client_auth_cert.is_empty(),
@@ -40,9 +45,12 @@ pub(super) fn load_quic(home: &Path, options: &RawTls, alpn: &[String]) -> Resul
         #[cfg(feature = "controller-ech")]
         return ech::load_quic(home, options, alpn, mode, client_ca);
         #[cfg(not(feature = "controller-ech"))]
-        return Err("Hysteria 2 ECH requires a controller-ech build".to_owned());
+        return Err("QUIC ECH requires a controller-ech build".to_owned());
     }
-    let crypto = |config: quic::QuicTlsServerConfig| {
+    let crypto = |mut config: quic::QuicTlsServerConfig| {
+        if allow_0rtt {
+            config.max_early_data_size = u32::MAX;
+        }
         QuicServerConfig::try_from(config)
             .map(|config| Arc::new(config) as Arc<dyn QuicCryptoConfig>)
             .map_err(|error| error.to_string())

@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use mahoro_common::constant::{FindProcessMode, LogLevel, TunnelMode};
-use mahoro_core::config::RawConfig;
+use mahoro_core::config::{RawConfig, RawTuicServer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,6 +18,49 @@ pub enum ConfigChange {
         payload: String,
         force: bool,
     },
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct TuicServerPatch {
+    pub enable: bool,
+    pub listen: Option<String>,
+    pub token: Option<Vec<String>>,
+    pub users: Option<BTreeMap<String, String>>,
+    pub certificate: Option<String>,
+    pub private_key: Option<String>,
+    pub congestion_controller: Option<String>,
+    pub max_idle_time: Option<i32>,
+    pub authentication_timeout: Option<i32>,
+    pub alpn: Option<Vec<String>>,
+    pub max_udp_relay_packet_size: Option<i32>,
+    pub cwnd: Option<i32>,
+    pub bbr_profile: Option<String>,
+}
+
+impl TuicServerPatch {
+    pub fn apply_to(self, target: &mut RawTuicServer) {
+        target.enable = self.enable;
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {
+                $(if let Some(value) = self.$field { target.$field = value; })+
+            };
+        }
+        apply!(
+            listen,
+            token,
+            users,
+            certificate,
+            private_key,
+            congestion_controller,
+            max_idle_time,
+            authentication_timeout,
+            alpn,
+            max_udp_relay_packet_size,
+            cwnd,
+            bbr_profile
+        );
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -45,6 +90,16 @@ pub struct ConfigPatch {
 }
 
 impl ConfigPatch {
+    pub fn take_tuic_server_patch(&mut self) -> Result<Option<TuicServerPatch>, &'static str> {
+        match self.tuic_server.take() {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) if value.is_object() => serde_json::from_value(value)
+                .map(Some)
+                .map_err(|_| "Body invalid"),
+            Some(_) => Err("Body invalid"),
+        }
+    }
+
     pub fn apply_to(self, config: &mut RawConfig) {
         macro_rules! apply {
             ($($field:ident),+ $(,)?) => {
@@ -85,8 +140,14 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
     let cfg = state.runtime.current().raw;
     let ss_config = state.runtime.shadowsocks_listener_config().await;
     let vmess_config = state.runtime.vmess_listener_config().await;
+    let tuic_server = state
+        .runtime
+        .tuic_listener_config()
+        .await
+        .map_or_else(RawTuicServer::disabled_controller_json, |config| {
+            config.controller_json()
+        });
     let tun = &cfg.tun;
-    let tuic = &cfg.tuic_server;
     let mut users: Vec<_> = cfg
         .authentication
         .iter()
@@ -112,8 +173,7 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         "port": cfg.port, "socks-port": cfg.socks_port, "mixed-port": cfg.mixed_port,
         "redir-port": cfg.redir_port, "tproxy-port": cfg.tproxy_port,
         "tun": tun_config,
-        "tuic-server": {"enable": tuic.enable, "listen": tuic.listen, "certificate": tuic.certificate,
-            "private-key": tuic.private_key, "ech-key": "", "mux-option": {"brutal": {"enabled": false}}},
+        "tuic-server": tuic_server,
         "ss-config": ss_config, "vmess-config": vmess_config,
         "authentication": nullable(&users), "skip-auth-prefixes": nullable(&cfg.skip_auth_prefixes),
         "lan-allowed-ips": nullable(&cfg.lan_allowed_ips), "lan-disallowed-ips": nullable(&cfg.lan_disallowed_ips),
