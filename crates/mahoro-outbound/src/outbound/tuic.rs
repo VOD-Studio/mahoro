@@ -1,4 +1,4 @@
-//! TUIC v5 outbound (`adapter/outbound/tuic.go`).
+//! TUIC outbound (`adapter/outbound/tuic.go`). A token selects v4, otherwise v5.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -12,10 +12,10 @@ use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::shadowquic::{CongestionOptions, configure_receive_windows};
 use mahoro_transport::socks5::SocksAddr;
-use mahoro_transport::tuic::UdpRelayMode;
 use mahoro_transport::tuic::pool::Pool;
-use mahoro_transport::tuic::v5::client::{Association, ClientOptions, Dialed, TcpStream};
-use mahoro_transport::tuic::v5::{Address, MAX_FRAG_SIZE, PACKET_OVERHEAD};
+use mahoro_transport::tuic::types::Dialed;
+use mahoro_transport::tuic::v5::{Address, MAX_FRAG_SIZE};
+use mahoro_transport::tuic::{UdpRelayMode, v4, v5};
 use mahoro_transport::uot::{UotClient, UotVersion};
 use quinn_jls::congestion::ControllerSwitch;
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
@@ -34,7 +34,7 @@ use crate::adapter::{
 pub(super) struct Tuic {
     name: String,
     config: Arc<DialConfig>,
-    client: ClientOptions,
+    client: Version,
     udp_over_stream: Option<UotVersion>,
     active: Mutex<Option<Active>>,
     delays: DelayStore,
@@ -55,10 +55,27 @@ struct DialConfig {
     preference: DirectIpPreference,
 }
 
+/// The client options of the protocol version the configuration selects.
+enum Version {
+    V4(v4::client::ClientOptions),
+    V5(v5::client::ClientOptions),
+}
+
+#[derive(Clone)]
+enum Pools {
+    V4(Arc<Pool<v4::client::Client>>),
+    V5(Arc<Pool<v5::client::Client>>),
+}
+
+enum Association {
+    V4(v4::client::Association),
+    V5(v5::client::Association),
+}
+
 struct Active {
     context: PooledDialContext,
     roots: Vec<String>,
-    pool: Arc<Pool>,
+    pool: Pools,
 }
 
 impl Tuic {
@@ -88,10 +105,11 @@ impl Tuic {
         };
         let nonempty = |key| text(key).map(|value| value.filter(|value| !value.is_empty()));
 
-        if nonempty("token")?.is_some() {
-            return Err("TUIC v4 token authentication is not supported yet".to_owned());
-        }
-        integer("request-timeout")?;
+        let token = nonempty("token")?;
+        let request_timeout = match integer("request-timeout")? {
+            0 => 8000,
+            timeout => timeout,
+        };
         flag("reduce-rtt")?;
         let host = nonempty("ip")?.unwrap_or_else(|| server.clone());
         let address = match host.parse::<IpAddr>() {
@@ -144,14 +162,13 @@ impl Tuic {
         let cwnd = Some(integer("cwnd")?)
             .filter(|cwnd| *cwnd != 0)
             .unwrap_or(32);
-        let overhead = PACKET_OVERHEAD as i64;
+        // Both versions' packet overhead is 27 bytes.
+        let overhead = v4::PACKET_OVERHEAD as i64;
         let frame = Some(integer("max-datagram-frame-size")?)
             .filter(|size| *size != 0)
             .unwrap_or(max_udp_relay_packet_size + overhead)
             .min(1400);
-        let max_udp_relay_packet_size = usize::try_from(frame - overhead)
-            .unwrap_or_default()
-            .min(MAX_FRAG_SIZE);
+        let max_udp_relay_packet_size = frame - overhead;
 
         let window = |key| {
             let value = integer(key)?;
@@ -203,6 +220,34 @@ impl Tuic {
         let uuid = text("uuid")?
             .and_then(|uuid| uuid::Uuid::parse_str(&uuid).ok())
             .unwrap_or_default();
+        let password = text("password")?.unwrap_or_default();
+        let udp_relay_mode = if text("udp-relay-mode")?.as_deref() == Some("quic") {
+            UdpRelayMode::Quic
+        } else {
+            UdpRelayMode::Native
+        };
+        let client = match token {
+            Some(token) => Version::V4(v4::client::ClientOptions {
+                token: v4::token(&token),
+                udp_relay_mode,
+                request_timeout: u64::try_from(request_timeout)
+                    .ok()
+                    .filter(|timeout| *timeout > 0)
+                    .map(Duration::from_millis),
+                max_udp_relay_packet_size,
+                fast_open: flag("fast-open")?,
+                max_open_streams: client_max_open_streams,
+            }),
+            None => Version::V5(v5::client::ClientOptions {
+                uuid: uuid.into_bytes(),
+                password,
+                udp_relay_mode,
+                max_udp_relay_packet_size: usize::try_from(max_udp_relay_packet_size)
+                    .unwrap_or_default()
+                    .min(MAX_FRAG_SIZE),
+                max_open_streams: client_max_open_streams,
+            }),
+        };
         Ok(Self {
             name,
             config: Arc::new(DialConfig {
@@ -224,24 +269,14 @@ impl Tuic {
                     &text("ip-version")?.unwrap_or_default(),
                 ),
             }),
-            client: ClientOptions {
-                uuid: uuid.into_bytes(),
-                password: text("password")?.unwrap_or_default(),
-                udp_relay_mode: if text("udp-relay-mode")?.as_deref() == Some("quic") {
-                    UdpRelayMode::Quic
-                } else {
-                    UdpRelayMode::Native
-                },
-                max_udp_relay_packet_size,
-                max_open_streams: client_max_open_streams,
-            },
+            client,
             udp_over_stream: flag("udp-over-stream")?.then_some(udp_over_stream),
             active: Mutex::default(),
             delays: DelayStore::default(),
         })
     }
 
-    async fn pool(&self, context: &DialContext) -> Arc<Pool> {
+    async fn pool(&self, context: &DialContext) -> Pools {
         let mut active = self.active.lock().await;
         let roots = context.custom_trust_certificates();
         if let Some(active) = active.as_ref()
@@ -250,7 +285,10 @@ impl Tuic {
         {
             return active.pool.clone();
         }
-        let pool = Arc::new(Pool::new(self.client.clone()));
+        let pool = match &self.client {
+            Version::V4(options) => Pools::V4(Arc::new(Pool::new(options.clone()))),
+            Version::V5(options) => Pools::V5(Arc::new(Pool::new(options.clone()))),
+        };
         *active = Some(Active {
             context: PooledDialContext::new(context),
             roots: roots.to_vec(),
@@ -263,13 +301,40 @@ impl Tuic {
         &self,
         target: &Address,
         context: &DialContext,
-    ) -> io::Result<(TcpStream, IpAddr)> {
+    ) -> io::Result<(BoxedStream, IpAddr)> {
         let pool = self.pool(context).await;
         let roots = context.custom_trust_certificates();
         let dial = || self.config.dial(context, roots);
-        let stream = pool.open_tcp(target, &dial).await?;
-        let peer = stream.remote_address().ip();
-        Ok((stream, peer))
+        Ok(match pool {
+            Pools::V4(pool) => {
+                let stream = pool.open_tcp(target, &dial).await?;
+                let peer = stream.remote_address().ip();
+                (Box::new(stream), peer)
+            }
+            Pools::V5(pool) => {
+                let stream = pool.open_tcp(target, &dial).await?;
+                let peer = stream.remote_address().ip();
+                (Box::new(stream), peer)
+            }
+        })
+    }
+
+    async fn associate(&self, context: &DialContext) -> io::Result<(Association, IpAddr)> {
+        let pool = self.pool(context).await;
+        let roots = context.custom_trust_certificates();
+        let dial = || self.config.dial(context, roots);
+        Ok(match pool {
+            Pools::V4(pool) => {
+                let association = pool.associate(&dial).await?;
+                let peer = association.remote_address().ip();
+                (Association::V4(association), peer)
+            }
+            Pools::V5(pool) => {
+                let association = pool.associate(&dial).await?;
+                let peer = association.remote_address().ip();
+                (Association::V5(association), peer)
+            }
+        })
     }
 }
 
@@ -350,7 +415,12 @@ impl DatagramSocket for TuicDatagram {
         payload: &'a [u8],
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
-        Box::pin(self.association.send_to(payload, target))
+        Box::pin(async move {
+            match &self.association {
+                Association::V4(association) => association.send_to(payload, target).await,
+                Association::V5(association) => association.send_to(payload, target).await,
+            }
+        })
     }
 
     fn recv_from<'a>(
@@ -358,7 +428,10 @@ impl DatagramSocket for TuicDatagram {
         buffer: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
-            let (packet, address) = self.association.recv_from().await?;
+            let (packet, address) = match &self.association {
+                Association::V4(association) => association.recv_from().await?,
+                Association::V5(association) => association.recv_from().await?,
+            };
             let len = buffer.len().min(packet.len());
             buffer[..len].copy_from_slice(&packet[..len]);
             Ok((len, source_address(&address)))
@@ -399,7 +472,7 @@ impl ProxyAdapter for Tuic {
         Box::pin(async move {
             let target = Address::from_target(&metadata.host, metadata.dst_ip, metadata.dst_port);
             let (stream, peer) = self.open_tcp(&target, context).await?;
-            Ok(with_remote_ip(Box::new(stream), Some(peer)))
+            Ok(with_remote_ip(stream, Some(peer)))
         })
     }
 
@@ -418,15 +491,10 @@ impl ProxyAdapter for Tuic {
                     };
                     let target = Address::from_target(&host, Some(destination.ip()), port);
                     let (stream, peer) = self.open_tcp(&target, context).await?;
-                    let stream: BoxedStream = Box::new(stream);
                     let client = UotClient::connect(stream, version, destination).await?;
                     (Box::new(client), peer)
                 } else {
-                    let pool = self.pool(context).await;
-                    let roots = context.custom_trust_certificates();
-                    let dial = || self.config.dial(context, roots);
-                    let association = pool.associate(&dial).await?;
-                    let peer = association.remote_address().ip();
+                    let (association, peer) = self.associate(context).await?;
                     (Box::new(TuicDatagram { association }), peer)
                 };
             Ok(TrackedDatagram {

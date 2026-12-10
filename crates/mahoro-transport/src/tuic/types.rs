@@ -1,0 +1,398 @@
+//! Client parts shared by TUIC v4 and v5 (`transport/tuic/types` and the code both clients repeat).
+//!
+//! A client keeps one QUIC connection until a connection error. quic-go's connection errors all
+//! unwrap to `net.ErrClosed`, which is a `net.Error`, so any close, including the server's, makes
+//! the next request dial again. Stream errors and the stream limit keep the connection.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::hash::Hash;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use futures_util::FutureExt;
+use quinn_jls::{
+    Connection, ConnectionError, Endpoint, RecvStream, SendDatagramError, SendStream, VarInt,
+    WriteError,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+/// Streams and associations stop counting this long after they close (`C.DefaultTCPTimeout`).
+const RELEASE_DELAY: Duration = Duration::from_secs(5);
+const CLIENT_CLOSED: &str = "tuic: client closed";
+/// `ProtocolError`, the same in both versions.
+const PROTOCOL_ERROR: u32 = 0xffff_fff0;
+
+/// A connected QUIC client and the endpoint that drives it.
+pub struct Dialed {
+    pub endpoint: Endpoint,
+    pub connection: Connection,
+}
+
+/// `types.TooManyOpenStreams`: the pool retries on a new client.
+#[derive(Debug)]
+pub struct TooManyOpenStreams;
+
+impl fmt::Display for TooManyOpenStreams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("tuic: too many open streams")
+    }
+}
+
+impl std::error::Error for TooManyOpenStreams {}
+
+#[must_use]
+pub fn is_too_many_open_streams(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<TooManyOpenStreams>())
+}
+
+pub(crate) struct Conn {
+    _endpoint: Endpoint,
+    pub(crate) connection: Connection,
+}
+
+/// Why an operation failed, keeping connection errors for the reconnect check.
+pub(crate) enum Failure {
+    Connection(ConnectionError),
+    TooLarge,
+    Other(io::Error),
+}
+
+impl Failure {
+    pub(crate) fn write(error: WriteError) -> Self {
+        match error {
+            WriteError::ConnectionLost(error) => Self::Connection(error),
+            error => Self::Other(io::Error::other(error)),
+        }
+    }
+
+    pub(crate) fn datagram(error: SendDatagramError) -> Self {
+        match error {
+            SendDatagramError::ConnectionLost(error) => Self::Connection(error),
+            SendDatagramError::TooLarge => Self::TooLarge,
+            error => Self::Other(io::Error::other(error)),
+        }
+    }
+
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Connection(error) => io::Error::other(error),
+            Self::TooLarge => io::Error::other(SendDatagramError::TooLarge),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+/// quic-go's `OpenStream` fails at once when the peer's stream limit is reached.
+pub(crate) fn open_bi_now(connection: &Connection) -> Result<(SendStream, RecvStream), Failure> {
+    match connection.open_bi().now_or_never() {
+        Some(Ok(pair)) => Ok(pair),
+        Some(Err(error)) => Err(Failure::Connection(error)),
+        None => Err(Failure::Other(io::Error::other("too many open streams"))),
+    }
+}
+
+fn open_uni_now(connection: &Connection) -> Result<SendStream, Failure> {
+    match connection.open_uni().now_or_never() {
+        Some(Ok(stream)) => Ok(stream),
+        Some(Err(error)) => Err(Failure::Connection(error)),
+        None => Err(Failure::Other(io::Error::other("too many open streams"))),
+    }
+}
+
+/// Sends one command on its own unidirectional stream.
+pub(crate) async fn send_uni(connection: &Connection, payload: &[u8]) -> Result<(), Failure> {
+    let mut stream = open_uni_now(connection)?;
+    stream.write_all(payload).await.map_err(Failure::write)?;
+    let _ = stream.finish();
+    Ok(())
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn closed_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "use of closed network connection",
+    )
+}
+
+/// An association ID: `u16` in v5, `u32` in v4.
+pub(crate) trait AssocId: Copy + Eq + Hash + Send + Sync + 'static {}
+
+impl AssocId for u16 {}
+impl AssocId for u32 {}
+
+/// One client's connection state (`clientImpl`): the QUIC connection, the count of open streams
+/// and associations, and each association's input by ID.
+pub(crate) struct Session<K: AssocId> {
+    max_open_streams: i64,
+    conn: AsyncMutex<Option<Arc<Conn>>>,
+    open_streams: AtomicI64,
+    closed: AtomicBool,
+    inputs: Mutex<HashMap<K, mpsc::UnboundedSender<Vec<u8>>>>,
+    last_visited: Mutex<Instant>,
+}
+
+impl<K: AssocId> Session<K> {
+    pub(crate) fn new(max_open_streams: i64) -> Self {
+        Self {
+            max_open_streams,
+            conn: AsyncMutex::new(None),
+            open_streams: AtomicI64::new(0),
+            closed: AtomicBool::new(false),
+            inputs: Mutex::new(HashMap::new()),
+            last_visited: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub(crate) fn open_streams(&self) -> i64 {
+        self.open_streams.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_visited(&self) -> Instant {
+        *lock(&self.last_visited)
+    }
+
+    pub(crate) fn set_last_visited(&self, at: Instant) {
+        *lock(&self.last_visited) = at;
+    }
+
+    /// `getQuicConn`: the current connection, or a new one whose background tasks `start`
+    /// launches. A new connection resets the stream count.
+    pub(crate) async fn connection<D, F>(
+        &self,
+        dial: &D,
+        start: impl FnOnce(&Arc<Conn>),
+    ) -> io::Result<Arc<Conn>>
+    where
+        D: Fn() -> F,
+        F: Future<Output = io::Result<Dialed>>,
+    {
+        let mut slot = self.conn.lock().await;
+        if let Some(conn) = slot.as_ref() {
+            return Ok(conn.clone());
+        }
+        let dialed = dial().await?;
+        let conn = Arc::new(Conn {
+            _endpoint: dialed.endpoint,
+            connection: dialed.connection,
+        });
+        start(&conn);
+        *slot = Some(conn.clone());
+        self.open_streams.store(0, Ordering::SeqCst);
+        Ok(conn)
+    }
+
+    /// Counts a new stream or association, or refuses it at the limit.
+    pub(crate) fn reserve(&self) -> io::Result<()> {
+        if self.open_streams.fetch_add(1, Ordering::SeqCst) + 1 >= self.max_open_streams {
+            self.unreserve();
+            return Err(io::Error::other(TooManyOpenStreams));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unreserve(&self) {
+        self.open_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// `deferQuicConn`: any connection error replaces the connection.
+    pub(crate) async fn settle(&self, conn: &Arc<Conn>, failure: Failure) -> io::Error {
+        if let Failure::Connection(error) = &failure {
+            self.force_close(Some(conn.clone()), &error.to_string())
+                .await;
+        }
+        failure.into_io()
+    }
+
+    pub(crate) async fn force_close(&self, target: Option<Arc<Conn>>, reason: &str) {
+        let mut slot = self.conn.lock().await;
+        let target = target.or_else(|| slot.clone());
+        if let Some(conn) = &target
+            && slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, conn))
+        {
+            *slot = None;
+        }
+        // Closing an already closed quic-go connection changes nothing, so keep the peer's reason.
+        if let Some(conn) = target
+            && conn.connection.close_reason().is_none()
+        {
+            conn.connection
+                .close(VarInt::from_u32(PROTOCOL_ERROR), reason.as_bytes());
+        }
+        // Dropping the senders ends every association's reads, including newer ones.
+        lock(&self.inputs).clear();
+    }
+
+    /// `Close`: closes now when idle, otherwise after the last stream is released.
+    pub(crate) async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if self.open_streams.load(Ordering::SeqCst) == 0 {
+            self.force_close(None, CLIENT_CLOSED).await;
+        }
+    }
+
+    pub(crate) fn release(self: &Arc<Self>, conn: Arc<Conn>) {
+        let session = self.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(RELEASE_DELAY).await;
+                if session.open_streams.fetch_sub(1, Ordering::SeqCst) == 1
+                    && session.closed.load(Ordering::SeqCst)
+                {
+                    session.force_close(Some(conn), CLIENT_CLOSED).await;
+                }
+            });
+        }
+    }
+
+    /// Adds an association's input under an unused ID drawn from `random`.
+    pub(crate) fn register(&self, random: impl Fn() -> K) -> (K, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut inputs = lock(&self.inputs);
+        loop {
+            let id = random();
+            if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(id) {
+                entry.insert(sender);
+                return (id, receiver);
+            }
+        }
+    }
+
+    pub(crate) fn unregister(&self, id: K) {
+        lock(&self.inputs).remove(&id);
+    }
+
+    pub(crate) fn deliver(&self, id: K, bytes: Vec<u8>) {
+        if let Some(sender) = lock(&self.inputs).get(&id) {
+            let _ = sender.send(bytes);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn connected(&self) -> bool {
+        self.conn.lock().await.is_some()
+    }
+}
+
+/// Keeps a client alive. Dropping the last handle closes its connection, as the reference
+/// finalizer does; open streams and associations hold one.
+pub(crate) struct Handle<K: AssocId>(pub(crate) Arc<Session<K>>);
+
+impl<K: AssocId> Drop for Handle<K> {
+    fn drop(&mut self) {
+        let session = self.0.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { session.force_close(None, CLIENT_CLOSED).await });
+        }
+    }
+}
+
+type Release = Box<dyn FnOnce() + Send + Sync>;
+
+/// A proxied TCP stream (`quicStreamConn`). The reference stream has no `CloseWrite`, so its relay
+/// closes it fully instead: shutting down finishes the stream and stops reading with code 0, as
+/// dropping it does.
+pub struct QuicStream {
+    pub(crate) send: SendStream,
+    recv: RecvStream,
+    remote: SocketAddr,
+    closed: bool,
+    _client: Arc<dyn Any + Send + Sync>,
+    release: Option<Release>,
+}
+
+impl QuicStream {
+    pub(crate) fn new<K: AssocId>(
+        send: SendStream,
+        recv: RecvStream,
+        conn: &Arc<Conn>,
+        client: &Arc<Handle<K>>,
+    ) -> Self {
+        let session = client.0.clone();
+        let release = conn.clone();
+        Self {
+            send,
+            recv,
+            remote: conn.connection.remote_address(),
+            closed: false,
+            _client: client.clone(),
+            release: Some(Box::new(move || session.release(release))),
+        }
+    }
+
+    /// The server's UDP address.
+    #[must_use]
+    pub fn remote_address(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// `Close`: finishes the stream and stops reading with code 0.
+    pub(crate) fn close(&mut self) {
+        let _ = self.send.finish();
+        let _ = self.recv.stop(VarInt::from_u32(0));
+        self.closed = true;
+    }
+}
+
+impl Drop for QuicStream {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl AsyncRead for QuicStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        if stream.closed {
+            // quic-go reports a read after `CancelRead` as a local stream error.
+            return Poll::Ready(Err(io::Error::other(format!(
+                "stream {} canceled by local with error code 0",
+                VarInt::from(stream.recv.id()).into_inner()
+            ))));
+        }
+        Pin::new(&mut stream.recv).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for QuicStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().close();
+        Poll::Ready(Ok(()))
+    }
+}

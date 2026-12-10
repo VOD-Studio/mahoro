@@ -1,4 +1,4 @@
-// TUIC v5 server from the pinned transport, for Rust client interop tests and outbound parity.
+// TUIC v4 and v5 server from the pinned transport, for Rust client interop tests and outbound parity.
 //
 //	go -C reference/mihomo build -mod=readonly -o <bin> ../../rust/app-cases/fixtures/tuic-peer.go
 //
@@ -6,8 +6,10 @@
 // per event: "client <addr>" for each new client UDP address, "hello <sni|-> <alpn,...>" for each
 // TLS ClientHello, "tcp <target>" and "tcp-eof <target>" for proxied streams, which echo until EOF,
 // "uot-request <connect> <destination>" for UDP-over-TCP v2 requests, and "udp <target> <len>" for
-// packets, which are echoed from the target address. MAHORO_TUIC_ALPN sets the server's
-// comma-separated ALPN list, "h3" by default. It exits when stdin closes.
+// packets, which are echoed from the target address. v5 clients log in with the UUID and password
+// below and v4 clients with the token. A v4 connect to host refused.example is answered as failed,
+// and one to slow.example only after a second. MAHORO_TUIC_ALPN sets the server's comma-separated
+// ALPN list, "h3" by default. It exits when stdin closes.
 package main
 
 import (
@@ -16,6 +18,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -40,6 +43,7 @@ import (
 const (
 	userUUID = "00112233-4455-6677-8899-aabbccddeeff"
 	password = "fixture-password"
+	token    = "fixture-token"
 )
 
 var printMu sync.Mutex
@@ -103,8 +107,16 @@ func main() {
 		HandleTcpFn: func(conn net.Conn, addr socks5.Addr, _ ...inbound.Addition) error {
 			target := addr.String()
 			event("tcp %s", target)
+			switch {
+			case strings.HasPrefix(target, "refused.example:"):
+				return errors.New("refused")
+			case strings.HasPrefix(target, "slow.example:"):
+				time.Sleep(time.Second)
+			}
 			go func() {
 				defer conn.Close()
+				// A v4 server writes its response after this function returns; echo after it.
+				time.Sleep(20 * time.Millisecond)
 				if target == uot.MagicAddress+":0" {
 					request, err := uot.ReadRequest(conn)
 					check(err)
@@ -142,6 +154,7 @@ func main() {
 			Allow0RTT:             true,
 		},
 		Users:                 map[[16]byte]string{uuid.FromStringOrNil(userUUID): password},
+		Tokens:                [][32]byte{tuic.GenTKN(token)},
 		CongestionController:  "bbr",
 		AuthenticationTimeout: time.Second,
 		MaxUdpRelayPacketSize: 1500,

@@ -7,6 +7,8 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+use super::{Reader, Short};
+
 pub mod client;
 pub mod frag;
 
@@ -64,6 +66,15 @@ impl fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+impl From<Short> for DecodeError {
+    fn from(short: Short) -> Self {
+        match short {
+            Short::Eof => Self::Eof,
+            Short::UnexpectedEof => Self::UnexpectedEof,
+        }
+    }
+}
 
 fn command_name(kind: u8) -> String {
     match kind {
@@ -279,42 +290,6 @@ impl Address {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         1 + self.addr.len() + 2
-    }
-}
-
-/// Reads fields with Go's `io.ReadFull` error split.
-struct Reader<'a> {
-    data: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
-    }
-
-    fn byte(&mut self) -> Result<u8, DecodeError> {
-        Ok(self.exact(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, DecodeError> {
-        let bytes = self.exact(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn exact(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
-        let rest = &self.data[self.position..];
-        if len == 0 {
-            return Ok(&[]);
-        }
-        if rest.is_empty() {
-            return Err(DecodeError::Eof);
-        }
-        if rest.len() < len {
-            return Err(DecodeError::UnexpectedEof);
-        }
-        self.position += len;
-        Ok(&rest[..len])
     }
 }
 

@@ -1,15 +1,13 @@
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicUsize;
-use std::thread;
+use std::time::Duration;
 
-use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
-use quinn_jls::rustls::{self, pki_types::CertificateDer};
-use quinn_jls::{ClientConfig, Endpoint};
+use quinn_jls::ConnectionError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
+use crate::tuic::go_peer::{GoPeer, echo, pattern, wait_for};
 use crate::tuic::pool::Pool;
+use crate::tuic::types::{TooManyOpenStreams, is_too_many_open_streams};
 use crate::tuic::v5::MAX_FRAG_SIZE;
 
 const UUID: [u8; 16] = [
@@ -27,87 +25,6 @@ fn too_many_open_streams_is_detected() {
     )));
 }
 
-/// The pinned TUIC server from `rust/app-cases/fixtures/tuic-peer.go`.
-struct GoPeer {
-    child: Child,
-    address: SocketAddr,
-    client: ClientConfig,
-    events: Arc<Mutex<Vec<String>>>,
-}
-
-impl GoPeer {
-    fn start(bind: &str) -> Self {
-        let executable = std::env::var_os("MAHORO_TUIC_PEER").expect("Go TUIC peer executable");
-        let mut child = Command::new(executable)
-            .arg(bind)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let address = lines.next().unwrap().unwrap().parse().unwrap();
-        let certificate = hex::decode(lines.next().unwrap().unwrap()).unwrap();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = events.clone();
-        thread::spawn(move || {
-            for line in lines.map_while(Result::ok) {
-                lock(&sink).push(line);
-            }
-        });
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from(certificate)).unwrap();
-        let mut tls = rustls::ClientConfig::builder_with_provider(mihomo_quic_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        Self {
-            child,
-            address,
-            client,
-            events,
-        }
-    }
-
-    async fn dial(&self, dials: &AtomicUsize) -> io::Result<Dialed> {
-        dials.fetch_add(1, Ordering::SeqCst);
-        let bind = if self.address.is_ipv4() {
-            "127.0.0.1:0"
-        } else {
-            "[::1]:0"
-        };
-        let endpoint = Endpoint::client(bind.parse().unwrap())?;
-        let connection = endpoint
-            .connect_with(self.client.clone(), self.address, "localhost")
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Dialed {
-            endpoint,
-            connection,
-        })
-    }
-
-    fn events(&self, prefix: &str) -> Vec<String> {
-        let mut events: Vec<_> = lock(&self.events)
-            .iter()
-            .filter(|event| event.starts_with(prefix))
-            .cloned()
-            .collect();
-        events.sort();
-        events
-    }
-}
-
-impl Drop for GoPeer {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.wait();
-    }
-}
-
 fn options(udp_relay_mode: UdpRelayMode, password: &str, max_open_streams: i64) -> ClientOptions {
     ClientOptions {
         uuid: UUID,
@@ -116,33 +33,6 @@ fn options(udp_relay_mode: UdpRelayMode, password: &str, max_open_streams: i64) 
         max_udp_relay_packet_size: MAX_FRAG_SIZE,
         max_open_streams,
     }
-}
-
-fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len)
-        .map(|index| (index as u8).wrapping_mul(31) ^ seed)
-        .collect()
-}
-
-async fn echo(stream: &mut TcpStream, payload: &[u8]) {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (_, received) = tokio::join!(writer.write_all(payload), async {
-        let mut received = vec![0; payload.len()];
-        reader.read_exact(&mut received).await.unwrap();
-        received
-    });
-    assert!(received == payload);
-}
-
-async fn wait_for(peer: &GoPeer, prefix: &str, count: usize) -> Vec<String> {
-    for _ in 0..100 {
-        let events = peer.events(prefix);
-        if events.len() >= count {
-            return events;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    peer.events(prefix)
 }
 
 #[tokio::test]
@@ -155,7 +45,7 @@ async fn rust_client_relays_through_the_pinned_server() {
         let peer = GoPeer::start(bind);
         let dials = AtomicUsize::new(0);
         let dial = || peer.dial(&dials);
-        let pool = Pool::new(options(relay, PASSWORD, 90));
+        let pool: Pool<Client> = Pool::new(options(relay, PASSWORD, 90));
 
         let targets = [
             Address::from_target("echo.example", None, 80),
@@ -244,7 +134,7 @@ async fn rejected_authentication_dials_again_on_the_next_request() {
     );
     // The datagram reader sees the close too and drops the connection, so the next request dials.
     for _ in 0..100 {
-        if client.0.0.conn.lock().await.is_none() {
+        if !client.connected().await {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -262,7 +152,7 @@ async fn a_full_client_hands_streams_to_a_new_one() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);
     let dial = || peer.dial(&dials);
-    let pool = Pool::new(options(UdpRelayMode::Native, PASSWORD, 2));
+    let pool: Pool<Client> = Pool::new(options(UdpRelayMode::Native, PASSWORD, 2));
     let target = Address::from_target("", Some("192.0.2.1".parse().unwrap()), 443);
     let mut first = pool.open_tcp(&target, &dial).await.unwrap();
     let mut second = pool.open_tcp(&target, &dial).await.unwrap();

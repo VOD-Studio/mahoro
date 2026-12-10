@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare TUIC v5 daemon outbounds with the pinned Go client against the pinned Go server."""
+"""Compare TUIC v4 and v5 daemon outbounds with the pinned Go client against the pinned Go server."""
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -25,6 +25,7 @@ tcp, tcp_echo, udp_client, udp_echo = (
 LOOPBACK = "127.0.0.1"
 UUID = "00112233-4455-6677-8899-aabbccddeeff"
 PASSWORD = "fixture-password"
+TOKEN = "fixture-token"
 
 
 @contextmanager
@@ -86,13 +87,23 @@ def exercise(binary, original, peer_binary, address, security, expected):
     ctl, mixed = free_ports(2)
     alpn = "h3"
     outbound = {"name": "Tu", "type": "tuic", "uuid": UUID, "password": PASSWORD}
-    fast_open = security == "trusted"
+    version4 = security.startswith("v4")
+    fast_open = security in ("trusted", "v4-quic", "v4-uot")
     routed = security == "name"
-    accepted = security not in ("wrong-pin", "wrong-auth")
-    if security in ("trusted", "ech", "uot", "uot-v2"):
+    accepted = security not in ("wrong-pin", "wrong-auth", "v4-wrong-token")
+    # v4 does not fragment, so native packets must fit one datagram.
+    large = bytes(range(256)) * (4 if security == "v4" else 48)
+    if security in ("trusted", "ech", "uot", "uot-v2") or version4:
         outbound["sni"] = "localhost"
-    if security == "trusted":
+    if fast_open:
         outbound["fast-open"] = True
+    if version4:
+        del outbound["uuid"], outbound["password"]
+        outbound["token"] = "wrong fixture token" if security == "v4-wrong-token" else TOKEN
+    if security == "v4-quic":
+        outbound["udp-relay-mode"] = "quic"
+    if security == "v4-uot":
+        outbound.update({"udp-over-stream": True, "udp-over-stream-version": 2})
     if security == "skip":
         alpn = "tuic-interop"
         outbound.update({
@@ -165,7 +176,7 @@ def exercise(binary, original, peer_binary, address, security, expected):
                     tcp_echo(first, bytes(range(256)) * 512)
                     tcp_echo(second, b"second TUIC stream")
                     udp_echo(datagrams, mixed, address, b"short UDP")
-                    udp_echo(datagrams, mixed, address, bytes(range(256)) * 48)
+                    udp_echo(datagrams, mixed, address, large)
                 assert wait_until(lambda: summary(events)["tcp-eof"].count("echo.example:8080") == 2)
             else:
                 for _ in range(2):
@@ -194,7 +205,8 @@ def main():
     cases = [
         (LOOPBACK, "trusted"), ("::1", "skip"), (LOOPBACK, "pin"), (LOOPBACK, "name"),
         (LOOPBACK, "ech"), (LOOPBACK, "uot"), (LOOPBACK, "uot-v2"), (LOOPBACK, "wrong-pin"),
-        (LOOPBACK, "wrong-auth"),
+        (LOOPBACK, "wrong-auth"), (LOOPBACK, "v4"), ("::1", "v4-quic"), (LOOPBACK, "v4-uot"),
+        (LOOPBACK, "v4-wrong-token"),
     ]
     for binary in [args.original, *args.binaries]:
         for address, security in cases:
