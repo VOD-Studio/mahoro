@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **84 / 187**。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **85 / 187**。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -206,6 +206,7 @@
 - FakeTCP 承载用原始 IP 套接字收发 PSH|ACK 伪造段，同时建立真实的内核 TCP 连接，再以 TTL 1 和 iptables `filter OUTPUT` DROP 规则静默；`iptables` 与 `ip6tables` 两组规则都会尝试。序号和确认号沿用参考实现的流跟踪规则，60 秒后一次性清理过期流，quic-go 的 7 MiB 收发缓冲及首个句柄的强制设置一并移植。段头、伪首部校验和、IPv4 头剥离和 gopacket 惰性解码的边界行为（空输入、短头部、错误数据偏移、选项错误）与固定版 Go 的 **18/18** 组向量一致。独立网络命名空间内的特权测试通过 **3/3**：Rust 双端、Rust 客户端对固定版 Go 监听端（普通和 XPlus）、固定版 Go 客户端对 Rust 监听端，覆盖 IPv4 和 IPv6，并核对关闭后规则被删除。[线格式探针](app-cases/fixtures/faketcp-wire-probe.go) · [固定版 FakeTCP](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/conns/faketcp)
 - `protocol: faketcp` 和 `obfs-protocol: faketcp` 已接入出站，设置 `obfs` 时叠加 XPlus。与参考实现相同，FakeTCP 不走端口跳跃和 `dialer-proxy`，忽略单代理的 `interface-name` 与 `routing-mark`，只按全局 `interface-name` 绑定该接口的地址，并以服务端端口作为源端口；接口不存在或地址端口已被占用（如 `lo`）时连接失败。固定版 Mihomo、独立 Mahoro 和 Front Door 在 user/net 命名空间中各通过 **6/6**：IPv4 普通承载与重连、IPv6 XPlus、被忽略的单代理选项、全局接口 `mahoro0`，以及全局接口缺失和端口冲突。旁路原始套接字核对 SYN 次数、源地址、伪造段的标志、数据偏移、窗口、校验和与 TTL 64，以及序号和确认号的来源；静默后没有 TTL 1 的内核段，流量期间 iptables 规则一致。命名空间外的无特权运行与 `-t` 检查，三个二进制结果相同。Front Door 回退日志为空。[FakeTCP 实机对照](app-cases/hysteria-faketcp-parity.py)
 - FakeTCP 的已知差异：监听端为新连接设置 TTL 失败时跳过该连接，固定版 Go 会 panic；建连中途失败时 Rust 释放已打开的套接字和规则，Go 会泄漏。QUIC 连接结束后立即关闭 FakeTCP 流，本端主动关闭时 CONNECTION_CLOSE 可能来不及发出。进程收到 SIGTERM 后 Mahoro 总会删除客户端规则，固定版 Mihomo 是否删除取决于退出竞态，对照脚本因此只记录退出后的状态，不做比较。未建模 TUN 设置的默认接口查找（DefaultInterfaceFinder）。关闭 `proto-faketcp` 特性的 clippy 通过，Windows GNU（zig cc 提供 C 工具链）与 Android ARM64 出站通过交叉检查。
+- `transport/hysteria/utils/` 中的 `SplitHostPort` 只用于拆分 UDP 发送目标。参考隧道传入的地址已还原 IPv4 映射且不带 zone，Rust 写出的主机串与固定版 Go 的 **28/28** 组向量一致；此前 Rust 会原样写出 `::ffff:192.0.2.1`。`ParseIPZone` 在固定版中没有调用方，`PacketDialer` 对应出站的拨号上下文。修改后出站实机对照仍通过 **7/7**。[Go 地址探针](app-cases/fixtures/hysteria-udp-host-probe.go)
 
 ## Hysteria 2
 
@@ -614,6 +615,8 @@ MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_
 MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer cargo test -p mahoro-transport hysteria -- --include-ignored --skip faketcp --nocapture
 MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer unshare --user --map-root-user --net sh -c 'ip link set lo up && cargo test -p mahoro-transport --lib hysteria::faketcp -- --include-ignored --test-threads=1'
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/faketcp-wire-probe.go > rust/app-cases/fixtures/faketcp-wire-vectors.txt
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/hysteria-udp-host-probe.go > rust/app-cases/fixtures/hysteria-udp-host-vectors.txt
+cargo test -p mahoro-outbound udp_target_hosts_match_the_pinned_client
 python3 rust/app-cases/hysteria-outbound-parity.py --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 python3 rust/app-cases/hysteria-outbound-parity.py --port-hopping --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 python3 rust/app-cases/hysteria-outbound-parity.py --subscription --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo

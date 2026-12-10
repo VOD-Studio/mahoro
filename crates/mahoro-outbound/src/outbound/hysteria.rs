@@ -538,7 +538,7 @@ impl DatagramSocket for HysteriaDatagram {
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             self.association
-                .send_to(payload, &target.ip().to_string(), target.port())
+                .send_to(payload, &wire_host(target), target.port())
                 .await
         })
     }
@@ -568,5 +568,45 @@ impl DatagramSocket for HysteriaDatagram {
             buffer[..len].copy_from_slice(&packet[..len]);
             Ok((len, source))
         })
+    }
+}
+
+/// The reference tunnel hands the outbound an unmapped address without its zone, and the client
+/// writes its textual form after `utils.SplitHostPort`.
+fn wire_host(target: SocketAddr) -> String {
+    target.ip().to_canonical().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    use super::*;
+
+    const UDP_HOST_VECTORS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../rust/app-cases/fixtures/hysteria-udp-host-vectors.txt"
+    ));
+
+    #[test]
+    fn udp_target_hosts_match_the_pinned_client() {
+        let mut checked = 0;
+        for line in UDP_HOST_VECTORS.lines() {
+            let [address, port, host, wire_port] = line.split('|').collect::<Vec<_>>()[..] else {
+                panic!("malformed vector {line:?}");
+            };
+            let port: u16 = port.parse().unwrap();
+            let target = match address.split_once('%') {
+                Some((ip, zone)) => {
+                    let ip: Ipv6Addr = ip.parse().unwrap();
+                    SocketAddrV6::new(ip, port, 0, zone.parse().unwrap()).into()
+                }
+                None => SocketAddr::new(address.parse().unwrap(), port),
+            };
+            assert_eq!(wire_host(target), host, "{address}");
+            assert_eq!(target.port().to_string(), wire_port, "{address}");
+            checked += 1;
+        }
+        assert_eq!(checked, 28);
     }
 }
