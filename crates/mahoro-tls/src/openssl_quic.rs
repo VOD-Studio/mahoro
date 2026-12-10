@@ -208,12 +208,10 @@ impl Session for OpenSslSession {
         label: &[u8],
         context: &[u8],
     ) -> Result<(), ExportKeyingMaterialError> {
-        let label = std::str::from_utf8(label).map_err(|_| ExportKeyingMaterialError)?;
         self.tls
             .as_ref()
             .map_err(|_| ExportKeyingMaterialError)?
-            .ssl
-            .export_keying_material(output, label, Some(context))
+            .export_keying_material(output, label, context)
             .map_err(|_| ExportKeyingMaterialError)
     }
 

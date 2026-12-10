@@ -1,0 +1,502 @@
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig, mihomo_quic_provider};
+use quinn_jls::rustls;
+use quinn_jls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn_jls::{ClientConfig, Endpoint};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use super::{Request, Server, ServerOptions, datagram_limits};
+use crate::shadowquic::CongestionOptions;
+use crate::socks5::SocksAddr;
+use crate::tuic::go_peer::{echo, pattern};
+use crate::tuic::types::Dialed;
+use crate::tuic::{UdpRelayMode, v4, v5};
+
+const TEST_UUID_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";
+const TEST_PASSWORD: &str = "fixture-password";
+const TEST_TOKEN: &str = "fixture-token";
+
+fn test_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = generated.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        generated.signing_key.serialize_der(),
+    ));
+    (cert, key)
+}
+
+fn quic_configs() -> (Arc<QuicServerConfig>, ClientConfig, Vec<u8>) {
+    let (cert, key) = test_cert();
+    let cert_der = cert.as_ref().to_vec();
+    let provider = mihomo_quic_provider();
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"h3".to_vec()];
+    server_tls.max_early_data_size = u32::MAX;
+    let server = Arc::new(QuicServerConfig::try_from(server_tls).unwrap());
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
+    (server, client, cert_der)
+}
+
+async fn dial_local(client: &ClientConfig, server: SocketAddr) -> io::Result<Dialed> {
+    let bind: SocketAddr = if server.is_ipv4() {
+        "127.0.0.1:0".parse().unwrap()
+    } else {
+        "[::1]:0".parse().unwrap()
+    };
+    let endpoint = Endpoint::client(bind)?;
+    let connection = endpoint
+        .connect_with(client.clone(), server, "localhost")
+        .map_err(io::Error::other)?
+        .await
+        .map_err(io::Error::other)?;
+    Ok(Dialed {
+        endpoint,
+        connection,
+    })
+}
+
+async fn start_echo_server(
+    bind: &str,
+    options: ServerOptions,
+) -> (
+    SocketAddr,
+    ClientConfig,
+    Vec<u8>,
+    Arc<Server>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (server_tls, client_config, cert_der) = quic_configs();
+    let socket = UdpSocket::bind(bind).await.unwrap();
+    let server = Arc::new(Server::bind(socket, server_tls, options).unwrap());
+    let address = server.local_addr().unwrap();
+    let runner = server.clone();
+    let task = tokio::spawn(async move {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                incoming = runner.accept() => {
+                    let Some(incoming) = incoming else { break };
+                    let tx = tx.clone();
+                    tasks.spawn(async move { incoming.run(tx).await; });
+                }
+                Some(request) = rx.recv() => {
+                    tasks.spawn(async move {
+                        match request {
+                            Request::Tcp(tcp) => {
+                                if matches!(&tcp.target, SocksAddr::Domain(host, _) if host == "refused.example") {
+                                    tcp.reject().await;
+                                    return;
+                                }
+                                let Ok(mut stream) = tcp.accept().await else { return };
+                                let mut buf = vec![0u8; 16 * 1024];
+                                while let Ok(n) = stream.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if stream.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = stream.shutdown().await;
+                            }
+                            Request::Udp(udp) => {
+                                while let Ok((payload, target)) = udp.association.recv_from().await {
+                                    if udp.association.send_to(&payload, &target).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        tasks.shutdown().await;
+    });
+    (address, client_config, cert_der, server, task)
+}
+
+fn dual_options() -> ServerOptions {
+    let uuid = Uuid::parse_str(TEST_UUID_STR).unwrap().into_bytes();
+    let (max_udp, max_frame) = datagram_limits(1500);
+    ServerOptions {
+        tokens: vec![v4::token(TEST_TOKEN)],
+        users: HashMap::from([(uuid, TEST_PASSWORD.to_owned())]),
+        congestion: CongestionOptions::from_config("bbr", 32, ""),
+        max_idle_time: Duration::from_secs(15),
+        authentication_timeout: Duration::from_secs(1),
+        max_udp_relay_packet_size: max_udp,
+        max_datagram_frame_size: max_frame,
+    }
+}
+
+#[test]
+fn datagram_limits_match_reference_defaults_and_caps() {
+    assert_eq!(datagram_limits(0), (1373, 1400));
+    assert_eq!(datagram_limits(1500), (1373, 1400));
+    assert_eq!(datagram_limits(1000), (1000, 1027));
+    assert_eq!(datagram_limits(1373), (1373, 1400));
+}
+
+#[tokio::test]
+async fn server_relays_v5_and_v4_tcp_and_udp_with_native_clients() {
+    let (address, client_tls, _, server, task) =
+        start_echo_server("127.0.0.1:0", dual_options()).await;
+    let uuid = Uuid::parse_str(TEST_UUID_STR).unwrap().into_bytes();
+
+    // v5 native (fragmented UDP + TCP)
+    let v5_native = v5::client::Client::new(
+        Arc::new(v5::client::ClientOptions {
+            uuid,
+            password: TEST_PASSWORD.to_owned(),
+            udp_relay_mode: UdpRelayMode::Native,
+            max_udp_relay_packet_size: v5::MAX_FRAG_SIZE,
+            max_open_streams: 32,
+        }),
+        true,
+    );
+    let dial = || dial_local(&client_tls, address);
+    let target = v5::Address::from_target("echo.example", None, 443);
+    let mut stream = v5_native.open_tcp(&target, &dial).await.unwrap();
+    echo(&mut stream, &pattern(64 * 1024, 0x11)).await;
+    stream.shutdown().await.unwrap();
+
+    let assoc = v5_native.associate(&dial).await.unwrap();
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353);
+    let big = pattern(6000, 0x22);
+    assoc.send_to(&big, dst).await.unwrap();
+    let (reply, from) = assoc.recv_from().await.unwrap();
+    assert_eq!(reply, big);
+    assert_eq!(from.socket_addr(), Some(dst));
+    assoc.close().await;
+    v5_native.close().await;
+
+    // v5 QUIC UDP mode
+    let v5_quic = v5::client::Client::new(
+        Arc::new(v5::client::ClientOptions {
+            uuid,
+            password: TEST_PASSWORD.to_owned(),
+            udp_relay_mode: UdpRelayMode::Quic,
+            max_udp_relay_packet_size: v5::MAX_FRAG_SIZE,
+            max_open_streams: 32,
+        }),
+        true,
+    );
+    let assoc = v5_quic.associate(&dial).await.unwrap();
+    let dst6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5354);
+    let payload = pattern(4096, 0x33);
+    assoc.send_to(&payload, dst6).await.unwrap();
+    let (reply, from) = assoc.recv_from().await.unwrap();
+    assert_eq!(reply, payload);
+    assert_eq!(from.socket_addr(), Some(dst6));
+    assoc.close().await;
+    v5_quic.close().await;
+
+    // v4 TCP (accept + reject) and UDP (native + quic)
+    let v4_client = v4::client::Client::new(
+        Arc::new(v4::client::ClientOptions {
+            token: v4::token(TEST_TOKEN),
+            udp_relay_mode: UdpRelayMode::Native,
+            request_timeout: Some(Duration::from_secs(3)),
+            max_udp_relay_packet_size: 1373,
+            fast_open: false,
+            max_open_streams: 32,
+        }),
+        true,
+    );
+    let mut stream = v4_client.open_tcp(&target, &dial).await.unwrap();
+    echo(&mut stream, &pattern(32 * 1024, 0x44)).await;
+    stream.shutdown().await.unwrap();
+
+    let refused = v5::Address::from_target("refused.example", None, 443);
+    assert!(v4_client.open_tcp(&refused, &dial).await.is_err());
+
+    let assoc = v4_client.associate(&dial).await.unwrap();
+    let small = pattern(512, 0x55);
+    assoc.send_to(&small, dst).await.unwrap();
+    let (reply, from) = assoc.recv_from().await.unwrap();
+    assert_eq!(reply, small);
+    assert_eq!(from.socket_addr(), Some(dst));
+    assoc.close().await;
+    v4_client.close().await;
+
+    let v4_quic = v4::client::Client::new(
+        Arc::new(v4::client::ClientOptions {
+            token: v4::token(TEST_TOKEN),
+            udp_relay_mode: UdpRelayMode::Quic,
+            request_timeout: Some(Duration::from_secs(3)),
+            max_udp_relay_packet_size: 1373,
+            fast_open: true,
+            max_open_streams: 32,
+        }),
+        true,
+    );
+    let mut stream = v4_quic.open_tcp(&target, &dial).await.unwrap();
+    echo(&mut stream, &pattern(16 * 1024, 0x66)).await;
+    stream.shutdown().await.unwrap();
+    let assoc = v4_quic.associate(&dial).await.unwrap();
+    let larger = pattern(3000, 0x77);
+    assoc.send_to(&larger, dst).await.unwrap();
+    let (reply, from) = assoc.recv_from().await.unwrap();
+    assert_eq!(reply, larger);
+    assert_eq!(from.socket_addr(), Some(dst));
+    assoc.close().await;
+    v4_quic.close().await;
+
+    server.close().await;
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn server_rejects_wrong_credentials_and_times_out_unauthenticated_peers() {
+    let mut options = dual_options();
+    options.authentication_timeout = Duration::from_millis(150);
+    let (address, client_tls, _, server, task) = start_echo_server("127.0.0.1:0", options).await;
+
+    // Wrong v5 password -> AUTHENTICATION_FAILED
+    let dialed = dial_local(&client_tls, address).await.unwrap();
+    let uuid = Uuid::parse_str(TEST_UUID_STR).unwrap().into_bytes();
+    let mut bad_token = [0u8; 32];
+    dialed
+        .connection
+        .export_keying_material(&mut bad_token, &uuid, b"wrong")
+        .unwrap();
+    let mut uni = dialed.connection.open_uni().await.unwrap();
+    uni.write_all(&v5::authenticate(uuid, bad_token))
+        .await
+        .unwrap();
+    uni.finish().unwrap();
+    let reason = dialed.connection.closed().await;
+    assert!(
+        matches!(
+            reason,
+            quinn_jls::ConnectionError::ApplicationClosed(ref frame)
+                if frame.error_code == quinn_jls::VarInt::from_u32(v5::AUTHENTICATION_FAILED)
+        ),
+        "unexpected close reason: {reason:?}"
+    );
+
+    // Wrong v4 token -> AUTHENTICATION_FAILED
+    let dialed = dial_local(&client_tls, address).await.unwrap();
+    let mut uni = dialed.connection.open_uni().await.unwrap();
+    uni.write_all(&v4::authenticate(v4::token("wrong")))
+        .await
+        .unwrap();
+    uni.finish().unwrap();
+    let reason = dialed.connection.closed().await;
+    assert!(
+        matches!(
+            reason,
+            quinn_jls::ConnectionError::ApplicationClosed(ref frame)
+                if frame.error_code == quinn_jls::VarInt::from_u32(v4::AUTHENTICATION_FAILED)
+        ),
+        "unexpected close reason: {reason:?}"
+    );
+
+    // Silent client -> AUTHENTICATION_TIMEOUT
+    let dialed = dial_local(&client_tls, address).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(2), dialed.connection.closed())
+        .await
+        .expect("server should close idle unauthenticated connection");
+    assert!(
+        matches!(
+            reason,
+            quinn_jls::ConnectionError::ApplicationClosed(ref frame)
+                if frame.error_code == quinn_jls::VarInt::from_u32(v5::AUTHENTICATION_TIMEOUT)
+        ),
+        "unexpected timeout reason: {reason:?}"
+    );
+
+    // Pre-auth Connect waits until Authenticate arrives, then proceeds.
+    let dialed = dial_local(&client_tls, address).await.unwrap();
+    let (mut send, mut recv) = dialed.connection.open_bi().await.unwrap();
+    send.write_all(&v5::connect(&v5::Address::from_target(
+        "queued.example",
+        None,
+        80,
+    )))
+    .await
+    .unwrap();
+    send.write_all(b"queued-before-auth").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut good_token = [0u8; 32];
+    dialed
+        .connection
+        .export_keying_material(&mut good_token, &uuid, TEST_PASSWORD.as_bytes())
+        .unwrap();
+    let mut uni = dialed.connection.open_uni().await.unwrap();
+    uni.write_all(&v5::authenticate(uuid, good_token))
+        .await
+        .unwrap();
+    uni.finish().unwrap();
+    let mut echoed = [0u8; 18];
+    recv.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"queued-before-auth");
+
+    server.close().await;
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn server_reports_user_handles_heartbeats_and_dissociates_udp() {
+    let (server_tls, client_tls, _) = quic_configs();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = Arc::new(Server::bind(socket, server_tls, dual_options()).unwrap());
+    let address = server.local_addr().unwrap();
+    let (tx, mut rx) = mpsc::channel(64);
+    let runner = server.clone();
+    let accept_task = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        while let Some(incoming) = runner.accept().await {
+            let tx = tx.clone();
+            tasks.spawn(async move { incoming.run(tx).await });
+        }
+        tasks.shutdown().await;
+    });
+
+    // v5: user is hyphenated UUID, heartbeat datagram is ignored, dissociate closes association
+    let dialed = dial_local(&client_tls, address).await.unwrap();
+    let uuid = Uuid::parse_str(TEST_UUID_STR).unwrap().into_bytes();
+    let mut token = [0u8; 32];
+    dialed
+        .connection
+        .export_keying_material(&mut token, &uuid, TEST_PASSWORD.as_bytes())
+        .unwrap();
+    let mut auth = dialed.connection.open_uni().await.unwrap();
+    auth.write_all(&v5::authenticate(uuid, token))
+        .await
+        .unwrap();
+    auth.finish().unwrap();
+    dialed
+        .connection
+        .send_datagram(bytes::Bytes::from(v5::heartbeat()))
+        .unwrap();
+    let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001);
+    let pkt = v5::Packet::new(7, 1, v5::Address::from_socket_addr(dst), b"hello".to_vec());
+    dialed
+        .connection
+        .send_datagram(bytes::Bytes::from(pkt.to_bytes()))
+        .unwrap();
+    let Request::Udp(udp) = rx.recv().await.unwrap() else {
+        panic!("expected UDP request");
+    };
+    assert_eq!(&*udp.user, TEST_UUID_STR);
+    let (payload, target) = udp.association.recv_from().await.unwrap();
+    assert_eq!(payload, b"hello");
+    assert_eq!(target, SocksAddr::from_socket_addr(dst));
+
+    let mut dissoc = dialed.connection.open_uni().await.unwrap();
+    dissoc.write_all(&v5::dissociate(7)).await.unwrap();
+    dissoc.finish().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), udp.association.recv_from())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        udp.association
+            .send_to(b"late", &SocksAddr::from_socket_addr(dst))
+            .await
+            .is_err()
+    );
+
+    // v4: user is empty, heartbeat uni-stream is ignored, dissociate closes association
+    let dialed4 = dial_local(&client_tls, address).await.unwrap();
+    let mut auth4 = dialed4.connection.open_uni().await.unwrap();
+    auth4
+        .write_all(&v4::authenticate(v4::token(TEST_TOKEN)))
+        .await
+        .unwrap();
+    auth4.finish().unwrap();
+    let mut hb4 = dialed4.connection.open_uni().await.unwrap();
+    hb4.write_all(&v4::heartbeat()).await.unwrap();
+    hb4.finish().unwrap();
+    let pkt4 = v4::Packet::new(9, v5::Address::from_socket_addr(dst), b"hi-v4".to_vec());
+    dialed4
+        .connection
+        .send_datagram(bytes::Bytes::from(pkt4.to_bytes()))
+        .unwrap();
+    let Request::Udp(udp4) = rx.recv().await.unwrap() else {
+        panic!("expected v4 UDP request");
+    };
+    assert_eq!(&*udp4.user, "");
+    let (payload, target) = udp4.association.recv_from().await.unwrap();
+    assert_eq!(payload, b"hi-v4");
+    assert_eq!(target, SocksAddr::from_socket_addr(dst));
+
+    let mut dissoc4 = dialed4.connection.open_uni().await.unwrap();
+    dissoc4.write_all(&v4::dissociate(9)).await.unwrap();
+    dissoc4.finish().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), udp4.association.recv_from())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        udp4.association
+            .send_to(b"late", &SocksAddr::from_socket_addr(dst))
+            .await
+            .is_err()
+    );
+
+    drop(dialed);
+    drop(dialed4);
+    server.close().await;
+    let _ = accept_task.await;
+}
+
+#[tokio::test]
+#[ignore = "needs MAHORO_TUIC_CLIENT built from rust/app-cases/fixtures/tuic-client-probe.go"]
+async fn pinned_go_clients_interoperate_with_rust_server() {
+    let probe = std::env::var_os("MAHORO_TUIC_CLIENT")
+        .expect("set MAHORO_TUIC_CLIENT to built tuic-client-probe.go");
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let (address, _, cert_der, server, task) = start_echo_server(bind, dual_options()).await;
+        let cert_hex = hex::encode(cert_der);
+        let probe = probe.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(probe)
+                .arg(address.to_string())
+                .arg(cert_hex)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "Go TUIC client probe failed on {bind}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        server.close().await;
+        let _ = task.await;
+    }
+}

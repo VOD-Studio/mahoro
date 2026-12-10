@@ -14,6 +14,7 @@ pub use super::v5::{
 use super::{Reader, Short};
 
 pub mod client;
+pub mod server;
 
 pub const VERSION: u8 = 0x04;
 

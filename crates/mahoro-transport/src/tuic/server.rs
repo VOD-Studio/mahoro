@@ -1,0 +1,698 @@
+//! TUIC v4 and v5 server (`transport/tuic/server.go`).
+//!
+//! One QUIC endpoint can accept v4 tokens, v5 UUID users, or both, dispatching each stream and
+//! datagram by its version byte. Connections enter 0.5-RTT immediately so early streams and
+//! packets can be queued behind authentication.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use quinn_jls::congestion::ControllerSwitch;
+use quinn_jls::crypto::ServerConfig as CryptoConfig;
+use quinn_jls::{
+    Connection, Endpoint, EndpointConfig, RecvStream, Runtime, SendDatagramError, SendStream,
+    ServerConfig, TokioRuntime, TransportConfig, VarInt,
+};
+use tokio::net::UdpSocket;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::task::JoinSet;
+
+use crate::shadowquic::{CongestionOptions, configure_receive_windows};
+use crate::socks5::SocksAddr;
+
+use super::types::{Failure, QuicStream, closed_error, send_uni_wait};
+use super::{UdpRelayMode, v4, v5};
+
+/// Maximum incoming bidirectional and unidirectional streams (`listener/tuic/server.go`).
+const SERVER_MAX_INCOMING_STREAMS: u32 = u32::MAX;
+/// Fallback handshake idle timeout used before starting the authentication timer.
+const HANDSHAKE_TIMEOUT_CAP: Duration = Duration::from_secs(10);
+/// Per-association incoming UDP queue depth.
+pub(crate) const UDP_ASSOCIATION_QUEUE: usize = 128;
+
+/// Computes `(max_udp_relay_packet_size, max_datagram_frame_size)` matching `listener/tuic/server.go`.
+#[must_use]
+pub fn datagram_limits(configured_packet_size: usize) -> (usize, usize) {
+    let packet_size = if configured_packet_size == 0 {
+        1500
+    } else {
+        configured_packet_size
+    };
+    let frame_size = packet_size.saturating_add(v5::PACKET_OVERHEAD).min(1400);
+    (frame_size.saturating_sub(v5::PACKET_OVERHEAD), frame_size)
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerOptions {
+    /// BLAKE3-hashed TUIC v4 tokens (`v4::token`).
+    pub tokens: Vec<[u8; 32]>,
+    /// TUIC v5 users mapped from raw UUID bytes to password.
+    pub users: HashMap<[u8; 16], String>,
+    pub congestion: Option<CongestionOptions>,
+    pub max_idle_time: Duration,
+    pub authentication_timeout: Duration,
+    /// Maximum UDP relay payload size before fragmentation (v5 caps further at [`v5::MAX_FRAG_SIZE`]).
+    pub max_udp_relay_packet_size: usize,
+    /// QUIC `max_datagram_frame_size` transport parameter.
+    pub max_datagram_frame_size: usize,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        let (max_udp_relay_packet_size, max_datagram_frame_size) = datagram_limits(1500);
+        Self {
+            tokens: Vec::new(),
+            users: HashMap::new(),
+            congestion: None,
+            max_idle_time: Duration::from_secs(15),
+            authentication_timeout: Duration::from_secs(1),
+            max_udp_relay_packet_size,
+            max_datagram_frame_size,
+        }
+    }
+}
+
+struct Policy {
+    tokens: Arc<[[u8; 32]]>,
+    users: Arc<HashMap<[u8; 16], String>>,
+    congestion: Option<CongestionOptions>,
+    max_idle_time: Duration,
+    authentication_timeout: Duration,
+    max_udp_v4: usize,
+    max_udp_v5: usize,
+}
+
+/// Listening TUIC QUIC server (`tuic.Server`).
+pub struct Server {
+    endpoint: Endpoint,
+    policy: Arc<Policy>,
+    config: Arc<ServerConfig>,
+}
+
+/// An accepted QUIC offer waiting to be driven by [`Incoming::run`].
+pub struct Incoming {
+    offer: quinn_jls::Incoming,
+    policy: Arc<Policy>,
+    config: Arc<ServerConfig>,
+}
+
+/// An authenticated proxied TCP stream from a TUIC v4 or v5 client.
+pub struct TcpRequest {
+    pub peer: SocketAddr,
+    pub local_ip: Option<IpAddr>,
+    /// Lowercase hyphenated UUID for v5, empty string for v4.
+    pub user: Arc<str>,
+    pub target: SocksAddr,
+    send: SendStream,
+    recv: RecvStream,
+    respond_v4: bool,
+}
+
+impl TcpRequest {
+    pub(crate) fn new(
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        user: Arc<str>,
+        target: SocksAddr,
+        send: SendStream,
+        recv: RecvStream,
+        respond_v4: bool,
+    ) -> Self {
+        Self {
+            peer,
+            local_ip,
+            user,
+            target,
+            send,
+            recv,
+            respond_v4,
+        }
+    }
+
+    /// Accepts the stream, sending a v4 `Response(SUCCEED)` frame first when required.
+    pub async fn accept(mut self) -> io::Result<QuicStream> {
+        if self.respond_v4 {
+            let reply = v4::response(v4::RESPONSE_SUCCEED);
+            self.send
+                .write_all(&reply)
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(QuicStream::server(self.send, self.recv, self.peer))
+    }
+
+    /// Rejects the stream, sending a v4 `Response(FAILED)` frame when required and closing it.
+    pub async fn reject(mut self) {
+        if self.respond_v4 {
+            let reply = v4::response(v4::RESPONSE_FAILED);
+            let _ = self.send.write_all(&reply).await;
+        }
+        close_stream(&mut self.send, &mut self.recv);
+    }
+}
+
+/// An authenticated UDP association from a TUIC v4 or v5 client.
+pub struct UdpRequest {
+    pub peer: SocketAddr,
+    pub local_ip: Option<IpAddr>,
+    /// Lowercase hyphenated UUID for v5, empty string for v4.
+    pub user: Arc<str>,
+    pub association: ServerAssociation,
+}
+
+/// Requests produced by a TUIC server connection.
+pub enum Request {
+    Tcp(TcpRequest),
+    Udp(UdpRequest),
+}
+
+impl Server {
+    pub fn bind(
+        socket: UdpSocket,
+        tls: Arc<dyn CryptoConfig>,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
+        let mut transport = TransportConfig::default();
+        let max_streams = VarInt::from_u32(SERVER_MAX_INCOMING_STREAMS);
+        transport
+            .max_idle_timeout(Some(
+                options.max_idle_time.try_into().map_err(io::Error::other)?,
+            ))
+            .max_concurrent_bidi_streams(max_streams)
+            .max_concurrent_uni_streams(max_streams)
+            .max_datagram_frame_size(
+                VarInt::try_from(options.max_datagram_frame_size).map_err(io::Error::other)?,
+            );
+        configure_receive_windows(&mut transport, VarInt::from_u32(0), VarInt::from_u32(0));
+
+        let mut config = ServerConfig::with_crypto(tls);
+        config.transport_config(Arc::new(transport));
+        let config = Arc::new(config);
+
+        let runtime = Arc::new(TokioRuntime);
+        let socket = runtime.wrap_udp_socket(socket.into_std()?)?;
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some((*config).clone()),
+            socket,
+            runtime,
+        )?;
+        let policy = Arc::new(Policy {
+            tokens: Arc::from(options.tokens),
+            users: Arc::new(options.users),
+            congestion: options.congestion,
+            max_idle_time: options.max_idle_time,
+            authentication_timeout: options.authentication_timeout,
+            max_udp_v4: options.max_udp_relay_packet_size,
+            max_udp_v5: options.max_udp_relay_packet_size.min(v5::MAX_FRAG_SIZE),
+        });
+        Ok(Self {
+            endpoint,
+            policy,
+            config,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    pub async fn accept(&self) -> Option<Incoming> {
+        Some(Incoming {
+            offer: self.endpoint.accept().await?,
+            policy: self.policy.clone(),
+            config: self.config.clone(),
+        })
+    }
+
+    pub async fn close(&self) {
+        self.endpoint.close(0u32.into(), b"listener closed");
+        self.endpoint.wait_idle().await;
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.endpoint.close(0u32.into(), b"listener closed");
+    }
+}
+
+impl Incoming {
+    /// Drives one accepted QUIC connection until it closes or authentication fails.
+    pub async fn run(self, requests: mpsc::Sender<Request>) {
+        let control = ControllerSwitch::default();
+        let mut config = self.config.as_ref().clone();
+        let mut transport = config.transport.as_ref().clone();
+        transport.congestion_controller_switch(control.clone());
+        config.transport_config(Arc::new(transport));
+        let Ok(connecting) = self.offer.accept_with(Arc::new(config)) else {
+            return;
+        };
+        let connection = match connecting.into_0rtt() {
+            Ok(connection) => connection,
+            Err(connecting) => match connecting.await {
+                Ok(connection) => connection,
+                Err(_) => return,
+            },
+        };
+        if let Some(congestion) = self.policy.congestion {
+            congestion.select(&control);
+        }
+
+        let v4_handler = (!self.policy.tokens.is_empty()).then(|| {
+            Arc::new(v4::server::Handler::new(
+                self.policy.tokens.clone(),
+                self.policy.max_udp_v4,
+            ))
+        });
+        let v5_handler = (!self.policy.users.is_empty()).then(|| {
+            Arc::new(v5::server::Handler::new(
+                self.policy.users.clone(),
+                self.policy.max_udp_v5,
+            ))
+        });
+
+        let mut tasks = JoinSet::new();
+
+        // Authentication timeout starts after the QUIC handshake finishes (or its idle timeout).
+        {
+            let connection = connection.clone();
+            let v4_handler = v4_handler.clone();
+            let v5_handler = v5_handler.clone();
+            let handshake_limit = self.policy.max_idle_time.min(HANDSHAKE_TIMEOUT_CAP);
+            let auth_timeout = self.policy.authentication_timeout;
+            tasks.spawn(async move {
+                if let Ok(Err(_)) =
+                    tokio::time::timeout(handshake_limit, connection.authenticated()).await
+                {
+                    return;
+                }
+                tokio::time::sleep(auth_timeout).await;
+                let ok = v4_handler.as_ref().is_some_and(|h| h.auth_ok())
+                    || v5_handler.as_ref().is_some_and(|h| h.auth_ok());
+                if !ok {
+                    if let Some(handler) = &v4_handler {
+                        handler.handle_timeout(&connection);
+                    }
+                    if let Some(handler) = &v5_handler {
+                        handler.handle_timeout(&connection);
+                    }
+                }
+            });
+        }
+
+        let bi_loop = {
+            let connection = connection.clone();
+            let v4_handler = v4_handler.clone();
+            let v5_handler = v5_handler.clone();
+            let requests = requests.clone();
+            async move {
+                let mut streams = JoinSet::new();
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    while streams.try_join_next().is_some() {}
+                    let connection = connection.clone();
+                    let v4_handler = v4_handler.clone();
+                    let v5_handler = v5_handler.clone();
+                    let requests = requests.clone();
+                    streams.spawn(async move {
+                        let mut version = [0u8; 1];
+                        if recv.read_exact(&mut version).await.is_err() {
+                            close_stream(&mut send, &mut recv);
+                            return;
+                        }
+                        match version[0] {
+                            v4::VERSION if v4_handler.is_some() => {
+                                if let Some(handler) = v4_handler {
+                                    handler
+                                        .handle_stream(send, recv, &connection, &requests)
+                                        .await;
+                                }
+                            }
+                            v5::VERSION if v5_handler.is_some() => {
+                                if let Some(handler) = v5_handler {
+                                    handler
+                                        .handle_stream(send, recv, &connection, &requests)
+                                        .await;
+                                }
+                            }
+                            _ => close_stream(&mut send, &mut recv),
+                        }
+                    });
+                }
+                streams.shutdown().await;
+            }
+        };
+
+        let uni_loop = {
+            let connection = connection.clone();
+            let v4_handler = v4_handler.clone();
+            let v5_handler = v5_handler.clone();
+            let requests = requests.clone();
+            async move {
+                let mut streams = JoinSet::new();
+                while let Ok(mut recv) = connection.accept_uni().await {
+                    while streams.try_join_next().is_some() {}
+                    let connection = connection.clone();
+                    let v4_handler = v4_handler.clone();
+                    let v5_handler = v5_handler.clone();
+                    let requests = requests.clone();
+                    streams.spawn(async move {
+                        let mut version = [0u8; 1];
+                        if recv.read_exact(&mut version).await.is_ok() {
+                            match version[0] {
+                                v4::VERSION => {
+                                    if let Some(handler) = v4_handler {
+                                        handler
+                                            .handle_uni_stream(&mut recv, &connection, &requests)
+                                            .await;
+                                    }
+                                }
+                                v5::VERSION => {
+                                    if let Some(handler) = v5_handler {
+                                        handler
+                                            .handle_uni_stream(&mut recv, &connection, &requests)
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = recv.stop(VarInt::from_u32(0));
+                    });
+                }
+                streams.shutdown().await;
+            }
+        };
+
+        let datagram_loop = {
+            let connection = connection.clone();
+            let v4_handler = v4_handler.clone();
+            let v5_handler = v5_handler.clone();
+            let requests = requests.clone();
+            async move {
+                let mut pending = JoinSet::new();
+                while let Ok(message) = connection.read_datagram().await {
+                    while pending.try_join_next().is_some() {}
+                    let Some(&version) = message.first() else {
+                        continue;
+                    };
+                    match version {
+                        v4::VERSION => {
+                            if let Some(handler) = &v4_handler {
+                                if let Some(request) =
+                                    handler.handle_datagram_fast(&message, &connection)
+                                {
+                                    let _ = requests.send(request).await;
+                                } else if handler.auth_pending() {
+                                    let handler = handler.clone();
+                                    let connection = connection.clone();
+                                    let requests = requests.clone();
+                                    pending.spawn(async move {
+                                        handler
+                                            .handle_datagram(&message, &connection, &requests)
+                                            .await;
+                                    });
+                                }
+                            }
+                        }
+                        v5::VERSION => {
+                            if let Some(handler) = &v5_handler {
+                                if let Some(request) =
+                                    handler.handle_datagram_fast(&message, &connection)
+                                {
+                                    let _ = requests.send(request).await;
+                                } else if handler.auth_pending() {
+                                    let handler = handler.clone();
+                                    let connection = connection.clone();
+                                    let requests = requests.clone();
+                                    pending.spawn(async move {
+                                        handler
+                                            .handle_datagram(&message, &connection, &requests)
+                                            .await;
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pending.shutdown().await;
+            }
+        };
+
+        tokio::join!(bi_loop, uni_loop, datagram_loop);
+        tasks.shutdown().await;
+        if let Some(handler) = v4_handler {
+            handler.close_all();
+        }
+        if let Some(handler) = v5_handler {
+            handler.close_all();
+        }
+    }
+}
+
+/// Server-side UDP association multiplexed over a TUIC v4 or v5 QUIC connection.
+pub struct ServerAssociation {
+    version: AssocVersion,
+    connection: Connection,
+    mode: Arc<AtomicU8>,
+    max_udp_relay_packet_size: usize,
+    write_closed: Arc<AtomicBool>,
+    incoming: AsyncMutex<mpsc::Receiver<(SocksAddr, Vec<u8>)>>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AssocVersion {
+    V4(u32),
+    V5(u16),
+}
+
+impl ServerAssociation {
+    pub(crate) fn new(
+        version: AssocVersion,
+        connection: Connection,
+        mode: Arc<AtomicU8>,
+        max_udp_relay_packet_size: usize,
+        write_closed: Arc<AtomicBool>,
+        incoming: mpsc::Receiver<(SocksAddr, Vec<u8>)>,
+        on_drop: Box<dyn FnOnce() + Send + Sync>,
+    ) -> Self {
+        Self {
+            version,
+            connection,
+            mode,
+            max_udp_relay_packet_size,
+            write_closed,
+            incoming: AsyncMutex::new(incoming),
+            on_drop: Some(on_drop),
+        }
+    }
+
+    /// Receives the next reassembled UDP payload and target address from the client.
+    pub async fn recv_from(&self) -> io::Result<(Vec<u8>, SocksAddr)> {
+        let (target, payload) = self
+            .incoming
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(closed_error)?;
+        Ok((payload, target))
+    }
+
+    /// Sends one UDP reply back to the client using the association's current relay mode.
+    pub async fn send_to(&self, payload: &[u8], source: &SocksAddr) -> io::Result<usize> {
+        if self.write_closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
+        let mode = decode_mode(self.mode.load(Ordering::Relaxed));
+        let address = v5::Address::from_socks_addr(source);
+        match self.version {
+            AssocVersion::V4(assoc_id) => {
+                if mode == UdpRelayMode::Native && payload.len() > self.max_udp_relay_packet_size {
+                    return Err(io::Error::other(SendDatagramError::TooLarge));
+                }
+                let packet = v4::Packet::new(assoc_id, address, payload.to_vec());
+                match mode {
+                    UdpRelayMode::Quic => {
+                        send_uni_wait(&self.connection, &packet.to_bytes())
+                            .await
+                            .map_err(Failure::into_io)?;
+                    }
+                    UdpRelayMode::Native => {
+                        send_datagram(&self.connection, packet.to_bytes())
+                            .await
+                            .map_err(Failure::into_io)?;
+                    }
+                }
+            }
+            AssocVersion::V5(assoc_id) => {
+                if payload.len() > usize::from(u16::MAX) {
+                    return Err(io::Error::other(SendDatagramError::TooLarge));
+                }
+                let packet = v5::Packet::new(
+                    assoc_id,
+                    rand::random::<u32>() as u16,
+                    address,
+                    payload.to_vec(),
+                );
+                match mode {
+                    UdpRelayMode::Quic => {
+                        send_uni_wait(&self.connection, &packet.to_bytes())
+                            .await
+                            .map_err(Failure::into_io)?;
+                    }
+                    UdpRelayMode::Native => {
+                        let limit = self.max_udp_relay_packet_size;
+                        let result = if packet.data.len() > limit {
+                            send_v5_fragments(&self.connection, &packet, limit).await
+                        } else {
+                            send_datagram(&self.connection, packet.to_bytes()).await
+                        };
+                        match result {
+                            Err(Failure::TooLarge) => {
+                                let size = self.connection.max_datagram_size().unwrap_or_default();
+                                send_v5_fragments(
+                                    &self.connection,
+                                    &packet,
+                                    size.saturating_sub(v5::PACKET_OVERHEAD),
+                                )
+                                .await
+                                .map_err(Failure::into_io)?;
+                            }
+                            Err(failure) => return Err(failure.into_io()),
+                            Ok(()) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(payload.len())
+    }
+}
+
+impl Drop for ServerAssociation {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+async fn send_v5_fragments(
+    connection: &Connection,
+    packet: &v5::Packet,
+    frag_size: usize,
+) -> Result<(), Failure> {
+    let datagrams = v5::frag::fragments(packet, frag_size)
+        .ok_or_else(|| Failure::Other(io::Error::other("TUIC fragment size must be positive")))?;
+    for datagram in datagrams {
+        send_datagram(connection, datagram).await?;
+    }
+    Ok(())
+}
+
+async fn send_datagram(connection: &Connection, datagram: Vec<u8>) -> Result<(), Failure> {
+    connection
+        .send_datagram_wait(Bytes::from(datagram))
+        .await
+        .map_err(Failure::datagram)
+}
+
+pub(crate) fn close_stream(send: &mut SendStream, recv: &mut RecvStream) {
+    let _ = send.finish();
+    let _ = recv.stop(VarInt::from_u32(0));
+}
+
+pub(crate) const fn encode_mode(mode: UdpRelayMode) -> u8 {
+    match mode {
+        UdpRelayMode::Quic => 0,
+        UdpRelayMode::Native => 1,
+    }
+}
+
+const fn decode_mode(raw: u8) -> UdpRelayMode {
+    match raw {
+        0 => UdpRelayMode::Quic,
+        _ => UdpRelayMode::Native,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum AuthState {
+    Pending,
+    Accepted(Arc<str>),
+    Rejected,
+}
+
+/// One-shot authentication gate shared by all tasks serving a QUIC connection (`authOnce` + `authCh`).
+pub(crate) struct AuthGate {
+    state: watch::Sender<AuthState>,
+    settled: AtomicBool,
+}
+
+impl AuthGate {
+    pub(crate) fn new() -> Self {
+        let (state, _) = watch::channel(AuthState::Pending);
+        Self {
+            state,
+            settled: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn is_ok(&self) -> bool {
+        matches!(&*self.state.borrow(), AuthState::Accepted(_))
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        !self.settled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn current_user(&self) -> Option<Arc<str>> {
+        match &*self.state.borrow() {
+            AuthState::Accepted(user) => Some(user.clone()),
+            AuthState::Pending | AuthState::Rejected => None,
+        }
+    }
+
+    /// Resolves authentication once. Returns `true` if this call settled the gate.
+    pub(crate) fn settle(&self, user: Option<Arc<str>>) -> bool {
+        if self.settled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let next = match user {
+            Some(user) => AuthState::Accepted(user),
+            None => AuthState::Rejected,
+        };
+        self.state.send_replace(next);
+        true
+    }
+
+    pub(crate) fn reject_if_pending(&self) {
+        self.settle(None);
+    }
+
+    /// Waits until authentication settles, returning the authenticated username if accepted.
+    pub(crate) async fn wait(&self) -> Option<Arc<str>> {
+        let mut rx = self.state.subscribe();
+        loop {
+            match &*rx.borrow_and_update() {
+                AuthState::Pending => {}
+                AuthState::Accepted(user) => return Some(user.clone()),
+                AuthState::Rejected => return None,
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

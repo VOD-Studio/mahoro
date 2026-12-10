@@ -130,6 +130,33 @@ impl Tls {
             version2,
         })
     }
+
+    pub(super) fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), ErrorStack> {
+        // SAFETY: `self.ssl` is valid and all slices remain live for the duration of the FFI call.
+        // OpenSSL's `SSL_export_keying_material` accepts arbitrary byte slices for label and context.
+        let ok = unsafe {
+            sys::SSL_export_keying_material(
+                self.ssl.as_ptr(),
+                output.as_mut_ptr(),
+                output.len(),
+                label.as_ptr().cast(),
+                label.len(),
+                context.as_ptr(),
+                context.len(),
+                1,
+            )
+        };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(ErrorStack::get())
+        }
+    }
 }
 
 fn lock(records: &Mutex<Records>) -> MutexGuard<'_, Records> {

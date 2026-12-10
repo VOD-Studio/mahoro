@@ -5,12 +5,17 @@
 //! (`EOF`) from a partial one (`unexpected EOF`).
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use quinn_jls::RecvStream;
 
 use super::{Reader, Short};
+use crate::socks5::SocksAddr;
 
 pub mod client;
 pub mod frag;
+pub mod server;
 
 pub const VERSION: u8 = 0x05;
 
@@ -145,6 +150,88 @@ impl Address {
     #[must_use]
     pub fn domain(&self) -> Option<&[u8]> {
         (self.kind == ATYP_DOMAIN).then(|| self.addr.get(1..).unwrap_or_default())
+    }
+
+    /// Converts into a [`SocksAddr`]; returns `None` for `ATYP_NONE` or unknown types.
+    #[must_use]
+    pub fn to_socks_addr(&self) -> Option<SocksAddr> {
+        match self.kind {
+            ATYP_IPV4 => {
+                let octets = <[u8; 4]>::try_from(self.addr.as_slice()).ok()?;
+                Some(SocksAddr::Ipv4(Ipv4Addr::from(octets), self.port))
+            }
+            ATYP_IPV6 => {
+                let octets = <[u8; 16]>::try_from(self.addr.as_slice()).ok()?;
+                Some(SocksAddr::Ipv6(Ipv6Addr::from(octets), self.port))
+            }
+            ATYP_DOMAIN => {
+                let host = String::from_utf8_lossy(self.domain()?).into_owned();
+                Some(SocksAddr::Domain(host, self.port))
+            }
+            _ => None,
+        }
+    }
+
+    /// Encodes a [`SocksAddr`] in TUIC wire format.
+    #[must_use]
+    pub fn from_socks_addr(address: &SocksAddr) -> Self {
+        match address {
+            SocksAddr::Ipv4(ip, port) => Self {
+                kind: ATYP_IPV4,
+                addr: ip.octets().to_vec(),
+                port: *port,
+            },
+            SocksAddr::Ipv6(ip, port) => Self {
+                kind: ATYP_IPV6,
+                addr: ip.octets().to_vec(),
+                port: *port,
+            },
+            SocksAddr::Domain(host, port) => Self::from_target(host, None, *port),
+        }
+    }
+
+    /// Reads an address directly from a QUIC receive stream without over-reading trailing bytes.
+    pub(crate) async fn read_stream(recv: &mut RecvStream, allow_none: bool) -> io::Result<Self> {
+        let mut kind = [0u8; 1];
+        recv.read_exact(&mut kind).await.map_err(io::Error::other)?;
+        let kind = kind[0];
+        let addr = match kind {
+            ATYP_IPV4 => {
+                let mut bytes = [0u8; 4];
+                recv.read_exact(&mut bytes)
+                    .await
+                    .map_err(io::Error::other)?;
+                bytes.to_vec()
+            }
+            ATYP_IPV6 => {
+                let mut bytes = [0u8; 16];
+                recv.read_exact(&mut bytes)
+                    .await
+                    .map_err(io::Error::other)?;
+                bytes.to_vec()
+            }
+            ATYP_DOMAIN => {
+                let mut len = [0u8; 1];
+                recv.read_exact(&mut len).await.map_err(io::Error::other)?;
+                let mut bytes = vec![0u8; 1 + usize::from(len[0])];
+                bytes[0] = len[0];
+                recv.read_exact(&mut bytes[1..])
+                    .await
+                    .map_err(io::Error::other)?;
+                bytes
+            }
+            _ => Vec::new(),
+        };
+        let port = if allow_none && kind == ATYP_NONE {
+            0
+        } else {
+            let mut bytes = [0u8; 2];
+            recv.read_exact(&mut bytes)
+                .await
+                .map_err(io::Error::other)?;
+            u16::from_be_bytes(bytes)
+        };
+        Ok(Self { kind, addr, port })
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {

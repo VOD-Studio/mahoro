@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **88 / 187**。TUIC v4 和 v5 出站已接入守护进程，TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **92 / 187**。TUIC v4 和 v5 客户端、服务端传输层和出站已迁移，TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -285,6 +285,7 @@
 - TUIC v5 客户端已迁移。每个客户端维持一条 QUIC 连接，建连后以 UUID 为标签、密码为上下文导出 TLS 密钥，用于鉴权。TCP 流写入连接命令后直接转发。参考实现的流没有 `CloseWrite`，转发一侧读完时 Go 会整体关闭该流，所以 `shutdown` 同样结束发送并以代码 0 停止接收，之后的读取返回本地取消错误。UDP 关联使用随机 ID。原生模式按 `max-udp-relay-packet-size` 或 QUIC 数据报上限分片，QUIC 模式每个包占一条单向流。收到的包先写入该关联的字节流，再解码和重组。打开的流数达到上限时，连接池改用新客户端；TCP 和 UDP 各用各的客户端。quic-go 的连接错误都经 `Unwrap` 链到 `net.ErrClosed`，而它实现了 `net.Error`，所以任何连接错误（包括服务端主动关闭和鉴权失败）都会让下一次请求重新建连；流错误和流数上限不会。连接已被对端关闭时不再本地关闭，读取方仍看到对端的关闭原因。与固定版 Go 服务端互通 **4/4**：IPv4 原生中继和 IPv6 QUIC 中继下，域名、IPv4、IPv6 三种 TCP 目标各回显 128 KiB；UDP 覆盖 5 字节、3000 字节分片和 IPv4 映射地址。另外核对了鉴权失败的关闭码、失败后重新建连，以及流数达到上限时换用新客户端。连接、流计数、UDP 关联输入和流类型与 v4 共用 `tuic/types.rs`。[Go 服务端](app-cases/fixtures/tuic-peer.go)
 - TUIC v4 已迁移线格式和客户端。鉴权发送 `token` 的 BLAKE3 哈希，UDP 关联 ID 为 32 位，UDP 包不分片，原生模式下超过 `max-udp-relay-packet-size` 的包直接报 `DATAGRAM frame too large`。地址构造与 v5 相同，但没有 `ATYP_NONE`，任何类型都带端口。v4 服务端对每个连接命令回复 `Response`：客户端默认在 `request-timeout` 内等待回复后才返回流；开启 `fast-open` 时立即返回，首次读取再等待。回复失败（`0xff`）报 `connect failed`，其他回复码都视为成功；读取失败会关闭该流，之后的读取都返回同一错误，但不替换连接。参考实现只为 UDP 客户端读取数据报（原生模式）或单向流（QUIC 模式），所以纯 TCP 客户端在连接被关闭后，要等下一次开流失败才重新建连。错误 token 时，每次请求交替出现“建连后回复失败”和“开流失败并丢弃连接”，Rust 相同。Go 向量覆盖 **4/4** 组 token 哈希、**9/9** 组命令编码、**8/8** 组连接目标、**5/5** 组 UDP 目标、**26/26** 组包解码和 **9/9** 组回复解码。与固定版 Go 服务端互通 **4/4**：IPv4 原生中继加等待回复、IPv6 QUIC 中继加 `fast-open` 的 TCP 回显与 UDP 往返，错误 token、失败回复和回复超时。Go 服务端同时接受 v4 token 与 v5 用户，`refused.example` 的连接命令回复失败，`slow.example` 一秒后才回复。[线格式探针](app-cases/fixtures/tuic-v4-wire-probe_test.go) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/v4/protocol.go)
 - TUIC 出站（`type: tuic`）已接入，配置了 `token` 时走 v4，否则走 v5。默认值与参考实现一致：ALPN `h3`，`heartbeat-interval` 10 秒，`max-udp-relay-packet-size` 1252，`max-open-streams` 100（客户端按 90 计，服务端可开 110 条流），`cwnd` 32。DATAGRAM 帧上限默认为包大小加 27，最大 1400，包大小再按帧上限减 27 重算并封顶 1170。`recv-window-conn` 设流窗口，`recv-window` 设连接窗口，未设时初始为 15 MiB、64 MiB 的十分之一。`ip` 只替换拨号地址，SNI 仍默认用 `server`；`disable-sni` 不发送 SNI 并跳过默认校验，指纹和 `name-cert-verify` 仍生效。参考实现只解析 `ech-opts` 而不使用，Rust 相同；参考实现没有会话缓存，`reduce-rtt` 不会产生 0-RTT，Rust 也关闭了 TLS 会话恢复。quic-go 会把 keep-alive 间隔压到协商空闲超时的一半，vendored quinn 为此新增可选开关 `keep_alive_within_idle_timeout`，TUIC 启用；初始包大小按 quic-go 取 1280。`udp-over-stream` 版本 0 和 1 走旧版 UoT，2 走 v2，其他值报与 Go 相同的错误；v2 请求头由 Rust 先行写出，参考实现随首个包写出，服务端收到的内容相同。服务端返回的 UDP 源地址沿用 Go 的处理：地址字节为 4 或 16 字节时视为 IP，其他长度在 Go 中是无效地址，Rust 记为 `0.0.0.0` 加原端口。v4 的 `request-timeout` 默认 8000 毫秒，包大小不封顶 1170，也不做下限处理。守护进程实机对照固定版 Mihomo、独立二进制和 Front Door 各 **13/13**，比较固定版 Go 服务端看到的连接数、SNI 与 ALPN、TCP 目标与关闭、UDP 目标与长度和 UoT 请求，覆盖受信 CA、IPv6 跳过校验加 QUIC 中继与两条流上限、指纹加禁用 SNI、`name-cert-verify` 加 `dialer-proxy` 和 BBR、ECH 选项、两种 UoT、错误指纹（各 20 次握手）和错误密码（每次请求重新建连），以及 v4 的原生中继、IPv6 QUIC 中继加 `fast-open`、UoT v2 加 `fast-open` 和错误 token（两次请求共 10 条连接）。Front Door 回退日志为空。[实机对照](app-cases/tuic-outbound-parity.py) · [固定版出站](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/adapter/outbound/tuic.go)
+- TUIC v4 和 v5 服务端传输层已迁移。单个 QUIC 端点可同时接受 v4 token 与 v5 UUID 用户，按首字节分派双向流、单向流和数据报。连接进入 0.5-RTT，握手完成（或超过握手空闲超时）后再按 `authentication-timeout` 计时，超时以 `0xfffffff2` 关闭，鉴权失败以 `0xfffffff1` 关闭。鉴权完成前到达的 `Connect` 与 UDP 包排队等待鉴权结果；v4 接收或拒绝 TCP 请求时先写出 `Response` 帧再移交流，v5 传递连字符小写 UUID 作为用户名并支持原生分片重组与回包分片，`Dissociate` 立即关闭对应关联与回写。同时修复 OpenSSL QUIC 服务端密钥导出以支持任意二进制标签（TUIC v5 16 字节 UUID）。固定版 Go 客户端在 IPv4 与 IPv6 双栈下与 Rust 服务端互通 **2/2**，覆盖 v5 原生分片与 QUIC 模式 UDP、128 KiB TCP、v4 普通与 `fast-open` TCP、拒绝目标及两种 UDP 模式；原生单元测试覆盖错误凭据、鉴权超时、先发 `Connect` 后鉴权、心跳与 `Dissociate`。[Go 客户端探针](app-cases/fixtures/tuic-client-probe.go) · [固定版服务端](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/server.go)
 
 ## VLESS UDP
 
@@ -762,28 +763,12 @@ PY
     "$PWD/reference/mihomo/transport/tuic/v4/mahoro_wire_probe_test.go" \
     "$PWD/rust/app-cases/fixtures/tuic-v4-wire-probe_test.go" > "$tuic_overlay"
   go -C reference/mihomo test -mod=readonly -overlay="$tuic_overlay" ./transport/tuic/v4 \
-    -run '^TestMahoroTuicV4WireProbe
-go -C reference/mihomo build -mod=readonly -o /tmp/mahoro-tuic-peer ../../rust/app-cases/fixtures/tuic-peer.go
-MAHORO_TUIC_PEER=/tmp/mahoro-tuic-peer cargo test -p mahoro-transport --lib tuic -- --include-ignored
-cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml --target-dir target/quinn-proto-jls keep_alive_within_negotiated_idle_timeout
-cargo build -p mahoro-cli && cargo build --manifest-path rust/app/Cargo.toml
-python3 rust/app-cases/tuic-outbound-parity.py --peer /tmp/mahoro-tuic-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
-```
-
-## 后续兼容范围
-
-- DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 TUIC 和 Mieru。部分传输选项已能从 URI 解析，REALITY 和 XHTTP 仍需接通。
-- 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
-- macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。命名 HTTP、SOCKS 和 Mixed 的 REALITY 仍待接入。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
-- 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
-- Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
-- 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。
- -count=1 -v |
+    -run '^TestMahoroTuicV4WireProbe$' -count=1 -v |
     sed -n 's/^TUICV4|//p' | cmp - rust/app-cases/fixtures/tuic-v4-wire-vectors.txt
-  cargo test -p mahoro-transport --lib tuic
 )
 go -C reference/mihomo build -mod=readonly -o /tmp/mahoro-tuic-peer ../../rust/app-cases/fixtures/tuic-peer.go
-MAHORO_TUIC_PEER=/tmp/mahoro-tuic-peer cargo test -p mahoro-transport --lib tuic::v5::client -- --include-ignored
+go -C reference/mihomo build -mod=readonly -o /tmp/mahoro-tuic-client ../../rust/app-cases/fixtures/tuic-client-probe.go
+MAHORO_TUIC_PEER=/tmp/mahoro-tuic-peer MAHORO_TUIC_CLIENT=/tmp/mahoro-tuic-client cargo test -p mahoro-transport --lib tuic -- --include-ignored
 cargo test --manifest-path vendor/quinn-proto-jls/Cargo.toml --target-dir target/quinn-proto-jls keep_alive_within_negotiated_idle_timeout
 cargo build -p mahoro-cli && cargo build --manifest-path rust/app/Cargo.toml
 python3 rust/app-cases/tuic-outbound-parity.py --peer /tmp/mahoro-tuic-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo

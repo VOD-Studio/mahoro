@@ -1,4 +1,4 @@
-//! TUIC client transport (`transport/tuic/`).
+//! TUIC client and server transport (`transport/tuic/`).
 //!
 //! Congestion controllers are shared with ShadowQUIC, which reuses the reference's
 //! `tuic/common.SetCongestionController`; see [`crate::shadowquic::CongestionOptions`].
@@ -6,6 +6,7 @@
 #[cfg(test)]
 mod go_peer;
 pub mod pool;
+pub mod server;
 pub mod types;
 pub mod v4;
 pub mod v5;

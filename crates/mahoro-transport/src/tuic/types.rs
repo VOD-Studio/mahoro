@@ -110,6 +110,14 @@ fn open_uni_now(connection: &Connection) -> Result<SendStream, Failure> {
     }
 }
 
+/// Sends one command on its own unidirectional stream, waiting for peer stream credits.
+pub(crate) async fn send_uni_wait(connection: &Connection, payload: &[u8]) -> Result<(), Failure> {
+    let mut stream = connection.open_uni().await.map_err(Failure::Connection)?;
+    stream.write_all(payload).await.map_err(Failure::write)?;
+    let _ = stream.finish();
+    Ok(())
+}
+
 /// Sends one command on its own unidirectional stream.
 pub(crate) async fn send_uni(connection: &Connection, payload: &[u8]) -> Result<(), Failure> {
     let mut stream = open_uni_now(connection)?;
@@ -315,7 +323,7 @@ pub struct QuicStream {
     recv: RecvStream,
     remote: SocketAddr,
     closed: bool,
-    _client: Arc<dyn Any + Send + Sync>,
+    _client: Option<Arc<dyn Any + Send + Sync>>,
     release: Option<Release>,
 }
 
@@ -333,8 +341,19 @@ impl QuicStream {
             recv,
             remote: conn.connection.remote_address(),
             closed: false,
-            _client: client.clone(),
+            _client: Some(client.clone()),
             release: Some(Box::new(move || session.release(release))),
+        }
+    }
+
+    pub(crate) fn server(send: SendStream, recv: RecvStream, remote: SocketAddr) -> Self {
+        Self {
+            send,
+            recv,
+            remote,
+            closed: false,
+            _client: None,
+            release: None,
         }
     }
 
