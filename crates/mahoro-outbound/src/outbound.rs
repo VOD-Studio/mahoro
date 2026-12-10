@@ -94,6 +94,7 @@ mod tuic;
 mod websocket;
 #[cfg(feature = "proto-wireguard")]
 mod wireguard;
+mod xhttp;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
 async fn resolve_target_addrs(
@@ -144,7 +145,7 @@ fn metadata_to_socks_addr(metadata: &Metadata) -> io::Result<SocksAddr> {
     }
 }
 
-/// Optional stream transport wrapper (`tcp`, `ws`, `httpupgrade`, `http`, `h2`, or `grpc`).
+/// Optional stream transport wrapper (`tcp`, `ws`, `httpupgrade`, `http`, `h2`, `grpc`, or `xhttp`).
 #[derive(Debug, Clone, Default)]
 pub enum StreamNetwork {
     #[default]
@@ -157,6 +158,7 @@ pub enum StreamNetwork {
         client: Arc<GrpcClient>,
         authority: String,
     },
+    Xhttp(Arc<xhttp::Network>),
 }
 
 #[derive(Clone, Copy)]
@@ -531,6 +533,9 @@ async fn dial_server_stream(
     network: &StreamNetwork,
     ctx: &DialContext,
 ) -> io::Result<BoxedStream> {
+    if matches!(network, StreamNetwork::Xhttp(_)) {
+        return Err(io::Error::other("XHTTP is only available for VLESS"));
+    }
     let context;
     let ctx = if matches!(
         network,
@@ -584,7 +589,7 @@ async fn dial_server_stream(
         StreamNetwork::Http2(options) => Box::new(
             tokio::time::timeout(DEFAULT_TCP_TIMEOUT, connect_http2(stream, options)).await??,
         ),
-        StreamNetwork::Grpc { .. } => unreachable!(),
+        StreamNetwork::Grpc { .. } | StreamNetwork::Xhttp(_) => unreachable!(),
     };
 
     Ok(with_remote_ip(stream, peer))
@@ -2149,7 +2154,7 @@ pub struct VlessAdapter {
     encryption: Option<Arc<VlessEncryptionClient>>,
     tls: Option<TlsClientOptions>,
     client_key_files: Option<ClientKeyFiles>,
-    tls_layer: TlsLayer,
+    tls_layer: Arc<TlsLayer>,
     network: StreamNetwork,
     udp: bool,
     udp_mode: VlessUdpMode,
@@ -2203,7 +2208,7 @@ impl VlessAdapter {
             encryption,
             tls,
             client_key_files: None,
-            tls_layer: TlsLayer::Standard,
+            tls_layer: Arc::new(TlsLayer::Standard),
             network,
             udp,
             udp_mode: VlessUdpMode::Xudp,
@@ -2218,6 +2223,9 @@ impl VlessAdapter {
     }
 
     async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        if let StreamNetwork::Xhttp(network) = &self.network {
+            return network.connect(ctx).await;
+        }
         let tls_options = match &self.tls {
             Some(options) => {
                 Some(ClientKeyFiles::tls_options(options, self.client_key_files.as_ref()).await?)
@@ -2248,7 +2256,7 @@ impl VlessAdapter {
             ));
         };
         if !matches!(self.network, StreamNetwork::Tcp)
-            || !matches!(self.tls_layer, TlsLayer::Standard | TlsLayer::Reality(_))
+            || !matches!(*self.tls_layer, TlsLayer::Standard | TlsLayer::Reality(_))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2273,7 +2281,7 @@ impl VlessAdapter {
         options
             .custom_ca_pems
             .extend_from_slice(ctx.custom_trust_certificates());
-        let stream = if let TlsLayer::Reality(reality) = &self.tls_layer {
+        let stream = if let TlsLayer::Reality(reality) = self.tls_layer.as_ref() {
             let server_name = options
                 .server_name
                 .as_deref()
@@ -3954,7 +3962,8 @@ fn parse_base_proxy(
                     StreamNetwork::Tcp
                     | StreamNetwork::Http1(_)
                     | StreamNetwork::Http2(_)
-                    | StreamNetwork::Grpc { .. } => trojan::DEFAULT_ALPN,
+                    | StreamNetwork::Grpc { .. }
+                    | StreamNetwork::Xhttp(_) => trojan::DEFAULT_ALPN,
                     StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_) => trojan::DEFAULT_WS_ALPN,
                 };
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
@@ -4057,9 +4066,9 @@ fn parse_base_proxy(
                 udp,
             )?;
             if let Some(jls) = jls {
-                adapter.tls_layer = jls;
+                adapter.tls_layer = Arc::new(jls);
             } else if let Some(reality) = reality {
-                adapter.tls_layer = TlsLayer::Reality(reality);
+                adapter.tls_layer = Arc::new(TlsLayer::Reality(reality));
             } else if let Some(tls) = &mut adapter.tls {
                 let text = |key| {
                     fields
@@ -4074,6 +4083,10 @@ fn parse_base_proxy(
                     text("private-key")?,
                     "VLESS",
                 )?;
+            }
+            if get_str(map, "network").as_deref() == Some("xhttp") {
+                adapter.network =
+                    StreamNetwork::Xhttp(Arc::new(xhttp::Network::decode(map, &adapter, home)?));
             }
             if matches!(
                 get_str(map, "packet-encoding").as_deref(),

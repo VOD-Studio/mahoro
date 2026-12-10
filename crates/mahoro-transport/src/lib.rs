@@ -34,6 +34,7 @@ pub mod v2ray_mux;
 pub mod vless;
 pub mod vmess;
 pub mod ws;
+pub mod xhttp;
 pub mod xudp;
 
 fn fnv1a_32(data: &[u8]) -> u32 {

@@ -1033,6 +1033,14 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         mahoro_transport::vless::encryption::ClientInstance::parse(&encryption)
                             .map_err(diagnostic)?;
                     }
+                    // XHTTP options are checked by the reference constructor. Features that are
+                    // not ported yet fail later so the Front Door can fall back.
+                    if matches!(proxy.get("network"), Some(DynValue::String(network)) if network == "xhttp")
+                        && let Err(error) = parse_proxy_at(proxy, std::path::Path::new("."))
+                        && !error.ends_with(" is unavailable")
+                    {
+                        return Err(diagnostic(error));
+                    }
                 }
             }
             adapters.insert(name.clone());

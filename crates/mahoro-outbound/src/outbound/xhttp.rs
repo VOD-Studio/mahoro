@@ -1,0 +1,375 @@
+//! VLESS over XHTTP (\`network: xhttp\`).
+
+use std::fmt;
+use std::io;
+use std::net::Ipv6Addr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
+use mahoro_tls::client::TlsClientOptions;
+use mahoro_transport::xhttp::{
+    self, Config, DialFn, Dialed, HttpVersion, MakeTransport, ReuseConfig, ReuseSet, Side,
+    Transport,
+};
+
+use super::{
+    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, dial_server_with_alpn,
+    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_v2ray_tls_opts,
+};
+use crate::adapter::{BoxedStream, DialContext, PooledDialContext, with_remote_ip};
+
+/// Proxy keys that \`download-settings\` can override for the download connection.
+const DOWNLOAD_PROXY_KEYS: [&str; 16] = [
+    "server",
+    "port",
+    "tls",
+    "alpn",
+    "ech-opts",
+    "shadow-tls-opts",
+    "restls-opts",
+    "jls-opts",
+    "reality-opts",
+    "skip-cert-verify",
+    "name-cert-verify",
+    "fingerprint",
+    "certificate",
+    "private-key",
+    "servername",
+    "client-fingerprint",
+];
+
+/// Security layers in reference order, each with the keys that enable it.
+const SECURITY_MODES: [(&str, &str, &[&str]); 4] = [
+    ("shadow-tls-opts", "ShadowTLS", &["password"]),
+    ("restls-opts", "Restls", &["password"]),
+    ("jls-opts", "JLS", &["username", "password"]),
+    ("reality-opts", "REALITY", &["public-key"]),
+];
+
+pub struct Network {
+    client: xhttp::Client,
+    upload: Arc<Route>,
+    download: Option<Arc<Route>>,
+    reuse: Mutex<Option<(PooledDialContext, Arc<ReuseSet>)>>,
+}
+
+impl fmt::Debug for Network {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XhttpNetwork")
+            .field("mode", &self.client.mode())
+            .field("upload", &self.upload)
+            .field("download", &self.download)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Route {
+    server: String,
+    port: u16,
+    tls: Option<CarrierTls>,
+    version: HttpVersion,
+    keep_alive_secs: i64,
+}
+
+impl fmt::Debug for Route {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XhttpRoute")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("tls", &self.tls.is_some())
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+struct CarrierTls {
+    options: TlsClientOptions,
+    layer: Arc<TlsLayer>,
+    files: Option<ClientKeyFiles>,
+}
+
+/// The Host header Go derives when \`host\` is empty: the server name, else the server, with
+/// IPv6 literals bracketed.
+fn default_host(server_name: Option<String>, server: &str) -> String {
+    let host = server_name
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| server.to_owned());
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host
+    }
+}
+
+fn options_map<'a>(
+    value: Option<&'a DynValue>,
+    name: &str,
+) -> Result<Option<&'a IndexMap<String, DynValue>>, String> {
+    match value {
+        None | Some(DynValue::Null) => Ok(None),
+        Some(DynValue::Map(map)) => Ok(Some(map)),
+        Some(_) => Err(format!("'{name}' is not a map")),
+    }
+}
+
+fn version_tls(mut options: TlsClientOptions, version: HttpVersion) -> TlsClientOptions {
+    if version == HttpVersion::Http2 {
+        options.alpn = vec!["h2".to_owned()];
+    }
+    options
+}
+
+impl Network {
+    /// Builds the transport after the adapter's own TLS layer is configured.
+    pub(super) fn decode(
+        map: &IndexMap<String, DynValue>,
+        adapter: &VlessAdapter,
+        home: &Path,
+    ) -> Result<Self, String> {
+        let options = options_map(map.get("xhttp-opts"), "xhttp-opts")?;
+        let empty = IndexMap::new();
+        let options = options.unwrap_or(&empty);
+        let fields = StructureDecoder::new_proxy_or_inbound(options);
+        let mut config = Config::decode(&fields, Side::Client)
+            .map_err(|error| format!("xhttp-opts: {error}"))?;
+        let request_host = if config.host.is_empty() {
+            default_host(get_str(map, "servername"), &adapter.server)
+        } else {
+            config.host.clone()
+        };
+        let reuse = ReuseConfig::decode(options.get("reuse-settings"))?;
+        let keep_alive_secs = reuse.as_ref().map_or(0, |(_, secs)| *secs);
+        config.reuse = reuse.map(|(reuse, _)| reuse);
+
+        let version = HttpVersion::from_alpn(&get_str_list(map, "alpn"));
+        if version == HttpVersion::Http3 {
+            return Err("VLESS XHTTP over HTTP/3 is unavailable".to_owned());
+        }
+        let upload = Route {
+            server: adapter.server.clone(),
+            port: adapter.port,
+            tls: adapter.tls.as_ref().map(|options| CarrierTls {
+                options: version_tls(options.clone(), version),
+                layer: adapter.tls_layer.clone(),
+                files: adapter.client_key_files.clone(),
+            }),
+            version,
+            keep_alive_secs,
+        };
+
+        let mut download = None;
+        if let Some(settings) = options_map(options.get("download-settings"), "download-settings")?
+        {
+            if config.mode == "stream-one" {
+                return Err(
+                    r#"xhttp mode "stream-one" cannot be used with download-settings"#.to_owned(),
+                );
+            }
+            let (route, download_config) =
+                download_route(map, settings, adapter, home, &config, keep_alive_secs)?;
+            config.download = Some(Box::new(download_config));
+            download = Some(Arc::new(route));
+        }
+        config.host = request_host;
+        let has_reality = matches!(*adapter.tls_layer, TlsLayer::Reality(_));
+        Ok(Self {
+            client: xhttp::Client::new(config, has_reality)?,
+            upload: Arc::new(upload),
+            download,
+            reuse: Mutex::new(None),
+        })
+    }
+
+    fn reuse_set(&self, ctx: &DialContext) -> Arc<ReuseSet> {
+        if ctx.enrollment.is_some() {
+            return Arc::new(self.client.reuse_set());
+        }
+        let mut cached = self.reuse.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((route, reuse)) = cached.as_ref()
+            && route.matches(ctx)
+        {
+            return reuse.clone();
+        }
+        let reuse = Arc::new(self.client.reuse_set());
+        *cached = Some((PooledDialContext::new(ctx), reuse.clone()));
+        reuse
+    }
+
+    pub(super) async fn connect(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+        let reuse = self.reuse_set(ctx);
+        let route = PooledDialContext::new(ctx);
+        let route = &route;
+        let upload = || transport(&self.upload, route);
+        let download = self
+            .download
+            .as_ref()
+            .map(|download| move || transport(download, route));
+        let download = download
+            .as_ref()
+            .map(|download| download as &MakeTransport<'_>);
+        let stream = self.client.dial(&reuse, &upload, download).await?;
+        let peer = stream.peer();
+        Ok(with_remote_ip(Box::new(stream), peer))
+    }
+}
+
+fn transport(route: &Arc<Route>, context: &PooledDialContext) -> Transport {
+    let (version, keep_alive_secs) = (route.version, route.keep_alive_secs);
+    let (route, context) = (route.clone(), context.clone());
+    let dial: DialFn = Arc::new(move || {
+        let (route, context) = (route.clone(), context.clone());
+        Box::pin(async move {
+            let options = match &route.tls {
+                Some(tls) => {
+                    Some(ClientKeyFiles::tls_options(&tls.options, tls.files.as_ref()).await?)
+                }
+                None => None,
+            };
+            let tls = route
+                .tls
+                .as_ref()
+                .zip(options.as_deref())
+                .map(|(tls, options)| StreamTls {
+                    options,
+                    layer: &tls.layer,
+                });
+            let ctx = context.context();
+            let transport = tokio::time::timeout(
+                DEFAULT_TCP_TIMEOUT,
+                dial_server_with_alpn(&route.server, route.port, tls, false, &ctx),
+            )
+            .await??;
+            Ok(Dialed {
+                io: Box::new(transport.stream),
+                peer: transport.peer,
+            })
+        })
+    });
+    Transport::new(version, keep_alive_secs, dial)
+}
+
+/// Applies \`download-settings\` over the proxy's own options, as the reference does.
+fn download_route(
+    map: &IndexMap<String, DynValue>,
+    settings: &IndexMap<String, DynValue>,
+    adapter: &VlessAdapter,
+    home: &Path,
+    config: &Config,
+    keep_alive_secs: i64,
+) -> Result<(Route, Config), String> {
+    let mut merged = map.clone();
+    for key in DOWNLOAD_PROXY_KEYS {
+        if let Some(value) = settings
+            .get(key)
+            .filter(|value| !matches!(value, DynValue::Null))
+        {
+            merged.insert(key.to_owned(), value.clone());
+        }
+    }
+    let mut modes = Vec::new();
+    for (key, label, enabling) in SECURITY_MODES {
+        let Some(options) = options_map(merged.get(key), key)? else {
+            continue;
+        };
+        let options = StructureDecoder::new_proxy_or_inbound(options);
+        for name in enabling {
+            let value = options
+                .get_string_opt(name)
+                .map_err(|error| error.to_string())?;
+            if value.is_some_and(|value| !value.is_empty()) {
+                modes.push(label);
+                break;
+            }
+        }
+    }
+    if modes.len() > 1 {
+        return Err(format!(
+            "xhttp download-settings security modes are mutually exclusive: {}",
+            modes.join(", ")
+        ));
+    }
+    let tls_enabled = get_bool(&merged, "tls", false);
+    if let Some(mode) = modes.first() {
+        if !tls_enabled {
+            return Err(format!("xhttp download-settings: {mode} requires TLS"));
+        }
+        if *mode != "REALITY" {
+            return Err(format!(
+                "VLESS XHTTP download-settings {mode} is unavailable"
+            ));
+        }
+    }
+    let version = HttpVersion::from_alpn(&get_str_list(&merged, "alpn"));
+    if version == HttpVersion::Http3 {
+        return Err("VLESS XHTTP over HTTP/3 is unavailable".to_owned());
+    }
+    let server = get_str(&merged, "server").unwrap_or_else(|| adapter.server.clone());
+    let port = get_u16(&merged, "port").unwrap_or(adapter.port);
+    let fields = StructureDecoder::new_proxy_or_inbound(&merged);
+    let mut tls = parse_v2ray_tls_opts(&merged, &server, &StreamNetwork::Tcp)?;
+    let mut files = None;
+    let layer = if let Some(reality) = parse_reality(&fields)? {
+        TlsLayer::Reality(reality)
+    } else {
+        if let Some(tls) = &mut tls {
+            let text = |key| {
+                fields
+                    .get_string_opt(key)
+                    .map_err(|error| error.to_string())
+            };
+            tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
+            files = ClientKeyFiles::configure(
+                tls,
+                home,
+                text("certificate")?,
+                text("private-key")?,
+                "VLESS",
+            )?;
+        }
+        TlsLayer::Standard
+    };
+    let layer = Arc::new(layer);
+
+    let download_fields = StructureDecoder::new_proxy_or_inbound(settings);
+    let text = |key| {
+        download_fields
+            .get_string_opt(key)
+            .map_err(|error| format!("download-settings: {error}"))
+    };
+    let mut download = config.clone();
+    download.host = text("host")?.unwrap_or_else(|| config.host.clone());
+    if download.host.is_empty() {
+        download.host = default_host(get_str(&merged, "servername"), &server);
+    }
+    if let Some(path) = text("path")? {
+        download.path = path;
+    }
+    if settings
+        .get("headers")
+        .is_some_and(|headers| !matches!(headers, DynValue::Null))
+    {
+        download.headers = xhttp::decode_headers(settings.get("headers"))?;
+    }
+    let mut download_keep_alive = keep_alive_secs;
+    if let Some((reuse, secs)) = ReuseConfig::decode(settings.get("reuse-settings"))? {
+        download.reuse = Some(reuse);
+        download_keep_alive = secs;
+    }
+    let route = Route {
+        server,
+        port,
+        tls: tls.map(|options| CarrierTls {
+            options: version_tls(options, version),
+            layer,
+            files,
+        }),
+        version,
+        keep_alive_secs: download_keep_alive,
+    };
+    Ok((route, download))
+}

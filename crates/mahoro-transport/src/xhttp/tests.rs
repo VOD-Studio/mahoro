@@ -1,0 +1,319 @@
+use std::sync::Arc;
+
+use http::Method;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::*;
+
+#[test]
+fn ranges_parse_like_the_reference() {
+    assert_eq!(
+        Range::parse("", "100-1000"),
+        Ok(Range {
+            min: 100,
+            max: 1000
+        })
+    );
+    assert_eq!(Range::parse(" 7 ", "0"), Ok(Range::fixed(7)));
+    assert_eq!(Range::parse("3 - 9", "0"), Ok(Range { min: 3, max: 9 }));
+    assert_eq!(
+        Range::parse("abc", "0"),
+        Err("strconv.Atoi: parsing \"abc\": invalid syntax".to_owned())
+    );
+    assert_eq!(
+        Range::parse("9-3", "0"),
+        Err("invalid range: 9-3".to_owned())
+    );
+    assert_eq!(
+        Range::parse("1-2-3", "0"),
+        Err("invalid range: 1-2-3".to_owned())
+    );
+    assert_eq!(
+        Range::parse("-5", "0"),
+        Err("strconv.Atoi: parsing \"\": invalid syntax".to_owned())
+    );
+    let config = Config {
+        sc_max_each_post_bytes: "0".to_owned(),
+        ..Config::default()
+    };
+    assert_eq!(
+        config.sc_max_each_post_bytes(),
+        Err("invalid sc-max-each-post-bytes: must be greater than zero".to_owned())
+    );
+}
+
+#[test]
+fn modes_resolve_auto_from_reality_and_download_settings() {
+    let mut config = Config::default();
+    assert_eq!(config.effective_mode(false), "packet-up");
+    assert_eq!(config.effective_mode(true), "stream-one");
+    config.download = Some(Box::default());
+    assert_eq!(config.effective_mode(true), "stream-up");
+    config.mode = "stream-one".to_owned();
+    assert_eq!(config.effective_mode(false), "stream-one");
+    config.mode = "bogus".to_owned();
+    assert_eq!(
+        Client::new(config, false).err(),
+        Some("xhttp mode bogus is not implemented yet".to_owned())
+    );
+}
+
+#[test]
+fn session_tables_need_enough_room() {
+    let table = |table: &str, length: &str| Config {
+        session_table: table.to_owned(),
+        session_length: length.to_owned(),
+        ..Config::default()
+    };
+    assert!(matches!(table("", "").session_ids(), Ok(SessionIds::Hex)));
+    assert_eq!(table("", "").session_ids().unwrap().generate().len(), 32);
+    assert_eq!(
+        table("uuid", "").session_ids().unwrap().generate().len(),
+        36
+    );
+    let id = table("number", "12").session_ids().unwrap().generate();
+    assert_eq!(id.len(), 12);
+    assert!(id.bytes().all(|byte| byte.is_ascii_digit()));
+    assert_eq!(
+        table("hex", "1-3").session_ids().err(),
+        Some("session-table or session-length is too small".to_owned())
+    );
+    assert_eq!(
+        table("ab", "0-40").session_ids().err(),
+        Some("session-length must be greater than 0".to_owned())
+    );
+    assert_eq!(
+        table("äöüabcdefghijklmnop", "16").session_ids().err(),
+        Some("session-table must contain only ASCII characters".to_owned())
+    );
+}
+
+#[test]
+fn stream_requests_carry_referer_padding_and_session_path() {
+    let config = Config {
+        host: "example.com".to_owned(),
+        path: "vless".to_owned(),
+        ..Config::default()
+    };
+    assert_eq!(config.normalized_path(), "/vless/");
+    let request = config.stream_request(Method::POST, "abc", true).unwrap();
+    assert_eq!(request.path, "/vless/abc");
+    assert_eq!(request.headers["content-type"], "application/grpc");
+    let referer = request.headers["referer"].to_str().unwrap();
+    let padding = referer
+        .strip_prefix("https://example.com/vless/?x_padding=")
+        .unwrap();
+    assert!((100..=1000).contains(&padding.len()));
+    assert!(padding.bytes().all(|byte| byte == b'X'));
+    assert_eq!(request.headers["sec-fetch-mode"], "cors");
+
+    let (packet, body) = config.packet_request("abc", 7, b"data").unwrap();
+    assert_eq!(packet.path, "/vless/abc/7");
+    assert_eq!(body.as_deref(), Some(&b"data"[..]));
+    assert!(!packet.headers.contains_key("content-type"));
+}
+
+#[test]
+fn meta_and_payload_can_ride_in_queries_headers_and_cookies() {
+    let config = Config {
+        host: "example.com".to_owned(),
+        path: "/x".to_owned(),
+        session_placement: PLACEMENT_QUERY.to_owned(),
+        seq_placement: PLACEMENT_HEADER.to_owned(),
+        uplink_data_placement: PLACEMENT_COOKIE.to_owned(),
+        uplink_data_key: "d".to_owned(),
+        x_padding_obfs_mode: true,
+        x_padding_placement: PLACEMENT_COOKIE.to_owned(),
+        x_padding_key: "pad".to_owned(),
+        x_padding_bytes: "8".to_owned(),
+        ..Config::default()
+    };
+    assert_eq!(config.normalized_path(), "/x");
+    let (request, body) = config.packet_request("sid", 3, b"\xff\xfe").unwrap();
+    assert!(body.is_none());
+    assert_eq!(request.path_and_query(), "/x?x_session=sid");
+    assert_eq!(request.headers["x-seq"], "3");
+    assert_eq!(request.headers["cookie"], "d_0=__4; pad=XXXXXXXX");
+}
+
+#[test]
+fn tokenish_padding_stays_within_tolerance() {
+    for target in [1, 16, 100, 500, 1000] {
+        let value = generate_padding("tokenish", target);
+        let length = huffman_encoded_len(&value) as i64;
+        assert!((length - target).abs() <= 2, "{target}: {length}");
+        assert!(padding::padding_is_valid(
+            &value, target, target, "tokenish"
+        ));
+    }
+    assert_eq!(huffman_encoded_len("XXXX"), 4);
+    assert!(!padding::padding_is_valid("", 0, 10, ""));
+}
+
+async fn echo_server(config: Config) -> (std::net::SocketAddr, Server) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Server::new(config).unwrap();
+    let serving = server.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let server = serving.clone();
+            tokio::spawn(async move {
+                let _ = server
+                    .serve(stream, |stream| async move {
+                        let (mut reader, mut writer) = tokio::io::split(stream);
+                        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                        let _ = writer.shutdown().await;
+                    })
+                    .await;
+            });
+        }
+    });
+    (address, server)
+}
+
+fn tcp_dial(address: std::net::SocketAddr) -> DialFn {
+    Arc::new(move || {
+        Box::pin(async move {
+            let stream = TcpStream::connect(address).await?;
+            stream.set_nodelay(true)?;
+            Ok(Dialed {
+                io: Box::new(stream),
+                peer: Some(address.ip()),
+            })
+        })
+    })
+}
+
+async fn roundtrip(
+    client: &Client,
+    reuse: &ReuseSet,
+    version: HttpVersion,
+    address: std::net::SocketAddr,
+    size: usize,
+) {
+    let make = || Transport::new(version, 0, tcp_dial(address));
+    let mut stream = client.dial(reuse, &make, None).await.unwrap();
+    assert_eq!(stream.peer(), Some(address.ip()));
+    let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let sent = payload.clone();
+    let writing = tokio::spawn(async move {
+        writer.write_all(&sent).await.unwrap();
+        writer
+    });
+    let mut received = vec![0; size];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reader.read_exact(&mut received),
+    )
+    .await
+    .expect("echo timed out")
+    .unwrap();
+    assert_eq!(received, payload);
+    let writer = writing.await.unwrap();
+    stream = reader.unsplit(writer);
+    drop(stream);
+}
+
+#[tokio::test]
+async fn every_mode_echoes_over_http1_and_http2() {
+    for mode in ["stream-one", "stream-up", "packet-up"] {
+        for version in [HttpVersion::Http2, HttpVersion::Http1] {
+            let server_config = Config {
+                path: "/echo".to_owned(),
+                host: "example.com".to_owned(),
+                ..Config::default()
+            };
+            let (address, _server) = echo_server(server_config).await;
+            let client = Client::new(
+                Config {
+                    path: "/echo".to_owned(),
+                    host: "example.com".to_owned(),
+                    mode: mode.to_owned(),
+                    ..Config::default()
+                },
+                false,
+            )
+            .unwrap();
+            let reuse = client.reuse_set();
+            roundtrip(&client, &reuse, version, address, 16).await;
+            roundtrip(&client, &reuse, version, address, 3 * 1024 * 1024 + 17).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn reused_transports_share_connections() {
+    let (address, _server) = echo_server(Config {
+        path: "/r".to_owned(),
+        ..Config::default()
+    })
+    .await;
+    let client = Client::new(
+        Config {
+            path: "/r".to_owned(),
+            host: "localhost".to_owned(),
+            mode: "stream-up".to_owned(),
+            reuse: Some(ReuseConfig {
+                max_concurrency: "16-32".to_owned(),
+                h_max_request_times: "600-900".to_owned(),
+                h_max_reusable_secs: "1800-3000".to_owned(),
+                ..ReuseConfig::default()
+            }),
+            ..Config::default()
+        },
+        false,
+    )
+    .unwrap();
+    let reuse = client.reuse_set();
+    for _ in 0..3 {
+        roundtrip(&client, &reuse, HttpVersion::Http2, address, 1024).await;
+    }
+    assert_eq!(reuse.upload.as_ref().unwrap().entry_count(), 1);
+}
+
+#[tokio::test]
+async fn wrong_paths_and_missing_padding_are_rejected() {
+    let (address, _server) = echo_server(Config {
+        path: "/ok".to_owned(),
+        host: "example.com".to_owned(),
+        ..Config::default()
+    })
+    .await;
+    let client = Client::new(
+        Config {
+            path: "/wrong".to_owned(),
+            host: "example.com".to_owned(),
+            mode: "stream-one".to_owned(),
+            ..Config::default()
+        },
+        false,
+    )
+    .unwrap();
+    let make = || Transport::new(HttpVersion::Http2, 0, tcp_dial(address));
+    let mut stream = client.dial(&client.reuse_set(), &make, None).await.unwrap();
+    let mut buffer = [0; 1];
+    let error = stream.read(&mut buffer).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "xhttp stream-one bad status: 404 Not Found"
+    );
+
+    let mut raw = TcpStream::connect(address).await.unwrap();
+    raw.write_all(
+        b"POST /ok/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    raw.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 400 Bad Request"),
+        "{response}"
+    );
+    assert!(response.ends_with("invalid xpadding\n"), "{response}");
+}
