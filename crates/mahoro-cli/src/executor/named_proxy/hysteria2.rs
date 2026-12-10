@@ -14,6 +14,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Live, route, tls};
 
+mod realm;
+
 pub(super) fn spawn(
     socket: UdpSocket,
     config: Arc<NamedProxyConfig>,
@@ -58,29 +60,52 @@ pub(super) fn spawn(
         }
         None => None,
     };
-    let server = Server::bind(
-        socket,
-        tls,
-        ServerOptions {
-            transport,
-            obfuscation: options.obfuscation.clone(),
-            send_bps: options.send_bps,
-            receive_bps: options.receive_bps,
-            ignore_client_bandwidth: options.ignore_client_bandwidth,
-            congestion_window: options.cwnd,
-            bbr_profile: BbrProfile::from_name(&options.bbr_profile),
-            udp: Some(UdpOptions {
-                mtu: options.udp_mtu,
-                idle_timeout: Duration::from_secs(300),
-            }),
-            masquerade,
-        },
-        config.users.as_deref().unwrap_or_default(),
-    )?;
+    let server_options = ServerOptions {
+        transport,
+        obfuscation: options.obfuscation.clone(),
+        send_bps: options.send_bps,
+        receive_bps: options.receive_bps,
+        ignore_client_bandwidth: options.ignore_client_bandwidth,
+        congestion_window: options.cwnd,
+        bbr_profile: BbrProfile::from_name(&options.bbr_profile),
+        udp: Some(UdpOptions {
+            mtu: options.udp_mtu,
+            idle_timeout: Duration::from_secs(300),
+        }),
+        masquerade,
+    };
+    let users = config.users.as_deref().unwrap_or_default();
+    let (server, realm) = if let Some(options) = &options.realm {
+        let (control, reload) = realm::control(options, live.clone(), home)?;
+        let (server, socket) = Server::bind_realm(socket, tls, server_options, users)?;
+        let listener = realm::Listener::new(
+            config.listener.name.clone(),
+            socket,
+            local,
+            control,
+            options.stun_servers.clone(),
+            live.clone(),
+        );
+        (server, Some((listener, reload)))
+    } else {
+        (Server::bind(socket, tls, server_options, users)?, None)
+    };
     let (stop, closing) = oneshot::channel();
     let task = tokio::spawn(async move {
         let _reload = reload;
+        let realm = realm.map(|(listener, reload)| {
+            let (stop, closing) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let _reload = reload;
+                listener.run(closing).await;
+            });
+            (stop, task)
+        });
         serve(server, local, config, live, closing).await;
+        if let Some((stop, task)) = realm {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
     });
     Ok((task, stop))
 }

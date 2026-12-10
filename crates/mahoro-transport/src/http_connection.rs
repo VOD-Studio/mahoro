@@ -5,14 +5,18 @@ use std::task::{Context, Poll};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::adapter::BoxedStream;
-
-pub(super) struct HttpConnection {
-    pub(super) stream: BoxedStream,
-    pub(super) h2: bool,
+pub struct HttpConnection<S> {
+    stream: S,
+    h2: bool,
 }
 
-impl Connection for HttpConnection {
+impl<S> HttpConnection<S> {
+    pub fn new(stream: S, h2: bool) -> Self {
+        Self { stream, h2 }
+    }
+}
+
+impl<S> Connection for HttpConnection<S> {
     fn connected(&self) -> Connected {
         let connection = Connected::new();
         if self.h2 {
@@ -23,7 +27,7 @@ impl Connection for HttpConnection {
     }
 }
 
-impl AsyncRead for HttpConnection {
+impl<S: AsyncRead + Unpin> AsyncRead for HttpConnection<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -33,7 +37,7 @@ impl AsyncRead for HttpConnection {
     }
 }
 
-impl AsyncWrite for HttpConnection {
+impl<S: AsyncWrite + Unpin> AsyncWrite for HttpConnection<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

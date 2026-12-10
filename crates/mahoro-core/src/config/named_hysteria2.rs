@@ -22,6 +22,57 @@ pub struct NamedHysteria2 {
     pub initial_connection_window: u64,
     pub max_connection_window: u64,
     pub masquerade: Option<Hysteria2Masquerade>,
+    pub realm: Option<Hysteria2RealmOptions>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Hysteria2RealmOptions {
+    pub server_url: String,
+    pub token: String,
+    pub id: String,
+    pub stun_servers: Vec<String>,
+    pub proxy: String,
+    pub sni: String,
+    pub skip_cert_verify: bool,
+    pub certificate_name: String,
+    pub fingerprint: String,
+    pub certificate: String,
+    pub private_key: String,
+    pub alpn: Vec<String>,
+}
+
+impl Hysteria2RealmOptions {
+    fn decode(value: Option<&DynValue>) -> Result<Option<Self>, String> {
+        let fields = match value {
+            None | Some(DynValue::Null) => return Ok(None),
+            Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
+            Some(_) => return Err("invalid realm-opts: expected a map".to_owned()),
+        };
+        if !decode_flag(&fields, "enable", false)? {
+            return Ok(None);
+        }
+        let text = |key| decode_text(&fields, key, key);
+        let strings = |key| {
+            fields
+                .get_string_slice_opt(key)
+                .map(Option::unwrap_or_default)
+                .map_err(|error| error.to_string())
+        };
+        Ok(Some(Self {
+            server_url: text("server-url")?,
+            token: text("token")?,
+            id: text("realm-id")?,
+            stun_servers: strings("stun-servers")?,
+            proxy: text("proxy")?,
+            sni: text("sni")?,
+            skip_cert_verify: decode_flag(&fields, "skip-cert-verify", false)?,
+            certificate_name: text("name-cert-verify")?,
+            fingerprint: text("fingerprint")?,
+            certificate: text("certificate")?,
+            private_key: text("private-key")?,
+            alpn: strings("alpn")?,
+        }))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -96,15 +147,6 @@ impl NamedHysteria2 {
                 scheme => return Err(format!("unknown masquerade URL scheme: {scheme}")),
             }
         };
-        if let Some(DynValue::Map(options)) = fields.get("realm-opts")
-            && decode_flag(
-                &StructureDecoder::new_proxy_or_inbound(options),
-                "enable",
-                false,
-            )?
-        {
-            return Err("Hysteria 2 realm is not supported".to_owned());
-        }
         let mut alpn = fields
             .get_string_slice_opt("alpn")
             .map_err(|error| error.to_string())?
@@ -134,6 +176,7 @@ impl NamedHysteria2 {
             )?,
             max_connection_window: window("max-connection-receive-window", 20 * 1024 * 1024)?,
             masquerade,
+            realm: Hysteria2RealmOptions::decode(fields.get("realm-opts"))?,
         })
     }
 }

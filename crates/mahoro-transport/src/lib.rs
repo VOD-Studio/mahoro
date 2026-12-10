@@ -4,6 +4,7 @@ pub mod anytls;
 pub mod grpc;
 pub mod h2stream;
 pub mod http1stream;
+pub mod http_connection;
 mod http_path;
 pub mod hysteria;
 pub mod hysteria2;

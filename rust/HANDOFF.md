@@ -222,7 +222,7 @@
 
 - 服务端支持客户端分配的 UDP 会话 ID，复用客户端同一套数据报编码与分片重组。固定版 Go 客户端在 IPv4 普通 UDP 和 IPv6 Salamander 各通过一组，验证同一 QUIC 连接上的并发 TCP 与 UDP、指向相同 IPv6 目标的两条独立关联、4 KiB 报文与空数据报、UDP 禁用通告，以及空闲到期后复用原 ID。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
 
-- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。入站 ECH 和 Realm 仍待接入。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
+- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。Hysteria 2 入站的 QUIC ECH 仍待接入。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - Hysteria 2 命名入站自动轮换证书和私钥文件。新的 QUIC 握手读取最近一次校验通过的配对，遇到文件暂时不匹配或私钥损坏时保留原身份。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 IPv4 普通 UDP 及 IPv6 Salamander **2/2** 组。覆盖原子替换、恢复原证书、新握手继续要求客户端证书，以及原有 TCP 流和 UDP 关联继续转发。Front Door 回退日志为空。[证书轮换实机对照](app-cases/hysteria2-outbound-parity.py)
 
@@ -237,13 +237,16 @@
 ## Hysteria 2 Realm rendezvous
 
 - `listeners:` 支持 `type: hysteria2-realm`。同名监听器的多个端口共享注册、心跳、SSE、连接请求及应答。实测覆盖令牌与会话权限、全局与每个来源 IP 的注册上限、可信代理请求头、会话 60 秒过期及断开请求后重用 nonce。连接请求在 10 秒内收不到新地址时返回发出请求时服务端记录的地址。重载后已有 HTTP 连接保留原会话，新的连接使用新配置。
-- 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 HTTP、IPv6 HTTPS、客户端证书和 ECH 对照，并沿用固定版 Realm 的 HTTP/1.1 协商行为。固定版 Mihomo 的 Hysteria 2 客户端与服务端通过这三个 rendezvous 实例和本地 STUN 完成协商，随后均通过 128 KiB TCP 和真实 UDP 回显。Front Door 回退日志为空。Rust Hysteria 2 入站的 `realm-opts` 接入仍待完成。[Realm 实机对照](app-cases/hysteria2-realm-parity.py)
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 HTTP、IPv6 HTTPS、客户端证书和 ECH 对照，并沿用固定版 Realm 的 HTTP/1.1 协商行为。固定版 Mihomo 的 Hysteria 2 客户端与服务端通过这三个 rendezvous 实例和本地 STUN 完成协商，随后均通过 128 KiB TCP 和真实 UDP 回显。Front Door 回退日志为空。[Realm 实机对照](app-cases/hysteria2-realm-parity.py)
 
-- Realm 端点的 STUN 发现与 UDP 打洞底层已迁移。**5/5** 项验证覆盖 IPv4 和 IPv6、STUN 事务 ID 校验和重传、重复映射去重、匹配 nonce 的 HELLO/ACK 双向互通，以及 IPv4 相邻映射端口的扩展边界。打洞前后沿用同一个 UDP 套接字，实际地址由收到的握手报文确定。入站登记、心跳和事件订阅仍待接入守护进程。[Go 对照探针](app-cases/fixtures/hysteria-realm-peer.go) · [固定版 STUN](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/stun.go) · [固定版打洞](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/punch_engine.go)
+- Realm 端点的 STUN 发现与 UDP 打洞底层已迁移。**5/5** 项验证覆盖 IPv4 和 IPv6、STUN 事务 ID 校验和重传、重复映射去重、匹配 nonce 的 HELLO/ACK 双向互通，以及 IPv4 相邻映射端口的扩展边界。打洞前后沿用同一个 UDP 套接字，实际地址由收到的握手报文确定。[Go 对照探针](app-cases/fixtures/hysteria-realm-peer.go) · [固定版 STUN](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/stun.go) · [固定版打洞](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/punch_engine.go)
 
 - Hysteria 2 出站支持 `realm-opts`。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版 Mihomo 入站各通过 **6/6** 组，覆盖 IPv4、IPv6 Salamander、双栈 STUN、SOCKS5 拨号代理、307 重定向和启用双向 TLS、证书固定及独立证书验证名的 HTTPS。每组均通过 128 KiB TCP 和真实 UDP 回显，并核对 QUIC 沿用 STUN 观测到的源端口。三种二进制的 `-t` 校验共 **12/12**，覆盖启用、禁用、缺少控制服务器 URL 和端口跳跃冲突。Front Door 回退日志为空。[Realm 出站实机对照](app-cases/hysteria2-realm-parity.py)
 
 - Hysteria 2 入站传输层已支持 Realm 与 QUIC 共用 UDP 套接字。固定版 Go 对端在 IPv4、IPv6 Salamander 和双栈监听各通过一组测试。每组在同一端口上并行运行 STUN 发现及重传、两个独立 nonce 的 UDP 打洞和 Hysteria 2 TCP/UDP 转发，核对实际报文源端口。Realm 报文先于 QUIC 混淆解码分流。[固定版 Go 对照测试](../crates/mahoro-transport/src/hysteria2/server.rs)
+
+- Hysteria 2 命名入站支持 `realm-opts`。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **6/6** 组，覆盖 IPv4、IPv6 Salamander、双栈 STUN、控制请求经 SOCKS5 上游、307 重定向和 HTTPS 双向 TLS。独立 Mahoro 与 Front Door 各通过一组 Rust 双端实机，共 **20/20** 组。每组均转发 128 KiB TCP 和真实 UDP，并核对 STUN 使用监听端口。配置校验 **9/9**，覆盖缺少控制服务器 URL、Realm ID 或 STUN 服务器时拒绝启动该监听器。三套二进制均通过注册、心跳、会话失效后重新注册、切换 SSE 和重载后停止心跳。两套 Rust 构建在移除监听器时向 rendezvous 注销会话，固定版 Mihomo 在同一用例中未发送注销请求。Front Door 回退日志为空。[Realm 入站实机对照](app-cases/hysteria2-realm-parity.py)
+- 反复运行固定版 Go 的共用套接字传输探针时，空 UDP 数据报回显偶发超时。该现象在 `bbdff85` 的探针构建中也可复现。[探针](app-cases/fixtures/hysteria-udp-peer.go)
 
 ## ShadowQUIC
 

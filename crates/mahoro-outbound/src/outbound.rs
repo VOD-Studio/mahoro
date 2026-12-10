@@ -76,7 +76,6 @@ use crate::adapter::{
 
 mod anytls;
 mod ech;
-mod http_connection;
 mod hysteria;
 mod hysteria2;
 mod mekya;

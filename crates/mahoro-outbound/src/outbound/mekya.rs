@@ -22,9 +22,9 @@ use mahoro_transport::mekya::ClientOptions;
 use mahoro_transport::mkcp;
 use tower_service::Service;
 
-use super::http_connection::HttpConnection;
 use super::{ClientKeyFiles, StreamTls, TlsLayer, VmessAdapter, dial_server_with_alpn};
 use crate::adapter::{BoxedStream, DialContext, PooledDialContext, with_remote_ip};
+use mahoro_transport::http_connection::HttpConnection;
 
 pub(super) struct Client {
     options: ClientOptions,
@@ -238,7 +238,7 @@ struct Connector {
 }
 
 impl Service<Uri> for Connector {
-    type Response = TokioIo<HttpConnection>;
+    type Response = TokioIo<HttpConnection<BoxedStream>>;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
 
@@ -282,10 +282,7 @@ impl Service<Uri> for Connector {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = Some(peer);
             }
-            Ok(TokioIo::new(HttpConnection {
-                stream: transport.stream,
-                h2,
-            }))
+            Ok(TokioIo::new(HttpConnection::new(transport.stream, h2)))
         })
     }
 }

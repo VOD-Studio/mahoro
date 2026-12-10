@@ -4,14 +4,18 @@ mod ech;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum_server::tls_rustls::RustlsConfig;
-use mahoro_core::config::{JlsListener, RawTls, RestlsListener, TlsMirrorListener};
+use mahoro_core::config::{
+    Hysteria2RealmOptions, JlsListener, RawTls, RestlsListener, TlsMirrorListener,
+};
 use mahoro_inbound::jls::JlsService;
 use mahoro_inbound::restls::RestlsService;
 use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
+use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_tls::quic::{self, QuicTlsServerConfig};
+use mahoro_transport::hysteria2::realm::enable_http_alpn;
 
 use crate::executor::read_reload_path;
 use crate::tls_files::{CertificateReload, watched_path};
@@ -63,6 +67,71 @@ pub(super) fn load_quic(
         }
     });
     Ok((config, reload))
+}
+
+pub(super) fn load_realm_client(
+    home: &Path,
+    options: &Hysteria2RealmOptions,
+    roots: Vec<String>,
+) -> Result<
+    (
+        impl Fn() -> TlsClient + Send + Sync + use<>,
+        Option<CertificateReload>,
+    ),
+    String,
+> {
+    let nonempty = |value: &String| (!value.is_empty()).then(|| value.clone());
+    let mut tls = TlsClientOptions {
+        server_name: nonempty(&options.sni),
+        certificate_name: nonempty(&options.certificate_name),
+        alpn: options.alpn.clone(),
+        skip_cert_verify: options.skip_cert_verify,
+        fingerprint: nonempty(&options.fingerprint),
+        custom_ca_pems: roots,
+        ..Default::default()
+    };
+    enable_http_alpn(&mut tls);
+    let identity = match (
+        options.certificate.is_empty(),
+        options.private_key.is_empty(),
+    ) {
+        (true, true) => None,
+        (false, false) => Some((
+            Pem::from_config(home, &options.certificate)?,
+            Pem::from_config(home, &options.private_key)?,
+        )),
+        _ => {
+            return Err("Hysteria 2 Realm certificate and private-key must both be set".to_owned());
+        }
+    };
+    let paths = identity
+        .iter()
+        .flat_map(|(cert, key)| [cert.watched_path(), key.watched_path()])
+        .flatten()
+        .collect();
+    let home = home.to_owned();
+    let load = move || {
+        let mut tls = tls.clone();
+        if let Some((certificate, key)) = &identity {
+            let read = |pem: &Pem| {
+                String::from_utf8(pem.read(&home)?.into_owned()).map_err(|error| error.to_string())
+            };
+            tls.client_cert_pem = Some(read(certificate)?);
+            tls.client_key_pem = Some(read(key)?);
+        }
+        TlsClient::new(&tls).map_err(|error| error.to_string())
+    };
+    let current = Arc::new(RwLock::new(load()?));
+    let update = current.clone();
+    let reload = watch(paths, move || {
+        if let Ok(tls) = load() {
+            *update.write().expect("Realm control TLS lock") = tls;
+        }
+    });
+    Ok((
+        move || current.read().expect("Realm control TLS lock").clone(),
+        reload,
+    ))
 }
 
 #[derive(Clone)]

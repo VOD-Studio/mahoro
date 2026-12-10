@@ -6,10 +6,12 @@ use std::net::SocketAddr;
 
 use tokio::net::UdpSocket;
 
+mod control;
 mod punch;
 mod socket;
 mod stun;
 
+pub use control::{ControlClient, PeerOffer, StatusError, enable_http_alpn};
 pub use punch::{PunchMetadata, PunchResult, PunchType, punch};
 pub(crate) use socket::RealmPackets;
 pub use socket::RealmSocket;

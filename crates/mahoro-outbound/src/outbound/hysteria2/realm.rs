@@ -9,7 +9,7 @@ use mahoro_net::dialer::DialOptions;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::hysteria::udp::PacketCodec;
 use mahoro_transport::hysteria2::realm::{
-    Datagram, PunchMetadata, discover, punch, resolve_stun_servers,
+    Datagram, PunchMetadata, discover, enable_http_alpn, punch, resolve_stun_servers,
 };
 use quinn_jls::Endpoint;
 use tokio::net::UdpSocket;
@@ -57,17 +57,10 @@ impl RealmConfig {
         if server_url.is_empty() {
             return Err("create control client: control server URL is required".to_owned());
         }
-        let mut alpn = strings("alpn")?.unwrap_or_default();
-        if !alpn.iter().any(|protocol| protocol == "h2") {
-            alpn.insert(0, "h2".to_owned());
-        }
-        if !alpn.iter().any(|protocol| protocol == "http/1.1") {
-            alpn.push("http/1.1".to_owned());
-        }
         let mut tls = TlsClientOptions {
             server_name: nonempty("sni")?,
             certificate_name: nonempty("name-cert-verify")?,
-            alpn,
+            alpn: strings("alpn")?.unwrap_or_default(),
             skip_cert_verify: fields
                 .get_bool_opt("skip-cert-verify")
                 .map_err(|error| error.to_string())?
@@ -75,6 +68,7 @@ impl RealmConfig {
             fingerprint: nonempty("fingerprint")?,
             ..Default::default()
         };
+        enable_http_alpn(&mut tls);
         let client_files = ClientKeyFiles::configure(
             &mut tls,
             home,

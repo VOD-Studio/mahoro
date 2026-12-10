@@ -18,6 +18,7 @@ import ssl
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -331,9 +332,117 @@ class Redirect(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def exercise_real_endpoints(binary, original, env, *, client_binary=None, scenario="plain"):
+class LifecycleControl(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def reply(self, status, value=None):
+        body = json.dumps(value).encode() if value is not None else b""
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        auth = self.headers.get("Authorization")
+        with self.server.changed:
+            if self.path == "/v1/lifecycle" and auth == f"Bearer {TOKEN}":
+                index = len(self.server.registrations) + 1
+                self.server.registrations.append(payload)
+                status, reply = 200, {"session_id": f"session-{index}", "ttl": 2}
+            elif self.path == "/v1/lifecycle/heartbeat":
+                self.server.heartbeats.append((auth, payload))
+                if auth == "Bearer session-1" and len(self.server.heartbeats) > 1:
+                    self.server.first_expired.set()
+                    status, reply = 404, {"error": "not_found", "message": "session expired"}
+                else:
+                    status, reply = 200, {"ttl": 2}
+            else:
+                status, reply = 404, {}
+            self.server.changed.notify_all()
+        self.reply(status, reply)
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization")
+        if self.path != "/v1/lifecycle/events" or self.headers.get("Accept") != "text/event-stream":
+            self.reply(404, {})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(b": subscribed\n\n")
+        self.wfile.flush()
+        with self.server.changed:
+            self.server.subscribers.append(auth)
+            self.server.changed.notify_all()
+        expired = self.server.first_expired if auth == "Bearer session-1" else self.server.closed
+        expired.wait(10)
+
+    def do_DELETE(self):
+        if self.path != "/v1/lifecycle":
+            self.reply(404, {})
+            return
+        with self.server.changed:
+            self.server.removed.append(self.headers.get("Authorization"))
+            self.server.closed.set()
+            self.server.changed.notify_all()
+        self.reply(200)
+
+
+def exercise_inbound_lifecycle(binary, env, *, expect_deregister):
+    ctl, mixed, port = free_ports(3)
+    with tempfile.TemporaryDirectory(prefix="mahoro-realm-lifecycle-") as directory, ExitStack() as stack:
+        cert, key = hysteria["certificate"](directory)
+        stun = socketserver.ThreadingUDPServer((LOOPBACK, 0), StunEcho)
+        stun.observed_ports = set()
+        stun_port = stack.enter_context(controller["serving"](stun))
+        fake = http.server.ThreadingHTTPServer((LOOPBACK, 0), LifecycleControl)
+        fake.changed = threading.Condition()
+        fake.first_expired = threading.Event()
+        fake.closed = threading.Event()
+        fake.registrations, fake.heartbeats, fake.subscribers, fake.removed = [], [], [], []
+        control_port = stack.enter_context(controller["serving"](fake))
+        listener = {
+            "type": "hysteria2", "name": "HY2", "listen": LOOPBACK, "port": port,
+            "users": {"fixture": TOKEN}, "certificate": cert.read_text(), "private-key": key.read_text(),
+            "realm-opts": {"enable": True, "server-url": f"http://{LOOPBACK}:{control_port}",
+                           "realm-id": "lifecycle", "token": TOKEN,
+                           "stun-servers": [f"{LOOPBACK}:{stun_port}"]},
+        }
+        raw = {"mixed-port": mixed, "listeners": [listener]}
+        stack.enter_context(daemon(binary, json.dumps(raw), ctl, mixed, env=env))
+        with fake.changed:
+            assert fake.changed.wait_for(lambda: "Bearer session-2" in fake.subscribers, 10), (
+                fake.registrations, fake.heartbeats, fake.subscribers)
+            assert fake.registrations == [{"addresses": [f"{LOOPBACK}:{port}"]}] * 2, fake.registrations
+            assert fake.heartbeats[:2] == [("Bearer session-1", {})] * 2, fake.heartbeats
+            assert set(fake.subscribers) == {"Bearer session-1", "Bearer session-2"}, fake.subscribers
+        raw["listeners"] = []
+        assert control(ctl, "PUT", "/configs?force=true", {"payload": json.dumps(raw)})[0] == 204
+        with fake.changed:
+            if expect_deregister:
+                assert fake.changed.wait_for(lambda: bool(fake.removed), 5), fake.removed
+            assert not fake.removed or fake.removed == ["Bearer session-2"], fake.removed
+            heartbeat_count = len(fake.heartbeats)
+            assert not fake.changed.wait_for(lambda: len(fake.heartbeats) > heartbeat_count, 1.2)
+        assert stun.observed_ports == {port}, stun.observed_ports
+    print(f"{binary}: Realm registration, heartbeat, re-registration, and SSE passed. "
+          f"Reload sent {len(fake.removed)} DELETE request(s).",
+          flush=True)
+
+
+def exercise_real_endpoints(binary, original, env, *, client_binary=None, server_binary=None, scenario="plain"):
     ctl, mixed, realm_port, server_ctl, server_mixed, server_port, client_ctl, client_mixed, unused, hop_ctl, hop_mixed = free_ports(11)
     client_binary = client_binary or original
+    testing_inbound = server_binary is not None
+    server_binary = server_binary or original
     host = "::1" if scenario == "ipv6" else LOOPBACK
     authority = f"[{host}]" if ":" in host else host
     with tempfile.TemporaryDirectory(prefix="mahoro-realm-endpoints-") as directory, ExitStack() as stack:
@@ -383,15 +492,19 @@ def exercise_real_endpoints(binary, original, env, *, client_binary=None, scenar
             listener.update(obfs="salamander", **{"obfs-password": "realm-salamander"})
             proxy.update(obfs="salamander", **{"obfs-password": "realm-salamander"})
         proxies = [proxy]
+        server_config = {"mixed-port": server_mixed, "ipv6": True, "listeners": [listener]}
         if scenario == "socks":
             stack.enter_context(daemon(original, json.dumps({"mixed-port": hop_mixed, "mode": "direct"}),
                                        hop_ctl, hop_mixed, env=env))
-            proxies.append({"type": "socks5", "name": "HOP", "server": LOOPBACK, "port": hop_mixed, "udp": True})
-            proxy["dialer-proxy"] = "HOP"
+            hop = {"type": "socks5", "name": "HOP", "server": LOOPBACK, "port": hop_mixed, "udp": True}
+            if testing_inbound:
+                listener["realm-opts"] = {**realm, "proxy": "HOP"}
+                server_config["proxies"] = [hop]
+            else:
+                proxies.append(hop)
+                proxy["dialer-proxy"] = "HOP"
         stack.enter_context(daemon(binary, json.dumps(realm_listener), ctl, mixed, env=env))
-        stack.enter_context(daemon(original, json.dumps({
-            "mixed-port": server_mixed, "ipv6": True, "listeners": [listener]}),
-                                   server_ctl, server_mixed, env=env))
+        stack.enter_context(daemon(server_binary, json.dumps(server_config), server_ctl, server_mixed, env=env))
         stack.enter_context(daemon(client_binary, json.dumps({
             "mixed-port": client_mixed, "mode": "rule", "ipv6": True, "proxies": proxies, "rules": ["MATCH,HY2"],
         }), client_ctl, client_mixed, env=env))
@@ -404,9 +517,14 @@ def exercise_real_endpoints(binary, original, env, *, client_binary=None, scenar
                    if entry["metadata"]["inboundName"] == "HY2" and entry["metadata"]["network"] == "tcp"}
         mapped = set().union(*(probe.observed_ports for probe in observed_stun))
         assert sources and sources.issubset(mapped), (sources, mapped)
+        assert server_port in mapped, (server_port, mapped)
         if scenario == "dual":
             assert all(len(probe.observed_ports) >= 2 for probe in observed_stun), mapped
-    print(f"{client_binary}: Realm {scenario} outbound via {binary} completed TCP/UDP on the STUN socket", flush=True)
+        if scenario == "socks" and testing_inbound:
+            hop_entries = control(hop_ctl, "GET", "/connections")[2]["connections"]
+            assert any(int(entry["metadata"]["destinationPort"]) == realm_port for entry in hop_entries), hop_entries
+    print(f"{client_binary} -> {server_binary}: Realm {scenario} via {binary} completed TCP/UDP on the STUN socket",
+          flush=True)
 
 
 def exercise_config(binary, home, env):
@@ -454,12 +572,42 @@ def exercise_outbound_configuration(binary, home, env):
     print(f"{binary}: outbound Realm validation {len(variants)}/{len(variants)}", flush=True)
 
 
+def exercise_inbound_configuration(binary, home, env):
+    ctl, mixed, port = free_ports(3)
+    listener = {"type": "hysteria2", "name": "HY2", "listen": LOOPBACK, "port": port,
+                "certificate": "", "private-key": ""}
+    options = {"enable": True, "server-url": f"http://{LOOPBACK}:1", "realm-id": "fixture",
+               "stun-servers": [f"{LOOPBACK}:1"]}
+    for field, diagnostic in (
+        ("server-url", "control server URL is required"),
+        ("realm-id", "realm ID is required"),
+        ("stun-servers", "at least one STUN server is required"),
+    ):
+        realm = {key: value for key, value in options.items() if key != field}
+        raw = json.dumps({"mixed-port": mixed, "listeners": [{**listener, "realm-opts": realm}]})
+        path = home / "config.yaml"
+        path.write_text(raw)
+        checked = subprocess.run([binary, "-d", home, "-f", path, "-t"], capture_output=True, text=True,
+                                 env={**os.environ, **env}, timeout=5)
+        assert checked.returncode == 0, checked
+        with daemon(binary, raw, ctl, mixed, env=env) as running:
+            log = running / "process.log"
+            deadline = time.monotonic() + 5
+            while diagnostic not in log.read_text() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert diagnostic in log.read_text(), log.read_text()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.bind((LOOPBACK, port))
+    print(f"{binary}: inbound Realm validation 3/3", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
     parser.add_argument("--ech-probe")
     parser.add_argument("--expiry", action="store_true")
     parser.add_argument("--outbound", action="store_true")
+    parser.add_argument("--inbound", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-realm-parity-") as directory:
@@ -477,6 +625,13 @@ def main():
                 exercise_outbound_configuration(binary, per_binary, env)
                 for scenario in ("plain", "ipv6", "dual", "socks", "redirect", "https"):
                     exercise_real_endpoints(args.original, args.original, env, client_binary=binary, scenario=scenario)
+            elif args.inbound:
+                exercise_inbound_configuration(binary, per_binary, env)
+                exercise_inbound_lifecycle(binary, env, expect_deregister=binary != args.original)
+                for scenario in ("plain", "ipv6", "dual", "socks", "redirect", "https"):
+                    exercise_real_endpoints(args.original, args.original, env, server_binary=binary, scenario=scenario)
+                if binary != args.original:
+                    exercise_real_endpoints(binary, args.original, env, server_binary=binary, client_binary=binary)
             elif args.expiry:
                 exercise_expiry(binary, env)
             else:

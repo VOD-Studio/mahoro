@@ -43,7 +43,7 @@ http-body-util = "0.1"
 httparse = "1"
 httpdate = "1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 idna = "1"
 lru.workspace = true
 mahoro-common.workspace = true
@@ -56,16 +56,19 @@ quinn-jls.workspace = true
 quinn-proto-jls = { version = "=0.4.1", default-features = false }
 rand = "0.10"
 rc4 = { version = "0.2", features = ["zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 shake = "0.1"
 subtle = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", features = ["compat", "io"] }
+tower-service = "0.3"
+url = "2"
 uuid = { version = "1.29", features = ["v4"] }
 yamux = "0.14.1"
 
 [dev-dependencies]
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 tokio = { version = "1", features = ["test-util"] }
 
