@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Compare TUIC v5 daemon outbounds with the pinned Go client against the pinned Go server."""
+
+import argparse
+from contextlib import contextmanager, nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+
+
+CASES = Path(__file__).resolve().parent
+controller = runpy.run_path(str(CASES / "controller-parity.py"))
+hysteria = runpy.run_path(str(CASES / "hysteria-outbound-parity.py"))
+daemon, free_ports, request = (controller[name] for name in ("daemon", "free_ports", "request"))
+tcp, tcp_echo, udp_client, udp_echo = (
+    hysteria[name] for name in ("tcp", "tcp_echo", "udp_client", "udp_echo")
+)
+LOOPBACK = "127.0.0.1"
+UUID = "00112233-4455-6677-8899-aabbccddeeff"
+PASSWORD = "fixture-password"
+
+
+@contextmanager
+def peer(binary, address, alpn):
+    bind = f"[{address}]:0" if ":" in address else f"{address}:0"
+    process = subprocess.Popen(
+        [binary, bind], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "MAHORO_TUIC_ALPN": alpn}, text=True,
+    )
+    events = []
+    try:
+        actual = process.stdout.readline().strip()
+        assert actual, process.stderr.read()
+        cert = bytes.fromhex(process.stdout.readline().strip())
+
+        def collect():
+            for line in process.stdout:
+                events.append(line.strip())
+
+        reader = threading.Thread(target=collect, daemon=True)
+        reader.start()
+        yield int(actual.rsplit(":", 1)[1]), cert, events
+    finally:
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        reader.join(timeout=5)
+        stderr = process.stderr.read()
+        assert not stderr, stderr
+
+
+def wait_until(predicate, seconds=5):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def summary(events):
+    def matching(prefix):
+        return sorted(event.split(" ", 1)[1] for event in events if event.startswith(prefix + " "))
+
+    return {
+        "clients": len(matching("client")),
+        "hello": matching("hello"),
+        "tcp": matching("tcp"),
+        "tcp-eof": matching("tcp-eof"),
+        "uot-request": matching("uot-request"),
+        "udp": matching("udp"),
+    }
+
+
+def exercise(binary, original, peer_binary, address, security, expected):
+    ctl, mixed = free_ports(2)
+    alpn = "h3"
+    outbound = {"name": "Tu", "type": "tuic", "uuid": UUID, "password": PASSWORD}
+    fast_open = security == "trusted"
+    routed = security == "name"
+    accepted = security not in ("wrong-pin", "wrong-auth")
+    if security in ("trusted", "ech", "uot", "uot-v2"):
+        outbound["sni"] = "localhost"
+    if security == "trusted":
+        outbound["fast-open"] = True
+    if security == "skip":
+        alpn = "tuic-interop"
+        outbound.update({
+            "skip-cert-verify": True, "alpn": [alpn], "udp-relay-mode": "quic",
+            "max-open-streams": 2, "reduce-rtt": True,
+        })
+    if security == "name":
+        outbound.update({
+            "sni": "private.tuic.test", "name-cert-verify": "localhost",
+            "congestion-controller": "bbr", "heartbeat-interval": 3000,
+            "max-udp-relay-packet-size": 1400,
+        })
+    if security == "ech":
+        generated = subprocess.check_output(
+            [original, "generate", "ech-keypair", "public.tuic.test"], text=True,
+        )
+        config = generated.split("Key: ", 1)[0].removeprefix("Config: ").strip()
+        outbound.update({"ech-opts": {"enable": True, "config": config},
+                         "congestion-controller": "cubic"})
+    if security == "uot":
+        outbound["udp-over-stream"] = True
+    if security == "uot-v2":
+        outbound.update({"udp-over-stream": True, "udp-over-stream-version": 2})
+    if security == "wrong-auth":
+        outbound.update({"password": "wrong fixture password", "sni": "localhost"})
+
+    with (
+        tempfile.TemporaryDirectory(prefix="mahoro-tuic-case-") as directory,
+        peer(peer_binary, address, alpn) as (port, cert, events),
+    ):
+        outbound.update({"server": address, "port": port})
+        if security == "pin":
+            outbound.update({"fingerprint": hashlib.sha256(cert).hexdigest(),
+                             "disable-sni": True, "sni": "localhost"})
+        if security == "wrong-pin":
+            outbound["fingerprint"] = "00" * 32
+        fallback = Path(directory, "fallback.log")
+        ca = ssl.DER_cert_to_PEM_cert(cert)
+        config = {
+            "mixed-port": mixed, "ipv6": True, "mode": "rule", "log-level": "debug",
+            "tls": {"custom-certifactes": [ca]},
+            "rules": ["MATCH,Tu"], "proxies": [outbound],
+        }
+        environment = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        if binary == original:
+            # The pinned outbound snapshots its root pool before the daemon installs inline CAs.
+            ca_file = Path(directory, "ca.pem")
+            ca_file.write_text(ca)
+            environment["SSL_CERT_FILE"] = str(ca_file)
+        if routed:
+            hop_ctl, hop_mixed = free_ports(2)
+            config["proxies"].append(
+                {"type": "socks5", "name": "Hop", "server": LOOPBACK, "port": hop_mixed, "udp": True}
+            )
+            outbound["dialer-proxy"] = "Hop"
+            hop = daemon(
+                original, json.dumps({"mixed-port": hop_mixed, "mode": "direct", "ipv6": True}),
+                hop_ctl, hop_mixed, env={"SKIP_SYSTEM_IPV6_CHECK": "true"},
+            )
+        else:
+            hop = nullcontext()
+        with hop, daemon(binary, json.dumps(config), ctl, mixed, env=environment):
+            status, _, info = request(ctl, "GET", "/proxies/Tu")
+            assert (status, info["type"], info["udp"], info["tfo"]) == (200, "Tuic", True, fast_open), info
+            if accepted:
+                with (
+                    tcp(mixed, "echo.example") as first, tcp(mixed, "echo.example") as second,
+                    udp_client() as datagrams,
+                ):
+                    tcp_echo(first, bytes(range(256)) * 512)
+                    tcp_echo(second, b"second TUIC stream")
+                    udp_echo(datagrams, mixed, address, b"short UDP")
+                    udp_echo(datagrams, mixed, address, bytes(range(256)) * 48)
+                assert wait_until(lambda: summary(events)["tcp-eof"].count("echo.example:8080") == 2)
+            else:
+                for _ in range(2):
+                    with tcp(mixed, "echo.example", accepted=False):
+                        pass
+                    time.sleep(0.5)
+            # Keep the connection open long enough for late events to arrive.
+            time.sleep(0.3)
+            result = summary(events)
+        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    if binary == original:
+        expected[security, address] = result
+    else:
+        assert result == expected[security, address], (result, expected[security, address])
+    print(f"{Path(binary).name} {address} {security}: {json.dumps(result, sort_keys=True)}")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--peer", required=True)
+    parser.add_argument("--original", required=True)
+    parser.add_argument("binaries", nargs="*")
+    args = parser.parse_args()
+    expected = {}
+    cases = [
+        (LOOPBACK, "trusted"), ("::1", "skip"), (LOOPBACK, "pin"), (LOOPBACK, "name"),
+        (LOOPBACK, "ech"), (LOOPBACK, "uot"), (LOOPBACK, "uot-v2"), (LOOPBACK, "wrong-pin"),
+        (LOOPBACK, "wrong-auth"),
+    ]
+    for binary in [args.original, *args.binaries]:
+        for address, security in cases:
+            exercise(binary, args.original, args.peer, address, security, expected)
+
+
+if __name__ == "__main__":
+    main()

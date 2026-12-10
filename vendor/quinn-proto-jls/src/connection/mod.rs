@@ -2186,10 +2186,15 @@ impl Connection {
     }
 
     fn reset_keep_alive(&mut self, now: Instant) {
-        let interval = match self.config.keep_alive_interval {
+        let mut interval = match self.config.keep_alive_interval {
             Some(x) if self.state.is_established() => x,
             _ => return,
         };
+        if self.config.keep_alive_within_idle_timeout
+            && let Some(idle) = self.idle_timeout
+        {
+            interval = interval.min(idle / 2);
+        }
         self.timers.set(Timer::KeepAlive, now + interval);
     }
 

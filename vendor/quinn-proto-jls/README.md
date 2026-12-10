@@ -16,6 +16,8 @@ For a JLS listener with this hook, the endpoint retains original datagrams until
 
 `congestion::MetaBbrV2Config` uses the per-packet feedback to estimate delivery rate and ACK aggregation. It implements the conservative, standard and aggressive profiles used by `bbr_meta_v2` and `bbr`. The Go trace covers startup, drain, recovery and RTT probing. [Pinned Mihomo controller](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/congestion_v2/bbr_sender.go)
 
+`TransportConfig::keep_alive_within_idle_timeout` caps the keep-alive interval at half the negotiated idle timeout, as quic-go does. It is off by default and TUIC turns it on, so a heartbeat longer than half the server's idle timeout still keeps the connection open.
+
 `TransportConfig::congestion_controller_switch` can associate a separate selection handle with each connection. A selection replaces the send controller and its pacing state on the next QUIC driver poll. Existing streams, RTT history and in-flight packets carry over. The loopback probe switches from CUBIC to Brutal while an authenticated stream is open.
 
 ```sh

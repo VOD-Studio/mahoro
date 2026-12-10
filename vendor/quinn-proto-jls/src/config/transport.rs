@@ -48,6 +48,7 @@ pub struct TransportConfig {
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
+    pub(crate) keep_alive_within_idle_timeout: bool,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
@@ -301,6 +302,15 @@ impl TransportConfig {
         self
     }
 
+    /// Caps the keep-alive interval at half the negotiated idle timeout, as quic-go does
+    ///
+    /// Off by default. When the peer advertises a shorter idle timeout, keep-alives are sent
+    /// often enough to keep the connection open.
+    pub fn keep_alive_within_idle_timeout(&mut self, value: bool) -> &mut Self {
+        self.keep_alive_within_idle_timeout = value;
+        self
+    }
+
     /// Maximum quantity of out-of-order crypto layer data to buffer
     pub fn crypto_buffer_size(&mut self, value: usize) -> &mut Self {
         self.crypto_buffer_size = value;
@@ -441,6 +451,7 @@ impl Default for TransportConfig {
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
+            keep_alive_within_idle_timeout: false,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
@@ -482,6 +493,7 @@ impl fmt::Debug for TransportConfig {
             max_outgoing_bytes_per_second,
             persistent_congestion_threshold,
             keep_alive_interval,
+            keep_alive_within_idle_timeout,
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
@@ -522,6 +534,10 @@ impl fmt::Debug for TransportConfig {
                 persistent_congestion_threshold,
             )
             .field("keep_alive_interval", keep_alive_interval)
+            .field(
+                "keep_alive_within_idle_timeout",
+                keep_alive_within_idle_timeout,
+            )
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)

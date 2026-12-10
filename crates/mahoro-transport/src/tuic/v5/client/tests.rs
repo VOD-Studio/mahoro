@@ -169,6 +169,14 @@ async fn rust_client_relays_through_the_pinned_server() {
         for (seed, stream) in streams.iter_mut().enumerate() {
             echo(stream, &pattern(128 * 1024, seed as u8)).await;
         }
+        // Shutting down closes both directions, as the reference relay's Close does.
+        streams[0].shutdown().await.unwrap();
+        let mut buffer = [0; 1];
+        let error = streams[0].read(&mut buffer).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "stream 0 canceled by local with error code 0"
+        );
         drop(streams);
         assert_eq!(
             wait_for(&peer, "tcp ", 3).await,
@@ -214,7 +222,7 @@ async fn rust_client_relays_through_the_pinned_server() {
 
 #[tokio::test]
 #[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
-async fn rejected_authentication_keeps_the_closed_connection() {
+async fn rejected_authentication_dials_again_on_the_next_request() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);
     let dial = || peer.dial(&dials);
@@ -234,11 +242,17 @@ async fn rejected_authentication_keeps_the_closed_connection() {
         ),
         "{error:?}"
     );
-    // The server's application close is not a net.Error, so the reference never redials.
-    for _ in 0..2 {
-        assert!(client.open_tcp(&target, &dial).await.is_err());
+    // The datagram reader sees the close too and drops the connection, so the next request dials.
+    for _ in 0..100 {
+        if client.0.0.conn.lock().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    let mut stream = client.open_tcp(&target, &dial).await.unwrap();
+    assert!(stream.read(&mut buffer).await.is_err());
+    assert_eq!(dials.load(Ordering::SeqCst), 2);
+    assert_eq!(wait_for(&peer, "client ", 2).await.len(), 2);
     assert!(peer.events("tcp ").is_empty());
 }
 

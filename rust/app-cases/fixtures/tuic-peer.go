@@ -3,9 +3,11 @@
 //	go -C reference/mihomo build -mod=readonly -o <bin> ../../rust/app-cases/fixtures/tuic-peer.go
 //
 // Usage: tuic-peer <bind>. It prints the bound address and the certificate in hex, then one line
-// per event: "client <addr>" for each new client UDP address, "tcp <target>" and "tcp-eof <target>"
-// for proxied streams, which echo until EOF, and "udp <target> <len>" for packets, which are echoed
-// from the target address. It exits when stdin closes.
+// per event: "client <addr>" for each new client UDP address, "hello <sni|-> <alpn,...>" for each
+// TLS ClientHello, "tcp <target>" and "tcp-eof <target>" for proxied streams, which echo until EOF,
+// "uot-request <connect> <destination>" for UDP-over-TCP v2 requests, and "udp <target> <len>" for
+// packets, which are echoed from the target address. MAHORO_TUIC_ALPN sets the server's
+// comma-separated ALPN list, "h3" by default. It exits when stdin closes.
 package main
 
 import (
@@ -19,6 +21,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +33,7 @@ import (
 	"github.com/gofrs/uuid/v5"
 	"github.com/metacubex/quic-go"
 	M "github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/sing/common/uot"
 	"github.com/metacubex/tls"
 )
 
@@ -91,12 +95,21 @@ func main() {
 	packetConn, err := net.ListenPacket("udp", os.Args[1])
 	check(err)
 	cert := certificate()
+	alpn := []string{"h3"}
+	if value := os.Getenv("MAHORO_TUIC_ALPN"); value != "" {
+		alpn = strings.Split(value, ",")
+	}
 	server, err := tuic.NewServer(&tuic.ServerOption{
 		HandleTcpFn: func(conn net.Conn, addr socks5.Addr, _ ...inbound.Addition) error {
 			target := addr.String()
 			event("tcp %s", target)
 			go func() {
 				defer conn.Close()
+				if target == uot.MagicAddress+":0" {
+					request, err := uot.ReadRequest(conn)
+					check(err)
+					event("uot-request %t %s", request.IsConnect, request.Destination)
+				}
 				_, _ = io.Copy(conn, conn)
 				event("tcp-eof %s", target)
 			}()
@@ -110,8 +123,16 @@ func main() {
 		},
 		TlsConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{"h3"},
+			NextProtos:   alpn,
 			MinVersion:   tls.VersionTLS13,
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				sni := hello.ServerName
+				if sni == "" {
+					sni = "-"
+				}
+				event("hello %s %s", sni, strings.Join(hello.SupportedProtos, ","))
+				return nil, nil
+			},
 		},
 		QuicConfig: &quic.Config{
 			EnableDatagrams:       true,

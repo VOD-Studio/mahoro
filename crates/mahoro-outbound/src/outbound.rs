@@ -86,6 +86,7 @@ mod shadowsocks_plugin;
 mod sing_mux;
 mod snell;
 mod tlsmirror;
+mod tuic;
 mod websocket;
 #[cfg(feature = "proto-wireguard")]
 mod wireguard;
@@ -3427,7 +3428,7 @@ fn parse_base_proxy(
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
     let fast_open = decoder
-        .get_bool_opt(if proxy_type == "hysteria" {
+        .get_bool_opt(if matches!(proxy_type.as_str(), "hysteria" | "tuic") {
             "fast-open"
         } else {
             "tfo"
@@ -3805,6 +3806,7 @@ fn parse_base_proxy(
         "shadowquic" => Arc::new(shadowquic::ShadowQuic::from_config(
             name, server, port, &decoder,
         )?),
+        "tuic" => Arc::new(tuic::Tuic::from_config(name, server, port, &decoder, home)?),
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };
     let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());

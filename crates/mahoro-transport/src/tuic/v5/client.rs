@@ -1,8 +1,8 @@
 //! TUIC v5 client (`transport/tuic/v5/client.go` and `packet.go`).
 //!
-//! The client keeps one QUIC connection and only replaces it after an idle timeout or a stateless
-//! reset, the errors quic-go reports as `net.Error`. Like the reference, a connection the
-//! server closed stays in use until one of those happens.
+//! The client keeps one QUIC connection until a connection error. quic-go's connection errors all
+//! unwrap to `net.ErrClosed`, which is a `net.Error`, so any close, including the server's, makes
+//! the next request dial again. Stream errors and the stream limit keep the connection.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -223,6 +223,8 @@ impl Client {
         let mut stream = TcpStream {
             send,
             recv,
+            remote: conn.connection.remote_address(),
+            closed: false,
             _client: self.0.clone(),
             release: Some((inner.clone(), conn.clone())),
         };
@@ -302,11 +304,9 @@ impl Inner {
         Ok(())
     }
 
-    /// `deferQuicConn`: only timeouts and stateless resets replace the connection.
+    /// `deferQuicConn`: any connection error replaces the connection.
     async fn settle(&self, conn: &Arc<Conn>, failure: Failure) -> io::Error {
-        if let Failure::Connection(error) = &failure
-            && matches!(error, ConnectionError::TimedOut | ConnectionError::Reset)
-        {
+        if let Failure::Connection(error) = &failure {
             self.force_close(Some(conn.clone()), &error.to_string())
                 .await;
         }
@@ -323,7 +323,10 @@ impl Inner {
         {
             *slot = None;
         }
-        if let Some(conn) = target {
+        // Closing an already closed quic-go connection changes nothing, so keep the peer's reason.
+        if let Some(conn) = target
+            && conn.connection.close_reason().is_none()
+        {
             conn.connection
                 .close(VarInt::from_u32(PROTOCOL_ERROR), reason.as_bytes());
         }
@@ -429,13 +432,23 @@ async fn read_uni(inner: Arc<Inner>, conn: Arc<Conn>, mut stream: RecvStream) {
     let _ = stream.stop(VarInt::from_u32(0));
 }
 
-/// A proxied TCP stream. Like the reference, it has no half-close: shutting down the write side
-/// does nothing, and dropping the stream finishes it and stops reading with code 0.
+/// A proxied TCP stream. The reference stream has no `CloseWrite`, so its relay closes it fully
+/// instead: shutting down finishes the stream and stops reading with code 0, as dropping it does.
 pub struct TcpStream {
     send: SendStream,
     recv: RecvStream,
+    remote: SocketAddr,
+    closed: bool,
     _client: Arc<Handle>,
     release: Option<(Arc<Inner>, Arc<Conn>)>,
+}
+
+impl TcpStream {
+    /// The server's UDP address.
+    #[must_use]
+    pub fn remote_address(&self) -> SocketAddr {
+        self.remote
+    }
 }
 
 impl Drop for TcpStream {
@@ -452,7 +465,15 @@ impl AsyncRead for TcpStream {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().recv).poll_read(cx, buffer)
+        let stream = self.get_mut();
+        if stream.closed {
+            // quic-go reports a read after `CancelRead` as a local stream error.
+            return Poll::Ready(Err(io::Error::other(format!(
+                "stream {} canceled by local with error code 0",
+                VarInt::from(stream.recv.id()).into_inner()
+            ))));
+        }
+        Pin::new(&mut stream.recv).poll_read(cx, buffer)
     }
 }
 
@@ -470,6 +491,10 @@ impl AsyncWrite for TcpStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = self.get_mut();
+        let _ = stream.send.finish();
+        let _ = stream.recv.stop(VarInt::from_u32(0));
+        stream.closed = true;
         Poll::Ready(Ok(()))
     }
 }
@@ -502,6 +527,12 @@ impl Association {
     #[must_use]
     pub fn id(&self) -> u16 {
         self.assoc_id
+    }
+
+    /// The server's UDP address.
+    #[must_use]
+    pub fn remote_address(&self) -> SocketAddr {
+        self.conn.connection.remote_address()
     }
 
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {

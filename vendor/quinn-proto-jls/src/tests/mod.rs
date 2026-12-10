@@ -3027,6 +3027,40 @@ fn keep_alive() {
 }
 
 #[test]
+fn keep_alive_within_negotiated_idle_timeout() {
+    let _guard = subscribe();
+    const IDLE_TIMEOUT: u64 = 10;
+    for capped in [false, true] {
+        let server = ServerConfig {
+            transport: Arc::new(TransportConfig {
+                max_idle_timeout: Some(VarInt(IDLE_TIMEOUT)),
+                ..TransportConfig::default()
+            }),
+            ..server_config()
+        };
+        let mut transport = TransportConfig::default();
+        transport
+            .keep_alive_interval(Some(Duration::from_millis(100 * IDLE_TIMEOUT)))
+            .keep_alive_within_idle_timeout(capped);
+        let mut client = client_config();
+        client.transport_config(Arc::new(transport));
+        let mut pair = Pair::new(Default::default(), server);
+        let (client_ch, _) = pair.connect_with(client);
+        // quinn waits at least three PTOs before an idle close, so run well past the interval.
+        let end = pair.time + Duration::from_millis(200 * IDLE_TIMEOUT);
+        while pair.time < end && !pair.client_conn_mut(client_ch).is_closed() {
+            if !pair.step()
+                && let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+            {
+                pair.time = time;
+            }
+        }
+        // Without the cap the client waits past the server's idle timeout.
+        assert_eq!(pair.client_conn_mut(client_ch).is_closed(), !capped, "capped: {capped}");
+    }
+}
+
+#[test]
 fn cid_rotation() {
     let _guard = subscribe();
     const CID_TIMEOUT: Duration = Duration::from_secs(2);
