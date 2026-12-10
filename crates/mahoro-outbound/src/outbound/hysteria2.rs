@@ -10,8 +10,8 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_tls::client::{EchSource, TlsClientOptions};
-use mahoro_transport::hysteria::{PATH_MTU_DISCOVERY_AVAILABLE, udp::PacketCodec};
-use mahoro_transport::hysteria2::{Association, Session};
+use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
+use mahoro_transport::hysteria2::{Association, Obfuscation, Session};
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::{BbrProfile, BrutalConfig, ControllerSwitch, MetaBbrV2Config};
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
@@ -48,7 +48,7 @@ struct CarrierConfig {
     client_files: Option<ClientKeyFiles>,
     transport: TransportConfig,
     hopping: Option<Hopping>,
-    obfs_key: Option<Vec<u8>>,
+    obfuscation: Option<Obfuscation>,
     password: String,
     send_bps: u64,
     receive_bps: u64,
@@ -110,7 +110,7 @@ impl Hysteria2 {
         {
             return Err("Hysteria 2 realm is not supported".to_owned());
         }
-        let obfs_key = if let Some(obfs) = nonempty("obfs")? {
+        let obfuscation = if let Some(obfs) = nonempty("obfs")? {
             let key = match fields.get("obfs-password") {
                 Some(DynValue::ByteString(key)) => key.clone(),
                 _ => nonempty("obfs-password")?.unwrap_or_default().into_bytes(),
@@ -119,8 +119,16 @@ impl Hysteria2 {
                 return Err("missing obfs password".to_owned());
             }
             match obfs.as_str() {
-                "salamander" => Some(key),
-                "gecko" => return Err("Hysteria 2 Gecko is not supported".to_owned()),
+                "salamander" => Some(Obfuscation::Salamander(key)),
+                "gecko" => {
+                    let options = Obfuscation::Gecko {
+                        password: key,
+                        min_packet_size: integer("obfs-min-packet-size")?,
+                        max_packet_size: integer("obfs-max-packet-size")?,
+                    };
+                    options.validate()?;
+                    Some(options)
+                }
                 _ => return Err(format!("unknown obfs type: {obfs}")),
             }
         } else {
@@ -194,7 +202,7 @@ impl Hysteria2 {
             client_files,
             transport,
             hopping,
-            obfs_key,
+            obfuscation,
             password: text("password")?.unwrap_or_default(),
             send_bps: bandwidth("up")?,
             receive_bps: bandwidth("down")?,
@@ -291,7 +299,12 @@ impl CarrierConfig {
         let mut config = ClientConfig::new(Arc::new(crypto));
         config.transport_config(Arc::new(transport));
 
-        let codec = self.obfs_key.as_deref().map(PacketCodec::salamander);
+        let codec = self
+            .obfuscation
+            .as_ref()
+            .map(Obfuscation::codec)
+            .transpose()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let (endpoint, start_hopping) = if let Some(hopping) = &self.hopping {
             let (endpoint, start) = hopping.endpoint(context, peer, &options, codec).await?;
             (endpoint, Some(start))

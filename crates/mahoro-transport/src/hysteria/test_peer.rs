@@ -42,13 +42,13 @@ impl GoPeer {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls.alpn_protocols = vec![
-            if mode == "salamander" || protocol.starts_with("hysteria2") {
-                b"h3".to_vec()
-            } else {
-                b"hysteria".to_vec()
-            },
-        ];
+        tls.alpn_protocols = vec![if matches!(mode, "salamander" | "gecko")
+            || protocol.starts_with("hysteria2")
+        {
+            b"h3".to_vec()
+        } else {
+            b"hysteria".to_vec()
+        }];
         let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let controller = ControllerSwitch::default();
         let mut transport = TransportConfig::default();
@@ -75,6 +75,10 @@ impl GoPeer {
                 "wechat" => ObfuscatedSocket::wechat(socket, None),
                 "wechat-xplus" => ObfuscatedSocket::wechat(socket, Some(key)),
                 "salamander" => ObfuscatedSocket::new(socket, PacketCodec::salamander(key)),
+                "gecko" => ObfuscatedSocket::new(
+                    socket,
+                    PacketCodec::gecko(key, crate::hysteria2::GeckoPacketSize::new(0, 0).unwrap()),
+                ),
                 _ => unreachable!(),
             };
             Endpoint::new_with_abstract_socket(config, None, Box::new(socket), runtime).unwrap()

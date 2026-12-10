@@ -7,7 +7,7 @@ use std::task::{Context, Poll, ready};
 
 use mahoro_net::datagram_queue::{ConnectedDatagram, DatagramIo, DatagramQueue, wildcard_addr};
 use mahoro_net::dialer::DialOptions;
-use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketCodec};
+use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketBatch, PacketCodec};
 use quinn_jls::udp::{RecvMeta, Transmit};
 use quinn_jls::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpSender};
 use tokio_util::sync::PollSender;
@@ -138,6 +138,8 @@ impl AsyncUdpSocket for RoutedSocket {
             sender: Mutex::new(PollSender::new(self.queue.sender())),
             peer: self.queue.peer(),
             codec: self.codec.clone(),
+            batch: PacketBatch::default(),
+            pending_payload: None,
         })
     }
 
@@ -154,11 +156,8 @@ impl AsyncUdpSocket for RoutedSocket {
             let mut received = None;
             for _ in 0..32 {
                 let mut packet = ready!(self.queue.poll_recv_packet(cx))?;
-                if let Some(payload) = codec.decode(&mut packet)
-                    && let Some(out) = buffer.get_mut(..payload.len())
-                {
-                    out.copy_from_slice(payload);
-                    received = Some(payload.len());
+                if let Some(len) = codec.decode(&mut packet, self.queue.peer(), buffer) {
+                    received = Some(len);
                     break;
                 }
             }
@@ -186,6 +185,8 @@ struct RoutedSender {
     sender: Mutex<PollSender<Vec<u8>>>,
     peer: SocketAddr,
     codec: Option<Arc<PacketCodec>>,
+    batch: PacketBatch,
+    pending_payload: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for RoutedSender {
@@ -210,20 +211,87 @@ impl UdpSender for RoutedSender {
         }
         let this = self.as_mut().get_mut();
         let sender = this.sender.get_mut().expect("routed QUIC writer lock");
-        ready!(sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        let packet = if let Some(codec) = &this.codec {
-            let mut packet = Vec::new();
-            if let Err(error) = codec.encode(transmit.contents, &mut packet) {
-                sender.abort_send();
-                return Poll::Ready(Err(error));
+        if let Some(codec) = &this.codec {
+            if this.pending_payload.as_deref() != Some(transmit.contents) {
+                this.pending_payload = None;
+                codec.encode(transmit.contents, &mut this.batch)?;
             }
-            packet
+            while this.batch.current().is_some() {
+                match sender.poll_reserve(cx) {
+                    Poll::Pending => {
+                        this.pending_payload
+                            .get_or_insert_with(|| transmit.contents.to_vec());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(result) => result.map_err(|_| io::ErrorKind::BrokenPipe)?,
+                }
+                sender
+                    .send_item(this.batch.take_current())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            this.pending_payload = None;
         } else {
-            transmit.contents.to_vec()
-        };
-        sender
-            .send_item(packet)
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            ready!(sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+            sender
+                .send_item(transmit.contents.to_vec())
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use mahoro_transport::hysteria2::GeckoPacketSize;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn a_new_transmit_replaces_fragments_left_by_a_blocked_send() {
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let (sender, mut outgoing) = mpsc::channel(1);
+        let mut socket = RoutedSender {
+            sender: Mutex::new(PollSender::new(sender)),
+            peer,
+            codec: Some(Arc::new(PacketCodec::gecko(
+                b"fixture",
+                GeckoPacketSize::new(740, 740).unwrap(),
+            ))),
+            batch: PacketBatch::default(),
+            pending_payload: None,
+        };
+        let first = Transmit {
+            destination: peer,
+            ecn: None,
+            contents: &[0xc0; 1200],
+            segment_size: None,
+            src_ip: None,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            Pin::new(&mut socket)
+                .poll_send(&first, &mut cx)
+                .is_pending()
+        );
+        assert_eq!(outgoing.try_recv().unwrap().len(), 740);
+
+        let second = Transmit {
+            contents: b"@new packet",
+            ..first
+        };
+        assert!(matches!(
+            Pin::new(&mut socket).poll_send(&second, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let mut wire = outgoing.try_recv().unwrap();
+        let mut decoded = [0; 64];
+        let len = PacketCodec::salamander(b"fixture")
+            .decode(&mut wire, peer, &mut decoded)
+            .unwrap();
+        assert_eq!(&decoded[..len], second.contents);
+        assert!(outgoing.try_recv().is_err());
     }
 }

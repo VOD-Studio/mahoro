@@ -10,9 +10,13 @@ impl Salamander {
     }
 
     pub(crate) fn encode(&self, payload: &[u8], output: &mut [u8]) {
+        output[SALT_LEN..].copy_from_slice(payload);
+        self.encode_in_place(output);
+    }
+
+    pub(crate) fn encode_in_place(&self, output: &mut [u8]) {
         let (salt, body) = output.split_at_mut(SALT_LEN);
         rand::fill(salt);
-        body.copy_from_slice(payload);
         self.apply(salt, body);
     }
 

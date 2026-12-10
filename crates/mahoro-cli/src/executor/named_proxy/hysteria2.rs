@@ -63,7 +63,7 @@ pub(super) fn spawn(
         tls,
         ServerOptions {
             transport,
-            salamander: options.salamander.clone(),
+            obfuscation: options.obfuscation.clone(),
             send_bps: options.send_bps,
             receive_bps: options.receive_bps,
             ignore_client_bandwidth: options.ignore_client_bandwidth,

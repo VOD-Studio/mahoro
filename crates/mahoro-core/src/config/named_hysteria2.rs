@@ -3,13 +3,14 @@ use std::path::PathBuf;
 
 use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_transport::hysteria2::Obfuscation;
 
 use super::named_tunnel::{decode_flag, decode_text, go_kind};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamedHysteria2 {
     pub alpn: Vec<String>,
-    pub salamander: Option<Vec<u8>>,
+    pub obfuscation: Option<Obfuscation>,
     pub send_bps: u64,
     pub receive_bps: u64,
     pub ignore_client_bandwidth: bool,
@@ -52,17 +53,31 @@ impl NamedHysteria2 {
             Ok(value)
         };
         let obfs = text("obfs")?;
-        let salamander = if obfs.is_empty() {
+        let obfuscation = if obfs.is_empty() {
             None
         } else {
-            let key = text("obfs-password")?;
+            let key = match fields.get("obfs-password") {
+                Some(DynValue::ByteString(key)) => key.clone(),
+                _ => text("obfs-password")?.into_bytes(),
+            };
             if key.is_empty() {
                 return Err("missing obfs password".to_owned());
             }
-            if obfs != "salamander" {
-                return Err(format!("unsupported Hysteria 2 obfs: {obfs}"));
-            }
-            Some(key.into_bytes())
+            let packet_size = |key| {
+                fields
+                    .get_i64_opt(key)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|error| error.to_string())
+            };
+            Some(match obfs.as_str() {
+                "salamander" => Obfuscation::Salamander(key),
+                "gecko" => Obfuscation::Gecko {
+                    password: key,
+                    min_packet_size: packet_size("obfs-min-packet-size")?,
+                    max_packet_size: packet_size("obfs-max-packet-size")?,
+                },
+                _ => return Err(format!("unknown obfs type: {obfs}")),
+            })
         };
         let masquerade = text("masquerade")?;
         let masquerade = if masquerade.is_empty() {
@@ -100,7 +115,7 @@ impl NamedHysteria2 {
 
         Ok(Self {
             alpn,
-            salamander,
+            obfuscation,
             send_bps: parse_bandwidth(&text("up")?),
             receive_bps: parse_bandwidth(&text("down")?),
             ignore_client_bandwidth: decode_flag(fields, "ignore-client-bandwidth", false)?,

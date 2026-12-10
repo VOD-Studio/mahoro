@@ -8,6 +8,7 @@ import email.utils
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import runpy
 import socket
@@ -64,6 +65,8 @@ def tcp_client(port, destination, destination_port, *, accepted=True):
             header = read(client, 2)
             read(client, {1: 4, 4: 16}[header[1]] + 2)
             if not accepted:
+                # The SOCKS reply can precede the proxy's retries after a QUIC authentication failure.
+                client.settimeout(12)
                 with suppress(ConnectionResetError, BrokenPipeError):
                     client.sendall(b"request with invalid credentials")
                     assert client.recv(1) == b""
@@ -81,7 +84,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     ctl, mixed, server_ctl, server_mixed, server_port, hop_ctl, hop_mixed = free_ports(7)
     cert, key = certificate_paths
     pem = cert.read_text()
-    peer_ip = "::1" if case in ("v6-salamander", "hop-v6") else LOOPBACK
+    peer_ip = "::1" if case in ("v6-salamander", "hop-v6", "v6-gecko") else LOOPBACK
     listener = {
         "type": "hysteria2", "name": "HY-SERVER", "listen": peer_ip, "port": server_port,
         "users": {"fixture": PASSWORD}, "certificate": pem, "private-key": key.read_text(),
@@ -94,6 +97,12 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
 
     if case in ("v6-salamander", "dialer-proxy", "hop-v6", "hop-socks"):
         framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"}
+        listener.update(framing)
+        proxy.update(framing)
+    if case.endswith("-gecko"):
+        framing = {"obfs": "gecko", "obfs-password": "fixture-壁虎"}
+        if case == "v6-gecko":
+            framing.update({"obfs-min-packet-size": 740, "obfs-max-packet-size": 740})
         listener.update(framing)
         proxy.update(framing)
     if case == "fixed-bandwidth":
@@ -113,7 +122,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         proxy["dialer-proxy"] = "SOCKS"
         proxy["alpn"] = listener["alpn"] = ["hy2-loopback"]
         proxy.update({"sni": "hidden.test", "name-cert-verify": "localhost"})
-    if case == "hop-socks":
+    if case in ("hop-socks", "socks-gecko"):
         proxy["dialer-proxy"] = "SOCKS"
     if case == "wrong-password":
         proxy["password"] = "invalid"
@@ -570,6 +579,44 @@ def exercise_reverse_masquerade(binary, probe, directory, identity, origin, sche
         assert "X-Remove" not in reply["headers"], reply
 
 
+def exercise_gecko_configuration(binary, identity):
+    cert, key = (path.read_text() for path in identity)
+    diagnostic = "gecko: invalid packet size range"
+    with tempfile.TemporaryDirectory(prefix="mahoro-gecko-config-") as directory:
+        path = Path(directory, "config.yaml")
+        fallback = Path(directory, "fallback.log")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        for minimum, maximum, valid in ((0, 0, True), (2048, 2048, True), (1000, 900, False),
+                                        (-1, 1200, False), (0, 2049, False)):
+            ctl, mixed, port = free_ports(3)
+            options = {"type": "hysteria2", "name": "Gecko", "port": port, "obfs": "gecko",
+                       "obfs-password": "fixture", "obfs-min-packet-size": minimum,
+                       "obfs-max-packet-size": maximum}
+            proxy = {**options, "server": LOOPBACK, "password": PASSWORD}
+            listener = {**options, "listen": LOOPBACK, "users": {"fixture": PASSWORD},
+                        "certificate": cert, "private-key": key}
+            for section, entry in (("proxies", proxy), ("listeners", listener)):
+                config = json.dumps({"mixed-port": mixed, section: [entry]})
+                path.write_text(config)
+                outcome = subprocess.run([binary, "-d", directory, "-f", path, "-t"],
+                                         capture_output=True, text=True, timeout=5, env={**os.environ, **env})
+                if valid or section == "listeners":
+                    assert outcome.returncode == 0, (section, minimum, maximum, outcome)
+                else:
+                    assert outcome.returncode != 0 and f"proxy 0: {diagnostic}" in outcome.stdout + outcome.stderr, outcome
+                if section == "listeners" and not valid:
+                    with daemon(binary, config, ctl, mixed, env=env) as home:
+                        deadline = time.monotonic() + 3
+                        log = home / "process.log"
+                        while diagnostic not in log.read_text() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        assert diagnostic in log.read_text(), log.read_text()
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.bind((LOOPBACK, port))
+        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    print(f"{Path(binary).name}: Gecko configuration validation 13/13 passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
@@ -581,6 +628,7 @@ def main():
     mode.add_argument("--ephemeral-tls", action="store_true")
     mode.add_argument("--file-masquerade", action="store_true")
     mode.add_argument("--reverse-masquerade", action="store_true")
+    mode.add_argument("--gecko", action="store_true")
     parser.add_argument("--peer", help="pinned Go QUIC probe executable for TLS identity and HTTP/3 modes")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
@@ -590,6 +638,14 @@ def main():
         cert = certificate(directory)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
         udp = stack.enter_context(serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), socks["Echo"])))
+        if args.gecko:
+            binaries = [args.original, *args.binaries]
+            for binary in binaries:
+                exercise_gecko_configuration(binary, cert)
+                for server in binaries:
+                    for case in ("v4-gecko", "v6-gecko", "socks-gecko", "hop-gecko"):
+                        exercise(binary, args.original, case, directory, tcp, udp, cert, server_binary=server)
+            return
         if args.reverse_masquerade:
             for scheme, tls_paths in (("http", ()), ("https", cert)):
                 origin = stack.enter_context(http_origin(args.peer, tls_paths))

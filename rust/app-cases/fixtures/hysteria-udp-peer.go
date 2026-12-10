@@ -94,6 +94,8 @@ func wrap(socket net.PacketConn, mode string) net.PacketConn {
 		return wechat.NewObfsWeChatUDPConn(checkWeChatHeader{socket}, obfs.NewXPlusObfuscator(key))
 	case "salamander":
 		return hysteria2.NewSalamanderConn(socket, key)
+	case "gecko":
+		return hysteria2.NewGeckoConn(socket, key, 512, 1200)
 	default:
 		panic("unknown Hysteria UDP mode " + mode)
 	}
@@ -131,7 +133,7 @@ func main() {
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert}, NextProtos: []string{"hysteria"}, MinVersion: tls.VersionTLS13,
 	}
-	if os.Args[2] == "salamander" || strings.HasPrefix(os.Args[3], "hysteria2") {
+	if os.Args[2] == "salamander" || os.Args[2] == "gecko" || strings.HasPrefix(os.Args[3], "hysteria2") {
 		tlsConfig.NextProtos = []string{"h3"}
 	}
 	if alpn := os.Getenv("MAHORO_HYSTERIA_ALPN"); alpn != "" {

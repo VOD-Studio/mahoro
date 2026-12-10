@@ -21,9 +21,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::hysteria::udp::{ObfuscatedSocket, PacketCodec};
+use crate::hysteria::udp::ObfuscatedSocket;
 use crate::socks5::SocksAddr;
 
+use super::Obfuscation;
 use super::client::padding;
 use super::datagrams::{ServerAssociation, receive_server};
 use super::http3::{Bidi, Http3Connection, Receive, Transmit};
@@ -31,7 +32,7 @@ use super::tcp::{self, ServerStream};
 
 pub struct ServerOptions {
     pub transport: TransportConfig,
-    pub salamander: Option<Vec<u8>>,
+    pub obfuscation: Option<Obfuscation>,
     pub send_bps: u64,
     pub receive_bps: u64,
     pub ignore_client_bandwidth: bool,
@@ -111,14 +112,14 @@ impl Server {
         let config = Arc::new(config);
 
         let runtime = Arc::new(TokioRuntime);
-        let endpoint = if let Some(password) = options.salamander {
+        let endpoint = if let Some(obfuscation) = options.obfuscation {
+            let codec = obfuscation
+                .codec()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             Endpoint::new_with_abstract_socket(
                 EndpointConfig::default(),
                 Some((*config).clone()),
-                Box::new(ObfuscatedSocket::new(
-                    socket,
-                    PacketCodec::salamander(&password),
-                )),
+                Box::new(ObfuscatedSocket::new(socket, codec)),
                 runtime,
             )?
         } else {
@@ -462,7 +463,8 @@ mod tests {
                 tls,
                 ServerOptions {
                     transport: TransportConfig::default(),
-                    salamander: (mode == "salamander").then(|| b"\0fixture\xff".to_vec()),
+                    obfuscation: (mode == "salamander")
+                        .then(|| Obfuscation::Salamander(b"\0fixture\xff".to_vec())),
                     send_bps: 20_000_000,
                     receive_bps: 30_000_000,
                     ignore_client_bandwidth: false,

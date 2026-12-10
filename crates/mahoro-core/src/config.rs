@@ -18,6 +18,7 @@ use mahoro_outbound::adapter::RematchTarget;
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{RuleError, RuleRef};
+use mahoro_transport::hysteria2::GeckoPacketSize;
 use serde::Deserialize;
 
 mod diagnostic;
@@ -848,12 +849,27 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
     let mut adapters: HashSet<String> = BUILTIN_ADAPTERS.iter().map(|s| (*s).to_owned()).collect();
     for (index, proxy) in raw.proxies.iter().enumerate() {
         if let Some(DynValue::String(name)) = proxy.get("name") {
-            if matches!(proxy.get("type"), Some(DynValue::String(kind)) if kind.eq_ignore_ascii_case("rematch"))
-            {
+            if let Some(DynValue::String(kind)) = proxy.get("type") {
+                let diagnostic =
+                    |error| ConfigError::ReferenceDiagnostic(format!("proxy {index}: {error}"));
                 let decoder = StructureDecoder::new_proxy_or_inbound(proxy);
-                RematchTarget::from_config(name, &decoder).map_err(|error| {
-                    ConfigError::ReferenceDiagnostic(format!("proxy {index}: {error}"))
-                })?;
+                if kind.eq_ignore_ascii_case("rematch") {
+                    RematchTarget::from_config(name, &decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("hysteria2")
+                    && matches!(proxy.get("obfs"), Some(DynValue::String(value)) if value == "gecko")
+                {
+                    let packet_size = |key| {
+                        decoder
+                            .get_i64_opt(key)
+                            .map(Option::unwrap_or_default)
+                            .map_err(|error| diagnostic(error.to_string()))
+                    };
+                    GeckoPacketSize::new(
+                        packet_size("obfs-min-packet-size")?,
+                        packet_size("obfs-max-packet-size")?,
+                    )
+                    .map_err(diagnostic)?;
+                }
             }
             adapters.insert(name.clone());
         }

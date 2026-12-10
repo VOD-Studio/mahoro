@@ -11,6 +11,7 @@ use quinn_jls::{AsyncUdpSocket, UdpSender};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
+use crate::hysteria2::gecko::{Gecko, GeckoPacketSize, MAX_FRAGMENTS};
 use crate::hysteria2::salamander::{SALT_LEN as SALAMANDER_SALT_LEN, Salamander};
 
 use super::obfs::{Dummy, XPLUS_SALT_LEN, XPlus};
@@ -56,6 +57,43 @@ enum PayloadCodec {
     Plain,
     XPlus(XPlus),
     Salamander(Salamander),
+    Gecko(Gecko),
+}
+
+/// Encoded datagrams belonging to a single QUIC transmit.
+#[derive(Default)]
+pub struct PacketBatch {
+    buffers: [Vec<u8>; MAX_FRAGMENTS],
+    next: usize,
+    end: usize,
+}
+
+impl PacketBatch {
+    pub(crate) fn add(&mut self, len: usize) -> &mut [u8] {
+        let packet = &mut self.buffers[self.end];
+        self.end += 1;
+        packet.resize(len, 0);
+        packet
+    }
+
+    fn clear(&mut self) {
+        self.next = 0;
+        self.end = 0;
+    }
+
+    pub fn current(&self) -> Option<&[u8]> {
+        (self.next < self.end).then(|| self.buffers[self.next].as_slice())
+    }
+
+    pub fn advance(&mut self) {
+        self.next += 1;
+    }
+
+    pub fn take_current(&mut self) -> Vec<u8> {
+        let packet = std::mem::take(&mut self.buffers[self.next]);
+        self.advance();
+        packet
+    }
 }
 
 impl PacketCodec {
@@ -82,16 +120,24 @@ impl PacketCodec {
         }
     }
 
+    pub fn gecko(password: &[u8], size: GeckoPacketSize) -> Self {
+        Self {
+            payload: PayloadCodec::Gecko(Gecko::new(password, size)),
+            wechat: None,
+        }
+    }
+
     fn overhead(&self) -> usize {
         let salt = match &self.payload {
             PayloadCodec::Plain => 0,
             PayloadCodec::XPlus(_) => XPLUS_SALT_LEN,
-            PayloadCodec::Salamander(_) => SALAMANDER_SALT_LEN,
+            PayloadCodec::Salamander(_) | PayloadCodec::Gecko(_) => SALAMANDER_SALT_LEN,
         };
         salt + self.wechat.as_ref().map_or(0, |_| HEADER_LEN)
     }
 
-    pub fn encode(&self, payload: &[u8], packet: &mut Vec<u8>) -> io::Result<()> {
+    pub fn encode(&self, payload: &[u8], batch: &mut PacketBatch) -> io::Result<()> {
+        batch.clear();
         let overhead = self.overhead();
         if payload.len() > MAX_WIRE_PACKET - overhead {
             return Err(io::Error::new(
@@ -99,8 +145,11 @@ impl PacketCodec {
                 "Hysteria datagram is too large",
             ));
         }
-        packet.resize(payload.len() + overhead, 0);
-        let mut output = packet.as_mut_slice();
+        if let PayloadCodec::Gecko(codec) = &self.payload {
+            codec.encode(payload, batch);
+            return Ok(());
+        }
+        let mut output = batch.add(payload.len() + overhead);
         if let Some(sequence) = &self.wechat {
             let (header, body) = output.split_at_mut(HEADER_LEN);
             header.copy_from_slice(&sequence.header());
@@ -114,11 +163,17 @@ impl PacketCodec {
                 codec.encode(payload, output).expect("sized packet");
             }
             PayloadCodec::Salamander(codec) => codec.encode(payload, output),
+            PayloadCodec::Gecko(_) => unreachable!(),
         }
         Ok(())
     }
 
-    pub fn decode<'a>(&self, mut packet: &'a mut [u8]) -> Option<&'a [u8]> {
+    pub fn decode(
+        &self,
+        mut packet: &mut [u8],
+        source: SocketAddr,
+        output: &mut [u8],
+    ) -> Option<usize> {
         if self.wechat.is_some() {
             packet = packet.get_mut(HEADER_LEN..)?;
         }
@@ -126,8 +181,13 @@ impl PacketCodec {
             PayloadCodec::Plain => packet,
             PayloadCodec::XPlus(codec) => codec.decode_in_place(packet)?,
             PayloadCodec::Salamander(codec) => codec.decode_in_place(packet),
+            PayloadCodec::Gecko(codec) => return codec.decode(packet, source, output),
         };
-        (!packet.is_empty()).then_some(packet)
+        if packet.is_empty() {
+            return None;
+        }
+        output.get_mut(..packet.len())?.copy_from_slice(packet);
+        Some(packet.len())
     }
 }
 
@@ -144,7 +204,8 @@ impl AsyncUdpSocket for ObfuscatedSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
         Box::pin(ObfuscatedSender {
             socket: self.inner.clone(),
-            packet: Vec::new(),
+            batch: PacketBatch::default(),
+            pending: None,
             writable: None,
         })
     }
@@ -162,13 +223,10 @@ impl AsyncUdpSocket for ObfuscatedSocket {
         for _ in 0..32 {
             let mut buffer = ReadBuf::new(&mut self.packet);
             let addr = ready!(self.inner.udp.poll_recv_from(cx, &mut buffer))?;
-            if let Some(payload) = self.inner.codec.decode(buffer.filled_mut())
-                && let Some(output) = output.get_mut(..payload.len())
-            {
-                output.copy_from_slice(payload);
+            if let Some(len) = self.inner.codec.decode(buffer.filled_mut(), addr, output) {
                 meta.addr = addr;
-                meta.len = payload.len();
-                meta.stride = payload.len();
+                meta.len = len;
+                meta.stride = len;
                 meta.ecn = None;
                 meta.dst_ip = None;
                 return Poll::Ready(Ok(1));
@@ -185,7 +243,8 @@ impl AsyncUdpSocket for ObfuscatedSocket {
 
 struct ObfuscatedSender {
     socket: Arc<Socket>,
-    packet: Vec<u8>,
+    batch: PacketBatch,
+    pending: Option<(SocketAddr, Vec<u8>)>,
     writable: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
 }
 
@@ -216,26 +275,37 @@ impl UdpSender for ObfuscatedSender {
             )));
         }
 
-        loop {
+        if this.pending.as_ref().is_none_or(|(destination, bytes)| {
+            *destination != transmit.destination || bytes.as_slice() != payload
+        }) {
+            this.pending = None;
+            this.socket.codec.encode(payload, &mut this.batch)?;
+        }
+        while let Some(packet) = this.batch.current() {
             if let Some(writable) = this.writable.as_mut() {
                 let result = ready!(writable.as_mut().poll(cx));
                 this.writable = None;
+                if result.is_err() {
+                    this.pending = None;
+                }
                 result?;
             }
-            this.socket.codec.encode(payload, &mut this.packet)?;
-            match this
-                .socket
-                .udp
-                .try_send_to(&this.packet, transmit.destination)
-            {
-                Ok(_) => return Poll::Ready(Ok(())),
+            match this.socket.udp.try_send_to(packet, transmit.destination) {
+                Ok(_) => this.batch.advance(),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    this.pending
+                        .get_or_insert_with(|| (transmit.destination, payload.to_vec()));
                     let socket = this.socket.clone();
                     this.writable = Some(Box::pin(async move { socket.udp.writable().await }));
                 }
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => {
+                    this.pending = None;
+                    return Poll::Ready(Err(error));
+                }
             }
         }
+        this.pending = None;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -265,6 +335,12 @@ mod tests {
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
     async fn quic_over_salamander_exchanges_with_the_pinned_go_socket() {
         exchange_with_go("salamander").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
+    async fn quic_over_gecko_exchanges_with_the_pinned_go_socket() {
+        exchange_with_go("gecko").await;
     }
 
     async fn exchange_with_go(mode: &str) {

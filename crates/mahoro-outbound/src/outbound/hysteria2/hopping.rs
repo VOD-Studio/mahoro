@@ -7,7 +7,7 @@ use std::time::Duration;
 use mahoro_net::datagram_queue::{DatagramQueue, wildcard_addr};
 use mahoro_net::dialer::DialOptions;
 use mahoro_transport::hysteria::hopping::Ports;
-use mahoro_transport::hysteria::udp::PacketCodec;
+use mahoro_transport::hysteria::udp::{PacketBatch, PacketCodec};
 use quinn_jls::{Connection, Endpoint, EndpointConfig, TokioRuntime};
 use tokio::sync::oneshot;
 use tokio::time::sleep;
@@ -96,9 +96,19 @@ impl Hopping {
             let port = AtomicU16::new(initial.port());
             let writer = async {
                 let mut target = initial;
+                let mut batch = PacketBatch::default();
                 while let Some(packet) = packets.recv().await {
                     target.set_port(port.load(Ordering::Relaxed));
-                    if socket.send_to(&packet, target).await? != packet.len() {
+                    if let Some(codec) = &codec {
+                        // Keep every fragment of one QUIC datagram on the same hopped port.
+                        codec.encode(&packet, &mut batch)?;
+                        while let Some(fragment) = batch.current() {
+                            if socket.send_to(fragment, target).await? != fragment.len() {
+                                return Err(io::ErrorKind::WriteZero.into());
+                            }
+                            batch.advance();
+                        }
+                    } else if socket.send_to(&packet, target).await? != packet.len() {
                         return Err(io::ErrorKind::WriteZero.into());
                     }
                 }
@@ -106,13 +116,26 @@ impl Hopping {
             };
             let reader = async {
                 let mut packet = vec![0; usize::from(u16::MAX)];
+                let mut decoded = codec.as_ref().map(|_| vec![0; packet.len()]);
                 loop {
                     let (len, sender) = socket.recv_from(&mut packet).await?;
-                    if len != 0
-                        && sender.ip().to_canonical() == peer.ip().to_canonical()
-                        && hopping.ports.contains(sender.port())
-                        && incoming.send(Ok(packet[..len].to_vec())).await.is_err()
+                    if len == 0
+                        || sender.ip().to_canonical() != peer.ip().to_canonical()
+                        || !hopping.ports.contains(sender.port())
                     {
+                        continue;
+                    }
+                    let wire = &mut packet[..len];
+                    let payload =
+                        if let Some((codec, decoded)) = codec.as_ref().zip(decoded.as_mut()) {
+                            let Some(len) = codec.decode(wire, sender, decoded) else {
+                                continue;
+                            };
+                            &decoded[..len]
+                        } else {
+                            wire
+                        };
+                    if incoming.send(Ok(payload.to_vec())).await.is_err() {
                         return Ok(());
                     }
                 }
@@ -140,7 +163,7 @@ impl Hopping {
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             None,
-            Box::new(RoutedSocket::from_queue(queue, codec)),
+            Box::new(RoutedSocket::from_queue(queue, None)),
             Arc::new(TokioRuntime),
         )?;
         Ok((endpoint, start))
