@@ -1,4 +1,5 @@
 mod hysteria2;
+mod realm;
 mod shadowquic;
 mod tls;
 
@@ -48,6 +49,7 @@ struct ActiveProxyListener {
     tasks: HashMap<(u16, ListenerTransport), ListenerTask>,
     tls: Option<tls::ProxyTls>,
     auth: Authentication,
+    realm: Option<realm::Service>,
 }
 
 struct ListenerTask {
@@ -311,11 +313,19 @@ impl ProxyListeners {
                             continue;
                         }
                     };
+                    let realm = match config.realm.clone().map(realm::Service::new).transpose() {
+                        Ok(realm) => realm,
+                        Err(error) => {
+                            eprintln!("Listener {} listen err: {error}", config.listener.name);
+                            continue;
+                        }
+                    };
                     entry.insert(ActiveProxyListener {
                         config: Arc::new(config),
                         tasks: HashMap::new(),
                         tls,
                         auth,
+                        realm,
                     })
                 }
             };
@@ -362,6 +372,7 @@ impl ProxyListeners {
                                 || active.config.mekya.is_some()
                                 || active.config.shadowquic.is_some()
                                 || active.config.hysteria2.is_some()
+                                || active.realm.is_some()
                             {
                                 bound.clear();
                             }
@@ -392,6 +403,17 @@ impl ProxyListeners {
                             active.config.clone(),
                             auth.clone(),
                             live.clone(),
+                            active.tls.as_ref().map(|tls| tls.acceptor.clone()),
+                            closing,
+                        ))
+                    }
+                    (BoundListener::Tcp(listener), _, None) if active.realm.is_some() => {
+                        let (close, closing) = oneshot::channel();
+                        stop = Some(close);
+                        tokio::spawn(realm::serve(
+                            listener,
+                            active.realm.as_ref().expect("Realm service").server.clone(),
+                            base.name.clone(),
                             active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                             closing,
                         ))
@@ -983,7 +1005,8 @@ where
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. }
         | NamedProxyProtocol::ShadowQuic
-        | NamedProxyProtocol::Hysteria2 => {
+        | NamedProxyProtocol::Hysteria2
+        | NamedProxyProtocol::Realm => {
             unreachable!()
         }
     }

@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **80 / 187**。Hysteria 1 单端口与 UDP 端口跳跃已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **81 / 187**。Hysteria 1 单端口与 UDP 端口跳跃已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -233,6 +233,11 @@
 - Hysteria 2 命名入站支持 `masquerade: http://` 和 `https://`。HTTP/3 请求通过 `INNER` 路由到配置的上游，保留原始 Host 和路径转义，拼接上游与请求的查询参数，并流式转发请求体、响应体和尾部字段。HTTPS 上游沿用固定版 Mihomo 的证书校验和 HTTP/2 协商行为。固定版 Mihomo、独立 Mahoro 和 Front Door 在 IPv4 普通 UDP 和 IPv6 Salamander 下共通过 **84/84** 项检查，覆盖 128 KiB 上传、转发头清理、重定向、代理鉴权和路由拒绝后的 `502`。尾部字段对照忽略固定版 Mihomo 重复发送的相同值。Front Door 回退日志为空，原有 HTTP 正向代理对照通过。[HTTP(S) 反代实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - 命名入站和出站支持 `obfs: gecko`。长首部报文分成 2 到 8 段并填充，短首部报文沿用 Salamander。端口跳跃把同一报文的所有分片发往同一目标端口，接收端按实际来源隔离重组。固定版 Mihomo、独立 Mahoro 和 Front Door 交叉通过 **36/36** 组，覆盖 IPv4 默认包长、IPv6 固定包长、SOCKS5 转发和端口跳跃，每组都验证 128 KiB TCP 和两条独立 UDP 关联。另通过 **39/39** 项配置检查，固定版与 Rust 均在 `-t` 检查出站包长，在启动时拒绝非法包长的命名监听器。回环 QUIC 承载及乱序、重复分片、来源隔离和超时清理测试通过。SOCKS5 发送队列受阻后不会把上一条报文的剩余分片误发给新报文。Front Door 回退日志为空。[Gecko 实机对照](app-cases/hysteria2-outbound-parity.py) · [固定版 Gecko](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/gecko.go)
+
+## Hysteria 2 Realm rendezvous
+
+- `listeners:` 支持 `type: hysteria2-realm`。同名监听器的多个端口共享注册、心跳、SSE、连接请求及应答。实测覆盖令牌与会话权限、全局与每个来源 IP 的注册上限、可信代理请求头、会话 60 秒过期及断开请求后重用 nonce。连接请求在 10 秒内收不到新地址时返回发出请求时服务端记录的地址。重载后已有 HTTP 连接保留原会话，新的连接使用新配置。
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 HTTP、IPv6 HTTPS、客户端证书和 ECH 对照，并沿用固定版 Realm 的 HTTP/1.1 协商行为。固定版 Mihomo 的 Hysteria 2 客户端与服务端通过这三个 rendezvous 实例和本地 STUN 完成协商，随后均通过 128 KiB TCP 和真实 UDP 回显。Front Door 回退日志为空。Rust Hysteria 2 入出站的 `realm-opts` 接入仍待完成。[Realm 实机对照](app-cases/hysteria2-realm-parity.py)
 
 ## ShadowQUIC
 

@@ -26,6 +26,7 @@ func run() error {
 	client := flag.String("client", "", "PEM client certificate")
 	key := flag.String("key", "", "PEM client private key")
 	bearer := flag.String("bearer", "", "HTTP bearer token")
+	path := flag.String("path", "/configs", "HTTP request path")
 	http2 := flag.Bool("h2", false, "offer HTTP/2")
 	proxyTarget := flag.String("proxy-target", "", "absolute URL for a forward proxy request")
 	proxyAuth := flag.String("proxy-auth", "", "forward proxy credentials")
@@ -61,7 +62,7 @@ func run() error {
 	transport := &http.Transport{TLSClientConfig: settings, ForceAttemptHTTP2: *http2}
 	defer transport.CloseIdleConnections()
 	clientHTTP := http.Client{Transport: transport, Timeout: 3 * time.Second}
-	req, err := http.NewRequest("GET", fmt.Sprintf("https://127.0.0.1:%d/configs", *port), nil)
+	req, err := http.NewRequest("GET", fmt.Sprintf("https://127.0.0.1:%d%s", *port, *path), nil)
 	if err != nil {
 		return err
 	}

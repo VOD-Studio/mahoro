@@ -42,6 +42,7 @@ pub struct NamedProxyConfig {
     pub snell: Option<NamedSnell>,
     pub shadowquic: Option<NamedShadowQuic>,
     pub hysteria2: Option<NamedHysteria2>,
+    pub realm: Option<super::NamedRealm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +338,7 @@ pub enum NamedProxyProtocol {
     },
     ShadowQuic,
     Hysteria2,
+    Realm,
 }
 
 impl NamedProxyConfig {
@@ -354,6 +356,7 @@ impl NamedProxyConfig {
         let is_snell = kind == "snell";
         let is_shadowquic = kind == "shadowquic";
         let is_hysteria2 = kind == "hysteria2";
+        let is_realm = kind == "hysteria2-realm";
         if !trojan
             && !is_anytls
             && !is_vless
@@ -377,7 +380,7 @@ impl NamedProxyConfig {
             decode_anytls_users(fields.get("users"), &mut errors)
         } else if is_hysteria2 {
             collect_error(&mut errors, named_hysteria2::users(fields.get("users")))
-        } else if is_shadowsocks || is_snell || is_vless || is_vmess {
+        } else if is_shadowsocks || is_snell || is_vless || is_vmess || is_realm {
             None
         } else {
             collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
@@ -398,6 +401,7 @@ impl NamedProxyConfig {
         let mut snell = None;
         let mut shadowquic = None;
         let mut hysteria2 = None;
+        let mut realm = None;
         let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
@@ -414,6 +418,9 @@ impl NamedProxyConfig {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             hysteria2 = collect_error(&mut errors, NamedHysteria2::decode(&fields).map(Some));
             NamedProxyProtocol::Hysteria2
+        } else if is_realm {
+            realm = collect_error(&mut errors, super::NamedRealm::decode(&fields).map(Some));
+            NamedProxyProtocol::Realm
         } else if trojan {
             trojan_ss = collect_error(
                 &mut errors,
@@ -601,6 +608,8 @@ impl NamedProxyConfig {
             &["jls-upstream", "name"]
         } else if is_hysteria2 {
             &["certificate", "name", "private-key"]
+        } else if is_realm {
+            &["name", "token"]
         } else if is_shadowsocks {
             &["cipher", "name"]
         } else if is_snell {
@@ -647,6 +656,7 @@ impl NamedProxyConfig {
             snell,
             shadowquic,
             hysteria2,
+            realm,
         })
     }
 }

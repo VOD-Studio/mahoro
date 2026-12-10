@@ -1456,7 +1456,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         || raw.tuic_server.enable
         || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess" | "shadowquic" | "hysteria2"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
