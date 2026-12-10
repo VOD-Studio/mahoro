@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **82 / 187**。Hysteria 1 单端口与 UDP 端口跳跃已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **84 / 187**。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -200,9 +200,12 @@
 - v3 客户端完成控制流鉴权与 TCP 请求。同一 QUIC 会话并发处理常规确认和 Fast Open，固定版 Go 对端核对二进制凭据、两个方向的带宽、域名和 IPv6 目标、目标拒绝以及半关闭后的 128 KiB 回显。普通 UDP、XPlus UDP、WeChat 和 WeChat XPlus 共 **4/4** 组通过，另实测错误凭据触发 QUIC 应用关闭码 2。Rust 对超过 65,535 字节的凭据和目标名返回输入错误。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/core/protocol.go)
 - v3 客户端使用双向控制流维持 UDP 关联，并根据 QUIC DATAGRAM 上限拆分大报文。IPv4 普通 UDP 和 IPv6 WeChat XPlus 两组实机均通过空报文、24 KiB 报文、乱序和重复分片、域名与 IP、两条关联使用相同消息 ID、双向关闭与关联 ID 重用。Rust 独立维护每条关联的重组状态，报文上限为 65,535 字节。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
 - 鉴权成功后，服务端通告正数接收速率时切换到 Hysteria Brutal，速率为零时沿用握手的拥塞控制器。拥塞窗口、发送间隔、低 RTT、小于窗口边界的放行、ACK 样本阈值及丢包补偿，与固定版 Go 的 **12/12** 组取样一致。TCP 实机核对切换前后的控制器和补偿后的发送速率，UDP 重跑也通过。[Go 轨迹探针](app-cases/fixtures/hysteria-brutal-trace.go) · [固定版控制器](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/congestion/brutal.go)
-- `type: hysteria` 已接入出站。固定版 Mihomo、独立 Mahoro、Front Door 各通过 **7/7**，覆盖普通 UDP、XPlus UDP、两种 WeChat 模式、IPv4/IPv6、SOCKS5 `dialer-proxy`、并发 TCP 与 UDP 共用连接、服务端关闭后的重连，以及 12 KiB UDP 报文。核对 `auth` 覆盖 `auth-str`、速率别名、控制面类型和 TFO、CA、独立证书验证名、证书固定、ECH 与文件式双向 TLS，拒绝错误指纹或鉴权。Go 基准通过进程 CA 文件信任夹具证书，Rust 使用配置内的 CA。Front Door 回退日志为空。FakeTCP 待迁移。[出站实机对照](app-cases/hysteria-outbound-parity.py)
+- `type: hysteria` 已接入出站。固定版 Mihomo、独立 Mahoro、Front Door 各通过 **7/7**，覆盖普通 UDP、XPlus UDP、两种 WeChat 模式、IPv4/IPv6、SOCKS5 `dialer-proxy`、并发 TCP 与 UDP 共用连接、服务端关闭后的重连，以及 12 KiB UDP 报文。核对 `auth` 覆盖 `auth-str`、速率别名、控制面类型和 TFO、CA、独立证书验证名、证书固定、ECH 与文件式双向 TLS，拒绝错误指纹或鉴权。Go 基准通过进程 CA 文件信任夹具证书，Rust 使用配置内的 CA。Front Door 回退日志为空。[出站实机对照](app-cases/hysteria-outbound-parity.py)
 - UDP 出站支持 `ports` 列表及区间，支持省略 `port`，`hop-interval` 默认为 10 秒。每次成功切换后保留上一套接字接收迟到回包，绑定失败时继续使用当前路径。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **4/4**，覆盖单目标端口换源口、IPv4 多目标端口、IPv6 XPlus 以及 SOCKS5 上游的 XPlus。每组在同一条 QUIC 会话上观察到至少三个源端口的回包，TCP 流与 UDP 关联持续转发。Front Door 回退日志为空。单元测试另核对倒序区间、重复端口、旧路径回包及失效套接字回收。Rust 在配置加载时拒绝非法端口列表和无效跳跃间隔。[实机对照](app-cases/hysteria-outbound-parity.py) · [固定版端口跳跃](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/conns/udp/hop.go)
 - 路径 MTU 探测在 Linux、Android、Windows、macOS 和 iOS 上默认允许，在其他平台默认关闭。`disable-mtu-discovery: true` 在所有平台关闭探测。通过固定版 Go 的选中文件和 Rust 目标配置核对 7 种平台，包括 FreeBSD 与 OpenBSD 的关闭分支。Windows GNU 和 Android ARM64 出站通过交叉检查。[固定版平台开关](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/pmtud_fix)
+- FakeTCP 承载用原始 IP 套接字收发 PSH|ACK 伪造段，同时建立真实的内核 TCP 连接，再以 TTL 1 和 iptables `filter OUTPUT` DROP 规则静默；`iptables` 与 `ip6tables` 两组规则都会尝试。序号和确认号沿用参考实现的流跟踪规则，60 秒后一次性清理过期流，quic-go 的 7 MiB 收发缓冲及首个句柄的强制设置一并移植。段头、伪首部校验和、IPv4 头剥离和 gopacket 惰性解码的边界行为（空输入、短头部、错误数据偏移、选项错误）与固定版 Go 的 **18/18** 组向量一致。独立网络命名空间内的特权测试通过 **3/3**：Rust 双端、Rust 客户端对固定版 Go 监听端（普通和 XPlus）、固定版 Go 客户端对 Rust 监听端，覆盖 IPv4 和 IPv6，并核对关闭后规则被删除。[线格式探针](app-cases/fixtures/faketcp-wire-probe.go) · [固定版 FakeTCP](https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8/transport/hysteria/conns/faketcp)
+- `protocol: faketcp` 和 `obfs-protocol: faketcp` 已接入出站，设置 `obfs` 时叠加 XPlus。与参考实现相同，FakeTCP 不走端口跳跃和 `dialer-proxy`，忽略单代理的 `interface-name` 与 `routing-mark`，只按全局 `interface-name` 绑定该接口的地址，并以服务端端口作为源端口；接口不存在或地址端口已被占用（如 `lo`）时连接失败。固定版 Mihomo、独立 Mahoro 和 Front Door 在 user/net 命名空间中各通过 **6/6**：IPv4 普通承载与重连、IPv6 XPlus、被忽略的单代理选项、全局接口 `mahoro0`，以及全局接口缺失和端口冲突。旁路原始套接字核对 SYN 次数、源地址、伪造段的标志、数据偏移、窗口、校验和与 TTL 64，以及序号和确认号的来源；静默后没有 TTL 1 的内核段，流量期间 iptables 规则一致。命名空间外的无特权运行与 `-t` 检查，三个二进制结果相同。Front Door 回退日志为空。[FakeTCP 实机对照](app-cases/hysteria-faketcp-parity.py)
+- FakeTCP 的已知差异：监听端为新连接设置 TTL 失败时跳过该连接，固定版 Go 会 panic；建连中途失败时 Rust 释放已打开的套接字和规则，Go 会泄漏。QUIC 连接结束后立即关闭 FakeTCP 流，本端主动关闭时 CONNECTION_CLOSE 可能来不及发出。进程收到 SIGTERM 后 Mahoro 总会删除客户端规则，固定版 Mihomo 是否删除取决于退出竞态，对照脚本因此只记录退出后的状态，不做比较。未建模 TUN 设置的默认接口查找（DefaultInterfaceFinder）。关闭 `proto-faketcp` 特性的 clippy 通过，Windows GNU（zig cc 提供 C 工具链）与 Android ARM64 出站通过交叉检查。
 
 ## Hysteria 2
 
@@ -608,10 +611,13 @@ MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchang
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mekya-go-peer ../../rust/app-cases/fixtures/mekya-client-probe.go)
 MAHORO_MEKYA_PEER=/tmp/mahoro-mekya-go-peer cargo test -p mahoro-transport rust_mekya_client_exchanges_with_the_pinned_go_listener -- --ignored --nocapture
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-hysteria-udp-go-peer ../../rust/app-cases/fixtures/hysteria-udp-peer.go)
-MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer cargo test -p mahoro-transport hysteria -- --include-ignored --nocapture
+MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer cargo test -p mahoro-transport hysteria -- --include-ignored --skip faketcp --nocapture
+MAHORO_HYSTERIA_UDP_PEER=/tmp/mahoro-hysteria-udp-go-peer unshare --user --map-root-user --net sh -c 'ip link set lo up && cargo test -p mahoro-transport --lib hysteria::faketcp -- --include-ignored --test-threads=1'
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/faketcp-wire-probe.go > rust/app-cases/fixtures/faketcp-wire-vectors.txt
 python3 rust/app-cases/hysteria-outbound-parity.py --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 python3 rust/app-cases/hysteria-outbound-parity.py --port-hopping --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 python3 rust/app-cases/hysteria-outbound-parity.py --subscription --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
+python3 rust/app-cases/hysteria-faketcp-parity.py --peer /tmp/mahoro-hysteria-udp-go-peer --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 cargo test -p mahoro-transport tlsmirror
 python3 rust/app-cases/vmess-mekya-outbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-tlsmirror-outbound-parity.py --front-door rust/app/target/debug/mihomo

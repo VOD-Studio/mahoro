@@ -37,6 +37,7 @@ use crate::adapter::{
 enum Protocol {
     Udp,
     WeChat,
+    FakeTcp,
 }
 
 pub(super) struct Hysteria {
@@ -109,6 +110,7 @@ impl Hysteria {
         let protocol = match protocol.as_str() {
             "" | "udp" => Protocol::Udp,
             "wechat-video" => Protocol::WeChat,
+            "faketcp" => Protocol::FakeTcp,
             other => return Err(format!("unsupported Hysteria transport protocol: {other}")),
         };
         let hopping = if matches!(protocol, Protocol::Udp)
@@ -215,7 +217,7 @@ impl Hysteria {
 
     fn codec(&self) -> Option<PacketCodec> {
         match self.protocol {
-            Protocol::Udp => self.obfs_key.as_deref().map(PacketCodec::xplus),
+            Protocol::Udp | Protocol::FakeTcp => self.obfs_key.as_deref().map(PacketCodec::xplus),
             Protocol::WeChat => Some(PacketCodec::wechat(self.obfs_key.as_deref())),
         }
     }
@@ -274,7 +276,14 @@ impl Hysteria {
             config.transport_config(Arc::new(transport));
 
             let codec = self.codec();
-            let endpoint = if let Some((ports, interval)) = &self.hopping {
+            let mut fake_tcp = None;
+            let endpoint = if matches!(self.protocol, Protocol::FakeTcp) {
+                // The reference dials FakeTCP directly, binding only the global interface.
+                let interface = context.dialer.default_options().interface_name.as_deref();
+                let (endpoint, closer) = fake_tcp::endpoint(peer, interface, codec).await?;
+                fake_tcp = Some(closer);
+                endpoint
+            } else if let Some((ports, interval)) = &self.hopping {
                 let route = PooledDialContext::new(context);
                 let dial_options = options.clone();
                 let queue = hopping::open(peer, ports.clone(), *interval, move |target| {
@@ -310,6 +319,9 @@ impl Hysteria {
                 .map_err(io::Error::other)?
                 .await
                 .map_err(io::Error::other)?;
+            if let Some(closer) = fake_tcp {
+                fake_tcp::close_with(closer, connection.clone());
+            }
             Session::authenticate(
                 endpoint,
                 connection,
@@ -347,6 +359,73 @@ impl Hysteria {
             Err(error) => Err(error),
         }
     }
+}
+
+/// FakeTCP needs raw sockets and is only built for Linux and Android.
+#[cfg(all(
+    feature = "proto-faketcp",
+    any(target_os = "linux", target_os = "android")
+))]
+mod fake_tcp {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use mahoro_transport::hysteria::faketcp::{self, Closer, QuicSocket};
+    use mahoro_transport::hysteria::udp::PacketCodec;
+    use quinn_jls::{Connection, Endpoint, EndpointConfig, TokioRuntime};
+
+    pub(super) async fn endpoint(
+        peer: SocketAddr,
+        interface: Option<&str>,
+        codec: Option<PacketCodec>,
+    ) -> io::Result<(Endpoint, Closer)> {
+        let conn = faketcp::dial(peer, interface).await?;
+        let closer = conn.closer();
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            Box::new(QuicSocket::new(conn, codec)),
+            Arc::new(TokioRuntime),
+        )?;
+        Ok((endpoint, closer))
+    }
+
+    /// quic-go closes a single-use transport, and the FakeTCP flow with it, when the QUIC
+    /// connection ends.
+    pub(super) fn close_with(closer: Closer, connection: Connection) {
+        tokio::spawn(async move {
+            connection.closed().await;
+            closer.close().await;
+        });
+    }
+}
+
+#[cfg(not(all(
+    feature = "proto-faketcp",
+    any(target_os = "linux", target_os = "android")
+)))]
+mod fake_tcp {
+    use std::io;
+    use std::net::SocketAddr;
+
+    use mahoro_transport::hysteria::udp::PacketCodec;
+    use quinn_jls::{Connection, Endpoint};
+
+    /// Never constructed: `endpoint` always fails where FakeTCP is unavailable.
+    pub(super) struct Closer;
+
+    pub(super) async fn endpoint(
+        _peer: SocketAddr,
+        _interface: Option<&str>,
+        _codec: Option<PacketCodec>,
+    ) -> io::Result<(Endpoint, Closer)> {
+        Err(io::Error::other(
+            "faketcp is not supported on this platform",
+        ))
+    }
+
+    pub(super) fn close_with(_closer: Closer, _connection: Connection) {}
 }
 
 struct DirectPath {
