@@ -19,6 +19,7 @@ pub struct NamedHysteria2 {
     pub max_stream_window: u64,
     pub initial_connection_window: u64,
     pub max_connection_window: u64,
+    pub masquerade_file: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for NamedHysteria2 {
@@ -56,9 +57,25 @@ impl NamedHysteria2 {
             }
             Some(key.into_bytes())
         };
-        if !text("masquerade")?.is_empty() {
-            return Err("Hysteria 2 configured masquerade is not supported".to_owned());
-        }
+        let masquerade = text("masquerade")?;
+        let masquerade_file = if masquerade.is_empty() {
+            None
+        } else {
+            let url = url::Url::parse(&masquerade)
+                .map_err(|error| format!("parse masquerade URL: {error}"))?;
+            match url.scheme() {
+                "file" => {
+                    let path = percent_encoding::percent_decode_str(url.path())
+                        .decode_utf8()
+                        .map_err(|error| format!("parse masquerade URL: {error}"))?;
+                    Some(std::path::PathBuf::from(path.as_ref()))
+                }
+                "http" | "https" => {
+                    return Err("Hysteria 2 HTTP masquerade is not supported".to_owned());
+                }
+                scheme => return Err(format!("unknown masquerade URL scheme: {scheme}")),
+            }
+        };
         if let Some(DynValue::Map(options)) = fields.get("realm-opts")
             && decode_flag(
                 &StructureDecoder::new_proxy_or_inbound(options),
@@ -96,6 +113,7 @@ impl NamedHysteria2 {
                 20 * 1024 * 1024,
             )?,
             max_connection_window: window("max-connection-receive-window", 20 * 1024 * 1024)?,
+            masquerade_file,
         })
     }
 }

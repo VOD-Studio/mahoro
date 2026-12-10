@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -112,6 +113,9 @@ func main() {
 	case "hysteria2-identity":
 		probeHysteria2Identity(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
 		return
+	case "hysteria2-http":
+		probeHysteria2HTTP(os.Args[2], os.Args[3], os.Args[4])
+		return
 	}
 	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
 	check(err)
@@ -173,12 +177,9 @@ func main() {
 	}
 }
 
-func probeHysteria2Identity(address, mode, trustFile string, clientFiles []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	ephemeral := trustFile == "ephemeral"
+func hysteria2TLSProbeConfig(trustFile string, clientFiles []string) *tls.Config {
 	config := &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
-	if ephemeral {
+	if trustFile == "ephemeral" {
 		config.InsecureSkipVerify = true // Verify the generated self-signed identity below.
 	} else {
 		trust, err := os.ReadFile(trustFile)
@@ -193,6 +194,12 @@ func probeHysteria2Identity(address, mode, trustFile string, clientFiles []strin
 		check(err)
 		config.Certificates = []tls.Certificate{client}
 	}
+	return config
+}
+
+func withHysteria2HTTP(address, mode string, config *tls.Config, probe func(context.Context, *http3.Transport, *quic.Conn)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	remote, err := net.ResolveUDPAddr("udp", address)
 	check(err)
 	var socket net.PacketConn
@@ -210,22 +217,56 @@ func probeHysteria2Identity(address, mode, trustFile string, clientFiles []strin
 		Dial:            func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) { return conn, nil },
 	}
 	defer transport.Close()
-	request := &http.Request{Method: "GET", URL: &url.URL{Scheme: "https", Host: address, Path: "/"}, Header: make(http.Header)}
-	response, err := transport.RoundTrip(request.WithContext(ctx))
-	check(err)
-	defer response.Body.Close()
-	if response.StatusCode != 404 {
-		panic(fmt.Sprintf("unexpected default HTTP/3 status %d", response.StatusCode))
-	}
-	cert := conn.ConnectionState().TLS.PeerCertificates[0]
-	if ephemeral {
-		key, ok := cert.PublicKey.(*rsa.PublicKey)
-		if !ok || key.N.BitLen() != 2048 || cert.SerialNumber.Cmp(big.NewInt(1)) != 0 {
-			panic("unexpected ephemeral Hysteria 2 identity")
+	probe(ctx, transport, conn)
+}
+
+func probeHysteria2Identity(address, mode, trustFile string, clientFiles []string) {
+	config := hysteria2TLSProbeConfig(trustFile, clientFiles)
+	withHysteria2HTTP(address, mode, config, func(ctx context.Context, transport *http3.Transport, conn *quic.Conn) {
+		request := &http.Request{Method: "GET", URL: &url.URL{Scheme: "https", Host: address, Path: "/"}, Header: make(http.Header)}
+		response, err := transport.RoundTrip(request.WithContext(ctx))
+		check(err)
+		defer response.Body.Close()
+		if response.StatusCode != 404 {
+			panic(fmt.Sprintf("unexpected default HTTP/3 status %d", response.StatusCode))
 		}
-		check(cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature))
+		cert := conn.ConnectionState().TLS.PeerCertificates[0]
+		if trustFile == "ephemeral" {
+			key, ok := cert.PublicKey.(*rsa.PublicKey)
+			if !ok || key.N.BitLen() != 2048 || cert.SerialNumber.Cmp(big.NewInt(1)) != 0 {
+				panic("unexpected ephemeral Hysteria 2 identity")
+			}
+			check(cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature))
+		}
+		fmt.Printf("%x\n", sha256.Sum256(cert.Raw))
+	})
+}
+
+func probeHysteria2HTTP(address, mode, trustFile string) {
+	var input []struct {
+		Method, Path, Authority string
+		Headers                 map[string]string
 	}
-	fmt.Printf("%x\n", sha256.Sum256(cert.Raw))
+	check(json.NewDecoder(os.Stdin).Decode(&input))
+	withHysteria2HTTP(address, mode, hysteria2TLSProbeConfig(trustFile, nil), func(ctx context.Context, transport *http3.Transport, _ *quic.Conn) {
+		for _, item := range input {
+			target, err := url.Parse(item.Path)
+			check(err)
+			target.Scheme, target.Host = "https", address
+			request := &http.Request{Method: item.Method, URL: target, Host: item.Authority, Header: make(http.Header)}
+			for name, value := range item.Headers {
+				request.Header.Set(name, value)
+			}
+			response, err := transport.RoundTrip(request.WithContext(ctx))
+			check(err)
+			body, err := io.ReadAll(response.Body)
+			check(err)
+			check(response.Body.Close())
+			check(json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"status": response.StatusCode, "headers": response.Header, "body": body,
+			}))
+		}
+	})
 }
 
 func probeHysteria2(address, mode, certHex string, udpEnabled bool) {

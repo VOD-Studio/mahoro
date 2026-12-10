@@ -14,6 +14,10 @@ use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams};
 use crate::{ProxyConnection, ProxyRoute};
 
+mod files;
+
+pub use files::file_masquerade;
+
 pub async fn handle_request(
     request: Request,
     local: SocketAddr,

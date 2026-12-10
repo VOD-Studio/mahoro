@@ -60,6 +60,10 @@ pub(super) fn spawn(
                 mtu: options.udp_mtu,
                 idle_timeout: Duration::from_secs(300),
             }),
+            masquerade: options
+                .masquerade_file
+                .clone()
+                .map(mahoro_inbound::hysteria2::file_masquerade),
         },
         config.users.as_deref().unwrap_or_default(),
     )?;

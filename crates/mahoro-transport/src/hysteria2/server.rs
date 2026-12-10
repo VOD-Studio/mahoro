@@ -1,13 +1,16 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use h3::server::RequestStream;
 use http::{Method, Request as HttpRequest, Response, StatusCode};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use quinn_jls::congestion::{BbrProfile, BrutalConfig, ControllerSwitch, MetaBbrV2Config};
 use quinn_jls::crypto::rustls::QuicServerConfig;
 use quinn_jls::rustls::ServerConfig as TlsConfig;
@@ -35,7 +38,12 @@ pub struct ServerOptions {
     pub congestion_window: i64,
     pub bbr_profile: BbrProfile,
     pub udp: Option<UdpOptions>,
+    pub masquerade: Option<MasqueradeHandler>,
 }
+
+pub type MasqueradeBody = UnsyncBoxBody<Bytes, io::Error>;
+pub type MasqueradeResponse = Pin<Box<dyn Future<Output = Response<MasqueradeBody>> + Send>>;
+pub type MasqueradeHandler = Arc<dyn Fn(HttpRequest<()>) -> MasqueradeResponse + Send + Sync>;
 
 #[derive(Clone, Copy)]
 pub struct UdpOptions {
@@ -56,6 +64,7 @@ struct Policy {
     ignore_client_bandwidth: bool,
     bbr: MetaBbrV2Config,
     udp: Option<UdpOptions>,
+    masquerade: Option<MasqueradeHandler>,
 }
 
 pub struct Incoming {
@@ -133,6 +142,7 @@ impl Server {
                 ignore_client_bandwidth: options.ignore_client_bandwidth,
                 bbr: MetaBbrV2Config::new(options.congestion_window, options.bbr_profile),
                 udp: options.udp,
+                masquerade: options.masquerade,
             }),
             config,
         })
@@ -259,9 +269,16 @@ async fn http_session(
                 let controller = controller.clone();
                 let authenticated = authenticated.clone();
                 requests.spawn(async move {
-                    let (request, stream) = request.resolve_request().await?;
-                    let reply = options.authenticate(request, &controller, &authenticated);
-                    send_response(stream, reply, options.udp.is_some()).await
+                    let (request, stream) = request.resolve_request().await.map_err(io::Error::other)?;
+                    let reply = options.authenticate(&request, &controller, &authenticated);
+                    let response = match reply {
+                        Some(rate) => auth_response(&rate, options.udp.is_some()),
+                        None => match &options.masquerade {
+                            Some(handler) => handler(request).await,
+                            None => not_found(request.method() == Method::HEAD),
+                        },
+                    };
+                    send_response(stream, response).await
                 });
             }
         }
@@ -271,7 +288,7 @@ async fn http_session(
 impl Policy {
     fn authenticate(
         &self,
-        request: HttpRequest<()>,
+        request: &HttpRequest<()>,
         controller: &ControllerSwitch,
         authenticated: &OnceLock<Arc<str>>,
     ) -> Option<String> {
@@ -324,30 +341,57 @@ impl Policy {
 
 async fn send_response(
     mut stream: RequestStream<Bidi, Bytes>,
-    advertised: Option<String>,
-    udp_enabled: bool,
-) -> Result<(), h3::error::StreamError> {
-    let response = match advertised.as_deref() {
-        Some(rate) => Response::builder()
-            .status(233)
-            .header("hysteria-cc-rx", rate)
-            .header("hysteria-udp", if udp_enabled { "true" } else { "false" })
-            .header("hysteria-padding", padding(256..2048)),
-        None => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header("content-type", "text/plain; charset=utf-8")
-            .header("x-content-type-options", "nosniff")
-            .header("content-length", 19),
-    };
+    response: Response<MasqueradeBody>,
+) -> io::Result<()> {
+    let (parts, mut body) = response.into_parts();
     stream
-        .send_response(response.body(()).expect("valid HTTP/3 response"))
-        .await?;
-    if advertised.is_none() {
-        stream
-            .send_data(Bytes::from_static(b"404 page not found\n"))
-            .await?;
+        .send_response(Response::from_parts(parts, ()))
+        .await
+        .map_err(io::Error::other)?;
+    while let Some(frame) = body.frame().await {
+        match frame?.into_data() {
+            Ok(data) => stream.send_data(data).await.map_err(io::Error::other)?,
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers() {
+                    stream
+                        .send_trailers(trailers)
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
     }
-    stream.finish().await
+    stream.finish().await.map_err(io::Error::other)
+}
+
+fn auth_response(rate: &str, udp_enabled: bool) -> Response<MasqueradeBody> {
+    Response::builder()
+        .status(233)
+        .header("hysteria-cc-rx", rate)
+        .header("hysteria-udp", if udp_enabled { "true" } else { "false" })
+        .header("hysteria-padding", padding(256..2048))
+        .body(full_body(Bytes::new()))
+        .expect("valid authentication response")
+}
+
+fn not_found(head: bool) -> Response<MasqueradeBody> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .header("content-length", 19)
+        .body(full_body(if head {
+            Bytes::new()
+        } else {
+            Bytes::from_static(b"404 page not found\n")
+        }))
+        .expect("valid HTTP/3 response")
+}
+
+fn full_body(data: Bytes) -> MasqueradeBody {
+    Full::new(data)
+        .map_err(|error| match error {})
+        .boxed_unsync()
 }
 
 #[cfg(test)]
@@ -412,6 +456,7 @@ mod tests {
                         mtu: 600,
                         idle_timeout: Duration::from_millis(350),
                     }),
+                    masquerade: None,
                 },
                 &[("fixture-user".to_owned(), "fixture-密码".to_owned())],
             )

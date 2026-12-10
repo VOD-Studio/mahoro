@@ -9,7 +9,10 @@ mod tcp;
 
 pub use client::{Authentication, Session};
 pub use datagrams::{Association, ServerAssociation};
-pub use server::{Incoming, Request, Server, ServerOptions, TcpRequest, UdpOptions, UdpRequest};
+pub use server::{
+    Incoming, MasqueradeBody, MasqueradeHandler, Request, Server, ServerOptions, TcpRequest,
+    UdpOptions, UdpRequest,
+};
 pub use tcp::{ServerStream, Stream};
 
 fn parse_address(target: &str) -> Option<crate::socks5::SocksAddr> {

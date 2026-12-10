@@ -4,6 +4,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
+import email.utils
 import hashlib
 import http.server
 import json
@@ -405,6 +406,91 @@ def exercise_ephemeral(binary, original, probe, directory, target_port, udp_port
     print(f"{Path(binary).name}: {mode} ephemeral RSA identity and restart passed", flush=True)
 
 
+def exercise_file_masquerade(binary, original, probe, directory, target_port, udp_port, identity, mode):
+    ctl, mixed, server_ctl, server_mixed, server_port = free_ports(5)
+    bind = "::1" if mode == "salamander" else LOOPBACK
+    address = f"[{bind}]:{server_port}" if ":" in bind else f"{bind}:{server_port}"
+    root = Path(directory, "file-masquerade")
+    www = root / "site with space"
+    listing = www / "listing"
+    listing.mkdir(parents=True, exist_ok=True)
+    fixtures = {
+        www / "index.html": b"<html>fixture home</html>",
+        www / "message.txt": b"0123456789abcdef\n",
+        www / "auth": b"public auth page\n",
+        listing / "one?#.txt": b"safe filename\n",
+        www / "large.bin": bytes(range(256)) * 512,
+        root / "outside.txt": b"outside the web root\n",
+    }
+    for path, payload in fixtures.items():
+        if not path.exists():
+            path.write_bytes(payload)
+    cert, key = identity
+    framed = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
+    fallback = root / f"fallback-{server_ctl}.log"
+    env = {"SSL_CERT_FILE": str(cert), "SKIP_SYSTEM_IPV6_CHECK": "true",
+           "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    listener = {
+        "type": "hysteria2", "name": "WEB", "listen": bind, "port": server_port,
+        "users": {"fixture": PASSWORD}, "certificate": cert.read_text(), "private-key": key.read_text(),
+        "masquerade": www.as_uri(), **framed,
+    }
+    server = {"mixed-port": server_mixed, "mode": "direct", "ipv6": True, "listeners": [listener]}
+    proxy = {"type": "hysteria2", "name": "WEB", "server": bind, "port": server_port,
+             "sni": "localhost", "password": PASSWORD, **framed}
+    client = {"mixed-port": mixed, "mode": "rule", "ipv6": True, "proxies": [proxy], "rules": ["MATCH,WEB"]}
+
+    def case(path, method="GET", authority="", **headers):
+        return {"path": path, "method": method, "authority": authority,
+                "headers": {key.replace("_", "-"): value for key, value in headers.items()}}
+
+    since = email.utils.formatdate((www / "message.txt").stat().st_mtime, usegmt=True)
+    earlier = "Sat, 01 Jan 2000 00:00:00 GMT"
+    cases = [
+        case("/"), case("/index.html?source=index"), case("/listing?source=directory"), case("/listing/"),
+        case("/listing/one%3F%23.txt"), case("/message.txt/"), case("/message.txt", "HEAD"),
+        case("/message.txt", range="bytes=2-5"), case("/message.txt", range="bytes=0-1,14-16"),
+        case("/message.txt", range="bytes=2-5", if_range=earlier),
+        case("/message.txt", if_modified_since=since), case("/message.txt", range="bytes=99-"),
+        case("/message.txt", range="bytes=nope"), case("/../outside.txt"), case("/large.bin"),
+        case("/message.txt", "HEAD", range="bytes=2-5", if_range=since),
+        case("/message.txt", if_none_match="*"), case("/message.txt", "POST", if_none_match="*"),
+        case("/message.txt", if_unmodified_since=earlier),
+        case("/message.txt", if_match="*", if_unmodified_since=earlier),
+        case("/message.txt", if_none_match='"unrelated"', if_modified_since=since),
+        case("/auth", "POST", "hysteria", hysteria_auth="wrong"),
+        case("/auth", "POST", "hysteria", hysteria_auth=PASSWORD),
+    ]
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, json.dumps(server), server_ctl, server_mixed, env=env))
+        output = subprocess.check_output(
+            [probe, "hysteria2-http", address, mode, str(cert)], input=json.dumps(cases), text=True, timeout=5,
+        )
+        observed = []
+        picked = {"content-type", "content-range", "location", "last-modified", "accept-ranges",
+                  "hysteria-cc-rx", "hysteria-udp", "x-content-type-options"}
+        for line in output.splitlines():
+            reply = json.loads(line)
+            headers = {key.lower(): value[0] for key, value in reply["headers"].items() if key.lower() in picked}
+            data = base64.b64decode(reply["body"] or "")
+            if headers.get("content-type", "").startswith("multipart/byteranges; boundary="):
+                label, boundary = headers["content-type"].split("boundary=", 1)
+                headers["content-type"] = label + "boundary=fixture"
+                data = data.replace(boundary.strip('"').encode(), b"fixture")
+            observed.append((reply["status"], headers, data))
+        statuses = [reply[0] for reply in observed]
+        assert statuses == [200, 301, 301, 200, 200, 301, 200, 206, 206, 200, 304, 416, 416, 404, 200,
+                            206, 304, 412, 412, 200, 200, 200, 233], statuses
+        assert observed[-2][2] == b"public auth page\n" and not observed[-1][2]
+        stack.enter_context(daemon(original, json.dumps(client), ctl, mixed, env=env))
+        tcp = stack.enter_context(tcp_client(mixed, LOOPBACK, target_port))
+        tcp_echo(tcp, b"TCP after HTTP/3 file requests")
+        udp = socks["start_client"](stack)
+        exchange(udp, mixed, target(LOOPBACK, udp_port), b"UDP after HTTP/3 file requests")
+    assert not fallback.exists() or not fallback.read_bytes(), fallback
+    return cases, observed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
@@ -414,15 +500,28 @@ def main():
     mode.add_argument("--inbound", action="store_true")
     mode.add_argument("--cert-rotation", action="store_true")
     mode.add_argument("--ephemeral-tls", action="store_true")
-    parser.add_argument("--peer", help="pinned Go QUIC probe executable for the TLS identity modes")
+    mode.add_argument("--file-masquerade", action="store_true")
+    parser.add_argument("--peer", help="pinned Go QUIC probe executable for TLS identity and HTTP/3 modes")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
-    if (args.cert_rotation or args.ephemeral_tls) and not args.peer:
-        parser.error("--cert-rotation and --ephemeral-tls require --peer")
+    if (args.cert_rotation or args.ephemeral_tls or args.file_masquerade) and not args.peer:
+        parser.error("TLS identity and file masquerade modes require --peer")
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
         cert = certificate(directory)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
         udp = stack.enter_context(serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), socks["Echo"])))
+        if args.file_masquerade:
+            for framing in ("plain", "salamander"):
+                reference = None
+                for binary in [args.original, *args.binaries]:
+                    cases, responses = exercise_file_masquerade(binary, args.original, args.peer, directory,
+                                                                 tcp, udp, cert, framing)
+                    if reference is None:
+                        reference = responses
+                    for spec, expected, actual in zip(cases, reference, responses, strict=True):
+                        assert expected == actual, (spec, expected[:2], actual[:2], expected[2][:140], actual[2][:140])
+                    print(f"{Path(binary).name}: {framing} HTTP/3 file masquerade {len(cases)}/{len(cases)} passed", flush=True)
+            return
         cases = ("hop-v4", "hop-v6", "hop-socks") if args.port_hopping else (
             "fixed-bandwidth", "v6-salamander", "dialer-proxy", "empty-alpn", "ech-mtls",
             "wrong-password", "wrong-pin",
