@@ -125,7 +125,7 @@
 | 4 | `transport/vless/vision/` | 554 | 11 | 2 (0) | native-rust + app-replay | open |
 | 5 | `component/dhcp/` | 100 | 71 | 2 (0) | native-rust + app-replay | open |
 | 5 | `transport/shadowsocks/core/` | 154 | 54 | 3 (2) | cgo gate + native callers | done (Cipher listing and KDF pass 61/61 recorded Go cases. PickCipher matches 224 native selection vectors covering aliases, both key sources, IV/salt sizes and configuration errors. Embedded SSR, Trojan-SS and Shadowsocks listeners share the Rust registry.) |
-| 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | open |
+| 5 | `transport/tuic/common/` | 131 | 57 | 2 (0) | native-rust + app-replay | in_progress (Congestion selection and default receive windows are shared with ShadowQUIC. DialQuic pending with the outbound.) |
 | 5 | `transport/vless/` | 456 | 17 | 4 (0) | native-rust + app-replay | done (VLESS v0 1-RTT stream, protobuf Addons, UDP framing in mahoro-transport::vless) |
 | 6 | `adapter/inbound/` | 366 | 9 | 30 (3) | cgo-eligible | in_progress (named tunnel metadata and proxy and rule overrides verified) |
 | 6 | `common/httputils/` | 59 | 75 | 3 (0) | native-rust + app-replay | open |
@@ -134,7 +134,7 @@
 | 6 | `component/nat/` | 103 | 70 | 2 (0) | native-rust + app-replay | done (NatTable with per-key async lock) |
 | 6 | `component/process/` | 949 | 0 | 2 (0) | native-rust + app-replay | in_progress (IPv4/IPv6 TCP and UDP process rules verified on Linux, Windows under Wine and Android shell. Android procfs fallback and the CMFA host package callback verified on an API 37 emulator. Native Windows validation, Android VPN host integration, macOS and FreeBSD backends pending.) |
 | 6 | `component/profile/cachefile/` | 432 | 21 | 1 (0) | native-rust + app-replay | done (redb mahoro-cache.redb: selected/fakeip/fakeip6/storage/etag/subscriptioninfo; FakeIP restart and transactional allocation verified) |
-| 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | open |
+| 6 | `transport/tuic/types/` | 83 | 62 | 1 (0) | native-rust + app-replay | in_progress (Relay modes, client errors and stream close semantics ported with the v5 client: no half-close, FIN and STOP_SENDING 0 on close. Server handler pending.) |
 | 6 | `tunnel/statistic/` | 318 | 38 | 2 (0) | native-rust + app-replay | in_progress (TCP plus SOCKS5, Shadowsocks, Trojan, VLESS and VMess UDP tracking, nested counters and API close verified) |
 | 7 | `component/fakeip/` | 278 | 49 | 1 (0) | native-rust + app-replay | done (IPv4/IPv6 pools, domain/GeoSite/rule-set lists and ordered FakeIP rules, in-memory reload and opt-in restart persistence) |
 | 7 | `component/loopback/` | 98 | 72 | 1 (0) | native-rust + app-replay | done (DIRECT and COMPATIBLE TCP/UDP loopback detection, socket release and environment override verified) |
@@ -143,11 +143,11 @@
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
 | 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | done (top-level and named TCP/UDP forwards, service names, port ranges, routing overrides, source NAT, reload, config diagnostics, routing marks and Linux inbound TFO and MPTCP) |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
-| 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | in_progress (Wire format, fragmentation and reassembly match 6 encode, 8 connect, 5 UDP target, 21 decode, 5 fragment and 27 reassembly vectors from the pinned Go package. Client pending.) |
+| 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | in_progress (Wire format, fragmentation and reassembly match 6 encode, 8 connect, 5 UDP target, 21 decode, 5 fragment and 27 reassembly vectors from the pinned Go package. The client relays TCP and native or QUIC UDP through the pinned Go server, keeps a server-closed connection like the reference and hands streams to a new client at the stream limit. Outbound pending.) |
 | 7 | `transport/xhttp/` | 2457 | 0 | 17 (2) | cgo-eligible | open |
 | 8 | `component/http/` | 96 | 62 | 6 (1) | cgo-eligible | open |
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | done (Live IPv4, IPv6, hostname and tracked named outbound polling verified, including three attempts, 60-second cadence, reload, disable and denied system clock writes. Successful Unix clock syscall arguments verified with a test shim. Windows and Android cross-checks passed.) |
-| 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | open |
+| 8 | `transport/tuic/` | 372 | 23 | 5 (0) | native-rust + app-replay | in_progress (v5 client pool with separate TCP and UDP clients, least-loaded selection, idle cleanup and a new client at the stream limit. v4 and server pending.) |
 | 8 | `transport/vmess/` | 1452 | 0 | 8 (0) | native-rust + app-replay | in_progress (TCP and UDP verified with AES-128-GCM, ChaCha20-Poly1305, AES-128-CFB and none, including length masking, global padding, authenticated length and legacy alterId; cleartext and TLS HTTP/1.1 and HTTP/2, WebSocket and HTTPUpgrade early data, HTTPUpgrade fast open, outbound gRPC, ECH and mKCP verified; uTLS and REALITY pending) |
 | 8 | `tunnel/` | 1050 | 0 | 23 (1) | cgo-eligible | in_progress (TCP routing, nested PASS and PASS-RULE, REMATCH, direct and proxied UDP, cross-listener SOCKS/Mixed sessions, FakeIP UDP writeback and redir-host routing verified. Bounded TCP/UDP dial retries and replay after early handshake failure verified.) |
 | 9 | `component/resource/` | 386 | 29 | 5 (1) | cgo-eligible | in_progress (shared rule and proxy provider file watching, HTTP fetch, cache, rule bundle fallback and refresh verified. HTTP retries share failure state between manual and scheduled refreshes and reset after success.) |

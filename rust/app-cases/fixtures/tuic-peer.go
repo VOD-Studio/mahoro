@@ -1,0 +1,133 @@
+// TUIC v5 server from the pinned transport, for Rust client interop tests and outbound parity.
+//
+//	go -C reference/mihomo build -mod=readonly -o <bin> ../../rust/app-cases/fixtures/tuic-peer.go
+//
+// Usage: tuic-peer <bind>. It prints the bound address and the certificate in hex, then one line
+// per event: "client <addr>" for each new client UDP address, "tcp <target>" and "tcp-eof <target>"
+// for proxied streams, which echo until EOF, and "udp <target> <len>" for packets, which are echoed
+// from the target address. It exits when stdin closes.
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/metacubex/mihomo/adapter/inbound"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/transport/socks5"
+	"github.com/metacubex/mihomo/transport/tuic"
+
+	"github.com/gofrs/uuid/v5"
+	"github.com/metacubex/quic-go"
+	M "github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/tls"
+)
+
+const (
+	userUUID = "00112233-4455-6677-8899-aabbccddeeff"
+	password = "fixture-password"
+)
+
+var printMu sync.Mutex
+
+func event(format string, args ...any) {
+	printMu.Lock()
+	defer printMu.Unlock()
+	fmt.Printf(format+"\n", args...)
+}
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// watchedConn reports each new client address before the QUIC listener reads its packets.
+type watchedConn struct {
+	net.PacketConn
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func (c *watchedConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil {
+		c.mu.Lock()
+		if !c.seen[addr.String()] {
+			c.seen[addr.String()] = true
+			event("client %s", addr)
+		}
+		c.mu.Unlock()
+	}
+	return n, addr, err
+}
+
+func certificate() tls.Certificate {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(err)
+	now := time.Now()
+	leaf := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{"localhost"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &leaf, &leaf, &key.PublicKey, key)
+	check(err)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func main() {
+	packetConn, err := net.ListenPacket("udp", os.Args[1])
+	check(err)
+	cert := certificate()
+	server, err := tuic.NewServer(&tuic.ServerOption{
+		HandleTcpFn: func(conn net.Conn, addr socks5.Addr, _ ...inbound.Addition) error {
+			target := addr.String()
+			event("tcp %s", target)
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+				event("tcp-eof %s", target)
+			}()
+			return nil
+		},
+		HandleUdpFn: func(addr socks5.Addr, packet C.UDPPacket, _ ...inbound.Addition) error {
+			data := append([]byte(nil), packet.Data()...)
+			event("udp %s %d", addr.String(), len(data))
+			_, err := packet.WriteBack(data, M.ParseSocksaddr(addr.String()))
+			return err
+		},
+		TlsConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"h3"},
+			MinVersion:   tls.VersionTLS13,
+		},
+		QuicConfig: &quic.Config{
+			EnableDatagrams:       true,
+			MaxIncomingStreams:    110,
+			MaxIncomingUniStreams: 110,
+			MaxDatagramFrameSize:  1400,
+			Allow0RTT:             true,
+		},
+		Users:                 map[[16]byte]string{uuid.FromStringOrNil(userUUID): password},
+		CongestionController:  "bbr",
+		AuthenticationTimeout: time.Second,
+		MaxUdpRelayPacketSize: 1500,
+	}, &watchedConn{PacketConn: packetConn, seen: map[string]bool{}})
+	check(err)
+	fmt.Println(packetConn.LocalAddr())
+	fmt.Println(hex.EncodeToString(cert.Certificate[0]))
+	go func() { _ = server.Serve() }()
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}

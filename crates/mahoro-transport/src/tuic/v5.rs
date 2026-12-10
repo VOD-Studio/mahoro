@@ -7,6 +7,7 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+pub mod client;
 pub mod frag;
 
 pub const VERSION: u8 = 0x05;

@@ -3,6 +3,7 @@
 //! Congestion controllers are shared with ShadowQUIC, which reuses the reference's
 //! `tuic/common.SetCongestionController`; see [`crate::shadowquic::CongestionOptions`].
 
+pub mod pool;
 pub mod v5;
 
 /// How UDP packets travel over the QUIC connection (`types.UdpRelayMode`).
