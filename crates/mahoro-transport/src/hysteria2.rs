@@ -4,6 +4,7 @@ mod client;
 mod datagrams;
 pub(crate) mod gecko;
 mod http3;
+pub mod realm;
 pub(crate) mod salamander;
 mod server;
 mod tcp;
