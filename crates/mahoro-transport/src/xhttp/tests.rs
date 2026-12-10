@@ -115,6 +115,25 @@ fn stream_requests_carry_referer_padding_and_session_path() {
 }
 
 #[test]
+fn requests_ask_for_gzip_unless_they_chose_an_encoding() {
+    let config = Config {
+        host: "example.com".to_owned(),
+        ..Config::default()
+    };
+    let template = config.stream_request(Method::GET, "s", false).unwrap();
+    let request = client::build_request(template, client::RequestBody::Empty).unwrap();
+    assert_eq!(request.headers()["accept-encoding"], "gzip");
+
+    let mut config = config;
+    config
+        .headers
+        .push(("Accept-Encoding".to_owned(), "br".to_owned()));
+    let template = config.stream_request(Method::GET, "s", false).unwrap();
+    let request = client::build_request(template, client::RequestBody::Empty).unwrap();
+    assert_eq!(request.headers()["accept-encoding"], "br");
+}
+
+#[test]
 fn meta_and_payload_can_ride_in_queries_headers_and_cookies() {
     let config = Config {
         host: "example.com".to_owned(),
@@ -349,5 +368,200 @@ async fn obfuscated_placements_echo() {
         let reuse = client.reuse_set();
         roundtrip(&client, &reuse, HttpVersion::Http2, address, 20).await;
         roundtrip(&client, &reuse, HttpVersion::Http1, address, 70_000).await;
+    }
+}
+
+/// An HTTP/3 server that answers every request with 200 and echoes its body.
+async fn http3_echo_server() -> (std::net::SocketAddr, Vec<u8>, tokio::task::JoinHandle<()>) {
+    use quinn_jls::crypto::rustls::{QuicServerConfig, mihomo_quic_provider};
+    use quinn_jls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use crate::hysteria2::http3::Http3Connection;
+
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certificate = CertificateDer::from(generated.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        generated.signing_key.serialize_der(),
+    ));
+    let mut tls = quinn_jls::rustls::ServerConfig::builder_with_provider(mihomo_quic_provider())
+        .with_protocol_versions(&[&quinn_jls::rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone()], key)
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let config =
+        quinn_jls::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    let endpoint = quinn_jls::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                let mut connection = h3::server::Connection::<_, bytes::Bytes>::new(
+                    Http3Connection::new(connection),
+                )
+                .await
+                .unwrap();
+                while let Ok(Some(resolver)) = connection.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((_, stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let (mut send, mut receive) = stream.split();
+                        send.send_response(http::Response::new(())).await.unwrap();
+                        while let Ok(Some(mut data)) = receive.recv_data().await {
+                            use bytes::Buf as _;
+                            let data = data.copy_to_bytes(data.remaining());
+                            if send.send_data(data).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = send.finish().await;
+                    });
+                }
+            });
+        }
+    });
+    (address, certificate.to_vec(), task)
+}
+
+fn quic_dial(
+    address: std::net::SocketAddr,
+    certificate: Vec<u8>,
+    dials: Arc<std::sync::atomic::AtomicUsize>,
+) -> DialQuicFn {
+    use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
+
+    let mut roots = quinn_jls::rustls::RootCertStore::empty();
+    roots.add(certificate.into()).unwrap();
+    let mut tls = quinn_jls::rustls::ClientConfig::builder_with_provider(mihomo_quic_provider())
+        .with_protocol_versions(&[&quinn_jls::rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut config =
+        quinn_jls::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    config.transport_config(Arc::new(quic_transport_config(0)));
+    Arc::new(move || {
+        let config = config.clone();
+        dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            let endpoint = quinn_jls::Endpoint::client("127.0.0.1:0".parse().unwrap())?;
+            let connection = endpoint
+                .connect_with(config, address, "localhost")
+                .map_err(std::io::Error::other)?
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(QuicDialed {
+                connection,
+                endpoint,
+                peer: Some(address.ip()),
+            })
+        })
+    })
+}
+
+#[tokio::test]
+async fn http3_streams_echo_and_reuse_one_quic_connection() {
+    let (address, certificate, _server) = http3_echo_server().await;
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = Client::new(
+        Config {
+            path: "/h3".to_owned(),
+            host: "localhost".to_owned(),
+            mode: "stream-one".to_owned(),
+            reuse: Some(ReuseConfig {
+                max_concurrency: "4".to_owned(),
+                ..ReuseConfig::default()
+            }),
+            ..Config::default()
+        },
+        false,
+    )
+    .unwrap();
+    let reuse = client.reuse_set();
+    let make = || Transport::http3(quic_dial(address, certificate.clone(), dials.clone()));
+    for size in [16, 3 * 1024 * 1024 + 17] {
+        let stream = client.dial(&reuse, &make, None).await.unwrap();
+        assert_eq!(stream.peer(), Some(address.ip()));
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let sent = payload.clone();
+        let writing = tokio::spawn(async move {
+            writer.write_all(&sent).await.unwrap();
+            writer
+        });
+        let mut received = vec![0; size];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            reader.read_exact(&mut received),
+        )
+        .await
+        .expect("echo timed out")
+        .unwrap();
+        assert_eq!(received, payload);
+        drop(writing.await.unwrap());
+    }
+    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn closing_a_stream_ends_the_server_session_in_every_mode() {
+    for mode in ["packet-up", "stream-up", "stream-one"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Server::new(Config {
+            path: "/close".to_owned(),
+            ..Config::default()
+        })
+        .unwrap();
+        let (ended, mut sessions_ended) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (server, ended) = (server.clone(), ended.clone());
+                tokio::spawn(async move {
+                    let _ = server
+                        .serve(stream, move |stream| {
+                            let ended = ended.clone();
+                            async move {
+                                let (mut reader, mut writer) = tokio::io::split(stream);
+                                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                                let _ = ended.send(());
+                            }
+                        })
+                        .await;
+                });
+            }
+        });
+        let client = Client::new(
+            Config {
+                path: "/close".to_owned(),
+                host: "localhost".to_owned(),
+                mode: mode.to_owned(),
+                ..Config::default()
+            },
+            false,
+        )
+        .unwrap();
+        let make = || Transport::new(HttpVersion::Http2, 0, tcp_dial(address));
+        let mut stream = client.dial(&client.reuse_set(), &make, None).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        stream.shutdown().await.unwrap();
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut echoed))
+                .await
+                .unwrap_or_else(|_| panic!("{mode} kept reading after the client closed"));
+        assert_eq!(read.unwrap(), 0, "{mode}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), sessions_ended.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{mode} session outlived the closed client"));
     }
 }

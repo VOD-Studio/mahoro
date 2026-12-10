@@ -1,4 +1,4 @@
-//! VLESS over XHTTP (\`network: xhttp\`).
+//! VLESS over XHTTP (`network: xhttp`).
 
 use std::fmt;
 use std::io;
@@ -7,21 +7,27 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
+use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::xhttp::{
-    self, Config, DialFn, Dialed, HttpVersion, MakeTransport, ReuseConfig, ReuseSet, Side,
-    Transport,
+    self, Config, DialFn, DialQuicFn, Dialed, HttpVersion, MakeTransport, QuicDialed, ReuseConfig,
+    ReuseSet, Side, Transport,
 };
+use quinn_jls::ClientConfig;
+use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 
 use super::{
-    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, dial_server_with_alpn,
-    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_v2ray_tls_opts,
+    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, dial_server_with_alpn, ech,
+    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_v2ray_tls_opts, quic_socket,
 };
-use crate::adapter::{BoxedStream, DialContext, PooledDialContext, with_remote_ip};
+use crate::adapter::{
+    BoxedStream, DialContext, DirectIpPreference, PooledDialContext, resolve_direct_udp_target,
+    with_remote_ip,
+};
 
-/// Proxy keys that \`download-settings\` can override for the download connection.
+/// Proxy keys that `download-settings` can override for the download connection.
 const DOWNLOAD_PROXY_KEYS: [&str; 16] = [
     "server",
     "port",
@@ -73,6 +79,8 @@ struct Route {
     tls: Option<CarrierTls>,
     version: HttpVersion,
     keep_alive_secs: i64,
+    /// Address family choice for HTTP/3, which resolves the server itself.
+    ip_preference: DirectIpPreference,
 }
 
 impl fmt::Debug for Route {
@@ -93,7 +101,7 @@ struct CarrierTls {
     files: Option<ClientKeyFiles>,
 }
 
-/// The Host header Go derives when \`host\` is empty: the server name, else the server, with
+/// The Host header Go derives when `host` is empty: the server name, else the server, with
 /// IPv6 literals bracketed.
 fn default_host(server_name: Option<String>, server: &str) -> String {
     let host = server_name
@@ -118,10 +126,28 @@ fn options_map<'a>(
 }
 
 fn version_tls(mut options: TlsClientOptions, version: HttpVersion) -> TlsClientOptions {
-    if version == HttpVersion::Http2 {
-        options.alpn = vec!["h2".to_owned()];
+    match version {
+        HttpVersion::Http2 => options.alpn = vec!["h2".to_owned()],
+        HttpVersion::Http3 => options.alpn = vec!["h3".to_owned()],
+        HttpVersion::Http1 => {}
     }
     options
+}
+
+/// The reference's name for a security layer that HTTP/3 cannot carry.
+fn security_mode(layer: &TlsLayer) -> Option<&'static str> {
+    match layer {
+        TlsLayer::Standard => None,
+        TlsLayer::ShadowTls(_) => Some("ShadowTLS"),
+        TlsLayer::Restls(_) => Some("Restls"),
+        TlsLayer::Jls(_) => Some("JLS"),
+        TlsLayer::Reality(_) => Some("REALITY"),
+        TlsLayer::TlsMirror(_) => Some("TLSMirror"),
+    }
+}
+
+fn ip_preference(map: &IndexMap<String, DynValue>) -> DirectIpPreference {
+    DirectIpPreference::from_config(&get_str(map, "ip-version").unwrap_or_default())
 }
 
 impl Network {
@@ -147,9 +173,6 @@ impl Network {
         config.reuse = reuse.map(|(reuse, _)| reuse);
 
         let version = HttpVersion::from_alpn(&get_str_list(map, "alpn"));
-        if version == HttpVersion::Http3 {
-            return Err("VLESS XHTTP over HTTP/3 is unavailable".to_owned());
-        }
         let upload = Route {
             server: adapter.server.clone(),
             port: adapter.port,
@@ -160,6 +183,7 @@ impl Network {
             }),
             version,
             keep_alive_secs,
+            ip_preference: ip_preference(map),
         };
 
         let mut download = None;
@@ -221,6 +245,16 @@ impl Network {
 fn transport(route: &Arc<Route>, context: &PooledDialContext) -> Transport {
     let (version, keep_alive_secs) = (route.version, route.keep_alive_secs);
     let (route, context) = (route.clone(), context.clone());
+    if version == HttpVersion::Http3 {
+        let dial: DialQuicFn = Arc::new(move || {
+            let (route, context) = (route.clone(), context.clone());
+            Box::pin(async move {
+                let ctx = context.context();
+                tokio::time::timeout(DEFAULT_TCP_TIMEOUT, dial_quic(&route, &ctx)).await?
+            })
+        });
+        return Transport::http3(dial);
+    }
     let dial: DialFn = Arc::new(move || {
         let (route, context) = (route.clone(), context.clone());
         Box::pin(async move {
@@ -253,7 +287,62 @@ fn transport(route: &Arc<Route>, context: &PooledDialContext) -> Transport {
     Transport::new(version, keep_alive_secs, dial)
 }
 
-/// Applies \`download-settings\` over the proxy's own options, as the reference does.
+/// Opens the QUIC connection for an HTTP/3 route, failing like the reference when the route
+/// has no TLS or uses a security layer QUIC cannot carry.
+async fn dial_quic(route: &Route, ctx: &DialContext) -> io::Result<QuicDialed> {
+    let Some(tls) = &route.tls else {
+        return Err(io::Error::other("xhttp HTTP/3 requires TLS"));
+    };
+    if let Some(mode) = security_mode(&tls.layer) {
+        return Err(io::Error::other(format!(
+            "xhttp HTTP/3 does not support {mode}"
+        )));
+    }
+    let options = ech::resolve(&tls.options, &route.server, ctx).await?;
+    let mut options = ClientKeyFiles::tls_options(&options, tls.files.as_ref())
+        .await?
+        .into_owned();
+    options
+        .custom_ca_pems
+        .extend_from_slice(ctx.custom_trust_certificates());
+    let server_name = options
+        .server_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| route.server.clone());
+    let crypto = mahoro_tls::quic::client_config(&options, mihomo_quic_provider())
+        .map_err(io::Error::other)?;
+    let crypto = QuicClientConfig::try_from(crypto).map_err(io::Error::other)?;
+    let mut config = ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(xhttp::quic_transport_config(
+        route.keep_alive_secs,
+    )));
+    let peer = resolve_direct_udp_target(
+        ctx.resolver.proxy_server(),
+        &Metadata {
+            host: route.server.clone(),
+            dst_ip: route.server.parse().ok(),
+            dst_port: route.port,
+            ..Default::default()
+        },
+        route.ip_preference,
+    )
+    .await?;
+    let dial_options = ctx.dialer.default_options().clone();
+    let endpoint = quic_socket::open_endpoint(ctx, peer, &dial_options, None).await?;
+    let connection = endpoint
+        .connect_with(config, peer, &server_name)
+        .map_err(io::Error::other)?
+        .await
+        .map_err(io::Error::other)?;
+    Ok(QuicDialed {
+        connection,
+        endpoint,
+        peer: Some(peer.ip()),
+    })
+}
+
+/// Applies `download-settings` over the proxy's own options, as the reference does.
 fn download_route(
     map: &IndexMap<String, DynValue>,
     settings: &IndexMap<String, DynValue>,
@@ -305,9 +394,6 @@ fn download_route(
         }
     }
     let version = HttpVersion::from_alpn(&get_str_list(&merged, "alpn"));
-    if version == HttpVersion::Http3 {
-        return Err("VLESS XHTTP over HTTP/3 is unavailable".to_owned());
-    }
     let server = get_str(&merged, "server").unwrap_or_else(|| adapter.server.clone());
     let port = get_u16(&merged, "port").unwrap_or(adapter.port);
     let fields = StructureDecoder::new_proxy_or_inbound(&merged);
@@ -370,6 +456,7 @@ fn download_route(
         }),
         version,
         keep_alive_secs: download_keep_alive,
+        ip_preference: ip_preference(map),
     };
     Ok((route, download))
 }

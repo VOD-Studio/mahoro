@@ -2,7 +2,7 @@
 """Compare VLESS over XHTTP outbounds and named inbounds across mihomo, mahoro, and Front Door."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import time
 
 
 CASES = Path(__file__).resolve().parent
+REFERENCE = CASES.parent.parent / "reference" / "mihomo"
 controller = runpy.run_path(str(CASES / "controller-parity.py"))
 socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
 vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
@@ -67,6 +68,45 @@ OBFS = {
     "uplink-data-key": "X-Data",
     "uplink-chunk-size": "64-128",
 }
+
+
+def go_config(options):
+    """Converts proxy-style XHTTP keys to the reference `xhttp.Config` field names."""
+    return {"".join(part.capitalize() for part in key.split("-")): value
+            for key, value in options.items()}
+
+
+@contextmanager
+def h3_relay(executable, backend, cert, key, options):
+    """Runs the reference XHTTP handler over HTTP/3 and TLS HTTP/1.1/2 in front of `backend`."""
+    spec = {"backend": f"{LOOPBACK}:{backend}", "cert": str(cert), "key": str(key),
+            "config": go_config(options)}
+    process = subprocess.Popen([str(executable), json.dumps(spec)], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+    try:
+        ready = json.loads(process.stdout.readline())
+        assert ready.get("event") == "ready", ready
+        requests = []
+
+        def collect():
+            for line in process.stdout:
+                requests.append(json.loads(line))
+
+        threading.Thread(target=collect, daemon=True).start()
+        yield ready["udp"], ready["tcp"], requests
+    finally:
+        process.kill()
+        process.wait()
+
+
+def request_shapes(requests):
+    """What a client chose to send, independent of padding, sessions and timing."""
+    def length(value):
+        return "unknown" if value < 0 else "zero" if value == 0 else "known"
+
+    return sorted({(request["proto"], request["method"], request["path"].split("/")[1],
+                    request["acceptEncoding"], length(request["contentLength"]))
+                   for request in requests})
 
 
 def cover_handler(cert_path, key_path):
@@ -133,11 +173,32 @@ def proxy_fails(mixed_port, host, dst_port):
         return
 
 
-def exercise_pair(client_bin, server_bin, *, label, ports, cert, key, reality_keys, enc_keys):
+def exercise_pair(client_bin, server_bin, *, label, ports, cert, key, reality_keys, enc_keys,
+                  relay):
     (
-        srv_ctl, srv_mixed, p_h2c, p_tls, p_reality, p_enc, p_obfs, p_one, p_bad,
+        srv_ctl, srv_mixed, p_h2c, p_tls, p_reality, p_enc, p_obfs, p_one, p_bad, p_plain,
         cli_ctl, cli_mixed,
-    ) = free_ports(11)
+    ) = free_ports(12)
+    with ExitStack() as relays:
+        h3_udp, h3_tcp, h3_requests = relays.enter_context(
+            h3_relay(relay, p_plain, cert, key, {"path": "/h3"}))
+        h3o_udp, _, h3o_requests = relays.enter_context(
+            h3_relay(relay, p_plain, cert, key, {"path": "/h3o", **OBFS}))
+        run_pair(client_bin, server_bin, label=label, ports=ports, cert=cert, key=key,
+                 reality_keys=reality_keys, enc_keys=enc_keys,
+                 sockets=(srv_ctl, srv_mixed, p_h2c, p_tls, p_reality, p_enc, p_obfs, p_one, p_bad,
+                          p_plain, cli_ctl, cli_mixed),
+                 relay_ports=(h3_udp, h3_tcp, h3o_udp))
+        return request_shapes(h3_requests + h3o_requests)
+
+
+def run_pair(client_bin, server_bin, *, label, ports, cert, key, reality_keys, enc_keys, sockets,
+             relay_ports):
+    (
+        srv_ctl, srv_mixed, p_h2c, p_tls, p_reality, p_enc, p_obfs, p_one, p_bad, p_plain,
+        cli_ctl, cli_mixed,
+    ) = sockets
+    h3_udp, h3_tcp, h3o_udp = relay_ports
     users = [{"username": "alice", "uuid": UUID1}]
     private_key, public_key = reality_keys
     server = {
@@ -168,6 +229,8 @@ def exercise_pair(client_bin, server_bin, *, label, ports, cert, key, reality_ke
              "xhttp-config": {"path": "/x1", "mode": "stream-one"}},
             {"name": "XBAD", "type": "vless", "listen": LOOPBACK, "allow-insecure": True, "port": p_bad, "users": users,
              "xhttp-config": {"path": "/xb", "mode": "bogus"}},
+            {"name": "XPLAIN", "type": "vless", "listen": LOOPBACK, "allow-insecure": True, "port": p_plain,
+             "users": users},
         ],
         "rules": ["IN-USER,alice,DIRECT", f"DST-PORT,{ports['cover']},DIRECT", "MATCH,REJECT"],
     }
@@ -183,7 +246,20 @@ def exercise_pair(client_bin, server_bin, *, label, ports, cert, key, reality_ke
     real = {"tls": True, "servername": COVER_SNI, "client-fingerprint": "chrome",
             "reality-opts": {"public-key": public_key, "short-id": SID}}
     h1 = {"alpn": ["http/1.1"]}
+    h3 = {"alpn": ["h3"], **tls}
     proxies = [
+        proxy("h3-one", h3_udp, "stream-one", xhttp={"path": "/h3"}, **h3),
+        proxy("h3-up", h3_udp, "stream-up", xhttp={"path": "/h3"}, **h3),
+        proxy("h3-packet", h3_udp, xhttp={"path": "/h3"}, **h3),
+        proxy("h3-obfs-packet", h3o_udp, "packet-up", xhttp={"path": "/h3o", **OBFS}, **h3),
+        proxy("h3-reuse-up", h3_udp, "stream-up", xhttp={"path": "/h3", "reuse-settings": REUSE}, **h3),
+        proxy("h3-split", h3_udp, "packet-up", xhttp={"path": "/h3", "download-settings": {}}, **h3),
+        proxy("h3-split-h2", h3_udp, "stream-up",
+              xhttp={"path": "/h3", "download-settings": {"port": h3_tcp, "alpn": ["h2"]}}, **h3),
+        proxy("fx-h2-packet", h3_tcp, "packet-up", xhttp={"path": "/h3"}, **tls),
+        proxy("fx-h1-up", h3_tcp, "stream-up", xhttp={"path": "/h3"}, **tls, **h1),
+        proxy("h3-no-tls", h3_udp, "stream-one", xhttp={"path": "/h3"}, alpn=["h3"]),
+        proxy("h3-reality", p_reality, xhttp={"path": "/xr"}, alpn=["h3"], **real),
         proxy("h2c-one", p_h2c, "stream-one", xhttp={"path": "/xh"}),
         proxy("h2c-up", p_h2c, "stream-up", xhttp={"path": "/xh"}),
         proxy("h2c-packet", p_h2c, xhttp={"path": "/xh"}),
@@ -233,8 +309,8 @@ def exercise_pair(client_bin, server_bin, *, label, ports, cert, key, reality_ke
             daemon(client_bin, json.dumps(client), cli_ctl, cli_mixed, {},
                    env={"RUST_ANYTHING_FALLBACK_LOG": str(cli_fb)}),
         ):
-            working = [name for name in names
-                       if name not in ("one-mismatch", "wrong-path", "wrong-host")]
+            failing = ("one-mismatch", "wrong-path", "wrong-host", "h3-no-tls", "h3-reality")
+            working = [name for name in names if name not in failing]
             only = os.environ.get("XHTTP_ONLY")
             if only:
                 working = [name for name in working if name in only.split(",")]
@@ -246,13 +322,14 @@ def exercise_pair(client_bin, server_bin, *, label, ports, cert, key, reality_ke
                     xudp_roundtrip(cli_mixed, host, ports["udp"], f"udp-{name}".encode())
                 except Exception as error:
                     raise AssertionError(f"{label}: {name} failed: {error!r}") from error
-            for name in ("h2c-packet", "tls-up", "reality-split", "reuse-packet", "split-reuse-up"):
+            for name in ("h2c-packet", "tls-up", "reality-split", "reuse-packet", "split-reuse-up",
+                         "h3-packet", "h3-up", "h3-split-h2"):
                 bulk_roundtrip(cli_mixed, f"{name}.test", ports["plain"], 3 * 1024 * 1024 + 7)
             tls_roundtrip(cli_mixed, "tls-one.test", ports["tls13"], ports["inner_ca"],
                           ssl.TLSVersion.TLSv1_3, 262144)
             for _ in range(5):
                 small_roundtrip(cli_mixed, "reuse-up.test", ports["plain"], b"reused-connection")
-            for name in ("one-mismatch", "wrong-path", "wrong-host"):
+            for name in failing:
                 proxy_fails(cli_mixed, f"{name}.test", ports["plain"])
             try:
                 with socket.create_connection((LOOPBACK, p_bad), timeout=0.5):
@@ -289,6 +366,11 @@ VALIDATION = [
     ("reuse-both-limits", {"xhttp-opts": {"reuse-settings": {
         "max-concurrency": "1", "max-connections": "1"}}}, True, ""),
     ("h3-split-tls", {"tls": True, "xhttp-opts": {"download-settings": {"alpn": ["h2"]}}}, True, ""),
+    ("h3", {"tls": True, "alpn": ["h3"]}, True, ""),
+    ("h3-no-tls", {"alpn": ["h3"]}, True, ""),
+    ("h3-reality", {"tls": True, "alpn": ["h3"], "reality-opts": {"public-key": VALID_PUBLIC_KEY}},
+     True, ""),
+    ("download-h3", {"tls": True, "xhttp-opts": {"download-settings": {"alpn": ["h3"]}}}, True, ""),
 ]
 
 
@@ -365,6 +447,10 @@ def main():
     enc_keys = generate_vless_keys(original)
     with tempfile.TemporaryDirectory(prefix="mahoro-vless-xhttp-fixtures-") as tmp:
         tmp = Path(tmp)
+        relay = tmp / "xhttp-h3-relay"
+        subprocess.run(["go", "build", "-mod=readonly", "-o", str(relay),
+                        str(CASES / "fixtures" / "xhttp-h3-relay.go")],
+                       cwd=REFERENCE, check=True, timeout=600)
         cert, key, _ = make_cert(tmp, "outer")
         inner_cert, inner_key, _ = make_cert(tmp, "inner")
         cover_cert, cover_key = make_sni_cert(tmp, "cover", COVER_SNI)
@@ -390,9 +476,19 @@ def main():
                     pairs.append((f"mihomo(ref)->{name}", original, binary))
                 if "bin-bin" in directions:
                     pairs.append((f"{name}->{name}", binary, binary))
+            shapes = {}
             for label, client, server in pairs:
-                exercise_pair(client, server, label=label, ports=ports, cert=cert, key=key,
-                              reality_keys=reality_keys, enc_keys=enc_keys)
+                shape = exercise_pair(client, server, label=label, ports=ports, cert=cert, key=key,
+                                      reality_keys=reality_keys, enc_keys=enc_keys, relay=relay)
+                shapes.setdefault(client, []).append((label, shape))
+            reference_shapes = shapes.get(original, [])
+            if not os.environ.get("XHTTP_ONLY") and reference_shapes:
+                expected = reference_shapes[0][1]
+                for client, runs in shapes.items():
+                    for label, shape in runs:
+                        assert shape == expected, (label, shape, expected)
+                print(f"PASS request shapes ({len(expected)} kinds across "
+                      f"{sum(len(runs) for runs in shapes.values())} pairs)", flush=True)
 
 
 if __name__ == "__main__":

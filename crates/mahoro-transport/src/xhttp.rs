@@ -10,7 +10,8 @@ mod server;
 
 pub use browser::apply_default_headers;
 pub use client::{
-    Client, ClientStream, DialFn, Dialed, HttpVersion, MakeTransport, ReuseSet, Transport,
+    Client, ClientStream, DialFn, DialQuicFn, Dialed, HttpVersion, MakeTransport, QuicDialed,
+    ReuseSet, Transport, quic_transport_config,
 };
 pub use padding::{generate_padding, huffman_encoded_len};
 pub use reuse::ReuseManager;

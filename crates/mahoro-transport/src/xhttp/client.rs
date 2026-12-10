@@ -9,28 +9,33 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use http::{Method, Request, Response, StatusCode, Uri};
+use bytes::{Buf as _, Bytes, BytesMut};
+use h3::client::{RequestStream, SendRequest};
+use http::header::{ACCEPT_ENCODING, CONTENT_LENGTH, RANGE};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use quinn_jls::{Connection as QuicConnection, Endpoint, IdleTimeout, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Sleep, sleep, timeout};
 use tokio_util::sync::PollSender;
 use tower_service::Service;
 
 use super::reuse::{Lease, ReuseManager};
 use super::{Config, Mode, Range, RequestTemplate, SessionIds};
 use crate::http_connection::HttpConnection;
+use crate::hysteria2::http3::{Http3Connection, Open, Receive, Transmit};
 
 /// Idle HTTP connections close after this long, like other proxy transports.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Chrome's HTTP/2 ping interval.
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(45);
+/// quic-go's HTTP/3 keepalive period.
+const H3_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const WRITE_CHUNK: usize = 32 * 1024;
 const BODY_QUEUE: usize = 4;
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -48,6 +53,37 @@ pub struct Dialed {
 
 pub type DialFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<Dialed>> + Send>> + Send + Sync>;
+
+/// One established QUIC connection for HTTP/3, after its TLS handshake.
+pub struct QuicDialed {
+    pub connection: QuicConnection,
+    /// Kept open for as long as the connection is in use.
+    pub endpoint: Endpoint,
+    pub peer: Option<IpAddr>,
+}
+
+pub type DialQuicFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<QuicDialed>> + Send>> + Send + Sync>;
+
+/// The interval for a `keep_alive_secs` setting: zero for the default, negative for none.
+fn keep_alive_interval(secs: i64, default: Duration) -> Option<Duration> {
+    match secs {
+        0 => Some(default),
+        secs if secs < 0 => None,
+        secs => Some(Duration::from_secs(secs.unsigned_abs())),
+    }
+}
+
+/// QUIC settings of the reference HTTP/3 transport. The server may not open bidirectional
+/// streams, and idle connections close after the shared idle timeout.
+pub fn quic_transport_config(keep_alive_secs: i64) -> TransportConfig {
+    let mut config = TransportConfig::default();
+    config
+        .keep_alive_interval(keep_alive_interval(keep_alive_secs, H3_KEEP_ALIVE))
+        .max_idle_timeout(IdleTimeout::try_from(IDLE_TIMEOUT).ok())
+        .max_concurrent_bidi_streams(0u32.into());
+    config
+}
 
 /// The HTTP version a transport speaks, chosen from the proxy's `alpn`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,17 +112,35 @@ struct TransportState {
 /// One HTTP client with its own connection pool, like a Go `http.Transport`.
 #[derive(Clone)]
 pub struct Transport {
-    client: HyperClient<Connector, RequestBody>,
+    carrier: Carrier,
     state: Arc<TransportState>,
+}
+
+#[derive(Clone)]
+enum Carrier {
+    Tcp(Arc<HyperClient<Connector, RequestBody>>),
+    Quic(Arc<QuicPool>),
+}
+
+impl TransportState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            connected: watch::channel(false).0,
+            peer: Mutex::new(None),
+        })
+    }
+
+    /// Records a new carrier, like Go's `GotConn` trace.
+    fn got_connection(&self, peer: Option<IpAddr>) {
+        *self.peer.lock().unwrap_or_else(|error| error.into_inner()) = peer;
+        self.connected.send_replace(true);
+    }
 }
 
 impl Transport {
     /// `keep_alive_secs` is zero for the default ping interval and negative to disable pings.
     pub fn new(version: HttpVersion, keep_alive_secs: i64, dial: DialFn) -> Self {
-        let state = Arc::new(TransportState {
-            connected: watch::channel(false).0,
-            peer: Mutex::new(None),
-        });
+        let state = TransportState::new();
         let h2 = version != HttpVersion::Http1;
         let mut builder = HyperClient::builder(TokioExecutor::new());
         builder
@@ -95,12 +149,7 @@ impl Transport {
             .pool_idle_timeout(IDLE_TIMEOUT);
         if h2 {
             builder.http2_only(true);
-            let interval = match keep_alive_secs {
-                0 => Some(H2_KEEP_ALIVE),
-                secs if secs < 0 => None,
-                secs => Some(Duration::from_secs(secs.unsigned_abs())),
-            };
-            if let Some(interval) = interval {
+            if let Some(interval) = keep_alive_interval(keep_alive_secs, H2_KEEP_ALIVE) {
                 builder
                     .http2_keep_alive_interval(interval)
                     .http2_keep_alive_while_idle(true);
@@ -113,15 +162,42 @@ impl Transport {
             state: state.clone(),
             h2,
         });
-        Self { client, state }
+        Self {
+            carrier: Carrier::Tcp(Arc::new(client)),
+            state,
+        }
+    }
+
+    /// An HTTP/3 transport that shares one QUIC connection, like quic-go's `http3.Transport`.
+    /// Build the connection with [`quic_transport_config`].
+    pub fn http3(dial: DialQuicFn) -> Self {
+        let state = TransportState::new();
+        let pool = QuicPool {
+            dial,
+            state: state.clone(),
+            current: AsyncMutex::new(None),
+        };
+        Self {
+            carrier: Carrier::Quic(Arc::new(pool)),
+            state,
+        }
     }
 
     fn request(
         &self,
         request: Request<RequestBody>,
-    ) -> impl Future<Output = io::Result<Response<Incoming>>> + Send + 'static {
-        let response = self.client.request(request);
-        async move { response.await.map_err(client_error) }
+    ) -> impl Future<Output = io::Result<Response<ResponseBody>>> + Send + 'static {
+        let carrier = self.carrier.clone();
+        async move {
+            match carrier {
+                Carrier::Tcp(client) => client
+                    .request(request)
+                    .await
+                    .map(|response| response.map(ResponseBody::Hyper))
+                    .map_err(client_error),
+                Carrier::Quic(pool) => pool.request(request).await,
+            }
+        }
     }
 
     async fn connected(&self) {
@@ -158,14 +234,155 @@ impl Service<Uri> for Connector {
         let connector = self.clone();
         Box::pin(async move {
             let dialed = (connector.dial)().await?;
-            *connector
-                .state
-                .peer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = dialed.peer;
-            connector.state.connected.send_replace(true);
+            connector.state.got_connection(dialed.peer);
             Ok(TokioIo::new(HttpConnection::new(dialed.io, connector.h2)))
         })
+    }
+}
+
+/// The QUIC connection an HTTP/3 transport sends requests on. Requests and response bodies
+/// hold it, so it closes once the transport and its last request are gone.
+struct QuicCarrier {
+    sender: Mutex<SendRequest<Open, Bytes>>,
+    connection: QuicConnection,
+    _endpoint: Endpoint,
+    driver: JoinHandle<()>,
+}
+
+impl QuicCarrier {
+    fn usable(&self) -> bool {
+        self.connection.close_reason().is_none() && !self.driver.is_finished()
+    }
+}
+
+impl Drop for QuicCarrier {
+    fn drop(&mut self) {
+        self.driver.abort();
+        self.connection.close(0u32.into(), b"");
+    }
+}
+
+struct QuicPool {
+    dial: DialQuicFn,
+    state: Arc<TransportState>,
+    current: AsyncMutex<Option<Arc<QuicCarrier>>>,
+}
+
+impl QuicPool {
+    /// Returns the live connection, dialing one when there is none.
+    async fn carrier(&self) -> io::Result<Arc<QuicCarrier>> {
+        let mut current = self.current.lock().await;
+        if let Some(carrier) = current.as_ref().filter(|carrier| carrier.usable()) {
+            return Ok(carrier.clone());
+        }
+        let dialed = (self.dial)().await?;
+        let (mut driver, sender) = h3::client::new(Http3Connection::new(dialed.connection.clone()))
+            .await
+            .map_err(io::Error::other)?;
+        let driver = tokio::spawn(async move {
+            driver.wait_idle().await;
+        });
+        let carrier = Arc::new(QuicCarrier {
+            sender: Mutex::new(sender),
+            connection: dialed.connection,
+            _endpoint: dialed.endpoint,
+            driver,
+        });
+        self.state.got_connection(dialed.peer);
+        *current = Some(carrier.clone());
+        Ok(carrier)
+    }
+
+    async fn request(&self, request: Request<RequestBody>) -> io::Result<Response<ResponseBody>> {
+        let carrier = self.carrier().await?;
+        let (parts, body) = request.into_parts();
+        let mut head = Request::from_parts(parts, ());
+        // quic-go sends a length for known bodies, and zero only for methods that carry one.
+        let length = match &body {
+            RequestBody::Full(Some(data)) => Some(data.len()),
+            RequestBody::Empty | RequestBody::Full(None) => {
+                matches!(*head.method(), Method::POST | Method::PUT | Method::PATCH).then_some(0)
+            }
+            RequestBody::Stream(..) => None,
+        };
+        if let Some(length) = length {
+            head.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(length));
+        }
+        let mut sender = carrier
+            .sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let stream = sender.send_request(head).await.map_err(io::Error::other)?;
+        let (upload, mut download) = stream.split();
+        tokio::spawn(send_quic_body(upload, body, carrier.clone()));
+        let response = download.recv_response().await.map_err(io::Error::other)?;
+        Ok(response.map(|()| {
+            ResponseBody::Quic(QuicBody {
+                stream: download,
+                _carrier: carrier,
+            })
+        }))
+    }
+}
+
+/// Sends a request body on its HTTP/3 stream. A failure resets the stream, and a closed
+/// stream body makes later writes fail.
+async fn send_quic_body(
+    mut stream: RequestStream<Transmit, Bytes>,
+    body: RequestBody,
+    _carrier: Arc<QuicCarrier>,
+) {
+    let _ = async {
+        match body {
+            RequestBody::Empty | RequestBody::Full(None) => {}
+            RequestBody::Full(Some(data)) => stream.send_data(data).await?,
+            RequestBody::Stream(mut receiver, _drained) => {
+                while let Some(data) = receiver.recv().await {
+                    stream.send_data(data).await?;
+                }
+            }
+        }
+        stream.finish().await
+    }
+    .await;
+}
+
+pub(crate) struct QuicBody {
+    stream: RequestStream<Receive, Bytes>,
+    _carrier: Arc<QuicCarrier>,
+}
+
+/// A response body from either carrier.
+pub(crate) enum ResponseBody {
+    Hyper(Incoming),
+    Quic(QuicBody),
+}
+
+impl ResponseBody {
+    /// Polls the next data chunk, skipping trailers.
+    fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        match self {
+            Self::Hyper(body) => loop {
+                match ready!(Pin::new(&mut *body).poll_frame(cx)) {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Poll::Ready(Some(Ok(data)));
+                        }
+                    }
+                    Some(Err(error)) => {
+                        return Poll::Ready(Some(Err(io::Error::other(error.to_string()))));
+                    }
+                    None => return Poll::Ready(None),
+                }
+            },
+            Self::Quic(body) => Poll::Ready(match ready!(body.stream.poll_recv_data(cx)) {
+                Ok(Some(mut data)) => Some(Ok(data.copy_to_bytes(data.remaining()))),
+                Ok(None) => None,
+                Err(error) => Some(Err(io::Error::other(error.to_string()))),
+            }),
+        }
     }
 }
 
@@ -192,7 +409,8 @@ fn client_error(error: hyper_util::client::legacy::Error) -> io::Error {
 pub(crate) enum RequestBody {
     Empty,
     Full(Option<Bytes>),
-    Stream(mpsc::Receiver<Bytes>),
+    /// Streamed bytes, with a signal dropped once the stream has been read to its end.
+    Stream(mpsc::Receiver<Bytes>, Option<oneshot::Sender<()>>),
 }
 
 impl Body for RequestBody {
@@ -206,9 +424,13 @@ impl Body for RequestBody {
         match self.get_mut() {
             Self::Empty => Poll::Ready(None),
             Self::Full(data) => Poll::Ready(data.take().map(|data| Ok(Frame::data(data)))),
-            Self::Stream(receiver) => receiver
-                .poll_recv(cx)
-                .map(|data| data.map(|data| Ok(Frame::data(data)))),
+            Self::Stream(receiver, drained) => {
+                let data = ready!(receiver.poll_recv(cx));
+                if data.is_none() {
+                    drained.take();
+                }
+                Poll::Ready(data.map(|data| Ok(Frame::data(data))))
+            }
         }
     }
 
@@ -220,12 +442,15 @@ impl Body for RequestBody {
         match self {
             Self::Empty | Self::Full(None) => SizeHint::with_exact(0),
             Self::Full(Some(data)) => SizeHint::with_exact(data.len() as u64),
-            Self::Stream(_) => SizeHint::default(),
+            Self::Stream(..) => SizeHint::default(),
         }
     }
 }
 
-fn build_request(template: RequestTemplate, body: RequestBody) -> io::Result<Request<RequestBody>> {
+pub(crate) fn build_request(
+    template: RequestTemplate,
+    body: RequestBody,
+) -> io::Result<Request<RequestBody>> {
     let uri = format!("https://{}{}", template.host, template.path_and_query());
     let mut request = Request::builder()
         .method(template.method)
@@ -233,7 +458,21 @@ fn build_request(template: RequestTemplate, body: RequestBody) -> io::Result<Req
         .body(body)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     *request.headers_mut() = template.headers;
+    request_gzip(&mut request);
     Ok(request)
+}
+
+/// Go's HTTP transports ask for gzip unless the request chose an encoding or a range.
+fn request_gzip<B>(request: &mut Request<B>) {
+    let headers = request.headers();
+    if request.method() != Method::HEAD
+        && !headers.contains_key(ACCEPT_ENCODING)
+        && !headers.contains_key(RANGE)
+    {
+        request
+            .headers_mut()
+            .insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    }
 }
 
 /// Go's `Response.Status` text, such as `404 Not Found`.
@@ -244,8 +483,8 @@ pub(crate) fn status_text(status: StatusCode) -> String {
     }
 }
 
-async fn drain(mut body: Incoming) {
-    while let Some(Ok(_)) = body.frame().await {}
+async fn drain(mut body: ResponseBody) {
+    while let Some(Ok(_)) = std::future::poll_fn(|cx| body.poll_data(cx)).await {}
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -387,7 +626,11 @@ impl Client {
             .stream_request(self.upload_method()?, "", true)
             .map_err(io::Error::other)?;
         let (sender, receiver) = mpsc::channel(BODY_QUEUE);
-        let request = build_request(template, RequestBody::Stream(receiver))?;
+        let (drained_signal, drained) = oneshot::channel();
+        let request = build_request(
+            template,
+            RequestBody::Stream(receiver, Some(drained_signal)),
+        )?;
         let response = upload.transport.request(request);
         let (result, delivered) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -410,7 +653,10 @@ impl Client {
                 sender: PollSender::new(sender),
                 error: ErrorSlot::default(),
             },
-            _tasks: vec![task],
+            download: Some(task),
+            drained: Some(drained),
+            closing: None,
+            _tasks: Vec::new(),
             _leases: vec![upload],
         })
     }
@@ -462,7 +708,11 @@ impl Client {
             .map_err(io::Error::other)?;
         let (reader, download_task) = self.open_download(&download_transport, &session).await?;
         let (sender, receiver) = mpsc::channel(BODY_QUEUE);
-        let request = build_request(upload_template, RequestBody::Stream(receiver))?;
+        let (drained_signal, drained) = oneshot::channel();
+        let request = build_request(
+            upload_template,
+            RequestBody::Stream(receiver, Some(drained_signal)),
+        )?;
         let response = upload.transport.request(request);
         let error = ErrorSlot::default();
         let upload_error = error.clone();
@@ -492,7 +742,10 @@ impl Client {
                 sender: PollSender::new(sender),
                 error,
             },
-            _tasks: vec![download_task, AbortOnDrop(upload_task)],
+            download: Some(download_task),
+            drained: Some(drained),
+            closing: None,
+            _tasks: vec![AbortOnDrop(upload_task)],
             _leases: leases,
         })
     }
@@ -506,6 +759,7 @@ impl Client {
         let download_transport = download.as_ref().unwrap_or(&upload).transport.clone();
         let (reader, download_task) = self.open_download(&download_transport, &session).await?;
         let (sender, receiver) = mpsc::channel(BODY_QUEUE);
+        let (drained_signal, drained) = oneshot::channel();
         let error = ErrorSlot::default();
         let poster = PacketPoster {
             config: self.config.clone(),
@@ -522,6 +776,7 @@ impl Client {
             max,
             self.min_post_interval,
             error.clone(),
+            drained_signal,
         ));
         Ok(ClientStream {
             peer: download_transport.peer(),
@@ -530,7 +785,10 @@ impl Client {
                 sender: PollSender::new(sender),
                 error,
             },
-            _tasks: vec![download_task],
+            download: Some(download_task),
+            drained: Some(drained),
+            closing: None,
+            _tasks: Vec::new(),
             _leases: download.into_iter().collect(),
         })
     }
@@ -573,12 +831,14 @@ impl PacketPoster {
 }
 
 /// Batches writes into one upload per interval, up to `max` bytes each, in sequence order.
+/// Dropping `_drained` on return tells a closing stream that the last batch was posted.
 async fn write_packets(
     mut receiver: mpsc::Receiver<Bytes>,
     mut poster: PacketPoster,
     max: usize,
     interval: Range,
     error: ErrorSlot,
+    _drained: oneshot::Sender<()>,
 ) {
     let mut carry: Option<Bytes> = None;
     loop {
@@ -638,8 +898,8 @@ async fn write_packets(
 }
 
 enum ReadState {
-    Waiting(oneshot::Receiver<io::Result<Incoming>>),
-    Body(Incoming),
+    Waiting(oneshot::Receiver<io::Result<ResponseBody>>),
+    Body(ResponseBody),
     Eof,
     Failed(io::ErrorKind, String),
 }
@@ -650,10 +910,16 @@ struct Reader {
 }
 
 impl Reader {
+    /// Stops the download: later reads see end of stream.
+    fn close(&mut self) {
+        self.state = ReadState::Eof;
+        self.pending = Bytes::new();
+    }
+
     /// Returns once the transport has a carrier, or with the request error when it fails first.
     async fn wait(
         transport: &Transport,
-        mut delivered: oneshot::Receiver<io::Result<Incoming>>,
+        mut delivered: oneshot::Receiver<io::Result<ResponseBody>>,
     ) -> io::Result<Self> {
         let outcome = tokio::select! {
             result = &mut delivered => Some(result),
@@ -693,14 +959,10 @@ impl Reader {
                         ),
                     };
                 }
-                ReadState::Body(body) => match ready!(Pin::new(body).poll_frame(cx)) {
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            self.pending = data;
-                        }
-                    }
+                ReadState::Body(body) => match ready!(body.poll_data(cx)) {
+                    Some(Ok(data)) => self.pending = data,
                     Some(Err(error)) => {
-                        self.state = ReadState::Failed(io::ErrorKind::Other, error.to_string());
+                        self.state = ReadState::Failed(error.kind(), error.to_string());
                     }
                     None => self.state = ReadState::Eof,
                 },
@@ -723,6 +985,11 @@ pub struct ClientStream {
     reader: Reader,
     writer: Writer,
     peer: Option<IpAddr>,
+    /// Delivers the response the reader consumes. Closing cancels it.
+    download: Option<AbortOnDrop>,
+    /// Resolves once the upload has handed its last bytes to the transport.
+    drained: Option<oneshot::Receiver<()>>,
+    closing: Option<Pin<Box<Sleep>>>,
     _tasks: Vec<AbortOnDrop>,
     _leases: Vec<Lease>,
 }
@@ -772,8 +1039,24 @@ impl AsyncWrite for ClientStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().writer.sender.close();
+    /// The reference connection has no `CloseWrite`, so relays close it fully instead: the
+    /// upload ends and gets up to a second to drain, like the reference packet writer's final
+    /// flush, and then the download is cancelled so the server drops the session.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.writer.sender.close();
+        if let Some(drained) = &mut this.drained {
+            let closing = this
+                .closing
+                .get_or_insert_with(|| Box::pin(sleep(CLOSE_FLUSH_TIMEOUT)));
+            if Pin::new(drained).poll(cx).is_pending() && closing.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.drained = None;
+            this.closing = None;
+        }
+        this.reader.close();
+        this.download = None;
         Poll::Ready(Ok(()))
     }
 }

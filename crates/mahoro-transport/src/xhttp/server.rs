@@ -621,7 +621,7 @@ impl Inner {
                     }
                 });
                 tokio::spawn(handler(stream));
-                respond(StatusCode::OK, headers, RequestBody::Stream(receiver))
+                respond(StatusCode::OK, headers, RequestBody::Stream(receiver, None))
             }
             (None, true, false) if self.allows(&["stream-one", "stream-up"]) => {
                 headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -635,7 +635,7 @@ impl Inner {
                     on_close: None,
                 };
                 tokio::spawn(handler(stream));
-                respond(StatusCode::OK, headers, RequestBody::Stream(receiver))
+                respond(StatusCode::OK, headers, RequestBody::Stream(receiver, None))
             }
             _ => not_found(),
         }
@@ -688,7 +688,7 @@ impl Inner {
                 () = closed.cancelled() => {}
             }
         });
-        respond(StatusCode::OK, headers, RequestBody::Stream(receiver))
+        respond(StatusCode::OK, headers, RequestBody::Stream(receiver, None))
     }
 
     async fn packet_up_upload(

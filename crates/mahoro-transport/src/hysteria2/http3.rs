@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 type Bi = (SendStream, RecvStream);
 type Pending<T> = Option<Pin<Box<dyn Future<Output = Result<T, ConnectionError>> + Send>>>;
 
-pub(super) struct Http3Connection {
+pub(crate) struct Http3Connection {
     accept_uni: Pending<RecvStream>,
     accept_bi: Pending<Bi>,
     routed_bi: Option<mpsc::Receiver<Bidi>>,
@@ -24,7 +24,7 @@ pub(super) struct Http3Connection {
 }
 
 impl Http3Connection {
-    pub(super) fn new(connection: Connection) -> Self {
+    pub(crate) fn new(connection: Connection) -> Self {
         Self {
             accept_uni: None,
             accept_bi: None,
@@ -33,7 +33,7 @@ impl Http3Connection {
         }
     }
 
-    pub(super) fn server(connection: Connection, routed_bi: mpsc::Receiver<Bidi>) -> Self {
+    pub(crate) fn server(connection: Connection, routed_bi: mpsc::Receiver<Bidi>) -> Self {
         Self {
             routed_bi: Some(routed_bi),
             ..Self::new(connection)
@@ -41,10 +41,16 @@ impl Http3Connection {
     }
 }
 
-pub(super) struct Open {
+pub(crate) struct Open {
     connection: Connection,
     uni: Pending<SendStream>,
     bi: Pending<Bi>,
+}
+
+impl Clone for Open {
+    fn clone(&self) -> Self {
+        Self::new(self.connection.clone())
+    }
 }
 
 impl Open {
@@ -162,7 +168,7 @@ impl quic::OpenStreams<Bytes> for Open {
     }
 }
 
-pub(super) struct Transmit {
+pub(crate) struct Transmit {
     stream: SendStream,
     data: Option<WriteBuf<Bytes>>,
 }
@@ -218,7 +224,7 @@ impl quic::SendStream<Bytes> for Transmit {
     }
 }
 
-pub(super) struct Receive {
+pub(crate) struct Receive {
     stream: RecvStream,
     prefix: Option<Bytes>,
 }
@@ -260,7 +266,7 @@ impl quic::RecvStream for Receive {
     }
 }
 
-pub(super) struct Bidi(Transmit, Receive);
+pub(crate) struct Bidi(Transmit, Receive);
 
 impl From<Bi> for Bidi {
     fn from((send, receive): Bi) -> Self {
@@ -269,7 +275,7 @@ impl From<Bi> for Bidi {
 }
 
 impl Bidi {
-    pub(super) fn with_prefix(send: SendStream, stream: RecvStream, prefix: Bytes) -> Self {
+    pub(crate) fn with_prefix(send: SendStream, stream: RecvStream, prefix: Bytes) -> Self {
         Self(
             Transmit::new(send),
             Receive {
