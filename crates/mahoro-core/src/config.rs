@@ -226,7 +226,7 @@ impl Default for RawConfig {
             tcp_concurrent: false,
             find_process_mode: FindProcessMode::Strict,
             global_client_fingerprint: String::new(),
-            global_ua: format!("clash.meta/{}", env!("CARGO_PKG_VERSION")),
+            global_ua: format!("clash.meta/{}", mahoro_common::constant::VERSION),
             etag_support: true,
             keep_alive_idle: 0,
             keep_alive_interval: 0,

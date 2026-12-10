@@ -61,3 +61,9 @@ Status: accepted (2026-12-08)
 Context: `wireguard`/`amneziawg`、`easytier`、`openvpn`、`tailscale`、`zerotier` 引入大量依赖并显著增大二进制体积。
 Decision: 全部重型 VPN 协议以独立可选 Cargo Feature 隔离（`proto-wireguard`、`proto-easytier`、`proto-openvpn`、`proto-tailscale`、`proto-zerotier`）。其中 `easytier` 直接复用上游原生 Rust crate，`wireguard`/`amneziawg` 使用纯 Rust `boringtun`/`gotatun`，`openvpn` 纯 Rust 实现，`tailscale` 与 `zerotier` 优先采用纯 Rust 协议实现并在 Phase 4 前完成一手可行性调研（`rust/research/vpn-protocols.md`）。
 Consequences: 核心代理内核保持精简，全功能版与路由器裁剪版可由同一份代码按 feature 构建。
+
+## ADR-011: 版本号与 mihomo 基线对齐
+Status: accepted (2026-12-10)
+Context: 面板、GUI 启动器和订阅服务会读取内核版本号。Mahoro 原先使用独立的 `0.1.0`，看不出对齐的是哪个 mihomo 发行版。
+Decision: 工作区版本号取固定基线的 mihomo 发行标签去掉 `v`（基线 `0455d0d2` 即 `v1.19.34`，工作区为 `1.19.34`）。运行时版本串与 mihomo 发行构建一致，带 `v` 前缀（`mahoro_common::constant::VERSION`），用于 `-v`、`--compat-version`、`/version`（保留 ADR-006 的 `mahoro-` 前缀）、默认 `global-ua`（`clash.meta/v1.19.34`）和内核升级的版本比较。参考基线只能锁定在发行标签上，升级基线时同步修改版本号，[版本契约用例](app-cases/version-contract.py)会核对两者一致。
+Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时，Mahoro 自身的修复不会产生新的版本号。

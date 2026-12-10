@@ -243,7 +243,7 @@ fn print_version(compatible: bool) {
     };
     println!(
         "{brand} {} {} {arch} with {} {build_time}",
-        env!("CARGO_PKG_VERSION"),
+        mahoro_common::constant::VERSION,
         std::env::consts::OS,
         option_env!("MAHORO_RUSTC").unwrap_or("rustc")
     );

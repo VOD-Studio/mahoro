@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the native CLI and API version contracts in ADR-006."""
+"""Verify the native CLI and API version contracts in ADR-006 and ADR-011."""
 
 import argparse
 from datetime import datetime, timedelta
@@ -15,7 +15,7 @@ import tomllib
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
 daemon, free_ports, request = (controller[name] for name in ("daemon", "free_ports", "request"))
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+VERSION = "v" + tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 OS = platform.system().lower()
 MACHINE = platform.machine().lower()
 ARCH = {
@@ -28,6 +28,19 @@ TAGS = ["with_gvisor", "no_easytier", "no_tailscale", "no_zerotier"]
 
 def invoke(binary, args):
     return subprocess.run([binary, *args], capture_output=True, text=True, timeout=8)
+
+
+def check_baseline():
+    reference = ROOT / "reference" / "mihomo"
+    if not (reference / ".git").exists():
+        print("reference/mihomo is absent: baseline tag check skipped")
+        return
+    tag = subprocess.run(
+        ["git", "-C", reference, "describe", "--tags", "--exact-match", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert tag == VERSION, (tag, VERSION)
+    print(f"pinned Mihomo baseline {tag} matches the workspace version")
 
 
 def check_version(binary):
@@ -59,13 +72,16 @@ def check_version(binary):
     with daemon(binary, f"mixed-port: {mixed}\n", ctl, mixed):
         status, _, body = request(ctl, "GET", "/version")
         assert status == 200 and body == {"meta": True, "version": f"mahoro-{VERSION}"}, body
-    print(f"{binary}: native version banner, compatibility prefix, option handling and /version passed")
+        status, _, body = request(ctl, "GET", "/configs")
+        assert status == 200 and body["global-ua"] == f"clash.meta/{VERSION}", body
+    print(f"{binary}: native version banner, compatibility prefix, option handling, /version and global-ua passed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="*", default=["target/debug/mahoro", "rust/app/target/debug/mihomo"])
     args = parser.parse_args()
+    check_baseline()
     for binary in args.binaries:
         check_version(str(Path(binary).resolve()))
 

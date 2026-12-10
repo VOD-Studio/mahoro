@@ -319,7 +319,7 @@ fn plain_not_found() -> Response {
 }
 
 async fn version() -> Json<Value> {
-    Json(json!({"meta": true, "version": concat!("mahoro-", env!("CARGO_PKG_VERSION"))}))
+    Json(json!({"meta": true, "version": format!("mahoro-{}", mahoro_common::constant::VERSION)}))
 }
 
 fn executable_path() -> Result<PathBuf, ApiError> {

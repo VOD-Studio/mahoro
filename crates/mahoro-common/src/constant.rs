@@ -7,6 +7,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Default name used for internal/inner connections.
 pub const MAHORO_NAME: &str = "Mahoro";
 
+/// Release version, equal to the tag of the pinned Mihomo baseline (ADR-011).
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Tunnel routing mode (`mode: rule | global | direct`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TunnelMode {

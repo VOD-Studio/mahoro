@@ -1,7 +1,7 @@
 # Mahoro — Mihomo Rust 全量重写终版分期实施方案
 
 > **状态**：架构决策已全部冻结（详见 [rust/DECISIONS.md](../rust/DECISIONS.md)，ADR-001 ~ ADR-010），单元总表见 [rust/MAP.md](../rust/MAP.md)，领域术语映射见 [rust/GLOSSARY.md](../rust/GLOSSARY.md)。
-> **对齐基线**：`https://github.com/metacubex/mihomo` `Meta` 分支 @ `0455d0d28c4526937380505153e65a843d8612e8`（2026-11-11，857 源码文件 / 112,595 有效行 / 187 单元 / 20 波次）
+> **对齐基线**：`https://github.com/metacubex/mihomo` `Meta` 分支 @ `0455d0d28c4526937380505153e65a843d8612e8`（`v1.19.34`，2026-11-11，857 源码文件 / 112,595 有效行 / 187 单元 / 20 波次）
 > **项目定位**：完全兼容 mihomo 配置、CLI、`CLASH_*` 环境变量与 External Controller REST/WS API 的纯 Rust 代理内核，许可证 **GPL-3.0**。
 
 ---
@@ -22,6 +22,7 @@
 | **ADR-008** | TUN 用户态 TCP/IP 栈（`gvisor`/`mixed`）首期采用纯 Rust `smoltcp`，压测后按需补 `lwip` 备选 |
 | **ADR-009** | 本地缓存采用纯 Rust `redb`（`mahoro-cache.redb`）替代 Go `bbolt` |
 | **ADR-010** | 重型 VPN（WireGuard/AmneziaWG、EasyTier 原生 Rust、OpenVPN、Tailscale、ZeroTier）全部以独立可选 Cargo Feature 隔离 |
+| **ADR-011** | 版本号与固定基线的 mihomo 发行标签一致（当前 `v1.19.34`），升级基线时同步修改 |
 
 ---
 

@@ -1395,7 +1395,7 @@ impl ConfigRuntime for Executor {
             let update = CoreUpdate {
                 release_root: option_env!("MAHORO_UPDATE_RELEASE_ROOT")
                     .unwrap_or("https://github.com/VOD-Studio/mahoro/releases/"),
-                current_version: env!("CARGO_PKG_VERSION"),
+                current_version: mahoro_common::constant::VERSION,
                 asset_base: &asset_base,
                 channel: &channel,
                 force,
