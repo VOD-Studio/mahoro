@@ -240,7 +240,7 @@ impl Authentication {
             )?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
             Ok(Self::Vless(Arc::new(VlessService::new(
-                &config.uuid_users,
+                &config.vless_users,
                 config.mux,
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
@@ -843,6 +843,28 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
         Some(tls::Acceptor::Rustls(tls_config)) => {
+            if let Authentication::Vless(service) = auth
+                && config.grpc_service_name.is_empty()
+                && config.websocket_path.is_empty()
+                && sessions.is_none()
+            {
+                if let Ok(stream) = mahoro_tls::record_tls::RecordTlsStream::accept_server(
+                    stream,
+                    tls_config.get_inner(),
+                )
+                .await
+                {
+                    let _ = service
+                        .handle_vision(
+                            stream,
+                            connection,
+                            route(config),
+                            current.running.tunnel.clone(),
+                        )
+                        .await;
+                }
+                return;
+            }
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
             if let Ok(stream) = acceptor.accept(stream).await {
                 let _ =
@@ -851,6 +873,23 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         #[cfg(feature = "controller-ech")]
         Some(tls::Acceptor::Ech(acceptor)) => {
+            if let Authentication::Vless(service) = auth
+                && config.grpc_service_name.is_empty()
+                && config.websocket_path.is_empty()
+                && sessions.is_none()
+            {
+                if let Ok(stream) = acceptor.accept_vision(stream).await {
+                    let _ = service
+                        .handle_vision(
+                            stream,
+                            connection,
+                            route(config),
+                            current.running.tunnel.clone(),
+                        )
+                        .await;
+                }
+                return;
+            }
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
                 let _ =
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;

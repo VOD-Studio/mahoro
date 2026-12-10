@@ -29,7 +29,7 @@ pub struct NamedProxyConfig {
     /// The route for WebSocket and HTTPUpgrade.
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
-    pub uuid_users: Vec<([u8; 16], String)>,
+    pub vless_users: Vec<NamedVlessUser>,
     pub vmess_users: Vec<NamedVmessUser>,
     pub mkcp: Option<mkcp::Config>,
     pub mekya: Option<mekya::ServerOptions>,
@@ -44,6 +44,13 @@ pub struct NamedProxyConfig {
     pub hysteria2: Option<NamedHysteria2>,
     pub tuic: Option<NamedTuic>,
     pub realm: Option<super::NamedRealm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedVlessUser {
+    pub uuid: [u8; 16],
+    pub username: String,
+    pub flow: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,7 +398,7 @@ impl NamedProxyConfig {
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
-        let mut uuid_users = Vec::new();
+        let mut vless_users = Vec::new();
         let mut vmess_users = Vec::new();
         let mut mkcp = None;
         let mut mekya = None;
@@ -480,10 +487,12 @@ impl NamedProxyConfig {
                 &mut errors,
                 decode_user_fields(fields.get("users"), ["username", "uuid", "flow"], &["uuid"]),
             );
-            let mut vision = false;
             for [username, uuid, flow] in entries.unwrap_or_default() {
-                vision |= flow == mahoro_transport::vless::FLOW_VISION;
-                uuid_users.push((*map_uuid(&uuid).as_bytes(), username));
+                vless_users.push(NamedVlessUser {
+                    uuid: *map_uuid(&uuid).as_bytes(),
+                    username,
+                    flow,
+                });
             }
             websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
             grpc_service_name = collect_error(
@@ -507,8 +516,7 @@ impl NamedProxyConfig {
             });
             NamedProxyProtocol::Vless {
                 allow_insecure,
-                extra_transport: vision
-                    || !matches!(decryption.as_str(), "" | "none")
+                extra_transport: !matches!(decryption.as_str(), "" | "none")
                     || xhttp
                     || tls_proxy_needs_extra_transport(
                         &fields,
@@ -651,7 +659,7 @@ impl NamedProxyConfig {
             grpc_service_name,
             websocket_path,
             trojan_ss,
-            uuid_users,
+            vless_users,
             vmess_users,
             mkcp,
             mekya,

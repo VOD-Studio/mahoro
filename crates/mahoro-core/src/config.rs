@@ -40,8 +40,8 @@ pub use global_vmess::GlobalVmessConfig;
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_proxy::{
     JlsListener, NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, NamedSnell,
-    NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2,
-    ShadowTlsV3, ShadowTlsWildcard, TlsMirrorListener,
+    NamedVlessUser, NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser,
+    ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard, TlsMirrorListener,
 };
 pub use named_realm::NamedRealm;
 pub use named_shadowquic::NamedShadowQuic;

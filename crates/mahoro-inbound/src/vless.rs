@@ -1,16 +1,21 @@
-//! Authenticated TCP and UDP streams for named VLESS listeners.
+//! Authenticated TCP and UDP streams for named VLESS listeners (including `xtls-rprx-vision`).
 
 use std::collections::HashMap;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use mahoro_common::metadata::InboundType;
+use mahoro_core::config::NamedVlessUser;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::response_prefix::ResponsePrefix;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
-use mahoro_transport::vless::{self, CMD_MUX, CMD_TCP, CMD_UDP};
+use mahoro_transport::vless::vision::{ERR_UNSUPPORTED_OUTER, VisionCarrier, VisionStream};
+use mahoro_transport::vless::{self, CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
@@ -19,16 +24,17 @@ use crate::web_upgrade::{self, ProxyHttp};
 use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
 pub struct VlessService {
-    users: HashMap<[u8; 16], String>,
+    users: HashMap<[u8; 16], (String, String)>,
     mux: MuxOptions,
 }
 
 impl VlessService {
-    pub fn new(users: &[([u8; 16], String)], mux: MuxOptions) -> Self {
-        Self {
-            users: users.iter().cloned().collect(),
-            mux,
+    pub fn new(users: &[NamedVlessUser], mux: MuxOptions) -> Self {
+        let mut map = HashMap::with_capacity(users.len());
+        for user in users {
+            map.insert(user.uuid, (user.username.clone(), user.flow.clone()));
         }
+        Self { users: map, mux }
     }
 
     pub async fn handle_http(
@@ -84,24 +90,41 @@ impl VlessService {
 
     pub async fn handle_tcp(
         &self,
-        mut stream: impl MuxStream,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+    ) -> io::Result<()> {
+        self.handle_vision(UnsupportedCarrier(stream), connection, route, tunnel)
+            .await
+    }
+
+    pub async fn handle_vision<C: VisionCarrier>(
+        &self,
+        mut stream: C,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
         let request = vless::read_request_header(&mut stream).await?;
-        let username = self.users.get(request.uuid.as_bytes()).ok_or_else(|| {
+        let (username, user_flow) = self.users.get(request.uuid.as_bytes()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("unknown UUID: {}", request.uuid),
             )
         })?;
-        if !request.addons.flow.is_empty() {
+        let request_flow = request.addons.flow.as_str();
+        if request_flow != user_flow && !request_flow.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "unsupported VLESS flow",
+                format!(
+                    "flow mismatch: expected {}, but got {}",
+                    flow_name(user_flow),
+                    flow_name(request_flow),
+                ),
             ));
         }
+
         let target = request
             .target
             .unwrap_or(SocksAddr::Ipv4(std::net::Ipv4Addr::UNSPECIFIED, 0));
@@ -115,15 +138,101 @@ impl VlessService {
         );
         metadata.special_rules = route.rule.to_owned();
         metadata.special_proxy = route.proxy.to_owned();
-        let mut stream = ResponsePrefix::with_header(stream, [vless::VERSION, 0]);
-        match request.command {
-            CMD_TCP => relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await,
-            CMD_UDP => relay_fixed_udp(stream, metadata, target, tunnel).await,
-            CMD_MUX => relay_vmess_mux(stream, metadata, self.mux, tunnel).await,
-            command => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown command: {command}"),
+
+        match request_flow {
+            FLOW_VISION => {
+                let mut stream = VisionStream::server(stream, request.uuid).map_err(|err| {
+                    io::Error::new(err.kind(), format!("initialize vision: {err}"))
+                })?;
+                match request.command {
+                    CMD_TCP => {
+                        relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await
+                    }
+                    CMD_UDP => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{FLOW_VISION} flow does not support UDP"),
+                    )),
+                    CMD_MUX => relay_vmess_mux(stream, metadata, self.mux, tunnel).await,
+                    command => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown command: {command}"),
+                    )),
+                }
+            }
+            "" => {
+                stream.enable_bulk_tls();
+                let mut stream = ResponsePrefix::with_header(stream, [vless::VERSION, 0]);
+                match request.command {
+                    CMD_TCP => {
+                        relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await
+                    }
+                    CMD_UDP => relay_fixed_udp(stream, metadata, target, tunnel).await,
+                    CMD_MUX => relay_vmess_mux(stream, metadata, self.mux, tunnel).await,
+                    command => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown command: {command}"),
+                    )),
+                }
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("unknown flow: {other}"),
             )),
         }
+    }
+}
+
+fn flow_name(value: &str) -> &str {
+    if value.is_empty() { "none" } else { value }
+}
+
+/// Carrier wrapper for non-TLS or wrapped transports (ws/grpc/jls/restls/shadow-tls)
+/// that cannot perform Vision direct copy.
+struct UnsupportedCarrier<IO>(IO);
+
+impl<IO: AsyncRead + Unpin> AsyncRead for UnsupportedCarrier<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for UnsupportedCarrier<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+impl<IO: MuxStream> VisionCarrier for UnsupportedCarrier<IO> {
+    fn check_vision_supported(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            ERR_UNSUPPORTED_OUTER,
+        ))
+    }
+
+    fn drain_tls_plaintext(&mut self, _dst: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+
+    fn enable_direct_read(&mut self) {}
+
+    fn poll_enable_direct_write(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }

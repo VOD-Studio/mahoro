@@ -23,6 +23,7 @@ pub mod openssl_ech;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_quic;
 pub mod quic;
+pub mod record_tls;
 pub mod time;
 
 /// Compile-time feature tags exposed for `-v` and `/version`.

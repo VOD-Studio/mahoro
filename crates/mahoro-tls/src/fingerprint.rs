@@ -105,7 +105,7 @@ where
         .map_err(|(error, carrier)| (error.into(), carrier))
 }
 
-fn connection(
+pub(crate) fn connection(
     options: &TlsClientOptions,
     host: &str,
     sequence_nonces: bool,

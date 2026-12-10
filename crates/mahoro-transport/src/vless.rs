@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::socks5::SocksAddr;
 
+pub mod vision;
+
 pub const VERSION: u8 = 0;
 
 pub const FLOW_ORIGIN: &str = "xtls-rprx-origin";
