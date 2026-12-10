@@ -29,6 +29,7 @@ daemon, free_ports, request, serving, read, target, exchange = (
 )
 LOOPBACK = "127.0.0.1"
 PASSWORD = "fixture-密码"
+ECH_PUBLIC_NAME = "public.hysteria.test"
 
 
 class TcpEcho(socketserver.BaseRequestHandler):
@@ -37,11 +38,12 @@ class TcpEcho(socketserver.BaseRequestHandler):
             self.request.sendall(data)
 
 
-def certificate(directory):
+def certificate(directory, *, ech=False):
     cert, key = Path(directory, "server.pem"), Path(directory, "server.key")
+    names = f"DNS:localhost,DNS:{ECH_PUBLIC_NAME}" if ech else "DNS:localhost"
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-         "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+         "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", f"subjectAltName={names}",
          "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "extendedKeyUsage=serverAuth",
          "-out", cert, "-keyout", key],
         check=True, capture_output=True,
@@ -80,11 +82,95 @@ def tcp_echo(client, payload):
     assert read(client, len(payload)) == payload
 
 
+def ech_material(original):
+    generated = subprocess.check_output(
+        [original, "generate", "ech-keypair", ECH_PUBLIC_NAME], text=True,
+    )
+    config, key = generated.split("Key: ", 1)
+    return config.removeprefix("Config: ").strip(), key.strip() + "\n"
+
+
+def exercise_ech_rotation(binary, original, directory, target_port, udp_port, identity):
+    server_ctl, server_mixed, port = free_ports(3)
+    cert, key = identity
+    rotation = Path(directory, f"ech-rotation-{port}")
+    rotation.mkdir()
+    next_cert, next_key = certificate(rotation, ech=True)
+    trust = rotation / "roots.pem"
+    trust.write_bytes(cert.read_bytes() + next_cert.read_bytes())
+    next_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_cert.read_text())).hexdigest()
+    old, old_keys = ech_material(original)
+    new, new_keys = ech_material(original)
+    bundle = b"".join(base64.b64decode("".join(pem.splitlines()[1:-1]))
+                      for pem in (old_keys, new_keys))
+    merged = b"-----BEGIN ECH KEYS-----\n" + base64.encodebytes(bundle) + b"-----END ECH KEYS-----\n"
+    fallback = Path(directory, f"ech-rotation-{port}.log")
+    env = {"SSL_CERT_FILE": str(trust), "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    listener = {
+        "type": "hysteria2", "name": "ECH", "listen": LOOPBACK, "port": port,
+        "certificate": "server.pem", "private-key": "server.key",
+        "users": {"fixture": PASSWORD}, "ech-key": "server.ech",
+    }
+    server = {"mixed-port": server_mixed, "mode": "direct", "listeners": [listener]}
+    replace = runpy.run_path(str(CASES / "controller-cert-rotation-parity.py"))["replace"]
+
+    @contextmanager
+    def client(config, fingerprint=None):
+        ctl, mixed = free_ports(2)
+        proxy = {"type": "hysteria2", "name": "HY", "server": LOOPBACK, "port": port,
+                 "password": PASSWORD, "sni": "localhost", "udp": True,
+                 "ech-opts": {"enable": True, "config": config}}
+        if fingerprint is not None:
+            proxy["fingerprint"] = fingerprint
+        raw = {"mixed-port": mixed, "mode": "rule", "proxies": [proxy], "rules": ["MATCH,HY"]}
+        with daemon(original, json.dumps(raw), ctl, mixed, env=env):
+            yield mixed
+
+    def fresh(config, fingerprint=None):
+        with client(config, fingerprint) as mixed:
+            try:
+                with tcp_client(mixed, LOOPBACK, target_port) as stream:
+                    tcp_echo(stream, b"fresh QUIC handshake")
+                return True
+            except (AssertionError, OSError):
+                return False
+
+    with ExitStack() as stack:
+        files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes(), "server.ech": old_keys.encode()}
+        home = stack.enter_context(daemon(binary, json.dumps(server), server_ctl, server_mixed,
+                                          fixtures=files, env=env))
+        mixed = stack.enter_context(client(old))
+        existing = stack.enter_context(tcp_client(mixed, LOOPBACK, target_port))
+        tcp_echo(existing, b"initial ECH")
+        socket = socks["start_client"](stack)
+        dst = target(LOOPBACK, udp_port)
+        upstream = exchange(socket, mixed, dst, b"before ECH rotation")
+        replace(home / "server.ech", merged)
+        providers["wait_until"](lambda: fresh(new), bool, "second ECH key was not loaded")
+        assert fresh(old), "first ECH key stopped working in the two-key file"
+        replace(home / "server.ech", b"invalid ECH keys")
+        time.sleep(0.25)
+        assert fresh(new), "invalid ECH file removed the last working keys"
+        replace(home / "server.ech", new_keys.encode())
+        providers["wait_until"](lambda: fresh(old), lambda accepted: not accepted, "old ECH key was not retired")
+        assert fresh(new), "replacement ECH key stopped working"
+        replace(home / "server.pem", next_cert.read_bytes())
+        time.sleep(0.25)
+        assert fresh(new), "a partial identity update removed the working certificate"
+        replace(home / "server.key", next_key.read_bytes())
+        providers["wait_until"](lambda: fresh(new, next_fingerprint), bool, "new certificate was not loaded")
+        tcp_echo(existing, b"original stream after ECH and certificate rotation")
+        assert exchange(socket, mixed, dst, b"after ECH rotation") == upstream
+    assert not fallback.exists() or not fallback.read_bytes(), fallback
+    print(f"{Path(binary).name}: ECH key and certificate rotation, duplicate config IDs and active TCP/UDP passed",
+          flush=True)
+
+
 def exercise(binary, original, case, directory, target_port, udp_port, certificate_paths, *, server_binary=None):
     ctl, mixed, server_ctl, server_mixed, server_port, hop_ctl, hop_mixed = free_ports(7)
     cert, key = certificate_paths
     pem = cert.read_text()
-    peer_ip = "::1" if case in ("v6-salamander", "hop-v6", "v6-gecko") else LOOPBACK
+    peer_ip = "::1" if case in ("v6-salamander", "hop-v6", "v6-gecko", "ech-v6") else LOOPBACK
     listener = {
         "type": "hysteria2", "name": "HY-SERVER", "listen": peer_ip, "port": server_port,
         "users": {"fixture": PASSWORD}, "certificate": pem, "private-key": key.read_text(),
@@ -95,7 +181,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     }
     fixtures, server_fixtures = {}, {}
 
-    if case in ("v6-salamander", "dialer-proxy", "hop-v6", "hop-socks"):
+    if case in ("v6-salamander", "dialer-proxy", "hop-v6", "hop-socks", "ech-v6"):
         framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"}
         listener.update(framing)
         proxy.update(framing)
@@ -128,18 +214,21 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         proxy["password"] = "invalid"
     if case == "empty-alpn":
         proxy["alpn"] = []
-    if case == "ech-mtls":
-        generated = subprocess.check_output(
-            [original, "generate", "ech-keypair", "public.hysteria.test"], text=True,
-        )
-        ech_config, ech_key = generated.split("Key: ", 1)
-        client_cert, client_key = make_client_certificate(directory)
-        listener.update({"ech-key": ech_key.strip() + "\n", "client-auth-cert": client_cert})
-        proxy.update({
-            "ech-opts": {"enable": True, "config": ech_config.removeprefix("Config: ").strip()},
-            "certificate": "client.pem", "private-key": "client.key",
-        })
-        fixtures = {"client.pem": client_cert.encode(), "client.key": client_key.encode()}
+    if case.startswith("ech-"):
+        ech_config, ech_key = ech_material(original)
+        listener["ech-key"] = ech_key
+        if case != "ech-plain":
+            proxy["ech-opts"] = {"enable": True, "config": ech_config}
+        if case == "ech-v6":
+            proxy["alpn"] = listener["alpn"] = ["hy2-loopback"]
+        if case == "ech-stale":
+            proxy["ech-opts"]["config"] = ech_material(original)[0]
+        if case in ("ech-mtls", "ech-mtls-missing"):
+            client_cert, client_key = make_client_certificate(directory)
+            listener["client-auth-cert"] = client_cert
+            if case == "ech-mtls":
+                proxy.update({"certificate": "client.pem", "private-key": "client.key"})
+                fixtures = {"client.pem": client_cert.encode(), "client.key": client_key.encode()}
     if case in ("mtls", "mtls-missing"):
         client_cert, client_key = make_client_certificate(directory)
         listener.update({"certificate": "server.pem", "private-key": "server.key", "client-auth-cert": client_cert})
@@ -182,7 +271,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         assert (status, info["type"], info["udp"]) == (200, "Hysteria2", True), info
         if "dialer-proxy" in proxy:
             assert info["dialer-proxy"] == "SOCKS", info
-        if case in ("wrong-password", "wrong-pin", "mtls-missing"):
+        if case in ("wrong-password", "wrong-pin", "mtls-missing", "ech-mtls-missing", "ech-stale"):
             stack.enter_context(tcp_client(mixed, LOOPBACK, target_port, accepted=False))
         else:
             first = stack.enter_context(tcp_client(mixed, "echo.hysteria.test", target_port))
@@ -624,6 +713,7 @@ def main():
     mode.add_argument("--port-hopping", action="store_true")
     mode.add_argument("--subscription", action="store_true")
     mode.add_argument("--inbound", action="store_true")
+    mode.add_argument("--server-ech", action="store_true")
     mode.add_argument("--cert-rotation", action="store_true")
     mode.add_argument("--ephemeral-tls", action="store_true")
     mode.add_argument("--file-masquerade", action="store_true")
@@ -635,7 +725,7 @@ def main():
     if (args.cert_rotation or args.ephemeral_tls or args.file_masquerade or args.reverse_masquerade) and not args.peer:
         parser.error("TLS identity and masquerade modes require --peer")
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
-        cert = certificate(directory)
+        cert = certificate(directory, ech=args.server_ech)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
         udp = stack.enter_context(serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), socks["Echo"])))
         if args.gecko:
@@ -674,6 +764,8 @@ def main():
         if args.inbound:
             cases = ("fixed-bandwidth", "v6-salamander", "dialer-proxy", "mtls", "mtls-missing",
                      "wrong-password", "wrong-pin", "reload-users")
+        if args.server_ech:
+            cases = ("ech-mtls", "ech-v6", "ech-plain", "ech-stale", "ech-mtls-missing")
         for binary in [args.original, *args.binaries]:
             if args.ephemeral_tls:
                 for framing in ("plain", "salamander"):
@@ -688,10 +780,14 @@ def main():
                     exercise_subscription(binary, args.original, directory, tcp, udp, cert, over_http)
                 continue
             for case in cases:
-                if args.inbound:
+                if args.inbound or args.server_ech:
                     exercise(args.original, args.original, case, directory, tcp, udp, cert, server_binary=binary)
                 else:
                     exercise(binary, args.original, case, directory, tcp, udp, cert)
+            if args.server_ech:
+                if binary != args.original:
+                    exercise(binary, args.original, "ech-v6", directory, tcp, udp, cert, server_binary=binary)
+                exercise_ech_rotation(binary, args.original, directory, tcp, udp, cert)
 
 
 if __name__ == "__main__":

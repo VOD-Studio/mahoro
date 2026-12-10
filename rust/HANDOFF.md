@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **81 / 187**。Hysteria 1 单端口与 UDP 端口跳跃已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **82 / 187**。Hysteria 1 单端口与 UDP 端口跳跃已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -222,7 +222,7 @@
 
 - 服务端支持客户端分配的 UDP 会话 ID，复用客户端同一套数据报编码与分片重组。固定版 Go 客户端在 IPv4 普通 UDP 和 IPv6 Salamander 各通过一组，验证同一 QUIC 连接上的并发 TCP 与 UDP、指向相同 IPv6 目标的两条独立关联、4 KiB 报文与空数据报、UDP 禁用通告，以及空闲到期后复用原 ID。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
 
-- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。Hysteria 2 入站的 QUIC ECH 仍待接入。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
+- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - Hysteria 2 命名入站自动轮换证书和私钥文件。新的 QUIC 握手读取最近一次校验通过的配对，遇到文件暂时不匹配或私钥损坏时保留原身份。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 IPv4 普通 UDP 及 IPv6 Salamander **2/2** 组。覆盖原子替换、恢复原证书、新握手继续要求客户端证书，以及原有 TCP 流和 UDP 关联继续转发。Front Door 回退日志为空。[证书轮换实机对照](app-cases/hysteria2-outbound-parity.py)
 
@@ -233,6 +233,8 @@
 - Hysteria 2 命名入站支持 `masquerade: http://` 和 `https://`。HTTP/3 请求通过 `INNER` 路由到配置的上游，保留原始 Host 和路径转义，拼接上游与请求的查询参数，并流式转发请求体、响应体和尾部字段。HTTPS 上游沿用固定版 Mihomo 的证书校验和 HTTP/2 协商行为。固定版 Mihomo、独立 Mahoro 和 Front Door 在 IPv4 普通 UDP 和 IPv6 Salamander 下共通过 **84/84** 项检查，覆盖 128 KiB 上传、转发头清理、重定向、代理鉴权和路由拒绝后的 `502`。尾部字段对照忽略固定版 Mihomo 重复发送的相同值。Front Door 回退日志为空，原有 HTTP 正向代理对照通过。[HTTP(S) 反代实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - 命名入站和出站支持 `obfs: gecko`。长首部报文分成 2 到 8 段并填充，短首部报文沿用 Salamander。端口跳跃把同一报文的所有分片发往同一目标端口，接收端按实际来源隔离重组。固定版 Mihomo、独立 Mahoro 和 Front Door 交叉通过 **36/36** 组，覆盖 IPv4 默认包长、IPv6 固定包长、SOCKS5 转发和端口跳跃，每组都验证 128 KiB TCP 和两条独立 UDP 关联。另通过 **39/39** 项配置检查，固定版与 Rust 均在 `-t` 检查出站包长，在启动时拒绝非法包长的命名监听器。回环 QUIC 承载及乱序、重复分片、来源隔离和超时清理测试通过。SOCKS5 发送队列受阻后不会把上一条报文的剩余分片误发给新报文。Front Door 回退日志为空。[Gecko 实机对照](app-cases/hysteria2-outbound-parity.py) · [固定版 Gecko](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/gecko.go)
+
+- Linux 的 `controller-ech` 构建通过 OpenSSL 4 为 Hysteria 2 命名入站启用 QUIC `ech-key`，QUIC 传输继续使用 Quinn。固定版 Mihomo、独立 Mahoro 和 Front Door 共通过 **20/20** 组，覆盖内联 ECH、IPv6 Salamander、自定义 ALPN、双向 TLS、无 ECH 客户端、过期 ECH 密钥和缺少客户端证书。三套构建均通过同一 config ID 下的多密钥、密钥与证书独立轮换以及坏文件保留上一组配置。轮换前建立的 TCP 流和 UDP 关联继续转发，Front Door 回退日志为空。另用 RFC 9001 和 RFC 9369 向量核对 QUIC v1/v2 短包和密钥更新。[QUIC ECH 实机对照](app-cases/hysteria2-outbound-parity.py)
 
 ## Hysteria 2 Realm rendezvous
 

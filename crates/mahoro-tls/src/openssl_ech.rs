@@ -155,15 +155,58 @@ fn build_context(
     client_ca: &[u8],
     alpn: Option<&'static [u8]>,
 ) -> Result<SslContext, CaError> {
-    let mut ctx = SslContextBuilder::new(SslMethod::tls_server())?;
-    ctx.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-    // SSL_OP_ECH_TRIALDECRYPT. mihomo's generator gives every published key config ID 0.
-    ctx.set_options(SslOptions::from_bits_retain(1 << 38));
+    let mut ctx = context_builder(identity, ech, mode, client_ca)?;
     if let Some(alpn) = alpn {
         ctx.set_alpn_select_callback(move |_, client_protocols| {
             select_next_proto(alpn, client_protocols).ok_or(AlpnError::NOACK)
         });
     }
+    Ok(ctx.build())
+}
+
+pub fn quic_server_context(
+    identity: &ServerIdentity,
+    ech: &ServerEchKeys,
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+    alpn: Vec<String>,
+) -> Result<SslContext, CaError> {
+    if alpn.iter().any(|value| !(1..=255).contains(&value.len())) {
+        return Err(CaError::Tls("invalid QUIC ALPN protocol length".to_owned()));
+    }
+    let mut ctx = context_builder(identity, ech, mode, client_ca)?;
+    ctx.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+    ctx.set_ciphersuites(
+        "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+    )?;
+    ctx.set_alpn_select_callback(move |_, offered| {
+        for expected in &alpn {
+            let mut remaining = offered;
+            while let Some((&length, wire)) = remaining.split_first() {
+                let (protocol, next) = wire
+                    .split_at_checked(usize::from(length))
+                    .ok_or(AlpnError::ALERT_FATAL)?;
+                if expected.as_bytes() == protocol {
+                    return Ok(protocol);
+                }
+                remaining = next;
+            }
+        }
+        Err(AlpnError::ALERT_FATAL)
+    });
+    Ok(ctx.build())
+}
+
+fn context_builder(
+    identity: &ServerIdentity,
+    ech: &ServerEchKeys,
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+) -> Result<SslContextBuilder, CaError> {
+    let mut ctx = SslContextBuilder::new(SslMethod::tls_server())?;
+    ctx.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    // SSL_OP_ECH_TRIALDECRYPT. mihomo's generator gives every published key config ID 0.
+    ctx.set_options(SslOptions::from_bits_retain(1 << 38));
     let (leaf, intermediates) = identity
         .chain
         .split_first()
@@ -176,7 +219,7 @@ fn build_context(
     }
     set_client_auth(&mut ctx, mode, client_ca)?;
     configure_ech(&ctx, ech)?;
-    Ok(ctx.build())
+    Ok(ctx)
 }
 
 fn set_client_auth(

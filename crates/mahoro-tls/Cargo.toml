@@ -14,9 +14,10 @@ workspace = true
 [features]
 default = []
 utls-boring = []
-openssl-ech = ["dep:foreign-types", "dep:openssl", "dep:openssl-sys", "dep:pem"]
+openssl-ech = ["dep:bytes", "dep:foreign-types", "dep:openssl", "dep:openssl-sys", "dep:pem", "dep:quinn-proto-jls", "dep:ring"]
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
+bytes = { version = "1", optional = true }
 cbc = { version = "0.2", features = ["zeroize"] }
 des = { version = "0.9", features = ["zeroize"] }
 foreign-types = { version = "0.3", optional = true }
@@ -37,9 +38,11 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 p521 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"] }
 pem = { version = "4", optional = true }
+quinn-proto-jls = { version = "=0.4.1", default-features = false, features = ["rustls-ring"], optional = true }
 rand = "0.10"
 rc4 = { version = "0.2", features = ["zeroize"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = { version = "0.17", optional = true }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-jls = { version = "=1.3.8", default-features = false, features = ["ring", "std", "tls12"] }

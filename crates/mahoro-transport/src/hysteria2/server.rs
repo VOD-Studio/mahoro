@@ -12,8 +12,7 @@ use h3::server::RequestStream;
 use http::{Method, Request as HttpRequest, Response, StatusCode};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use quinn_jls::congestion::{BbrProfile, BrutalConfig, ControllerSwitch, MetaBbrV2Config};
-use quinn_jls::crypto::rustls::QuicServerConfig;
-use quinn_jls::rustls::ServerConfig as TlsConfig;
+use quinn_jls::crypto::ServerConfig as CryptoConfig;
 use quinn_jls::{
     AsyncUdpSocket, Connection, Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime,
     TransportConfig,
@@ -100,7 +99,7 @@ pub enum Request {
 impl Server {
     pub fn bind(
         socket: UdpSocket,
-        tls: TlsConfig,
+        tls: Arc<dyn CryptoConfig>,
         options: ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<Self> {
@@ -113,7 +112,7 @@ impl Server {
 
     pub fn bind_realm(
         socket: UdpSocket,
-        tls: TlsConfig,
+        tls: Arc<dyn CryptoConfig>,
         options: ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<(Self, RealmSocket)> {
@@ -128,12 +127,11 @@ impl Server {
 
     fn with_socket(
         socket: Box<dyn AsyncUdpSocket>,
-        tls: TlsConfig,
+        tls: Arc<dyn CryptoConfig>,
         options: ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<Self> {
-        let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
-        let mut config = ServerConfig::with_crypto(Arc::new(crypto));
+        let mut config = ServerConfig::with_crypto(tls);
         let mut transport = options.transport;
         if options.udp.is_none() {
             transport.datagram_receive_buffer_size(None);
@@ -442,9 +440,9 @@ mod tests {
     use std::process::Command;
     use std::time::Duration;
 
-    use quinn_jls::crypto::rustls::mihomo_quic_provider;
+    use quinn_jls::crypto::rustls::{QuicServerConfig, mihomo_quic_provider};
     use quinn_jls::rustls::{
-        self,
+        self, ServerConfig as TlsConfig,
         pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     };
     use tokio::io::AsyncWriteExt;
@@ -494,6 +492,7 @@ mod tests {
                 )
                 .unwrap();
             tls.alpn_protocols = vec![b"h3".to_vec()];
+            let tls = Arc::new(QuicServerConfig::try_from(tls).unwrap());
             let socket = UdpSocket::bind(address).await.unwrap();
             let options = ServerOptions {
                 transport: TransportConfig::default(),

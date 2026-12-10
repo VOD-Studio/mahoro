@@ -14,20 +14,17 @@ use mahoro_inbound::jls::JlsService;
 use mahoro_inbound::restls::RestlsService;
 use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
-use mahoro_tls::quic::{self, QuicTlsServerConfig};
+use mahoro_tls::quic;
 use mahoro_transport::hysteria2::realm::enable_http_alpn;
+use quinn_jls::crypto::ServerConfig as QuicCryptoConfig;
+use quinn_jls::crypto::rustls::QuicServerConfig;
 
 use crate::executor::read_reload_path;
 use crate::tls_files::{CertificateReload, watched_path};
 
-pub(super) fn load_quic(
-    home: &Path,
-    options: &RawTls,
-    alpn: &[String],
-) -> Result<(QuicTlsServerConfig, Option<CertificateReload>), String> {
-    if !options.ech_key.is_empty() {
-        return Err("Hysteria 2 ECH server configuration is not supported".to_owned());
-    }
+type QuicTls = (Arc<dyn QuicCryptoConfig>, Option<CertificateReload>);
+
+pub(super) fn load_quic(home: &Path, options: &RawTls, alpn: &[String]) -> Result<QuicTls, String> {
     let mode = ClientAuthMode::from_config(
         &options.client_auth_type,
         !options.client_auth_cert.is_empty(),
@@ -39,11 +36,23 @@ pub(super) fn load_quic(
     } else {
         Vec::new()
     };
+    if !options.ech_key.is_empty() {
+        #[cfg(feature = "controller-ech")]
+        return ech::load_quic(home, options, alpn, mode, client_ca);
+        #[cfg(not(feature = "controller-ech"))]
+        return Err("Hysteria 2 ECH requires a controller-ech build".to_owned());
+    }
+    let crypto = |config: quic::QuicTlsServerConfig| {
+        QuicServerConfig::try_from(config)
+            .map(|config| Arc::new(config) as Arc<dyn QuicCryptoConfig>)
+            .map_err(|error| error.to_string())
+    };
     let provider = quinn_jls::crypto::rustls::mihomo_quic_provider();
     if options.certificate.is_empty() && options.private_key.is_empty() {
         return quic::ephemeral_server_config(alpn, mode, &client_ca, provider)
-            .map(|config| (config, None))
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())
+            .and_then(crypto)
+            .map(|config| (config, None));
     }
     let certificate = Pem::from_config(home, &options.certificate)?;
     let private_key = Pem::from_config(home, &options.private_key)?;
@@ -66,7 +75,7 @@ pub(super) fn load_quic(
             let _ = identity.reload(&cert, &key);
         }
     });
-    Ok((config, reload))
+    Ok((crypto(config)?, reload))
 }
 
 pub(super) fn load_realm_client(

@@ -20,6 +20,8 @@ mod ech_hpke;
 pub mod jls;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_ech;
+#[cfg(feature = "openssl-ech")]
+pub mod openssl_quic;
 pub mod quic;
 pub mod time;
 
