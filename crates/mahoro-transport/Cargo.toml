@@ -69,6 +69,12 @@ url = "2"
 uuid = { version = "1.29", features = ["v4"] }
 yamux = "0.14.1"
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+network-interface = "2.0.5"
+nix = { version = "0.31", default-features = false, features = ["socket"] }
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
+rcgen = "0.14"
 tokio = { version = "1", features = ["test-util"] }
 

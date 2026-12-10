@@ -63,10 +63,28 @@ impl GoPeer {
     }
 
     pub async fn connect(&self, bind: &str, mode: &str) -> (Endpoint, Connection) {
-        let socket = UdpSocket::bind(bind).await.unwrap();
         let runtime = Arc::new(TokioRuntime);
         let config = EndpointConfig::default();
         let key = b"\0fixture\xff";
+        #[cfg(all(
+            feature = "proto-faketcp",
+            any(target_os = "linux", target_os = "android")
+        ))]
+        if mode.starts_with("faketcp") {
+            use super::faketcp::{QuicSocket, dial};
+            let conn = dial(self.address, None).await.unwrap();
+            let codec = (mode == "faketcp-xplus").then(|| PacketCodec::xplus(key));
+            let socket = Box::new(QuicSocket::new(conn, codec));
+            let endpoint =
+                Endpoint::new_with_abstract_socket(config, None, socket, runtime).unwrap();
+            let connection = endpoint
+                .connect_with(self.client.clone(), self.address, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            return (endpoint, connection);
+        }
+        let socket = UdpSocket::bind(bind).await.unwrap();
         let endpoint = if mode == "plain" {
             Endpoint::new(config, None, socket.into_std().unwrap(), runtime).unwrap()
         } else {

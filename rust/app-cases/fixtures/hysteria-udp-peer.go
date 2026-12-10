@@ -28,6 +28,7 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/transport/hysteria/conns/faketcp"
 	"github.com/metacubex/mihomo/transport/hysteria/conns/udp"
 	"github.com/metacubex/mihomo/transport/hysteria/conns/wechat"
 	"github.com/metacubex/mihomo/transport/hysteria/core"
@@ -96,6 +97,10 @@ func wrap(socket net.PacketConn, mode string) net.PacketConn {
 		return hysteria2.NewSalamanderConn(socket, key)
 	case "gecko":
 		return hysteria2.NewGeckoConn(socket, key, 512, 1200)
+	case "faketcp":
+		return socket
+	case "faketcp-xplus":
+		return faketcp.NewObfsFakeTCPConn(socket.(*faketcp.TCPConn), obfs.NewXPlusObfuscator(key))
 	default:
 		panic("unknown Hysteria UDP mode " + mode)
 	}
@@ -122,11 +127,11 @@ func main() {
 	case "hysteria2-http-upstream":
 		serveHysteria2HTTP(os.Args[2:])
 		return
+	case "faketcp-client":
+		probeFakeTCP(os.Args[2], os.Args[3], os.Args[4])
+		return
 	}
-	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
-	check(err)
-	socket, err := net.ListenUDP("udp", addr)
-	check(err)
+	socket := listen(os.Args[1], os.Args[2])
 	defer socket.Close()
 
 	cert := certificate()
@@ -181,6 +186,66 @@ func main() {
 	default:
 		panic("unknown Hysteria fixture scenario")
 	}
+}
+
+func listen(address, mode string) net.PacketConn {
+	if strings.HasPrefix(mode, "faketcp") {
+		// FakeTCP captures segments for the configured port, so the caller must choose one.
+		conn, err := faketcp.Listen("tcp", address)
+		check(err)
+		return conn
+	}
+	addr, err := net.ResolveUDPAddr("udp", address)
+	check(err)
+	socket, err := net.ListenUDP("udp", addr)
+	check(err)
+	return socket
+}
+
+// probeFakeTCP checks a 128 KiB stream echo and a datagram echo through a FakeTCP QUIC server.
+func probeFakeTCP(address, mode, certHex string) {
+	conn, err := faketcp.Dial("tcp", address)
+	check(err)
+	defer conn.Close()
+	der, err := hex.DecodeString(certHex)
+	check(err)
+	cert, err := x509.ParseCertificate(der)
+	check(err)
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	remote, err := net.ResolveUDPAddr("udp", address)
+	check(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	transport := quic.Transport{Conn: wrap(conn, mode)}
+	session, err := transport.Dial(ctx, remote, &tls.Config{
+		RootCAs: roots, ServerName: "localhost", NextProtos: []string{"hysteria"}, MinVersion: tls.VersionTLS13,
+	}, &quic.Config{EnableDatagrams: true, DisablePathMTUDiscovery: true})
+	check(err)
+	stream, err := session.OpenStreamSync(ctx)
+	check(err)
+	payload := make([]byte, 128*1024)
+	for i := range payload {
+		payload[i] = byte(i ^ (i >> 8))
+	}
+	go func() {
+		_, err := stream.Write(payload)
+		check(err)
+		check(stream.Close())
+	}()
+	reply, err := io.ReadAll(stream)
+	check(err)
+	if !bytes.Equal(reply, payload) {
+		panic("FakeTCP stream echo differs")
+	}
+	check(session.SendDatagram(payload[:1024]))
+	datagram, err := session.ReceiveDatagram(ctx)
+	check(err)
+	if !bytes.Equal(datagram, payload[:1024]) {
+		panic("FakeTCP datagram echo differs")
+	}
+	check(session.CloseWithError(0, "finished"))
+	fmt.Println("ok")
 }
 
 func hysteria2TLSProbeConfig(trustFile string, clientFiles []string) *tls.Config {

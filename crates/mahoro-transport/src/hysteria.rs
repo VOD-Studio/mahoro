@@ -2,6 +2,11 @@
 
 mod client;
 mod datagrams;
+#[cfg(all(
+    feature = "proto-faketcp",
+    any(target_os = "linux", target_os = "android")
+))]
+pub mod faketcp;
 pub mod hopping;
 pub mod obfs;
 pub mod udp;
