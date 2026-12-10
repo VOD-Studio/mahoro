@@ -20,7 +20,7 @@ pub(super) fn load_quic(
     home: &Path,
     options: &RawTls,
     alpn: &[String],
-) -> Result<QuicTlsServerConfig, String> {
+) -> Result<(QuicTlsServerConfig, Option<CertificateReload>), String> {
     if !options.ech_key.is_empty() {
         return Err("Hysteria 2 ECH server configuration is not supported".to_owned());
     }
@@ -37,7 +37,7 @@ pub(super) fn load_quic(
     } else {
         Vec::new()
     };
-    quic::server_config(
+    let (config, identity) = quic::server_config(
         &certificate.read(home)?,
         &private_key.read(home)?,
         alpn,
@@ -45,7 +45,18 @@ pub(super) fn load_quic(
         &client_ca,
         quinn_jls::crypto::rustls::mihomo_quic_provider(),
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let paths = [certificate.watched_path(), private_key.watched_path()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let home = home.to_owned();
+    let reload = watch(paths, move || {
+        if let (Ok(cert), Ok(key)) = (certificate.read(&home), private_key.read(&home)) {
+            let _ = identity.reload(&cert, &key);
+        }
+    });
+    Ok((config, reload))
 }
 
 #[derive(Clone)]

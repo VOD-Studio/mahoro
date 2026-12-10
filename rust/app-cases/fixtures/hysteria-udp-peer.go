@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
@@ -107,6 +108,9 @@ func main() {
 	case "hysteria2-client":
 		probeHysteria2(os.Args[2], os.Args[3], os.Args[4], len(os.Args) > 5 && os.Args[5] == "udp")
 		return
+	case "hysteria2-identity":
+		probeHysteria2Identity(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
+		return
 	}
 	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
 	check(err)
@@ -166,6 +170,48 @@ func main() {
 	default:
 		panic("unknown Hysteria fixture scenario")
 	}
+}
+
+func probeHysteria2Identity(address, mode, trustFile string, clientFiles []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	trust, err := os.ReadFile(trustFile)
+	check(err)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(trust) {
+		panic("invalid Hysteria 2 trust bundle")
+	}
+	config := &tls.Config{RootCAs: roots, ServerName: "localhost", NextProtos: []string{"h3"}}
+	if len(clientFiles) == 2 {
+		client, err := tls.LoadX509KeyPair(clientFiles[0], clientFiles[1])
+		check(err)
+		config.Certificates = []tls.Certificate{client}
+	}
+	remote, err := net.ResolveUDPAddr("udp", address)
+	check(err)
+	var socket net.PacketConn
+	socket, err = net.ListenUDP("udp", nil)
+	check(err)
+	defer socket.Close()
+	if mode == "salamander" {
+		socket = hysteria2.NewSalamanderConn(socket, []byte("fixture-obfs"))
+	}
+	conn, err := quic.Dial(ctx, socket, remote, config, &quic.Config{})
+	check(err)
+	defer conn.CloseWithError(0, "")
+	transport := &http3.Transport{
+		TLSClientConfig: config,
+		Dial:            func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) { return conn, nil },
+	}
+	defer transport.Close()
+	request := &http.Request{Method: "GET", URL: &url.URL{Scheme: "https", Host: address, Path: "/"}, Header: make(http.Header)}
+	response, err := transport.RoundTrip(request.WithContext(ctx))
+	check(err)
+	defer response.Body.Close()
+	if response.StatusCode != 404 {
+		panic(fmt.Sprintf("unexpected default HTTP/3 status %d", response.StatusCode))
+	}
+	fmt.Printf("%x\n", sha256.Sum256(conn.ConnectionState().TLS.PeerCertificates[0].Raw))
 }
 
 func probeHysteria2(address, mode, certHex string, udpEnabled bool) {

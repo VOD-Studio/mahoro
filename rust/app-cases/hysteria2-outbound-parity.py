@@ -286,6 +286,78 @@ def exercise_subscription(binary, original, directory, target_port, udp_port, ce
     print(f"{Path(binary).name}: {'HTTP Base64' if over_http else 'local file'} Hysteria 2 URI passed", flush=True)
 
 
+def exercise_rotation(binary, original, probe, directory, target_port, udp_port, initial, mode):
+    ctl, mixed, server_ctl, server_mixed, server_port = free_ports(5)
+    bind = "::1" if mode == "salamander" else LOOPBACK
+    address = f"[{bind}]:{server_port}" if ":" in bind else f"{bind}:{server_port}"
+    root = Path(directory, f"rotate-{ctl}")
+    root.mkdir()
+    rotated = certificate(root)
+    client_cert, client_key = make_client_certificate(root)
+    trust = root / "trust.pem"
+    trust.write_bytes(initial[0].read_bytes() + rotated[0].read_bytes())
+    original_pin, rotated_pin = (hashlib.sha256(ssl.PEM_cert_to_DER_cert(pair[0].read_text())).hexdigest()
+                                 for pair in (initial, rotated))
+    fallback = root / "fallback.log"
+    env = {"SSL_CERT_FILE": str(trust), "SKIP_SYSTEM_IPV6_CHECK": "true",
+           "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
+    listener = {
+        "type": "hysteria2", "name": "ROTATE", "listen": bind, "port": server_port,
+        "users": {"fixture": PASSWORD}, "certificate": "server.pem", "private-key": "server.key",
+        "client-auth-type": "require-and-verify", "client-auth-cert": "clients.pem", **framing,
+    }
+    proxy = {
+        "type": "hysteria2", "name": "ROTATE", "server": bind, "port": server_port,
+        "sni": "localhost", "password": PASSWORD,
+        "certificate": "client.pem", "private-key": "client.key", **framing,
+    }
+    server = {"mixed-port": server_mixed, "mode": "direct", "ipv6": True, "listeners": [listener]}
+    client = {"mixed-port": mixed, "mode": "rule", "ipv6": True, "proxies": [proxy], "rules": ["MATCH,ROTATE"]}
+    cert, key = initial
+    fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes(), "clients.pem": client_cert.encode()}
+    client_fixtures = {"client.pem": client_cert.encode(), "client.key": client_key.encode()}
+    replace = runpy.run_path(str(CASES / "controller-cert-rotation-parity.py"))["replace"]
+    with ExitStack() as stack:
+        home = stack.enter_context(daemon(binary, json.dumps(server), server_ctl, server_mixed, fixtures, env=env))
+        client_home = stack.enter_context(daemon(original, json.dumps(client), ctl, mixed, client_fixtures, env=env))
+        command = [probe, "hysteria2-identity", address, mode, str(trust)]
+        credentials = [str(client_home / "client.pem"), str(client_home / "client.key")]
+
+        def get_pin():
+            result = subprocess.run(command + credentials, check=True, capture_output=True, text=True, timeout=4)
+            return result.stdout.strip()
+
+        stream = stack.enter_context(tcp_client(mixed, LOOPBACK, target_port))
+        datagram = socks["start_client"](stack)
+        dst = target(LOOPBACK, udp_port)
+        tcp_echo(stream, b"before rotation")
+        upstream = exchange(datagram, mixed, dst, b"before rotation")
+        assert get_pin() == original_pin
+
+        replace(home / "server.pem", rotated[0].read_bytes())
+        for _ in range(8):
+            assert get_pin() == original_pin, "partial certificate/key replacement lost the working identity"
+            time.sleep(0.025)
+        replace(home / "server.key", rotated[1].read_bytes())
+        providers["wait_until"](get_pin, lambda pin: pin == rotated_pin, "QUIC identity did not rotate")
+        assert subprocess.run(command, capture_output=True, timeout=4).returncode != 0, "mTLS accepted a missing client certificate"
+        tcp_echo(stream, b"after rotation")
+        assert exchange(datagram, mixed, dst, b"after rotation") == upstream
+
+        replace(home / "server.key", b"invalid key")
+        for _ in range(8):
+            assert get_pin() == rotated_pin
+            time.sleep(0.025)
+        (home / "server.pem").write_bytes(cert.read_bytes())
+        (home / "server.key").write_bytes(key.read_bytes())
+        providers["wait_until"](get_pin, lambda pin: pin == original_pin, "QUIC identity did not recover")
+        tcp_echo(stream, b"after recovery")
+        assert exchange(datagram, mixed, dst, b"after recovery") == upstream
+    assert not fallback.exists() or not fallback.read_bytes(), fallback
+    print(f"{Path(binary).name}: {mode} certificate rotation, invalid pair and live sessions passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
@@ -293,8 +365,12 @@ def main():
     mode.add_argument("--port-hopping", action="store_true")
     mode.add_argument("--subscription", action="store_true")
     mode.add_argument("--inbound", action="store_true")
+    mode.add_argument("--cert-rotation", action="store_true")
+    parser.add_argument("--peer", help="pinned Go QUIC probe executable for --cert-rotation")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
+    if args.cert_rotation and not args.peer:
+        parser.error("--cert-rotation requires --peer")
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
         cert = certificate(directory)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
@@ -307,6 +383,10 @@ def main():
             cases = ("fixed-bandwidth", "v6-salamander", "dialer-proxy", "mtls", "mtls-missing",
                      "wrong-password", "wrong-pin", "reload-users")
         for binary in [args.original, *args.binaries]:
+            if args.cert_rotation:
+                for framing in ("plain", "salamander"):
+                    exercise_rotation(binary, args.original, args.peer, directory, tcp, udp, cert, framing)
+                continue
             if args.subscription:
                 for over_http in (False, True):
                     exercise_subscription(binary, args.original, directory, tcp, udp, cert, over_http)

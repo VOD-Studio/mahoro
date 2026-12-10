@@ -24,7 +24,8 @@ pub(super) fn spawn(
         .hysteria2
         .as_ref()
         .expect("Hysteria 2 listener options");
-    let tls = tls::load_quic(home, &config.tls, &options.alpn).map_err(io::Error::other)?;
+    let (tls, reload) =
+        tls::load_quic(home, &config.tls, &options.alpn).map_err(io::Error::other)?;
     let local = socket.local_addr()?;
     let varint = |value| VarInt::try_from(value).map_err(io::Error::other);
     let mut transport = TransportConfig::default();
@@ -63,7 +64,10 @@ pub(super) fn spawn(
         config.users.as_deref().unwrap_or_default(),
     )?;
     let (stop, closing) = oneshot::channel();
-    let task = tokio::spawn(serve(server, local, config, live, closing));
+    let task = tokio::spawn(async move {
+        let _reload = reload;
+        serve(server, local, config, live, closing).await;
+    });
     Ok((task, stop))
 }
 

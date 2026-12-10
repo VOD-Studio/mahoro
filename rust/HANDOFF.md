@@ -222,7 +222,9 @@
 
 - 服务端支持客户端分配的 UDP 会话 ID，复用客户端同一套数据报编码与分片重组。固定版 Go 客户端在 IPv4 普通 UDP 和 IPv6 Salamander 各通过一组，验证同一 QUIC 连接上的并发 TCP 与 UDP、指向相同 IPv6 目标的两条独立关联、4 KiB 报文与空数据报、UDP 禁用通告，以及空闲到期后复用原 ID。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
 
-- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。入站文件和 HTTP masquerade、ECH、Gecko、Realm 及证书文件的自动轮换仍待接入。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
+- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。入站文件和 HTTP masquerade、ECH、Gecko及 Realm 仍待接入。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
+
+- Hysteria 2 命名入站自动轮换证书和私钥文件。新的 QUIC 握手读取最近一次校验通过的配对，遇到文件暂时不匹配或私钥损坏时保留原身份。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 IPv4 普通 UDP 及 IPv6 Salamander **2/2** 组。覆盖原子替换、恢复原证书、新握手继续要求客户端证书，以及原有 TCP 流和 UDP 关联继续转发。Front Door 回退日志为空。[证书轮换实机对照](app-cases/hysteria2-outbound-parity.py)
 
 ## ShadowQUIC
 

@@ -1,6 +1,6 @@
 //! TLS 1.3 configuration for standard QUIC connections using the JLS-capable provider.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub use rustls_jls::ServerConfig as QuicTlsServerConfig;
 use rustls_jls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -8,6 +8,8 @@ use rustls_jls::client::{EchConfig, EchMode};
 use rustls_jls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls_jls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use rustls_jls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls_jls::server::{ClientHello, ResolvesServerCert};
+use rustls_jls::sign::CertifiedKey;
 use rustls_jls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme,
 };
@@ -27,8 +29,11 @@ pub fn server_config(
     mode: ClientAuthMode,
     client_ca: &[u8],
     provider: Arc<CryptoProvider>,
-) -> Result<QuicTlsServerConfig, CaError> {
-    let (certs, key) = parse_pem_keypair(cert, key)?;
+) -> Result<(QuicTlsServerConfig, Arc<QuicServerIdentity>), CaError> {
+    let identity = Arc::new(QuicServerIdentity {
+        current: RwLock::new(QuicServerIdentity::load(cert, key, &provider)?),
+        provider: provider.clone(),
+    });
     let builder = QuicTlsServerConfig::builder_with_details(provider.clone(), Arc::new(NtpTime))
         .with_protocol_versions(&[&rustls_jls::version::TLS13])
         .map_err(|error| CaError::Tls(error.to_string()))?;
@@ -47,13 +52,49 @@ pub fn server_config(
             hints,
         }))
     }
-    .with_single_cert(certs, key)
-    .map_err(|error| CaError::Tls(error.to_string()))?;
+    .with_cert_resolver(identity.clone());
     tls.alpn_protocols = alpn
         .iter()
         .map(|protocol| protocol.as_bytes().to_vec())
         .collect();
-    Ok(tls)
+    Ok((tls, identity))
+}
+
+/// A server identity shared by QUIC handshakes, including across config clones.
+#[derive(Debug)]
+pub struct QuicServerIdentity {
+    current: RwLock<Arc<CertifiedKey>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl QuicServerIdentity {
+    fn load(
+        cert: &[u8],
+        key: &[u8],
+        provider: &CryptoProvider,
+    ) -> Result<Arc<CertifiedKey>, CaError> {
+        let (certs, key) = parse_pem_keypair(cert, key)?;
+        CertifiedKey::from_der(certs, key, provider)
+            .map(Arc::new)
+            .map_err(|error| CaError::Tls(error.to_string()))
+    }
+
+    pub fn reload(&self, cert: &[u8], key: &[u8]) -> Result<(), CaError> {
+        let next = Self::load(cert, key, &self.provider)?;
+        *self.current.write().expect("QUIC server identity lock") = next;
+        Ok(())
+    }
+}
+
+impl ResolvesServerCert for QuicServerIdentity {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(
+            self.current
+                .read()
+                .expect("QUIC server identity lock")
+                .clone(),
+        )
+    }
 }
 
 #[derive(Debug)]
