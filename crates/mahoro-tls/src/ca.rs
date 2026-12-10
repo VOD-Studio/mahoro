@@ -256,7 +256,7 @@ impl ClientAuthMode {
         matches!(self, Self::RequireAny | Self::RequireAndVerify)
     }
 
-    fn verifier(
+    pub(crate) fn verifier(
         self,
         pem: &[u8],
         provider: Arc<CryptoProvider>,

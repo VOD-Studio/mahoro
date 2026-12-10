@@ -150,8 +150,9 @@ impl Server {
         })
     }
 
-    pub fn close(&self) {
+    pub async fn close(&self) {
         self.endpoint.close(0u32.into(), b"");
+        self.endpoint.wait_idle().await;
     }
 }
 

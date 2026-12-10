@@ -5,6 +5,7 @@
 pub mod anytls;
 mod brutal;
 pub mod http;
+pub mod hysteria2;
 pub mod jls;
 pub mod mixed;
 pub mod restls;

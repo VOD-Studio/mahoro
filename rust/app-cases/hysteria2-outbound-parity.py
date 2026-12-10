@@ -76,7 +76,7 @@ def tcp_echo(client, payload):
     assert read(client, len(payload)) == payload
 
 
-def exercise(binary, original, case, directory, target_port, udp_port, certificate_paths):
+def exercise(binary, original, case, directory, target_port, udp_port, certificate_paths, *, server_binary=None):
     ctl, mixed, server_ctl, server_mixed, server_port, hop_ctl, hop_mixed = free_ports(7)
     cert, key = certificate_paths
     pem = cert.read_text()
@@ -89,7 +89,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         "type": "hysteria2", "name": "HY", "server": peer_ip, "port": str(server_port),
         "password": PASSWORD, "sni": "localhost", "udp": False,
     }
-    fixtures = {}
+    fixtures, server_fixtures = {}, {}
 
     if case in ("v6-salamander", "dialer-proxy", "hop-v6", "hop-socks"):
         framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"}
@@ -130,6 +130,13 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
             "certificate": "client.pem", "private-key": "client.key",
         })
         fixtures = {"client.pem": client_cert.encode(), "client.key": client_key.encode()}
+    if case in ("mtls", "mtls-missing"):
+        client_cert, client_key = make_client_certificate(directory)
+        listener.update({"certificate": "server.pem", "private-key": "server.key", "client-auth-cert": client_cert})
+        server_fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
+        if case == "mtls":
+            proxy.update({"certificate": "client.pem", "private-key": "client.key"})
+            fixtures = {"client.pem": client_cert.encode(), "client.key": client_key.encode()}
 
     config = {
         "mixed-port": mixed, "mode": "rule", "ipv6": True, "log-level": "debug",
@@ -138,7 +145,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     server = {
         "mixed-port": server_mixed, "mode": "rule", "ipv6": True, "log-level": "debug",
         "hosts": {"echo.hysteria.test": LOOPBACK},
-        "listeners": [listener], "rules": ["MATCH,DIRECT"],
+        "listeners": [listener], "rules": ["IN-USER,fixture,DIRECT", "MATCH,REJECT"],
     }
     fallback = Path(directory, f"fallback-{ctl}.log")
     env = {
@@ -146,7 +153,8 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         "SSL_CERT_FILE": str(cert),
     }
     with ExitStack() as stack:
-        stack.enter_context(daemon(original, json.dumps(server), server_ctl, server_mixed, env=env))
+        stack.enter_context(daemon(server_binary or original, json.dumps(server), server_ctl, server_mixed,
+                                   fixtures=server_fixtures, env=env))
         if case.startswith("hop-"):
             ports, paths = stack.enter_context(hop_relay(peer_ip, server_port, 8, keep_source=True))
             delimiter = "/" if case == "hop-v6" else ","
@@ -164,7 +172,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         assert (status, info["type"], info["udp"]) == (200, "Hysteria2", True), info
         if "dialer-proxy" in proxy:
             assert info["dialer-proxy"] == "SOCKS", info
-        if case in ("wrong-password", "wrong-pin"):
+        if case in ("wrong-password", "wrong-pin", "mtls-missing"):
             stack.enter_context(tcp_client(mixed, LOOPBACK, target_port, accepted=False))
         else:
             first = stack.enter_context(tcp_client(mixed, "echo.hysteria.test", target_port))
@@ -178,6 +186,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
             onward = [row["metadata"] for row in rows if row["metadata"]["destinationPort"] == str(target_port)]
             assert len(onward) == 2, onward
             assert {row["inboundName"] for row in onward} == {"HY-SERVER"}, onward
+            assert {row["inboundUser"] for row in onward} == {"fixture"}, onward
             assert len({row["sourcePort"] for row in onward}) == 1, onward
             clients = [socks["start_client"](stack) for _ in range(2)]
             dst = target(LOOPBACK, udp_port)
@@ -195,8 +204,20 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
                 assert paths()[0] == 1 and paths()[1] >= 2, paths()
                 tcp_echo(second, b"same TCP stream after hop")
                 assert sources[1] == exchange(clients[1], mixed, dst, b"same UDP association after hop")
+            if case == "reload-users":
+                listener["users"]["fixture"] = "replacement"
+                assert request(server_ctl, "PUT", "/configs?force=true", {"payload": json.dumps(server)})[0] == 204
+                stale_ctl, stale_mixed = free_ports(2)
+                stale = {**config, "mixed-port": stale_mixed}
+                stack.enter_context(daemon(binary, json.dumps(stale), stale_ctl, stale_mixed, env=env))
+                with tcp_client(stale_mixed, LOOPBACK, target_port, accepted=False):
+                    pass
+                proxy["password"] = "replacement"
+                assert request(ctl, "PUT", "/configs?force=true", {"payload": json.dumps(config)})[0] == 204
+                with tcp_client(mixed, LOOPBACK, target_port) as replacement:
+                    tcp_echo(replacement, b"using new listener credentials")
     assert not fallback.exists() or not fallback.read_bytes(), fallback
-    print(f"{Path(binary).name}: {case} passed", flush=True)
+    print(f"{Path(binary).name} -> {Path(server_binary or original).name}: {case} passed", flush=True)
 
 
 def exercise_subscription(binary, original, directory, target_port, udp_port, certificates, over_http):
@@ -271,6 +292,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--port-hopping", action="store_true")
     mode.add_argument("--subscription", action="store_true")
+    mode.add_argument("--inbound", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
@@ -281,13 +303,19 @@ def main():
             "fixed-bandwidth", "v6-salamander", "dialer-proxy", "empty-alpn", "ech-mtls",
             "wrong-password", "wrong-pin",
         )
+        if args.inbound:
+            cases = ("fixed-bandwidth", "v6-salamander", "dialer-proxy", "mtls", "mtls-missing",
+                     "wrong-password", "wrong-pin", "reload-users")
         for binary in [args.original, *args.binaries]:
             if args.subscription:
                 for over_http in (False, True):
                     exercise_subscription(binary, args.original, directory, tcp, udp, cert, over_http)
                 continue
             for case in cases:
-                exercise(binary, args.original, case, directory, tcp, udp, cert)
+                if args.inbound:
+                    exercise(args.original, args.original, case, directory, tcp, udp, cert, server_binary=binary)
+                else:
+                    exercise(binary, args.original, case, directory, tcp, udp, cert)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ use mahoro_transport::{mekya, mkcp};
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
 };
-use super::{ConfigError, NamedShadowQuic, RawTls};
+use super::{ConfigError, NamedHysteria2, NamedShadowQuic, RawTls, named_hysteria2};
 
 /// Proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +41,7 @@ pub struct NamedProxyConfig {
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
     pub shadowquic: Option<NamedShadowQuic>,
+    pub hysteria2: Option<NamedHysteria2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +336,7 @@ pub enum NamedProxyProtocol {
         extra_transport: bool,
     },
     ShadowQuic,
+    Hysteria2,
 }
 
 impl NamedProxyConfig {
@@ -351,6 +353,7 @@ impl NamedProxyConfig {
         let is_shadowsocks = kind == "shadowsocks";
         let is_snell = kind == "snell";
         let is_shadowquic = kind == "shadowquic";
+        let is_hysteria2 = kind == "hysteria2";
         if !trojan
             && !is_anytls
             && !is_vless
@@ -372,6 +375,8 @@ impl NamedProxyConfig {
         };
         let users = if is_anytls {
             decode_anytls_users(fields.get("users"), &mut errors)
+        } else if is_hysteria2 {
+            collect_error(&mut errors, named_hysteria2::users(fields.get("users")))
         } else if is_shadowsocks || is_snell || is_vless || is_vmess {
             None
         } else {
@@ -392,6 +397,7 @@ impl NamedProxyConfig {
         let mut shadowsocks = None;
         let mut snell = None;
         let mut shadowquic = None;
+        let mut hysteria2 = None;
         let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
             let udp = collect_error(&mut errors, decode_udp(&fields));
@@ -404,6 +410,10 @@ impl NamedProxyConfig {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             shadowquic = collect_error(&mut errors, NamedShadowQuic::decode(&fields).map(Some));
             NamedProxyProtocol::ShadowQuic
+        } else if is_hysteria2 {
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            hysteria2 = collect_error(&mut errors, NamedHysteria2::decode(&fields).map(Some));
+            NamedProxyProtocol::Hysteria2
         } else if trojan {
             trojan_ss = collect_error(
                 &mut errors,
@@ -589,6 +599,8 @@ impl NamedProxyConfig {
             &["name", "users"]
         } else if is_shadowquic {
             &["jls-upstream", "name"]
+        } else if is_hysteria2 {
+            &["certificate", "name", "private-key"]
         } else if is_shadowsocks {
             &["cipher", "name"]
         } else if is_snell {
@@ -634,6 +646,7 @@ impl NamedProxyConfig {
             shadowsocks,
             snell,
             shadowquic,
+            hysteria2,
         })
     }
 }

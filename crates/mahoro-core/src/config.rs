@@ -25,6 +25,7 @@ mod global_listener;
 mod global_shadowsocks;
 mod global_vmess;
 mod listen_address;
+mod named_hysteria2;
 mod named_proxy;
 mod named_shadowquic;
 mod named_tunnel;
@@ -32,6 +33,7 @@ mod named_tunnel;
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
+pub use named_hysteria2::NamedHysteria2;
 pub use named_proxy::{
     JlsListener, NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, NamedSnell,
     NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2,
@@ -803,6 +805,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "shadowsocks"
                         | "snell"
                         | "shadowquic"
+                        | "hysteria2"
                         | "vless"
                         | "vmess"
                 ) =>

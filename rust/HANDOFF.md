@@ -212,15 +212,17 @@
 
 - Hysteria 2 UDP 业务使用客户端分配的会话 ID，通过同一条 QUIC 连接收发。固定版 `sing-quic` 服务实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，覆盖两条并发关联、空数据报、4 KiB 分片与重组、域名和 IPv6 目标、服务端停用 UDP、超限拒绝及连接关闭。单元测试核对两组交错 ID、乱序和重复分片。Rust 每条关联最多缓存 64 组未完成的分片，十秒未活动的分片状态失效。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
 
-- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。Gecko、Realm 和命名入站仍待迁移。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
+- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。Gecko 和 Realm 仍待迁移。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - Hysteria 2 出站支持 `ports` 列表和区间，可省略 `port`。`hop-interval` 默认 30 秒，最小 5 秒，支持以区间随机取样。鉴权完成后切换远端端口，继续使用同一个本地 UDP 套接字或 SOCKS5 UDP 关联。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **3/3** 组，覆盖 IPv4、IPv6 Salamander 和经 SOCKS5 转发。实机观察到至少两个目标端口和同一个源端口，切换后的原有 TCP 流及两条 UDP 关联均继续转发。Front Door 回退日志为空。[端口跳跃实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - 文件和 HTTP provider 可导入 `hy2://` 和 `hysteria2://`，支持明文和 Base64、默认端口、IPv6、端口列表、带宽、ALPN、Salamander 和 Go 用户信息转义。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **2/2** 组，验证两个同名节点的重命名、选择、真实 TCP/UDP 转发及订阅更新失败后保留节点。Realm 专用链接的配置字段已可解析，Realm 连接仍待接入。[URI 订阅实机对照](app-cases/hysteria2-outbound-parity.py)
 
-- 原生服务端在同一 QUIC 连接上接收 HTTP/3 请求及鉴权后的 TCP 流。固定版 `sing-quic` 客户端实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，验证中文口令、默认 HTTP 404、错误口令、域名与 IPv6 目标、两条并发 TCP 流、单个目标拒绝及每流 128 KiB 回显。命名入站待接入。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
+- 原生服务端在同一 QUIC 连接上接收 HTTP/3 请求及鉴权后的 TCP 流。固定版 `sing-quic` 客户端实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，验证中文口令、默认 HTTP 404、错误口令、域名与 IPv6 目标、两条并发 TCP 流、单个目标拒绝及每流 128 KiB 回显。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
 
 - 服务端支持客户端分配的 UDP 会话 ID，复用客户端同一套数据报编码与分片重组。固定版 Go 客户端在 IPv4 普通 UDP 和 IPv6 Salamander 各通过一组，验证同一 QUIC 连接上的并发 TCP 与 UDP、指向相同 IPv6 目标的两条独立关联、4 KiB 报文与空数据报、UDP 禁用通告，以及空闲到期后复用原 ID。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
+
+- `listeners:` 支持 `type: hysteria2`，接入命名 TCP 和 UDP 路由、`IN-USER`、内联或文件证书、客户端证书验证、端口绑定及用户重载。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **8/8** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 上游、自定义 ALPN、mTLS、缺证或错误凭据拒绝，以及重载后拒绝旧口令并接受新口令。Rust 双端另通过定速、IPv6 Salamander、mTLS 和用户重载四组。Front Door 回退日志为空。入站文件和 HTTP masquerade、ECH、Gecko、Realm 及证书文件的自动轮换仍待接入。[命名入站实机对照](app-cases/hysteria2-outbound-parity.py)
 
 ## ShadowQUIC
 

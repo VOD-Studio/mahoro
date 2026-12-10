@@ -2,18 +2,122 @@
 
 use std::sync::Arc;
 
+pub use rustls_jls::ServerConfig as QuicTlsServerConfig;
 use rustls_jls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls_jls::client::{EchConfig, EchMode};
 use rustls_jls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls_jls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
-use rustls_jls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use rustls_jls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls_jls::{
+    ClientConfig, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme,
+};
 
-use crate::ca::{CaError, default_crypto_provider, parse_pem_keypair};
+use crate::ca::{CaError, ClientAuthMode, default_crypto_provider, parse_pem_keypair};
 use crate::client::{
     EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier_with_roots,
 };
 use crate::jls::client_trust_roots;
 use crate::time::NtpTime;
+
+/// Build a TLS 1.3 server identity and client-certificate policy for QUIC.
+pub fn server_config(
+    cert: &[u8],
+    key: &[u8],
+    alpn: &[String],
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> Result<QuicTlsServerConfig, CaError> {
+    let (certs, key) = parse_pem_keypair(cert, key)?;
+    let builder = QuicTlsServerConfig::builder_with_details(provider.clone(), Arc::new(NtpTime))
+        .with_protocol_versions(&[&rustls_jls::version::TLS13])
+        .map_err(|error| CaError::Tls(error.to_string()))?;
+    let mut tls = if mode == ClientAuthMode::None {
+        builder.with_no_client_auth()
+    } else {
+        let certificates = mode.verifier(client_ca, default_crypto_provider())?;
+        let hints = certificates
+            .root_hint_subjects()
+            .iter()
+            .map(|name| DistinguishedName::from(name.as_ref().to_vec()))
+            .collect();
+        builder.with_client_cert_verifier(Arc::new(QuicClientVerifier {
+            certificates,
+            provider,
+            hints,
+        }))
+    }
+    .with_single_cert(certs, key)
+    .map_err(|error| CaError::Tls(error.to_string()))?;
+    tls.alpn_protocols = alpn
+        .iter()
+        .map(|protocol| protocol.as_bytes().to_vec())
+        .collect();
+    Ok(tls)
+}
+
+#[derive(Debug)]
+struct QuicClientVerifier {
+    certificates: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    provider: Arc<CryptoProvider>,
+    hints: Vec<DistinguishedName>,
+}
+
+impl ClientCertVerifier for QuicClientVerifier {
+    fn client_auth_mandatory(&self) -> bool {
+        self.certificates.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.hints
+    }
+
+    fn verify_client_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        self.certificates
+            .verify_client_cert(cert, chain, now)
+            .map(|_| ClientCertVerified::assertion())
+            .map_err(|error| Error::General(error.to_string()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
 
 /// Builds QUIC TLS with the same certificate policies as the stream client.
 pub fn client_config(

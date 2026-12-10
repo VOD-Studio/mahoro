@@ -11,9 +11,42 @@ use mahoro_core::config::{JlsListener, RawTls, RestlsListener, TlsMirrorListener
 use mahoro_inbound::jls::JlsService;
 use mahoro_inbound::restls::RestlsService;
 use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
+use mahoro_tls::quic::{self, QuicTlsServerConfig};
 
 use crate::executor::read_reload_path;
 use crate::tls_files::{CertificateReload, watched_path};
+
+pub(super) fn load_quic(
+    home: &Path,
+    options: &RawTls,
+    alpn: &[String],
+) -> Result<QuicTlsServerConfig, String> {
+    if !options.ech_key.is_empty() {
+        return Err("Hysteria 2 ECH server configuration is not supported".to_owned());
+    }
+    let mode = ClientAuthMode::from_config(
+        &options.client_auth_type,
+        !options.client_auth_cert.is_empty(),
+    );
+    let certificate = Pem::from_config(home, &options.certificate)?;
+    let private_key = Pem::from_config(home, &options.private_key)?;
+    let client_ca = if mode.verifies_chain() && !options.client_auth_cert.is_empty() {
+        Pem::from_config(home, &options.client_auth_cert)?
+            .read(home)?
+            .into_owned()
+    } else {
+        Vec::new()
+    };
+    quic::server_config(
+        &certificate.read(home)?,
+        &private_key.read(home)?,
+        alpn,
+        mode,
+        &client_ca,
+        quinn_jls::crypto::rustls::mihomo_quic_provider(),
+    )
+    .map_err(|error| error.to_string())
+}
 
 #[derive(Clone)]
 pub(super) enum Acceptor {
