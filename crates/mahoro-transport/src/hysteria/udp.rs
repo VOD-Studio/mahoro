@@ -12,6 +12,7 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
 use crate::hysteria2::gecko::{Gecko, GeckoPacketSize, MAX_FRAGMENTS};
+use crate::hysteria2::realm::{RealmPackets, RealmSocket};
 use crate::hysteria2::salamander::{SALT_LEN as SALAMANDER_SALT_LEN, Salamander};
 
 use super::obfs::{Dummy, XPLUS_SALT_LEN, XPlus};
@@ -22,6 +23,7 @@ const MAX_WIRE_PACKET: usize = u16::MAX as usize;
 /// Quinn socket for Hysteria's framed UDP transports.
 pub struct ObfuscatedSocket {
     inner: Arc<Socket>,
+    realm: Option<Arc<RealmPackets>>,
     packet: Vec<u8>,
 }
 
@@ -36,14 +38,32 @@ impl ObfuscatedSocket {
 
     pub fn new(socket: UdpSocket, codec: PacketCodec) -> Self {
         Self {
-            inner: Arc::new(Socket { udp: socket, codec }),
+            inner: Arc::new(Socket {
+                udp: Arc::new(socket),
+                codec,
+            }),
+            realm: None,
+            packet: vec![0; MAX_WIRE_PACKET],
+        }
+    }
+
+    pub(crate) fn with_realm(socket: &RealmSocket, codec: Option<PacketCodec>) -> Self {
+        Self {
+            inner: Arc::new(Socket {
+                udp: Arc::clone(&socket.udp),
+                codec: codec.unwrap_or(PacketCodec {
+                    payload: PayloadCodec::Plain,
+                    wechat: None,
+                }),
+            }),
+            realm: Some(Arc::clone(&socket.packets)),
             packet: vec![0; MAX_WIRE_PACKET],
         }
     }
 }
 
 struct Socket {
-    udp: UdpSocket,
+    udp: Arc<UdpSocket>,
     codec: PacketCodec,
 }
 
@@ -223,6 +243,13 @@ impl AsyncUdpSocket for ObfuscatedSocket {
         for _ in 0..32 {
             let mut buffer = ReadBuf::new(&mut self.packet);
             let addr = ready!(self.inner.udp.poll_recv_from(cx, &mut buffer))?;
+            if self
+                .realm
+                .as_ref()
+                .is_some_and(|realm| realm.receive(buffer.filled(), addr))
+            {
+                continue;
+            }
             if let Some(len) = self.inner.codec.decode(buffer.filled_mut(), addr, output) {
                 meta.addr = addr;
                 meta.len = len;

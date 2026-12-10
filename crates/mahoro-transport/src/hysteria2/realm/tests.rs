@@ -184,7 +184,59 @@ async fn realm_stun_retries_transactions_and_matches_go_mapped_addresses() {
     }
 }
 
-async fn reply_to_stun(socket: UdpSocket, mapped: SocketAddr, retry: bool) {
+pub(in crate::hysteria2) async fn exercise_listener(socket: &RealmSocket, destination: SocketAddr) {
+    let bind = SocketAddr::new(destination.ip(), 0);
+    let stun = UdpSocket::bind(bind).await.unwrap();
+    let targets = [stun.local_addr().unwrap()];
+    let punch_peer = |metadata: PunchMetadata| async move {
+        let (mut go, mut output, remote) = tokio::task::spawn_blocking(move || {
+            let mut go = peer()
+                .args([
+                    "punch",
+                    &bind.to_string(),
+                    &destination.to_string(),
+                    &hex::encode(metadata.nonce),
+                    &hex::encode(metadata.key),
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(go.stdout.take().unwrap());
+            let mut address = String::new();
+            output.read_line(&mut address).unwrap();
+            (go, output, address.trim().parse::<SocketAddr>().unwrap())
+        })
+        .await
+        .unwrap();
+        let result = socket.respond(&[remote], metadata).await.unwrap();
+        assert_eq!(result.peer, remote);
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut reply = String::new();
+            output.read_to_string(&mut reply).unwrap();
+            assert!(go.wait().unwrap().success());
+            reply
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reply.split_whitespace().next().unwrap(),
+            destination.to_string()
+        );
+    };
+    let (addresses, source, (), ()) = tokio::join!(
+        socket.discover(&targets),
+        reply_to_stun(stun, destination, true),
+        punch_peer(METADATA),
+        punch_peer(PunchMetadata {
+            nonce: [0x49; 16],
+            key: [0x63; 32]
+        }),
+    );
+    assert_eq!(addresses.unwrap(), [destination]);
+    assert_eq!(source, destination);
+}
+
+async fn reply_to_stun(socket: UdpSocket, mapped: SocketAddr, retry: bool) -> SocketAddr {
     let mut buffer = [0; 1500];
     let (len, addr) = socket.recv_from(&mut buffer).await.unwrap();
     let request: [u8; 20] = buffer[..len].try_into().unwrap();
@@ -201,6 +253,7 @@ async fn reply_to_stun(socket: UdpSocket, mapped: SocketAddr, retry: bool) {
         assert_eq!(buffer[..len], request);
     }
     socket.send_to(&response, addr).await.unwrap();
+    addr
 }
 
 fn mapped_reply(mut header: [u8; 20], mapped: SocketAddr) -> Vec<u8> {

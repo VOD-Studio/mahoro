@@ -15,19 +15,21 @@ use quinn_jls::congestion::{BbrProfile, BrutalConfig, ControllerSwitch, MetaBbrV
 use quinn_jls::crypto::rustls::QuicServerConfig;
 use quinn_jls::rustls::ServerConfig as TlsConfig;
 use quinn_jls::{
-    Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig,
+    AsyncUdpSocket, Connection, Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime,
+    TransportConfig,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::hysteria::udp::ObfuscatedSocket;
+use crate::hysteria::udp::{ObfuscatedSocket, PacketCodec};
 use crate::socks5::SocksAddr;
 
 use super::Obfuscation;
 use super::client::padding;
 use super::datagrams::{ServerAssociation, receive_server};
 use super::http3::{Bidi, Http3Connection, Receive, Transmit};
+use super::realm::RealmSocket;
 use super::tcp::{self, ServerStream};
 
 pub struct ServerOptions {
@@ -102,6 +104,34 @@ impl Server {
         options: ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<Self> {
+        let socket = match packet_codec(&options)? {
+            Some(codec) => Box::new(ObfuscatedSocket::new(socket, codec)),
+            None => TokioRuntime.wrap_udp_socket(socket.into_std()?)?,
+        };
+        Self::with_socket(socket, tls, options, users)
+    }
+
+    pub fn bind_realm(
+        socket: UdpSocket,
+        tls: TlsConfig,
+        options: ServerOptions,
+        users: &[(String, String)],
+    ) -> io::Result<(Self, RealmSocket)> {
+        let realm = RealmSocket::new(socket)?;
+        let socket = Box::new(ObfuscatedSocket::with_realm(
+            &realm,
+            packet_codec(&options)?,
+        ));
+        let server = Self::with_socket(socket, tls, options, users)?;
+        Ok((server, realm))
+    }
+
+    fn with_socket(
+        socket: Box<dyn AsyncUdpSocket>,
+        tls: TlsConfig,
+        options: ServerOptions,
+        users: &[(String, String)],
+    ) -> io::Result<Self> {
         let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = options.transport;
@@ -111,25 +141,12 @@ impl Server {
         config.transport_config(Arc::new(transport));
         let config = Arc::new(config);
 
-        let runtime = Arc::new(TokioRuntime);
-        let endpoint = if let Some(obfuscation) = options.obfuscation {
-            let codec = obfuscation
-                .codec()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            Endpoint::new_with_abstract_socket(
-                EndpointConfig::default(),
-                Some((*config).clone()),
-                Box::new(ObfuscatedSocket::new(socket, codec)),
-                runtime,
-            )?
-        } else {
-            Endpoint::new(
-                EndpointConfig::default(),
-                Some((*config).clone()),
-                socket.into_std()?,
-                runtime,
-            )?
-        };
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some((*config).clone()),
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
         Ok(Self {
             endpoint,
             options: Arc::new(Policy {
@@ -166,6 +183,15 @@ impl Server {
         self.endpoint.close(0u32.into(), b"");
         self.endpoint.wait_idle().await;
     }
+}
+
+fn packet_codec(options: &ServerOptions) -> io::Result<Option<PacketCodec>> {
+    options
+        .obfuscation
+        .as_ref()
+        .map(Obfuscation::codec)
+        .transpose()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 impl Incoming {
@@ -429,16 +455,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
     async fn pinned_hysteria2_client_authenticates_and_routes_tcp() {
-        pinned_client(false).await;
+        pinned_client(false, false).await;
     }
 
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
     async fn pinned_hysteria2_client_multiplexes_udp_and_reuses_an_idle_id() {
-        pinned_client(true).await;
+        pinned_client(true, false).await;
     }
 
-    async fn pinned_client(udp: bool) {
+    #[tokio::test]
+    #[ignore = "requires MAHORO_HYSTERIA_UDP_PEER and MAHORO_HYSTERIA_REALM_PEER"]
+    async fn pinned_hysteria2_and_realm_peers_share_the_listener() {
+        pinned_client(true, true).await;
+    }
+
+    async fn pinned_client(udp: bool, with_realm: bool) {
         let executable = std::env::var_os("MAHORO_HYSTERIA_UDP_PEER").unwrap();
         let material = Command::new(&executable)
             .arg("hysteria2-certificate")
@@ -447,7 +479,11 @@ mod tests {
         assert!(material.status.success(), "{:?}", material.stderr);
         let material = String::from_utf8(material.stdout).unwrap();
         let (certificate, key) = material.trim().split_once('\n').unwrap();
-        for (address, mode) in [("127.0.0.1:0", "plain"), ("[::1]:0", "salamander")] {
+        let mut cases = vec![("127.0.0.1:0", "plain"), ("[::1]:0", "salamander")];
+        if with_realm {
+            cases.push(("[::]:0", "plain"));
+        }
+        for (address, mode) in cases {
             let mut tls = TlsConfig::builder_with_provider(mihomo_quic_provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
@@ -458,28 +494,33 @@ mod tests {
                 )
                 .unwrap();
             tls.alpn_protocols = vec![b"h3".to_vec()];
-            let listener = Server::bind(
-                UdpSocket::bind(address).await.unwrap(),
-                tls,
-                ServerOptions {
-                    transport: TransportConfig::default(),
-                    obfuscation: (mode == "salamander")
-                        .then(|| Obfuscation::Salamander(b"\0fixture\xff".to_vec())),
-                    send_bps: 20_000_000,
-                    receive_bps: 30_000_000,
-                    ignore_client_bandwidth: false,
-                    congestion_window: 0,
-                    bbr_profile: BbrProfile::Standard,
-                    udp: udp.then_some(UdpOptions {
-                        mtu: 600,
-                        idle_timeout: Duration::from_millis(350),
-                    }),
-                    masquerade: None,
-                },
-                &[("fixture-user".to_owned(), "fixture-密码".to_owned())],
-            )
-            .unwrap();
-            let destination = listener.local_addr().unwrap().to_string();
+            let socket = UdpSocket::bind(address).await.unwrap();
+            let options = ServerOptions {
+                transport: TransportConfig::default(),
+                obfuscation: (mode == "salamander")
+                    .then(|| Obfuscation::Salamander(b"\0fixture\xff".to_vec())),
+                send_bps: 20_000_000,
+                receive_bps: 30_000_000,
+                ignore_client_bandwidth: false,
+                congestion_window: 0,
+                bbr_profile: BbrProfile::Standard,
+                udp: udp.then_some(UdpOptions {
+                    mtu: 600,
+                    idle_timeout: Duration::from_millis(350),
+                }),
+                masquerade: None,
+            };
+            let users = &[("fixture-user".to_owned(), "fixture-密码".to_owned())];
+            let (listener, realm) = if with_realm {
+                let (listener, realm) = Server::bind_realm(socket, tls, options, users).unwrap();
+                (listener, Some(realm))
+            } else {
+                (Server::bind(socket, tls, options, users).unwrap(), None)
+            };
+            let mut destination = listener.local_addr().unwrap();
+            if destination.ip().is_unspecified() {
+                destination.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+            }
             let (requests, mut incoming) = mpsc::channel(8);
             let accept = tokio::spawn(async move {
                 let mut connections = JoinSet::new();
@@ -495,6 +536,7 @@ mod tests {
             let executable = executable.clone();
             let certificate = certificate.to_owned();
             let probe = tokio::task::spawn_blocking(move || {
+                let destination = destination.to_string();
                 Command::new(executable)
                     .args([
                         "hysteria2-client",
@@ -566,7 +608,13 @@ mod tests {
                             String::from_utf8_lossy(&output.stderr)
                         );
                     },
-                    serve
+                    serve,
+                    async {
+                        if let Some(realm) = realm {
+                            super::super::realm::tests::exercise_listener(&realm, destination)
+                                .await;
+                        }
+                    }
                 )
             })
             .await

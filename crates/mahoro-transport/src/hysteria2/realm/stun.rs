@@ -156,6 +156,10 @@ fn binding_request(id: TransactionId) -> [u8; HEADER] {
     request
 }
 
+pub(super) fn is_message(packet: &[u8]) -> bool {
+    packet.len() >= HEADER && packet[4..8] == MAGIC
+}
+
 struct Message<'a> {
     id: TransactionId,
     attributes: &'a [u8],

@@ -239,9 +239,11 @@
 - `listeners:` 支持 `type: hysteria2-realm`。同名监听器的多个端口共享注册、心跳、SSE、连接请求及应答。实测覆盖令牌与会话权限、全局与每个来源 IP 的注册上限、可信代理请求头、会话 60 秒过期及断开请求后重用 nonce。连接请求在 10 秒内收不到新地址时返回发出请求时服务端记录的地址。重载后已有 HTTP 连接保留原会话，新的连接使用新配置。
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 HTTP、IPv6 HTTPS、客户端证书和 ECH 对照，并沿用固定版 Realm 的 HTTP/1.1 协商行为。固定版 Mihomo 的 Hysteria 2 客户端与服务端通过这三个 rendezvous 实例和本地 STUN 完成协商，随后均通过 128 KiB TCP 和真实 UDP 回显。Front Door 回退日志为空。Rust Hysteria 2 入站的 `realm-opts` 接入仍待完成。[Realm 实机对照](app-cases/hysteria2-realm-parity.py)
 
-- Realm 端点的 STUN 发现与 UDP 打洞底层已迁移。**5/5** 项验证覆盖 IPv4 和 IPv6、STUN 事务 ID 校验和重传、重复映射去重、匹配 nonce 的 HELLO/ACK 双向互通，以及 IPv4 相邻映射端口的扩展边界。打洞前后沿用同一个 UDP 套接字，实际地址由收到的握手报文确定。入站登记、心跳、事件订阅和与 QUIC 共用 UDP 套接字的服务端收包分流仍待完成。[Go 对照探针](app-cases/fixtures/hysteria-realm-peer.go) · [固定版 STUN](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/stun.go) · [固定版打洞](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/punch_engine.go)
+- Realm 端点的 STUN 发现与 UDP 打洞底层已迁移。**5/5** 项验证覆盖 IPv4 和 IPv6、STUN 事务 ID 校验和重传、重复映射去重、匹配 nonce 的 HELLO/ACK 双向互通，以及 IPv4 相邻映射端口的扩展边界。打洞前后沿用同一个 UDP 套接字，实际地址由收到的握手报文确定。入站登记、心跳和事件订阅仍待接入守护进程。[Go 对照探针](app-cases/fixtures/hysteria-realm-peer.go) · [固定版 STUN](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/stun.go) · [固定版打洞](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/punch_engine.go)
 
 - Hysteria 2 出站支持 `realm-opts`。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版 Mihomo 入站各通过 **6/6** 组，覆盖 IPv4、IPv6 Salamander、双栈 STUN、SOCKS5 拨号代理、307 重定向和启用双向 TLS、证书固定及独立证书验证名的 HTTPS。每组均通过 128 KiB TCP 和真实 UDP 回显，并核对 QUIC 沿用 STUN 观测到的源端口。三种二进制的 `-t` 校验共 **12/12**，覆盖启用、禁用、缺少控制服务器 URL 和端口跳跃冲突。Front Door 回退日志为空。[Realm 出站实机对照](app-cases/hysteria2-realm-parity.py)
+
+- Hysteria 2 入站传输层已支持 Realm 与 QUIC 共用 UDP 套接字。固定版 Go 对端在 IPv4、IPv6 Salamander 和双栈监听各通过一组测试。每组在同一端口上并行运行 STUN 发现及重传、两个独立 nonce 的 UDP 打洞和 Hysteria 2 TCP/UDP 转发，核对实际报文源端口。Realm 报文先于 QUIC 混淆解码分流。[固定版 Go 对照测试](../crates/mahoro-transport/src/hysteria2/server.rs)
 
 ## ShadowQUIC
 

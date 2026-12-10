@@ -7,9 +7,12 @@ use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
 mod punch;
+mod socket;
 mod stun;
 
 pub use punch::{PunchMetadata, PunchResult, PunchType, punch};
+pub(crate) use socket::RealmPackets;
+pub use socket::RealmSocket;
 pub use stun::{discover, resolve_stun_servers};
 
 /// A UDP association that can reach the STUN server and then the discovered peer.
@@ -44,4 +47,4 @@ impl Datagram for UdpSocket {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
