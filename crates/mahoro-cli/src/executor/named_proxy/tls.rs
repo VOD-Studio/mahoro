@@ -28,8 +28,6 @@ pub(super) fn load_quic(
         &options.client_auth_type,
         !options.client_auth_cert.is_empty(),
     );
-    let certificate = Pem::from_config(home, &options.certificate)?;
-    let private_key = Pem::from_config(home, &options.private_key)?;
     let client_ca = if mode.verifies_chain() && !options.client_auth_cert.is_empty() {
         Pem::from_config(home, &options.client_auth_cert)?
             .read(home)?
@@ -37,13 +35,21 @@ pub(super) fn load_quic(
     } else {
         Vec::new()
     };
+    let provider = quinn_jls::crypto::rustls::mihomo_quic_provider();
+    if options.certificate.is_empty() && options.private_key.is_empty() {
+        return quic::ephemeral_server_config(alpn, mode, &client_ca, provider)
+            .map(|config| (config, None))
+            .map_err(|error| error.to_string());
+    }
+    let certificate = Pem::from_config(home, &options.certificate)?;
+    let private_key = Pem::from_config(home, &options.private_key)?;
     let (config, identity) = quic::server_config(
         &certificate.read(home)?,
         &private_key.read(home)?,
         alpn,
         mode,
         &client_ca,
-        quinn_jls::crypto::rustls::mihomo_quic_provider(),
+        provider,
     )
     .map_err(|error| error.to_string())?;
     let paths = [certificate.watched_path(), private_key.watched_path()]

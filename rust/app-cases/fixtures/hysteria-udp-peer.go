@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
@@ -175,13 +176,18 @@ func main() {
 func probeHysteria2Identity(address, mode, trustFile string, clientFiles []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	trust, err := os.ReadFile(trustFile)
-	check(err)
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(trust) {
-		panic("invalid Hysteria 2 trust bundle")
+	ephemeral := trustFile == "ephemeral"
+	config := &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
+	if ephemeral {
+		config.InsecureSkipVerify = true // Verify the generated self-signed identity below.
+	} else {
+		trust, err := os.ReadFile(trustFile)
+		check(err)
+		config.RootCAs = x509.NewCertPool()
+		if !config.RootCAs.AppendCertsFromPEM(trust) {
+			panic("invalid Hysteria 2 trust bundle")
+		}
 	}
-	config := &tls.Config{RootCAs: roots, ServerName: "localhost", NextProtos: []string{"h3"}}
 	if len(clientFiles) == 2 {
 		client, err := tls.LoadX509KeyPair(clientFiles[0], clientFiles[1])
 		check(err)
@@ -211,7 +217,15 @@ func probeHysteria2Identity(address, mode, trustFile string, clientFiles []strin
 	if response.StatusCode != 404 {
 		panic(fmt.Sprintf("unexpected default HTTP/3 status %d", response.StatusCode))
 	}
-	fmt.Printf("%x\n", sha256.Sum256(conn.ConnectionState().TLS.PeerCertificates[0].Raw))
+	cert := conn.ConnectionState().TLS.PeerCertificates[0]
+	if ephemeral {
+		key, ok := cert.PublicKey.(*rsa.PublicKey)
+		if !ok || key.N.BitLen() != 2048 || cert.SerialNumber.Cmp(big.NewInt(1)) != 0 {
+			panic("unexpected ephemeral Hysteria 2 identity")
+		}
+		check(cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature))
+	}
+	fmt.Printf("%x\n", sha256.Sum256(cert.Raw))
 }
 
 func probeHysteria2(address, mode, certHex string, udpEnabled bool) {

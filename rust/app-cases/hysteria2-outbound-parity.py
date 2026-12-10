@@ -358,6 +358,53 @@ def exercise_rotation(binary, original, probe, directory, target_port, udp_port,
     print(f"{Path(binary).name}: {mode} certificate rotation, invalid pair and live sessions passed", flush=True)
 
 
+def exercise_ephemeral(binary, original, probe, directory, target_port, udp_port, mode):
+    ctl, mixed, server_ctl, server_mixed, server_port = free_ports(5)
+    bind = "::1" if mode == "salamander" else LOOPBACK
+    address = f"[{bind}]:{server_port}" if ":" in bind else f"{bind}:{server_port}"
+    root = Path(directory, f"ephemeral-{ctl}")
+    root.mkdir()
+    fallback = root / "fallback.log"
+    env = {"SKIP_SYSTEM_IPV6_CHECK": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
+    listener = {
+        "type": "hysteria2", "name": "EPHEMERAL", "listen": bind, "port": server_port,
+        "users": {"fixture": PASSWORD}, "certificate": "", "private-key": "", **framing,
+    }
+    proxy = {
+        "type": "hysteria2", "name": "EPHEMERAL", "server": bind, "port": server_port,
+        "sni": "localhost", "skip-cert-verify": True, "password": PASSWORD, **framing,
+    }
+    fixtures = {}
+    if mode == "salamander":
+        client_cert, client_key = make_client_certificate(root)
+        listener.update({"client-auth-type": "require-and-verify", "client-auth-cert": client_cert})
+        proxy.update({"certificate": "client.pem", "private-key": "client.key"})
+        fixtures = {"client.pem": client_cert.encode(), "client.key": client_key.encode()}
+    server = {"mixed-port": server_mixed, "mode": "direct", "ipv6": True, "listeners": [listener]}
+    client = {"mixed-port": mixed, "mode": "rule", "ipv6": True, "proxies": [proxy], "rules": ["MATCH,EPHEMERAL"]}
+    pins = []
+    for _ in range(2):
+        with ExitStack() as stack:
+            stack.enter_context(daemon(binary, json.dumps(server), server_ctl, server_mixed, env=env))
+            home = stack.enter_context(daemon(original, json.dumps(client), ctl, mixed, fixtures, env=env))
+            command = [probe, "hysteria2-identity", address, mode, "ephemeral"]
+            credentials = [str(home / file) for file in fixtures]
+            selected = subprocess.check_output(command + credentials, text=True, timeout=4).strip()
+            assert len(selected) == 64
+            assert subprocess.check_output(command + credentials, text=True, timeout=4).strip() == selected
+            pins.append(selected)
+            if credentials:
+                assert subprocess.run(command, capture_output=True, timeout=4).returncode != 0
+            stream = stack.enter_context(tcp_client(mixed, LOOPBACK, target_port))
+            tcp_echo(stream, b"TCP with a generated identity")
+            client_socket = socks["start_client"](stack)
+            exchange(client_socket, mixed, target(LOOPBACK, udp_port), b"UDP with a generated identity")
+    assert pins[0] != pins[1], "a restarted listener reused the previous generated identity"
+    assert not fallback.exists() or not fallback.read_bytes(), fallback
+    print(f"{Path(binary).name}: {mode} ephemeral RSA identity and restart passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
@@ -366,11 +413,12 @@ def main():
     mode.add_argument("--subscription", action="store_true")
     mode.add_argument("--inbound", action="store_true")
     mode.add_argument("--cert-rotation", action="store_true")
-    parser.add_argument("--peer", help="pinned Go QUIC probe executable for --cert-rotation")
+    mode.add_argument("--ephemeral-tls", action="store_true")
+    parser.add_argument("--peer", help="pinned Go QUIC probe executable for the TLS identity modes")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
-    if args.cert_rotation and not args.peer:
-        parser.error("--cert-rotation requires --peer")
+    if (args.cert_rotation or args.ephemeral_tls) and not args.peer:
+        parser.error("--cert-rotation and --ephemeral-tls require --peer")
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
         cert = certificate(directory)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
@@ -383,6 +431,10 @@ def main():
             cases = ("fixed-bandwidth", "v6-salamander", "dialer-proxy", "mtls", "mtls-missing",
                      "wrong-password", "wrong-pin", "reload-users")
         for binary in [args.original, *args.binaries]:
+            if args.ephemeral_tls:
+                for framing in ("plain", "salamander"):
+                    exercise_ephemeral(binary, args.original, args.peer, directory, tcp, udp, framing)
+                continue
             if args.cert_rotation:
                 for framing in ("plain", "salamander"):
                     exercise_rotation(binary, args.original, args.peer, directory, tcp, udp, cert, framing)

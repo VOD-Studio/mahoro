@@ -9,12 +9,14 @@ use rustls_jls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_si
 use rustls_jls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use rustls_jls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls_jls::server::{ClientHello, ResolvesServerCert};
-use rustls_jls::sign::CertifiedKey;
+use rustls_jls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls_jls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme,
 };
 
-use crate::ca::{CaError, ClientAuthMode, default_crypto_provider, parse_pem_keypair};
+use crate::ca::{
+    CaError, ClientAuthMode, default_crypto_provider, ephemeral_keypair, parse_pem_keypair,
+};
 use crate::client::{
     EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier_with_roots,
 };
@@ -34,6 +36,36 @@ pub fn server_config(
         current: RwLock::new(QuicServerIdentity::load(cert, key, &provider)?),
         provider: provider.clone(),
     });
+    let config = build_server_config(identity.clone(), alpn, mode, client_ca, provider)?;
+    Ok((config, identity))
+}
+
+/// Build a QUIC server with a new self-signed RSA identity.
+pub fn ephemeral_server_config(
+    alpn: &[String],
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> Result<QuicTlsServerConfig, CaError> {
+    let (certs, key) = ephemeral_keypair()?;
+    let identity = CertifiedKey::from_der(certs, key, &provider)
+        .map_err(|error| CaError::Tls(error.to_string()))?;
+    build_server_config(
+        Arc::new(SingleCertAndKey::from(identity)),
+        alpn,
+        mode,
+        client_ca,
+        provider,
+    )
+}
+
+fn build_server_config(
+    identity: Arc<dyn ResolvesServerCert>,
+    alpn: &[String],
+    mode: ClientAuthMode,
+    client_ca: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> Result<QuicTlsServerConfig, CaError> {
     let builder = QuicTlsServerConfig::builder_with_details(provider.clone(), Arc::new(NtpTime))
         .with_protocol_versions(&[&rustls_jls::version::TLS13])
         .map_err(|error| CaError::Tls(error.to_string()))?;
@@ -52,12 +84,12 @@ pub fn server_config(
             hints,
         }))
     }
-    .with_cert_resolver(identity.clone());
+    .with_cert_resolver(identity);
     tls.alpn_protocols = alpn
         .iter()
         .map(|protocol| protocol.as_bytes().to_vec())
         .collect();
-    Ok((tls, identity))
+    Ok(tls)
 }
 
 /// A server identity shared by QUIC handshakes, including across config clones.

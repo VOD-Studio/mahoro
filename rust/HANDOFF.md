@@ -226,6 +226,8 @@
 
 - Hysteria 2 命名入站自动轮换证书和私钥文件。新的 QUIC 握手读取最近一次校验通过的配对，遇到文件暂时不匹配或私钥损坏时保留原身份。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 IPv4 普通 UDP 及 IPv6 Salamander **2/2** 组。覆盖原子替换、恢复原证书、新握手继续要求客户端证书，以及原有 TCP 流和 UDP 关联继续转发。Front Door 回退日志为空。[证书轮换实机对照](app-cases/hysteria2-outbound-parity.py)
 
+- Hysteria 2 命名入站的 `certificate` 和 `private-key` 显式留空时，为每次启动生成一组内存中的 RSA-2048 自签名证书。固定版 Mihomo、独立 Mahoro 和 Front Door 的 IPv4 普通 UDP 与 IPv6 Salamander 各通过 **2/2** 组，核对证书类型、同次启动身份复用、重启后新身份、TCP 和 UDP 转发，以及 Salamander 监听中的客户端证书要求。Front Door 回退日志为空。[默认 TLS 身份实机对照](app-cases/hysteria2-outbound-parity.py)
+
 ## ShadowQUIC
 
 - QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。[复测命令](../vendor/quinn-proto-jls/README.md)
