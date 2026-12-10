@@ -75,6 +75,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
                 "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
                     hysteria2(body, scheme.ends_with("+realm"), &mut names)
                 }
+                "tuic" => tuic(body, &mut names),
                 "vless" => v2ray::xray(&scheme, body, &mut names),
                 "vmess" => v2ray::vmess(body, &mut names),
                 _ => None,
@@ -592,6 +593,88 @@ fn hysteria2(body: &str, realm: bool, names: &mut HashMap<String, usize>) -> Opt
     Some(definition)
 }
 
+fn tuic(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
+    let (without_fragment, fragment) = body.split_once('#').unwrap_or((body, ""));
+    let (location, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let (authority, path) = location.split_at(location.find('/').unwrap_or(location.len()));
+    let (has_user, userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((user, host)) => (true, user, host),
+        None => (false, "", authority),
+    };
+    let (host, port) = if !host_port.ends_with(']')
+        && let Some((host, port)) = host_port.rsplit_once(':')
+    {
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        (host, port)
+    } else {
+        (host_port, "")
+    };
+    let rebuilt = if has_user {
+        format!("{userinfo}@{host}{path}#{fragment}")
+    } else {
+        format!("{host}{path}#{fragment}")
+    };
+    let link = parse_uri(&rebuilt)?;
+    hostname(&link)?;
+    let server = unescape(host.trim_start_matches('[').trim_end_matches(']'));
+    let name = unique_name(
+        names,
+        unescape(link.fragment().unwrap_or_default()).into_owned(),
+    );
+
+    let mut values = HashMap::new();
+    for field in query.split('&') {
+        if field.contains(';') || !valid_url_escapes(field) {
+            continue;
+        }
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        let key = unescape(&key.replace('+', " ")).into_owned();
+        values
+            .entry(key)
+            .or_insert_with(|| unescape(&value.replace('+', " ")).into_owned());
+    }
+    let get = |key| values.get(key).map_or("", String::as_str);
+
+    let mut definition = Definition::from([
+        ("name".to_owned(), DynValue::String(name)),
+        ("type".to_owned(), text("tuic")),
+        ("server".to_owned(), text(&server)),
+        ("port".to_owned(), text(port)),
+        ("udp".to_owned(), DynValue::Bool(true)),
+    ]);
+    if let Some((uuid, password)) = userinfo.split_once(':') {
+        definition.insert(
+            "uuid".to_owned(),
+            subscription_string(percent_decode_str(uuid).collect()),
+        );
+        definition.insert(
+            "password".to_owned(),
+            subscription_string(percent_decode_str(password).collect()),
+        );
+    } else {
+        definition.insert(
+            "token".to_owned(),
+            subscription_string(percent_decode_str(userinfo).collect()),
+        );
+    }
+    insert_text(
+        &mut definition,
+        "congestion-controller",
+        get("congestion_control"),
+    );
+    insert_alpn(&mut definition, get("alpn"));
+    insert_text(&mut definition, "sni", get("sni"));
+    if get("disable_sni") == "1" {
+        definition.insert("disable-sni".to_owned(), DynValue::Bool(true));
+    }
+    insert_text(&mut definition, "udp-relay-mode", get("udp_relay_mode"));
+    Some(definition)
+}
+
 fn websocket_options(
     definition: &mut Definition,
     network: &str,
@@ -799,5 +882,52 @@ mod tests {
         assert_eq!(second.get("password"), Some(&text("")));
         assert_eq!(second.get("protocol-param"), Some(&text("abc")));
         assert_eq!(third.get("name"), Some(&text("")));
+    }
+
+    #[test]
+    fn tuic_links_preserve_v5_v4_credentials_ports_and_query_fields() {
+        let input = concat!(
+            "TuIc://00112233-4455-6677-8899-aabbccddeeff:p%3As+w@EXAMPLE.test:01234/",
+            "?congestion_control=bbr&alpn=h3,tuic-alt&sni=echo.test&disable_sni=1",
+            "&udp_relay_mode=quic&ignored=%GG&bad=skip;this#TUIC%20v5\r\n",
+            "tuic://my%20token@[::1]:8443?congestion_control=cubic&disable_sni=0#TUIC%20v5\n",
+            "tuic://00112233-4455-6677-8899-aabbccddeeff:@127.0.0.1:443#empty-pass\n",
+            "tuic://bad@[::1]:abc#invalid-port\n",
+        );
+        let definitions = convert(input.as_bytes()).unwrap();
+        let [v5, v4, empty_pass] = definitions.as_slice() else {
+            panic!("expected three TUIC links, got {}", definitions.len());
+        };
+        assert_eq!(v5["name"], text("TUIC v5"));
+        assert_eq!(v5["type"], text("tuic"));
+        assert_eq!(v5["server"], text("EXAMPLE.test"));
+        assert_eq!(v5["port"], text("01234"));
+        assert_eq!(v5["udp"], DynValue::Bool(true));
+        assert_eq!(v5["uuid"], text("00112233-4455-6677-8899-aabbccddeeff"));
+        assert_eq!(v5["password"], text("p:s+w"));
+        assert_eq!(v5.get("token"), None);
+        assert_eq!(v5["congestion-controller"], text("bbr"));
+        assert_eq!(
+            v5["alpn"],
+            DynValue::Seq(vec![text("h3"), text("tuic-alt")])
+        );
+        assert_eq!(v5["sni"], text("echo.test"));
+        assert_eq!(v5["disable-sni"], DynValue::Bool(true));
+        assert_eq!(v5["udp-relay-mode"], text("quic"));
+
+        assert_eq!(v4["name"], text("TUIC v5-01"));
+        assert_eq!(v4["server"], text("::1"));
+        assert_eq!(v4["port"], text("8443"));
+        assert_eq!(v4["token"], text("my token"));
+        assert_eq!(v4.get("uuid"), None);
+        assert_eq!(v4["congestion-controller"], text("cubic"));
+        assert_eq!(v4.get("disable-sni"), None);
+
+        assert_eq!(empty_pass["name"], text("empty-pass"));
+        assert_eq!(
+            empty_pass["uuid"],
+            text("00112233-4455-6677-8899-aabbccddeeff")
+        );
+        assert_eq!(empty_pass["password"], text(""));
     }
 }

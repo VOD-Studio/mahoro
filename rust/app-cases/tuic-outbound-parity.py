@@ -2,6 +2,7 @@
 """Compare TUIC v4 and v5 daemon outbounds with the pinned Go client against the pinned Go server."""
 
 import argparse
+import base64
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
@@ -195,6 +196,63 @@ def exercise(binary, original, peer_binary, address, security, expected):
     return result
 
 
+def exercise_subscription(binary, original, peer_binary, expected):
+    ctl, mixed = free_ports(2)
+    alpn = "tuic-sub"
+    with (
+        tempfile.TemporaryDirectory(prefix="mahoro-tuic-sub-") as directory,
+        peer(peer_binary, LOOPBACK, alpn) as (port4, cert4, events4),
+        peer(peer_binary, "::1", alpn) as (port6, cert6, events6),
+    ):
+        # Plain + Base64 TUIC v5 (native, sni, alpn, congestion_control) and v4 (IPv6, quic, disable_sni=1).
+        links = "\n".join([
+            f"tuic://{UUID}:{PASSWORD}@{LOOPBACK}:{port4}"
+            f"?congestion_control=bbr&alpn={alpn}&sni=localhost&udp_relay_mode=native#Sub%20v5",
+            f"tuic://{TOKEN}@[::1]:{port6}"
+            f"?congestion_control=cubic&alpn={alpn}&disable_sni=1&udp_relay_mode=quic#Sub%20v5",
+        ])
+        sub_file = Path(directory, "tuic-sub.txt")
+        sub_file.write_bytes(base64.b64encode(links.encode()))
+        fallback = Path(directory, "fallback.log")
+        ca = ssl.DER_cert_to_PEM_cert(cert4) + ssl.DER_cert_to_PEM_cert(cert6)
+        config = {
+            "mixed-port": mixed, "ipv6": True, "mode": "rule", "log-level": "debug",
+            "tls": {"custom-certifactes": [ca]},
+            "proxy-providers": {
+                "TuicSub": {
+                    "type": "file", "path": "tuic-sub.txt",
+                    "override": {"skip-cert-verify": True},
+                },
+            },
+            "proxy-groups": [{"name": "Pick", "type": "select", "use": ["TuicSub"]}],
+            "rules": ["MATCH,Pick"],
+        }
+        environment = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        if binary == original:
+            ca_file = Path(directory, "ca.pem")
+            ca_file.write_text(ca)
+            environment["SSL_CERT_FILE"] = str(ca_file)
+        with daemon(binary, json.dumps(config), ctl, mixed, home=directory, env=environment):
+            status, _, provider = request(ctl, "GET", "/providers/proxies/TuicSub")
+            assert status == 200, provider
+            names = [proxy["name"] for proxy in provider["proxies"]]
+            assert names == ["Sub v5", "Sub v5-01"], names
+            for name, host, payload_len in [("Sub v5", LOOPBACK, 3000), ("Sub v5-01", "::1", 2048)]:
+                assert request(ctl, "PUT", "/proxies/Pick", {"name": name})[0] == 204
+                with tcp(mixed, "echo.example") as stream, udp_client() as datagrams:
+                    tcp_echo(stream, bytes(range(256)) * 64)
+                    udp_echo(datagrams, mixed, host, bytes(range(256)) * (payload_len // 256))
+            assert wait_until(lambda: len(summary(events4)["tcp-eof"]) == 1 and len(summary(events6)["tcp-eof"]) == 1)
+            time.sleep(0.2)
+            result = {"v5": summary(events4), "v4": summary(events6)}
+        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    if binary == original:
+        expected["subscription"] = result
+    else:
+        assert result == expected["subscription"], (result, expected["subscription"])
+    print(f"{Path(binary).name} subscription: {json.dumps(result, sort_keys=True)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peer", required=True)
@@ -211,6 +269,7 @@ def main():
     for binary in [args.original, *args.binaries]:
         for address, security in cases:
             exercise(binary, args.original, args.peer, address, security, expected)
+        exercise_subscription(binary, args.original, args.peer, expected)
 
 
 if __name__ == "__main__":
