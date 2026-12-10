@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::socks5::SocksAddr;
 
+pub mod encryption;
 pub mod vision;
 
 pub const VERSION: u8 = 0;

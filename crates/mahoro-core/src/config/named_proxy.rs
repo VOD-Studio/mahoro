@@ -30,6 +30,7 @@ pub struct NamedProxyConfig {
     pub websocket_path: String,
     pub trojan_ss: Option<TrojanSsOptions>,
     pub vless_users: Vec<NamedVlessUser>,
+    pub vless_decryption: String,
     pub vmess_users: Vec<NamedVmessUser>,
     pub mkcp: Option<mkcp::Config>,
     pub mekya: Option<mekya::ServerOptions>,
@@ -351,6 +352,12 @@ pub enum NamedProxyProtocol {
 }
 
 impl NamedProxyConfig {
+    /// Returns true when the named VLESS listener configures a non-empty, non-`"none"` decryption string.
+    #[must_use]
+    pub fn has_vless_decryption(&self) -> bool {
+        !matches!(self.vless_decryption.as_str(), "" | "none")
+    }
+
     pub(super) fn parse(
         index: usize,
         mapping: &IndexMap<String, DynValue>,
@@ -399,6 +406,7 @@ impl NamedProxyConfig {
         let mut websocket_path = String::new();
         let mut trojan_ss = None;
         let mut vless_users = Vec::new();
+        let mut vless_decryption = String::new();
         let mut vmess_users = Vec::new();
         let mut mkcp = None;
         let mut mekya = None;
@@ -499,7 +507,7 @@ impl NamedProxyConfig {
                 &mut errors,
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
-            let decryption = collect_error(
+            vless_decryption = collect_error(
                 &mut errors,
                 decode_text(&fields, "decryption", "decryption"),
             );
@@ -516,8 +524,7 @@ impl NamedProxyConfig {
             });
             NamedProxyProtocol::Vless {
                 allow_insecure,
-                extra_transport: !matches!(decryption.as_str(), "" | "none")
-                    || xhttp
+                extra_transport: xhttp
                     || tls_proxy_needs_extra_transport(
                         &fields,
                         shadow_tls.is_some(),
@@ -660,6 +667,7 @@ impl NamedProxyConfig {
             websocket_path,
             trojan_ss,
             vless_users,
+            vless_decryption,
             vmess_users,
             mkcp,
             mekya,

@@ -1017,6 +1017,21 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         packet_size("obfs-max-packet-size")?,
                     )
                     .map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("vless") {
+                    if let Ok(Some(flow)) = decoder.get_string_opt("flow")
+                        && flow.len() >= 16
+                    {
+                        let truncated = String::from_utf8_lossy(&flow.as_bytes()[..16]);
+                        if truncated != mahoro_transport::vless::FLOW_VISION {
+                            return Err(diagnostic(format!(
+                                "unsupported xtls flow type: {truncated}"
+                            )));
+                        }
+                    }
+                    if let Ok(Some(encryption)) = decoder.get_string_opt("encryption") {
+                        mahoro_transport::vless::encryption::ClientInstance::parse(&encryption)
+                            .map_err(diagnostic)?;
+                    }
                 }
             }
             adapters.insert(name.clone());

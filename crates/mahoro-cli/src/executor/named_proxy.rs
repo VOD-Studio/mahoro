@@ -241,8 +241,9 @@ impl Authentication {
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
             Ok(Self::Vless(Arc::new(VlessService::new(
                 &config.vless_users,
+                &config.vless_decryption,
                 config.mux,
-            ))))
+            )?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
             Ok(Self::Vmess(Arc::new(VmessService::with_alter_ids(
                 &config.vmess_users,
@@ -573,6 +574,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     if let NamedProxyProtocol::Vless { allow_insecure, .. } = config.protocol
         && missing_cert
         && !allow_insecure
+        && !config.has_vless_decryption()
         && config.shadow_tls.is_none()
         && config.restls.is_none()
         && config.jls.is_none()

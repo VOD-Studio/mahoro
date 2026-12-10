@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **94 / 187**。VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 逐记录直拷承载层完成迁移，并接入 VLESS 出站与命名入站（含浏览器指纹与 Linux `controller-ech` ECH）。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **95 / 187**。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -292,11 +292,12 @@
 ## VLESS UDP
 
 - [实机对照](app-cases/vless-udp-parity.py) **5/5**，覆盖默认 XUDP、显式 `packetaddr`、`packet` 别名、TCP/WebSocket/HTTPUpgrade 和 SOCKS5 `dialer-proxy`。两种数据报模式均验证 IPv6、Hosts 解析、多目标、流量统计和连接关闭。
-- 命名 VLESS 入站接通明文与 TLS，按 UUID 或映射后的字符串凭据鉴权。参考 mihomo、独立 Mahoro 和 Front Door 的 **27/27** 对照覆盖 TCP 半关闭、固定目标 UDP、`packetaddr`、Mux.Cool/XUDP、sing-mux、用户路由及热重载。Front Door 回退日志为空。REALITY、XHTTP 和 VLESS Encryption 仍待迁移。[VLESS 入站实机对照](app-cases/vless-inbound-parity.py)
+- 命名 VLESS 入站接通明文与 TLS，按 UUID 或映射后的字符串凭据鉴权。参考 mihomo、独立 Mahoro 和 Front Door 的 **27/27** 对照覆盖 TCP 半关闭、固定目标 UDP、`packetaddr`、Mux.Cool/XUDP、sing-mux、用户路由及热重载。Front Door 回退日志为空。REALITY 和 XHTTP 仍待迁移。[VLESS 入站实机对照](app-cases/vless-inbound-parity.py)
 - VLESS Vision（`flow: xtls-rprx-vision`）已迁移并接入 VLESS 出站与命名入站。Rust 在 `mahoro-tls::record_tls::RecordTlsStream`（覆盖标准 `rustls` 与浏览器 `client-fingerprint` 的 `rustls_shaped`）及 `controller-ech` 的 `EchVisionStream` 上按单条 TLS 记录读取，在不引入任何 `unsafe` 的前提下保证切换直拷时 TLS 解帧缓冲严格为零字节，并支持读写方向独立切回底层原始流及直拷后不发送外层 `close_notify`。出站按参考行为对长度 `>= 16` 的 `flow` 截断校验（支持 `xtls-rprx-vision-udp443`，拒绝 `xtls-rprx-direct` 等未知流），接入 `tls.custom-certifactes`、证书固定、`name-cert-verify`、mTLS、`ech-opts` 与 `vless://` 订阅；命名入站按用户校验 `flow`（允许客户端空 `flow` 回退普通 VLESS）、拒绝非 TLS 与 TLS 1.2 外层及直连 `CMD_UDP`，支持 TCP 与 XUDP。固定版 Mihomo、独立 Mahoro 和 Front Door 在默认构建与 Linux `controller-ech` ECH 构建下各通过 **7/7** 组交叉实机矩阵与 **12/12** 项 `-t` 配置校验，覆盖内层 TLS 1.3 128 KiB 双向直拷、TLS 1.2 回退、明文 10 包与 24 KiB 重塑、服务端先发、TCP 半关闭、XUDP 及四类负面拒绝，Front Door 原生用例回退日志为空。[VLESS Vision 实机对照](app-cases/vless-vision-parity.py) · [固定版 Vision](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/vless/vision/conn.go)
+- VLESS Encryption（`mlkem768x25519plus`，`transport/vless/encryption/`）已以零 `unsafe` 完成迁移并接入 VLESS 出站、命名入站与 `vless://` 订阅。覆盖原始二进制上下文的 BLAKE3 密钥派生、`native`/`xorpub`/`random` 三种混淆模式、AES-256-CTR 记录头 `XorStream`、客户端硬件加速检测与服务端 AES-256-GCM/ChaCha20-Poly1305 自动识别、单/多级 X25519 与 ML-KEM-768 中继密钥、1-RTT/0-RTT 票据缓存与失效噪声恢复、0-RTT 重放拒绝、`MAX_NONCE` 溢出轮换重密钥，以及 `EncryptionStream` 对 `VisionCarrier` 的零拷贝直通承载（含明文 TCP、WS、gRPC、TLS 与 ECH 上的 Vision）。**55/55** 项固定版 Go 线格式与解析向量逐字节一致，固定版 Go 探针验证 AES-256-GCM 与 ChaCha20-Poly1305 双向 1-RTT/0-RTT 互通 **12/12**。固定版 Mihomo、独立 Mahoro 和 Front Door 在默认构建与 Linux `controller-ech` 构建下各通过 **7/7** 组实机交叉矩阵与 **36/36** 项 `-t` 校验（覆盖原样保留参考诊断拼写、无 TLS/无 `allow-insecure` 裸 TCP、WS、HTTPUpgrade Fast Open、h2c gRPC、TLS、JLS、ECH、Vision 直拷、同端口热重载换密钥与 0-RTT 票据失效自动恢复，Front Door 回退日志为空）。参考版 `CommonConn` 未实现 `CloseWrite`/`Upstream`，半关闭验证限于纯 Rust 两端。[VLESS Encryption 实机对照](app-cases/vless-encryption-parity.py) · [Go 线格式探针](app-cases/fixtures/vless-encryption-wire-probe_test.go) · [Go 对端探针](app-cases/fixtures/vless-encryption-peer.go)
 - 命名 VLESS 通过 `grpc-service-name` 接入明文 HTTP/2、TLS 和 Linux `controller-ech`。参考 mihomo、独立 Mahoro 与 Front Door 对照覆盖命名服务、自定义路径、路径热重载、同一连接中的 TCP、独立 UDP 和 XUDP、连接元数据、错误凭据隔离与无效请求的 404。Front Door 回退日志为空。[VLESS gRPC 入站实机对照](app-cases/trojan-grpc-inbound-parity.py) · [参考 gRPC 接入](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/sing_vless/server.go)
 - 命名 VLESS 的 `ws-path` 支持 WebSocket 和原始 HTTPUpgrade，可与 gRPC 共用明文或 TLS 监听端口。参考 mihomo、独立 Mahoro 和 Front Door 对照覆盖 Xray 早期数据、流水线首包、Ping、分片、大帧增量转发、认证失败、路由匹配和 TCP/UDP。Linux `controller-ech` 实测确认 ECH 被接受且协商到 HTTP/1.1 后，两种升级均成功。Front Door 回退日志为空。[VLESS WebSocket 入站实机对照](app-cases/trojan-websocket-inbound-parity.py) · [参考 HTTP 升级实现](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/vmess/websocket.go)
-- VLESS 出站通过 `jls-opts` 接入 JLS，支持浏览器 `client-fingerprint`。启用指纹的实机对照共 **39/39**，覆盖 TCP、WebSocket、HTTPUpgrade、gRPC、HTTP/1.1 和 HTTP/2，以及 XUDP、packetaddr、独立用户鉴权和普通 TLS 回落限速。配置校验 **11/11**，Front Door 回退日志为空。固定版 mihomo 的 HTTP/2 UDP 双 PUT 竞态沿用原有测试边界，HTTP/2 UDP 已验证两种 Rust 二进制。XHTTP、Vision 和 VLESS Encryption 的 JLS 组合仍待迁移。[VLESS JLS 实机对照](app-cases/trojan-jls-parity.py) · [mihomo VLESS 配置](https://wiki.metacubex.one/en/config/proxies/vless/)
+- VLESS 出站通过 `jls-opts` 接入 JLS，支持浏览器 `client-fingerprint`。启用指纹的实机对照共 **39/39**，覆盖 TCP、WebSocket、HTTPUpgrade、gRPC、HTTP/1.1 和 HTTP/2，以及 XUDP、packetaddr、独立用户鉴权和普通 TLS 回落限速。配置校验 **11/11**，Front Door 回退日志为空。固定版 mihomo 的 HTTP/2 UDP 双 PUT 竞态沿用原有测试边界，HTTP/2 UDP 已验证两种 Rust 二进制。VLESS Encryption over JLS 已随 VLESS Encryption 一起验证；XHTTP 的 JLS 组合仍待迁移。[VLESS JLS 实机对照](app-cases/trojan-jls-parity.py) · [mihomo VLESS 配置](https://wiki.metacubex.one/en/config/proxies/vless/)
 - XUDP 的读取测试覆盖保活帧、取消读取后恢复半帧，以及中继结束会话。VLESS 和 VMess 共用 XUDP 帧处理。
 
 ## Shadowsocks
@@ -778,6 +779,28 @@ python3 rust/app-cases/tuic-outbound-parity.py --peer /tmp/mahoro-tuic-peer --or
 python3 rust/app-cases/tuic-inbound-parity.py --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 cargo build -p mahoro-cli --features controller-ech && cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
 python3 rust/app-cases/tuic-inbound-parity.py --ech --client-probe /tmp/mahoro-tuic-client --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
+```
+
+### VLESS Encryption Go 线格式与实机复验
+
+```bash
+(
+  set -euo pipefail
+  vless_enc_overlay=$(mktemp)
+  trap 'rm -f "$vless_enc_overlay"' EXIT
+  printf '{"Replace":{"%s":"%s"}}' \
+    "$PWD/reference/mihomo/transport/vless/encryption/mahoro_wire_probe_test.go" \
+    "$PWD/rust/app-cases/fixtures/vless-encryption-wire-probe_test.go" > "$vless_enc_overlay"
+  go -C reference/mihomo test -mod=readonly -overlay="$vless_enc_overlay" ./transport/vless/encryption \
+    -run '^TestMahoroVlessEncryptionWireProbe$' -count=1 -v |
+    sed -n 's/^VLESSENC|//p' | cmp - rust/app-cases/fixtures/vless-encryption-wire-vectors.txt
+)
+go -C reference/mihomo build -mod=readonly -o /tmp/mahoro-vless-enc-peer ../../rust/app-cases/fixtures/vless-encryption-peer.go
+MAHORO_VLESS_ENC_PEER=/tmp/mahoro-vless-enc-peer cargo test -p mahoro-transport --lib vless::encryption -- --include-ignored
+cargo build -p mahoro-cli && cargo build --manifest-path rust/app/Cargo.toml
+python3 rust/app-cases/vless-encryption-parity.py --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
+cargo build -p mahoro-cli --features controller-ech && cargo build --manifest-path rust/app/Cargo.toml --features controller-ech
+python3 rust/app-cases/vless-encryption-parity.py --ech --original reference/mihomo/bin/mihomo target/debug/mahoro rust/app/target/debug/mihomo
 ```
 
 ## 后续兼容范围

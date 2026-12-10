@@ -13,6 +13,7 @@ use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::response_prefix::ResponsePrefix;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
+use mahoro_transport::vless::encryption::ServerInstance as VlessDecryptionServer;
 use mahoro_transport::vless::vision::{ERR_UNSUPPORTED_OUTER, VisionCarrier, VisionStream};
 use mahoro_transport::vless::{self, CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -25,16 +26,26 @@ use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
 pub struct VlessService {
     users: HashMap<[u8; 16], (String, String)>,
+    decryption: Option<Arc<VlessDecryptionServer>>,
     mux: MuxOptions,
 }
 
 impl VlessService {
-    pub fn new(users: &[NamedVlessUser], mux: MuxOptions) -> Self {
+    pub fn new(
+        users: &[NamedVlessUser],
+        decryption: &str,
+        mux: MuxOptions,
+    ) -> Result<Self, String> {
+        let decryption = VlessDecryptionServer::parse(decryption)?.map(Arc::new);
         let mut map = HashMap::with_capacity(users.len());
         for user in users {
             map.insert(user.uuid, (user.username.clone(), user.flow.clone()));
         }
-        Self { users: map, mux }
+        Ok(Self {
+            users: map,
+            decryption,
+            mux,
+        })
     }
 
     pub async fn handle_http(
@@ -95,11 +106,35 @@ impl VlessService {
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
-        self.handle_vision(UnsupportedCarrier(stream), connection, route, tunnel)
+        if let Some(decryption) = &self.decryption {
+            let stream = decryption.handshake(stream).await?;
+            return self
+                .handle_vless_stream(stream, connection, route, tunnel)
+                .await;
+        }
+        self.handle_vless_stream(UnsupportedCarrier(stream), connection, route, tunnel)
             .await
     }
 
     pub async fn handle_vision<C: VisionCarrier>(
+        &self,
+        mut stream: C,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+    ) -> io::Result<()> {
+        if let Some(decryption) = &self.decryption {
+            stream.enable_bulk_tls();
+            let stream = decryption.handshake(stream).await?;
+            return self
+                .handle_vless_stream(stream, connection, route, tunnel)
+                .await;
+        }
+        self.handle_vless_stream(stream, connection, route, tunnel)
+            .await
+    }
+
+    async fn handle_vless_stream<C: VisionCarrier>(
         &self,
         mut stream: C,
         connection: ProxyConnection,

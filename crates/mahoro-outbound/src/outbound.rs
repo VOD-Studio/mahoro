@@ -53,6 +53,7 @@ use mahoro_transport::trojan::{
 };
 use mahoro_transport::uot::{UotClient, UotVersion};
 use mahoro_transport::v2ray_mux::V2rayMux;
+use mahoro_transport::vless::encryption::ClientInstance as VlessEncryptionClient;
 use mahoro_transport::vless::vision::{self as vless_vision, VisionStream};
 use mahoro_transport::vless::{
     CMD_MUX as VLESS_CMD_MUX, CMD_TCP as VLESS_CMD_TCP, CMD_UDP as VLESS_CMD_UDP,
@@ -2120,6 +2121,7 @@ pub struct VlessAdapter {
     port: u16,
     uuid: Uuid,
     addons: Option<VlessAddons>,
+    encryption: Option<Arc<VlessEncryptionClient>>,
     tls: Option<TlsClientOptions>,
     client_key_files: Option<ClientKeyFiles>,
     tls_layer: TlsLayer,
@@ -2143,6 +2145,7 @@ impl VlessAdapter {
         port: u16,
         uuid_str: &str,
         flow: Option<String>,
+        encryption: Option<&str>,
         tls: Option<TlsClientOptions>,
         network: StreamNetwork,
         udp: bool,
@@ -2161,12 +2164,18 @@ impl VlessAdapter {
             }
             _ => None,
         };
+        let encryption = encryption
+            .map(VlessEncryptionClient::parse)
+            .transpose()?
+            .flatten()
+            .map(Arc::new);
         Ok(Self {
             name,
             server,
             port,
             uuid,
             addons,
+            encryption,
             tls,
             client_key_files: None,
             tls_layer: TlsLayer::Standard,
@@ -2314,6 +2323,28 @@ impl ProxyAdapter for VlessAdapter {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let target = metadata_to_socks_addr(metadata)?;
+            if let Some(encryption) = &self.encryption {
+                let stream = self.connect_stream(ctx).await?;
+                let peer = stream.as_ref().remote_ip();
+                let enc = encryption.handshake(stream).await?;
+                if self.is_vision() {
+                    let addons = self
+                        .addons
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("missing VLESS Vision addons"))?;
+                    let vision =
+                        VisionStream::client(enc, self.uuid, VLESS_CMD_TCP, Some(&target), addons)?;
+                    return Ok(with_pending_handshake(Box::new(vision), peer));
+                }
+                let vless = VlessStream::new(
+                    enc,
+                    self.uuid,
+                    VLESS_CMD_TCP,
+                    Some(&target),
+                    self.addons.as_ref(),
+                )?;
+                return Ok(with_pending_handshake(Box::new(vless), peer));
+            }
             if self.is_vision() {
                 let (tls_stream, peer) = self.connect_vision_tls(ctx).await?;
                 let addons = self
@@ -2348,7 +2379,60 @@ impl ProxyAdapter for VlessAdapter {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             let target = resolve_udp_target(&ctx.resolver, metadata).await?;
-            let socket: Box<dyn DatagramSocket> = if self.is_vision() {
+            let socket: Box<dyn DatagramSocket> = if let Some(encryption) = &self.encryption {
+                let stream = self.connect_stream(ctx).await?;
+                let enc = encryption.handshake(stream).await?;
+                if self.is_vision() {
+                    let addons = self
+                        .addons
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("missing VLESS Vision addons"))?;
+                    match self.udp_mode {
+                        VlessUdpMode::Xudp => {
+                            let stream =
+                                VisionStream::client(enc, self.uuid, VLESS_CMD_MUX, None, addons)?;
+                            Box::new(Xudp::new(stream, target, xudp_source(metadata)))
+                        }
+                        VlessUdpMode::PacketAddr => {
+                            let magic =
+                                SocksAddr::Domain(packetaddr::MAGIC_ADDRESS.to_owned(), 443);
+                            let stream = VisionStream::client(
+                                enc,
+                                self.uuid,
+                                VLESS_CMD_UDP,
+                                Some(&magic),
+                                addons,
+                            )?;
+                            Box::new(PacketAddr::new(stream))
+                        }
+                    }
+                } else {
+                    match self.udp_mode {
+                        VlessUdpMode::Xudp => {
+                            let stream = VlessStream::new(
+                                enc,
+                                self.uuid,
+                                VLESS_CMD_MUX,
+                                None,
+                                self.addons.as_ref(),
+                            )?;
+                            Box::new(Xudp::new(stream, target, xudp_source(metadata)))
+                        }
+                        VlessUdpMode::PacketAddr => {
+                            let magic =
+                                SocksAddr::Domain(packetaddr::MAGIC_ADDRESS.to_owned(), 443);
+                            let stream = VlessStream::new(
+                                enc,
+                                self.uuid,
+                                VLESS_CMD_UDP,
+                                Some(&magic),
+                                self.addons.as_ref(),
+                            )?;
+                            Box::new(PacketAddr::new(stream))
+                        }
+                    }
+                }
+            } else if self.is_vision() {
                 let (tls_stream, _) = self.connect_vision_tls(ctx).await?;
                 let addons = self
                     .addons
@@ -3817,7 +3901,10 @@ fn parse_base_proxy(
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
             let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
-            let mut flow = get_str(map, "flow");
+            let flow = get_str(map, "flow");
+            let encryption = fields
+                .get_string_opt("encryption")
+                .map_err(|error| error.to_string())?;
             if jls.is_some() {
                 reject_conflicting_tls_options(
                     &fields,
@@ -3833,18 +3920,18 @@ fn parse_base_proxy(
                 if get_str(map, "network").as_deref() == Some("xhttp") {
                     return Err("VLESS JLS over XHTTP is unavailable".to_owned());
                 }
-                if get_str(map, "encryption")
-                    .is_some_and(|encryption| !matches!(encryption.as_str(), "" | "none"))
-                {
-                    return Err("VLESS encryption over JLS is unavailable".to_owned());
-                }
-                if flow.as_ref().is_some_and(|flow| flow.len() >= 16) {
-                    return Err("VLESS XTLS flow over JLS is unavailable".to_owned());
-                }
-                flow = None;
             }
-            let mut adapter =
-                VlessAdapter::new(name, server, port, &uuid, flow, tls, network, udp)?;
+            let mut adapter = VlessAdapter::new(
+                name,
+                server,
+                port,
+                &uuid,
+                flow,
+                encryption.as_deref(),
+                tls,
+                network,
+                udp,
+            )?;
             if let Some(jls) = jls {
                 adapter.tls_layer = jls;
             } else if let Some(tls) = &mut adapter.tls {
