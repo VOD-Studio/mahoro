@@ -28,6 +28,7 @@ pub mod ssr;
 mod stream_limits;
 pub mod tlsmirror;
 pub mod trojan;
+pub mod tuic;
 pub mod uot;
 pub mod v2ray_mux;
 pub mod vless;

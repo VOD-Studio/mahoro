@@ -279,6 +279,10 @@
 - 命名 ShadowQUIC 入站支持 `zero-rtt`。有状态 TLS 缓存会一次性消费票据，JLS 认证通过后才将早期流量送进隧道。v1 与 v2 的票据分开保存。**22/22** 组实机检查覆盖会话恢复、禁用早期数据、同端口重载引起的拒绝及 Rust 监听器的跨版本拒绝。拒绝后可在已认证的连接上以 1-RTT 继续。 [0-RTT 实机对照](app-cases/shadowquic-inbound-parity.py) · [QUIC v2 票据规则](https://www.rfc-editor.org/rfc/rfc9369.html#section-5)
 - ShadowQUIC 出站支持 `zero-rtt`，仅保留通过 JLS 鉴权的握手签发的 TLS 会话票据，并按 QUIC 版本分开保存。直连 **32/32**、SOCKS5 拨号 **28/28**，覆盖早期 TCP 和两种 UDP 模式。直连还验证了普通 TLS 即使证书受信任，也无法提供可用的 ShadowQUIC 票据。旧票据被拒绝时，已开的早期流结束，下一次请求可以新开 1-RTT 流。固定版 Mihomo 在旧票据用例中随后一次请求仍返回 EOF。 [出站 0-RTT 实机对照](app-cases/shadowquic-inbound-parity.py)
 
+## TUIC
+
+- TUIC v5 命令的线格式已迁移，鉴权、连接、UDP 包、解除关联和心跳的编码与固定版 Go 一致。解码沿用参考实现的读取方式：不校验版本字节，未知地址类型不读地址但仍读端口，字段完全缺失时报 `EOF`、读到一半时报 `unexpected EOF`。参考实现计算包头开销时漏掉 2 字节的长度字段，`PacketOverHead` 为 27、`MaxFragSize` 为 1170，Rust 保留这两个值。原生 UDP 分片与固定版 Go 经 QUIC 实际发出的数据报逐字节一致，257 个分片时分片总数按字节截断为 1。重组按包 ID 缓存 10 秒，分片总数变化时重新开始，重复分片被忽略。Go 向量覆盖 **6/6** 组命令编码、**8/8** 组连接目标、**5/5** 组 UDP 目标、**21/21** 组解码、**5/5** 组分片和 **27/27** 步重组。分片大小为 0 时 Rust 不发送，参考实现会除零崩溃；缓存过期按单调时钟计算，参考实现按整秒。[线格式探针](app-cases/fixtures/tuic-v5-wire-probe_test.go) · [固定版协议](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/tuic/v5/protocol.go)
+
 ## VLESS UDP
 
 - [实机对照](app-cases/vless-udp-parity.py) **5/5**，覆盖默认 XUDP、显式 `packetaddr`、`packet` 别名、TCP/WebSocket/HTTPUpgrade 和 SOCKS5 `dialer-proxy`。两种数据报模式均验证 IPv6、Hosts 解析、多目标、流量统计和连接关闭。
@@ -735,6 +739,23 @@ PY
     ../../rust/app-cases/fixtures/tlsmirror-stream-probe.go
   MAHORO_TLSMIRROR_PEER="$tlsmirror_peer_dir/peer" \
     cargo test -p mahoro-transport tlsmirror -- --ignored --nocapture
+)
+```
+
+### TUIC v5 Go 线格式复验
+
+```bash
+(
+  set -euo pipefail
+  tuic_overlay=$(mktemp)
+  trap 'rm -f "$tuic_overlay"' EXIT
+  printf '{"Replace":{"%s":"%s"}}' \
+    "$PWD/reference/mihomo/transport/tuic/v5/mahoro_wire_probe_test.go" \
+    "$PWD/rust/app-cases/fixtures/tuic-v5-wire-probe_test.go" > "$tuic_overlay"
+  go -C reference/mihomo test -mod=readonly -overlay="$tuic_overlay" ./transport/tuic/v5 \
+    -run '^TestMahoroTuicV5WireProbe$' -count=1 -v |
+    sed -n 's/^TUICV5|//p' | cmp - rust/app-cases/fixtures/tuic-v5-wire-vectors.txt
+  cargo test -p mahoro-transport --lib tuic::v5
 )
 ```
 

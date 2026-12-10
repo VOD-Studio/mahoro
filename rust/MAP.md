@@ -143,7 +143,7 @@
 | 7 | `listener/inner/` | 200 | 46 | 4 (0) | native-rust + app-replay | open |
 | 7 | `listener/tunnel/` | 156 | 60 | 2 (0) | native-rust + app-replay | done (top-level and named TCP/UDP forwards, service names, port ranges, routing overrides, source NAT, reload, config diagnostics, routing marks and Linux inbound TFO and MPTCP) |
 | 7 | `transport/tuic/v4/` | 1258 | 0 | 29 (1) | cgo-eligible | open |
-| 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | open |
+| 7 | `transport/tuic/v5/` | 1372 | 0 | 24 (0) | native-rust + app-replay | in_progress (Wire format, fragmentation and reassembly match 6 encode, 8 connect, 5 UDP target, 21 decode, 5 fragment and 27 reassembly vectors from the pinned Go package. Client pending.) |
 | 7 | `transport/xhttp/` | 2457 | 0 | 17 (2) | cgo-eligible | open |
 | 8 | `component/http/` | 96 | 62 | 6 (1) | cgo-eligible | open |
 | 8 | `ntp/ntp/` | 144 | 56 | 1 (0) | native-rust + app-replay | done (Live IPv4, IPv6, hostname and tracked named outbound polling verified, including three attempts, 60-second cadence, reload, disable and denied system clock writes. Successful Unix clock syscall arguments verified with a test shim. Windows and Android cross-checks passed.) |
