@@ -546,6 +546,25 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     }
     let options = &config.tls;
     let missing_cert = options.certificate.is_empty() || options.private_key.is_empty();
+    let client_auth_mode = ClientAuthMode::from_config(
+        &options.client_auth_type,
+        !options.client_auth_cert.is_empty(),
+    );
+    if matches!(
+        config.protocol,
+        NamedProxyProtocol::Http
+            | NamedProxyProtocol::Socks { .. }
+            | NamedProxyProtocol::Mixed { .. }
+    ) && let Some(reality) = &config.reality
+    {
+        if !missing_cert {
+            return Err("certificate is unavailable in reality".to_owned());
+        }
+        if client_auth_mode != ClientAuthMode::None {
+            return Err("client-auth is unavailable in reality".to_owned());
+        }
+        return tls::ProxyTls::reality(reality).map(Some);
+    }
     if missing_cert
         && matches!(
             config.protocol,
@@ -554,10 +573,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
                 | NamedProxyProtocol::Vless { .. }
                 | NamedProxyProtocol::Vmess { .. }
         )
-        && ClientAuthMode::from_config(
-            &options.client_auth_type,
-            !options.client_auth_cert.is_empty(),
-        ) != ClientAuthMode::None
+        && client_auth_mode != ClientAuthMode::None
     {
         return Err("client-auth requires certificate".to_owned());
     }
@@ -568,6 +584,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         && config.shadow_tls.is_none()
         && config.restls.is_none()
         && config.jls.is_none()
+        && config.reality.is_none()
     {
         return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
     }
@@ -578,6 +595,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         && config.shadow_tls.is_none()
         && config.restls.is_none()
         && config.jls.is_none()
+        && config.reality.is_none()
     {
         return Err("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".to_owned());
     }
@@ -601,6 +619,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     )?;
     let security_modes = [
         tls.as_ref().map(|_| "certificate"),
+        config.reality.as_ref().map(|_| "reality"),
         config.tlsmirror.as_ref().map(|_| "tlsmirror"),
         config.shadow_tls.as_ref().map(|_| "shadow-tls"),
         config.restls.as_ref().map(|_| "res-tls"),
@@ -623,6 +642,9 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
         if let Some(name) = tcp_only {
             return Err(format!("{name} only supports TCP transports"));
         }
+    }
+    if let Some(reality) = &config.reality {
+        return tls::ProxyTls::reality(reality).map(Some);
     }
     if let Some(restls) = &config.restls {
         return Ok(Some(tls::ProxyTls::restls(restls)));
@@ -842,6 +864,30 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             {
                 let _ = handle_carrier(stream, connection, config, auth, current, &user, sessions)
                     .await;
+            }
+        }
+        Some(tls::Acceptor::Reality(acceptor)) => {
+            if let Ok(Some(stream)) = acceptor
+                .accept(stream, current.running.tunnel.clone())
+                .await
+            {
+                if let Authentication::Vless(service) = auth
+                    && config.grpc_service_name.is_empty()
+                    && config.websocket_path.is_empty()
+                    && sessions.is_none()
+                {
+                    let _ = service
+                        .handle_vision(
+                            stream,
+                            connection,
+                            route(config),
+                            current.running.tunnel.clone(),
+                        )
+                        .await;
+                    return;
+                }
+                let _ =
+                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
         Some(tls::Acceptor::Rustls(tls_config)) => {

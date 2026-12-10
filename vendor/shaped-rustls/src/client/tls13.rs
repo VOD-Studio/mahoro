@@ -507,6 +507,12 @@ fn start_key_exchange_for_group(
     group: NamedGroup,
     plan: Option<&ClientHelloPlan>,
 ) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+    if let Some(starter) = plan.and_then(|plan| plan.key_exchange_starter.as_ref()) {
+        if let Some(key_exchange) = starter.start_key_exchange(group)? {
+            return Ok(key_exchange);
+        }
+    }
+
     if matches!(
         group,
         NamedGroup::X25519 | NamedGroup::X25519MLKEM768 | NamedGroup::Unknown(0x6399)

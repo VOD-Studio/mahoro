@@ -201,9 +201,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
         server_name: &str,
     ) -> Result<Self, TlsClientError> {
         let conn = fingerprint::connection(options, server_name, false, HelloEncoding::Preset)?;
-        Self::handshake(io, Session::ShapedClient(conn))
+        Self::connect_shaped_connection(io, conn)
             .await
             .map_err(TlsClientError::Io)
+    }
+
+    /// Completes a pre-built shaped rustls client handshake reading one TLS record at a time.
+    pub async fn connect_shaped_connection(
+        io: IO,
+        conn: rustls_shaped::ClientConnection,
+    ) -> io::Result<Self> {
+        Self::handshake(io, Session::ShapedClient(conn)).await
     }
 
     /// Accepts a rustls server connection and completes the handshake reading one TLS record

@@ -26,6 +26,7 @@ use mahoro_tls::ca::parse_fingerprint;
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
 use mahoro_tls::fingerprint;
 use mahoro_tls::jls::{FingerprintedJlsClient, JlsClient};
+use mahoro_tls::reality::{RealityClient, RealityClientConfig};
 use mahoro_tls::record_tls::RecordTlsStream;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
@@ -170,6 +171,7 @@ enum TlsLayer {
     ShadowTls(ShadowTlsClient),
     Restls(RestlsClient),
     Jls(JlsTransport),
+    Reality(RealityClient),
     TlsMirror(tlsmirror::Client),
 }
 
@@ -364,6 +366,29 @@ async fn wrap_server_tls(
                 stream,
                 peer,
                 tls_h2: Some(h2),
+            });
+        }
+        if let TlsLayer::Reality(reality) = tls.layer {
+            let server_name = tls
+                .options
+                .server_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(server);
+            let mut custom_ca = tls.options.custom_ca_pems.clone();
+            custom_ca.extend_from_slice(ctx.custom_trust_certificates());
+            let stream = reality
+                .connect(
+                    tcp,
+                    server_name,
+                    tls.options.client_fingerprint.as_deref(),
+                    &custom_ca,
+                )
+                .await?;
+            return Ok(ServerTransport {
+                stream: Box::new(stream),
+                peer,
+                tls_h2: None,
             });
         }
         if let TlsLayer::Restls(restls) = tls.layer {
@@ -2223,7 +2248,7 @@ impl VlessAdapter {
             ));
         };
         if !matches!(self.network, StreamNetwork::Tcp)
-            || !matches!(self.tls_layer, TlsLayer::Standard)
+            || !matches!(self.tls_layer, TlsLayer::Standard | TlsLayer::Reality(_))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2248,7 +2273,21 @@ impl VlessAdapter {
         options
             .custom_ca_pems
             .extend_from_slice(ctx.custom_trust_certificates());
-        let stream = if options
+        let stream = if let TlsLayer::Reality(reality) = &self.tls_layer {
+            let server_name = options
+                .server_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&self.server);
+            reality
+                .connect_record_tls(
+                    tcp,
+                    server_name,
+                    options.client_fingerprint.as_deref(),
+                    &options.custom_ca_pems,
+                )
+                .await?
+        } else if options
             .client_fingerprint
             .as_deref()
             .is_some_and(fingerprint::supported)
@@ -2588,12 +2627,15 @@ impl VmessAdapter {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
         } else if let Some(jls) = parse_v2ray_jls(fields, host, &self.network, ProxyType::Vmess)? {
             (jls, "JLS", "jls-opts")
+        } else if let Some(reality) = parse_reality(fields)? {
+            (TlsLayer::Reality(reality), "REALITY", "reality-opts")
         } else if let Some(mirror) = mirror {
             (TlsLayer::TlsMirror(mirror), "TLSMirror", "tlsmirror-opts")
         } else {
             return Ok(());
         };
         let is_mirror = matches!(layer, TlsLayer::TlsMirror(_));
+        let is_reality = matches!(layer, TlsLayer::Reality(_));
         if is_mirror {
             reject_conflicting_tls_options(fields, key, &[("reality-opts", &["public-key"])])?;
         } else {
@@ -2609,10 +2651,14 @@ impl VmessAdapter {
                 .map(|value| value.filter(|text| !text.is_empty()))
                 .map_err(|error| error.to_string())
         };
-        if self.mkcp.is_some() && !is_mirror {
+        if self.mkcp.is_some() && !is_mirror && !is_reality {
             return Err(format!("{name} only supports TCP transports"));
         }
-        let default_host = if is_mirror { &self.server } else { host };
+        let default_host = if is_mirror || is_reality {
+            &self.server
+        } else {
+            host
+        };
         tls.server_name = text("servername")?.or_else(|| Some(default_host.to_owned()));
         tls.certificate_name = text("name-cert-verify")?;
         if matches!(layer, TlsLayer::ShadowTls(_)) {
@@ -2660,6 +2706,24 @@ impl VmessAdapter {
                 stream = tokio::time::timeout(DEFAULT_TCP_TIMEOUT, async {
                     if let TlsLayer::TlsMirror(client) = self.tls_layer.as_ref() {
                         return client.connect(stream, options, &self.server, ctx).await;
+                    }
+                    if let TlsLayer::Reality(client) = self.tls_layer.as_ref() {
+                        let server_name = options
+                            .server_name
+                            .as_deref()
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(&self.server);
+                        let mut custom_ca = options.custom_ca_pems.clone();
+                        custom_ca.extend_from_slice(ctx.custom_trust_certificates());
+                        let s = client
+                            .connect(
+                                stream,
+                                server_name,
+                                options.client_fingerprint.as_deref(),
+                                &custom_ca,
+                            )
+                            .await?;
+                        return Ok::<BoxedStream, io::Error>(Box::new(s));
                     }
                     let (stream, _) =
                         connect_standard_tls(stream, options, &self.server, false, ctx).await?;
@@ -2923,11 +2987,23 @@ fn parse_shadow_tls(
     Ok(Some(client))
 }
 
+fn security_mode_label(layer: &str) -> &str {
+    match layer {
+        "shadow-tls-opts" => "ShadowTLS",
+        "restls-opts" => "Restls",
+        "jls-opts" => "JLS",
+        "reality-opts" => "REALITY",
+        "tlsmirror-opts" => "TLSMirror",
+        other => other,
+    }
+}
+
 fn reject_conflicting_tls_options(
     fields: &StructureDecoder<'_>,
     selected: &str,
     alternatives: &[(&str, &[&str])],
 ) -> Result<(), String> {
+    let mut modes = vec![security_mode_label(selected)];
     for &(layer, keys) in alternatives {
         let other = match fields.get(layer) {
             None | Some(DynValue::Null) => continue,
@@ -2939,11 +3015,42 @@ fn reject_conflicting_tls_options(
                 .get_string_opt(key)
                 .map_err(|error| error.to_string())?;
             if value.is_some_and(|value| !value.is_empty()) {
-                return Err(format!("{selected} cannot be combined with {layer}"));
+                modes.push(security_mode_label(layer));
+                break;
             }
         }
     }
+    if modes.len() > 1 {
+        return Err(format!(
+            "security modes are mutually exclusive: {}",
+            modes.join(", ")
+        ));
+    }
     Ok(())
+}
+
+fn parse_reality(fields: &StructureDecoder<'_>) -> Result<Option<RealityClient>, String> {
+    let options = match fields.get("reality-opts") {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
+        Some(_) => return Err("'reality-opts' is not a map".to_owned()),
+    };
+    let text = |key| {
+        options
+            .get_string_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    };
+    let public_key = text("public-key")?;
+    let short_id = text("short-id")?;
+    let support_x25519mlkem768 = options
+        .get_bool_opt("support-x25519mlkem768")
+        .map(Option::unwrap_or_default)
+        .map_err(|error| error.to_string())?;
+    Ok(
+        RealityClientConfig::parse(&public_key, &short_id, support_x25519mlkem768)?
+            .map(RealityClient::new),
+    )
 }
 
 fn parse_restls(
@@ -3887,6 +3994,8 @@ fn parse_base_proxy(
                 ProxyType::Trojan,
             )? {
                 adapter.tls_layer = jls;
+            } else if let Some(reality) = parse_reality(&fields)? {
+                adapter.tls_layer = TlsLayer::Reality(reality);
             }
             if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {
                 adapter.ss_cipher = Some(trojan::TrojanCipher::new(&ss.method, &ss.password)?);
@@ -3901,6 +4010,7 @@ fn parse_base_proxy(
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
             let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
+            let reality = parse_reality(&fields)?;
             let flow = get_str(map, "flow");
             let encryption = fields
                 .get_string_opt("encryption")
@@ -3912,6 +4022,7 @@ fn parse_base_proxy(
                     &[
                         ("shadow-tls-opts", &["password"]),
                         ("restls-opts", &["password"]),
+                        ("reality-opts", &["public-key"]),
                     ],
                 )?;
                 if tls.is_none() {
@@ -3919,6 +4030,19 @@ fn parse_base_proxy(
                 }
                 if get_str(map, "network").as_deref() == Some("xhttp") {
                     return Err("VLESS JLS over XHTTP is unavailable".to_owned());
+                }
+            } else if reality.is_some() {
+                reject_conflicting_tls_options(
+                    &fields,
+                    "reality-opts",
+                    &[
+                        ("shadow-tls-opts", &["password"]),
+                        ("restls-opts", &["password"]),
+                        ("jls-opts", &["username", "password"]),
+                    ],
+                )?;
+                if tls.is_none() {
+                    return Err("REALITY requires TLS".to_owned());
                 }
             }
             let mut adapter = VlessAdapter::new(
@@ -3934,6 +4058,8 @@ fn parse_base_proxy(
             )?;
             if let Some(jls) = jls {
                 adapter.tls_layer = jls;
+            } else if let Some(reality) = reality {
+                adapter.tls_layer = TlsLayer::Reality(reality);
             } else if let Some(tls) = &mut adapter.tls {
                 let text = |key| {
                     fields

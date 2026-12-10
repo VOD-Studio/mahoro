@@ -8,6 +8,7 @@ pub mod http;
 pub mod hysteria2;
 pub mod jls;
 pub mod mixed;
+pub mod reality;
 pub mod realm;
 pub mod restls;
 pub mod shadow_tls;

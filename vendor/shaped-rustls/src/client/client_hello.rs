@@ -143,6 +143,16 @@ pub trait ObservesX25519KeyShare: fmt::Debug + Send + Sync {
     fn observe_x25519_key_share(&self, public_key: &[u8; 32]) -> Result<(), Error>;
 }
 
+/// Starts a custom TLS 1.3 key exchange for a specific named group.
+pub trait StartsKeyExchange: fmt::Debug + Send + Sync {
+    /// Optionally starts a custom key exchange for `group`.
+    /// Returning `Ok(None)` falls back to the configured `CryptoProvider`.
+    fn start_key_exchange(
+        &self,
+        group: NamedGroup,
+    ) -> Result<Option<Box<dyn crate::crypto::ActiveKeyExchange>>, Error>;
+}
+
 /// A bounded legacy session id for ClientHello customization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientHelloSessionId(Vec<u8>);
@@ -1224,6 +1234,7 @@ pub struct ClientHelloPlan {
     pub(crate) finalizer: Option<Arc<dyn FinalizesClientHello>>,
     pub(crate) unfinalized_retry: Option<Box<ClientHelloPlan>>,
     pub(crate) fixed_x25519: Option<FixedX25519KeyShare>,
+    pub(crate) key_exchange_starter: Option<Arc<dyn StartsKeyExchange>>,
     pub(crate) extension_order: Option<ClientHelloExtensionOrder>,
     pub(crate) extensions: Option<ClientHelloExtensionPlan>,
     pub(crate) forced_extensions: Option<ClientHelloForcedExtensions>,
@@ -1298,6 +1309,12 @@ impl ClientHelloPlan {
     /// Use fixed X25519 key share material.
     pub fn with_fixed_x25519(mut self, key_share: FixedX25519KeyShare) -> Self {
         self.fixed_x25519 = Some(key_share);
+        self
+    }
+
+    /// Use a custom TLS 1.3 key exchange starter for selected groups.
+    pub fn with_key_exchange_starter(mut self, starter: Arc<dyn StartsKeyExchange>) -> Self {
+        self.key_exchange_starter = Some(starter);
         self
     }
 

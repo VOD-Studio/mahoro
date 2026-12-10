@@ -12,6 +12,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use mahoro_tls::reality::RealityServerStream;
 use mahoro_tls::record_tls::RecordTlsStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use uuid::Uuid;
@@ -72,6 +73,31 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for RecordTlsStrea
 
     fn enable_bulk_tls(&mut self) {
         RecordTlsStream::enable_bulk_tls(self);
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for RealityServerStream<IO> {
+    fn check_vision_supported(&self) -> io::Result<()> {
+        if !self.is_tls13() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, ERR_NOT_TLS13));
+        }
+        Ok(())
+    }
+
+    fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        RealityServerStream::drain_tls_plaintext(self, dst)
+    }
+
+    fn enable_direct_read(&mut self) {
+        RealityServerStream::enable_direct_read(self);
+    }
+
+    fn poll_enable_direct_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        RealityServerStream::poll_enable_direct_write(self, cx)
+    }
+
+    fn enable_bulk_tls(&mut self) {
+        RealityServerStream::enable_bulk_tls(self);
     }
 }
 

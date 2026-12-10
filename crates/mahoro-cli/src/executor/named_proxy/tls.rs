@@ -8,9 +8,10 @@ use std::sync::{Arc, RwLock};
 
 use axum_server::tls_rustls::RustlsConfig;
 use mahoro_core::config::{
-    Hysteria2RealmOptions, JlsListener, RawTls, RestlsListener, TlsMirrorListener,
+    Hysteria2RealmOptions, JlsListener, RawTls, RealityListener, RestlsListener, TlsMirrorListener,
 };
 use mahoro_inbound::jls::JlsService;
+use mahoro_inbound::reality::RealityService;
 use mahoro_inbound::restls::RestlsService;
 use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
@@ -155,6 +156,7 @@ pub(super) fn load_realm_client(
 pub(super) enum Acceptor {
     Rustls(RustlsConfig),
     Jls(Arc<JlsService>),
+    Reality(Arc<RealityService>),
     Restls(Arc<RestlsService>),
     TlsMirror(Arc<TlsMirrorListener>),
     #[cfg(feature = "controller-ech")]
@@ -212,6 +214,13 @@ impl ProxyTls {
     pub(super) fn jls(options: &JlsListener) -> Result<Self, String> {
         Ok(Self {
             acceptor: Acceptor::Jls(Arc::new(JlsService::new(options)?)),
+            _reload: None,
+        })
+    }
+
+    pub(super) fn reality(options: &RealityListener) -> Result<Self, String> {
+        Ok(Self {
+            acceptor: Acceptor::Reality(Arc::new(RealityService::new(options)?)),
             _reload: None,
         })
     }

@@ -38,6 +38,7 @@ pub struct NamedProxyConfig {
     pub shadow_tls: Option<ShadowTls>,
     pub jls: Option<JlsListener>,
     pub restls: Option<RestlsListener>,
+    pub reality: Option<RealityListener>,
     pub tlsmirror: Option<TlsMirrorListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
@@ -111,6 +112,40 @@ impl std::fmt::Debug for JlsListener {
             .field("sni", &self.sni)
             .field("alpn", &self.alpn)
             .field("rate_limit", &self.rate_limit)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RealityFallbackLimit {
+    pub after_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub burst_bytes_per_sec: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RealityListener {
+    pub destination: String,
+    pub private_key: String,
+    pub short_ids: Vec<String>,
+    pub server_names: Vec<String>,
+    pub max_time_difference: i64,
+    pub proxy: String,
+    pub limit_fallback_upload: RealityFallbackLimit,
+    pub limit_fallback_download: RealityFallbackLimit,
+}
+
+impl std::fmt::Debug for RealityListener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RealityListener")
+            .field("destination", &self.destination)
+            .field("short_id_count", &self.short_ids.len())
+            .field("server_names", &self.server_names)
+            .field("max_time_difference", &self.max_time_difference)
+            .field("proxy", &self.proxy)
+            .field("limit_fallback_upload", &self.limit_fallback_upload)
+            .field("limit_fallback_download", &self.limit_fallback_download)
             .finish_non_exhaustive()
     }
 }
@@ -374,20 +409,16 @@ impl NamedProxyConfig {
         let is_hysteria2 = kind == "hysteria2";
         let is_tuic = kind == "tuic";
         let is_realm = kind == "hysteria2-realm";
-        if !trojan
-            && !is_anytls
-            && !is_vless
-            && !is_vmess
-            && !is_shadowsocks
-            && !is_snell
-            && !is_shadowquic
-            && !matches!(fields.get("reality-config"), None | Some(DynValue::Null))
-        {
-            return Err(ConfigError::Validation(format!(
-                "listener {index}: REALITY is unavailable for named {kind} listeners"
-            )));
-        }
+        let supports_reality = matches!(
+            kind,
+            "http" | "socks" | "mixed" | "trojan" | "vless" | "vmess"
+        );
         let mut errors = Vec::new();
+        let reality = if supports_reality {
+            collect_error(&mut errors, decode_reality(fields.get("reality-config")))
+        } else {
+            None
+        };
         let user_fields: &[&str] = if trojan {
             &["password"]
         } else {
@@ -675,6 +706,7 @@ impl NamedProxyConfig {
             shadow_tls,
             jls,
             restls,
+            reality,
             tlsmirror,
             shadowsocks,
             snell,
@@ -834,7 +866,6 @@ fn tls_proxy_needs_extra_transport(
     native_restls: bool,
 ) -> bool {
     encrypted_transport_needed(fields, native_shadow_tls, native_jls, native_restls)
-        || !valid_optional_map(fields.get("reality-config"), inactive_reality)
 }
 
 fn encrypted_transport_needed(
@@ -1037,26 +1068,108 @@ fn parse_jls(value: Option<&DynValue>) -> Option<JlsListener> {
     })
 }
 
-fn inactive_reality(fields: &StructureDecoder<'_>) -> bool {
-    ["private-key", "dest", "short-id", "server-names"]
-        .iter()
-        .all(|key| fields.get(key).is_some())
-        && fields
-            .get_string_opt("private-key")
-            .is_ok_and(|key| key.is_none_or(|key| key.is_empty()))
-        && valid_text(fields, &["dest", "proxy"])
-        && valid_text_list(fields, "short-id")
-        && valid_text_list(fields, "server-names")
-        && fields.get_i64_opt("max-time-difference").is_ok()
-        && ["limit-fallback-upload", "limit-fallback-download"]
-            .iter()
-            .all(|key| {
-                valid_optional_map(fields.get(key), |limit| {
-                    ["after-bytes", "bytes-per-sec", "burst-bytes-per-sec"]
-                        .iter()
-                        .all(|field| limit.get_u64_opt(field).is_ok())
-                })
-            })
+fn decode_reality(value: Option<&DynValue>) -> Result<Option<RealityListener>, String> {
+    let map = match value {
+        None | Some(DynValue::Null) => return Ok(None),
+        Some(DynValue::Map(map)) => map,
+        Some(other) => {
+            return Err(format!(
+                "'reality-config' expected a map, got '{}'",
+                go_kind(Some(other))
+            ));
+        }
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(map);
+    let mut errors = Vec::new();
+    let dest = collect_error(&mut errors, decode_text(&fields, "dest", "dest"));
+    let private_key = collect_error(
+        &mut errors,
+        decode_text(&fields, "private-key", "private-key"),
+    );
+    let short_ids = collect_error(&mut errors, decode_text_list(&fields, "short-id"));
+    let server_names = collect_error(&mut errors, decode_text_list(&fields, "server-names"));
+    let max_time_difference =
+        collect_error(&mut errors, decode_int(&fields, "max-time-difference"));
+    let proxy = collect_error(&mut errors, decode_text(&fields, "proxy", "proxy"));
+    let limit_fallback_upload = collect_error(
+        &mut errors,
+        decode_reality_limit(fields.get("limit-fallback-upload"), "limit-fallback-upload"),
+    );
+    let limit_fallback_download = collect_error(
+        &mut errors,
+        decode_reality_limit(
+            fields.get("limit-fallback-download"),
+            "limit-fallback-download",
+        ),
+    );
+    let unset: Vec<_> = ["dest", "private-key", "server-names", "short-id"]
+        .into_iter()
+        .filter(|key| fields.get(key).is_none())
+        .collect();
+    if !unset.is_empty() {
+        errors.push(format!(
+            "'reality-config' has unset fields: {}",
+            unset.join(", ")
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(super::diagnostic::format_without_arguments(&errors.join(",")).into_owned());
+    }
+    if private_key.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(RealityListener {
+        destination: dest,
+        private_key,
+        short_ids,
+        server_names,
+        max_time_difference,
+        proxy,
+        limit_fallback_upload,
+        limit_fallback_download,
+    }))
+}
+
+fn decode_text_list(fields: &StructureDecoder<'_>, key: &str) -> Result<Vec<String>, String> {
+    match fields.get(key) {
+        None | Some(DynValue::Null) => Ok(Vec::new()),
+        Some(DynValue::Seq(_)) => fields
+            .get_string_slice_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string()),
+        Some(other) => Err(format!(
+            "'{key}' expected a slice, got '{}'",
+            go_kind(Some(other))
+        )),
+    }
+}
+
+fn decode_reality_limit(
+    value: Option<&DynValue>,
+    field: &str,
+) -> Result<RealityFallbackLimit, String> {
+    let map = match value {
+        None | Some(DynValue::Null) => return Ok(RealityFallbackLimit::default()),
+        Some(DynValue::Map(map)) => map,
+        Some(other) => {
+            return Err(format!(
+                "'{field}' expected a map, got '{}'",
+                go_kind(Some(other))
+            ));
+        }
+    };
+    let fields = StructureDecoder::new_proxy_or_inbound(map);
+    let decode_u64 = |key| -> Result<u64, String> {
+        fields
+            .get_u64_opt(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    };
+    Ok(RealityFallbackLimit {
+        after_bytes: decode_u64("after-bytes")?,
+        bytes_per_sec: decode_u64("bytes-per-sec")?,
+        burst_bytes_per_sec: decode_u64("burst-bytes-per-sec")?,
+    })
 }
 
 fn valid_optional_map(
@@ -1306,8 +1419,6 @@ mod tests {
             r#"{"res-tls":{"enable":false}}"#,
             r#"{"jls-config":{"enable":true,"dest":"localhost:443","users":[{}]}}"#,
             r#"{"jls-config":{"enable":false,"dest":"localhost:443","users":[{}]}}"#,
-            r#"{"reality-config":{"private-key":"key","dest":"localhost:443","server-names":[],"short-id":[]}}"#,
-            r#"{"reality-config":{"private-key":"","dest":"localhost:443","server-names":[],"short-id":"abc"}}"#,
         ] {
             let entry = serde_json::from_str(options).unwrap();
             let fields = StructureDecoder::new_proxy_or_inbound(&entry);

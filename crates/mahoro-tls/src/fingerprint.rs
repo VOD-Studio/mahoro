@@ -53,6 +53,13 @@ pub(crate) fn jls_user_agent(name: &str) -> &'static str {
     }
 }
 
+pub(crate) fn reuses_hybrid_x25519(name: &str) -> bool {
+    matches!(
+        BrowserProfile::named(name),
+        Some(BrowserProfile::Firefox148)
+    )
+}
+
 /// Connects with the selected browser preset. On failure, returns the carrier
 /// so the caller can drain any TLS alert that was queued during the handshake.
 pub async fn connect<IO>(
@@ -210,6 +217,12 @@ fn configure_client(
         {
             Arc::make_mut(&mut randomized).configure_jls_alpn(&options.alpn);
         }
+        if let HelloEncoding::Reality {
+            support_x25519mlkem768: false,
+        } = encoding
+        {
+            Arc::make_mut(&mut randomized).remove_x25519mlkem768();
+        }
         randomized.configure_groups(provider_config);
         let tls13 = randomized.tls13();
         let legacy_tls = randomized.legacy_tls();
@@ -291,12 +304,19 @@ pub(crate) enum HelloEncoding {
     Standard,
     Restls,
     Jls { explicit_alpn: bool },
+    Reality { support_x25519mlkem768: bool },
 }
 
 impl HelloEncoding {
     fn allows_group(self, group: NamedGroup) -> bool {
-        // uTLS rewrites supported_groups and key_share for ShadowTLS v2.
-        self != Self::ShadowTlsV2 || group != NamedGroup::X25519MLKEM768
+        // uTLS strips X25519MLKEM768 for ShadowTLS v2 and for REALITY when disabled.
+        match self {
+            Self::ShadowTlsV2
+            | Self::Reality {
+                support_x25519mlkem768: false,
+            } => group != NamedGroup::X25519MLKEM768,
+            _ => true,
+        }
     }
 }
 

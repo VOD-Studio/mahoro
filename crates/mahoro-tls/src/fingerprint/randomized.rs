@@ -72,13 +72,17 @@ pub(super) struct Randomized {
 
 impl Randomized {
     pub(super) fn configure_shadow_tls_v2(&mut self, http1_only: bool) {
+        self.remove_x25519mlkem768();
+        if http1_only && !self.extensions.contains(&ALPN) {
+            self.extensions.push(ALPN);
+        }
+    }
+
+    pub(super) fn remove_x25519mlkem768(&mut self) {
         self.groups
             .retain(|&group| group != NamedGroup::X25519MLKEM768);
         self.shares
             .retain(|&group| group != NamedGroup::X25519MLKEM768);
-        if http1_only && !self.extensions.contains(&ALPN) {
-            self.extensions.push(ALPN);
-        }
     }
 
     pub(super) fn configure_shadow_tls_v3(&mut self, http1_only: bool) {

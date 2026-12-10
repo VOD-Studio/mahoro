@@ -23,6 +23,7 @@ pub mod openssl_ech;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_quic;
 pub mod quic;
+pub mod reality;
 pub mod record_tls;
 pub mod time;
 
