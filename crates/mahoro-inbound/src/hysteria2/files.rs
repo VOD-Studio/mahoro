@@ -34,7 +34,7 @@ pub fn file_masquerade(root: PathBuf) -> MasqueradeHandler {
     let root = Arc::new(root);
     Arc::new(move |request| {
         let root = root.clone();
-        Box::pin(async move { serve_path(&root, request).await })
+        Box::pin(async move { serve_path(&root, request.map(drop)).await })
     })
 }
 

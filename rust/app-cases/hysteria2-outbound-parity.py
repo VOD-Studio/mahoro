@@ -491,6 +491,85 @@ def exercise_file_masquerade(binary, original, probe, directory, target_port, ud
     return cases, observed
 
 
+@contextmanager
+def http_origin(probe, tls_paths):
+    port, = free_ports(1)
+    with subprocess.Popen([probe, "hysteria2-http-upstream", f"{LOOPBACK}:{port}", *tls_paths]) as child:
+        try:
+            for _ in range(100):
+                try:
+                    with socket.create_connection((LOOPBACK, port), timeout=0.1):
+                        break
+                except ConnectionRefusedError:
+                    assert child.poll() is None, child.returncode
+                    time.sleep(0.02)
+            else:
+                raise AssertionError("HTTP origin did not accept connections")
+            yield port
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+def exercise_reverse_masquerade(binary, probe, directory, identity, origin, scheme, mode, *, reject=False):
+    ctl, mixed, port = free_ports(3)
+    host = "::1" if mode == "salamander" else LOOPBACK
+    address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    cert, key = identity
+    framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
+    fallback = Path(directory, f"reverse-fallback-{ctl}.log")
+    listener = {
+        "type": "hysteria2", "name": "REVERSE", "listen": host, "port": port,
+        "users": {"fixture": PASSWORD}, "certificate": cert.read_text(), "private-key": key.read_text(),
+        "masquerade": f"{scheme}://{LOOPBACK}:{origin}/site%2Fbase/?configured=1", **framing,
+    }
+    rules = ["MATCH,REJECT"] if reject else ["IN-TYPE,INNER,DIRECT", "MATCH,REJECT"]
+    config = {"mixed-port": mixed, "mode": "rule", "ipv6": True, "listeners": [listener], "rules": rules}
+    body = bytes(range(256)) * 512
+
+    def case(path, method="GET", authority="incoming.example:8443", data=b"", **headers):
+        return {"path": path, "method": method, "authority": authority, "headers": headers,
+                "body": base64.b64encode(data).decode()}
+
+    cases = [case("/resource?request=2", **{"x-echo": "yes", "forwarded": "for=10.0.0.1",
+                                          "x-forwarded-for": "10.0.0.1", "te": "trailers"})]
+    if not reject:
+        cases.extend([
+            case("/upload%2Fdata?one=a%2Bb&one=c", "POST", data=body, **{"x-echo": "large upload"}),
+            case("/resource", "HEAD"), case("/redirect"),
+            case("/auth", "POST", "hysteria", **{"hysteria-auth": "wrong"}),
+            case("/auth", "POST", "hysteria", **{"hysteria-auth": PASSWORD}),
+        ])
+    env = {"SKIP_SYSTEM_IPV6_CHECK": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with daemon(binary, json.dumps(config), ctl, mixed, env=env):
+        output = subprocess.check_output([probe, "hysteria2-http", address, mode, str(cert)],
+                                         input=json.dumps(cases), text=True, timeout=8)
+    rows = [json.loads(line) for line in output.splitlines()]
+    statuses = [row["status"] for row in rows]
+    assert not fallback.exists() or not fallback.read_bytes(), fallback
+    if reject:
+        assert statuses == [502] and not rows[0]["body"], rows
+        return
+    assert statuses == [200, 200, 200, 307, 200, 233], rows
+    assert rows[3]["headers"].get("Location") == ["/unchanged"] and not rows[2]["body"], rows
+    for idx, request_path, request_host, size, marker in (
+        (0, "/resource?configured=1&request=2", "incoming.example:8443", 0, "yes"),
+        (1, "/upload%2Fdata?configured=1&one=a%2Bb&one=c", "incoming.example:8443", len(body), "large upload"),
+        (4, "/auth?configured=1", "hysteria", 0, ""),
+    ):
+        reply = rows[idx]
+        received = json.loads(base64.b64decode(reply["body"]))
+        assert received == {"method": cases[idx]["method"], "path": "/site%2Fbase" + request_path,
+                            "host": request_host, "proto": "HTTP/2.0" if scheme == "https" else "HTTP/1.1",
+                            "echo": marker, "forwarded": "", "forwardedFor": "", "bodyLen": size,
+                            "bodyHash": hashlib.sha256(body if size else b"").hexdigest(),
+                            "trailers": "trailers" if idx == 0 else ""}, received
+        assert {name: set(values) for name, values in (reply["trailers"] or {}).items()} == {
+            "X-Upstream-Trailer": {"complete"},
+        }, reply
+        assert "X-Remove" not in reply["headers"], reply
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True)
@@ -501,15 +580,25 @@ def main():
     mode.add_argument("--cert-rotation", action="store_true")
     mode.add_argument("--ephemeral-tls", action="store_true")
     mode.add_argument("--file-masquerade", action="store_true")
+    mode.add_argument("--reverse-masquerade", action="store_true")
     parser.add_argument("--peer", help="pinned Go QUIC probe executable for TLS identity and HTTP/3 modes")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
-    if (args.cert_rotation or args.ephemeral_tls or args.file_masquerade) and not args.peer:
-        parser.error("TLS identity and file masquerade modes require --peer")
+    if (args.cert_rotation or args.ephemeral_tls or args.file_masquerade or args.reverse_masquerade) and not args.peer:
+        parser.error("TLS identity and masquerade modes require --peer")
     with tempfile.TemporaryDirectory(prefix="mahoro-hysteria2-outbound-") as directory, ExitStack() as stack:
         cert = certificate(directory)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
         udp = stack.enter_context(serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), socks["Echo"])))
+        if args.reverse_masquerade:
+            for scheme, tls_paths in (("http", ()), ("https", cert)):
+                origin = stack.enter_context(http_origin(args.peer, tls_paths))
+                for framing in ("plain", "salamander"):
+                    for binary in [args.original, *args.binaries]:
+                        exercise_reverse_masquerade(binary, args.peer, directory, cert, origin, scheme, framing)
+                        exercise_reverse_masquerade(binary, args.peer, directory, cert, origin, scheme, framing, reject=True)
+                        print(f"{Path(binary).name}: {framing} {scheme} reverse masquerade 7/7 passed", flush=True)
+            return
         if args.file_masquerade:
             for framing in ("plain", "salamander"):
                 reference = None

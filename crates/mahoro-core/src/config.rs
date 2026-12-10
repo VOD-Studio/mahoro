@@ -33,7 +33,7 @@ mod named_tunnel;
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
-pub use named_hysteria2::NamedHysteria2;
+pub use named_hysteria2::{Hysteria2Masquerade, NamedHysteria2};
 pub use named_proxy::{
     JlsListener, NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, NamedSnell,
     NamedVmessUser, RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2,

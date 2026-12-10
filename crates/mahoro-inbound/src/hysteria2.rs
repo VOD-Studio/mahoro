@@ -15,8 +15,10 @@ use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams};
 use crate::{ProxyConnection, ProxyRoute};
 
 mod files;
+mod reverse;
 
 pub use files::file_masquerade;
+pub use reverse::reverse_masquerade;
 
 pub async fn handle_request(
     request: Request,

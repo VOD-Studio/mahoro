@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -19,7 +20,13 @@ pub struct NamedHysteria2 {
     pub max_stream_window: u64,
     pub initial_connection_window: u64,
     pub max_connection_window: u64,
-    pub masquerade_file: Option<std::path::PathBuf>,
+    pub masquerade: Option<Hysteria2Masquerade>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Hysteria2Masquerade {
+    Files(PathBuf),
+    Upstream(url::Url),
 }
 
 impl fmt::Debug for NamedHysteria2 {
@@ -58,7 +65,7 @@ impl NamedHysteria2 {
             Some(key.into_bytes())
         };
         let masquerade = text("masquerade")?;
-        let masquerade_file = if masquerade.is_empty() {
+        let masquerade = if masquerade.is_empty() {
             None
         } else {
             let url = url::Url::parse(&masquerade)
@@ -68,11 +75,9 @@ impl NamedHysteria2 {
                     let path = percent_encoding::percent_decode_str(url.path())
                         .decode_utf8()
                         .map_err(|error| format!("parse masquerade URL: {error}"))?;
-                    Some(std::path::PathBuf::from(path.as_ref()))
+                    Some(Hysteria2Masquerade::Files(PathBuf::from(path.as_ref())))
                 }
-                "http" | "https" => {
-                    return Err("Hysteria 2 HTTP masquerade is not supported".to_owned());
-                }
+                "http" | "https" => Some(Hysteria2Masquerade::Upstream(url)),
                 scheme => return Err(format!("unknown masquerade URL scheme: {scheme}")),
             }
         };
@@ -113,7 +118,7 @@ impl NamedHysteria2 {
                 20 * 1024 * 1024,
             )?,
             max_connection_window: window("max-connection-receive-window", 20 * 1024 * 1024)?,
-            masquerade_file,
+            masquerade,
         })
     }
 }

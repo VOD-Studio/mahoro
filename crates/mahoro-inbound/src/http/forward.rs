@@ -29,13 +29,33 @@ pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata) -> ForwardClient {
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(2)
-        .build(TunnelConnector { tunnel, inbound })
+        .build(TunnelConnector {
+            tunnel,
+            inbound,
+            upstream: None,
+        })
 }
 
 #[derive(Clone)]
-pub(super) struct TunnelConnector {
+pub(crate) struct TunnelConnector {
     tunnel: Arc<Tunnel>,
     inbound: Metadata,
+    upstream: Option<(Uri, TlsConnector)>,
+}
+
+impl TunnelConnector {
+    pub(crate) fn fixed(
+        tunnel: Arc<Tunnel>,
+        inbound: Metadata,
+        target: Uri,
+        tls: TlsConnector,
+    ) -> Self {
+        Self {
+            tunnel,
+            inbound,
+            upstream: Some((target, tls)),
+        }
+    }
 }
 
 impl Service<Uri> for TunnelConnector {
@@ -50,6 +70,9 @@ impl Service<Uri> for TunnelConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let mut metadata = self.inbound.clone();
         let tunnel = self.tunnel.clone();
+        let (uri, upstream_tls) = self.upstream.as_ref().map_or((uri, None), |(target, tls)| {
+            (target.clone(), Some(tls.clone()))
+        });
         Box::pin(async move {
             let secure = uri.scheme_str() == Some("https");
             let host = uri
@@ -67,14 +90,20 @@ impl Service<Uri> for TunnelConnector {
             tokio::spawn(async move {
                 let _ = tunnel.handle_tcp(server, metadata).await;
             });
-            let stream: Box<dyn Transport> = if secure {
+            let (stream, h2): (Box<dyn Transport>, bool) = if secure {
                 let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-                let handshake = tls_connector()?.connect(name, client);
-                Box::new(tokio::time::timeout(Duration::from_secs(10), handshake).await??)
+                let connector = match upstream_tls.as_ref() {
+                    Some(connector) => connector,
+                    None => tls_connector()?,
+                };
+                let handshake = connector.connect(name, client);
+                let stream = tokio::time::timeout(Duration::from_secs(10), handshake).await??;
+                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                (Box::new(stream), h2)
             } else {
-                Box::new(client)
+                (Box::new(client), false)
             };
-            Ok(TokioIo::new(TunnelIo(stream)))
+            Ok(TokioIo::new(TunnelIo { stream, h2 }))
         })
     }
 }
@@ -108,11 +137,19 @@ fn tls_connector() -> io::Result<&'static TlsConnector> {
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 
-pub(super) struct TunnelIo(Box<dyn Transport>);
+pub(crate) struct TunnelIo {
+    stream: Box<dyn Transport>,
+    h2: bool,
+}
 
 impl Connection for TunnelIo {
     fn connected(&self) -> Connected {
-        Connected::new()
+        let connection = Connected::new();
+        if self.h2 {
+            connection.negotiated_h2()
+        } else {
+            connection
+        }
     }
 }
 
@@ -122,7 +159,7 @@ impl AsyncRead for TunnelIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
@@ -132,14 +169,14 @@ impl AsyncWrite for TunnelIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }

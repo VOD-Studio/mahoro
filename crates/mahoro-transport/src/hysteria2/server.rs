@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use http::{Method, Request as HttpRequest, Response, StatusCode};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -26,7 +26,7 @@ use crate::socks5::SocksAddr;
 
 use super::client::padding;
 use super::datagrams::{ServerAssociation, receive_server};
-use super::http3::{Bidi, Http3Connection};
+use super::http3::{Bidi, Http3Connection, Receive, Transmit};
 use super::tcp::{self, ServerStream};
 
 pub struct ServerOptions {
@@ -43,7 +43,8 @@ pub struct ServerOptions {
 
 pub type MasqueradeBody = UnsyncBoxBody<Bytes, io::Error>;
 pub type MasqueradeResponse = Pin<Box<dyn Future<Output = Response<MasqueradeBody>> + Send>>;
-pub type MasqueradeHandler = Arc<dyn Fn(HttpRequest<()>) -> MasqueradeResponse + Send + Sync>;
+pub type MasqueradeHandler =
+    Arc<dyn Fn(HttpRequest<MasqueradeBody>) -> MasqueradeResponse + Send + Sync>;
 
 #[derive(Clone, Copy)]
 pub struct UdpOptions {
@@ -270,15 +271,15 @@ async fn http_session(
                 let authenticated = authenticated.clone();
                 requests.spawn(async move {
                     let (request, stream) = request.resolve_request().await.map_err(io::Error::other)?;
-                    let reply = options.authenticate(&request, &controller, &authenticated);
-                    let response = match reply {
+                    let (send, receive) = stream.split();
+                    let response = match options.authenticate(&request, &controller, &authenticated) {
                         Some(rate) => auth_response(&rate, options.udp.is_some()),
                         None => match &options.masquerade {
-                            Some(handler) => handler(request).await,
+                            Some(handler) => handler(request.map(|()| request_body(receive))).await,
                             None => not_found(request.method() == Method::HEAD),
                         },
                     };
-                    send_response(stream, response).await
+                    send_response(send, response).await
                 });
             }
         }
@@ -340,7 +341,7 @@ impl Policy {
 }
 
 async fn send_response(
-    mut stream: RequestStream<Bidi, Bytes>,
+    mut stream: RequestStream<Transmit, Bytes>,
     response: Response<MasqueradeBody>,
 ) -> io::Result<()> {
     let (parts, mut body) = response.into_parts();
@@ -362,6 +363,21 @@ async fn send_response(
         }
     }
     stream.finish().await.map_err(io::Error::other)
+}
+
+fn request_body(stream: RequestStream<Receive, Bytes>) -> MasqueradeBody {
+    let frames = futures_util::stream::try_unfold(Some(stream), |stream| async move {
+        let Some(mut stream) = stream else {
+            return Ok(None);
+        };
+        if let Some(mut chunk) = stream.recv_data().await.map_err(io::Error::other)? {
+            let frame = http_body::Frame::data(chunk.copy_to_bytes(chunk.remaining()));
+            return Ok(Some((frame, Some(stream))));
+        }
+        let trailers = stream.recv_trailers().await.map_err(io::Error::other)?;
+        Ok(trailers.map(|trailers| (http_body::Frame::trailers(trailers), None)))
+    });
+    http_body_util::StreamBody::new(frames).boxed_unsync()
 }
 
 fn auth_response(rate: &str, udp_enabled: bool) -> Response<MasqueradeBody> {

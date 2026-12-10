@@ -17,6 +17,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	stdhttp "net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -115,6 +116,9 @@ func main() {
 		return
 	case "hysteria2-http":
 		probeHysteria2HTTP(os.Args[2], os.Args[3], os.Args[4])
+		return
+	case "hysteria2-http-upstream":
+		serveHysteria2HTTP(os.Args[2:])
 		return
 	}
 	addr, err := net.ResolveUDPAddr("udp", os.Args[1])
@@ -246,6 +250,7 @@ func probeHysteria2HTTP(address, mode, trustFile string) {
 	var input []struct {
 		Method, Path, Authority string
 		Headers                 map[string]string
+		Body                    []byte
 	}
 	check(json.NewDecoder(os.Stdin).Decode(&input))
 	withHysteria2HTTP(address, mode, hysteria2TLSProbeConfig(trustFile, nil), func(ctx context.Context, transport *http3.Transport, _ *quic.Conn) {
@@ -254,6 +259,10 @@ func probeHysteria2HTTP(address, mode, trustFile string) {
 			check(err)
 			target.Scheme, target.Host = "https", address
 			request := &http.Request{Method: item.Method, URL: target, Host: item.Authority, Header: make(http.Header)}
+			if len(item.Body) > 0 {
+				request.Body = io.NopCloser(bytes.NewReader(item.Body))
+				request.ContentLength = int64(len(item.Body))
+			}
 			for name, value := range item.Headers {
 				request.Header.Set(name, value)
 			}
@@ -263,10 +272,43 @@ func probeHysteria2HTTP(address, mode, trustFile string) {
 			check(err)
 			check(response.Body.Close())
 			check(json.NewEncoder(os.Stdout).Encode(map[string]any{
-				"status": response.StatusCode, "headers": response.Header, "body": body,
+				"status": response.StatusCode, "headers": response.Header, "body": body, "trailers": response.Trailer,
 			}))
 		}
 	})
+}
+
+func serveHysteria2HTTP(args []string) {
+	listener, err := net.Listen("tcp", args[0])
+	check(err)
+	defer listener.Close()
+	server := &stdhttp.Server{Handler: stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		if strings.HasSuffix(r.URL.Path, "/redirect") {
+			w.Header().Set("Location", "/unchanged")
+			w.WriteHeader(307)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		check(err)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Trailer", "X-Upstream-Trailer")
+		w.Header().Set("X-Upstream-Trailer", "complete")
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "X-Remove")
+			w.Header().Set("X-Remove", "hop-only")
+		}
+		check(json.NewEncoder(w).Encode(map[string]any{
+			"method": r.Method, "path": r.RequestURI, "host": r.Host, "proto": r.Proto,
+			"echo": r.Header.Get("X-Echo"), "forwarded": r.Header.Get("Forwarded"),
+			"forwardedFor": r.Header.Get("X-Forwarded-For"), "trailers": r.Header.Get("Te"),
+			"bodyLen": len(body), "bodyHash": fmt.Sprintf("%x", sha256.Sum256(body)),
+		}))
+	})}
+	if len(args) > 1 {
+		check(server.ServeTLS(listener, args[1], args[2]))
+	} else {
+		check(server.Serve(listener))
+	}
 }
 
 func probeHysteria2(address, mode, certHex string, udpEnabled bool) {

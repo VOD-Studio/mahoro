@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahoro_core::config::NamedProxyConfig;
+use mahoro_core::config::{Hysteria2Masquerade, NamedProxyConfig};
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::hysteria2::{Server, ServerOptions, UdpOptions};
 use quinn_jls::{TransportConfig, VarInt, congestion::BbrProfile};
@@ -45,6 +45,19 @@ pub(super) fn spawn(
     if !PATH_MTU_DISCOVERY_AVAILABLE {
         transport.mtu_discovery_config(None);
     }
+    let masquerade = match &options.masquerade {
+        Some(Hysteria2Masquerade::Files(path)) => {
+            Some(mahoro_inbound::hysteria2::file_masquerade(path.clone()))
+        }
+        Some(Hysteria2Masquerade::Upstream(url)) => {
+            let live = live.clone();
+            Some(mahoro_inbound::hysteria2::reverse_masquerade(
+                url.clone(),
+                move || live.borrow().running.tunnel.clone(),
+            )?)
+        }
+        None => None,
+    };
     let server = Server::bind(
         socket,
         tls,
@@ -60,10 +73,7 @@ pub(super) fn spawn(
                 mtu: options.udp_mtu,
                 idle_timeout: Duration::from_secs(300),
             }),
-            masquerade: options
-                .masquerade_file
-                .clone()
-                .map(mahoro_inbound::hysteria2::file_masquerade),
+            masquerade,
         },
         config.users.as_deref().unwrap_or_default(),
     )?;

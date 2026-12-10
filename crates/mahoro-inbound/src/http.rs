@@ -1,6 +1,6 @@
 //! HTTP proxy listener supporting CONNECT and HTTP/1 forwarding through the tunnel.
 
-mod forward;
+pub(crate) mod forward;
 
 use std::convert::Infallible;
 use std::io;
@@ -286,7 +286,7 @@ fn strip_proxy_headers(headers: &mut HeaderMap) {
     headers.remove("proxy-connection");
 }
 
-fn strip_hop_headers(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_headers(headers: &mut HeaderMap) {
     let nominated: Vec<_> = connection_names(headers).collect();
     for name in nominated {
         headers.remove(name);
