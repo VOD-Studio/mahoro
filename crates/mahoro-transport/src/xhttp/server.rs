@@ -39,6 +39,12 @@ use super::{
 };
 
 const ORPHAN_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Go's `http.DefaultMaxHeaderBytes`, which also bounds uplink data carried in headers.
+const MAX_HEADER_BYTES: usize = 1 << 20;
+/// Go's HTTP/2 server allows the header bytes plus ten typical fields of overhead.
+const MAX_HEADER_LIST_SIZE: u32 = (MAX_HEADER_BYTES + 10 * 32) as u32;
+/// Enough HTTP/1.1 header lines for header-placed uplink data in 64-byte chunks.
+const MAX_CHUNKED_HEADERS: usize = MAX_HEADER_BYTES / 64 + 128;
 const BODY_QUEUE: usize = 4;
 const WRITE_CHUNK: usize = 32 * 1024;
 const ERR_CLOSED_PIPE: &str = "io: read/write on closed pipe";
@@ -183,6 +189,8 @@ struct Limits {
 struct Inner {
     config: Config,
     path: String,
+    /// HTTP/1.1 header line limit, raised when uplink data can arrive in headers.
+    max_headers: Option<usize>,
     limits: Limits,
     max_buffered_posts: usize,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -203,6 +211,11 @@ impl Server {
         Ok(Self {
             inner: Arc::new(Inner {
                 path: config.normalized_path(),
+                max_headers: matches!(
+                    config.uplink_data_placement(),
+                    PLACEMENT_HEADER | PLACEMENT_AUTO
+                )
+                .then_some(MAX_CHUNKED_HEADERS),
                 config,
                 limits: Limits {
                     padding,
@@ -233,7 +246,12 @@ impl Server {
         builder
             .http1()
             .timer(TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(30));
+            .header_read_timeout(Duration::from_secs(30))
+            .max_buf_size(MAX_HEADER_BYTES + 64 * 1024);
+        if let Some(count) = self.inner.max_headers {
+            builder.http1().max_headers(count);
+        }
+        builder.http2().max_header_list_size(MAX_HEADER_LIST_SIZE);
         builder
             .serve_connection(TokioIo::new(io), service)
             .await

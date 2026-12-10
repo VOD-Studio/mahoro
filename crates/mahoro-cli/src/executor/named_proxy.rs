@@ -239,11 +239,10 @@ impl Authentication {
                 &config.padding_scheme,
             )?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
-            Ok(Self::Vless(Arc::new(VlessService::new(
-                &config.vless_users,
-                &config.vless_decryption,
-                config.mux,
-            )?)))
+            Ok(Self::Vless(Arc::new(
+                VlessService::new(&config.vless_users, &config.vless_decryption, config.mux)?
+                    .with_xhttp(config.xhttp.as_ref())?,
+            )))
         } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
             Ok(Self::Vmess(Arc::new(VmessService::with_alter_ids(
                 &config.vmess_users,
@@ -615,6 +614,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             websocket: !config.websocket_path.is_empty(),
             grpc: !config.grpc_service_name.is_empty(),
             mekya: config.mekya.is_some(),
+            xhttp: config.xhttp.is_some(),
         },
     )?;
     let security_modes = [
@@ -874,6 +874,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 if let Authentication::Vless(service) = auth
                     && config.grpc_service_name.is_empty()
                     && config.websocket_path.is_empty()
+                    && config.xhttp.is_none()
                     && sessions.is_none()
                 {
                     let _ = service
@@ -894,6 +895,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             if let Authentication::Vless(service) = auth
                 && config.grpc_service_name.is_empty()
                 && config.websocket_path.is_empty()
+                && config.xhttp.is_none()
                 && sessions.is_none()
             {
                 if let Ok(stream) = mahoro_tls::record_tls::RecordTlsStream::accept_server(
@@ -924,6 +926,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             if let Authentication::Vless(service) = auth
                 && config.grpc_service_name.is_empty()
                 && config.websocket_path.is_empty()
+                && config.xhttp.is_none()
                 && sessions.is_none()
             {
                 if let Ok(stream) = acceptor.accept_vision(stream).await {
@@ -1049,6 +1052,11 @@ where
             return service.handle(stream, connection, route, tunnel).await;
         }
         Authentication::Vless(service) => {
+            if service.uses_xhttp() {
+                return service
+                    .handle_xhttp(stream, connection, route, tunnel)
+                    .await;
+            }
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return service
                     .handle_http(

@@ -317,3 +317,37 @@ async fn wrong_paths_and_missing_padding_are_rejected() {
     );
     assert!(response.ends_with("invalid xpadding\n"), "{response}");
 }
+
+fn obfuscated(path: &str, mode: &str) -> Config {
+    Config {
+        path: path.to_owned(),
+        mode: mode.to_owned(),
+        x_padding_obfs_mode: true,
+        x_padding_key: "pad".to_owned(),
+        x_padding_header: "X-Pad".to_owned(),
+        x_padding_placement: PLACEMENT_COOKIE.to_owned(),
+        x_padding_method: "tokenish".to_owned(),
+        x_padding_bytes: "16-64".to_owned(),
+        session_placement: PLACEMENT_HEADER.to_owned(),
+        session_key: "X-Sid".to_owned(),
+        seq_placement: PLACEMENT_QUERY.to_owned(),
+        seq_key: "n".to_owned(),
+        uplink_data_placement: PLACEMENT_HEADER.to_owned(),
+        uplink_data_key: "X-Data".to_owned(),
+        uplink_chunk_size: "64-128".to_owned(),
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn obfuscated_placements_echo() {
+    let (address, _server) = echo_server(obfuscated("/xo", "")).await;
+    for mode in ["packet-up", "stream-up"] {
+        let mut config = obfuscated("/xo", mode);
+        config.host = "localhost".to_owned();
+        let client = Client::new(config, false).unwrap();
+        let reuse = client.reuse_set();
+        roundtrip(&client, &reuse, HttpVersion::Http2, address, 20).await;
+        roundtrip(&client, &reuse, HttpVersion::Http1, address, 70_000).await;
+    }
+}

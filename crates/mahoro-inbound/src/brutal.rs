@@ -31,6 +31,10 @@ impl Carrier {
         Self::nested("*gun.h2ConnWrapper", "*gun.Conn")
     }
 
+    pub(super) fn xhttp() -> Self {
+        Self::nested("*xhttp.Conn", "*xhttp.Conn")
+    }
+
     pub(super) fn configure(&self, rate: u64, padded: bool) -> Result<(), String> {
         match self {
             Self::Socket(socket) => socket

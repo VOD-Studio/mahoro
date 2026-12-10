@@ -28,6 +28,8 @@ pub struct NamedProxyConfig {
     pub grpc_service_name: String,
     /// The route for WebSocket and HTTPUpgrade.
     pub websocket_path: String,
+    /// The XHTTP handler of a VLESS listener (`xhttp-config`).
+    pub xhttp: Option<mahoro_transport::xhttp::Config>,
     pub trojan_ss: Option<TrojanSsOptions>,
     pub vless_users: Vec<NamedVlessUser>,
     pub vless_decryption: String,
@@ -435,6 +437,7 @@ impl NamedProxyConfig {
         };
         let mut grpc_service_name = String::new();
         let mut websocket_path = String::new();
+        let mut xhttp = None;
         let mut trojan_ss = None;
         let mut vless_users = Vec::new();
         let mut vless_decryption = String::new();
@@ -546,16 +549,31 @@ impl NamedProxyConfig {
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             jls = parse_jls(fields.get("jls-config"));
             restls = parse_restls(fields.get("res-tls"));
-            let xhttp = !valid_optional_map(fields.get("xhttp-config"), |options| {
+            let xhttp_enabled = !valid_optional_map(fields.get("xhttp-config"), |options| {
                 ["path", "host", "mode"].into_iter().all(|key| {
                     options
                         .get_string_opt(key)
                         .is_ok_and(|value| value.is_none_or(|text| text.is_empty()))
                 })
             });
+            if xhttp_enabled && let Some(DynValue::Map(options)) = fields.get("xhttp-config") {
+                xhttp = Some(collect_error(
+                    &mut errors,
+                    mahoro_transport::xhttp::Config::decode(
+                        &StructureDecoder::new_proxy_or_inbound(options),
+                        mahoro_transport::xhttp::Side::Server,
+                    )
+                    .map_err(|error| format!("xhttp-config: {error}")),
+                ));
+            }
+            // The reference serves WebSocket and gRPC behind the XHTTP handler. That pairing
+            // still runs in the Go implementation.
+            let shared_http =
+                xhttp_enabled && (!websocket_path.is_empty() || !grpc_service_name.is_empty());
             NamedProxyProtocol::Vless {
                 allow_insecure,
-                extra_transport: xhttp
+                extra_transport: shared_http
+                    || (xhttp_enabled && xhttp.is_none())
                     || tls_proxy_needs_extra_transport(
                         &fields,
                         shadow_tls.is_some(),
@@ -696,6 +714,7 @@ impl NamedProxyConfig {
             padding_scheme,
             grpc_service_name,
             websocket_path,
+            xhttp,
             trojan_ss,
             vless_users,
             vless_decryption,

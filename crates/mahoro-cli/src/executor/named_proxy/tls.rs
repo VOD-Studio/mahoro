@@ -173,11 +173,13 @@ pub(super) struct HttpProtocols {
     pub websocket: bool,
     pub grpc: bool,
     pub mekya: bool,
+    pub xhttp: bool,
 }
 
 impl HttpProtocols {
     fn alpn(self) -> Vec<Vec<u8>> {
-        match (self.grpc || self.mekya, self.websocket || self.mekya) {
+        let both = self.mekya || self.xhttp;
+        match (self.grpc || both, self.websocket || both) {
             (true, true) => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             (true, false) => vec![b"h2".to_vec()],
             (false, true) => vec![b"http/1.1".to_vec()],
@@ -187,7 +189,8 @@ impl HttpProtocols {
 
     #[cfg(feature = "controller-ech")]
     fn alpn_wire(self) -> Option<&'static [u8]> {
-        match (self.grpc || self.mekya, self.websocket || self.mekya) {
+        let both = self.mekya || self.xhttp;
+        match (self.grpc || both, self.websocket || both) {
             (true, true) => Some(b"\x02h2\x08http/1.1"),
             (true, false) => Some(b"\x02h2"),
             (false, true) => Some(b"\x08http/1.1"),

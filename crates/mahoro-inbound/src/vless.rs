@@ -16,6 +16,7 @@ use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::vless::encryption::ServerInstance as VlessDecryptionServer;
 use mahoro_transport::vless::vision::{ERR_UNSUPPORTED_OUTER, VisionCarrier, VisionStream};
 use mahoro_transport::vless::{self, CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION};
+use mahoro_transport::xhttp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::brutal::Carrier;
@@ -28,6 +29,7 @@ pub struct VlessService {
     users: HashMap<[u8; 16], (String, String)>,
     decryption: Option<Arc<VlessDecryptionServer>>,
     mux: MuxOptions,
+    xhttp: Option<xhttp::Server>,
 }
 
 impl VlessService {
@@ -45,7 +47,60 @@ impl VlessService {
             users: map,
             decryption,
             mux,
+            xhttp: None,
         })
+    }
+
+    /// Serves the listener through XHTTP (`xhttp-config`).
+    pub fn with_xhttp(mut self, config: Option<&xhttp::Config>) -> Result<Self, String> {
+        let Some(config) = config else {
+            return Ok(self);
+        };
+        if !matches!(
+            config.mode.as_str(),
+            "" | "auto" | "stream-up" | "stream-one" | "packet-up"
+        ) {
+            return Err("unsupported xhttp mode".to_owned());
+        }
+        self.xhttp = Some(xhttp::Server::new(config.clone())?);
+        Ok(self)
+    }
+
+    pub fn uses_xhttp(&self) -> bool {
+        self.xhttp.is_some()
+    }
+
+    /// Accepts XHTTP requests on one connection and handles each tunnel as a VLESS stream.
+    pub async fn handle_xhttp(
+        self: &Arc<Self>,
+        stream: impl MuxStream + 'static,
+        mut connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+    ) -> io::Result<()> {
+        let Some(server) = &self.xhttp else {
+            return self.handle_tcp(stream, connection, route, tunnel).await;
+        };
+        let name: Arc<str> = Arc::from(route.name);
+        let rule: Arc<str> = Arc::from(route.rule);
+        let proxy: Arc<str> = Arc::from(route.proxy);
+        connection.brutal = Carrier::xhttp();
+        let listener = self.clone();
+        server
+            .serve(stream, move |stream| {
+                let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
+                let (listener, tunnel, connection) =
+                    (listener.clone(), tunnel.clone(), connection.clone());
+                async move {
+                    let route = ProxyRoute {
+                        name: &name,
+                        rule: &rule,
+                        proxy: &proxy,
+                    };
+                    let _ = listener.handle_tcp(stream, connection, route, tunnel).await;
+                }
+            })
+            .await
     }
 
     pub async fn handle_http(
