@@ -32,7 +32,7 @@ async fn resolves_stun_servers_in_order_and_keeps_the_requested_family() {
         ],
         true,
         false,
-        async |host, ipv4, ipv6| {
+        |host, ipv4, ipv6| async move {
             assert_eq!(host, "stun.example");
             assert!(ipv4 && !ipv6);
             Ok(vec!["203.0.113.2".parse().unwrap(), "::1".parse().unwrap()])

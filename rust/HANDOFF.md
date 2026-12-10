@@ -212,11 +212,11 @@
 
 - Hysteria 2 UDP 业务使用客户端分配的会话 ID，通过同一条 QUIC 连接收发。固定版 `sing-quic` 服务实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，覆盖两条并发关联、空数据报、4 KiB 分片与重组、域名和 IPv6 目标、服务端停用 UDP、超限拒绝及连接关闭。单元测试核对两组交错 ID、乱序和重复分片。Rust 每条关联最多缓存 64 组未完成的分片，十秒未活动的分片状态失效。[Go 互通对端](app-cases/fixtures/hysteria-udp-peer.go)
 
-- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。Realm 仍待迁移。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
+- `type: hysteria2` 已接入守护进程的单端口 TCP 和 UDP 出站。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版命名入站各通过 **7/7** 组，覆盖 IPv4、IPv6 Salamander、SOCKS5 `dialer-proxy`、定速和自动拥塞协商、接收窗口和 UDP MTU 配置、中文口令、ALPN、证书固定、ECH、文件式客户端证书，以及错误口令或指纹。两条 TCP 流经同一 QUIC 源端口，并发 UDP 关联保留独立的回包来源。TCP 可以先于目标确认发送首段数据，与固定版 Mihomo 的延迟确认兼容。Front Door 回退日志为空。[守护进程出站实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - Hysteria 2 出站支持 `ports` 列表和区间，可省略 `port`。`hop-interval` 默认 30 秒，最小 5 秒，支持以区间随机取样。鉴权完成后切换远端端口，继续使用同一个本地 UDP 套接字或 SOCKS5 UDP 关联。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **3/3** 组，覆盖 IPv4、IPv6 Salamander 和经 SOCKS5 转发。实机观察到至少两个目标端口和同一个源端口，切换后的原有 TCP 流及两条 UDP 关联均继续转发。Front Door 回退日志为空。[端口跳跃实机对照](app-cases/hysteria2-outbound-parity.py)
 
-- 文件和 HTTP provider 可导入 `hy2://` 和 `hysteria2://`，支持明文和 Base64、默认端口、IPv6、端口列表、带宽、ALPN、Salamander 和 Go 用户信息转义。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **2/2** 组，验证两个同名节点的重命名、选择、真实 TCP/UDP 转发及订阅更新失败后保留节点。Realm 专用链接的配置字段已可解析，Realm 连接仍待接入。[URI 订阅实机对照](app-cases/hysteria2-outbound-parity.py)
+- 文件和 HTTP provider 可导入 `hy2://` 和 `hysteria2://`，支持明文和 Base64、默认端口、IPv6、端口列表、带宽、ALPN、Salamander 和 Go 用户信息转义。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **2/2** 组，验证两个同名节点的重命名、选择、真实 TCP/UDP 转发及订阅更新失败后保留节点。Realm 专用链接的配置字段已可解析，Realm 链接的 provider 实机对照待补。[URI 订阅实机对照](app-cases/hysteria2-outbound-parity.py)
 
 - 原生服务端在同一 QUIC 连接上接收 HTTP/3 请求及鉴权后的 TCP 流。固定版 `sing-quic` 客户端实测 IPv4 普通 UDP 和 IPv6 Salamander **2/2**，验证中文口令、默认 HTTP 404、错误口令、域名与 IPv6 目标、两条并发 TCP 流、单个目标拒绝及每流 128 KiB 回显。[Go 客户端对照探针](app-cases/fixtures/hysteria-udp-peer.go)
 
@@ -237,9 +237,11 @@
 ## Hysteria 2 Realm rendezvous
 
 - `listeners:` 支持 `type: hysteria2-realm`。同名监听器的多个端口共享注册、心跳、SSE、连接请求及应答。实测覆盖令牌与会话权限、全局与每个来源 IP 的注册上限、可信代理请求头、会话 60 秒过期及断开请求后重用 nonce。连接请求在 10 秒内收不到新地址时返回发出请求时服务端记录的地址。重载后已有 HTTP 连接保留原会话，新的连接使用新配置。
-- 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 HTTP、IPv6 HTTPS、客户端证书和 ECH 对照，并沿用固定版 Realm 的 HTTP/1.1 协商行为。固定版 Mihomo 的 Hysteria 2 客户端与服务端通过这三个 rendezvous 实例和本地 STUN 完成协商，随后均通过 128 KiB TCP 和真实 UDP 回显。Front Door 回退日志为空。Rust Hysteria 2 入出站的 `realm-opts` 接入仍待完成。[Realm 实机对照](app-cases/hysteria2-realm-parity.py)
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 均通过 HTTP、IPv6 HTTPS、客户端证书和 ECH 对照，并沿用固定版 Realm 的 HTTP/1.1 协商行为。固定版 Mihomo 的 Hysteria 2 客户端与服务端通过这三个 rendezvous 实例和本地 STUN 完成协商，随后均通过 128 KiB TCP 和真实 UDP 回显。Front Door 回退日志为空。Rust Hysteria 2 入站的 `realm-opts` 接入仍待完成。[Realm 实机对照](app-cases/hysteria2-realm-parity.py)
 
-- Realm 端点的 STUN 发现与 UDP 打洞底层已迁移。**5/5** 项验证覆盖 IPv4 和 IPv6、STUN 事务 ID 校验和重传、重复映射去重、匹配 nonce 的 HELLO/ACK 双向互通，以及 IPv4 相邻映射端口的扩展边界。打洞前后沿用同一个 UDP 套接字，实际地址由收到的握手报文确定。控制请求、入出站接线及与 QUIC 共用套接字的服务端收包分流仍待完成。[Go 对照探针](app-cases/fixtures/hysteria-realm-peer.go) · [固定版 STUN](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/stun.go) · [固定版打洞](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/punch_engine.go)
+- Realm 端点的 STUN 发现与 UDP 打洞底层已迁移。**5/5** 项验证覆盖 IPv4 和 IPv6、STUN 事务 ID 校验和重传、重复映射去重、匹配 nonce 的 HELLO/ACK 双向互通，以及 IPv4 相邻映射端口的扩展边界。打洞前后沿用同一个 UDP 套接字，实际地址由收到的握手报文确定。入站登记、心跳、事件订阅和与 QUIC 共用 UDP 套接字的服务端收包分流仍待完成。[Go 对照探针](app-cases/fixtures/hysteria-realm-peer.go) · [固定版 STUN](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/stun.go) · [固定版打洞](https://github.com/MetaCubeX/sing-quic/blob/1c242664697a/hysteria2/realm/punch_engine.go)
+
+- Hysteria 2 出站支持 `realm-opts`。固定版 Mihomo、独立 Mahoro 和 Front Door 对固定版 Mihomo 入站各通过 **6/6** 组，覆盖 IPv4、IPv6 Salamander、双栈 STUN、SOCKS5 拨号代理、307 重定向和启用双向 TLS、证书固定及独立证书验证名的 HTTPS。每组均通过 128 KiB TCP 和真实 UDP 回显，并核对 QUIC 沿用 STUN 观测到的源端口。三种二进制的 `-t` 校验共 **12/12**，覆盖启用、禁用、缺少控制服务器 URL 和端口跳跃冲突。Front Door 回退日志为空。[Realm 出站实机对照](app-cases/hysteria2-realm-parity.py)
 
 ## ShadowQUIC
 

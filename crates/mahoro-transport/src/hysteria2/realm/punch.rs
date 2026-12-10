@@ -4,8 +4,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
+
+use super::Datagram;
 
 const MAGIC: [u8; 8] = *b"HYRLMv1\0";
 const SALT_LEN: usize = 8;
@@ -86,7 +87,7 @@ pub struct PunchResult {
 
 /// Establishes a packet path using the socket whose mapped address was reported to the peer.
 pub async fn punch(
-    socket: &UdpSocket,
+    socket: &impl Datagram,
     peers: &[SocketAddr],
     metadata: PunchMetadata,
 ) -> io::Result<PunchResult> {

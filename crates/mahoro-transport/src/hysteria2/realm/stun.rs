@@ -1,11 +1,13 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use futures_util::future::try_join_all;
-use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
+
+use super::Datagram;
 
 const MAGIC: [u8; 4] = 0x2112_A442_u32.to_be_bytes();
 const HEADER: usize = 20;
@@ -19,12 +21,15 @@ const RETRY_TIMEOUTS: [Duration; 3] = [
 type TransactionId = [u8; 12];
 
 /// Resolves configured STUN targets with the proxy server DNS policy supplied by the caller.
-pub async fn resolve_stun_servers(
+pub async fn resolve_stun_servers<F>(
     servers: &[String],
     ipv4: bool,
     ipv6: bool,
-    resolve: impl AsyncFn(&str, bool, bool) -> io::Result<Vec<IpAddr>>,
-) -> io::Result<Vec<SocketAddr>> {
+    resolve: impl Fn(String, bool, bool) -> F + Send + Sync,
+) -> io::Result<Vec<SocketAddr>>
+where
+    F: Future<Output = io::Result<Vec<IpAddr>>> + Send,
+{
     let resolve = &resolve;
     let lists = try_join_all(servers.iter().map(|server| async move {
         let (host, port) = split_server(server);
@@ -37,7 +42,7 @@ pub async fn resolve_stun_servers(
         let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![ip.to_canonical()]
         } else {
-            resolve(host, ipv4, ipv6)
+            resolve(host.to_owned(), ipv4, ipv6)
                 .await
                 .map_err(|error| context(error, &format!("resolve STUN server: {server}")))?
         };
@@ -77,7 +82,10 @@ fn split_server(server: &str) -> (&str, &str) {
 
 /// Discovers the mapped addresses of the socket that will also be used for peer traffic.
 /// Call before starting another reader on the socket.
-pub async fn discover(socket: &UdpSocket, servers: &[SocketAddr]) -> io::Result<Vec<SocketAddr>> {
+pub async fn discover(
+    socket: &impl Datagram,
+    servers: &[SocketAddr],
+) -> io::Result<Vec<SocketAddr>> {
     if servers.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -105,7 +113,7 @@ pub async fn discover(socket: &UdpSocket, servers: &[SocketAddr]) -> io::Result<
         }
         for (server, id, request) in &requests {
             if pending.contains(id)
-                && let Err(error) = socket.send_to(request, server).await
+                && let Err(error) = socket.send_to(request, *server).await
             {
                 last_error = Some(context(error, &format!("send STUN request to {server}")));
             }

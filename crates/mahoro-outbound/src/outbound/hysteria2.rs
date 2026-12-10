@@ -27,6 +27,7 @@ use crate::adapter::{
 };
 
 mod hopping;
+mod realm;
 
 use hopping::Hopping;
 
@@ -48,6 +49,7 @@ struct CarrierConfig {
     client_files: Option<ClientKeyFiles>,
     transport: TransportConfig,
     hopping: Option<Hopping>,
+    realm: Option<realm::RealmConfig>,
     obfuscation: Option<Obfuscation>,
     password: String,
     send_bps: u64,
@@ -102,13 +104,9 @@ impl Hysteria2 {
         if port == 0 {
             return Err("invalid port".to_owned());
         }
-        if let Some(DynValue::Map(realm)) = fields.get("realm-opts")
-            && StructureDecoder::new_proxy_or_inbound(realm)
-                .get_bool_opt("enable")
-                .map_err(|error| error.to_string())?
-                .unwrap_or_default()
-        {
-            return Err("Hysteria 2 realm is not supported".to_owned());
+        let realm = realm::RealmConfig::decode(fields.get("realm-opts"), home)?;
+        if realm.is_some() && hopping.is_some() {
+            return Err("realm and port hopping are mutually exclusive".to_owned());
         }
         let obfuscation = if let Some(obfs) = nonempty("obfs")? {
             let key = match fields.get("obfs-password") {
@@ -202,6 +200,7 @@ impl Hysteria2 {
             client_files,
             transport,
             hopping,
+            realm,
             obfuscation,
             password: text("password")?.unwrap_or_default(),
             send_bps: bandwidth("up")?,
@@ -245,7 +244,13 @@ impl Hysteria2 {
         let roots = roots.to_vec();
         let connect = async move {
             let deadline = own_timeout.unwrap_or(context.dialer.default_options().connect_timeout);
-            let session = timeout(deadline, config.open(&context, &roots, deadline)).await??;
+            let opening = config.open(&context, &roots, deadline);
+            // Realm's STUN, rendezvous and UDP handshake have separate protocol timers.
+            let session = if config.realm.is_some() && own_timeout.is_none() {
+                opening.await?
+            } else {
+                timeout(deadline, opening).await??
+            };
             *active = Some(Active {
                 context: PooledDialContext::new(&context),
                 roots,
@@ -272,18 +277,6 @@ impl CarrierConfig {
         let mut options = context.dialer.default_options().clone();
         options.interface_name = self.interface.clone().or(options.interface_name);
         options.routing_mark = self.mark.or(options.routing_mark);
-        let peer = resolve_direct_udp_target(
-            context.resolver.proxy_server(),
-            &Metadata {
-                host: self.server.clone(),
-                dst_ip: self.server.parse().ok(),
-                dst_port: self.port,
-                ..Default::default()
-            },
-            self.preference,
-        )
-        .await?;
-
         let tls = ech::resolve(&self.tls, &self.server, context).await?;
         let mut tls = ClientKeyFiles::tls_options(&tls, self.client_files.as_ref())
             .await?
@@ -305,14 +298,33 @@ impl CarrierConfig {
             .map(Obfuscation::codec)
             .transpose()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let (endpoint, start_hopping) = if let Some(hopping) = &self.hopping {
-            let (endpoint, start) = hopping.endpoint(context, peer, &options, codec).await?;
-            (endpoint, Some(start))
+        let (endpoint, peer, start_hopping) = if let Some(realm) = &self.realm {
+            let (endpoint, peer) = realm
+                .endpoint(context, &options, self.preference, codec)
+                .await?;
+            (endpoint, peer, None)
         } else {
-            (
-                quic_socket::open_endpoint(context, peer, &options, codec).await?,
-                None,
+            let peer = resolve_direct_udp_target(
+                context.resolver.proxy_server(),
+                &Metadata {
+                    host: self.server.clone(),
+                    dst_ip: self.server.parse().ok(),
+                    dst_port: self.port,
+                    ..Default::default()
+                },
+                self.preference,
             )
+            .await?;
+            if let Some(hopping) = &self.hopping {
+                let (endpoint, start) = hopping.endpoint(context, peer, &options, codec).await?;
+                (endpoint, peer, Some(start))
+            } else {
+                (
+                    quic_socket::open_endpoint(context, peer, &options, codec).await?,
+                    peer,
+                    None,
+                )
+            }
         };
         let connection = endpoint
             .connect_with(config, peer, sni)

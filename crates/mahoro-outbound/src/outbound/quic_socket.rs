@@ -10,6 +10,7 @@ use mahoro_net::dialer::DialOptions;
 use mahoro_transport::hysteria::udp::{ObfuscatedSocket, PacketBatch, PacketCodec};
 use quinn_jls::udp::{RecvMeta, Transmit};
 use quinn_jls::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpSender};
+use tokio::net::UdpSocket;
 use tokio_util::sync::PollSender;
 
 use crate::adapter::{DatagramSocket, DialContext};
@@ -20,19 +21,21 @@ pub(super) async fn open_endpoint(
     options: &DialOptions,
     codec: Option<PacketCodec>,
 ) -> io::Result<Endpoint> {
-    let config = EndpointConfig::default();
-    let runtime = Arc::new(TokioRuntime);
     if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
-        return Endpoint::new_with_abstract_socket(
-            config,
-            None,
-            Box::new(RoutedSocket::with_codec(socket, peer, codec)),
-            runtime,
-        );
+        return routed_endpoint(socket, peer, codec);
     }
     let socket = context
         .dialer
         .bind_udp(wildcard_addr(peer), Some(options))?;
+    bound_endpoint(socket, codec)
+}
+
+pub(super) fn bound_endpoint(
+    socket: UdpSocket,
+    codec: Option<PacketCodec>,
+) -> io::Result<Endpoint> {
+    let config = EndpointConfig::default();
+    let runtime = Arc::new(TokioRuntime);
     if let Some(codec) = codec {
         Endpoint::new_with_abstract_socket(
             config,
@@ -43,6 +46,19 @@ pub(super) async fn open_endpoint(
     } else {
         Endpoint::new(config, None, socket.into_std()?, runtime)
     }
+}
+
+pub(super) fn routed_endpoint(
+    socket: Box<dyn DatagramSocket>,
+    peer: SocketAddr,
+    codec: Option<PacketCodec>,
+) -> io::Result<Endpoint> {
+    Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        Box::new(RoutedSocket::with_codec(socket, peer, codec)),
+        Arc::new(TokioRuntime),
+    )
 }
 
 pub(super) struct ConnectedProxy {

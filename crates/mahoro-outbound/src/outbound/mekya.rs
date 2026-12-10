@@ -13,7 +13,6 @@ use bytes::Bytes;
 use http::Uri;
 use http_body_util::Full;
 use hyper_util::client::legacy::Client as HyperClient;
-use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -21,9 +20,9 @@ use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::mekya::ClientOptions;
 use mahoro_transport::mkcp;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower_service::Service;
 
+use super::http_connection::HttpConnection;
 use super::{ClientKeyFiles, StreamTls, TlsLayer, VmessAdapter, dial_server_with_alpn};
 use crate::adapter::{BoxedStream, DialContext, PooledDialContext, with_remote_ip};
 
@@ -288,49 +287,5 @@ impl Service<Uri> for Connector {
                 h2,
             }))
         })
-    }
-}
-
-struct HttpConnection {
-    stream: BoxedStream,
-    h2: bool,
-}
-
-impl Connection for HttpConnection {
-    fn connected(&self) -> Connected {
-        let connection = Connected::new();
-        if self.h2 {
-            connection.negotiated_h2()
-        } else {
-            connection
-        }
-    }
-}
-
-impl AsyncRead for HttpConnection {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buffer)
-    }
-}
-
-impl AsyncWrite for HttpConnection {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
