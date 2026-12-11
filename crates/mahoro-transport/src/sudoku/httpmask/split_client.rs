@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ::http::Method;
+use ::http::{HeaderValue, Method};
 use bytes::Bytes;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf,
@@ -39,6 +39,21 @@ pub struct SplitClient(Arc<Transport>);
 impl SplitClient {
     pub fn new(authority: &str, tls: bool, dial: SplitDial) -> io::Result<Self> {
         Ok(Self(Arc::new(Transport::new(authority, tls, dial)?)))
+    }
+
+    /// Sends plaintext HTTP requests through a forward proxy on the dialed carrier.
+    pub fn new_forward_proxy(
+        authority: &str,
+        host: &str,
+        authorization: Option<HeaderValue>,
+        dial: SplitDial,
+    ) -> io::Result<Self> {
+        Ok(Self(Arc::new(Transport::new_forward_proxy(
+            authority,
+            host,
+            authorization,
+            dial,
+        )?)))
     }
 
     pub async fn connect(

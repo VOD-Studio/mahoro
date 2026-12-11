@@ -42,6 +42,7 @@ pub struct HttpConnection<S> {
     stream: S,
     h2: bool,
     peer: Option<IpAddr>,
+    forward_proxy: bool,
 }
 
 impl<S> HttpConnection<S> {
@@ -50,6 +51,7 @@ impl<S> HttpConnection<S> {
             stream,
             h2,
             peer: None,
+            forward_proxy: false,
         }
     }
 
@@ -57,11 +59,17 @@ impl<S> HttpConnection<S> {
         self.peer = peer;
         self
     }
+
+    /// Marks an HTTP/1 connection whose requests use absolute-form targets.
+    pub fn with_forward_proxy(mut self, enabled: bool) -> Self {
+        self.forward_proxy = enabled;
+        self
+    }
 }
 
 impl<S> Connection for HttpConnection<S> {
     fn connected(&self) -> Connected {
-        let mut connection = Connected::new();
+        let mut connection = Connected::new().proxy(self.forward_proxy);
         if let Some(peer) = self.peer {
             connection = connection.extra(peer);
         }

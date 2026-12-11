@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST};
+use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION};
 use http::uri::{Authority, Scheme};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt as _, Full};
@@ -40,7 +40,10 @@ pub type SplitDial =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<SplitDialed>> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
-struct Connector(SplitDial);
+struct Connector {
+    dial: SplitDial,
+    forward_proxy: bool,
+}
 
 impl Service<Uri> for Connector {
     type Response = TokioIo<HttpConnection<Box<dyn MuxStream>>>;
@@ -52,11 +55,14 @@ impl Service<Uri> for Connector {
     }
 
     fn call(&mut self, _url: Uri) -> Self::Future {
-        let dial = (self.0)();
+        let dial = (self.dial)();
+        let forward_proxy = self.forward_proxy;
         Box::pin(async move {
             let dialed = dial.await?;
             Ok(TokioIo::new(
-                HttpConnection::new(dialed.stream, dialed.http2).with_peer(dialed.peer),
+                HttpConnection::new(dialed.stream, dialed.http2)
+                    .with_peer(dialed.peer)
+                    .with_forward_proxy(forward_proxy),
             ))
         })
     }
@@ -67,24 +73,62 @@ pub(super) struct Transport {
     authority: Authority,
     host: HeaderValue,
     scheme: Scheme,
+    forward_proxy: Option<ForwardProxy>,
     closed: CancellationToken,
+}
+
+struct ForwardProxy {
+    authorization: Option<HeaderValue>,
 }
 
 impl Transport {
     pub(super) fn new(authority: &str, tls: bool, dial: SplitDial) -> io::Result<Self> {
-        let host = HeaderValue::from_str(authority).map_err(invalid_input)?;
+        Self::with_host(authority, authority, tls, dial, None)
+    }
+
+    pub(super) fn new_forward_proxy(
+        authority: &str,
+        host: &str,
+        authorization: Option<HeaderValue>,
+        dial: SplitDial,
+    ) -> io::Result<Self> {
+        let authorization = authorization.map(|mut value| {
+            value.set_sensitive(true);
+            value
+        });
+        Self::with_host(
+            authority,
+            host,
+            false,
+            dial,
+            Some(ForwardProxy { authorization }),
+        )
+    }
+
+    fn with_host(
+        authority: &str,
+        host: &str,
+        tls: bool,
+        dial: SplitDial,
+        forward_proxy: Option<ForwardProxy>,
+    ) -> io::Result<Self> {
+        let host = HeaderValue::from_str(host).map_err(invalid_input)?;
         let authority = authority.parse().map_err(invalid_input)?;
         let closed = CancellationToken::new();
         let pool = Client::builder(HttpExecutor(closed.clone()))
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(32)
-            .build(Connector(dial));
+            .build(Connector {
+                dial,
+                forward_proxy: forward_proxy.is_some(),
+            });
         Ok(Self {
             pool,
             authority,
             host,
             scheme: if tls { Scheme::HTTPS } else { Scheme::HTTP },
+            forward_proxy,
             closed,
         })
     }
@@ -162,6 +206,13 @@ impl Transport {
             .map_err(invalid_input)?;
         let headers = req.headers_mut();
         headers.insert(HOST, self.host.clone());
+        if let Some(authorization) = self
+            .forward_proxy
+            .as_ref()
+            .and_then(|proxy| proxy.authorization.as_ref())
+        {
+            headers.insert(PROXY_AUTHORIZATION, authorization.clone());
+        }
         for (name, value) in random_cover_headers() {
             let name = HeaderName::from_bytes(name.as_bytes()).expect("static HTTP cover header");
             if name != ACCEPT_ENCODING {
@@ -345,7 +396,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use http::StatusCode;
+    use http::{HeaderValue, StatusCode};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::time::timeout;
 
@@ -372,6 +423,7 @@ mod tests {
                 assert!(lower.contains("\r\nhost: disguise.test\r\n"));
                 assert!(lower.contains("\r\nx-sudoku-tunnel: poll\r\n"));
                 assert!(!lower.contains("\r\naccept-encoding:"));
+                assert!(!lower.contains("\r\nproxy-authorization:"));
                 let first = request.lines().next().unwrap();
                 let (status, body) = match first {
                     "GET /cover/session?ed=YWJj HTTP/1.1" => {
@@ -434,6 +486,62 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_uses_absolute_form_and_keeps_the_canonical_host() {
+        let dial: SplitDial = Arc::new(|| {
+            let (client, server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    line,
+                    "GET http://disguise.test:80/cover/session HTTP/1.1\r\n"
+                );
+                let mut headers = Vec::new();
+                loop {
+                    line.clear();
+                    assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push(line.clone());
+                }
+                assert!(headers.iter().any(|line| line == "host: disguise.test\r\n"));
+                assert!(
+                    headers
+                        .iter()
+                        .any(|line| { line == "proxy-authorization: Basic dGVzdDp0ZXN0\r\n" })
+                );
+                let body = "token=key_1\ncap=upload-seq";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                server.write_all(response.as_bytes()).await.unwrap();
+            });
+            Box::pin(async move {
+                Ok(SplitDialed {
+                    stream: Box::new(client),
+                    peer: None,
+                    http2: false,
+                })
+            })
+        });
+        let transport = Transport::new_forward_proxy(
+            "disguise.test:80",
+            "disguise.test",
+            Some(HeaderValue::from_static("Basic dGVzdDp0ZXN0")),
+            dial,
+        )
+        .unwrap();
+        let authorized = transport
+            .authorize(SplitMode::Stream, "cover", &[])
+            .await
+            .unwrap();
+        assert_eq!(authorized.paths.pull, "/cover/stream?token=key_1");
     }
 
     #[test]
