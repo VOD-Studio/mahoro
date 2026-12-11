@@ -397,7 +397,7 @@ pub fn parse_go_int(s: &str) -> Result<i64, GoIntError> {
 }
 
 /// Parses unsigned integer in Go `strconv.ParseUint(s, 0, 64)` base-0 format.
-fn parse_go_uint(s: &str) -> Result<u64, GoIntError> {
+pub fn parse_go_uint(s: &str) -> Result<u64, GoIntError> {
     let (base, digits, prefix) = match s.as_bytes() {
         [] => return Err(GoIntError::Syntax),
         [b'0', b'x' | b'X', _, ..] => (16, &s[2..], true),

@@ -474,8 +474,9 @@ impl NamedProxyConfig {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             NamedProxyProtocol::Sudoku
         } else if is_shadowquic {
+            let options = NamedShadowQuic::decode(&fields, &mut errors);
+            shadowquic = collect_error(&mut errors, options.map(Some));
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            shadowquic = collect_error(&mut errors, NamedShadowQuic::decode(&fields).map(Some));
             NamedProxyProtocol::ShadowQuic
         } else if is_hysteria2 {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));

@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Verify nested ShadowQUIC listener options through every config-test input."""
+
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+LISTENER = "listeners:\n  - name: fixture\n    type: shadowquic\n"
+MISSING_ADDR = "'jls-upstream' has unset fields: addr"
+REQUIRED_UPSTREAM = "'' has unset fields: jls-upstream"
+INVALID_VERSION = 'unsupported QUIC version "v3" (supported: v1, v2)'
+
+
+def wrong_type(field, expected, actual):
+    return f"'{field}' expected type '{expected}', got unconvertible type '{actual}'"
+
+
+def bad_rate(value, reason="invalid syntax"):
+    return (f"cannot parse 'jls-upstream.rate-limit' as int: strconv.ParseUint: "
+            f"parsing {value}: {reason}")
+
+
+CASES = (
+    ("omitted upstream", "", REQUIRED_UPSTREAM),
+    ("empty map", "    jls-upstream: {}\n", MISSING_ADDR),
+    ("partial map", "    jls-upstream: {sni: 'local host'}\n", MISSING_ADDR),
+    ("null upstream", "    jls-upstream: null\n", None),
+    ("null address", "    jls-upstream: {addr: null}\n", None),
+    ("empty address", "    jls-upstream: {addr: ''}\n", None),
+    ("quoted address", '    jls-upstream: {addr: "127.0.0.1:9"}\n', None),
+    ("normalized keys", '    JLS_UPSTREAM: {"ADDR": "127.0.0.1:9"}\n', None),
+    ("wrong upstream type", "    jls-upstream: false\n",
+     "'jls-upstream' expected a map, got 'bool'"),
+    ("wrong address type", "    jls-upstream: {addr: false}\n",
+     wrong_type("jls-upstream.addr", "string", "bool")),
+    ("wrong sibling types", "    jls-upstream: {proxy: false, sni: false}\n",
+     ",".join((wrong_type("jls-upstream.sni", "string", "bool"),
+               wrong_type("jls-upstream.proxy", "string", "bool"), MISSING_ADDR))),
+    ("wrong user and listen types",
+     "    jls-upstream: {}\n    users: [{password: false}]\n    listen: false\n",
+     ",".join((wrong_type("users[0].password", "string", "bool"),
+               "'users[0]' has unset fields: username", MISSING_ADDR,
+               wrong_type("listen", "string", "bool")))),
+    ("wrong zero-rtt type", "    jls-upstream: {}\n    zero-rtt: wrong\n",
+     f"{MISSING_ADDR},{wrong_type('zero-rtt', 'bool', 'string')}"),
+    ("quoted bad rate", r'    jls-upstream: {rate-limit: "bad \"quote\""}' + "\n",
+     ",".join((bad_rate(r'"bad \"quote\""'), MISSING_ADDR))),
+    ("empty rate", "    jls-upstream: {rate-limit: ''}\n",
+     ",".join((bad_rate('""'), MISSING_ADDR))),
+    ("percent in rate", "    jls-upstream: {rate-limit: '%s'}\n",
+     ",".join((bad_rate('"%!!(MISSING)!(MISSING)s(MISSING)"'), MISSING_ADDR))),
+    ("wrong rate type", "    jls-upstream: {rate-limit: false}\n",
+     f"{wrong_type('jls-upstream.rate-limit', 'uint64', 'bool')},{MISSING_ADDR}"),
+    ("overflowing rate", "    jls-upstream: {rate-limit: '18446744073709551616'}\n",
+     ",".join((bad_rate('"18446744073709551616"', "value out of range"), MISSING_ADDR))),
+    ("missing address with semantic version error",
+     "    jls-upstream: {}\n    quic-versions: [v3]\n", MISSING_ADDR),
+)
+
+
+def verify(binary, is_original):
+    with tempfile.TemporaryDirectory(prefix="shadowquic-listener-config-") as directory:
+        home = Path(directory)
+        config = home / "config.yaml"
+        fallback = home / "fallback.log"
+        env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        cases = (*CASES, (
+            "semantic version with valid address",
+            '    jls-upstream: {addr: "127.0.0.1:9"}\n    quic-versions: [v3]\n',
+            None if is_original else INVALID_VERSION,
+        ))
+        for name, payload, diagnostic in cases:
+            contents = (LISTENER + payload).encode()
+            config.write_bytes(contents)
+            for source, options, stdin in (
+                ("file", ["-f", config], None),
+                ("stdin", ["-f", "-"], contents),
+                ("base64", ["-config", base64.b64encode(contents).decode("ascii")], None),
+            ):
+                result = subprocess.run([binary, "-t", "-d", home, *options], input=stdin,
+                                        capture_output=True, timeout=10, env=env)
+                output = (result.stdout + result.stderr).decode()
+                context = (binary, name, source, result.returncode, output)
+                if diagnostic is None:
+                    assert result.returncode == 0 and "test is successful" in output, context
+                else:
+                    assert result.returncode == 1, context
+                    messages = [json.loads(line.split(" msg=", 1)[1])
+                                for line in output.splitlines() if " msg=\"listener 0:" in line]
+                    assert messages == [f"listener 0: {diagnostic}"], context
+                assert not fallback.exists() or not fallback.read_bytes(), context
+    print(f"{binary}: {len(cases)} listener cases passed through file, stdin and Base64", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", required=True, type=Path)
+    parser.add_argument("--build", type=Path)
+    parser.add_argument("--front-door", type=Path)
+    args = parser.parse_args()
+    verify(args.original.resolve(), is_original=True)
+    for binary in (args.build, args.front_door):
+        if binary is not None:
+            verify(binary.resolve(), is_original=False)
+
+
+if __name__ == "__main__":
+    main()

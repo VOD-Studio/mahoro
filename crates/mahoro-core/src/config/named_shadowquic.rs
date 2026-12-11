@@ -1,12 +1,13 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_common::structure::{DynValue, StructureDecoder, parse_go_uint};
 use mahoro_transport::shadowquic::{
     CongestionOptions, ServerBandwidth, ServerOptions, parse_versions,
 };
 
-use super::named_tunnel::{decode_flag, decode_text, go_kind};
+use super::diagnostic;
+use super::named_tunnel::{collect_error, decode_flag, decode_text, go_kind};
 use super::split_tunnel_address;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +18,12 @@ pub struct NamedShadowQuic {
 }
 
 impl NamedShadowQuic {
-    pub(super) fn decode(fields: &StructureDecoder<'_>) -> Result<Self, String> {
-        let upstream_fields = match fields.get("jls-upstream") {
+    pub(super) fn decode(
+        fields: &StructureDecoder<'_>,
+        errors: &mut Vec<String>,
+    ) -> Result<Self, String> {
+        let upstream_config = fields.get("jls-upstream");
+        let upstream_fields = match upstream_config {
             Some(DynValue::Map(upstream)) => StructureDecoder::new_proxy_or_inbound(upstream),
             None | Some(DynValue::Null) => StructureDecoder::new_proxy_or_inbound(&EMPTY_FIELDS),
             value => {
@@ -28,13 +33,31 @@ impl NamedShadowQuic {
                 ));
             }
         };
-        let upstream = decode_text(&upstream_fields, "addr", "jls-upstream.addr")?;
-        let proxy = decode_text(&upstream_fields, "proxy", "jls-upstream.proxy")?;
-        let sni = decode_text(&upstream_fields, "sni", "jls-upstream.sni")?;
-        let rate_limit = upstream_fields
-            .get_u64_opt("rate-limit")
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
+        let mut upstream_errors = Vec::new();
+        let upstream = collect_error(
+            &mut upstream_errors,
+            decode_text(&upstream_fields, "addr", "jls-upstream.addr"),
+        );
+        let sni = collect_error(
+            &mut upstream_errors,
+            decode_text(&upstream_fields, "sni", "jls-upstream.sni"),
+        );
+        let proxy = collect_error(
+            &mut upstream_errors,
+            decode_text(&upstream_fields, "proxy", "jls-upstream.proxy"),
+        );
+        let rate_limit = collect_error(&mut upstream_errors, decode_rate_limit(&upstream_fields));
+        if matches!(upstream_config, Some(DynValue::Map(_)))
+            && upstream_fields.get("addr").is_none()
+        {
+            upstream_errors.push("'jls-upstream' has unset fields: addr".to_owned());
+        }
+        let invalid_upstream = !upstream_errors.is_empty();
+        if invalid_upstream {
+            errors.push(
+                diagnostic::format_without_arguments(&upstream_errors.join(",")).into_owned(),
+            );
+        }
         let unsigned = |key, default| {
             fields
                 .get_u64_opt(key)
@@ -46,7 +69,13 @@ impl NamedShadowQuic {
         if alpn.is_empty() {
             alpn.push("h3".to_owned());
         }
-        let versions = parse_versions(&strings(fields, "quic-versions")?)?;
+        let version_labels = strings(fields, "quic-versions")?;
+        // Continue checking option types after nested decode errors.
+        let versions = if invalid_upstream {
+            Vec::new()
+        } else {
+            parse_versions(&version_labels)?
+        };
         let congestion = match fields.get("congestion-controller") {
             None | Some(DynValue::Null) => "bbr".to_owned(),
             Some(_) => text("congestion-controller")?,
@@ -96,6 +125,27 @@ impl NamedShadowQuic {
 
 static EMPTY_FIELDS: std::sync::LazyLock<indexmap::IndexMap<String, DynValue>> =
     std::sync::LazyLock::new(indexmap::IndexMap::new);
+
+fn decode_rate_limit(fields: &StructureDecoder<'_>) -> Result<u64, String> {
+    let value = fields.get("rate-limit");
+    if let Some(DynValue::String(value)) = value {
+        return parse_go_uint(value).map_err(|reason| {
+            format!(
+                "cannot parse 'jls-upstream.rate-limit' as int: strconv.ParseUint: parsing {}: {reason}",
+                diagnostic::quote(value),
+            )
+        });
+    }
+    fields
+        .get_u64_opt("rate-limit")
+        .map(Option::unwrap_or_default)
+        .map_err(|_| {
+            format!(
+                "'jls-upstream.rate-limit' expected type 'uint64', got unconvertible type '{}'",
+                go_kind(value),
+            )
+        })
+}
 
 fn strings(fields: &StructureDecoder<'_>, key: &str) -> Result<Vec<String>, String> {
     fields
