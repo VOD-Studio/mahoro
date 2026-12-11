@@ -27,6 +27,7 @@ CASES = (
     ("utf8-bom", b"\xef\xbb\xbfmixed-port: 0\n---\ninvalid: [\n", True),
     ("utf16-le", b"\xff\xfe" + "mixed-port: 0\nignored: 配置\n".encode("utf-16-le"), True),
     ("utf16-be-first", b"\xfe\xff" + "mixed-port: 0\n---\ninvalid: [\n".encode("utf-16-be"), True),
+    ("unknown-named-listener", b"listeners: [{name: typo, type: misspelled-listener}]\n", False),
 )
 
 

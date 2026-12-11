@@ -977,7 +977,16 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     .listener
                     .name
             }
-            Some(DynValue::String(_)) => continue,
+            Some(DynValue::String(kind))
+                if matches!(kind.as_str(), "tun" | "mieru" | "trusttunnel") =>
+            {
+                continue;
+            }
+            Some(DynValue::String(kind)) => {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "listener {index}: unsupport proxy type: {kind}"
+                )));
+            }
             _ => {
                 return Err(ConfigError::ReferenceDiagnostic(format!(
                     "listener {index}: missing type"
@@ -1260,5 +1269,22 @@ rules:
         assert!(parse_and_validate(b"mixed-port: [unclosed\n").is_err());
         let bad_target = b"rules:\n  - DOMAIN,example.com,NO_SUCH_PROXY\n";
         assert!(parse_and_validate(bad_target).is_err());
+    }
+
+    #[test]
+    fn rejects_unrecognized_listener_types_during_config_validation() {
+        let yaml = br#"
+listeners:
+  - {name: known, type: http, listen: 127.0.0.1, port: 8899}
+  - {name: typo, type: misspelled-listener}
+"#;
+        let error = parse_and_validate(yaml)
+            .err()
+            .expect("unknown listener type");
+        assert_eq!(
+            error.to_string(),
+            "listener 1: unsupport proxy type: misspelled-listener"
+        );
+        assert!(parse_and_validate(b"listeners: [{name: named-tun, type: tun}]").is_ok());
     }
 }
