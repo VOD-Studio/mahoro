@@ -59,6 +59,18 @@ def route_device(family, target, proto, port):
     return json.loads(found.stdout)[0]["dev"]
 
 
+def startup_tun_ready():
+    port = tun["TCP_PORT"]
+    if route_device("-4", TARGET4, "tcp", port) != TUN:
+        return False
+    try:
+        with socket.create_connection((TARGET4, port), timeout=1) as channel:
+            channel.sendall(b"strict-route readiness")
+            return channel.recv(128) == b"strict-route readiness"
+    except OSError:
+        return False
+
+
 def probe(family, target, *, expected):
     family_opt = "-4" if family == socket.AF_INET else "-6"
     tcp_port, udp_port = tun["TCP_PORT"], tun["UDP_PORT"]
@@ -179,7 +191,7 @@ def exercise(binary, native):
         ctl, mixed = controller["free_ports"](2)
         settings = config(mixed, ipv6=False, strict=True, **{"iproute2-rule-index": 0})
         with controller["daemon"](binary, json.dumps(settings), ctl, mixed, env=env):
-            tun["wait_for"](device, "strict-route startup")
+            tun["wait_for"](startup_tun_ready, "routed strict-route startup")
             state = policy()
             blocked, = [row for row in state["-6"]["rules"] if row.get("action") == "unreachable"]
             assert blocked["priority"] == 9000, blocked
