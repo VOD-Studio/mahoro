@@ -96,11 +96,13 @@ def identity(directory, name, curve):
 
 
 @contextmanager
-def relay(probe, server, client, fd, *, port=0, status=200):
+def relay(probe, server, client, fd, *, port=0, status=200, tls12=False):
     cert, key, _, _ = server
     with tempfile.TemporaryFile() as logs:
         args = [probe, "-cert", cert, "-key", key, "-client-spki", client[2],
                 "-tun-fd", str(fd), "-port", str(port), "-status", str(status)]
+        if tls12:
+            args.append("-tls12")
         with subprocess.Popen(args, pass_fds=(fd,), stdout=subprocess.PIPE, stderr=logs) as process:
             try:
                 line = process.stdout.readline()

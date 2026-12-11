@@ -24,6 +24,7 @@ func main() {
 	tunFD := flag.Int("tun-fd", 3, "inherited interface descriptor")
 	port := flag.Int("port", 0, "listen port")
 	status := flag.Int("status", 200, "response status")
+	tls12 := flag.Bool("tls12", false, "only negotiate TLS 1.2")
 	sni := flag.String("sni", "consumer-masque.cloudflareclient.com", "expected TLS server name")
 	authority := flag.String("authority", "masque.example.test:443", "expected CONNECT authority")
 	flag.Parse()
@@ -102,6 +103,10 @@ func main() {
 				}
 			}
 		}),
+	}
+	if *tls12 {
+		server.TLSConfig.MinVersion = tls.VersionTLS12
+		server.TLSConfig.MaxVersion = tls.VersionTLS12
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)))
 	if err != nil {
