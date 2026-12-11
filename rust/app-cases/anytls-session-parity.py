@@ -18,11 +18,20 @@ def main():
         overlay.write_text(json.dumps({"Replace": {
             str(original / "transport/anytls/session/mahoro_pool_test.go"):
                 str(cases / "fixtures/anytls-pool_test.go"),
+            str(original / "transport/anytls/util/mahoro_util_test.go"):
+                str(cases / "fixtures/anytls-util_test.go"),
         }}))
+        env = dict(os.environ, MAHORO_ANYTLS_UTIL_SETTINGS=str(
+            cases / "fixtures/anytls-util-settings.txt"
+        ))
         subprocess.run([
             "go", "test", "-mod=readonly", "-overlay", str(overlay), "-count=2",
-            "-run", "^TestMahoroAnyTLSPoolOrdering$", "./transport/anytls/session",
-        ], cwd=original, check=True, timeout=60)
+            "-run", "^TestMahoroAnyTLS(PoolOrdering|Util.*)$", "./transport/anytls/session",
+            "./transport/anytls/util",
+        ], cwd=original, env=env, check=True, timeout=60)
+        subprocess.run([
+            "cargo", "test", "-p", "mahoro-transport", "--lib", "anytls::",
+        ], cwd=root, check=True)
         subprocess.run([
             "go", "build", "-mod=readonly", "-o", str(peer),
             str(cases / "fixtures/anytls-session-probe.go"),

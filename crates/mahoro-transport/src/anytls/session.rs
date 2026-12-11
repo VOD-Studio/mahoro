@@ -13,9 +13,10 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::util::{decode_settings, encode_settings, watch_deadline};
 use super::{PaddingScheme, read_authentication};
 use crate::socks5::SocksAddr;
 
@@ -72,8 +73,12 @@ impl ClientSession {
         metadata: &str,
     ) -> io::Result<Self> {
         let scheme = padding.current();
-        let settings = format!("v=2\nclient={metadata}\npadding-md5={}", scheme.digest());
-        let settings = frame(SETTINGS, 0, settings.as_bytes())?;
+        let settings = encode_settings(&[
+            (b"v", b"2"),
+            (b"client", metadata.as_bytes()),
+            (b"padding-md5", scheme.digest().as_bytes()),
+        ]);
+        let settings = frame(SETTINGS, 0, &settings)?;
         let auth = scheme.authentication(password)?;
         timeout(WRITE_TIMEOUT, async {
             io.write_all(&auth).await?;
@@ -243,16 +248,13 @@ impl Session {
     }
 
     fn watch_open(&self) {
-        let deadline = Instant::now() + OPEN_TIMEOUT;
         let closed = self.closed.clone();
-        let watch = closed.child_token();
         // Replacing the guard cancels the previous session-wide watcher.
-        *self.open_watch.lock().unwrap() = Some(watch.clone().drop_guard());
-        tokio::spawn(async move {
-            if timeout_at(deadline, watch.cancelled()).await.is_err() {
-                closed.cancel();
-            }
-        });
+        let mut watch = self.open_watch.lock().unwrap();
+        drop(watch.take());
+        *watch = Some(watch_deadline(&self.closed, OPEN_TIMEOUT, move || {
+            closed.cancel();
+        }));
     }
 
     async fn send(&self, record: Outgoing) -> io::Result<()> {
@@ -370,7 +372,8 @@ async fn receive(
                 }
                 if let Some(version) = version.filter(|&version| version >= 2) {
                     session.version.store(version as u8, Relaxed);
-                    session.control(SERVER_SETTINGS, 0, b"v=2").await?;
+                    let settings = encode_settings(&[(b"v", b"2")]);
+                    session.control(SERVER_SETTINGS, 0, &settings).await?;
                 }
             }
             (SERVER_SETTINGS, Role::Client(_)) => {
@@ -423,18 +426,15 @@ async fn receive(
 }
 
 fn settings(data: &[u8]) -> (Option<i64>, &[u8]) {
-    let mut version = None;
-    let mut digest: &[u8] = &[];
-    for line in data.split(|&byte| byte == b'\n') {
-        if let Some(value) = line.strip_prefix(b"v=") {
-            version = std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.parse().ok());
-        }
-        if let Some(value) = line.strip_prefix(b"padding-md5=") {
-            digest = value;
-        }
-    }
+    let fields = decode_settings(data);
+    let version = fields
+        .get(b"v".as_slice())
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.parse().ok());
+    let digest = fields
+        .get(b"padding-md5".as_slice())
+        .copied()
+        .unwrap_or(&[]);
     (version, digest)
 }
 

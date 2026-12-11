@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{ClientPadding, ClientSession, PaddingScheme, Stream, WRITE_TIMEOUT};
 use crate::anytls::DEFAULT_PADDING_SCHEME;
+use crate::anytls::util::run_periodic;
 use crate::socks5::SocksAddr;
 
 #[cfg(test)]
@@ -61,7 +62,7 @@ impl SessionPool {
                 *interval = DEFAULT_IDLE;
             }
         }
-        Ok(Self(Arc::new(Pool {
+        let pool = Arc::new(Pool {
             options,
             padding: ClientPadding::new(PaddingScheme::parse(DEFAULT_PADDING_SCHEME)?),
             password: password.into_boxed_slice(),
@@ -69,7 +70,11 @@ impl SessionPool {
             state: Mutex::default(),
             closed: CancellationToken::new(),
             cleanup: Once::new(),
-        })))
+        });
+        if Handle::try_current().is_ok() {
+            pool.schedule_cleanup();
+        }
+        Ok(Self(pool))
     }
 
     /// Opens one stream, using the newest idle carrier or establishing a new one.
@@ -178,16 +183,11 @@ impl Pool {
             let closed = self.closed.clone();
             let interval = self.options.idle_check_interval;
             let pool = Arc::downgrade(self);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = closed.cancelled() => break,
-                        () = sleep(interval) => {}
-                    }
-                    let Some(pool) = pool.upgrade() else { break };
+            tokio::spawn(run_periodic(closed, interval, move || {
+                if let Some(pool) = pool.upgrade() {
                     pool.expire_idle(Instant::now());
                 }
-            });
+            }));
         });
     }
 

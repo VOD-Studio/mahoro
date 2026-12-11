@@ -5,6 +5,8 @@ use md5::{Digest, Md5};
 use sha2::Sha256;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use super::util::decode_settings;
+
 pub const DEFAULT_PADDING_SCHEME: &[u8] = b"stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 
 const FRAME_HEADER_LEN: usize = 7;
@@ -46,13 +48,7 @@ pub struct PaddingScheme {
 
 impl PaddingScheme {
     pub fn parse(raw: &[u8]) -> io::Result<Self> {
-        let settings: HashMap<_, _> = raw
-            .split(|&byte| byte == b'\n')
-            .filter_map(|line| {
-                let equals = line.iter().position(|&byte| byte == b'=')?;
-                Some((&line[..equals], &line[equals + 1..]))
-            })
-            .collect();
+        let settings = decode_settings(raw);
         let stop = settings
             .get(b"stop".as_slice())
             .and_then(|value| std::str::from_utf8(value).ok())
