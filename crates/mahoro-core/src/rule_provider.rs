@@ -214,7 +214,7 @@ impl RuleProvider {
         &self,
         tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         match &self.source {
             Source::Http(http) => {
                 let _update = self.update_lock.lock().await;
@@ -224,14 +224,14 @@ impl RuleProvider {
         }
     }
 
-    async fn update_local(&self) -> Result<(), String> {
+    async fn update_local(&self) -> Result<bool, String> {
         let _update = self.update_lock.lock().await;
         match &self.source {
             Source::Inline => self.mark_updated(),
-            Source::File(file) => self.read_file(file, false).await?,
+            Source::File(file) => return self.read_file(file, false).await,
             Source::Http(_) => return Err("HTTP providers require the runtime tunnel".to_owned()),
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) async fn initialize(
@@ -242,17 +242,17 @@ impl RuleProvider {
         let _update = self.update_lock.lock().await;
         match &self.source {
             Source::Inline => Ok(()),
-            Source::File(file) => self.read_file(file, true).await,
+            Source::File(file) => self.read_file(file, true).await.map(|_| ()),
             Source::Http(http) => {
                 if self.read_file(&http.file, true).await.is_ok() {
                     return Ok(());
                 }
-                self.fetch(http, tunnel, settings).await
+                self.fetch(http, tunnel, settings).await.map(|_| ())
             }
         }
     }
 
-    pub(crate) fn initial_refresh_delay(&self) -> Option<Duration> {
+    pub(crate) fn initial_refresh_delay(&self) -> Option<(Duration, bool)> {
         let http = self.http_resource()?;
         let state = self
             .state
@@ -284,7 +284,7 @@ impl RuleProvider {
         http: &HttpResource,
         tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let hash = self
             .state
             .read()
@@ -314,10 +314,11 @@ impl RuleProvider {
                 hash: Some(new_hash),
                 updated_at: Local::now().fixed_offset(),
             };
+            Ok(true)
         } else {
             self.mark_updated();
+            Ok(false)
         }
-        Ok(())
     }
 
     fn file_path(&self) -> Option<&Path> {
@@ -327,16 +328,24 @@ impl RuleProvider {
         }
     }
 
-    async fn read_file(&self, file: &ResourceFile, initial: bool) -> Result<(), String> {
+    async fn read_file(&self, file: &ResourceFile, initial: bool) -> Result<bool, String> {
         let file = file.clone();
         let bundle = self.bundle.as_ref().filter(|_| initial).cloned();
         let behavior = self.behavior;
         let format = self.format;
+        let previous = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hash;
         let (rules, hash, modified) = tokio::task::spawn_blocking(move || {
             let parse = |bytes: &[u8], modified| {
-                let rules = ProviderRules::parse(bytes, behavior, format)
+                let hash = Sha256::digest(bytes).into();
+                let rules = (Some(hash) != previous)
+                    .then(|| ProviderRules::parse(bytes, behavior, format))
+                    .transpose()
                     .map_err(|error| error.to_string())?;
-                Ok::<_, String>((rules, Sha256::digest(bytes).into(), modified))
+                Ok::<_, String>((rules, hash, modified))
             };
             let local = file
                 .read()
@@ -360,7 +369,6 @@ impl RuleProvider {
         })
         .await
         .map_err(|error| error.to_string())??;
-        let rules = self.geo.prepare_provider(&self.name, rules, true).await?;
         let updated_at = if initial {
             modified
                 .map(DateTime::<Local>::from)
@@ -369,15 +377,24 @@ impl RuleProvider {
             Local::now()
         }
         .fixed_offset();
-        *self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
-            rules: Arc::new(rules),
-            hash: Some(hash),
-            updated_at,
-        };
-        Ok(())
+        if let Some(rules) = rules {
+            let rules = self.geo.prepare_provider(&self.name, rules, true).await?;
+            *self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
+                rules: Arc::new(rules),
+                hash: Some(hash),
+                updated_at,
+            };
+            Ok(true)
+        } else {
+            self.state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .updated_at = updated_at;
+            Ok(false)
+        }
     }
 
     pub(crate) fn behavior(&self) -> RuleBehavior {
@@ -428,7 +445,7 @@ impl WatchedProvider for RuleProvider {
         self.file_path()
     }
 
-    fn update_file(&self) -> BoxFuture<'_, Result<(), String>> {
+    fn update_file(&self) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(self.update_local())
     }
 }

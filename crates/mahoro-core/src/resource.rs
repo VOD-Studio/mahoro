@@ -3,27 +3,49 @@
 pub(crate) mod bundle;
 pub(crate) mod http;
 
+use mahoro_common::constant::LogLevel;
 use mahoro_common::safe_path::SafePath;
-use mahoro_outbound::adapter::BoxFuture;
+use mahoro_outbound::adapter::{BoxFuture, ProxyDialer};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::dial_proxy::RuntimeProxyDialer;
+
 #[derive(Clone, Debug)]
-pub(crate) struct ResourceFile(SafePath);
+pub(crate) struct ResourceFile {
+    path: SafePath,
+    #[cfg(unix)]
+    mode: u32,
+}
 
 impl ResourceFile {
     pub(crate) fn new(home: &Path, path: &Path) -> Result<Self, String> {
-        SafePath::new(home, path).map(Self)
+        Ok(Self {
+            path: SafePath::new(home, path)?,
+            #[cfg(unix)]
+            mode: 0o666,
+        })
+    }
+
+    pub(crate) fn geodata(home: &Path, path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            path: SafePath::new(home, path)?,
+            #[cfg(unix)]
+            mode: 0o644,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        self.0.path()
+        self.path.path()
     }
 
     pub(crate) fn read(&self) -> Result<(Vec<u8>, Option<SystemTime>), String> {
@@ -44,12 +66,40 @@ impl ResourceFile {
         let parent = path
             .parent()
             .ok_or("provider path has no parent directory")?;
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        let mut directories = DirBuilder::new();
+        directories.recursive(true);
+        #[cfg(unix)]
+        directories.mode(0o755);
+        directories
+            .create(parent)
+            .map_err(|error| error.to_string())?;
+        let permissions = match OpenOptions::new().write(true).open(&path) {
+            Ok(file) => Some(
+                file.metadata()
+                    .map_err(|error| error.to_string())?
+                    .permissions(),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("open {}: {}", path.display(), file_error(&error))),
+        };
+        let mut staging = tempfile::Builder::new();
+        #[cfg(unix)]
+        staging.permissions(std::fs::Permissions::from_mode(self.mode));
+        let mut temporary = staging
+            .tempfile_in(parent)
+            .map_err(|error| error.to_string())?;
         temporary
             .write_all(bytes)
-            .and_then(|()| temporary.as_file().sync_all())
+            .map_err(|error| error.to_string())?;
+        if let Some(permissions) = permissions {
+            temporary
+                .as_file()
+                .set_permissions(permissions)
+                .map_err(|error| error.to_string())?;
+        }
+        temporary
+            .as_file()
+            .sync_all()
             .map_err(|error| error.to_string())?;
         temporary
             .persist(&path)
@@ -66,7 +116,7 @@ impl ResourceFile {
     }
 
     pub(crate) fn checked_path(&self) -> Result<PathBuf, String> {
-        self.0.checked_path()
+        self.path.checked_path()
     }
 }
 
@@ -82,7 +132,25 @@ fn file_error(error: &std::io::Error) -> String {
 pub(crate) trait WatchedProvider: Send + Sync + 'static {
     fn label(&self) -> &str;
     fn file_path(&self) -> Option<&Path>;
-    fn update_file(&self) -> BoxFuture<'_, Result<(), String>>;
+    fn update_file(&self) -> BoxFuture<'_, Result<bool, String>>;
+}
+
+pub(crate) fn report_update(logger: &RuntimeProxyDialer, name: &str, result: Result<bool, String>) {
+    let (level, message) = match result {
+        Ok(true) => (
+            LogLevel::Info,
+            format!("[Provider] {name}'s content update"),
+        ),
+        Ok(false) => (
+            LogLevel::Debug,
+            format!("[Provider] {name}'s content doesn't change"),
+        ),
+        Err(error) => (
+            LogLevel::Error,
+            format!("[Provider] {name} pull error: {error}"),
+        ),
+    };
+    logger.log(level, message);
 }
 
 pub(crate) struct ProviderFileWatcher {
@@ -99,6 +167,7 @@ impl Drop for ProviderFileWatcher {
 impl ProviderFileWatcher {
     pub(crate) fn start<'a, P: WatchedProvider>(
         providers: impl IntoIterator<Item = &'a Arc<P>>,
+        logger: Arc<RuntimeProxyDialer>,
     ) -> Result<Option<Self>, notify::Error> {
         let mut files: HashMap<PathBuf, Vec<_>> = HashMap::new();
         for provider in providers {
@@ -161,9 +230,8 @@ impl ProviderFileWatcher {
                         .flatten()
                         .filter_map(std::sync::Weak::upgrade)
                     {
-                        if let Err(error) = provider.update_file().await {
-                            eprintln!("update provider {}: {error}", provider.label());
-                        }
+                        let result = provider.update_file().await;
+                        report_update(&logger, provider.label(), result);
                     }
                 }
             }

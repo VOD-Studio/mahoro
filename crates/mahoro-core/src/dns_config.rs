@@ -163,7 +163,7 @@ impl Geodata {
         let name = path
             .file_name()
             .ok_or_else(|| format!("can't save {label} database file: missing file name"))?;
-        let file = ResourceFile::new(home, Path::new(name))
+        let file = ResourceFile::geodata(home, Path::new(name))
             .map_err(|error| format!("can't save {label} database file: {error}"))?;
         let resource = HttpResource::for_geo_update(self.url(&settings.urls), file)
             .map_err(|error| format!("can't download {label} database file: {error}"))?;
@@ -191,7 +191,7 @@ impl Geodata {
             return Ok(false);
         }
         let filename = path.file_name().ok_or("missing geodata filename")?;
-        let file = ResourceFile::new(home, Path::new(filename))?;
+        let file = ResourceFile::geodata(home, Path::new(filename))?;
         let url = self.url(&settings.urls);
         let resource = if tunnel.is_some() {
             HttpResource::for_geo_update(url, file)?

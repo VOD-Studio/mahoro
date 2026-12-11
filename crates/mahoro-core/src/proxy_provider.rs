@@ -313,7 +313,7 @@ impl ProxyProvider {
         &self,
         tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if let Source::Http { resource, parser } = &self.source {
             let _update = self.resource_lock.lock().await;
             return self.fetch(resource, parser, tunnel, settings).await;
@@ -321,18 +321,18 @@ impl ProxyProvider {
         self.refresh_local().await
     }
 
-    async fn refresh_local(&self) -> Result<(), String> {
+    async fn refresh_local(&self) -> Result<bool, String> {
         match &self.source {
             Source::Inline => self.set_updated_at(Local::now().fixed_offset()),
-            Source::File { file, parser } => self.load_file(file, parser, false).await?,
+            Source::File { file, parser } => return self.load_file(file, parser, false).await,
             Source::Compatible | Source::Http { .. } => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) async fn initialize_local(&self) -> Result<(), String> {
         match &self.source {
-            Source::File { file, parser } => self.load_file(file, parser, true).await,
+            Source::File { file, parser } => self.load_file(file, parser, true).await.map(|_| ()),
             Source::Http { resource, parser } => {
                 let _ = self.load_file(&resource.file, parser, true).await;
                 Ok(())
@@ -362,7 +362,7 @@ impl ProxyProvider {
         Ok(())
     }
 
-    pub(crate) fn initial_refresh_delay(&self) -> Option<Duration> {
+    pub(crate) fn initial_refresh_delay(&self) -> Option<(Duration, bool)> {
         let resource = self.http_resource()?;
         let state = self.snapshot();
         resource.initial_refresh_delay(state.hash.map(|_| state.updated_at))
@@ -385,7 +385,7 @@ impl ProxyProvider {
         parser: &Arc<ProxyParser>,
         tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let name = self.name.clone();
         let parser = parser.clone();
         let content = resource
@@ -413,10 +413,11 @@ impl ProxyProvider {
         let updated_at = Local::now().fixed_offset();
         if let Some((proxies, hash)) = content {
             self.replace(proxies, hash, updated_at);
+            Ok(true)
         } else {
             self.set_updated_at(updated_at);
+            Ok(false)
         }
-        Ok(())
     }
 
     fn set_subscription_info(&self, header: &str) {
@@ -438,7 +439,7 @@ impl ProxyProvider {
         file: &ResourceFile,
         parser: &Arc<ProxyParser>,
         initial: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let _update = self.resource_lock.lock().await;
         let previous = self.snapshot().hash;
         let name = self.name.clone();
@@ -467,10 +468,11 @@ impl ProxyProvider {
         }
         if let Some(proxies) = proxies? {
             self.replace(proxies, hash, updated_at);
+            Ok(true)
         } else {
             self.set_updated_at(updated_at);
+            Ok(false)
         }
-        Ok(())
     }
 
     fn replace(&self, proxies: ProxySnapshot, hash: [u8; 32], updated_at: DateTime<FixedOffset>) {
@@ -574,7 +576,7 @@ impl WatchedProvider for ProxyProvider {
         }
     }
 
-    fn update_file(&self) -> BoxFuture<'_, Result<(), String>> {
+    fn update_file(&self) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(self.refresh_local())
     }
 }

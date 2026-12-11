@@ -1,7 +1,7 @@
 //! HTTP retrieval for providers and geodata files.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,7 +10,7 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use http_body_util::{BodyExt, Empty};
-use hyper::body::{Body, Bytes};
+use hyper::body::{Body, Buf, Bytes, Incoming};
 use hyper::client::conn::http1;
 use hyper::ext::ReasonPhrase;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -24,6 +24,7 @@ use mahoro_tls::client::TlsClient;
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use sha2::Sha256;
+use tokio::sync::mpsc;
 use url::{Origin, Url};
 
 use super::ResourceFile;
@@ -196,16 +197,21 @@ impl HttpResource {
     pub(crate) fn initial_refresh_delay(
         &self,
         updated_at: Option<DateTime<FixedOffset>>,
-    ) -> Option<Duration> {
+    ) -> Option<(Duration, bool)> {
         let delay = self.next_refresh_delay()?;
-        let remaining = updated_at.map_or(Duration::ZERO, |updated_at| {
-            let elapsed = Local::now()
+        let elapsed = updated_at.map(|updated_at| {
+            Local::now()
                 .signed_duration_since(updated_at)
                 .to_std()
-                .unwrap_or_default();
+                .unwrap_or_default()
+        });
+        let remaining = elapsed.map_or(Duration::ZERO, |elapsed| {
             self.interval.saturating_sub(elapsed)
         });
-        Some(remaining.min(delay))
+        Some((
+            remaining.min(delay),
+            elapsed.is_some_and(|elapsed| elapsed > self.interval),
+        ))
     }
 
     pub(crate) fn next_refresh_delay(&self) -> Option<Duration> {
@@ -315,37 +321,38 @@ impl HttpResource {
             }
             return Ok(None);
         };
-        let (content, new_hash) = tokio::task::spawn_blocking(move || {
+        let cache = cache.cloned();
+        let source_url = self.source_url.clone();
+        tokio::task::spawn_blocking(move || {
             let new_hash = Sha256::digest(&bytes).into();
+            if let Some(cache) = cache {
+                let value = EtagWithHash {
+                    hash: new_hash,
+                    etag,
+                    updated_unix_secs: Utc::now().timestamp().max(0) as u64,
+                };
+                if let Err(error) = cache.set_etag_with_hash(&source_url, &value) {
+                    eprintln!(
+                        "cache provider validator for {}: {error}",
+                        file.path().display()
+                    );
+                }
+            }
             if Some(new_hash) == hash {
                 if !geo_update {
                     file.touch();
                 }
-                return Ok((None, new_hash));
+                return Ok(None);
             }
             if geo_update && bytes.is_empty() {
                 return Err(RefreshError::Download("no data".to_owned()));
             }
             let content = parse(&bytes).map_err(RefreshError::Invalid)?;
             file.write(&bytes).map_err(RefreshError::Save)?;
-            Ok((Some(content), new_hash))
+            Ok(Some((content, new_hash)))
         })
         .await
-        .map_err(|error| RefreshError::Save(error.to_string()))??;
-        if let Some(cache) = cache {
-            let value = EtagWithHash {
-                hash: new_hash,
-                etag,
-                updated_unix_secs: Utc::now().timestamp().max(0) as u64,
-            };
-            if let Err(error) = cache.set_etag_with_hash(&self.source_url, &value) {
-                eprintln!(
-                    "cache provider validator for {}: {error}",
-                    self.file.path().display()
-                );
-            }
-        }
-        Ok(content.map(|content| (content, new_hash)))
+        .map_err(|error| RefreshError::Save(error.to_string()))?
     }
 }
 
@@ -546,12 +553,14 @@ impl HttpRequest {
                     .get(header::CONTENT_ENCODING)
                     .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
             let core_update = self.kind == RequestKind::CoreUpdate;
-            let wire_limit = if gzip && !core_update {
-                None
-            } else {
-                self.limit
-            };
-            let mut bytes = read_body(response.into_body(), wire_limit).await?;
+            if gzip
+                && !core_update
+                && let Some(limit) = self.limit
+            {
+                let bytes = read_gzip_body(response.into_body(), limit).await?;
+                return Ok(Fetch::Content { bytes, etag });
+            }
+            let mut bytes = read_body(response.into_body(), self.limit).await?;
             drop(connection);
             if core_update {
                 ensure_download_limit(&bytes, self.limit)?;
@@ -763,6 +772,67 @@ async fn read_body(mut body: hyper::body::Incoming, limit: Option<u64>) -> Resul
         }
     }
     Ok(bytes)
+}
+
+struct GzipInput {
+    frames: mpsc::Receiver<io::Result<Bytes>>,
+    current: Bytes,
+}
+
+impl Read for GzipInput {
+    fn read(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+        if dest.is_empty() {
+            return Ok(0);
+        }
+        while self.current.is_empty() {
+            let Some(frame) = self.frames.blocking_recv() else {
+                return Ok(0);
+            };
+            self.current = frame?;
+        }
+        let len = self.current.len().min(dest.len());
+        self.current.copy_to_slice(&mut dest[..len]);
+        Ok(len)
+    }
+}
+
+async fn read_gzip_body(mut body: Incoming, limit: u64) -> Result<Vec<u8>, String> {
+    let (sender, frames) = mpsc::channel(4);
+    let mut decoded = tokio::task::spawn_blocking(move || {
+        let input = GzipInput {
+            frames,
+            current: Bytes::new(),
+        };
+        let mut bytes = Vec::new();
+        flate2::read::MultiGzDecoder::new(input)
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    });
+    let feed = async move {
+        while let Some(frame) = body.frame().await {
+            let item = match frame {
+                Ok(frame) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    Ok(data)
+                }
+                Err(error) => Err(io::Error::other(error)),
+            };
+            let failed = item.is_err();
+            if sender.send(item).await.is_err() || failed {
+                break;
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = &mut decoded => result,
+        () = feed => decoded.await,
+    };
+    result
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 struct HttpConnection {

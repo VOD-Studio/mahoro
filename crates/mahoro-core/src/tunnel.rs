@@ -23,7 +23,7 @@ use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_outbound::adapter::{
-    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
+    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer, ProxyInfo, ProxyType,
 };
 use mahoro_outbound::group::build_proxy_groups_with_providers;
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy_at};
@@ -45,9 +45,9 @@ use crate::geo_rules::GeoRuleLists;
 use crate::geo_runtime::GeoRuntime;
 use crate::process::find_process;
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
-use crate::resource::ProviderFileWatcher;
 use crate::resource::http::HttpSettings;
 use crate::rule_provider::{RuleProvider, RuleProviders};
+use crate::resource::{ProviderFileWatcher, report_update};
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 use crate::udp::UdpPacket;
@@ -565,12 +565,15 @@ impl Tunnel {
         self: &Arc<Self>,
         provider: &ProxyProvider,
     ) -> Result<(), String> {
-        provider.refresh(self, &self.provider_http).await
+        provider
+            .refresh(self, &self.provider_http)
+            .await
+            .map(|_| ())
     }
 
     pub async fn initialize_providers(self: &Arc<Self>) {
         self.prepare_rule_provider_payloads().await;
-        match ProviderFileWatcher::start(self.proxy_providers.values()) {
+        match ProviderFileWatcher::start(self.proxy_providers.values(), self.proxy_dialer.clone()) {
             Ok(watcher) => {
                 *self
                     .proxy_file_watcher
@@ -618,9 +621,9 @@ impl Tunnel {
                 self.schedule_provider_refresh(
                     provider,
                     delay,
-                    format!("proxy provider {name}"),
+                    name.clone(),
                     ProxyProvider::next_refresh_delay,
-                    |tunnel, provider| Box::pin(tunnel.refresh_proxy_provider(provider)),
+                    |tunnel, provider| Box::pin(provider.refresh(tunnel, &tunnel.provider_http)),
                 );
             }
         }
@@ -645,7 +648,7 @@ impl Tunnel {
         self: &Arc<Self>,
         provider: &RuleProvider,
     ) -> Result<(), String> {
-        provider.update(self, &self.provider_http).await
+        provider.update(self, &self.provider_http).await.map(|_| ())
     }
 
     async fn initialize_rule_providers(self: &Arc<Self>) {
@@ -666,7 +669,7 @@ impl Tunnel {
             }
         }
         // Bundle extraction can create provider files and their parent directories.
-        match ProviderFileWatcher::start(self.rule_providers.values()) {
+        match ProviderFileWatcher::start(self.rule_providers.values(), self.proxy_dialer.clone()) {
             Ok(watcher) => {
                 *self
                     .rule_file_watcher
@@ -681,9 +684,9 @@ impl Tunnel {
                 self.schedule_provider_refresh(
                     provider,
                     delay,
-                    format!("rule provider {name}"),
+                    name.clone(),
                     RuleProvider::next_refresh_delay,
-                    |tunnel, provider| Box::pin(tunnel.refresh_rule_provider(provider)),
+                    |tunnel, provider| Box::pin(provider.update(tunnel, &tunnel.provider_http)),
                 );
             }
         }
@@ -731,10 +734,10 @@ impl Tunnel {
     fn schedule_provider_refresh<P: Send + Sync + 'static>(
         self: &Arc<Self>,
         provider: &Arc<P>,
-        mut delay: Duration,
-        label: String,
+        initial: (Duration, bool),
+        name: String,
         next_refresh_delay: fn(&P) -> Option<Duration>,
-        update: impl for<'a> Fn(&'a Arc<Tunnel>, &'a P) -> BoxFuture<'a, Result<(), String>>
+        update: impl for<'a> Fn(&'a Arc<Tunnel>, &'a P) -> BoxFuture<'a, Result<bool, String>>
         + Send
         + 'static,
     ) {
@@ -749,9 +752,21 @@ impl Tunnel {
                     let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
                     else {
                         break;
+                let (mut delay, mut stale_cache) = initial;
                     };
-                    if let Err(error) = update(&tunnel, &provider).await {
-                        eprintln!("update {label}: {error}");
+                    let force = std::mem::take(&mut stale_cache);
+                    if force {
+                        tunnel.proxy_dialer.log(
+                            LogLevel::Warning,
+                            format!("[Provider] {name} not updated for a long time, force refresh"),
+                        );
+                    }
+                    let result = update(&tunnel, &provider).await;
+                    report_update(&tunnel.proxy_dialer, &name, result);
+                    if force {
+                        // The initial timer was already due when the stale cache forced a refresh.
+                        delay = Duration::ZERO;
+                        continue;
                     }
                     let Some(next) = next_refresh_delay(&provider) else {
                         break;
