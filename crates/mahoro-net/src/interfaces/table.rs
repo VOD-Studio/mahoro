@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use getifs::{Flags, InterfaceSnapshot};
 use ipnet::IpNet;
 
+#[cfg(target_os = "android")]
+mod android;
+
 const CACHE_TTL: Duration = Duration::from_secs(20);
 type CachedTable = Result<Arc<InterfaceTable>, Arc<io::Error>>;
 static CACHE: Mutex<Option<(Instant, CachedTable)>> = Mutex::new(None);
@@ -56,37 +59,22 @@ pub struct InterfaceTable {
 
 impl InterfaceTable {
     fn capture() -> io::Result<Self> {
-        let system = InterfaceSnapshot::capture()?;
+        #[cfg(target_os = "android")]
+        let interfaces = if android::force_requested() {
+            android::interfaces()?
+        } else {
+            native_interfaces().or_else(|_| android::interfaces())?
+        };
+        #[cfg(not(target_os = "android"))]
+        let interfaces = native_interfaces()?;
         let mut local = HashMap::new();
-        let interfaces = system
-            .interfaces()
-            .iter()
-            .enumerate()
-            .map(|(position, interface)| {
-                let flags = interface.flags();
-                let addresses = system
-                    .networks()
-                    .iter()
-                    .filter(|prefix| prefix.index() == interface.index())
-                    .map(|prefix| prefix.net())
-                    .collect::<Vec<_>>();
-                if flags.contains(Flags::UP) {
-                    for prefix in &addresses {
-                        local.insert(prefix.addr(), position);
-                    }
+        for (position, interface) in interfaces.iter().enumerate() {
+            if interface.flags.contains(Flags::UP) {
+                for prefix in &interface.addresses {
+                    local.insert(prefix.addr(), position);
                 }
-                Interface {
-                    index: interface.index(),
-                    name: interface.name().to_string(),
-                    mtu: interface.mtu(),
-                    flags,
-                    hardware_addr: interface
-                        .hardware_addr()
-                        .map_or_else(Vec::new, |address| address.as_bytes().to_vec()),
-                    addresses,
-                }
-            })
-            .collect();
+            }
+        }
         Ok(Self { interfaces, local })
     }
 
@@ -127,6 +115,29 @@ impl InterfaceTable {
     pub fn is_local_ip(&self, address: IpAddr) -> bool {
         self.local.contains_key(&address)
     }
+}
+
+fn native_interfaces() -> io::Result<Vec<Interface>> {
+    let system = InterfaceSnapshot::capture()?;
+    Ok(system
+        .interfaces()
+        .iter()
+        .map(|interface| Interface {
+            index: interface.index(),
+            name: interface.name().to_string(),
+            mtu: interface.mtu(),
+            flags: interface.flags(),
+            hardware_addr: interface
+                .hardware_addr()
+                .map_or_else(Vec::new, |address| address.as_bytes().to_vec()),
+            addresses: system
+                .networks()
+                .iter()
+                .filter(|prefix| prefix.index() == interface.index())
+                .map(|prefix| prefix.net())
+                .collect(),
+        })
+        .collect())
 }
 
 fn interface_not_found() -> io::Error {

@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -31,8 +31,26 @@ fn interface_lookup_matches_pinned_mihomo() {
 
 fn results() -> String {
     let table = interfaces().unwrap();
+    #[cfg(target_os = "android")]
+    if std::env::var("FORCE_ANET").is_ok_and(|value| value == "1") {
+        assert!(table.by_name("down-peer").is_err());
+        assert!(
+            table
+                .by_name("match-wide")
+                .unwrap()
+                .hardware_addr
+                .is_empty()
+        );
+    }
     let mut output = String::new();
-    for name in ["lo", "match-wide", "match-narrow", "match-down", "absent"] {
+    for name in [
+        "lo",
+        "match-wide",
+        "match-narrow",
+        "match-down",
+        "down-peer",
+        "absent",
+    ] {
         match table.by_name(name) {
             Ok(interface) => {
                 assert!(

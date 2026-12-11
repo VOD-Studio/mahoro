@@ -15,7 +15,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	for _, name := range []string{"lo", "match-wide", "match-narrow", "match-down", "absent"} {
+	for _, name := range []string{"lo", "match-wide", "match-narrow", "match-down", "down-peer", "absent"} {
 		item, err := iface.ResolveInterface(name)
 		if err != nil {
 			fmt.Printf("name %s %s\n", name, err)
