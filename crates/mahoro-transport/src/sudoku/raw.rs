@@ -15,8 +15,10 @@ use super::RecordStream;
 use super::kip::{self, ALL_FEATURES, ClientHello};
 use super::obfs::{AsciiMode, ObfsStream, Table};
 
+mod early;
 mod legacy;
 
+pub use early::{EarlyClient, EarlyServer};
 pub use legacy::validate_legacy_path_root;
 
 const MAX_PROBE_BYTES: usize = 64 * 1024;
