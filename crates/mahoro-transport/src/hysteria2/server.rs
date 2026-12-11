@@ -18,10 +18,11 @@ use quinn_jls::{
     TransportConfig,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::hysteria::udp::{ObfuscatedSocket, PacketCodec};
+use crate::quic_socket;
 use crate::socks5::SocksAddr;
 
 use super::Obfuscation;
@@ -56,6 +57,7 @@ pub struct UdpOptions {
 
 pub struct Server {
     endpoint: Endpoint,
+    socket_released: oneshot::Receiver<()>,
     options: Arc<Policy>,
     config: Arc<ServerConfig>,
 }
@@ -139,6 +141,7 @@ impl Server {
         config.transport_config(Arc::new(transport));
         let config = Arc::new(config);
 
+        let (socket, socket_released) = quic_socket::track_release(socket);
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some((*config).clone()),
@@ -147,6 +150,7 @@ impl Server {
         )?;
         Ok(Self {
             endpoint,
+            socket_released,
             options: Arc::new(Policy {
                 users: users
                     .iter()
@@ -180,6 +184,13 @@ impl Server {
     pub async fn close(&self) {
         self.endpoint.close(0u32.into(), b"");
         self.endpoint.wait_idle().await;
+    }
+
+    /// Closes the listener and waits for the QUIC driver to release its UDP handles.
+    pub async fn close_and_release(self) {
+        self.close().await;
+        drop(self.endpoint);
+        let _ = self.socket_released.await;
     }
 }
 
@@ -449,6 +460,56 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_releases_plain_obfuscated_and_realm_listeners() {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into();
+        let mut tls = TlsConfig::builder_with_provider(mihomo_quic_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.cert.der().clone()], key)
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = Arc::new(QuicServerConfig::try_from(tls).unwrap());
+        for (obfuscation, with_realm) in [
+            (None, false),
+            (Some(Obfuscation::Salamander(b"fixture".to_vec())), false),
+            (None, true),
+        ] {
+            let mut socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            for _ in 0..4 {
+                let options = ServerOptions {
+                    transport: TransportConfig::default(),
+                    obfuscation: obfuscation.clone(),
+                    send_bps: 0,
+                    receive_bps: 0,
+                    ignore_client_bandwidth: false,
+                    congestion_window: 0,
+                    bbr_profile: BbrProfile::Standard,
+                    udp: None,
+                    masquerade: None,
+                };
+                let (server, realm) = if with_realm {
+                    let (server, realm) =
+                        Server::bind_realm(socket, tls.clone(), options, &[]).unwrap();
+                    (server, Some(realm))
+                } else {
+                    (
+                        Server::bind(socket, tls.clone(), options, &[]).unwrap(),
+                        None,
+                    )
+                };
+                timeout(Duration::from_secs(3), server.close_and_release())
+                    .await
+                    .expect("QUIC socket release timed out");
+                drop(realm);
+                socket = UdpSocket::bind(address).await.unwrap();
+            }
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
