@@ -1154,6 +1154,101 @@ impl HttpAdapter {
             delays: DelayStore::new(),
         }
     }
+
+    /// Checks the configured HTTP CONNECT header map during configuration validation.
+    pub fn validate_headers(config: &StructureDecoder<'_>) -> Result<(), String> {
+        parse_http_connect_headers(config).map(|_| ())
+    }
+
+    fn connect_request(&self, authority: &str) -> io::Result<String> {
+        let mut headers = IndexMap::from([
+            ("Host", authority),
+            ("User-Agent", "Go-http-client/1.1"),
+            ("Proxy-Connection", "Keep-Alive"),
+        ]);
+        for (name, value) in &self.headers {
+            http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid HTTP outbound header name {name:?}"),
+                )
+            })?;
+            http::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid HTTP outbound header value for {name:?}"),
+                )
+            })?;
+            headers.insert(name.as_str(), value.as_str());
+        }
+        let authorization = self
+            .username
+            .as_deref()
+            .zip(self.password.as_deref())
+            .filter(|(user, password)| !user.is_empty() && !password.is_empty())
+            .map(|(user, password)| {
+                let credentials = BASE64_STD.encode(format!("{user}:{password}"));
+                format!("Basic {credentials}")
+            });
+        if let Some(authorization) = authorization.as_deref() {
+            headers.insert("Proxy-Authorization", authorization);
+        }
+
+        let mut request = format!("CONNECT {authority} HTTP/1.1\r\n");
+        for (name, value) in headers {
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        Ok(request)
+    }
+}
+
+fn parse_http_connect_headers(
+    config: &StructureDecoder<'_>,
+) -> Result<Vec<(String, String)>, String> {
+    let headers = match config.get("headers") {
+        None | Some(DynValue::Null) => return Ok(Vec::new()),
+        Some(DynValue::Map(headers)) => headers,
+        Some(value) => {
+            let kind = match value {
+                DynValue::Seq(_) => "slice",
+                _ => http_header_value_type(value),
+            };
+            return Err(format!("'headers' expected a map, got '{kind}'"));
+        }
+    };
+    let decoded = StructureDecoder::new_weak(headers);
+    headers
+        .iter()
+        .map(|(name, raw)| {
+            if matches!(raw, DynValue::Null) {
+                return Err(format!("filed headers[{name}] invalid"));
+            }
+            let value = decoded.get_string(name).map_err(|_| {
+                format!(
+                    "'headers[{name}]' expected type 'string', got unconvertible type '{}'",
+                    http_header_value_type(raw),
+                )
+            })?;
+            Ok((name.clone(), value))
+        })
+        .collect()
+}
+
+fn http_header_value_type(value: &DynValue) -> &'static str {
+    match value {
+        DynValue::Null => "nil",
+        DynValue::Bool(_) => "bool",
+        DynValue::Int(_) => "int",
+        DynValue::Uint(_) => "uint64",
+        DynValue::Float(_) => "float64",
+        DynValue::String(_) | DynValue::ByteString(_) => "string",
+        DynValue::Seq(_) => "[]interface {}",
+        DynValue::Map(_) => "map[string]interface {}",
+    }
 }
 
 impl ProxyAdapter for HttpAdapter {
@@ -1172,6 +1267,7 @@ impl ProxyAdapter for HttpAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            let request = self.connect_request(&metadata.remote_address())?;
             let mut stream = dial_server_stream(
                 &self.server,
                 self.port,
@@ -1181,25 +1277,7 @@ impl ProxyAdapter for HttpAdapter {
             )
             .await?;
 
-            let authority = metadata.remote_address();
-            let mut req = format!(
-                "CONNECT {authority} HTTP/1.1\r\n\
-                 Host: {authority}\r\n\
-                 Proxy-Connection: Keep-Alive\r\n"
-            );
-            if let (Some(u), Some(p)) = (&self.username, &self.password)
-                && !u.is_empty()
-                && !p.is_empty()
-            {
-                let cred = BASE64_STD.encode(format!("{u}:{p}"));
-                req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
-            }
-            for (k, v) in &self.headers {
-                req.push_str(&format!("{k}: {v}\r\n"));
-            }
-            req.push_str("\r\n");
-
-            stream.write_all(req.as_bytes()).await?;
+            stream.write_all(request.as_bytes()).await?;
             stream.flush().await?;
 
             // Read until \r\n\r\n
@@ -4096,7 +4174,7 @@ fn parse_base_proxy(
                 get_str(map, "username"),
                 get_str(map, "password"),
                 tls,
-                Vec::new(),
+                parse_http_connect_headers(&decoder)?,
             ))
         }
         "socks5" => {
