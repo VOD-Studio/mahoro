@@ -9,6 +9,7 @@ use axum::http::{StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
 use mahoro_common::constant::LogLevel;
+use mahoro_core::stats::TrackerInfo;
 use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
@@ -16,12 +17,24 @@ use crate::{ApiError, Controller, is_websocket};
 
 fn snapshot(state: &Controller) -> Result<Value, serde_json::Error> {
     let snapshot = state.tunnel().stats().snapshot();
-    let connections = (!snapshot.connections.is_empty()).then_some(snapshot.connections);
-    let connections = serde_json::to_value(connections)?;
+    let connections = snapshot_connections(&snapshot.connections)?;
     Ok(
         json!({"downloadTotal": snapshot.download_total, "uploadTotal": snapshot.upload_total,
         "connections": connections, "memory": snapshot.memory}),
     )
+}
+
+fn snapshot_connections(connections: &[TrackerInfo]) -> Result<Value, serde_json::Error> {
+    let mut encoded = serde_json::to_value((!connections.is_empty()).then_some(connections))?;
+    if let Value::Array(rows) = &mut encoded {
+        for (connection, row) in connections.iter().zip(rows) {
+            if let Some(scope) = connection.metadata.scoped_destination() {
+                row["metadata"]["destinationIP"] =
+                    format!("{}%{}", scope.address, scope.zone).into();
+            }
+        }
+    }
+    Ok(encoded)
 }
 
 pub async fn connections(
@@ -249,5 +262,54 @@ async fn send_ws(mut socket: WebSocket, samples: impl Stream<Item = Value>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahoro_common::metadata::{Metadata, ScopedIpv6};
+    use mahoro_core::stats::{ConnectionManager, NewTrackerParams};
+
+    #[test]
+    fn connection_snapshots_include_only_the_current_destination_scope() {
+        let address = "fe80::222".parse().unwrap();
+        let scope = ScopedIpv6 {
+            address,
+            zone: "scope-src".to_owned(),
+        };
+        let manager = ConnectionManager::new();
+        let connections = [
+            (Some(address.into()), Some(scope.clone())),
+            (Some("192.0.2.42".parse().unwrap()), Some(scope)),
+            (Some(address.into()), None),
+            (None, None),
+        ]
+        .map(|(dst_ip, dst_ip_scope)| {
+            manager
+                .track(NewTrackerParams {
+                    metadata: Metadata {
+                        src_ip: Some("127.0.0.1".parse().unwrap()),
+                        dst_ip,
+                        dst_ip_scope,
+                        remote_dst: "example.test".to_owned(),
+                        ..Default::default()
+                    },
+                    chains: vec!["DIRECT".to_owned()],
+                    provider_chains: Vec::new(),
+                    rule: "Match".to_owned(),
+                    rule_payload: String::new(),
+                    initial_upload: 0,
+                    initial_download: 0,
+                    push_to_manager: true,
+                })
+                .info()
+        });
+
+        let mut expected = serde_json::to_value(&connections).unwrap();
+        expected[0]["metadata"]["destinationIP"] = "fe80::222%scope-src".into();
+        assert_eq!(snapshot_connections(&connections).unwrap(), expected);
+        assert_eq!(snapshot_connections(&[]).unwrap(), Value::Null);
+        assert_eq!(manager.close_all(), connections.len());
     }
 }

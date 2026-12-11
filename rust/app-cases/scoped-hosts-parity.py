@@ -134,8 +134,22 @@ rules:
             result["udp"].append(udp(client, mixed, host, udp_port, f"packet-{sequence}".encode()))
         entry = socks["connection"](ctl, client)
         assert entry["id"] == initial["id"] and entry["metadata"]["network"] == "udp", entry
+        alternate = socks["start_client"](stack)
+        assert udp(alternate, mixed, scoped[1], udp_port, b"numeric-tracker") == "B"
+        alternate_entry = socks["connection"](ctl, alternate)
+        for row, sock, zone in ((entry, client, SOURCE), (alternate_entry, alternate, str(index))):
+            metadata = row["metadata"]
+            assert metadata["destinationIP"] == f"{REMOTE}%{zone}", metadata
+            assert metadata["sourceIP"] == "127.0.0.1", metadata
+            assert metadata["sourcePort"] == str(sock.getsockname()[1]), metadata
+            assert metadata["remoteDestination"] == "", metadata
+        controller = socks["controller"]
+        with controller["websocket"](ctl, "/connections?interval=50", auth=controller["BEARER"]) as receive:
+            rows = {row["id"]: row["metadata"] for row in receive()["connections"]}
+            for rest in (entry, alternate_entry):
+                assert rows[rest["id"]] == rest["metadata"], rows
         assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
-    print(f"{binary}: scoped TCP A/B, single-association UDP A/B/A, and plain AAAA: {result}", flush=True)
+    print(f"{binary}: scoped TCP/UDP, plain AAAA, and scoped REST/WS metadata: {result}", flush=True)
     return result
 
 
