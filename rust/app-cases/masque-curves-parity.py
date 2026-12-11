@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay MASQUE certificate and key-exchange groups in a Linux network namespace."""
+"""Replay MASQUE TLS certificates, key exchange and ciphers in a Linux network namespace."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -111,20 +111,57 @@ def exercise_key_exchange(binary, cases, relays, directory):
     assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
+def exercise_cbc(binary, h2, relay, directory):
+    client = h2["identity"](directory, "client", "P-256")
+    ecdsa_server = h2["identity"](directory, "relay", "P-256")
+    rsa_cert = directory / "rsa.pem"
+    rsa_key = directory / "rsa.key"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=relay-rsa", "-keyout", rsa_key, "-out", rsa_cert],
+        check=True, capture_output=True,
+    )
+    # The reference requires an ECDSA pin in the configuration even when pinning is skipped.
+    rsa_server = (rsa_cert, rsa_key, *ecdsa_server[2:])
+    fallback = directory / "fallback.log"
+    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with tcp_peer(h2) as (fd, far, target):
+        for server, skip_pin, ciphers in (
+            (ecdsa_server, False, (0xc009, 0xc00a)),
+            (rsa_server, True, (0xc013, 0xc014)),
+        ):
+            for cipher in ciphers:
+                ctl, mixed = h2["free_ports"](2)
+                with h2["relay"](relay, server, client, fd, tls12_cipher=cipher) as (port, _):
+                    config = h2["config"](mixed, port, client, server, **{"skip-cert-verify": skip_pin})
+                    with h2["daemon"](binary, config, ctl, mixed, env=env):
+                        h2["exchange_tcp"](mixed, far, target)
+                print(f"{binary}: HTTP/2 TLS 1.2 CBC suite {cipher:04x} passed", flush=True)
+    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--curve", choices=("P-224", "P-521"))
     mode.add_argument("--key-exchange", action="store_true")
+    mode.add_argument("--tls12-cbc", action="store_true")
     parser.add_argument("--build", default=str(REFERENCE / "bin/mihomo"))
     args = parser.parse_args()
     binary = str(Path(args.build).resolve())
-    modes = ("h2", "h3", "l4") if args.curve == "P-521" else ("h2", "h3")
+    if args.tls12_cbc:
+        modes = ("h2",)
+    elif args.curve == "P-521":
+        modes = ("h2", "h3", "l4")
+    else:
+        modes = ("h2", "h3")
     cases = {mode: runpy.run_path(str(CASES / f"masque-{mode}-parity.py")) for mode in modes}
     with tempfile.TemporaryDirectory(prefix="mahoro-masque-curves-") as directory:
         directory = Path(directory)
         relays = {mode: build_relay(directory, mode) for mode in modes}
-        if args.key_exchange:
+        if args.tls12_cbc:
+            exercise_cbc(binary, cases["h2"], relays["h2"], directory)
+        elif args.key_exchange:
             exercise_key_exchange(binary, cases, relays, directory)
         elif args.curve == "P-224":
             exercise_p224(binary, cases, relays, directory)

@@ -58,6 +58,18 @@ fn h2_client_config(
     let identity = identity(private_key)?;
     let mut provider = shaped::crypto::ring::default_provider();
     key_exchange::configure_stream(&mut provider);
+    provider
+        .cipher_suites
+        .extend(crate::tls12_cbc::SUITES.iter().copied().filter(|suite| {
+            use shaped::CipherSuite::*;
+            matches!(
+                suite.suite(),
+                TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+                    | TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+                    | TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+                    | TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+            )
+        }));
     let provider = Arc::new(provider);
     let verifier = PinnedPeer {
         public_key: peer_pin(peer_key, skip_verify)?,
