@@ -8,7 +8,8 @@ pub use self::h3_ip::{H3IpControl, H3IpDatagrams, connect_h3_ip};
 
 use std::io;
 
-use http::{Method, Request, StatusCode, Version};
+use h2::ext::ConnectAuthority;
+use http::{Method, Request, StatusCode, Uri, Version};
 use quinn_jls::VarInt;
 use quinn_proto_jls::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,12 +26,16 @@ pub async fn connect_h2(
     let request = Request::builder()
         .method(Method::CONNECT)
         .version(Version::HTTP_2)
-        .uri(authority)
         .header("user-agent", "")
         .header("cf-connect-proto", "cf-connect-ip")
-        .header("pq-enabled", "false")
-        .body(())
-        .map_err(io::Error::other)?;
+        .header("pq-enabled", "false");
+    let request = match authority.parse::<Uri>() {
+        Ok(uri) => request.uri(uri),
+        Err(error) => request.extension(
+            ConnectAuthority::unbracketed_ipv6(authority).ok_or_else(|| io::Error::other(error))?,
+        ),
+    };
+    let request = request.body(()).map_err(io::Error::other)?;
     let (status, stream) = connect_request(io, request).await?;
     if !status.is_success() {
         return Err(io::Error::other(format!(

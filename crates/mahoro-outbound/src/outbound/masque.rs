@@ -343,7 +343,14 @@ fn connect_authority(uri: &str) -> io::Result<String> {
         } else {
             original_host
         };
-        let port = if port.is_empty() { "443" } else { port };
+        if port.is_empty() {
+            // Go uses URL.Hostname here, which strips IPv6 brackets.
+            let host = host
+                .strip_prefix('[')
+                .and_then(|literal| literal.strip_suffix(']'))
+                .unwrap_or(host);
+            return Ok(format!("{host}:443"));
+        }
         return Ok(format!("{host}:{port}"));
     }
     Ok(format!("{host}:{}", url.port().unwrap_or(443)))

@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/h2",
     "vendor/h3",
     "vendor/hickory-proto",
     "vendor/quinn-proto-jls",
@@ -66,6 +67,8 @@ panic = "abort"
 [patch.crates-io]
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.
 zstd = { path = "crates/mahoro-zstd" }
+# Preserve the reference IPv6 CONNECT authority when it lacks brackets.
+h2 = { path = "vendor/h2" }
 # Backport the upstream standard-CONNECT fix from hyperium/h3#322.
 h3 = { path = "vendor/h3" }
 hickory-proto = { path = "vendor/hickory-proto" }
