@@ -934,10 +934,10 @@ impl Executor {
         global_tuic
             .update(&raw.tuic_server, rx.clone(), &home)
             .await;
-        let mut tun = tun::TunSlot::default();
-        tun.update(&raw, rx.clone()).await;
         let mut named_tun = tun::NamedTunListeners::default();
         named_tun.update(config.named_tun, rx.clone()).await;
+        let mut tun = tun::TunSlot::default();
+        tun.update(&raw, rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(
@@ -1112,13 +1112,13 @@ impl Executor {
         if reload_global_proxies {
             self.update_global_proxies().await;
         }
-        // The reference recreates TUN whether or not the reload is forced.
-        self.update_tun().await;
         self.named_tun
             .lock()
             .await
             .update(config.named_tun, self.live.subscribe())
             .await;
+        // Named listeners are applied before the top-level TUN on every reload.
+        self.update_tun().await;
         self.tunnels
             .lock()
             .await

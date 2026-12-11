@@ -984,7 +984,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - UDP 入站按来源或协议关联分片，共用 64 槽分派队列。空闲分派任务直接接收首包，满队列丢弃新到的数据包，后续每关联队列仍为 128 槽。固定版、独立 Mahoro 与 Front Door 各通过五轮饱和突发对照，从 100 包中按序转发前 65 包。已复验 SOCKS、TUN、TProxy、命名隧道、TUIC、Snell、Trojan、Shadowsocks 2022 与 XUDP。[UDP 突发实机对照](app-cases/udp-dispatch-parity.py)
 - 命名监听类型拼错、为空或缺失时，`-t` 返回固定版诊断。固定版、独立 Mahoro 与 Front Door 各通过 21 项文件、标准输入和 Base64 对照，其中包括合法 HTTP、已知命名 TUN 与无效类型。
 - 命名 TUN 的字段和重名校验已接入。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 72 项 `-t` 对照，覆盖三种输入形式、弱类型数值转换、网段、字段缺失和诊断顺序。[命名 TUN 配置对照](app-cases/named-tun-config-parity.py)
-- Linux 命名 TUN 支持独立接口和地址、连接入站名、`proxy` 和 `rule` 路由覆盖。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过六组实机对照，验证双栈 TCP/UDP、两个命名接口共存、原配置重载、顶层 PATCH、按名称替换和移除以及退出清理。两个 Rust 入口另核对了保留路由表导致的 400 响应和活动接口保护。[命名 TUN 实机对照](app-cases/named-tun-parity.py)
+- Linux 命名 TUN 支持独立接口和地址、连接入站名、`proxy` 和 `rule` 路由覆盖。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过七组实机对照，验证双栈 TCP/UDP、两个命名接口共存、原配置重载、顶层 PATCH、按名称替换和移除以及退出清理。命名接口先于顶层 TUN 应用，同一时间只有一个接口持有自动选接口权，持有者关闭后可重新启用。两个 Rust 入口另核对了保留路由表导致的 400 响应和活动接口保护。[命名 TUN 实机对照](app-cases/named-tun-parity.py)
 - 命名 Snell v3 至 v6 在省略 `udp` 时默认开启 UDP，并接受显式开启和关闭。固定版、独立 Mahoro 与 Front Door 各通过 20 项 UDP 和 15 项 TCP 实机对照。[Snell UDP 实机对照](app-cases/snell-udp-parity.py)
 - 共用的套接字测试通过实际 TCP 探测确认监听就绪，并保留系统分配端口上的 TCP 和 UDP 套接字。固定版、独立 Mahoro 与 Front Door 在 DIRECT、Shadowsocks、Trojan、VMess 和 Snell 上共通过 15 项，验证 TCP 大流量的字节完整性、UDP 双向报文和 16 KiB 块传输。[套接字流量对照](app-cases/test-socket-workloads-parity.py)
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

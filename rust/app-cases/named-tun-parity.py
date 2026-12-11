@@ -43,6 +43,40 @@ def traffic(control):
                             f"named TCP and UDP metadata for {target}")
 
 
+def finder_ownership(binary, env):
+    control, mixed = controller["free_ports"](2)
+    config = strict["config"](mixed, auto_route=False, ipv6=False, **{"auto-detect-interface": True})
+    named = {"type": "tun", "name": NAME, "device": INTERFACE, "auto-detect-interface": True,
+             "inet4-address": ["198.19.0.1/30"]}
+    config["listeners"] = [named]
+    baseline = strict["policy"]()
+    with controller["daemon"](binary, json.dumps(config), control, mixed, env=env) as home:
+        log = home / "process.log"
+        tun["wait_for"](lambda: device(INTERFACE), "named TUN owns automatic interface selection")
+        failure = "not allowed two tun listener using auto-detect-interface"
+        tun["wait_for"](lambda: f"Start TUN listening error: {failure}" in log.read_text(),
+                        "top-level TUN finds the interface selector occupied")
+        assert device() is None and strict["policy"]() == baseline
+        named_index = device(INTERFACE)["ifindex"]
+        response = controller["request"](control, "PATCH", "/configs", {"tun": {"enable": True}})
+        assert response[0] == 204 and device() is None and device(INTERFACE)["ifindex"] == named_index
+
+        config["listeners"] = []
+        assert strict["update"](control, config)["enable"]
+        global_index = device()["ifindex"]
+        assert device(INTERFACE) is None and strict["policy"]() == baseline
+        config["listeners"] = [named]
+        assert strict["update"](control, config)["enable"]
+        assert f"Listener {NAME} listen err: {failure}" in log.read_text()
+        assert device()["ifindex"] == global_index and device(INTERFACE) is None
+
+        response = controller["request"](control, "PATCH", "/configs", {"tun": {"enable": False}})
+        assert response[0] == 204 and device() is None and device(INTERFACE) is None
+        config["tun"]["enable"] = False
+        assert not strict["update"](control, config)["enable"] and device(INTERFACE) is not None
+    assert device() is None and device(INTERFACE) is None and strict["policy"]() == baseline
+
+
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     ctl, mixed = controller["free_ports"](2)
@@ -118,8 +152,10 @@ def run(binary, parent, native):
             assert device(SECOND_INTERFACE)["ifindex"] == secondary["ifindex"]
             observations.append("drop-one-named-interface")
         assert device(SECOND_INTERFACE) is None and strict["policy"]() == baseline
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         observations.append("exit-cleanup")
+        finder_ownership(binary, env)
+        observations.append("auto-detect-finder-ownership")
+        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(observations), flush=True)
 
 

@@ -232,6 +232,9 @@ impl TunRuntime {
                     Ok(monitor) => monitor,
                     Err(error) => {
                         listener.close().await;
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            return Err(error.to_string());
+                        }
                         return Err(format!("start NetworkUpdateMonitor: {error}"));
                     }
                 };
