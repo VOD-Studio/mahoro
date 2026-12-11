@@ -10,12 +10,13 @@ use quinn_jls::{
     Endpoint, EndpointConfig, Runtime, ServerConfig, TokioRuntime, TransportConfig, VarInt,
 };
 use quinn_proto_jls::congestion::ControllerSwitch;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::{BrutalServer, CongestionOptions, ServerBandwidth, Session, configure_receive_windows};
 
 mod forward;
+mod socket;
 use forward::Forwarder;
 pub use forward::{FALLBACK_IDLE_TIMEOUT, FallbackFlow, FallbackReply};
 
@@ -37,12 +38,13 @@ pub struct ServerOptions {
 
 /// A listening ShadowQUIC endpoint and its upstream packet writer.
 pub struct Server {
-    endpoint: Endpoint,
+    endpoint: Option<Endpoint>,
     config: Arc<ServerConfig>,
     bandwidth: ServerBandwidth,
     congestion: Option<CongestionOptions>,
     zero_rtt: bool,
-    _replies: JoinSet<()>,
+    replies: JoinSet<()>,
+    socket_released: oneshot::Receiver<()>,
 }
 
 pub struct Incoming {
@@ -101,7 +103,7 @@ impl Server {
             .supported_versions(options.versions.clone())
             .jls_packet_forwarder(Arc::new(forwarder));
         let runtime = Arc::new(TokioRuntime);
-        let socket = runtime.wrap_udp_socket(socket)?;
+        let (socket, socket_released) = socket::track_release(runtime.wrap_udp_socket(socket)?);
         let mut sender = socket.create_sender();
         let endpoint =
             Endpoint::new_with_abstract_socket(config, Some(server.clone()), socket, runtime)?;
@@ -114,12 +116,13 @@ impl Server {
         });
         Ok((
             Self {
-                endpoint,
+                endpoint: Some(endpoint),
                 config: Arc::new(server),
                 bandwidth: options.bandwidth,
                 congestion: options.congestion,
                 zero_rtt: options.zero_rtt,
-                _replies: replies,
+                replies,
+                socket_released,
             },
             flows,
         ))
@@ -127,7 +130,7 @@ impl Server {
 
     pub async fn accept(&self) -> Option<Incoming> {
         Some(Incoming {
-            inner: self.endpoint.accept().await?,
+            inner: self.endpoint.as_ref()?.accept().await?,
             config: self.config.clone(),
             bandwidth: self.bandwidth,
             congestion: self.congestion,
@@ -135,9 +138,15 @@ impl Server {
         })
     }
 
-    pub async fn close(&self) {
-        self.endpoint.close(0u32.into(), b"listener closed");
-        self.endpoint.wait_idle().await;
+    pub async fn close(mut self) {
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.close(0u32.into(), b"listener closed");
+            endpoint.wait_idle().await;
+        }
+        self.replies.shutdown().await;
+        // The idle endpoint still owns the socket until its driver exits.
+        drop(self.endpoint.take());
+        let _ = (&mut self.socket_released).await;
     }
 }
 
@@ -182,6 +191,8 @@ impl Incoming {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.endpoint.close(0u32.into(), b"listener closed");
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.close(0u32.into(), b"listener closed");
+        }
     }
 }
