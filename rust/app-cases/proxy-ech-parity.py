@@ -87,7 +87,7 @@ def drain(queue):
             return values
 
 
-def verify(binary, relays, dns, main_dns, config, stale, pin, tcp, udp):
+def verify(binary, relays, dns, main_dns, config, stale, pin, tcp, udp, shadowsocks_plugin):
     ctl, mixed = ss["free_ports"](2)
     tls = f"    tls: true\n    servername: {INNER}\n    fingerprint: '{pin}'\n"
 
@@ -102,7 +102,7 @@ def verify(binary, relays, dns, main_dns, config, stale, pin, tcp, udp):
     nodes += f"    sni: {INNER}\n    ech-opts: {{enable: true}}\n"
     nodes += ss["proxy"]("shadowsocks", *ss["LEGACY"][0], relays["shadowsocks"][1])
     nodes += f"""    udp-over-tcp: true
-    plugin: v2ray-plugin
+    plugin: {shadowsocks_plugin}
     plugin-opts:
       mode: websocket
       host: {INNER}
@@ -156,7 +156,7 @@ rules: ["MATCH,Select"]
     queries = set(drain(dns.queries))
     assert queries == {(query, 65, 1) for query in (QUERY, INNER, MISSING)}, queries
     assert not drain(main_dns.queries)
-    print(f"{binary}: 11 outbound ECH checks passed", flush=True)
+    print(f"{binary}: 11 outbound ECH checks passed with {shadowsocks_plugin}", flush=True)
 
 
 def main():
@@ -164,6 +164,8 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--shadowsocks-plugin", choices=("v2ray-plugin", "gost-plugin"),
+                        default="v2ray-plugin")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -198,7 +200,8 @@ def main():
                 with ExitStack() as probes:
                     relays = {name: probes.enter_context(relay(executable, dest, cert, tls_key, ech_keys, name == "trojan"))
                               for name, dest in destinations.items()}
-                    verify(str(Path(binary).resolve()), relays, dns, main_dns, config, stale, pin, tcp, udp)
+                    verify(str(Path(binary).resolve()), relays, dns, main_dns, config, stale, pin, tcp,
+                           udp, args.shadowsocks_plugin)
 
 
 if __name__ == "__main__":

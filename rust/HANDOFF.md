@@ -1,10 +1,10 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **134 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **135 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## 70% 迁移里程碑
 
-已核实 **134/187（71.7%）**，达到 70% 里程碑。[迁移地图](MAP.md)
+已核实 **135/187（72.2%）**，达到 70% 里程碑。[迁移地图](MAP.md)
 
 - `transport/vmess/` 已结项。VMess、VLESS 和 Trojan 的普通 TLS 承载原生支持浏览器 `client-fingerprint`，TCP、WebSocket、HTTPUpgrade、gRPC 和 ECH 均按 uTLS 预设发送 ClientHello。WebSocket 和 HTTPUpgrade 只通告 HTTP/1.1，ECH 内层只携带 uTLS 标准 Go 握手的字段。VMess 和 VLESS 的 HTTP/2 与 HTTP/1.1 承载另核对 ClientHello。固定版 Mihomo、独立 Mahoro 和 Front Door 各 **286** 组用例，其中 **171** 组完成 TCP 和 UDP 转发，Front Door 回退日志为空。HTTP 和 SOCKS5 出站与参考版一致，使用不带指纹的标准 TLS。[普通 TLS 指纹对照](app-cases/tls-fingerprint-parity.py) · [gRPC 指纹对照](app-cases/gun-fingerprint-parity.py)
 
@@ -890,7 +890,9 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 ## GOST
 
-- `gost-relay` 出站已通过六种配置的 TCP 和 UDP 对照。用例覆盖 IPv4、IPv6、域名、认证、forward 模式、TLS 证书指纹和 Chrome ClientHello、单连接 SMUX v1、UDP 固定目标及应答长度帧拆分。固定版、独立版和 Front Door 均拒绝服务端返回的未授权状态，Front Door 回退日志为空。连接错误可返回拨号调用方，Rust 隧道的拨号失败日志仍待补齐。[GOST Relay 对照](app-cases/gost-relay-parity.py)
+- `gost-relay` 出站已通过六种配置的 TCP 和 UDP 对照。用例覆盖 IPv4、IPv6、域名、认证、forward 模式、证书指纹与 Chrome 指纹 TLS 握手、单连接 SMUX v1、UDP 固定目标及应答长度帧拆分。固定版、独立版和 Front Door 均拒绝服务端返回的未授权状态，Front Door 回退日志为空。连接错误可返回拨号调用方，Rust 隧道的拨号失败日志仍待补齐。[GOST Relay 对照](app-cases/gost-relay-parity.py)
+
+- Shadowsocks `gost-plugin` 通过 WebSocket、TLS、默认 SMUX 和关闭 SMUX 的 TCP 与 UDP-over-TCP 对照。早期数据用例核对首个 SMUX 帧放入 WebSocket 握手头。三种二进制各通过 **5/5**，ECH 矩阵各通过 **11/11**，Front Door 回退日志为空。原有 `v2ray-plugin` 的承载与证书文件回归也通过。[GOST 插件对照](app-cases/shadowsocks-gost-plugin-parity.py) · [ECH 对照](app-cases/proxy-ech-parity.py)
 
 ## 后续兼容范围
 

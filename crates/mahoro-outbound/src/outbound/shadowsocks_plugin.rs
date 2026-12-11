@@ -6,29 +6,49 @@ use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::ws::WsOptions;
+use mahoro_transport::{smux, v2ray_mux::V2rayMux};
 
 use super::{ClientKeyFiles, StreamNetwork};
+use crate::adapter::BoxedStream;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WebSocketPluginKind {
+    V2ray,
+    Gost,
+}
+
+impl WebSocketPluginKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::V2ray => "v2ray-plugin",
+            Self::Gost => "gost-plugin",
+        }
+    }
+}
 
 #[derive(Debug)]
-pub(super) struct V2rayPlugin {
+pub(super) struct WebSocketPlugin {
+    kind: WebSocketPluginKind,
     pub(super) network: StreamNetwork,
     tls: Option<TlsClientOptions>,
     client_key_files: Option<ClientKeyFiles>,
     pub(super) mux: bool,
 }
 
-impl V2rayPlugin {
+impl WebSocketPlugin {
     pub(super) fn parse(
+        kind: WebSocketPluginKind,
         options: Option<&DynValue>,
         server: &str,
         port: u16,
         home: &Path,
     ) -> Result<Self, String> {
+        let plugin = kind.name();
         let empty = IndexMap::new();
         let options = match options {
             None | Some(DynValue::Null) => &empty,
             Some(DynValue::Map(fields)) => fields,
-            Some(_) => return Err("v2ray-plugin options must be a mapping".to_owned()),
+            Some(_) => return Err(format!("{plugin} options must be a mapping")),
         };
         let decoder = StructureDecoder::new_weak(options);
         let text = |key| {
@@ -54,7 +74,8 @@ impl V2rayPlugin {
         let mut ws = WsOptions {
             host: text("host")?.unwrap_or_else(|| "bing.com".to_owned()),
             path: text("path")?.unwrap_or_default(),
-            httpupgrade_fast_open: flag("v2ray-http-upgrade-fast-open", false)?,
+            httpupgrade_fast_open: kind == WebSocketPluginKind::V2ray
+                && flag("v2ray-http-upgrade-fast-open", false)?,
             ..WsOptions::default()
         };
         let mut custom_user_agent = false;
@@ -80,7 +101,7 @@ impl V2rayPlugin {
                     }
                 }
             }
-            Some(_) => return Err("v2ray-plugin headers must be a mapping".to_owned()),
+            Some(_) => return Err(format!("{plugin} headers must be a mapping")),
         }
         if !custom_user_agent {
             ws.headers
@@ -97,7 +118,7 @@ impl V2rayPlugin {
                 home,
                 text("certificate")?,
                 text("private-key")?,
-                "v2ray-plugin",
+                plugin,
             )?;
             Some(TlsClientOptions {
                 server_name: Some(ws.host.clone()),
@@ -115,12 +136,13 @@ impl V2rayPlugin {
             // The plugin leaves the URL port empty, so Go's URL authority is a colon.
             ws.host.push(':');
         }
-        let network = if flag("v2ray-http-upgrade", false)? {
+        let network = if kind == WebSocketPluginKind::V2ray && flag("v2ray-http-upgrade", false)? {
             StreamNetwork::HttpUpgrade(ws)
         } else {
             StreamNetwork::Ws(ws)
         };
         Ok(Self {
+            kind,
             network,
             tls,
             client_key_files,
@@ -135,5 +157,12 @@ impl V2rayPlugin {
         ClientKeyFiles::tls_options(tls, self.client_key_files.as_ref())
             .await
             .map(Some)
+    }
+
+    pub(super) async fn wrap_mux(&self, stream: BoxedStream) -> io::Result<BoxedStream> {
+        match self.kind {
+            WebSocketPluginKind::V2ray => Ok(Box::new(V2rayMux::new(stream))),
+            WebSocketPluginKind::Gost => Ok(Box::new(smux::open_single(stream).await?)),
+        }
     }
 }

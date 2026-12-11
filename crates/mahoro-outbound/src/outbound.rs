@@ -54,7 +54,6 @@ use mahoro_transport::trojan::{
     self, CMD_TCP as TROJAN_CMD_TCP, KEY_LEN as TROJAN_KEY_LEN, TrojanUdp,
 };
 use mahoro_transport::uot::{UotClient, UotVersion};
-use mahoro_transport::v2ray_mux::V2rayMux;
 use mahoro_transport::vless::encryption::ClientInstance as VlessEncryptionClient;
 use mahoro_transport::vless::vision::{self as vless_vision, VisionStream};
 use mahoro_transport::vless::{
@@ -1432,7 +1431,7 @@ pub struct ShadowsocksAdapter {
 
 #[derive(Debug)]
 enum ShadowsocksPlugin {
-    V2ray(Box<shadowsocks_plugin::V2rayPlugin>),
+    WebSocket(Box<shadowsocks_plugin::WebSocketPlugin>),
     SimpleObfs(SimpleObfsOptions),
     SsrHttp(Arc<SsrHttpObfs>),
     SsrRandomHead,
@@ -1751,7 +1750,7 @@ impl ShadowsocksAdapter {
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
         let (stream, peer) = match &self.plugin {
-            Some(ShadowsocksPlugin::V2ray(plugin)) => {
+            Some(ShadowsocksPlugin::WebSocket(plugin)) => {
                 let context;
                 let ctx = if plugin.mux {
                     context = ctx.without_brutal_socket();
@@ -1777,7 +1776,9 @@ impl ShadowsocksAdapter {
             _ => dial_server_transport(&self.server, self.port, None, false, ctx).await?,
         };
         let mut stream: BoxedStream = match &self.plugin {
-            Some(ShadowsocksPlugin::V2ray(plugin)) if plugin.mux => Box::new(V2rayMux::new(stream)),
+            Some(ShadowsocksPlugin::WebSocket(plugin)) if plugin.mux => {
+                plugin.wrap_mux(stream).await?
+            }
             Some(ShadowsocksPlugin::SimpleObfs(obfs)) => obfs.wrap(stream, self.port)?,
             Some(ShadowsocksPlugin::SsrHttp(obfs)) => Box::new(obfs.wrap(stream)),
             Some(ShadowsocksPlugin::SsrRandomHead) => {
@@ -4096,14 +4097,23 @@ fn parse_base_proxy(
                 ShadowsocksAdapter::new_with_password(name, server, port, &cipher, &password, udp)?;
             let plugin = get_str(map, "plugin");
             adapter.plugin = match plugin.as_deref() {
-                Some("v2ray-plugin") => Some(ShadowsocksPlugin::V2ray(Box::new(
-                    shadowsocks_plugin::V2rayPlugin::parse(
-                        map.get("plugin-opts"),
-                        &adapter.server,
-                        port,
-                        home,
-                    )?,
-                ))),
+                Some(plugin @ ("v2ray-plugin" | "gost-plugin")) => {
+                    use shadowsocks_plugin::{WebSocketPlugin, WebSocketPluginKind};
+                    let kind = if plugin == "gost-plugin" {
+                        WebSocketPluginKind::Gost
+                    } else {
+                        WebSocketPluginKind::V2ray
+                    };
+                    Some(ShadowsocksPlugin::WebSocket(Box::new(
+                        WebSocketPlugin::parse(
+                            kind,
+                            map.get("plugin-opts"),
+                            &adapter.server,
+                            port,
+                            home,
+                        )?,
+                    )))
+                }
                 Some("obfs") => Some(ShadowsocksPlugin::SimpleObfs(SimpleObfsOptions::parse(
                     map.get("plugin-opts"),
                 )?)),
