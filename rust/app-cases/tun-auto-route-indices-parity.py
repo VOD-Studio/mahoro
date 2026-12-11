@@ -132,16 +132,32 @@ def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline
     if kind == "native":
         assert_runtime_error(binary, folder, path, env, "TUN strict-route is unavailable")
     else:
-        process = subprocess.Popen([binary, "-d", str(folder), "-f", str(path)],
-                                   env=os.environ | env, start_new_session=True,
+        ctl, = controller["free_ports"](1)
+        command = [binary, "-d", str(folder), "-f", str(path),
+                   "-ext-ctl", f"127.0.0.1:{ctl}", "-secret", controller["SECRET"]]
+        process = subprocess.Popen(command, env=os.environ | env, start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def controller_ready():
+            try:
+                return controller["request"](ctl, "GET", "/configs")[0] == 200
+            except OSError:
+                return False
+
         try:
             tun["wait_for"](device, "fallback for unsupported strict-route")
             assert fallback.read_bytes(), fallback
+            tun["wait_for"](controller_ready, "strict-route fallback controller")
+            # The reference registers its shutdown signal handler after bringing up the TUN.
+            response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
+            assert response[0] == 204, response
+            tun["wait_for"](lambda: device() is None, "strict-route fallback cleanup")
+            state = kernel_state()
+            assert state == baseline, (baseline, state)
         finally:
             tun["stop"](process)
-        tun["wait_for"](lambda: device() is None, "strict-route fallback cleanup")
-    assert device() is None and kernel_state() == baseline
+    link, state = device(), kernel_state()
+    assert link is None and state == baseline, (link, baseline, state)
 
 
 def exercise(binary, kind):
@@ -151,6 +167,12 @@ def exercise(binary, kind):
         fallback = folder / "fallback.log"
         env = {"PATH": temp, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         ctl, mixed = controller["free_ports"](2)
+        # IPv6 duplicate-address detection can add the veth's local route after link creation.
+        tun["wait_for"](
+            lambda: any(row["dst"].startswith("fe80:") for row in
+                        query("-6", "route", "show", "table", "local", "dev", VETH)),
+            "veth IPv6 link-local route",
+        )
         baseline = kernel_state()
         config = configuration(mixed, enabled=False)
         with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env) as home:
