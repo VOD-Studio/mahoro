@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use p224::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
-use p224::pkcs8::EncodePublicKey;
+use p224::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use rustls::pki_types::{
-    AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm,
-    SubjectPublicKeyInfoDer, alg_id,
+    AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer,
+    SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer, alg_id,
 };
 use rustls_shaped::client::ResolvesClientCert;
 use rustls_shaped::sign::{CertifiedKey, Signer, SigningKey};
@@ -157,10 +157,41 @@ pub(super) enum Tls12Key {
         key: Arc<p224::ecdsa::SigningKey>,
         spki: Arc<[u8]>,
     },
+    P256 {
+        key: Arc<p256::ecdsa::SigningKey>,
+        spki: Arc<[u8]>,
+    },
+    P384 {
+        key: Arc<p384::ecdsa::SigningKey>,
+        spki: Arc<[u8]>,
+    },
     P521(P521ClientKey),
 }
 
 impl Tls12Key {
+    pub(super) fn from_pkcs8(key: &PrivateKeyDer<'_>) -> Result<Self, String> {
+        if let Ok(secret) = p256::SecretKey::from_pkcs8_der(key.secret_der()) {
+            let spki = secret
+                .public_key()
+                .to_public_key_der()
+                .map_err(|error| error.to_string())?;
+            return Ok(Self::P256 {
+                key: Arc::new(secret.into()),
+                spki: Arc::from(spki.as_bytes()),
+            });
+        }
+        let secret =
+            p384::SecretKey::from_pkcs8_der(key.secret_der()).map_err(|error| error.to_string())?;
+        let spki = secret
+            .public_key()
+            .to_public_key_der()
+            .map_err(|error| error.to_string())?;
+        Ok(Self::P384 {
+            key: Arc::new(secret.into()),
+            spki: Arc::from(spki.as_bytes()),
+        })
+    }
+
     pub(super) fn p224(secret: p224::SecretKey) -> Result<(CertificateDer<'static>, Self), String> {
         let spki = secret
             .public_key()
@@ -180,21 +211,25 @@ impl Tls12Key {
 
     fn public_key_der(&self) -> &[u8] {
         match self {
-            Self::P224 { spki, .. } => spki,
+            Self::P224 { spki, .. } | Self::P256 { spki, .. } | Self::P384 { spki, .. } => spki,
             Self::P521(key) => key.public_key_der(),
         }
     }
 
     fn sign(&self, hash: Hash, message: &[u8]) -> Result<Vec<u8>, Error> {
-        match self {
-            Self::P224 { key, .. } => {
-                let signature: p224::ecdsa::Signature = hash
-                    .with_digest(message, |digest| key.sign_prehash(digest))
-                    .map_err(|error| Error::General(error.to_string()))?;
-                Ok(signature.to_der().as_bytes().to_vec())
-            }
-            Self::P521(key) => key.sign_digest(&hash.digest_p521(message)),
-        }
+        let signature = match self {
+            Self::P224 { key, .. } => hash
+                .with_digest(message, |digest| key.sign_prehash(digest))
+                .map(|signature: p224::ecdsa::Signature| signature.to_der().as_bytes().to_vec()),
+            Self::P256 { key, .. } => hash
+                .with_digest(message, |digest| key.sign_prehash(digest))
+                .map(|signature: p256::ecdsa::Signature| signature.to_der().as_bytes().to_vec()),
+            Self::P384 { key, .. } => hash
+                .with_digest(message, |digest| key.sign_prehash(digest))
+                .map(|signature: p384::ecdsa::Signature| signature.to_der().as_bytes().to_vec()),
+            Self::P521(key) => return key.sign_digest(&hash.digest_p521(message)),
+        };
+        signature.map_err(|error| Error::General(error.to_string()))
     }
 }
 

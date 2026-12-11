@@ -63,15 +63,23 @@ fn h2_client_config(
         public_key: peer_pin(peer_key, skip_verify)?,
         algorithms: provider.signature_verification_algorithms,
     };
-    let builder = shaped::ClientConfig::builder_with_details(provider, Arc::new(NtpTime))
+    let builder = shaped::ClientConfig::builder_with_details(provider.clone(), Arc::new(NtpTime))
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier));
     let mut config = match identity {
-        Identity::Ring(certificate, key) => builder
-            .with_client_auth_cert(vec![certificate], key)
-            .map_err(|error| error.to_string())?,
+        Identity::Ring(certificate, key) => {
+            let legacy = Tls12Key::from_pkcs8(&key)?;
+            let modern =
+                shaped::sign::CertifiedKey::from_der(vec![certificate.clone()], key, &provider)
+                    .map_err(|error| error.to_string())?;
+            let legacy = shaped::sign::CertifiedKey::new(vec![certificate], Arc::new(legacy));
+            builder.with_client_cert_resolver(Arc::new(VersionedIdentity {
+                tls12: Arc::new(legacy),
+                tls13: Some(Arc::new(modern)),
+            }))
+        }
         Identity::P521(certificate, key) => {
             let legacy = shaped::sign::CertifiedKey::new(
                 vec![certificate.clone()],
