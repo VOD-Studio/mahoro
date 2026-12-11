@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 
 
 CASES = Path(__file__).resolve().parent
@@ -29,6 +30,25 @@ UUID1 = "4a07b40a-4d43-4136-a19a-e45d2271641a"
 UUID2 = "9c3178d4-2c2b-4d0a-92a1-7e7b8e1102bc"
 ALIAS = "vision-mapped-credential"
 ECH_PUBLIC_NAME = "public.vision.test"
+
+
+def wait_for_vision(control_port, mixed_port, echo_port):
+    deadline = time.monotonic() + 5
+    last_error = None
+    while time.monotonic() < deadline:
+        status, _, provider = request(control_port, "GET", "/providers/proxies/vision-sub")
+        if status == 200 and any(proxy["name"] == "SubVision" for proxy in provider["proxies"] or []):
+            # The reference publishes the provider before the tunnel begins forwarding.
+            try:
+                probe = b"Vision readiness"
+                with socks_tcp(mixed_port, "v-std.test", echo_port) as connection:
+                    connection.sendall(probe)
+                    assert read(connection, len(probe)) == probe
+                return
+            except (OSError, AssertionError) as error:
+                last_error = error
+        time.sleep(0.025)
+    raise AssertionError("Vision did not route a readiness probe") from last_error
 
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -456,6 +476,7 @@ def exercise_pair(
                 env={"RUST_ANYTHING_FALLBACK_LOG": str(cli_fb)},
             ),
         ):
+            wait_for_vision(cli_ctl, cli_mixed, ports_map["plain"])
             # 1. Inner TLS 1.3 (128 KiB bidirectional) -> triggers commandPaddingDirect on both sides!
             tls_roundtrip(cli_mixed, "v-std.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
             # 2. Inner TLS 1.2 (32 KiB bidirectional) -> triggers commandPaddingEnd without direct copy!
