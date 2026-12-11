@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -326,6 +326,22 @@ impl AsyncWrite for TrackedProxyStream {
         Poll::Ready(Ok(written))
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let stream = self.get_mut();
+        Self::check_closed(&stream.tracker, stream.write_close.as_mut(), cx)?;
+        let written = ready!(Pin::new(&mut stream.stream).poll_write_vectored(cx, buffers))?;
+        stream.tracker.record_upload(written as i64);
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = self.get_mut();
         Self::check_closed(&stream.tracker, stream.write_close.as_mut(), cx)?;
@@ -334,5 +350,55 @@ impl AsyncWrite for TrackedProxyStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn tracking_preserves_vectored_writes_and_excludes_inner_bytes_from_totals() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let runtime = RuntimeProxyDialer {
+            proxies: RwLock::default(),
+            providers: OnceLock::new(),
+            stats: ConnectionManager::new(),
+            custom_trust_certificates: OnceLock::new(),
+            logs: OnceLock::new(),
+        };
+        let mut stream = runtime.track(
+            TrackedStream {
+                stream: Box::new(client),
+                chain: vec!["upstream".into()],
+                provider_chain: Vec::new(),
+            },
+            Metadata::default(),
+        );
+        assert!(stream.is_write_vectored());
+        let parts = [IoSlice::new(b"first"), IoSlice::new(b"second")];
+        assert_eq!(stream.write_vectored(&parts).await.unwrap(), 11);
+
+        let mut received = [0; 11];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"firstsecond");
+        let snapshot = runtime.stats.snapshot();
+        assert_eq!(snapshot.connections[0].upload, 11);
+        assert_eq!(runtime.stats.total(), (0, 0));
+
+        assert!(
+            runtime
+                .stats
+                .close_connection(&snapshot.connections[0].id.to_string())
+        );
+        let err = stream.write_vectored(&parts).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(runtime.stats.is_empty());
     }
 }
