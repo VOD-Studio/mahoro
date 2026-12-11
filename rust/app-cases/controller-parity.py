@@ -319,6 +319,15 @@ rules:
     delay_query = urllib.parse.urlencode({"url": f"http://{LOOPBACK}:{http_port}/delay", "timeout": "1000", "expected": "200-299"})
     cases = {}
     with daemon(binary, config, port, mixed, env={"TZ": "Asia/Shanghai"}):
+        # Mihomo applies updater defaults after the controller and mixed listener start.
+        deadline = time.monotonic() + 5
+        while True:
+            status, _, current = request(port, "GET", "/configs")
+            if status == 200 and current.get("geo-update-interval") == 24:
+                break
+            assert time.monotonic() < deadline, ("Geo updater did not apply its default interval", current)
+            time.sleep(0.025)
+
         def case(name, method, path, body=None, *, auth=BEARER, headers=None, dynamic=None, http10=False):
             result = request(port, method, path, body, auth, headers, http10=http10)
             cases[name] = set_dynamic_fields(result, dynamic) if dynamic else result
@@ -480,8 +489,11 @@ rules:
                         cases[f"{name} closed"] = result
 
             with contextlib.ExitStack() as stack:
-                clients = [stack.enter_context(proxy_client(mixed, target, "http")) for _ in range(2)]
-                for client in clients:
+                clients = []
+                # CONNECT can reply before dialing. Pair each client with its own backend connection.
+                for _ in range(2):
+                    client = stack.enter_context(proxy_client(mixed, target, "http"))
+                    clients.append(client)
                     upstream, _ = backend.accept()
                     stack.enter_context(upstream).settimeout(5)
                     client.sendall(b"both")
