@@ -15,8 +15,8 @@ use rustls_shaped::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13
 use rustls_shaped::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls_shaped::server::ParsedCertificate;
 use rustls_shaped::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, RootCertStore,
-    SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, OtherError,
+    RootCertStore, SignatureScheme,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use x509_parser::extensions::GeneralName;
@@ -192,7 +192,8 @@ impl ServerCertVerifier for RawNameVerifier {
             intermediates,
             now,
             self.provider.signature_verification_algorithms.all,
-        )?;
+        )
+        .map_err(|error| CertificateError::VerificationFailed(OtherError(Arc::new(error))))?;
         verify_name(end_entity, &identity.name)?;
         Ok(ServerCertVerified::assertion())
     }

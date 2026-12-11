@@ -505,6 +505,11 @@ pub enum CertificateError {
     /// reasons.
     ApplicationVerificationFailure,
 
+    /// A custom verifier rejected the chain with a `bad_certificate` alert.
+    ///
+    /// Enums holding this variant will never compare equal to each other.
+    VerificationFailed(OtherError),
+
     /// Any other error.
     ///
     /// This can be used by custom verifiers to expose the underlying error
@@ -629,7 +634,8 @@ impl From<CertificateError> for AlertDescription {
             BadEncoding
             | UnhandledCriticalExtension
             | NotValidForName
-            | NotValidForNameContext { .. } => Self::BadCertificate,
+            | NotValidForNameContext { .. }
+            | VerificationFailed(..) => Self::BadCertificate,
             // RFC 5246/RFC 8446
             // certificate_expired
             //  A certificate has expired or **is not currently valid**.
@@ -750,6 +756,7 @@ impl fmt::Display for CertificateError {
                 Ok(())
             }
 
+            Self::VerificationFailed(error) => write!(f, "{error}"),
             other => write!(f, "{other:?}"),
         }
     }

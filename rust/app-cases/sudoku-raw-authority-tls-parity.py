@@ -65,6 +65,8 @@ def check_http1(binary, backend, endpoint, env, certs, host, mode, *, via_proxy=
             assert relay.events and all(event[3:] == (expected, host) for event in relay.events), relay.events
         else:
             assert relay.accepted and not relay.events, (relay.accepted, relay.events)
+            alert = relay.transport_errors.get(timeout=3)
+            assert "alert bad certificate" in alert.lower(), alert
 
 
 def check_http2(binary, executable, directory, backend, endpoint, env, certs):
@@ -126,7 +128,7 @@ def main():
             check_http1(binary, backend, endpoint, env, certificates["percent"], PERCENT_HOST, "stream",
                         accepted=False, trust=certificates["invalid"][0])
             assert not fallback.exists() or not fallback.read_bytes(), fallback
-            print(f"{binary}: eight raw ASCII TLS profiles matched SNI, HTTP authorities and certificate trust")
+            print(f"{binary}: eight raw ASCII TLS profiles matched SNI, HTTP authorities, certificate trust and alerts")
 
 
 if __name__ == "__main__":
