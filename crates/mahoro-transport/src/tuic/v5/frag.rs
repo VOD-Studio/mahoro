@@ -1,12 +1,11 @@
 //! UDP fragmentation for native relay mode (`transport/tuic/v5/frag.go`).
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use mahoro_common::lru::ExpiringLru;
 
 use super::{ATYP_NONE, Packet};
 
 /// How long a partial packet waits for its next fragment (the reference's LRU age).
-const FRAGMENT_AGE: Duration = Duration::from_secs(10);
+const FRAGMENT_AGE_SECONDS: i64 = 10;
 
 /// `fragWriteNative`: splits the payload into datagrams of at most `frag_size` bytes.
 ///
@@ -33,15 +32,22 @@ pub fn fragments(packet: &Packet, frag_size: usize) -> Option<Vec<Vec<u8>>> {
 }
 
 /// Reassembles fragments by packet ID (`deFragger`).
-#[derive(Default)]
 pub struct Defragger {
-    bags: HashMap<u16, Bag>,
+    bags: ExpiringLru<u16, Bag>,
 }
 
+#[derive(Default)]
 struct Bag {
     frags: Vec<Option<Packet>>,
     count: u8,
-    expires: Instant,
+}
+
+impl Default for Defragger {
+    fn default() -> Self {
+        Self {
+            bags: ExpiringLru::new(None, FRAGMENT_AGE_SECONDS, true),
+        }
+    }
 }
 
 impl Defragger {
@@ -54,15 +60,8 @@ impl Defragger {
         if packet.frag_id >= packet.frag_total {
             return None;
         }
-        let now = Instant::now();
-        self.bags.retain(|_, bag| bag.expires > now);
         let id = packet.packet_id;
-        let bag = self.bags.entry(id).or_insert_with(|| Bag {
-            frags: Vec::new(),
-            count: 0,
-            expires: now,
-        });
-        bag.expires = now + FRAGMENT_AGE;
+        let bag = self.bags.get_or_insert_with(id, Bag::default);
         let total = usize::from(packet.frag_total);
         let index = usize::from(packet.frag_id);
         if total != bag.frags.len() {

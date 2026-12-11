@@ -2,13 +2,14 @@
 //!
 //! Ported from `reference/mihomo/component/fakeip/{pool.go,memory.go}`.
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use lru::LruCache;
 use mahoro_common::metadata::Metadata;
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::trie::{DomainError, DomainTrie};
@@ -252,10 +253,8 @@ impl CidrBounds {
 struct PoolState {
     offset: u128,
     cycle: bool,
-    max_entries: usize,
-    host_to_ip: HashMap<String, IpAddr>,
-    ip_to_host: HashMap<IpAddr, String>,
-    lru_order: VecDeque<IpAddr>,
+    host_to_ip: LruCache<String, IpAddr>,
+    ip_to_host: LruCache<IpAddr, String>,
 }
 
 /// A persistent FakeIP store for one address family.
@@ -284,16 +283,14 @@ impl FakeIpPool {
     /// (`max_entries == 0` defaults to `1000`, matching mihomo's `fakeip.Options{Size: 1000}`).
     pub fn new(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {
         let bounds = CidrBounds::parse(cidr)?;
-        let cap = if max_entries == 0 { 1000 } else { max_entries };
+        let cap = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::new(1000).unwrap());
         Ok(Self {
             bounds,
             storage: LeaseStorage::Memory(Mutex::new(PoolState {
                 offset: bounds.first - 1,
                 cycle: false,
-                max_entries: cap,
-                host_to_ip: HashMap::new(),
-                ip_to_host: HashMap::new(),
-                lru_order: VecDeque::new(),
+                host_to_ip: LruCache::new(cap),
+                ip_to_host: LruCache::new(cap),
             })),
         })
     }
@@ -344,6 +341,7 @@ impl FakeIpPool {
         let mut state = state.lock().expect("fakeip pool lock poisoned");
 
         if let Some(&ip) = state.host_to_ip.get(&key) {
+            state.ip_to_host.promote(&ip);
             return Ok(ip);
         }
 
@@ -356,25 +354,12 @@ impl FakeIpPool {
         let ip = self.bounds.to_ip(state.offset);
 
         // Evict existing owner of `ip` if the ring has wrapped.
-        if let Some(old_host) = state.ip_to_host.remove(&ip) {
-            state.host_to_ip.remove(&old_host);
-            state.lru_order.retain(|entry| *entry != ip);
+        if let Some(old_host) = state.ip_to_host.pop(&ip) {
+            state.host_to_ip.pop(&old_host);
         }
 
-        // Enforce in-memory entry cap via FIFO/LRU eviction.
-        while state.ip_to_host.len() >= state.max_entries {
-            if let Some(oldest_ip) = state.lru_order.pop_front() {
-                if let Some(evicted_host) = state.ip_to_host.remove(&oldest_ip) {
-                    state.host_to_ip.remove(&evicted_host);
-                }
-            } else {
-                break;
-            }
-        }
-
-        state.host_to_ip.insert(key.clone(), ip);
-        state.ip_to_host.insert(ip, key);
-        state.lru_order.push_back(ip);
+        state.host_to_ip.put(key.clone(), ip);
+        state.ip_to_host.put(ip, key);
         Ok(ip)
     }
 
@@ -382,12 +367,12 @@ impl FakeIpPool {
     #[must_use]
     pub fn look_back(&self, ip: IpAddr) -> Option<String> {
         match &self.storage {
-            LeaseStorage::Memory(state) => state
-                .lock()
-                .expect("fakeip pool lock poisoned")
-                .ip_to_host
-                .get(&ip)
-                .cloned(),
+            LeaseStorage::Memory(state) => {
+                let mut state = state.lock().expect("fakeip pool lock poisoned");
+                let host = state.ip_to_host.get(&ip)?.clone();
+                state.host_to_ip.promote(&host);
+                Some(host)
+            }
             LeaseStorage::Persistent(store) => {
                 store.lookup_ip(ip, self.allocation_range()).ok().flatten()
             }
@@ -402,7 +387,7 @@ impl FakeIpPool {
                 .lock()
                 .expect("fakeip pool lock poisoned")
                 .ip_to_host
-                .contains_key(&ip),
+                .contains(&ip),
             LeaseStorage::Persistent(store) => store
                 .lookup_ip(ip, self.allocation_range())
                 .is_ok_and(|host| host.is_some()),
@@ -423,7 +408,6 @@ impl FakeIpPool {
         let mut state = state.lock().expect("fakeip pool lock poisoned");
         state.host_to_ip = previous_state.host_to_ip;
         state.ip_to_host = previous_state.ip_to_host;
-        state.lru_order = previous_state.lru_order;
         if self.bounds == previous.bounds {
             state.offset = previous_state.offset;
             state.cycle = previous_state.cycle;
@@ -439,7 +423,6 @@ impl FakeIpPool {
         let mut state = state.lock().expect("fakeip pool lock poisoned");
         state.host_to_ip.clear();
         state.ip_to_host.clear();
-        state.lru_order.clear();
         state.cycle = false;
         state.offset = self.bounds.first - 1;
         Ok(())
@@ -493,6 +476,20 @@ mod tests {
         let v6_first = pool6.lookup("v6.example").unwrap();
         assert_eq!(v6_first, IpAddr::V6("fc00::4".parse::<Ipv6Addr>().unwrap()));
         assert_eq!(pool6.look_back(v6_first).as_deref(), Some("v6.example"));
+    }
+
+    #[test]
+    fn fakeip_activity_in_either_direction_refreshes_both_indexes() {
+        let pool = FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 2).unwrap();
+        let first = pool.lookup("first.test").unwrap();
+        let second = pool.lookup("second.test").unwrap();
+        assert_eq!(pool.lookup("first.test").unwrap(), first);
+        let third = pool.lookup("third.test").unwrap();
+        assert!(!pool.exist(second));
+        assert_eq!(pool.look_back(first).as_deref(), Some("first.test"));
+        pool.lookup("fourth.test").unwrap();
+        assert!(pool.exist(first));
+        assert!(!pool.exist(third));
     }
 
     #[test]

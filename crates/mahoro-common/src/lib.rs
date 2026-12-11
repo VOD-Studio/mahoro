@@ -5,6 +5,7 @@ pub mod backoff;
 pub mod bandwidth;
 pub mod constant;
 pub mod local_time;
+pub mod lru;
 pub mod metadata;
 pub mod murmur3;
 pub mod ntp;

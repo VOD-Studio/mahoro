@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::Utc;
-use lru::LruCache;
+use mahoro_common::lru::ExpiringLru;
 use mahoro_common::metadata::Metadata;
 use publicsuffix::{List, Psl};
 
@@ -51,24 +51,19 @@ pub(super) struct Balance {
 enum StrategyState {
     Consistent,
     RoundRobin(Mutex<usize>),
-    Sticky(Mutex<LruCache<u64, Session>>),
-}
-
-#[derive(Clone, Copy)]
-struct Session {
-    index: usize,
-    expires: i64,
+    Sticky(Mutex<ExpiringLru<u64, usize>>),
 }
 
 impl Balance {
     pub(super) fn new(strategy: BalanceStrategy, use_inbound_user: bool) -> Self {
-        let state = match strategy {
-            BalanceStrategy::ConsistentHashing => StrategyState::Consistent,
-            BalanceStrategy::RoundRobin => StrategyState::RoundRobin(Mutex::default()),
-            BalanceStrategy::StickySessions => {
-                StrategyState::Sticky(Mutex::new(LruCache::new(STICKY_CAPACITY)))
-            }
-        };
+        let state =
+            match strategy {
+                BalanceStrategy::ConsistentHashing => StrategyState::Consistent,
+                BalanceStrategy::RoundRobin => StrategyState::RoundRobin(Mutex::default()),
+                BalanceStrategy::StickySessions => StrategyState::Sticky(Mutex::new(
+                    ExpiringLru::new(Some(STICKY_CAPACITY), STICKY_TTL_SECONDS, false),
+                )),
+            };
         Self {
             state,
             use_inbound_user,
@@ -129,33 +124,20 @@ impl Balance {
                 let mut cache = cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let now = Utc::now().timestamp();
-                let mut cached = cache.get(&key).copied();
-                if cached.is_some_and(|session| session.expires <= now) {
-                    cache.pop(&key);
-                    evict_expired_sessions(&mut cache, now);
-                    cached = None;
-                }
+                let cached = cache.get(&key).copied();
                 let candidate = || {
                     let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
                     jump_hash(key.wrapping_add(nanos as u64), count)
                 };
                 let first = cached
-                    .filter(|session| session.index < count)
-                    .map_or_else(candidate, |session| session.index);
+                    .filter(|&index| index < count)
+                    .unwrap_or_else(candidate);
                 let selected = std::iter::once(first)
                     .chain(std::iter::repeat_with(candidate))
                     .take(STICKY_ATTEMPTS)
                     .find(|&index| alive(index));
                 if cached.is_none() || selected != Some(first) {
-                    cache.put(
-                        key,
-                        Session {
-                            index: selected.unwrap_or(0),
-                            expires: now + STICKY_TTL_SECONDS,
-                        },
-                    );
-                    evict_expired_sessions(&mut cache, now);
+                    cache.insert(key, selected.unwrap_or(0));
                 }
                 selected.unwrap_or(0)
             }
@@ -175,15 +157,6 @@ impl Balance {
         } else {
             HASHER.hash_one(destination.as_ref())
         }
-    }
-}
-
-fn evict_expired_sessions(cache: &mut LruCache<u64, Session>, now: i64) {
-    while cache
-        .peek_lru()
-        .is_some_and(|(_, session)| session.expires <= now)
-    {
-        cache.pop_lru();
     }
 }
 
@@ -280,24 +253,23 @@ mod tests {
         let metadata = Metadata::default();
         let key = balance.hash(&metadata, true);
         let old_expiry = Utc::now().timestamp() + 300;
-        cache.lock().unwrap().put(
-            key,
-            Session {
-                index: 1,
-                expires: old_expiry,
-            },
-        );
+        cache.lock().unwrap().insert_with_expiry(key, 1, old_expiry);
         assert_eq!(balance.pick(&members, &metadata, "", true), 1);
         assert_eq!(
-            cache.lock().unwrap().peek(&key).unwrap().expires,
+            cache.lock().unwrap().get_with_expiry(&key).unwrap().1,
             old_expiry
         );
 
-        cache.lock().unwrap().get_mut(&key).unwrap().expires = Utc::now().timestamp();
+        cache
+            .lock()
+            .unwrap()
+            .insert_with_expiry(key, 1, Utc::now().timestamp());
         let selected = balance.pick(&members, &metadata, "", true);
-        let entry = *cache.lock().unwrap().peek(&key).unwrap();
-        assert_eq!(entry.index, selected);
-        assert!(entry.expires > old_expiry);
+        let mut entries = cache.lock().unwrap();
+        let (index, expiry) = entries.get_with_expiry(&key).unwrap();
+        assert_eq!(*index, selected);
+        assert!(expiry > old_expiry);
+        drop(entries);
 
         for i in 0..STICKY_CAPACITY.get() {
             let client = Metadata {
@@ -306,8 +278,6 @@ mod tests {
             };
             balance.pick(&members, &client, "", true);
         }
-        let cache = cache.lock().unwrap();
-        assert_eq!(cache.len(), STICKY_CAPACITY.get());
-        assert!(!cache.contains(&key));
+        assert!(cache.lock().unwrap().get(&key).is_none());
     }
 }

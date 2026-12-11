@@ -4,8 +4,8 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lru::LruCache;
 use mahoro_common::constant::DnsMode;
+use mahoro_common::lru::ExpiringLru;
 use mahoro_common::metadata::Metadata;
 use mahoro_net::sniffer::{
     HttpSniffer, QuicSniffer, SniffError, SniffProtocol, TCP_SNIFF_LIMIT, sniff_tls,
@@ -28,10 +28,10 @@ const READ_WINDOW: Duration = Duration::from_secs(1);
 const QUIC_READ_WINDOW: Duration = Duration::from_secs(3);
 const READ_CHUNK: usize = 4096;
 const FAILURE_LIMIT: u8 = 6;
-const FAILURE_TTL: Duration = Duration::from_secs(600);
+const FAILURE_TTL_SECONDS: i64 = 600;
 const FAILURE_CAPACITY: NonZeroUsize = NonZeroUsize::new(128).unwrap(); // INFALLIBLE: 128 is nonzero.
 
-type FailureCache = LruCache<(Option<IpAddr>, u16), (Instant, u8)>;
+type FailureCache = ExpiringLru<(Option<IpAddr>, u16), u8>;
 
 pub(crate) struct Sniffer {
     protocols: Vec<Protocol>,
@@ -54,7 +54,11 @@ impl Default for Sniffer {
             skip_dst: AddressFilter::default(),
             force_dns_mapping: true,
             parse_pure_ip: true,
-            failures: Mutex::new(LruCache::new(FAILURE_CAPACITY)),
+            failures: Mutex::new(ExpiringLru::new(
+                Some(FAILURE_CAPACITY),
+                FAILURE_TTL_SECONDS,
+                false,
+            )),
         }
     }
 }
@@ -155,7 +159,7 @@ impl Sniffer {
                     self.failures
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop(&target);
+                        .remove(&target);
                 }
                 applied
             }
@@ -237,7 +241,7 @@ impl Sniffer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&target)
-            .is_some_and(|(expires, count)| *expires > Instant::now() && *count >= FAILURE_LIMIT)
+            .is_some_and(|count| *count >= FAILURE_LIMIT)
     }
 
     fn record_failure(&self, target: (Option<IpAddr>, u16)) {
@@ -245,12 +249,10 @@ impl Sniffer {
             .failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
         let count = cache
             .get(&target)
-            .filter(|(expires, _)| *expires > now)
-            .map_or(1, |(_, count)| (*count + 1).min(FAILURE_LIMIT));
-        cache.put(target, (now + FAILURE_TTL, count));
+            .map_or(1, |count| (*count + 1).min(FAILURE_LIMIT));
+        cache.insert(target, count);
     }
 }
 
