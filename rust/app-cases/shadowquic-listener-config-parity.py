@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 
+VALID_UPSTREAM = '    jls-upstream: {addr: "127.0.0.1:9"}\n'
 LISTENER = "listeners:\n  - name: fixture\n    type: shadowquic\n"
 MISSING_ADDR = "'jls-upstream' has unset fields: addr"
 REQUIRED_UPSTREAM = "'' has unset fields: jls-upstream"
@@ -32,7 +33,7 @@ CASES = (
     ("null upstream", "    jls-upstream: null\n", None),
     ("null address", "    jls-upstream: {addr: null}\n", None),
     ("empty address", "    jls-upstream: {addr: ''}\n", None),
-    ("quoted address", '    jls-upstream: {addr: "127.0.0.1:9"}\n', None),
+    ("quoted address", VALID_UPSTREAM, None),
     ("normalized keys", '    JLS_UPSTREAM: {"ADDR": "127.0.0.1:9"}\n', None),
     ("wrong upstream type", "    jls-upstream: false\n",
      "'jls-upstream' expected a map, got 'bool'"),
@@ -60,6 +61,23 @@ CASES = (
      ",".join((bad_rate('"18446744073709551616"', "value out of range"), MISSING_ADDR))),
     ("missing address with semantic version error",
      "    jls-upstream: {}\n    quic-versions: [v3]\n", MISSING_ADDR),
+    ("scalar supported version", VALID_UPSTREAM + "    quic-versions: v1\n",
+     "'quic-versions' is not a slice"),
+    ("scalar unsupported version", VALID_UPSTREAM + "    quic-versions: v3\n",
+     "'quic-versions' is not a slice"),
+    ("mapping version list", VALID_UPSTREAM + "    quic-versions: {}\n",
+     "'quic-versions' is not a slice"),
+    ("boolean version entry", VALID_UPSTREAM + "    quic-versions: [v1, false]\n",
+     wrong_type("quic-versions[1]", "string", "bool")),
+    ("mapping version entry", VALID_UPSTREAM + "    quic-versions: [{}]\n",
+     wrong_type("quic-versions[0]", "string", "map[string]interface {}")),
+    ("nested version list", VALID_UPSTREAM + "    quic-versions: [[v1]]\n",
+     wrong_type("quic-versions[0]", "string", "[]interface {}")),
+    ("missing address and malformed version list", "    jls-upstream: {}\n    quic-versions: v1\n",
+     f"{MISSING_ADDR},'quic-versions' is not a slice"),
+    ("numeric version and aliases", VALID_UPSTREAM + "    quic-versions: [1, v2, ' RFC_9369 ']\n", None),
+    ("null version list", VALID_UPSTREAM + "    quic-versions: null\n", None),
+    ("empty version list", VALID_UPSTREAM + "    quic-versions: []\n", None),
 )
 
 
@@ -71,8 +89,12 @@ def verify(binary, is_original):
         env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         cases = (*CASES, (
             "semantic version with valid address",
-            '    jls-upstream: {addr: "127.0.0.1:9"}\n    quic-versions: [v3]\n',
+            VALID_UPSTREAM + "    quic-versions: [v3]\n",
             None if is_original else INVALID_VERSION,
+        ), (
+            "null version entry",
+            VALID_UPSTREAM + "    quic-versions: [null]\n",
+            None if is_original else 'unsupported QUIC version "" (supported: v1, v2)',
         ))
         for name, payload, diagnostic in cases:
             contents = (LISTENER + payload).encode()

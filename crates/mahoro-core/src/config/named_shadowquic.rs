@@ -7,7 +7,7 @@ use mahoro_transport::shadowquic::{
 };
 
 use super::diagnostic;
-use super::named_tunnel::{collect_error, decode_flag, decode_text, go_kind};
+use super::named_tunnel::{collect_error, decode_flag, decode_string_list, decode_text, go_kind};
 use super::split_tunnel_address;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl NamedShadowQuic {
         if alpn.is_empty() {
             alpn.push("h3".to_owned());
         }
-        let version_labels = strings(fields, "quic-versions")?;
+        let version_labels = decode_string_list(fields, "quic-versions")?;
         // Continue checking option types after nested decode errors.
         let versions = if invalid_upstream {
             Vec::new()

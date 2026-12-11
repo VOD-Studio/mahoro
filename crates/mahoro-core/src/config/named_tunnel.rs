@@ -71,7 +71,7 @@ impl NamedTunnelConfig {
         let mut errors = Vec::new();
 
         // The reference decoder visits TunnelOption before its embedded BaseOption.
-        let network = collect_error(&mut errors, decode_network(&fields));
+        let network = collect_error(&mut errors, decode_string_list(&fields, "network"));
         let target = collect_error(&mut errors, decode_text(&fields, "target", "target"));
         let NamedListenerConfig {
             name,
@@ -192,11 +192,14 @@ pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {
     }
 }
 
-fn decode_network(fields: &StructureDecoder<'_>) -> Result<Vec<String>, String> {
-    let entries = match fields.get("network") {
+pub(super) fn decode_string_list(
+    fields: &StructureDecoder<'_>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let entries = match fields.get(key) {
         None | Some(DynValue::Null) => return Ok(Vec::new()),
         Some(DynValue::Seq(entries)) => entries,
-        _ => return Err("'network' is not a slice".to_owned()),
+        _ => return Err(format!("'{key}' is not a slice")),
     };
     if let Some((index, item)) = entries.iter().enumerate().find(|(_, item)| {
         matches!(
@@ -205,13 +208,13 @@ fn decode_network(fields: &StructureDecoder<'_>) -> Result<Vec<String>, String> 
         )
     }) {
         return Err(type_mismatch(
-            &format!("network[{index}]"),
+            &format!("{key}[{index}]"),
             "string",
             Some(item),
         ));
     }
     fields
-        .get_string_slice_opt("network")
+        .get_string_slice_opt(key)
         .map(Option::unwrap_or_default)
         .map_err(|error| error.to_string())
 }
