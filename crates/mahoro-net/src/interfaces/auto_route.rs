@@ -1,6 +1,7 @@
 //! Linux TUN routing policy and ownership of the entries it installs.
 
 mod prefixes;
+mod uid;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -15,7 +16,7 @@ use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
 use netlink_packet_route::rule::{
-    RuleAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange,
+    RuleAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange, RuleUidRange,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
@@ -108,6 +109,8 @@ pub struct TunRouteOptions<'a> {
 pub struct TunRuleSelectors<'a> {
     pub include_interfaces: &'a [String],
     pub exclude_interfaces: &'a [String],
+    pub include_uids: &'a [RangeInclusive<u32>],
+    pub exclude_uids: &'a [RangeInclusive<u32>],
     pub exclude_source_ports: &'a [RangeInclusive<u16>],
     pub exclude_destination_ports: &'a [RangeInclusive<u16>],
 }
@@ -413,7 +416,7 @@ fn rules(
     .into_iter()
     .flatten()
     .collect();
-    let start = port_rules(&mut rules, &active_families, first_rule, bypass, selectors);
+    let start = exclusion_rules(&mut rules, &active_families, first_rule, bypass, selectors);
     let start = interface_rules(
         &mut rules,
         &active_families,
@@ -498,13 +501,14 @@ fn rules(
     rules
 }
 
-fn port_rules(
+fn exclusion_rules(
     rules: &mut Vec<RuleMessage>,
     families: &[AddressFamily],
     start: u32,
     bypass: u32,
     selectors: &TunRuleSelectors<'_>,
 ) -> u32 {
+    let previous_count = rules.len();
     for (source, ranges) in [
         (true, selectors.exclude_source_ports),
         (false, selectors.exclude_destination_ports),
@@ -524,11 +528,16 @@ fn port_rules(
             }
         }
     }
-    start
-        + u32::from(
-            !selectors.exclude_source_ports.is_empty()
-                || !selectors.exclude_destination_ports.is_empty(),
-        )
+    for range in uid::bypass_ranges(selectors.include_uids, selectors.exclude_uids) {
+        let selector = RuleAttribute::UidRange(RuleUidRange {
+            start: *range.start(),
+            end: *range.end(),
+        });
+        for &family in families {
+            rules.push(goto_rule(family, start, bypass, vec![selector.clone()]));
+        }
+    }
+    start + u32::from(rules.len() > previous_count)
 }
 
 fn interface_rules(

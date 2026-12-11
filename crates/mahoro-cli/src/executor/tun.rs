@@ -93,7 +93,7 @@ impl TunSlot {
     ) -> Result<(TunListener, String), String> {
         let options = listener_options(tun, inet4)?;
         #[cfg(target_os = "linux")]
-        let excluded_ports = PortExclusions::parse(tun)?;
+        let filters = RouteFilters::parse(tun)?;
         let active = live.clone();
         let listener = TunListener::start(
             &options,
@@ -136,7 +136,7 @@ impl TunSlot {
             } else {
                 None
             };
-            match TunRouting::start(&listener, &options, tun, &excluded_ports) {
+            match TunRouting::start(&listener, &options, tun, &filters) {
                 Ok(routing) => self.routing = Some(routing),
                 Err(error) => {
                     if let Some(monitor) = monitor {
@@ -209,10 +209,10 @@ impl TunRouting {
         listener: &TunListener,
         options: &TunOptions,
         tun: &RawTun,
-        ports: &PortExclusions,
+        filters: &RouteFilters,
     ) -> std::io::Result<Self> {
         let routes = if tun.auto_route || !options.inet6_address.is_empty() {
-            Some(Self::install_routes(listener, options, tun, ports)?)
+            Some(Self::install_routes(listener, options, tun, filters)?)
         } else {
             None
         };
@@ -231,7 +231,7 @@ impl TunRouting {
         listener: &TunListener,
         options: &TunOptions,
         tun: &RawTun,
-        ports: &PortExclusions,
+        filters: &RouteFilters,
     ) -> std::io::Result<TunRoutes> {
         let mode = if tun.auto_route {
             TunRouteMode::Automatic {
@@ -265,8 +265,10 @@ impl TunRouting {
                 selectors: TunRuleSelectors {
                     include_interfaces: &tun.include_interface,
                     exclude_interfaces: &tun.exclude_interface,
-                    exclude_source_ports: &ports.source,
-                    exclude_destination_ports: &ports.destination,
+                    include_uids: &filters.include_uids,
+                    exclude_uids: &filters.exclude_uids,
+                    exclude_source_ports: &filters.exclude_source_ports,
+                    exclude_destination_ports: &filters.exclude_destination_ports,
                 },
             },
         )
@@ -302,35 +304,51 @@ fn same_listener(last: &RawTun, requested: &RawTun) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-struct PortExclusions {
-    source: Vec<RangeInclusive<u16>>,
-    destination: Vec<RangeInclusive<u16>>,
+struct RouteFilters {
+    include_uids: Vec<RangeInclusive<u32>>,
+    exclude_uids: Vec<RangeInclusive<u32>>,
+    exclude_source_ports: Vec<RangeInclusive<u16>>,
+    exclude_destination_ports: Vec<RangeInclusive<u16>>,
 }
 
 #[cfg(target_os = "linux")]
-impl PortExclusions {
+impl RouteFilters {
     fn parse(tun: &RawTun) -> Result<Self, String> {
         Ok(Self {
-            source: port_ranges(&tun.exclude_src_port, &tun.exclude_src_port_range)
-                .map_err(|error| format!("parse exclude_src_port_range: {error}"))?,
-            destination: port_ranges(&tun.exclude_dst_port, &tun.exclude_dst_port_range)
-                .map_err(|error| format!("parse exclude_dst_port_range: {error}"))?,
+            include_uids: number_ranges(&tun.include_uid, &tun.include_uid_range, |uid| uid)
+                .map_err(|error| format!("parse include_uid_range: {error}"))?,
+            exclude_uids: number_ranges(&tun.exclude_uid, &tun.exclude_uid_range, |uid| uid)
+                .map_err(|error| format!("parse exclude_uid_range: {error}"))?,
+            exclude_source_ports: number_ranges(
+                &tun.exclude_src_port,
+                &tun.exclude_src_port_range,
+                |port| port as u16,
+            )
+            .map_err(|error| format!("parse exclude_src_port_range: {error}"))?,
+            exclude_destination_ports: number_ranges(
+                &tun.exclude_dst_port,
+                &tun.exclude_dst_port_range,
+                |port| port as u16,
+            )
+            .map_err(|error| format!("parse exclude_dst_port_range: {error}"))?,
         })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn port_ranges(ports: &[u16], ranges: &[String]) -> Result<Vec<RangeInclusive<u16>>, String> {
-    let mut result: Vec<_> = ports.iter().map(|&port| port..=port).collect();
+fn number_ranges<T: Copy>(
+    values: &[T],
+    ranges: &[String],
+    narrow: impl Fn(u32) -> T,
+) -> Result<Vec<RangeInclusive<T>>, String> {
+    let mut result: Vec<_> = values.iter().map(|&value| value..=value).collect();
     let parse_bound = |value: &str, bound| {
-        parse_go_uint32(value)
-            .map(|number| number as u16)
-            .map_err(|error| {
-                format!(
-                    "parse range {bound}: strconv.ParseUint: parsing {}: {error}",
-                    quote_diagnostic(value),
-                )
-            })
+        parse_go_uint32(value).map(&narrow).map_err(|error| {
+            format!(
+                "parse range {bound}: strconv.ParseUint: parsing {}: {error}",
+                quote_diagnostic(value),
+            )
+        })
     };
     for range in ranges {
         let (start, end) = range
@@ -446,8 +464,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
             "congestion-controller",
             !tun.congestion_controller.is_empty(),
         ),
-        ("include-uid-range", !tun.include_uid_range.is_empty()),
-        ("exclude-uid-range", !tun.exclude_uid_range.is_empty()),
         ("include-mac-address", !tun.include_mac_address.is_empty()),
         ("exclude-mac-address", !tun.exclude_mac_address.is_empty()),
     ];
@@ -462,8 +478,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
                 "route-exclude-address-set",
                 !tun.route_exclude_address_set.is_empty(),
             ),
-            ("include-uid", !tun.include_uid.is_empty()),
-            ("exclude-uid", !tun.exclude_uid.is_empty()),
             ("loopback-address", !tun.loopback_address.is_empty()),
         ];
         if let Some((key, _)) = custom_routes.iter().find(|(_, set)| *set) {
