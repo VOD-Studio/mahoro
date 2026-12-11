@@ -202,6 +202,10 @@ impl TunRuntime {
         let filters = RouteFilters::parse(tun)?;
         #[cfg(target_os = "linux")]
         validate_mac_filters(tun)?;
+        #[cfg(target_os = "linux")]
+        if let Some(error) = redirect_config_error(tun, &live.borrow().running.raw) {
+            return Err(error);
+        }
         options.congestion = mipstack_congestion(tun)?;
         let active = live.clone();
         let listener = open_listener(
@@ -696,9 +700,8 @@ pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the TUN options this build serves. Each one it does not ends in "is unavailable" so
-/// the Front Door hands the configuration to mihomo.
-pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
+/// Checks the TUN options this build serves. Unsupported options go to the reference backend.
+pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), String> {
     if !tun.enable {
         return Ok(());
     }
@@ -707,17 +710,36 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     validate_route_indices(tun)?;
-    if tun.auto_redirect && !supports_redirect(tun) {
+    if tun.auto_redirect && redirect_config_error(tun, raw).is_none() && !supports_redirect(tun) {
         return Err("TUN auto-redirect is unavailable".to_owned());
     }
-    // Provider address sets are consumed by auto-redirect.
     Ok(())
+}
+
+fn redirect_config_error(tun: &RawTun, raw: &RawConfig) -> Option<String> {
+    if !tun.auto_redirect {
+        return None;
+    }
+    if !tun.auto_route {
+        return Some("`auto-route` is required by `auto-redirect`".to_owned());
+    }
+    for (names, field) in [
+        (&tun.route_address_set, "route-address-set"),
+        (&tun.route_exclude_address_set, "route-exclude_address-set"),
+    ] {
+        if let Some(name) = names
+            .iter()
+            .find(|name| !raw.rule_providers.contains_key(*name))
+        {
+            return Some(format!("parse {field}: rule-set not found: {name}"));
+        }
+    }
+    None
 }
 
 fn supports_redirect(tun: &RawTun) -> bool {
     #[cfg(target_os = "linux")]
-    return tun.auto_route
-        && (redirect::use_iptables() || nft::supports(tun))
+    return (redirect::use_iptables() || nft::supports(tun))
         && tun.route_address_set.is_empty()
         && tun.route_exclude_address_set.is_empty();
     #[cfg(not(target_os = "linux"))]
@@ -753,35 +775,50 @@ mod tests {
 
     #[test]
     fn default_route_policy_and_manual_tun_are_served() {
+        let raw = RawConfig::default();
         let tun = RawTun {
             enable: true,
             ..RawTun::default()
         };
         if cfg!(target_os = "linux") {
-            assert_eq!(ensure_supported(&tun), Ok(()));
+            assert_eq!(ensure_supported(&tun, &raw), Ok(()));
             let strict = RawTun {
                 strict_route: true,
                 ..tun.clone()
             };
-            assert_eq!(ensure_supported(&strict), Ok(()));
+            assert_eq!(ensure_supported(&strict, &raw), Ok(()));
             let exclude_interface = RawTun {
                 exclude_interface: vec!["spare0".to_owned()],
                 ..strict
             };
-            assert_eq!(ensure_supported(&exclude_interface), Ok(()));
+            assert_eq!(ensure_supported(&exclude_interface, &raw), Ok(()));
             let plain = RawTun {
                 auto_route: false,
                 auto_detect_interface: false,
                 ..tun.clone()
             };
-            assert_eq!(ensure_supported(&plain), Ok(()));
+            assert_eq!(ensure_supported(&plain, &raw), Ok(()));
             let detect = RawTun {
                 auto_detect_interface: true,
                 ..plain
             };
-            assert_eq!(ensure_supported(&detect), Ok(()));
+            assert_eq!(ensure_supported(&detect, &raw), Ok(()));
         }
-        assert_eq!(ensure_supported(&RawTun::default()), Ok(()));
+        assert_eq!(ensure_supported(&RawTun::default(), &raw), Ok(()));
+    }
+
+    #[test]
+    fn auto_redirect_requires_automatic_routing() {
+        let raw = RawConfig::default();
+        let tun = RawTun {
+            auto_route: false,
+            auto_redirect: true,
+            ..RawTun::default()
+        };
+        assert_eq!(
+            redirect_config_error(&tun, &raw).as_deref(),
+            Some("`auto-route` is required by `auto-redirect`")
+        );
     }
 
     #[test]

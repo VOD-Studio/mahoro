@@ -980,6 +980,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - nftables 自动重定向在入接口规则之后处理以太网源 MAC。三套实现的五组新增对照验证了单地址、多地址集合、不同写法、筛选优先级，以及独立入站网络中的实际重定向和直通流量。八字节和二十字节地址的 nftables 表达仍由参考后端处理。[MAC 流量对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 单栈配置按已启用的地址族重定向 TCP，`strict-route` 为缺失的地址族添加 prerouting 拒绝规则。三套实现新增五项实机对照，验证 IPv4 单栈宽松与严格模式、IPv6 入站探针命中拒绝计数器、双栈严格模式，以及 IPv6 单栈命名监听重载清理。[单栈与严格路由对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 自动重定向按地址族排除 `loopback-address`，让匹配的 TCP 继续由 TUN 反射。三套实现的四组新增对照覆盖单族筛选、双栈反射、含 zone 的 IPv6 集合元素、普通 UDP、仅修改 loopback 的 PATCH，以及下次重建时清除旧集合。[loopback 与自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
+- 自动重定向在创建设备前校验自动路由开关和规则 Provider 依赖。三套实现对缺失的包含与排除 Provider 给出同样的诊断，保持原有路由和防火墙状态，并在修正配置后恢复 TCP 转发。Rust 单元测试覆盖自动路由前置条件。[依赖诊断对照](app-cases/tun-auto-redirect-nft-parity.py)
 - TUN 的 nftables 自动重定向、动态 Provider 地址集合和 MAC 过滤，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

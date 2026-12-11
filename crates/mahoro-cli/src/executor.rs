@@ -1001,7 +1001,7 @@ impl Executor {
                 let tun_patched = tun_patch.is_some();
                 if let Some(tun_patch) = tun_patch {
                     tun_patch.apply_to(&mut raw.tun);
-                    tun::ensure_supported(&raw.tun)?;
+                    tun::ensure_supported(&raw.tun, &raw)?;
                 }
                 patch.apply_to(&mut raw);
                 if let Some(tuic_patch) = tuic_patch {
@@ -1550,9 +1550,9 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     {
         return Err("transparent listeners are unavailable on this platform".to_owned());
     }
-    tun::ensure_supported(&raw.tun)?;
+    tun::ensure_supported(&raw.tun, raw)?;
     for inbound in &config.named_tun {
-        tun::ensure_supported(&inbound.tun)?;
+        tun::ensure_supported(&inbound.tun, raw)?;
     }
     if GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {

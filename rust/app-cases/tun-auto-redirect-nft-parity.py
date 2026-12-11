@@ -275,6 +275,31 @@ def verify_loopback(binary, ctl, mixed, env):
     return checks
 
 
+def verify_provider_dependencies(binary, ctl, mixed, env):
+    baseline = strict["policy"]()
+    config = strict["config"](mixed, enabled=False, **{
+        "auto-redirect": True,
+        "route-address": [TARGETS[0] + "/32", TARGETS[1] + "/128"],
+    })
+    config["interface-name"] = base["VETH"]
+    checks = []
+    with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env) as home:
+        config["tun"]["enable"] = True
+        for field, label in [("route-address-set", "route-address-set"),
+                             ("route-exclude-address-set", "route-exclude_address-set")]:
+            config["tun"][field] = ["missing-provider"]
+            assert strict["update"](ctl, config).get("enable") is False
+            assert not table() and device() is None and strict["policy"]() == baseline
+            diagnostic = f"parse {label}: rule-set not found: missing-provider"
+            assert diagnostic in Path(home, "process.log").read_text()
+            checks.append([field, diagnostic])
+            del config["tun"][field]
+        assert strict["update"](ctl, config)["enable"]
+        verify_tcp(ctl, TARGETS[0], "127.0.0.1")
+    assert not table() and device() is None and strict["policy"]() == baseline
+    return checks
+
+
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"]() as peer_pid, tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
@@ -368,6 +393,7 @@ def run(binary, parent, native):
         checks.append(["shutdown", table()])
         checks.extend(verify_strict(binary, peer_pid, ctl, mixed, env))
         checks.extend(verify_loopback(binary, ctl, mixed, env))
+        checks.extend(verify_provider_dependencies(binary, ctl, mixed, env))
         checks.extend(verify_mac(binary, peer_pid, ctl, mixed, env))
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)
