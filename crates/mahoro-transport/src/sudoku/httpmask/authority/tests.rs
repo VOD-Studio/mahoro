@@ -49,6 +49,10 @@ fn scopes_are_url_escaped_and_removed_from_http1_host() {
     assert!(url_authority("bad host", "80").is_err());
     assert!(url_authority("cover.fixture.test", "+80").is_err());
     assert_eq!(tls_host("fe80::1%fixture"), "fe80::1");
+    assert_eq!(tls_host("::ffff:127.0.0.1"), "127.0.0.1");
+    assert_eq!(tls_host("::ffff:7f00:1%fixture"), "127.0.0.1");
+    assert_eq!(tls_host("2001:db8::5"), "2001:db8::5");
+    assert_eq!(tls_host("127.0.0.1"), "127.0.0.1");
     assert_eq!(tls_host("cover.fixture.test"), "cover.fixture.test");
     assert_eq!(tls_host("Bücher.Fixture.test"), "Bücher.Fixture.test");
 }

@@ -11,6 +11,7 @@ import socketserver
 import subprocess
 import tempfile
 import time
+from urllib.parse import quote
 
 
 CASES = Path(__file__).resolve().parent
@@ -30,11 +31,11 @@ class IPv6Relay(Relay):
         super().server_bind()
 
 
-def ip_certificates(directory):
+def ip_certificates(directory, ip):
     ca, ca_key, cert, key, csr, extensions = (
         directory / name for name in ("ca.pem", "ca.key", "leaf.pem", "leaf.key", "leaf.csr", "leaf.ext")
     )
-    extensions.write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:::1\n")
+    extensions.write_text(f"basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:{ip}\n")
     commands = [
         ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
          "-subj", "/CN=Sudoku authority fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
@@ -72,18 +73,10 @@ def client_config(mixed, mode, cover, physical, port, tls):
     }
 
 
-def check_http1(binary, backend, tcp_port, scoped_ip, cert, key, env):
-    cases = [
-        ("stream", "Bücher.Fixture.test", "xn--Bcher-kva.Fixture.test", "127.0.0.2", False),
-        ("poll", "bücher。fixture.test", "xn--bcherfixture-dlb0569n.test", "127.0.0.2", False),
-        ("ws", "Bücher.Fixture.test", "Bücher.Fixture.test", LOOPBACK, False),
-        ("stream", f"[{scoped_ip}]", "[::1]", scoped_ip, True),
-        ("poll", f"[{scoped_ip}]", "[::1]", scoped_ip, True),
-        ("ws", f"[{scoped_ip}]", f"[{scoped_ip}]", scoped_ip, True),
-    ]
+def check_http1(binary, backend, tcp_port, cases, cert, key, env):
     for mode, cover, expected_host, physical, tls in cases:
         with ExitStack() as stack:
-            relay_type = IPv6Relay if tls else Relay
+            relay_type = IPv6Relay if ":" in physical else Relay
             context = carrier["tls_context"](cert, key) if tls else None
             relay = relay_type((LOOPBACK, backend), "origin", context)
             port = stack.enter_context(serving(relay))
@@ -97,6 +90,24 @@ def check_http1(binary, backend, tcp_port, scoped_ip, cert, key, env):
             expected = (f"{expected_host}:{port}".encode(), None)
             assert relay.events and all(event[3:] == expected for event in relay.events), relay.events
             print(f"{binary}: Sudoku {mode} {cover} TLS={tls} and wire Host matched", flush=True)
+
+
+def check_https_proxy(binary, backend, tcp_port, cert, key, env):
+    with ExitStack() as stack:
+        proxy = Relay((LOOPBACK, backend), "http", carrier["tls_context"](cert, key))
+        proxy_port = stack.enter_context(serving(proxy))
+        username = carrier["USER"].decode()
+        password = quote(carrier["PASSWORD"], safe="")
+        env = env | {"HTTP_PROXY": f"https://{username}:{password}@[::ffff:7f00:1]:{proxy_port}"}
+        ctl, mixed = free_ports(2)
+        config = client_config(mixed, "stream", carrier["HOST"], "127.0.0.2", backend, False)
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env=env))
+        try:
+            connect(mixed, tcp_port, proxy, "stream")
+        finally:
+            proxy.check_errors()
+        assert proxy.events and all(event == ("absolute", None) for event in proxy.events), proxy.events
+    print(f"{binary}: Sudoku stream HTTPS proxy verified mapped IPv6 via IPv4 SAN", flush=True)
 
 
 class Http2Events:
@@ -130,7 +141,7 @@ def check_http2(binary, executable, directory, backend, tcp_port, scoped_ip, cer
             print(f"{binary}: Sudoku {mode} HTTP/2 preserved scoped authority with no SNI", flush=True)
 
 
-def check(binary, executable, directory, backend, tcp_port, certificates):
+def check(binary, executable, directory, backend, tcp_port, certificates, mapped_certificates):
     scope = next((name for _, name in socket.if_nameindex() if name in ("lo", "lo0")), "0")
     scoped_ip = f"::1%{scope}"
     ca, cert, key = certificates
@@ -139,8 +150,22 @@ def check(binary, executable, directory, backend, tcp_port, certificates):
         "SSL_CERT_FILE": str(ca), "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
         "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
     }
-    check_http1(binary, backend, tcp_port, scoped_ip, cert, key, env)
+    cases = [
+        ("stream", "Bücher.Fixture.test", "xn--Bcher-kva.Fixture.test", "127.0.0.2", False),
+        ("poll", "bücher。fixture.test", "xn--bcherfixture-dlb0569n.test", "127.0.0.2", False),
+        ("ws", "Bücher.Fixture.test", "Bücher.Fixture.test", LOOPBACK, False),
+        ("stream", f"[{scoped_ip}]", "[::1]", scoped_ip, True),
+        ("poll", f"[{scoped_ip}]", "[::1]", scoped_ip, True),
+        ("ws", f"[{scoped_ip}]", f"[{scoped_ip}]", scoped_ip, True),
+    ]
+    check_http1(binary, backend, tcp_port, cases, cert, key, env)
     check_http2(binary, executable, directory, backend, tcp_port, scoped_ip, cert, key, env)
+    mapped_ca, mapped_cert, mapped_key = mapped_certificates
+    mapped_cases = [(mode, "[::ffff:7f00:1]", "[::ffff:7f00:1]", LOOPBACK, True)
+                    for mode in ("stream", "poll", "ws")]
+    mapped_env = env | {"SSL_CERT_FILE": str(mapped_ca)}
+    check_http1(binary, backend, tcp_port, mapped_cases, mapped_cert, mapped_key, mapped_env)
+    check_https_proxy(binary, backend, tcp_port, mapped_cert, mapped_key, mapped_env)
     assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
@@ -154,7 +179,10 @@ def main():
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="sudoku-authority-")))
-        certificates = ip_certificates(directory)
+        certificates = ip_certificates(directory, "::1")
+        mapped = directory / "mapped"
+        mapped.mkdir()
+        mapped_certificates = ip_certificates(mapped, LOOPBACK)
         executable = directory / "http2-relay"
         subprocess.run([
             "go", "build", "-mod=readonly", "-o", executable, CASES / "fixtures/sudoku-split-tls-relay.go",
@@ -175,7 +203,8 @@ def main():
         for index, binary in enumerate(filter(None, binaries)):
             work = directory / str(index)
             work.mkdir()
-            check(str(Path(binary).resolve()), executable, work, backend, tcp_port, certificates)
+            check(str(Path(binary).resolve()), executable, work, backend, tcp_port, certificates,
+                  mapped_certificates)
 
 
 if __name__ == "__main__":

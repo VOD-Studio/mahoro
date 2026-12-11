@@ -444,7 +444,7 @@ impl Endpoint {
                 SplitProxy::new(
                     proxy,
                     origin_tls.as_ref(),
-                    httpmask::authority::tls_host(target.server_name),
+                    httpmask::authority::tls_host(target.server_name).as_ref(),
                 )
             })
             .transpose()?;
@@ -454,7 +454,7 @@ impl Endpoint {
             dial_host: target.split_dial_host.to_string(),
             port: target.port,
             logical_host: target.logical_host.to_string(),
-            server_name: httpmask::authority::tls_host(target.server_name).to_owned(),
+            server_name: httpmask::authority::tls_host(target.server_name).into_owned(),
             authority: target.canonical_authority.clone(),
             origin_tls,
             proxy,
@@ -547,9 +547,9 @@ impl Endpoint {
                 TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
             let name = tls_host(target.server_name);
             if !name.is_ascii() {
-                return Err(tls.reject_non_ascii_sni(stream, name).await);
+                return Err(tls.reject_non_ascii_sni(stream, &name).await);
             }
-            Box::new(tls.connect(stream, name).await.map_err(io::Error::other)?)
+            Box::new(tls.connect(stream, &name).await.map_err(io::Error::other)?)
         } else {
             stream
         };
@@ -663,7 +663,7 @@ impl SplitRoute {
         let server_name = if self.origin_tls.is_some() {
             self.server_name.clone()
         } else {
-            httpmask::authority::tls_host(&host).to_owned()
+            httpmask::authority::tls_host(&host).into_owned()
         };
         Arc::new(Self {
             endpoint: self.endpoint.clone(),
@@ -742,7 +742,10 @@ impl SplitProxy {
         } else {
             let connector =
                 TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
-            Some((Arc::new(connector), endpoint.host.clone()))
+            Some((
+                Arc::new(connector),
+                httpmask::authority::tls_host(&endpoint.host).into_owned(),
+            ))
         };
         Ok(Self {
             endpoint,

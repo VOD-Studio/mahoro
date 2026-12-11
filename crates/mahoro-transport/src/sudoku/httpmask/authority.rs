@@ -39,11 +39,19 @@ pub fn lookup_host(host: &str) -> Cow<'_, str> {
         .unwrap_or(Cow::Borrowed(host))
 }
 
-/// A scoped IPv6 address is still verified against the unscoped IP SAN and has no SNI.
-pub fn tls_host(host: &str) -> &str {
-    host.split_once('%')
-        .filter(|(address, scope)| !scope.is_empty() && address.parse::<Ipv6Addr>().is_ok())
-        .map_or(host, |(address, _)| address)
+/// Select the certificate name without a scope. Go matches IPv4-mapped names to IPv4 SANs.
+pub fn tls_host(host: &str) -> Cow<'_, str> {
+    let unscoped = host
+        .split_once('%')
+        .filter(|(_, scope)| !scope.is_empty())
+        .map_or(host, |(address, _)| address);
+    let Ok(address) = unscoped.parse::<Ipv6Addr>() else {
+        return Cow::Borrowed(host);
+    };
+    match address.to_ipv4_mapped() {
+        Some(ipv4) => Cow::Owned(ipv4.to_string()),
+        None => Cow::Borrowed(unscoped),
+    }
 }
 
 /// Build the serialized Go URL authority from its decoded host and exact port text.
