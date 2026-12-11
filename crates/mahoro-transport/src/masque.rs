@@ -28,14 +28,36 @@ pub fn h2_connect_authority(uri: &str) -> io::Result<String> {
             "connect-ip: IP flow forwarding not supported",
         ));
     }
-    let url = Url::parse(uri);
     let Some((scheme, tail)) = uri.split_once("://") else {
-        let url = url.map_err(io::Error::other)?;
+        let url = Url::parse(uri).map_err(io::Error::other)?;
         let host = url
             .host_str()
             .ok_or_else(|| io::Error::other("connect-ip: missing URI host"))?;
         return Ok(format!("{host}:{}", url.port().unwrap_or(443)));
     };
+    let ConnectUriParts { host, port, .. } = connect_uri_parts(uri, scheme, tail)?;
+    if port.is_empty() {
+        // Go's URL.Hostname strips IPv6 brackets before adding the default port.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|literal| literal.strip_suffix(']'))
+            .unwrap_or(&host);
+        return Ok(format!("{host}:443"));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+struct ConnectUriParts<'a> {
+    host: Cow<'a, str>,
+    port: &'a str,
+    suffix: &'a str,
+}
+
+fn connect_uri_parts<'a>(
+    uri: &str,
+    scheme: &str,
+    tail: &'a str,
+) -> io::Result<ConnectUriParts<'a>> {
     let (authority, suffix) = tail.split_at(tail.find(['/', '?', '#']).unwrap_or(tail.len()));
     let (userinfo, authority) = authority
         .rfind('@')
@@ -48,7 +70,7 @@ pub fn h2_connect_authority(uri: &str) -> io::Result<String> {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .and_then(|host| host.split_once("%25"));
-    let url = url
+    let url = Url::parse(uri)
         .or_else(|error| {
             if !matches!(
                 error,
@@ -72,29 +94,25 @@ pub fn h2_connect_authority(uri: &str) -> io::Result<String> {
         || !original_host.is_ascii()
         || original_host.contains(['%', '\\'])
     {
-        Cow::Borrowed(normalized_host)
+        Cow::Owned(normalized_host.to_owned())
     } else {
         Cow::Borrowed(original_host)
     };
-    if port.is_empty() {
-        // Go's URL.Hostname strips IPv6 brackets before adding the default port.
-        let host = host
-            .strip_prefix('[')
-            .and_then(|literal| literal.strip_suffix(']'))
-            .unwrap_or(&host);
-        return Ok(format!("{host}:443"));
-    }
-    Ok(format!("{host}:{port}"))
+    Ok(ConnectUriParts { host, port, suffix })
 }
 
-fn decode_ipv6_zone(zone: &str) -> io::Result<Cow<'_, str>> {
-    let invalid = || io::Error::other("connect-ip: invalid IPv6 zone");
-    if !zone.split('%').skip(1).all(|escape| {
+fn valid_percent_escapes(component: &str) -> bool {
+    component.split('%').skip(1).all(|escape| {
         escape
             .as_bytes()
             .get(..2)
             .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-    }) {
+    })
+}
+
+fn decode_ipv6_zone(zone: &str) -> io::Result<Cow<'_, str>> {
+    let invalid = || io::Error::other("connect-ip: invalid IPv6 zone");
+    if !valid_percent_escapes(zone) {
         return Err(invalid());
     }
     let zone = percent_decode_str(zone)

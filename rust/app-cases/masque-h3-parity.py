@@ -34,7 +34,7 @@ class Tcp6(h2["TcpV6"]):
 
 @contextmanager
 def relay(probe, server, client, fd, *, port=0, status=200, datagrams=True,
-          empty_client_cert=False, key_exchange=None):
+          empty_client_cert=False, key_exchange=None, uri_fields=None):
     with tempfile.TemporaryFile() as logs:
         args = [probe, "-cert", server[0], "-key", server[1], "-client-spki", client[2],
                 "-tun-fd", str(fd), "-port", str(port), "-status", str(status),
@@ -43,6 +43,10 @@ def relay(probe, server, client, fd, *, port=0, status=200, datagrams=True,
             args.append("-empty-client-cert")
         if key_exchange:
             args.extend(("-key-exchange", str(key_exchange)))
+        if uri_fields is not None:
+            authority, escaped_path, raw_path, raw_query = uri_fields
+            args.extend(("-authority", authority, "-escaped-path", escaped_path,
+                         "-raw-path", raw_path, "-raw-query", raw_query))
         with subprocess.Popen(args, pass_fds=(fd,), stdout=subprocess.PIPE, stderr=logs) as process:
             try:
                 ready = process.stdout.readline()
@@ -131,8 +135,34 @@ def exercise(binary, probe, client, server, foreign, fallback):
                     process.wait(timeout=5)
                     assert not process.stdout.read(), "sent CONNECT without peer datagram support"
 
+        for uri, fields in (
+            ("https://masque.example.test/路径?query=1",
+             ("masque.example.test", "/%E8%B7%AF%E5%BE%84", "", "query=1")),
+            ("https://masque.example.test/%2f/路径?query=1",
+             ("masque.example.test", "///%E8%B7%AF%E5%BE%84", "", "query=1")),
+            ("https://[fe80::42%25eth0]:443/some/path?query=1",
+             ("[fe80::42%eth0]:443", "/some/path", "", "query=1")),
+            ("https://user:fixture@masque.example.test/some/path?query=1",
+             ("masque.example.test", "/some/path", "", "query=1")),
+            ("https://例子.test/some/path?query=1",
+             ("xn--fsqu00a.test", "/some/path", "", "query=1")),
+            ("https://masque.example.test:65536/some/path?query=1",
+             ("masque.example.test:65536", "/some/path", "", "query=1")),
+            ("https://masque.example.test/a/../b?query=1",
+             ("masque.example.test", "/a/../b", "", "query=1")),
+            ("https://masque.example.test/a%2fb?query=%2f",
+             ("masque.example.test", "/a%2fb", "/a%2fb", "query=%2f")),
+            ("https://masque.example.test?query=路径",
+             ("masque.example.test", "/", "", "query=路径")),
+        ):
+            control, mixed = free_ports(2)
+            with relay(probe, server, client, fd, uri_fields=fields) as (port, _):
+                with daemon(binary, config(mixed, port, client, server, uri=uri), control, mixed, env=env):
+                    exchange_tcp(mixed, FAR[0], tcp_port)
+
     assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: MASQUE HTTP/3 CONNECT-IP settings, capsules, IPv4/IPv6 TCP and UDP, DNS, dialer-proxy, reconnect and TLS passed", flush=True)
+    print(f"{binary}: MASQUE HTTP/3 CONNECT-IP settings, capsules, IPv4/IPv6 TCP and UDP, DNS, "
+          "dialer-proxy, reconnect, TLS and URI fields passed", flush=True)
 
 
 def main():

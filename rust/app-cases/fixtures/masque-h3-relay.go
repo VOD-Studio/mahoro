@@ -29,6 +29,10 @@ func main() {
 	datagrams := flag.Bool("datagrams", true, "enable HTTP/3 datagrams")
 	emptyClientCert := flag.Bool("empty-client-cert", false, "request a client certificate and expect none")
 	keyExchange := flag.Uint("key-exchange", 0, "require the TLS named group by ID")
+	authority := flag.String("authority", "masque.example.test", "expected wire authority")
+	escapedPath := flag.String("escaped-path", "/some/path", "expected escaped request path")
+	rawPath := flag.String("raw-path", "", "expected raw path as stored by Go's URL parser")
+	rawQuery := flag.String("raw-query", "query=1", "expected query string")
 	flag.Parse()
 	identity, err := tls.LoadX509KeyPair(*cert, *key)
 	if err != nil {
@@ -92,10 +96,11 @@ func main() {
 				return
 			}
 			if !*datagrams || r.Method != http.MethodConnect || r.Proto != "cf-connect-ip" ||
-				r.Host != "masque.example.test" || r.URL.Scheme != "https" || r.URL.Path != "/some/path" ||
-				r.URL.RawQuery != "query=1" || r.TLS.ServerName != "consumer-masque.cloudflareclient.com" ||
+				r.Host != *authority || r.URL.Scheme != "https" || r.URL.EscapedPath() != *escapedPath ||
+				r.URL.RawPath != *rawPath || r.URL.RawQuery != *rawQuery ||
+				r.TLS.ServerName != "consumer-masque.cloudflareclient.com" ||
 				r.Header.Get(http3.CapsuleProtocolHeader) != "?1" || r.Header.Get("User-Agent") != "" ||
-				r.Header.Get("Accept-Encoding") != "" {
+				r.Header.Get("Accept-Encoding") != "" || r.Header.Get("Authorization") != "" {
 				log.Printf("unexpected CONNECT: method=%s proto=%s URL=%+v SNI=%s headers=%v", r.Method, r.Proto, r.URL, r.TLS.ServerName, r.Header)
 				fmt.Println("INVALID CONNECT")
 				w.WriteHeader(http.StatusBadRequest)

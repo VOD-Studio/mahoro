@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::poll_fn;
 use std::io;
 use std::task::Poll;
@@ -5,13 +6,17 @@ use std::task::Poll;
 use bytes::Bytes;
 use h3::client::{RequestStream, SendRequest};
 use h3::ext::Protocol;
-use http::{Method, Request, StatusCode};
+use http::{Method, Request, StatusCode, Uri};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use quinn_jls::{Connection, Endpoint, SendDatagramError, VarInt};
 use quinn_proto_jls::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::h3::{H3Reader, content_length};
-use super::{internet_checksum, prepare_packet, read_varint, valid_ip_packet};
+use super::{
+    ConnectUriParts, connect_uri_parts, internet_checksum, prepare_packet, read_varint,
+    valid_ip_packet, valid_percent_escapes,
+};
 use crate::hysteria2::http3::{Http3Connection, Open, Transmit};
 
 const ROUTE_ADVERTISEMENT: [u8; 46] = [
@@ -20,6 +25,62 @@ const ROUTE_ADVERTISEMENT: [u8; 46] = [
     6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 0,
 ];
+
+// The characters Go's URL.EscapedPath leaves unescaped when it rebuilds a path.
+const PATH_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b',')
+    .remove(b'/')
+    .remove(b':')
+    .remove(b';')
+    .remove(b'=')
+    .remove(b'@');
+
+fn h3_connect_uri(uri: &str) -> io::Result<Uri> {
+    if uri
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(io::Error::other("invalid character in URI"));
+    }
+    let (scheme, tail) = uri
+        .split_once("://")
+        .ok_or_else(|| io::Error::other("extended CONNECT requires an absolute URI"))?;
+    let ConnectUriParts { host, port, suffix } = connect_uri_parts(uri, scheme, tail)?;
+    let authority = if port.is_empty() {
+        host
+    } else {
+        Cow::Owned(format!("{host}:{port}"))
+    };
+    let suffix = suffix.split_once('#').map_or(suffix, |(base, _)| base);
+    let (path, query) = suffix.split_at(suffix.find('?').unwrap_or(suffix.len()));
+    if !valid_percent_escapes(path) {
+        return Err(io::Error::other("invalid URI path escape"));
+    }
+    let path = if path.is_empty() {
+        Cow::Borrowed("/")
+    } else if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~!$%&'()*+,/:;=@[]".contains(&byte))
+    {
+        Cow::Borrowed(path)
+    } else {
+        let decoded: Vec<_> = percent_decode_str(path).collect();
+        Cow::Owned(percent_encode(&decoded, PATH_ESCAPE).to_string())
+    };
+    Uri::builder()
+        .scheme(scheme.to_ascii_lowercase().as_str())
+        .authority(authority.as_ref())
+        .path_and_query(format!("{path}{query}"))
+        .build()
+        .map_err(io::Error::other)
+}
 
 /// Establish Cloudflare's extended CONNECT and advertise both IP address families.
 pub async fn connect_h3_ip(
@@ -32,13 +93,15 @@ pub async fn connect_h3_ip(
             "connect-ip: IP flow forwarding not supported",
         ));
     }
+    let uri = h3_connect_uri(uri)
+        .map_err(|error| io::Error::other(format!("connect-ip: failed to parse URI: {error}")))?;
     let request = Request::builder()
         .method(Method::CONNECT)
         .uri(uri)
         .header("capsule-protocol", "?1")
         .extension(Protocol::CF_CONNECT_IP)
         .body(())
-        .map_err(|error| io::Error::other(format!("connect-ip: failed to parse URI: {error}")))?;
+        .map_err(io::Error::other)?;
 
     let (mut driver, mut sender) = h3::client::builder()
         .enable_datagram(true)
