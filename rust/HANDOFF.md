@@ -548,8 +548,8 @@ python3 rust/app-cases/rule-provider-parity.py
 - 顶层 `tun:` 已在 Linux 接入守护进程。`mahoro-tun` 的 `device` 特性用 `xtun` 创建接口，由 `tcpip` 用户态栈接收发往任意目的地址的 TCP、UDP 和 ICMP 回显，`stack` 的三种取值共用该栈。接口名缺省为 `Meta`，MTU 缺省为 9000，IPv4 地址取 `fake-ip-range` 首地址并改为 `/30`，`inet6-address` 沿用配置加载时的 IPv6 判定。启动和失败日志与参考一致。`/configs` 的 `tun` 报告运行中的接口名和 `gso-max-size`，启动失败时报告 `enable: false`。
 - TCP 和 UDP 按参考元数据进入隧道，类型为 `Tun`，入站名为 `DEFAULT-TUN`。TCP 的入站地址取目的地址，UDP 不带入站地址。UDP 回包以原目的地址为源写回接口，与 SOCKS 等入站共用会话表。`dns-hijack` 按参考规则去掉协议前缀并替换首个 `any`，并追加接口地址的下一个地址的 53 端口。未指定地址的条目劫持所有发往 53 端口的查询。UDP 应答截断到 2048 字节，TCP 按长度帧连续应答且不截断。解析错误沿用 Go `netip.ParseAddrPort` 的文案。
 - 发往接口网段或 FakeIP 的 ICMP 回显，以及启用 `disable-icmp-forwarding` 时的全部回显，均由本地应答。其他目的地址按 `interface-name` 和 `routing-mark` 直连转发，收到对端回包后再应答。与 sing-tun 一致，先使用原始 ICMP 套接字，无权限时改用非特权套接字。
-- 重载和 PATCH 按 `ReCreateTun` 比较排序后的配置。配置相同则保留接口，变化则先关闭旧接口再创建。启动失败时记录错误并报告 TUN 已关闭。`PATCH {"tun":{"enable":false}}` 关闭接口，开启 TUN 的 PATCH 仍返回不可用。守护进程退出时删除接口。
-- 首期未接入 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`，以及 UID、端口范围和 MAC 过滤。启用 TUN 时这些选项和非 Linux 平台返回以 `is unavailable` 结尾的错误，由 Front Door 交给参考实现。`udp-timeout` 与 `endpoint-independent-nat` 暂沿用入站共用的 UDP 会话超时和回包方式。
+- 重载和 PATCH 按 `ReCreateTun` 比较排序后的配置。配置相同则保留接口，变化则先关闭旧接口再创建。启动失败时记录错误并报告 TUN 已关闭。控制面 PATCH 支持启停和更新参数。守护进程退出时释放本进程创建的接口配置。
+- Linux 自动路由、接口发现、继承描述符和选择器的验证结果见[兼容范围](#后续兼容范围)。`udp-timeout` 与 `endpoint-independent-nat` 暂沿用入站共用的 UDP 会话超时和回包方式。
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 在两个隔离网络命名空间中各通过 **20/20** 项对照，Front Door 回退日志为空。对照覆盖接口属性、`/configs`、TCP/UDP 回显及连接元数据、UDP 与 TCP DNS 劫持、FakeIP、REJECT、ICMP 本地应答与转发、相同与变更配置的重载、无效 `dns-hijack` 后恢复、PATCH 关闭、退出清理和日志。用例同时验证不可用选项使独立 Mahoro 拒绝启动、Front Door 回退。Windows GNU（zig cc 提供 C 工具链）与 Android ARM64 通过严格 Clippy。[TUN 实机对照](app-cases/tun-parity.py) · [ADR-008 修订](DECISIONS.md#adr-008-tun-用户态-tcpip-协议栈首期选型)
 
 ## Wave 2E 交付
@@ -973,7 +973,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Linux 控制器 `PATCH /configs` 支持启用、关闭及更新 TUN。缺省配置字段保留现值，类型错误的请求在修改监听器前返回 400。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 22 项隔离对照，覆盖实际 TCP/UDP、规则更新、启用失败、清理和恢复。两个 Rust 入口还验证了不支持的选项和保留路由表的请求会保留活动设备，以及并发修改不同字段时保留两项变更。[TUN 控制面 PATCH 对照](app-cases/tun-controller-patch-parity.py)
 - 关闭 `auto-redirect` 时，`route-address-set` 和 `route-exclude-address-set` 保留在配置中，静态路由照常生效。三套实现通过 27 项静态路由和排除项对照，新增用例同时覆盖已定义和未定义的规则 Provider，并验证双栈 TCP/UDP。[路由集合实机对照](app-cases/tun-route-prefixes-parity.py)
 - Linux TUN 支持接管调用方预先配置的 `file-descriptor`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过三组双栈 TCP/UDP，覆盖启动、相同配置重载、PATCH 启停、接口名和路由状态。Rust 仅持有描述符的副本，原描述符继续由调用方管理，因此关闭后可以用同一描述符再次启动。无效描述符会让监听保持关闭。[继承 TUN 描述符实机对照](app-cases/tun-inherited-fd-parity.py)
-- TUN 的 `auto-redirect` 及其动态 Provider 地址集合、MAC 筛选，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
+- 关闭 `auto-redirect` 时，Linux TUN 校验 `include-mac-address` 和 `exclude-mac-address` 并按常规策略选路。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 27 项 PATCH 对照，包括多种合法地址格式、非法值的诊断与恢复。[MAC 字段与控制面对照](app-cases/tun-controller-patch-parity.py)
+- TUN 的 `auto-redirect` 及其动态 Provider 地址集合和 MAC 过滤、回环地址选路，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)

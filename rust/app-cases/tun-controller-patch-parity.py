@@ -20,7 +20,7 @@ KEYS = (
     "enable", "device", "stack", "mtu", "dns-mode", "dns-hijack", "auto-route",
     "inet4-address", "inet6-address", "route-address", "route-exclude-address",
     "include-interface", "exclude-uid", "exclude-uid-range", "exclude-src-port",
-    "processors-per-channel",
+    "include-mac-address", "exclude-mac-address", "processors-per-channel",
 )
 
 
@@ -68,7 +68,7 @@ def exercise(binary, parent, native):
         fallback = Path(directory, "fallback.log")
         env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         baseline = policy()
-        with controller["daemon"](binary, json.dumps(start), ctl, mixed, env=env):
+        with controller["daemon"](binary, json.dumps(start), ctl, mixed, env=env) as home:
             state = patch(ctl, {"tun": {"enable": True}})
             assert state["enable"] and state["mtu"] == device()["mtu"] == 4400
             assert policy() == baseline
@@ -141,6 +141,31 @@ def exercise(binary, parent, native):
             assert not state.get("exclude-uid")
             tun["wait_for"](lambda: ready(TUN), "traffic through the cleared UID policy")
             record("empty-list-clears-selector", state, baseline)
+
+            include_macs = ["02:00:00:00:00:01", "02-00-00-00-00-00-FF-01", "0200.0000.0001"]
+            exclude_macs = ["020000000001", "0200" + ".0000" * 8 + ".0001"]
+            with_macs = patch(ctl, {"tun": {"enable": True, "include-mac-address": include_macs,
+                                           "exclude-mac-address": exclude_macs}})
+            assert with_macs["enable"] and policy() == first_auto_policy
+            assert with_macs["include-mac-address"] == sorted(include_macs)
+            assert with_macs["exclude-mac-address"] == sorted(exclude_macs)
+            tun["wait_for"](lambda: ready(TUN), "traffic through ordinary auto-route with MAC fields")
+            record("valid-mac-fields-without-auto-redirect", with_macs, baseline)
+            log = home / "process.log"
+            for key, invalid in (
+                ("include-mac-address", "02-00:00:00:00:01"),
+                ("exclude-mac-address", "0200.0000.xyz9"),
+                ("exclude-mac-address", ""),
+            ):
+                offset = log.stat().st_size
+                state = patch(ctl, {"tun": {"enable": True, key: [invalid]}})
+                assert not state["enable"] and device() is None and policy() == baseline
+                error = f"{'address ' + invalid + ': ' if invalid else ''}invalid MAC address"
+                assert f"parse {key.replace('-', '_')}: {error}" in log.read_bytes()[offset:].decode()
+                record(f"invalid-{key}-{invalid}", state, baseline)
+                assert patch(ctl, {"tun": {"enable": True, key: with_macs[key]}})["enable"]
+            tun["wait_for"](lambda: ready(TUN), "traffic after correcting MAC fields")
+            record("corrected-mac-fields", current(ctl)["tun"], baseline)
 
             if native:
                 before, existing_policy, index = current(ctl), policy(), device()["ifindex"]
