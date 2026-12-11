@@ -12,6 +12,7 @@ import socketserver
 import subprocess
 import sys
 import tempfile
+import time
 
 
 CASES = Path(__file__).resolve().parent
@@ -115,6 +116,19 @@ def implicit_system(binary, path, servers, echo, env):
     ctl, mixed = free_ports(2)
     write_resolv(path, FIRST)
     with daemon(binary, config(mixed, dns=False), ctl, mixed, env=env):
+        # A listening SOCKS socket can acknowledge CONNECT before the reference starts routing.
+        # Check forwarding to a literal address so readiness does not warm the system DNS cache.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                system["routing"]["direct"]["expect_tcp"](mixed, LOOPBACK, echo, LOOPBACK)
+                assert active_link(), "the TUN listener has not started"
+                break
+            except (AssertionError, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+
         def query(stage):
             system["routing"]["direct"]["expect_tcp"](mixed, f"{stage}.fixture.test", echo, LOOPBACK)
             return servers[FIRST].queries[stage, "udp"], sum(servers[addr].queries[stage, "udp"] for addr in DEFAULTS)
