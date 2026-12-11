@@ -1,5 +1,7 @@
 //! Linux TUN routing policy and ownership of the entries it installs.
 
+mod prefixes;
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -85,6 +87,8 @@ impl TunRoutes {
         inet4: &[IpNet],
         inet6: &[IpNet],
         indices: TunRouteIndices,
+        include: &[IpNet],
+        exclude: &[IpNet],
     ) -> io::Result<Self> {
         let socket = Socket::new(NETLINK_ROUTE)?;
         socket.connect(&SocketAddr::new(0, 0))?;
@@ -93,13 +97,23 @@ impl TunRoutes {
             sequence: 0,
             removals: Vec::new(),
         };
-        for (position, &address) in inet4.first().into_iter().chain(inet6.first()).enumerate() {
-            let route = default_route(address, index, indices.table);
-            policy
-                .insert(
-                    RouteNetlinkMessage::NewRoute(route.clone()),
-                    RouteNetlinkMessage::DelRoute(route),
-                )
+        let destinations = inet4
+            .first()
+            .into_iter()
+            .chain(inet6.first())
+            .flat_map(|&address| {
+                prefixes::route_destinations(address, include, exclude)
+                    .into_iter()
+                    .map(move |destination| (destination, next_address_on_link(address)))
+            });
+        for (position, (destination, gateway)) in destinations.enumerate() {
+            route(destination, gateway, index, indices.table)
+                .and_then(|route| {
+                    policy.insert(
+                        RouteNetlinkMessage::NewRoute(route.clone()),
+                        RouteNetlinkMessage::DelRoute(route),
+                    )
+                })
                 .map_err(|error| {
                     io::Error::new(error.kind(), format!("add route {position}: {error}"))
                 })?;
@@ -203,19 +217,33 @@ pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
     net.contains(&next).then_some(next)
 }
 
-fn default_route(address: IpNet, index: u32, table: u32) -> RouteMessage {
+fn route(
+    prefix: IpNet,
+    gateway: Option<IpAddr>,
+    index: u32,
+    table: u32,
+) -> io::Result<RouteMessage> {
     let mut route = RouteMessage::default();
-    let (family, any) = if address.addr().is_ipv4() {
-        (AddressFamily::Inet, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    // The pinned netlink library classifies IPv4-mapped addresses as IPv4.
+    let destination = prefix.addr().to_canonical();
+    let gateway = gateway.map(|ip| ip.to_canonical());
+    if gateway.is_some_and(|address| address.is_ipv4() != destination.is_ipv4()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway, source, and destination ip are not the same IP family",
+        ));
+    }
+    route.header.address_family = if destination.is_ipv4() {
+        AddressFamily::Inet
     } else {
-        (AddressFamily::Inet6, IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        AddressFamily::Inet6
     };
-    route.header.address_family = family;
+    route.header.destination_prefix_length = prefix.prefix_len();
     route.header.protocol = RouteProtocol::Boot;
     route.header.scope = RouteScope::Universe;
     route.header.kind = RouteType::Unicast;
     route.attributes.extend([
-        RouteAttribute::Destination(RouteAddress::from(any)),
+        RouteAttribute::Destination(RouteAddress::from(destination)),
         RouteAttribute::Oif(index),
     ]);
     if let Ok(table_id) = u8::try_from(table) {
@@ -223,12 +251,12 @@ fn default_route(address: IpNet, index: u32, table: u32) -> RouteMessage {
     } else {
         route.attributes.push(RouteAttribute::Table(table));
     }
-    if let Some(gateway) = next_address_on_link(address) {
+    if let Some(gateway) = gateway {
         route
             .attributes
             .push(RouteAttribute::Gateway(gateway.into()));
     }
-    route
+    Ok(route)
 }
 
 fn rules(

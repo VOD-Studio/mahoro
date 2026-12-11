@@ -182,12 +182,24 @@ struct TunRouting {
 impl TunRouting {
     fn start(listener: &TunListener, options: &TunOptions, tun: &RawTun) -> std::io::Result<Self> {
         let indices = TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?;
+        let include = route_prefixes([
+            &tun.route_address,
+            &tun.inet4_route_address,
+            &tun.inet6_route_address,
+        ])?;
+        let exclude = route_prefixes([
+            &tun.route_exclude_address,
+            &tun.inet4_route_exclude_address,
+            &tun.inet6_route_exclude_address,
+        ])?;
         let routes = TunRoutes::install(
             listener.index(),
             listener.name(),
             &options.inet4_address,
             &options.inet6_address,
             indices,
+            &include,
+            &exclude,
         )?;
         let dns = ResolvedDns::apply(
             listener.name(),
@@ -208,6 +220,20 @@ impl TunRouting {
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn route_prefixes(fields: [&[String]; 3]) -> std::io::Result<Vec<IpNet>> {
+    fields
+        .into_iter()
+        .flatten()
+        .filter(|prefix| !prefix.is_empty())
+        .map(|prefix| {
+            prefix
+                .parse()
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+        })
+        .collect()
 }
 
 fn listener_options(tun: &RawTun, inet4: &str) -> Result<TunOptions, String> {
@@ -310,25 +336,10 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     if tun.auto_route {
         let custom_routes = [
             ("strict-route", tun.strict_route),
-            ("route-address", !tun.route_address.is_empty()),
             ("route-address-set", !tun.route_address_set.is_empty()),
-            (
-                "route-exclude-address",
-                !tun.route_exclude_address.is_empty(),
-            ),
             (
                 "route-exclude-address-set",
                 !tun.route_exclude_address_set.is_empty(),
-            ),
-            ("inet4-route-address", !tun.inet4_route_address.is_empty()),
-            ("inet6-route-address", !tun.inet6_route_address.is_empty()),
-            (
-                "inet4-route-exclude-address",
-                !tun.inet4_route_exclude_address.is_empty(),
-            ),
-            (
-                "inet6-route-exclude-address",
-                !tun.inet6_route_exclude_address.is_empty(),
             ),
             ("include-interface", !tun.include_interface.is_empty()),
             ("exclude-interface", !tun.exclude_interface.is_empty()),

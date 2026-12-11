@@ -910,7 +910,7 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
     if decrypted.iter().all(u8::is_ascii_whitespace) {
         return Ok(RawConfig::default());
     }
-    yaml::from_slice::<Option<ConfigDocument>>(&decrypted)
+    let mut raw = yaml::from_slice::<Option<ConfigDocument>>(&decrypted)
         .map(|document| document.map(|ConfigDocument(raw)| raw).unwrap_or_default())
         .map_err(|error| match &error {
             yaml::ReadError::Other(message)
@@ -922,7 +922,11 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
                 ConfigError::ReferenceDiagnostic("invalid log-level".to_owned())
             }
             _ => ConfigError::Yaml(error),
-        })
+        })?;
+    raw.tun
+        .canonicalize_route_prefixes()
+        .map_err(ConfigError::ReferenceDiagnostic)?;
+    Ok(raw)
 }
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).

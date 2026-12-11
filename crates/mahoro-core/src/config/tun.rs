@@ -6,11 +6,12 @@
 use std::cmp::Ordering;
 use std::net::{IpAddr, SocketAddr};
 
+use mahoro_common::structure::DynValue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::diagnostic::quote;
-use super::{listen_address, null_default};
+use super::{IpPrefix, listen_address, null_default};
 
 /// The interface name `listener/sing_tun` gives a TUN interface that names none.
 pub const DEFAULT_TUN_DEVICE: &str = "Meta";
@@ -45,11 +46,11 @@ pub struct RawTun {
     #[serde(deserialize_with = "null_default")]
     pub loopback_address: Vec<String>,
     pub strict_route: bool,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(deserialize_with = "route_prefix_list")]
     pub route_address: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub route_address_set: Vec<String>,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(deserialize_with = "route_prefix_list")]
     pub route_exclude_address: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub route_exclude_address_set: Vec<String>,
@@ -89,13 +90,13 @@ pub struct RawTun {
     pub disable_icmp_forwarding: bool,
     pub congestion_controller: String,
     pub file_descriptor: i32,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(deserialize_with = "route_prefix_list")]
     pub inet4_route_address: Vec<String>,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(deserialize_with = "route_prefix_list")]
     pub inet6_route_address: Vec<String>,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(deserialize_with = "route_prefix_list")]
     pub inet4_route_exclude_address: Vec<String>,
-    #[serde(deserialize_with = "null_default")]
+    #[serde(deserialize_with = "route_prefix_list")]
     pub inet6_route_exclude_address: Vec<String>,
     pub recvmsgx: bool,
     pub sendmsgx: bool,
@@ -161,6 +162,27 @@ impl Default for RawTun {
 }
 
 impl RawTun {
+    pub(super) fn canonicalize_route_prefixes(&mut self) -> Result<(), String> {
+        for value in [
+            &mut self.route_address,
+            &mut self.inet4_route_address,
+            &mut self.inet6_route_address,
+            &mut self.route_exclude_address,
+            &mut self.inet4_route_exclude_address,
+            &mut self.inet6_route_exclude_address,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty())
+        {
+            let prefix = value
+                .parse::<IpPrefix>()
+                .map_err(|_| invalid_route_prefix(value))?;
+            *value = prefix.to_string();
+        }
+        Ok(())
+    }
+
     /// Orders the lists as `Tun.Sort` does before a TUN listener is compared or started.
     #[must_use]
     pub fn sorted(&self) -> Self {
@@ -500,6 +522,58 @@ pub fn tun_inet4_address(fake_ip_range: &str) -> String {
     format!("{address}/30")
 }
 
+fn route_prefix_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut prefixes = Vec::new();
+    for value in Option::<Vec<DynValue>>::deserialize(deserializer)?.unwrap_or_default() {
+        let prefix = match value {
+            DynValue::Null => continue,
+            // netip.Prefix has no exported fields, so its mapping form decodes to the zero prefix.
+            DynValue::Map(_) => String::new(),
+            DynValue::String(value) => value,
+            DynValue::Bool(value) => value.to_string(),
+            DynValue::Int(value) => value.to_string(),
+            DynValue::Uint(value) => value.to_string(),
+            DynValue::Float(value) => value.to_string(),
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "expected a TUN route prefix scalar",
+                ));
+            }
+        };
+        prefixes.push(prefix);
+    }
+    Ok(prefixes)
+}
+
+fn invalid_route_prefix(value: &str) -> String {
+    let reason = match value.rsplit_once('/') {
+        None => "no '/'".to_owned(),
+        Some((address, _))
+            if address.split_once('%').is_some_and(|(ip, zone)| {
+                !zone.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_ok()
+            }) =>
+        {
+            "IPv6 zones cannot be present in a prefix".to_owned()
+        }
+        Some((address, _)) if address.parse::<IpAddr>().is_err() => {
+            listen_address::validate(address)
+                .err()
+                .unwrap_or_else(|| format!("ParseAddr({}): unable to parse IP", quote(address)))
+        }
+        Some((_, bits))
+            if bits.parse::<i64>().is_err()
+                || (bits.len() > 1 && !matches!(bits.as_bytes()[0], b'1'..=b'9')) =>
+        {
+            format!("bad bits after slash: {}", quote(bits))
+        }
+        Some(_) => "prefix length out of range".to_owned(),
+    };
+    format!("netip.ParsePrefix({}): {reason}", quote(value))
+}
+
 fn parse_prefix(value: &str) -> Option<(IpAddr, u8)> {
     let (address, bits) = value.split_once('/')?;
     let address: IpAddr = address.parse().ok()?;
@@ -515,18 +589,14 @@ fn canonical_prefix(value: &str) -> String {
     )
 }
 
-/// Orders prefixes as `netipx.ComparePrefix`: IPv4 before IPv6, then by address and length.
+/// Orders prefixes as `netipx.ComparePrefix`: family, prefix length, then address.
 fn compare_prefix(a: &str, b: &str) -> Ordering {
-    match (parse_prefix(a), parse_prefix(b)) {
-        (Some((a_addr, a_bits)), Some((b_addr, b_bits))) => {
-            let key = |address: IpAddr| match address {
-                IpAddr::V4(v4) => (0, u128::from(u32::from(v4))),
-                IpAddr::V6(v6) => (1, u128::from(v6)),
-            };
-            key(a_addr).cmp(&key(b_addr)).then(a_bits.cmp(&b_bits))
-        }
-        _ => a.cmp(b),
-    }
+    let key = |value: &str| match parse_prefix(value) {
+        Some((IpAddr::V4(address), bits)) => (4, bits, u128::from(u32::from(address))),
+        Some((IpAddr::V6(address), bits)) => (6, bits, u128::from(address)),
+        None => (0, 0, 0),
+    };
+    key(a).cmp(&key(b))
 }
 
 #[cfg(test)]
@@ -593,11 +663,11 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_sort_by_family_address_and_length() {
+    fn prefixes_sort_by_family_length_and_address() {
         let tun = RawTun {
             route_address: vec![
                 "::/0".into(),
-                "10.0.0.0/16".into(),
+                "2.0.0.0/16".into(),
                 "10.0.0.0/8".into(),
                 "1.0.0.0/8".into(),
             ],
@@ -605,7 +675,7 @@ mod tests {
         };
         assert_eq!(
             tun.sorted().route_address,
-            ["1.0.0.0/8", "10.0.0.0/8", "10.0.0.0/16", "::/0"]
+            ["1.0.0.0/8", "10.0.0.0/8", "2.0.0.0/16", "::/0"]
         );
     }
 }
