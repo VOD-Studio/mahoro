@@ -21,7 +21,15 @@ pub(super) async fn open_endpoint(
     options: &DialOptions,
     codec: Option<PacketCodec>,
 ) -> io::Result<Endpoint> {
-    open_endpoint_config(context, peer, options, codec, EndpointConfig::default()).await
+    open_endpoint_config(
+        context,
+        peer,
+        options,
+        codec,
+        EndpointConfig::default(),
+        false,
+    )
+    .await
 }
 
 pub(super) async fn open_endpoint_config(
@@ -30,9 +38,10 @@ pub(super) async fn open_endpoint_config(
     options: &DialOptions,
     codec: Option<PacketCodec>,
     config: EndpointConfig,
+    discover_routed_mtu: bool,
 ) -> io::Result<Endpoint> {
     if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
-        return new_routed_endpoint(socket, peer, codec, config);
+        return new_routed_endpoint(socket, peer, codec, config, discover_routed_mtu);
     }
     let socket = context
         .dialer
@@ -70,7 +79,7 @@ pub(super) fn routed_endpoint(
     peer: SocketAddr,
     codec: Option<PacketCodec>,
 ) -> io::Result<Endpoint> {
-    new_routed_endpoint(socket, peer, codec, EndpointConfig::default())
+    new_routed_endpoint(socket, peer, codec, EndpointConfig::default(), false)
 }
 
 fn new_routed_endpoint(
@@ -78,13 +87,11 @@ fn new_routed_endpoint(
     peer: SocketAddr,
     codec: Option<PacketCodec>,
     config: EndpointConfig,
+    discover_mtu: bool,
 ) -> io::Result<Endpoint> {
-    Endpoint::new_with_abstract_socket(
-        config,
-        None,
-        Box::new(RoutedSocket::with_codec(socket, peer, codec)),
-        Arc::new(TokioRuntime),
-    )
+    let mut socket = RoutedSocket::with_codec(socket, peer, codec);
+    socket.discover_mtu = discover_mtu;
+    Endpoint::new_with_abstract_socket(config, None, Box::new(socket), Arc::new(TokioRuntime))
 }
 
 pub(super) struct ConnectedProxy {
@@ -139,6 +146,7 @@ impl ConnectedDatagram for ConnectedProxy {
 pub(super) struct RoutedSocket {
     queue: DatagramQueue,
     codec: Option<Arc<PacketCodec>>,
+    discover_mtu: bool,
 }
 
 impl fmt::Debug for RoutedSocket {
@@ -170,6 +178,7 @@ impl RoutedSocket {
         Self {
             queue,
             codec: codec.map(Arc::new),
+            discover_mtu: false,
         }
     }
 }
@@ -220,6 +229,11 @@ impl AsyncUdpSocket for RoutedSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(wildcard_addr(self.queue.peer()))
+    }
+
+    fn may_fragment(&self) -> bool {
+        // CONNECT-IP needs to probe the effective datagram limit of the entire relay path.
+        !self.discover_mtu
     }
 }
 

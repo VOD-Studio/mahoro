@@ -1,8 +1,10 @@
 //! MASQUE transports.
 
 mod h3;
+mod h3_ip;
 
 pub use self::h3::{H3Client, H3Tunnel, quic_endpoint_config};
+pub use self::h3_ip::{H3IpControl, H3IpDatagrams, connect_h3_ip};
 
 use std::io;
 
@@ -57,9 +59,7 @@ pub async fn receive_packet(reader: &mut (impl AsyncRead + Unpin)) -> io::Result
         }
         let mut packet = vec![0; length as usize];
         reader.read_exact(&mut packet).await?;
-        if let Some(version) = packet.first()
-            && matches!((*version >> 4, packet.len()), (4, 20..) | (6, 40..))
-        {
+        if valid_ip_packet(&packet) {
             return Ok(packet);
         }
     }
@@ -87,16 +87,8 @@ fn prepare_packet(packet: &mut [u8]) -> bool {
         (Some(4), 20..) if packet[8] > 1 => {
             packet[8] -= 1;
             packet[10..12].fill(0);
-            let mut sum: u32 = packet[..20]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|word| u32::from(u16::from_be_bytes(*word)))
-                .sum();
-            while sum >> 16 != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            let checksum = internet_checksum(&[&packet[..20]]);
+            packet[10..12].copy_from_slice(&checksum.to_be_bytes());
             true
         }
         (Some(6), 40..) if packet[7] > 1 => {
@@ -105,6 +97,32 @@ fn prepare_packet(packet: &mut [u8]) -> bool {
         }
         _ => false,
     }
+}
+
+fn valid_ip_packet(packet: &[u8]) -> bool {
+    matches!(
+        (packet.first().map(|b| b >> 4), packet.len()),
+        (Some(4), 20..) | (Some(6), 40..)
+    )
+}
+
+// All parts except the last end on a 16-bit boundary.
+fn internet_checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    for part in parts {
+        let (words, tail) = part.as_chunks::<2>();
+        sum += words
+            .iter()
+            .map(|word| u32::from(u16::from_be_bytes(*word)))
+            .sum::<u32>();
+        if let [last] = tail {
+            sum += u32::from(*last) << 8;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 async fn read_varint(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<VarInt> {

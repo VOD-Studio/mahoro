@@ -3999,15 +3999,7 @@ fn parse_base_proxy(
     if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
         || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
         || (!cfg!(feature = "proto-easytier") && proxy_type == "easytier")
-        || (proxy_type == "masque"
-            && (!cfg!(feature = "proto-masque")
-                || !matches!(
-                    decoder
-                        .get_string_opt("network")
-                        .map_err(|error| error.to_string())?
-                        .as_deref(),
-                    Some("h2" | "h3-l4proxy")
-                )))
+        || (!cfg!(feature = "proto-masque") && proxy_type == "masque")
     {
         return Err(format!("{proxy_type} outbound is unavailable"));
     }

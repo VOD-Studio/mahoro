@@ -392,6 +392,11 @@ where
         future::poll_fn(|cx| self.poll_close(cx)).await
     }
 
+    /// The peer's settings, once received by the connection driver.
+    pub fn peer_settings(&self) -> Option<&crate::config::Settings> {
+        self.inner.shared_state().peer_settings()
+    }
+
     /// Maintain the connection state until it is closed
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionError> {

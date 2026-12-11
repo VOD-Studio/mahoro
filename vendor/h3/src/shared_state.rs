@@ -33,6 +33,12 @@ impl Default for SharedState {
     }
 }
 
+impl SharedState {
+    pub(crate) fn peer_settings(&self) -> Option<&Settings> {
+        self.settings.get()
+    }
+}
+
 impl ConnectionState for SharedState {
     fn shared_state(&self) -> &SharedState {
         self

@@ -99,12 +99,7 @@ impl H3Client {
             .get(CONTENT_ENCODING)
             .is_some_and(|encoding| encoding == "gzip");
         let (send, receive) = stream.split();
-        let reader = H3Reader {
-            stream: receive,
-            received: Bytes::new(),
-            length,
-            closed: false,
-        };
+        let reader = H3Reader::new(receive, length);
         let download: Box<dyn AsyncRead + Send + Unpin> = if gzip {
             let mut decoder = GzipDecoder::new(BufReader::new(reader));
             decoder.multiple_members(true);
@@ -121,7 +116,7 @@ impl H3Client {
     }
 }
 
-fn content_length(headers: &HeaderMap) -> io::Result<Option<u64>> {
+pub(super) fn content_length(headers: &HeaderMap) -> io::Result<Option<u64>> {
     let mut lengths = headers.get_all(CONTENT_LENGTH).iter();
     let Some(first) = lengths.next() else {
         return Ok(None);
@@ -161,11 +156,22 @@ impl AsyncRead for H3Tunnel {
     }
 }
 
-struct H3Reader {
+pub(super) struct H3Reader {
     stream: RequestStream<Receive, Bytes>,
     received: Bytes,
     length: Option<u64>,
     closed: bool,
+}
+
+impl H3Reader {
+    pub(super) fn new(stream: RequestStream<Receive, Bytes>, length: Option<u64>) -> Self {
+        Self {
+            stream,
+            length,
+            received: Bytes::new(),
+            closed: false,
+        }
+    }
 }
 
 impl AsyncRead for H3Reader {

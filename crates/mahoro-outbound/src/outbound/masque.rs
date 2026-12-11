@@ -1,6 +1,7 @@
 //! MASQUE proxy adapters.
 
 mod l4;
+mod quic;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -17,13 +18,17 @@ use mahoro_dns::resolver::{DnsResolver, NameServer};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, UpstreamRouter};
 use mahoro_net::dialer::DialOptions;
 use mahoro_tls::masque::H2Client;
-use mahoro_transport::masque::{connect_h2, receive_packet, send_packet};
+use mahoro_transport::h2stream::Http2Stream;
+use mahoro_transport::masque::{
+    H3IpControl, H3IpDatagrams, connect_h2, connect_h3_ip, receive_packet, send_packet,
+};
 use mahoro_tun::ip_stack::{IpDatagram, IpStack, TcpCongestion, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use url::Url;
 
+use self::quic::MasqueQuic;
 use super::ip_stack_config::{local_addresses, tcp_congestion};
 use super::resolve_target_addrs;
 use crate::adapter::{
@@ -79,6 +84,40 @@ impl Route {
             options.routing_mark = self.routing_mark;
         }
         options
+    }
+
+    async fn dial_tcp(
+        &self,
+        context: &DialContext,
+        options: &DialOptions,
+    ) -> io::Result<BoxedStream> {
+        if let Some(stream) = context.dial_via_proxy(&self.server, self.port).await? {
+            return Ok(stream);
+        }
+        let addresses = addresses(
+            context.resolver.proxy_server(),
+            &self.server,
+            None,
+            self.port,
+            self.preference,
+        )
+        .await?;
+        let stream = if let Some(preferred) = self.preference.preferred() {
+            context
+                .dialer
+                .dial_tcp_preferred(
+                    &addresses,
+                    preferred == mahoro_dns::resolver::IpFamily::V6,
+                    Some(options),
+                )
+                .await?
+        } else {
+            context
+                .dialer
+                .dial_tcp_dual_stack(&addresses, Some(options))
+                .await?
+        };
+        Ok(Box::new(stream))
     }
 }
 
@@ -136,12 +175,15 @@ pub(super) fn from_config(
     let timeout = u64::try_from(number(fields, "handshake-timeout")?)
         .map_err(|_| "masque handshake timeout must be non-negative".to_owned())?;
     let congestion = tcp_congestion(fields)?;
-    if text(fields, "network")?.as_deref() == Some("h3-l4proxy") {
-        return Ok(Arc::new(l4::MasqueL4::from_config(
-            name, server, port, fields,
-        )?));
-    }
-    let tls = configure_tls(fields, DEFAULT_SNI, H2Client::new)?;
+    let transport = match text(fields, "network")?.as_deref() {
+        Some("h3-l4proxy") => {
+            return Ok(Arc::new(l4::MasqueL4::from_config(
+                name, server, port, fields,
+            )?));
+        }
+        Some("h2") => IpTransport::H2(configure_tls(fields, DEFAULT_SNI, H2Client::new)?),
+        _ => IpTransport::H3(MasqueQuic::from_config(fields, DEFAULT_SNI)?),
+    };
     let locals = local_addresses(fields)?;
     let mtu = match number(fields, "mtu")? {
         0 => 1280,
@@ -153,7 +195,7 @@ pub(super) fn from_config(
     Ok(Arc::new(Masque {
         name,
         route: Route::new(server, port, fields)?,
-        tls,
+        transport,
         uri: text(fields, "uri")?
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_URI.to_owned()),
@@ -170,7 +212,7 @@ pub(super) fn from_config(
 struct Masque {
     name: String,
     route: Route,
-    tls: H2Client,
+    transport: IpTransport,
     uri: String,
     locals: Vec<IpNet>,
     mtu: u16,
@@ -179,6 +221,16 @@ struct Masque {
     handshake_timeout: Option<Duration>,
     active: Mutex<Option<Arc<Link>>>,
     delays: DelayStore,
+}
+
+enum IpTransport {
+    H2(H2Client),
+    H3(MasqueQuic),
+}
+
+enum IpLink {
+    H2(Box<Http2Stream>),
+    H3(Box<(H3IpControl, H3IpDatagrams)>),
 }
 
 impl Masque {
@@ -193,39 +245,20 @@ impl Masque {
         let route = &self.route;
         let options = route.dial_options(context);
         let timeout = self.handshake_timeout.unwrap_or(options.connect_timeout);
-        let stream = tokio::time::timeout(timeout, async {
-            let authority = connect_authority(&self.uri)?;
-            let stream: BoxedStream =
-                if let Some(stream) = context.dial_via_proxy(&route.server, route.port).await? {
-                    stream
-                } else {
-                    let addresses = addresses(
-                        context.resolver.proxy_server(),
-                        &route.server,
-                        None,
-                        route.port,
-                        route.preference,
-                    )
-                    .await?;
-                    let stream = if let Some(preferred) = route.preference.preferred() {
-                        context
-                            .dialer
-                            .dial_tcp_preferred(
-                                &addresses,
-                                preferred == mahoro_dns::resolver::IpFamily::V6,
-                                Some(&options),
-                            )
-                            .await?
-                    } else {
-                        context
-                            .dialer
-                            .dial_tcp_dual_stack(&addresses, Some(&options))
-                            .await?
-                    };
-                    Box::new(stream)
-                };
-            let stream = self.tls.connect(stream).await?;
-            connect_h2(stream, &authority).await
+        let link = tokio::time::timeout(timeout, async {
+            match &self.transport {
+                IpTransport::H2(tls) => {
+                    let authority = connect_authority(&self.uri)?;
+                    let tcp = route.dial_tcp(context, &options).await?;
+                    let stream = connect_h2(tls.connect(tcp).await?, &authority).await?;
+                    Ok::<_, io::Error>(IpLink::H2(Box::new(stream)))
+                }
+                IpTransport::H3(quic) => {
+                    let (endpoint, connection) = quic.connect(route, context, true).await?;
+                    let link = connect_h3_ip(endpoint, connection, &self.uri).await?;
+                    Ok(IpLink::H3(Box::new(link)))
+                }
+            }
         })
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
@@ -242,15 +275,35 @@ impl Masque {
                 self.locals.iter().any(|prefix| prefix.addr().is_ipv6()),
             )
         });
-        let (mut read, mut write) = tokio::io::split(stream);
         let worker = tokio::spawn(async move {
-            tokio::select! {
-                _ = async { while let Ok(packet) = receive_packet(&mut read).await {
-                    if input.send(packet).await.is_err() { break; }
-                } } => {},
-                _ = async { while let Some(mut packet) = output.recv().await {
-                    if send_packet(&mut write, &mut packet).await.is_err() { break; }
-                } } => {},
+            match link {
+                IpLink::H2(stream) => {
+                    let (mut read, mut write) = tokio::io::split(stream);
+                    tokio::select! {
+                        _ = async { while let Ok(packet) = receive_packet(&mut read).await {
+                            if input.send(packet).await.is_err() { break; }
+                        } } => {},
+                        _ = async { while let Some(mut packet) = output.recv().await {
+                            if send_packet(&mut write, &mut packet).await.is_err() { break; }
+                        } } => {},
+                    }
+                }
+                IpLink::H3(link) => {
+                    let (mut control, datagrams) = *link;
+                    tokio::select! {
+                        _ = control.wait_closed() => {},
+                        _ = async { while let Ok(packet) = datagrams.receive_packet().await {
+                            if input.send(packet).await.is_err() { break; }
+                        } } => {},
+                        _ = async { while let Some(mut packet) = output.recv().await {
+                            match datagrams.send_packet(&mut packet).await {
+                                Ok(Some(icmp)) => { if input.send(icmp).await.is_err() { break; } },
+                                Ok(None) => {},
+                                Err(_) => break,
+                            }
+                        } } => {},
+                    }
+                }
             }
         });
         let next = Arc::new(Link {

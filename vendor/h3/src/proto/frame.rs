@@ -449,6 +449,7 @@ setting_identifiers! {
     ENABLE_CONNECT_PROTOCOL = 0x8,
     // https://datatracker.ietf.org/doc/html/rfc9297#name-http-3-setting
     H3_DATAGRAM = 0x33,
+    H3_DATAGRAM_00 = 0x276,
     // https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-8.2
     ENABLE_WEBTRANSPORT = 0x2B603742,
     // https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3/#section-8.2

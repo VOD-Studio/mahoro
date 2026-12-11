@@ -105,6 +105,12 @@ impl Builder {
         self
     }
 
+    /// Advertise the legacy datagram setting in addition to H3_DATAGRAM when enabled.
+    pub fn send_datagram_00(&mut self, enabled: bool) -> &mut Self {
+        self.config.send_datagram_00 = enabled;
+        self
+    }
+
     /// Enables the extended CONNECT protocol required for various HTTP/3 extensions.
     pub fn enable_extended_connect(&mut self, value: bool) -> &mut Self {
         self.config.settings.enable_extended_connect = value;

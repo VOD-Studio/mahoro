@@ -11,6 +11,7 @@ pub struct Config {
     /// In HTTP/3, the concept of grease is used to ensure that the protocol can evolve
     /// and accommodate future changes without breaking existing implementations.
     pub(crate) send_grease: bool,
+    pub(crate) send_datagram_00: bool,
 
     #[cfg(test)]
     pub(crate) send_settings: bool,
@@ -76,6 +77,7 @@ impl TryFrom<Config> for frame::Settings {
 
         let Config {
             send_grease,
+            send_datagram_00,
             #[cfg(test)]
                 send_settings: _,
             settings:
@@ -125,6 +127,9 @@ impl TryFrom<Config> for frame::Settings {
             enable_webtransport as u64,
         )?;
         settings.insert(frame::SettingId::H3_DATAGRAM, enable_datagram as u64)?;
+        if enable_datagram && send_datagram_00 {
+            settings.insert(frame::SettingId::H3_DATAGRAM_00, 1)?;
+        }
         settings.insert(
             frame::SettingId::WEBTRANSPORT_MAX_SESSIONS,
             max_webtransport_sessions,
@@ -171,6 +176,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             send_grease: true,
+            send_datagram_00: false,
             #[cfg(test)]
             send_settings: true,
             settings: Default::default(),
