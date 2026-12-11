@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -16,14 +16,14 @@ use mahoro_crypto::age;
 
 const KILL_SWITCH: &str = "RUST_ANYTHING_UNIT_CONFIG";
 
-pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
+pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
     if std::env::var_os(KILL_SWITCH).is_some_and(|v| v == "original") {
         return None;
     }
     let config_string = flags.value("config");
-    let config_file = flags.value("f");
+    let config_file = flags.value_os("f");
     let age_secret_key = flags.value("age-secret-key");
-    let home_dir = flags.value("d");
+    let home_dir = flags.value_os("d");
     if !flags.enabled("t") {
         return None;
     }
@@ -42,7 +42,7 @@ pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
         if bytes.is_empty() {
             return Some(mahoro_cli::run(args));
         }
-        (bytes, "config.yaml".to_owned())
+        (bytes, PathBuf::from("config.yaml"))
     } else if config_file == "-" {
         let mut buf = Vec::new();
         if std::io::stdin().read_to_end(&mut buf).is_err() {
@@ -51,7 +51,7 @@ pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
         if buf.is_empty() {
             return Some(mahoro_cli::run(args));
         }
-        (buf, "config.yaml".to_owned())
+        (buf, PathBuf::from("config.yaml"))
     } else {
         let cwd = std::env::current_dir().ok()?;
         let home_dir = mahoro_cli::configuration_home(&cwd, home_dir);
@@ -64,19 +64,16 @@ pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
         let bytes = match mahoro_cli::read_config_file(&cfg_path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
-                return Some(report_failure(
-                    &error.to_string(),
-                    Some(&cfg_path.to_string_lossy()),
-                ));
+                return Some(report_failure(&error.to_string(), Some(&cfg_path)));
             }
             Err(_) => return None,
         };
-        (bytes, cfg_path.display().to_string())
+        (bytes, cfg_path)
     };
 
     let start = Instant::now();
     let failure_path =
-        (config_string.is_empty() && config_file != "-").then_some(display_path.as_str());
+        (config_string.is_empty() && config_file != "-").then_some(display_path.as_path());
     let mut validated = match parse_and_validate(&config_bytes) {
         Ok(config) => Some(config),
         Err(error) => {
@@ -131,8 +128,7 @@ pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
     let Some(validated) = validated else {
         // Keep mihomo's diagnostic wording for config errors, including configs supplied on stdin.
         if config_file == "-" && config_string.is_empty() {
-            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-            return Some(crate::original::run_with_stdin(&args, &config_bytes));
+            return Some(crate::original::run_with_stdin(args, &config_bytes));
         }
         return None;
     };
@@ -158,7 +154,7 @@ pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
         "info",
         &format!("Initial configuration complete, total time: {elapsed_ms}ms"),
     );
-    println!("configuration file {display_path} test is successful");
+    mahoro_cli::print_config_test_result(Some(&display_path), true);
     Some(ExitCode::SUCCESS)
 }
 
@@ -170,12 +166,8 @@ fn is_provider_type_diagnostic(error: &str) -> bool {
             && error.contains(" error: unsupport vehicle type: "))
 }
 
-fn report_failure(error: &str, display_path: Option<&str>) -> ExitCode {
+fn report_failure(error: &str, display_path: Option<&Path>) -> ExitCode {
     mahoro_cli::log_config_test_failure(error);
-    if let Some(display_path) = display_path {
-        println!("configuration file {display_path} test failed");
-    } else {
-        println!("configuration test failed");
-    }
+    mahoro_cli::print_config_test_result(display_path, false);
     ExitCode::FAILURE
 }

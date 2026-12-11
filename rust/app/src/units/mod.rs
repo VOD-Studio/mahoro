@@ -22,12 +22,12 @@ pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
 }
 
 fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
-    let args = matches
+    let args: Vec<_> = matches
         .get_many::<OsString>("args")
         .into_iter()
         .flatten()
-        .map(|arg| arg.to_str().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()?;
+        .cloned()
+        .collect();
     let flags = match mahoro_cli::Flags::parse(&args) {
         Ok(flags) => flags,
         Err(error) => return Some(ExitCode::from(error.report())),
@@ -39,13 +39,12 @@ fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
             {
                 return None;
             }
-            if !flags.enabled("t") && flags.value("f") == "-" && flags.value("config").is_empty() {
+            if !flags.enabled("t") && flags.value_os("f") == "-" && flags.value("config").is_empty()
+            {
                 let mut bytes = Vec::new();
                 io::stdin().read_to_end(&mut bytes).ok()?;
-                return mahoro_cli::try_run_daemon_from_stdin(&args, &bytes).or_else(|| {
-                    let original_args: Vec<_> = args.iter().map(OsString::from).collect();
-                    Some(crate::original::run_with_stdin(&original_args, &bytes))
-                });
+                return mahoro_cli::try_run_daemon_from_stdin(&args, &bytes)
+                    .or_else(|| Some(crate::original::run_with_stdin(&args, &bytes)));
             }
             mahoro_cli::try_run_daemon(&args)
         })

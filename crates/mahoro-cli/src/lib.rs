@@ -41,10 +41,10 @@ use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 pub use crate::flags::Flags;
 pub use mahoro_api::print_log as log_line;
 
-pub fn run(args: &[String]) -> ExitCode {
+pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
     mahoro_common::local_time::initialize();
     if let Some((command, rest)) = args.split_first()
-        && command == "convert-ruleset"
+        && command.as_ref() == "convert-ruleset"
     {
         return run_convert_ruleset(rest);
     }
@@ -103,21 +103,25 @@ pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn run_command(args: &[String]) -> Result<(), (u8, String)> {
-    if let Some((command, args)) = args.split_first() {
-        match command.as_str() {
-            "age" => return age::run_cli(args).map_err(|error| (2, error.to_string())),
-            "generate" => {
-                return match generator::run_cli(args) {
-                    Ok(generator::GenerateDispatch::Handled) => Ok(()),
-                    Ok(generator::GenerateDispatch::Deferred) => {
-                        Err((2, "generator is unavailable in this build".to_owned()))
-                    }
-                    Err(err) => Err((2, err.to_string())),
-                };
+fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
+    if let Some((command, args)) = args.split_first()
+        && let Some(command @ ("age" | "generate")) = command.as_ref().to_str()
+    {
+        let args: Vec<_> = args
+            .iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect();
+        return if command == "age" {
+            age::run_cli(&args).map_err(|error| (2, error.to_string()))
+        } else {
+            match generator::run_cli(&args) {
+                Ok(generator::GenerateDispatch::Handled) => Ok(()),
+                Ok(generator::GenerateDispatch::Deferred) => {
+                    Err((2, "generator is unavailable in this build".to_owned()))
+                }
+                Err(err) => Err((2, err.to_string())),
             }
-            _ => {}
-        }
+        };
     }
     let flags = match Flags::parse(args) {
         Ok(flags) => flags,
@@ -148,8 +152,8 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
     }
     let start = Instant::now();
     let display = match &settings.source {
-        ConfigSource::File(path) => path.display().to_string(),
-        ConfigSource::Bytes(_) => "config.yaml".to_owned(),
+        ConfigSource::File(path) => Some(path.as_path()),
+        ConfigSource::Bytes(_) => None,
     };
     match settings.load().and_then(|config| {
         validate_config_at(&config, &settings.home)?;
@@ -169,19 +173,34 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
                 "Initial configuration complete, total time: {}ms",
                 start.elapsed().as_millis()
             ));
-            println!("configuration file {display} test is successful");
+            print_config_test_result(Some(display.unwrap_or(Path::new("config.yaml"))), true);
             Ok(())
         }
         Err(error) => {
             log_config_test_failure(&error);
-            if matches!(settings.source, ConfigSource::Bytes(_)) {
-                println!("configuration test failed");
-            } else {
-                println!("configuration file {display} test failed");
-            }
+            print_config_test_result(display, false);
             Err((1, String::new()))
         }
     }
+}
+
+/// Prints a configuration test result, retaining the original path bytes on Unix.
+pub fn print_config_test_result(path: Option<&Path>, successful: bool) {
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(b"configuration");
+    if let Some(path) = path {
+        let _ = stdout.write_all(b" file ");
+        #[cfg(unix)]
+        let _ = stdout.write_all(path.as_os_str().as_encoded_bytes());
+        #[cfg(not(unix))]
+        let _ = stdout.write_all(path.to_string_lossy().as_bytes());
+    }
+    let status = if successful {
+        "is successful"
+    } else {
+        "failed"
+    };
+    let _ = writeln!(stdout, " test {status}");
 }
 
 /// Validates a parsed configuration and loads its geodata dependencies.
@@ -219,7 +238,7 @@ fn version_mode(flags: &Flags) -> Option<bool> {
 }
 
 /// Handles a supported version request without loading configuration.
-pub fn try_run_version(args: &[String]) -> Option<ExitCode> {
+pub fn try_run_version(args: &[impl AsRef<OsStr>]) -> Option<ExitCode> {
     let flags = Flags::parse(args).ok()?;
     print_version(version_mode(&flags)?);
     Some(ExitCode::SUCCESS)
@@ -255,9 +274,10 @@ fn print_version(compatible: bool) {
 }
 
 /// Resolves the configuration home used by both the daemon and `-t`.
-pub fn configuration_home(cwd: &Path, home_flag: &str) -> PathBuf {
-    if !home_flag.is_empty() {
-        return resolve_config_path(cwd, Path::new(home_flag));
+pub fn configuration_home(cwd: &Path, home_flag: impl AsRef<Path>) -> PathBuf {
+    let home_flag = home_flag.as_ref();
+    if !home_flag.as_os_str().is_empty() {
+        return resolve_config_path(cwd, home_flag);
     }
     let default_home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -319,7 +339,7 @@ struct Settings {
 impl Settings {
     fn new(flags: Flags, read_stdin: impl FnOnce() -> io::Result<Vec<u8>>) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let home = configuration_home(&cwd, flags.value("d"));
+        let home = configuration_home(&cwd, flags.value_os("d"));
         let (source, initialize_file) = if !flags.value("config").is_empty() {
             let bytes = decode_config_string(flags.value("config")).map_err(|offset| {
                 log_line(
@@ -332,15 +352,15 @@ impl Settings {
             })?;
             (ConfigSource::Bytes(bytes), false)
         } else {
-            match flags.value("f") {
-                "-" => {
+            match flags.value_os("f") {
+                path if path == "-" => {
                     let bytes = read_stdin().map_err(|error| {
                         log_line("fatal", &format!("Initial configuration error: {error}"));
                         String::new()
                     })?;
                     (ConfigSource::Bytes(bytes), false)
                 }
-                "" => (ConfigSource::File(home.join("config.yaml")), true),
+                path if path.is_empty() => (ConfigSource::File(home.join("config.yaml")), true),
                 path => (
                     ConfigSource::File(resolve_config_path(&cwd, Path::new(path))),
                     true,
@@ -405,16 +425,16 @@ fn decode_config_string(value: &str) -> Result<Vec<u8>, usize> {
 }
 
 /// Runs supported daemon invocations from the migration front door.
-pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
+pub fn try_run_daemon(args: &[impl AsRef<OsStr>]) -> Option<ExitCode> {
     try_run_daemon_with_input(args, None)
 }
 
 /// Uses the Front Door's copy of standard input, which is also available to its fallback.
-pub fn try_run_daemon_from_stdin(args: &[String], bytes: &[u8]) -> Option<ExitCode> {
+pub fn try_run_daemon_from_stdin(args: &[impl AsRef<OsStr>], bytes: &[u8]) -> Option<ExitCode> {
     try_run_daemon_with_input(args, Some(bytes))
 }
 
-fn try_run_daemon_with_input(args: &[String], stdin: Option<&[u8]>) -> Option<ExitCode> {
+fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -> Option<ExitCode> {
     mahoro_common::local_time::initialize();
     let flags = Flags::parse(args).ok()?;
     if ["t", "v", "compat-version"]
@@ -425,7 +445,7 @@ fn try_run_daemon_with_input(args: &[String], stdin: Option<&[u8]>) -> Option<Ex
     }
     if !flags.value("config").is_empty() {
         decode_config_string(flags.value("config")).ok()?;
-    } else if flags.value("f") == "-" && stdin.is_none() {
+    } else if flags.value_os("f") == "-" && stdin.is_none() {
         return None;
     }
     let settings = Settings::new(flags, || Ok(stdin.unwrap_or_default().to_vec())).ok()?;

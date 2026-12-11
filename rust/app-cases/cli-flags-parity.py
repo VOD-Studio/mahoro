@@ -96,6 +96,33 @@ def daemon_from_stdin(binary, home, env):
                     process.wait()
 
 
+def non_utf8_paths(binary, home, env):
+    directory = b"native-\xff"
+    relative = directory + b"/rules-\xfe.yaml"
+    default = directory + b"/config.yaml"
+    home_bytes = os.fsencode(home)
+    os.makedirs(os.path.join(home_bytes, directory), exist_ok=True)
+    for filename in (relative, default):
+        with open(os.path.join(home_bytes, filename), "wb") as config:
+            config.write(b"mode: direct\n")
+    for flags, extra_env, filename in (
+        ([b"-f", relative], {}, relative),
+        ([b"-f=" + relative], {}, relative),
+        ([], {"CLASH_CONFIG_FILE": relative}, relative),
+        ([b"-d", directory], {}, default),
+        ([b"-d=" + directory], {}, default),
+        ([], {"CLASH_HOME_DIR": directory}, default),
+    ):
+        result = subprocess.run(
+            [binary, "-t", *flags], cwd=home, env={**env, **extra_env},
+            capture_output=True, timeout=5,
+        )
+        assert result.returncode == 0 and result.stderr == b"", result
+        assert result.stdout.splitlines()[-1] == (
+            b"configuration file " + os.path.join(home_bytes, filename) + b" test is successful"
+        ), result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
@@ -123,6 +150,7 @@ def main():
         assert empty[0] == 0 and "configuration file config.yaml test is successful" in empty[1]
         if os.name == "posix":
             daemon_from_stdin(options.original.resolve(), home, env)
+            non_utf8_paths(options.original.resolve(), home, env)
         for binary in (options.build, options.front_door):
             if binary is None:
                 continue
@@ -132,7 +160,8 @@ def main():
             assert invocation(binary.resolve(), ["-t", "-f", "-"], home, env, data="") == empty
             if os.name == "posix":
                 daemon_from_stdin(binary.resolve(), home, env)
-            print(f"{binary}: root flag, empty stdin, and daemon source checks passed")
+                non_utf8_paths(binary.resolve(), home, env)
+            print(f"{binary}: root flags, stdin, and native path checks passed")
         if options.front_door:
             assert fallback.exists() and fallback.stat().st_size == 0
 

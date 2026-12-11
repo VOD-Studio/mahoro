@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::num::IntErrorKind;
 
 use mahoro_core::config::{RawConfig, quote_diagnostic};
@@ -105,27 +107,35 @@ impl FlagError {
 }
 
 pub struct Flags {
-    values: BTreeMap<&'static str, String>,
+    values: BTreeMap<&'static str, OsString>,
     switches: BTreeMap<&'static str, bool>,
 }
 
 impl Flags {
-    pub fn parse(args: &[String]) -> Result<Self, FlagError> {
+    pub fn parse(args: &[impl AsRef<OsStr>]) -> Result<Self, FlagError> {
         let mut values = defaults();
         let mut switches = BTreeMap::new();
-        let mut args = args.iter();
+        let mut args = args.iter().map(AsRef::as_ref);
         while let Some(arg) = args.next() {
-            if matches!(arg.as_str(), "-" | "--") || !arg.starts_with('-') {
+            let bytes = arg.as_encoded_bytes();
+            if bytes == b"-" || bytes == b"--" || !bytes.starts_with(b"-") {
                 break;
             }
-            let input = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+            let input = &bytes[if bytes.starts_with(b"--") { 2 } else { 1 }..];
             let (key, inline) = input
-                .split_once('=')
-                .map_or((input, None), |(name, value)| (name, Some(value)));
+                .iter()
+                .position(|byte| *byte == b'=')
+                .map_or((input, None), |index| {
+                    (&input[..index], Some(inline_value(&input[index + 1..])))
+                });
+            let key = String::from_utf8_lossy(key);
             if key.is_empty() || key.starts_with('-') {
-                return Err(FlagError::Invalid(format!("bad flag syntax: {arg}")));
+                return Err(FlagError::Invalid(format!(
+                    "bad flag syntax: {}",
+                    arg.to_string_lossy()
+                )));
             }
-            if matches!(key, "h" | "help") {
+            if matches!(key.as_ref(), "h" | "help") {
                 return Err(FlagError::Help);
             }
             if let Some(name) = BOOL_FLAGS
@@ -134,7 +144,8 @@ impl Flags {
                 .chain(["compat-version"])
                 .find(|name| *name == key)
             {
-                let enabled = match inline {
+                let value = inline.as_deref().map(OsStr::to_string_lossy);
+                let enabled = match value.as_deref() {
                     None | Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
                     Some("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
                     Some(value) => {
@@ -147,17 +158,20 @@ impl Flags {
                 switches.insert(name, enabled);
             } else if let Some(flag) = VALUE_FLAGS.iter().find(|flag| flag.name == key) {
                 let value = inline
-                    .or_else(|| args.next().map(String::as_str))
+                    .as_deref()
+                    .or_else(|| args.next())
                     .ok_or_else(|| FlagError::Invalid(format!("flag needs an argument: -{key}")))?;
                 let value = if key == ROUTING_MARK {
-                    parse_mark(value)
+                    let value = value.to_string_lossy();
+                    parse_mark(&value)
                         .map_err(|reason| {
                             FlagError::Invalid(format!(
                                 "invalid value {} for flag -{key}: {reason}",
-                                quote_diagnostic(value)
+                                quote_diagnostic(&value)
                             ))
                         })?
                         .to_string()
+                        .into()
                 } else {
                     value.to_owned()
                 };
@@ -172,7 +186,13 @@ impl Flags {
     }
 
     pub fn value(&self, key: &str) -> &str {
-        self.values.get(key).map_or("", String::as_str)
+        self.value_os(key).to_str().unwrap_or_default()
+    }
+
+    pub fn value_os(&self, key: &str) -> &OsStr {
+        self.values
+            .get(key)
+            .map_or(OsStr::new(""), OsString::as_os_str)
     }
 
     pub fn enabled(&self, key: &str) -> bool {
@@ -203,22 +223,38 @@ impl Flags {
     }
 }
 
-fn defaults() -> BTreeMap<&'static str, String> {
+#[cfg(unix)]
+fn inline_value(bytes: &[u8]) -> Cow<'_, OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+
+    Cow::Borrowed(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn inline_value(bytes: &[u8]) -> Cow<'_, OsStr> {
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(value) => Cow::Borrowed(OsStr::new(value)),
+        Cow::Owned(value) => Cow::Owned(value.into()),
+    }
+}
+
+fn defaults() -> BTreeMap<&'static str, OsString> {
     VALUE_FLAGS
         .iter()
         .map(|flag| {
-            let value = std::env::var(flag.env).unwrap_or_default();
+            let value = std::env::var_os(flag.env).unwrap_or_default();
             if flag.name != ROUTING_MARK {
                 return (flag.name, value);
             }
             let mark = value
+                .to_string_lossy()
                 .parse::<isize>()
                 .unwrap_or_else(|error| match error.kind() {
                     IntErrorKind::PosOverflow => isize::MAX,
                     IntErrorKind::NegOverflow => isize::MIN,
                     _ => 0,
                 });
-            (flag.name, mark.to_string())
+            (flag.name, mark.to_string().into())
         })
         .collect()
 }
@@ -258,11 +294,14 @@ fn usage() {
     for flag in VALUE_FLAGS {
         let default = &defaults[flag.name];
         let (kind, default) = if flag.name == ROUTING_MARK {
-            ("int", (default != "0").then(|| default.to_owned()))
+            (
+                "int",
+                (default != "0").then(|| default.to_string_lossy().into_owned()),
+            )
         } else {
             (
                 "string",
-                (!default.is_empty()).then(|| quote_diagnostic(default)),
+                (!default.is_empty()).then(|| quote_diagnostic(&default.to_string_lossy())),
             )
         };
         let default = default.map_or_else(String::new, |value| format!(" (default {value})"));
