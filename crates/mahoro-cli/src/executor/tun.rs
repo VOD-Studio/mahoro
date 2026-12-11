@@ -1,5 +1,8 @@
 //! The top-level TUN listener, recreated as `listener.ReCreateTun` does.
 
+#[cfg(target_os = "linux")]
+mod resolved_dns;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +14,12 @@ use mahoro_core::config::{
 };
 use mahoro_inbound::tun::{TunListener, TunOptions};
 #[cfg(target_os = "linux")]
-use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
+use mahoro_net::interfaces::{
+    auto_detect::InterfaceMonitor,
+    auto_route::{DEFAULT_RULE_INDEX, DEFAULT_TABLE, TunRoutes},
+};
+#[cfg(target_os = "linux")]
+use resolved_dns::ResolvedDns;
 use tokio::sync::watch;
 
 use super::Live;
@@ -24,9 +32,11 @@ const ICMP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct TunSlot {
     /// `LastTunConf`: the sorted configuration and interface address, disabled after a failed start.
     last: Option<(RawTun, String)>,
-    listener: Option<TunListener>,
+    #[cfg(target_os = "linux")]
+    routing: Option<TunRouting>,
     #[cfg(target_os = "linux")]
     interface_monitor: Option<InterfaceMonitor>,
+    listener: Option<TunListener>,
 }
 
 impl TunSlot {
@@ -72,11 +82,17 @@ impl TunSlot {
         inet4: &str,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<(TunListener, String), String> {
-        let (listener, address) = start(tun, inet4, live.clone())?;
+        let options = listener_options(tun, inet4)?;
+        let active = live.clone();
+        let listener = TunListener::start(
+            &options,
+            Arc::new(move || active.borrow().running.tunnel.clone()),
+        )?;
         #[cfg(target_os = "linux")]
-        if tun.auto_detect_interface {
+        if tun.auto_route || tun.auto_detect_interface {
+            let active = live.clone();
             let notify = move |name: Option<&str>| {
-                let live = live.borrow();
+                let live = active.borrow();
                 let (level, message) = if let Some(name) = name {
                     (
                         LogLevel::Warning,
@@ -91,16 +107,45 @@ impl TunSlot {
                 log(&live.running.raw, level, &message);
                 live.running.tunnel.resolver().reset_connections();
             };
-            match InterfaceMonitor::start(listener.name().to_owned(), notify).await {
-                Ok(monitor) => self.interface_monitor = Some(monitor),
+            let monitor = match InterfaceMonitor::start(
+                listener.name().to_owned(),
+                tun.auto_detect_interface,
+                notify,
+            )
+            .await
+            {
+                Ok(monitor) => monitor,
                 Err(error) => {
                     listener.close().await;
                     return Err(format!("start NetworkUpdateMonitor: {error}"));
                 }
+            };
+            if tun.auto_route {
+                match TunRouting::start(&listener, &options, &tun.dns_mode) {
+                    Ok(routing) => self.routing = Some(routing),
+                    Err(error) => {
+                        monitor.close().await;
+                        listener.close().await;
+                        return Err(format!("configure tun interface: {error}"));
+                    }
+                }
             }
-            return Ok((listener, address));
+            self.interface_monitor = Some(monitor);
         }
-        live.borrow().running.tunnel.resolver().reset_connections();
+        if !tun.auto_detect_interface {
+            live.borrow().running.tunnel.resolver().reset_connections();
+        }
+        let address = format!(
+            "{}({},{}), mtu: {}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
+            listener.name(),
+            go_list(&options.inet4_address),
+            go_list(&options.inet6_address),
+            options.mtu,
+            tun.auto_route,
+            tun.auto_redirect,
+            tun.stack_name(),
+            tun.dns_mode,
+        );
         Ok((listener, address))
     }
 
@@ -114,6 +159,10 @@ impl TunSlot {
     /// Stops the listener and removes its interface.
     pub(super) async fn close(&mut self) {
         #[cfg(target_os = "linux")]
+        if let Some(routing) = self.routing.take() {
+            routing.close();
+        }
+        #[cfg(target_os = "linux")]
         if let Some(monitor) = self.interface_monitor.take() {
             monitor.close().await;
         }
@@ -123,11 +172,47 @@ impl TunSlot {
     }
 }
 
-fn start(
-    tun: &RawTun,
-    inet4: &str,
-    live: watch::Receiver<Arc<Live>>,
-) -> Result<(TunListener, String), String> {
+#[cfg(target_os = "linux")]
+struct TunRouting {
+    dns: Option<ResolvedDns>,
+    routes: TunRoutes,
+}
+
+#[cfg(target_os = "linux")]
+impl TunRouting {
+    fn start(
+        listener: &TunListener,
+        options: &TunOptions,
+        dns_mode: &str,
+    ) -> std::io::Result<Self> {
+        let routes = TunRoutes::install(
+            listener.index(),
+            listener.name(),
+            &options.inet4_address,
+            &options.inet6_address,
+        )?;
+        let dns = ResolvedDns::apply(
+            listener.name(),
+            dns_mode,
+            &options.inet4_address,
+            &options.inet6_address,
+        )
+        .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?;
+        Ok(Self { dns, routes })
+    }
+
+    fn close(self) {
+        drop(self.dns);
+        if let Err(error) = self.routes.close() {
+            crate::log_line(
+                LogLevel::Warning.as_str(),
+                &format!("[TUN] clean up policy routing: {error}"),
+            );
+        }
+    }
+}
+
+fn listener_options(tun: &RawTun, inet4: &str) -> Result<TunOptions, String> {
     check_dns_mode(&tun.dns_mode)?;
     let dns_hijack = parse_dns_hijack(&tun.dns_hijack)?;
     let inet4_address: Vec<IpNet> = vec![inet4.parse().map_err(|error| format!("{error}"))?];
@@ -154,7 +239,7 @@ fn start(
         .ok()
         .filter(|seconds| *seconds != 0)
         .map_or(ICMP_TIMEOUT, Duration::from_secs);
-    let options = TunOptions {
+    Ok(TunOptions {
         device,
         mtu,
         gso: tun.gso,
@@ -164,22 +249,7 @@ fn start(
         disable_icmp_forwarding: tun.disable_icmp_forwarding,
         icmp_timeout,
         congestion: None,
-    };
-    let listener = TunListener::start(
-        &options,
-        Arc::new(move || live.borrow().running.tunnel.clone()),
-    )?;
-    let address = format!(
-        "{}({},{}), mtu: {mtu}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
-        listener.name(),
-        go_list(&options.inet4_address),
-        go_list(&options.inet6_address),
-        tun.auto_route,
-        tun.auto_redirect,
-        tun.stack_name(),
-        tun.dns_mode,
-    );
-    Ok((listener, address))
+    })
 }
 
 /// Formats prefixes as Go's `%s` formats a slice: in brackets, separated by spaces.
@@ -204,7 +274,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     let unsupported = [
-        ("auto-route", tun.auto_route),
         ("auto-redirect", tun.auto_redirect),
         ("file-descriptor", tun.file_descriptor != 0),
         (
@@ -224,10 +293,56 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
         ("include-mac-address", !tun.include_mac_address.is_empty()),
         ("exclude-mac-address", !tun.exclude_mac_address.is_empty()),
     ];
-    match unsupported.iter().find(|(_, set)| *set) {
-        Some((key, _)) => Err(format!("TUN {key} is unavailable")),
-        None => Ok(()),
+    if let Some((key, _)) = unsupported.iter().find(|(_, set)| *set) {
+        return Err(format!("TUN {key} is unavailable"));
     }
+    #[cfg(target_os = "linux")]
+    if tun.auto_route {
+        let custom_routes = [
+            (
+                "iproute2-table-index",
+                tun.iproute2_table_index != 0
+                    && tun.iproute2_table_index != i64::from(DEFAULT_TABLE),
+            ),
+            (
+                "iproute2-rule-index",
+                tun.iproute2_rule_index != 0
+                    && tun.iproute2_rule_index != i64::from(DEFAULT_RULE_INDEX),
+            ),
+            ("strict-route", tun.strict_route),
+            ("route-address", !tun.route_address.is_empty()),
+            ("route-address-set", !tun.route_address_set.is_empty()),
+            (
+                "route-exclude-address",
+                !tun.route_exclude_address.is_empty(),
+            ),
+            (
+                "route-exclude-address-set",
+                !tun.route_exclude_address_set.is_empty(),
+            ),
+            ("inet4-route-address", !tun.inet4_route_address.is_empty()),
+            ("inet6-route-address", !tun.inet6_route_address.is_empty()),
+            (
+                "inet4-route-exclude-address",
+                !tun.inet4_route_exclude_address.is_empty(),
+            ),
+            (
+                "inet6-route-exclude-address",
+                !tun.inet6_route_exclude_address.is_empty(),
+            ),
+            ("include-interface", !tun.include_interface.is_empty()),
+            ("exclude-interface", !tun.exclude_interface.is_empty()),
+            ("include-uid", !tun.include_uid.is_empty()),
+            ("exclude-uid", !tun.exclude_uid.is_empty()),
+            ("exclude-src-port", !tun.exclude_src_port.is_empty()),
+            ("exclude-dst-port", !tun.exclude_dst_port.is_empty()),
+            ("loopback-address", !tun.loopback_address.is_empty()),
+        ];
+        if let Some((key, _)) = custom_routes.iter().find(|(_, set)| *set) {
+            return Err(format!("TUN {key} is unavailable"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -235,15 +350,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tun_without_automatic_routes_is_served() {
+    fn default_route_policy_and_manual_tun_are_served() {
         let tun = RawTun {
             enable: true,
             ..RawTun::default()
         };
         if cfg!(target_os = "linux") {
+            assert_eq!(ensure_supported(&tun), Ok(()));
+            let strict = RawTun {
+                strict_route: true,
+                ..tun.clone()
+            };
             assert_eq!(
-                ensure_supported(&tun).unwrap_err(),
-                "TUN auto-route is unavailable"
+                ensure_supported(&strict).unwrap_err(),
+                "TUN strict-route is unavailable"
             );
             let plain = RawTun {
                 auto_route: false,

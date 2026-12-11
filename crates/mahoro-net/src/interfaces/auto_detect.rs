@@ -27,7 +27,7 @@ struct Finder {
     default: ArcSwapOption<Interface>,
 }
 
-/// Installs the interface finder for the lifetime of the active TUN listener.
+/// Watches the default interface and optionally installs the outbound TUN finder.
 pub struct InterfaceMonitor {
     finder: Arc<Finder>,
     task: Option<JoinHandle<()>>,
@@ -36,6 +36,7 @@ pub struct InterfaceMonitor {
 impl InterfaceMonitor {
     pub async fn start(
         tun_name: String,
+        bind_outbound: bool,
         on_change: impl Fn(Option<&str>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let groups = (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32;
@@ -44,9 +45,10 @@ impl InterfaceMonitor {
             tun_name,
             default: ArcSwapOption::const_empty(),
         });
-        if ACTIVE
-            .compare_and_swap(&None::<Arc<Finder>>, Some(finder.clone()))
-            .is_some()
+        if bind_outbound
+            && ACTIVE
+                .compare_and_swap(&None::<Arc<Finder>>, Some(finder.clone()))
+                .is_some()
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,

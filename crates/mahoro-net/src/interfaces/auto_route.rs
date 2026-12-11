@@ -1,0 +1,298 @@
+//! Default Linux TUN routing policy and ownership of the entries it installs.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ipnet::IpNet;
+use netlink_packet_core::{
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
+};
+use netlink_packet_route::route::{
+    RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
+};
+use netlink_packet_route::rule::{
+    RuleAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange,
+};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
+
+pub const DEFAULT_TABLE: u32 = 2022;
+pub const DEFAULT_RULE_INDEX: u32 = 9000;
+const MAIN_TABLE: u32 = 254;
+const BYPASS: u32 = DEFAULT_RULE_INDEX + 10;
+
+/// A route and rule transaction for one Linux TUN interface.
+pub struct TunRoutes {
+    socket: Socket,
+    sequence: u32,
+    removals: Vec<RouteNetlinkMessage>,
+}
+
+impl TunRoutes {
+    pub fn install(index: u32, name: &str, inet4: &[IpNet], inet6: &[IpNet]) -> io::Result<Self> {
+        let socket = Socket::new(NETLINK_ROUTE)?;
+        socket.connect(&SocketAddr::new(0, 0))?;
+        let mut policy = Self {
+            socket,
+            sequence: 0,
+            removals: Vec::new(),
+        };
+        for (position, &address) in inet4.first().into_iter().chain(inet6.first()).enumerate() {
+            let route = default_route(address, index);
+            policy
+                .insert(
+                    RouteNetlinkMessage::NewRoute(route.clone()),
+                    RouteNetlinkMessage::DelRoute(route),
+                )
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("add route {position}: {error}"))
+                })?;
+        }
+        let rules = rules(name, inet4, inet6);
+        let count = rules.len();
+        for (position, rule) in rules.into_iter().enumerate() {
+            policy
+                .insert(
+                    RouteNetlinkMessage::NewRule(rule.clone()),
+                    RouteNetlinkMessage::DelRule(rule),
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("add rule {position}/{count}: {error}"),
+                    )
+                })?;
+        }
+        Ok(policy)
+    }
+
+    /// Removes only entries acknowledged during installation, in reverse order.
+    pub fn close(mut self) -> io::Result<()> {
+        self.remove_entries()
+    }
+
+    fn insert(&mut self, add: RouteNetlinkMessage, remove: RouteNetlinkMessage) -> io::Result<()> {
+        self.request(add, NLM_F_CREATE | NLM_F_EXCL)?;
+        self.removals.push(remove);
+        Ok(())
+    }
+
+    fn remove_entries(&mut self) -> io::Result<()> {
+        let mut first = None;
+        while let Some(message) = self.removals.pop() {
+            if let Err(error) = self.request(message, 0)
+                && !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ESRCH | libc::ENOENT | libc::ENODEV)
+                )
+            {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    fn request(&mut self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let mut request = NetlinkMessage::from(message);
+        request.header.flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+        request.header.sequence_number = self.sequence;
+        request.finalize();
+        let mut wire = vec![0; request.buffer_len()];
+        request.serialize(&mut wire);
+        retry_interrupt(|| self.socket.send(&wire, 0))?;
+        loop {
+            let (wire, sender) = retry_interrupt(|| self.socket.recv_from_full())?;
+            if sender.port_number() != 0 {
+                continue;
+            }
+            let response = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&wire)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if response.header.sequence_number == self.sequence
+                && let NetlinkPayload::Error(status) = response.payload
+            {
+                return if status.code.is_none() {
+                    Ok(())
+                } else {
+                    Err(status.to_io())
+                };
+            }
+        }
+    }
+}
+
+impl Drop for TunRoutes {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove_entries() {
+            tracing::warn!(%error, "cleaning up TUN policy routing");
+        }
+    }
+}
+
+fn retry_interrupt<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// The gateway and DNS address used by sing-tun for the first prefix in each family.
+pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
+    let next = match net.addr() {
+        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits().checked_add(1)?)),
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits().checked_add(1)?)),
+    };
+    net.contains(&next).then_some(next)
+}
+
+fn default_route(address: IpNet, index: u32) -> RouteMessage {
+    let mut route = RouteMessage::default();
+    let (family, any) = if address.addr().is_ipv4() {
+        (AddressFamily::Inet, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    } else {
+        (AddressFamily::Inet6, IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+    };
+    route.header.address_family = family;
+    route.header.protocol = RouteProtocol::Boot;
+    route.header.scope = RouteScope::Universe;
+    route.header.kind = RouteType::Unicast;
+    route.attributes.extend([
+        RouteAttribute::Destination(RouteAddress::from(any)),
+        RouteAttribute::Table(DEFAULT_TABLE),
+        RouteAttribute::Oif(index),
+    ]);
+    if let Some(gateway) = next_address_on_link(address) {
+        route
+            .attributes
+            .push(RouteAttribute::Gateway(gateway.into()));
+    }
+    route
+}
+
+fn rules(name: &str, inet4: &[IpNet], inet6: &[IpNet]) -> Vec<RuleMessage> {
+    let start = DEFAULT_RULE_INDEX;
+    let mut rules = Vec::new();
+    if !inet4.is_empty() {
+        let family = AddressFamily::Inet;
+        for address in inet4 {
+            let mut rule = lookup(
+                family,
+                start,
+                DEFAULT_TABLE,
+                vec![RuleAttribute::Destination(address.network())],
+            );
+            rule.header.dst_len = address.prefix_len();
+            rules.push(rule);
+        }
+        rules.push(main_lookup(family, start + 1));
+        rules.push(goto_bypass(
+            family,
+            start + 1,
+            vec![RuleAttribute::Iifname(name.to_owned())],
+        ));
+        let mut outside = lookup(
+            family,
+            start + 2,
+            DEFAULT_TABLE,
+            vec![RuleAttribute::Iifname("lo".to_owned())],
+        );
+        outside.header.flags = RuleFlags::Invert;
+        rules.push(outside);
+        let any = IpNet::new(Ipv4Addr::UNSPECIFIED.into(), 32).expect("valid IPv4 host prefix");
+        for address in std::iter::once(&any).chain(inet4) {
+            let mut rule = lookup(
+                family,
+                start + 2,
+                DEFAULT_TABLE,
+                source_on_loopback(*address),
+            );
+            rule.header.src_len = address.prefix_len();
+            rules.push(rule);
+        }
+        rules.push(rule(family, BYPASS, RuleAction::Nop, Vec::new()));
+    }
+    if !inet6.is_empty() {
+        let family = AddressFamily::Inet6;
+        rules.push(main_lookup(family, start));
+        for address in inet6 {
+            let mut rule = lookup(family, start, DEFAULT_TABLE, source_on_loopback(*address));
+            rule.header.src_len = address.prefix_len();
+            rules.push(rule);
+        }
+        rules.push(goto_bypass(
+            family,
+            start + 1,
+            vec![RuleAttribute::Iifname(name.to_owned())],
+        ));
+        for source in [0, 1 << 127] {
+            let prefix = IpNet::new(Ipv6Addr::from_bits(source).into(), 1).expect("valid IPv6 /1");
+            let mut rule = goto_bypass(family, start + 1, source_on_loopback(prefix));
+            rule.header.src_len = prefix.prefix_len();
+            rules.push(rule);
+        }
+        rules.push(lookup(family, start + 2, DEFAULT_TABLE, Vec::new()));
+        rules.push(rule(family, BYPASS, RuleAction::Nop, Vec::new()));
+    }
+    rules
+}
+
+fn source_on_loopback(address: IpNet) -> Vec<RuleAttribute> {
+    vec![
+        RuleAttribute::Iifname("lo".to_owned()),
+        RuleAttribute::Source(address.network()),
+    ]
+}
+
+fn main_lookup(family: AddressFamily, priority: u32) -> RuleMessage {
+    let mut rule = lookup(
+        family,
+        priority,
+        MAIN_TABLE,
+        vec![
+            RuleAttribute::DestinationPortRange(RulePortRange { start: 53, end: 53 }),
+            RuleAttribute::SuppressPrefixLen(0),
+        ],
+    );
+    rule.header.flags = RuleFlags::Invert;
+    rule
+}
+
+fn lookup(
+    family: AddressFamily,
+    priority: u32,
+    table: u32,
+    mut attributes: Vec<RuleAttribute>,
+) -> RuleMessage {
+    let table_id = u8::try_from(table).unwrap_or_default();
+    if table_id == 0 {
+        attributes.push(RuleAttribute::Table(table));
+    }
+    let mut rule = rule(family, priority, RuleAction::ToTable, attributes);
+    rule.header.table = table_id;
+    rule
+}
+
+fn goto_bypass(
+    family: AddressFamily,
+    priority: u32,
+    mut attributes: Vec<RuleAttribute>,
+) -> RuleMessage {
+    attributes.push(RuleAttribute::Goto(BYPASS));
+    rule(family, priority, RuleAction::Goto, attributes)
+}
+
+fn rule(
+    family: AddressFamily,
+    priority: u32,
+    action: RuleAction,
+    mut attributes: Vec<RuleAttribute>,
+) -> RuleMessage {
+    attributes.push(RuleAttribute::Priority(priority));
+    let mut rule = RuleMessage::default();
+    rule.header.family = family;
+    rule.header.action = action;
+    rule.attributes = attributes;
+    rule
+}

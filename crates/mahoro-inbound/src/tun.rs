@@ -115,6 +115,12 @@ impl TunListener {
         &self.name
     }
 
+    /// The kernel index of the open interface.
+    #[cfg(target_os = "linux")]
+    pub fn index(&self) -> u32 {
+        self.device.index()
+    }
+
     /// Stops routing, ends the connections it accepted and removes the interface.
     pub async fn close(mut self) {
         drop(self.system_dns_blacklist);
