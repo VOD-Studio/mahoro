@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::pipe::{self, Writer};
 use super::util::{decode_settings, encode_settings, watch_deadline};
 use super::{PaddingScheme, read_authentication};
 use crate::socks5::SocksAddr;
@@ -194,7 +195,7 @@ enum Outgoing {
 }
 
 struct Peer {
-    input: mpsc::Sender<Bytes>,
+    input: Writer,
     error: Arc<Mutex<Option<String>>>,
     lease: Option<pool::Lease>,
 }
@@ -237,7 +238,7 @@ impl Session {
         let Entry::Vacant(slot) = peers.entry(id) else {
             return None;
         };
-        let (input, reader) = mpsc::channel(8);
+        let (reader, input) = pipe::pipe();
         let error = Arc::new(Mutex::new(None));
         slot.insert(Peer {
             input,
@@ -394,7 +395,7 @@ async fn receive(
                     .get(&id)
                     .map(|peer| peer.input.clone());
                 if let Some(input) = input {
-                    let _ = input.send(Bytes::from(data)).await;
+                    input.deliver(Bytes::from(data)).await;
                 }
             }
             (FIN, _) => {

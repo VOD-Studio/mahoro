@@ -1,6 +1,7 @@
 //! AnyTLS authentication, record padding and multiplexed sessions.
 
 mod padding;
+mod pipe;
 mod session;
 mod util;
 

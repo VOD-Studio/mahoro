@@ -176,6 +176,55 @@ async fn authenticates_before_opening_and_answers_heartbeats() {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn carrier_waits_for_complete_data_reads_and_releases_on_stream_close() {
+    timeout(WAIT, async {
+        let (mut peer, server) = duplex(256);
+        let (opened, mut accepted) = tokio::sync::mpsc::channel(1);
+        let padding = server_scheme();
+        let server = tokio::spawn(serve(
+            server,
+            padding.clone(),
+            check_user,
+            move |_, stream| {
+                let opened = opened.clone();
+                async move {
+                    assert!(opened.send(stream).await.is_ok());
+                }
+            },
+        ));
+        peer.write_all(&padding.authentication(PASSWORD).unwrap())
+            .await
+            .unwrap();
+        let settings = format!("v=1\npadding-md5={}", padding.digest());
+        write_frame(&mut peer, 4, 0, settings.as_bytes()).await;
+        write_frame(&mut peer, 1, 1, &[]).await;
+        let mut stream = accepted.recv().await.unwrap();
+
+        let deadline = Duration::from_millis(40);
+        assert!(timeout(deadline, stream.read_u8()).await.is_err());
+        write_frame(&mut peer, 2, 1, b"ab").await;
+        write_frame(&mut peer, 8, 42, &[]).await;
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        assert!(timeout(deadline, peer.read_u8()).await.is_err());
+        assert_eq!(stream.read_u8().await.unwrap(), b'b');
+        assert_eq!(read_frame(&mut peer).await, (9, 42, Vec::new()));
+
+        write_frame(&mut peer, 2, 1, b"cd").await;
+        write_frame(&mut peer, 8, 43, &[]).await;
+        assert_eq!(stream.read_u8().await.unwrap(), b'c');
+        stream.shutdown().await.unwrap();
+        let mut replies = [read_frame(&mut peer).await, read_frame(&mut peer).await];
+        replies.sort_unstable();
+        assert_eq!(replies, [(3, 1, Vec::new()), (9, 43, Vec::new())]);
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        peer.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn missing_ack_for_reused_stream_closes_session() {
     timeout(WAIT, async {

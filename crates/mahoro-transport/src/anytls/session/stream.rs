@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
@@ -16,14 +15,14 @@ use super::{
     ClientInner, DATA, FIN, HEADER_LEN, MAX_PAYLOAD, Outgoing, Peer, SYN_ACK, Session,
     WRITE_TIMEOUT, append_frame, broken_pipe, frame, pool::Lease,
 };
+use crate::anytls::pipe::Reader;
 
 /// One logical stream of an authenticated AnyTLS session.
 pub struct Stream {
     id: u32,
     session: Arc<Session>,
     client: Option<Arc<ClientInner>>,
-    input: mpsc::Receiver<Bytes>,
-    current: Bytes,
+    input: Option<Reader>,
     error: Arc<Mutex<Option<String>>>,
     output: PollSender<Outgoing>,
     flush: Option<oneshot::Receiver<()>>,
@@ -37,7 +36,7 @@ impl Stream {
     pub(super) fn new(
         id: u32,
         session: Arc<Session>,
-        input: mpsc::Receiver<Bytes>,
+        input: Reader,
         error: Arc<Mutex<Option<String>>>,
         client: Option<Arc<ClientInner>>,
     ) -> Self {
@@ -46,8 +45,7 @@ impl Stream {
             opened: client.is_none(),
             output: PollSender::new(session.outgoing.clone()),
             session,
-            input,
-            current: Bytes::new(),
+            input: Some(input),
             error,
             client,
             flush: None,
@@ -103,18 +101,15 @@ impl AsyncRead for Stream {
         if output.remaining() == 0 || !self.opened {
             return Poll::Ready(Ok(()));
         }
-        if self.current.is_empty() {
-            let Some(data) = ready!(self.input.poll_recv(cx)) else {
-                if let Some(error) = self.error.lock().unwrap().as_ref() {
-                    return Poll::Ready(Err(io::Error::other(error.clone())));
-                }
-                return Poll::Ready(Ok(()));
-            };
-            self.current = data;
+        if !self.session.closed.is_cancelled()
+            && let Some(input) = &mut self.input
+            && ready!(input.poll_read(cx, output)) != 0
+        {
+            return Poll::Ready(Ok(()));
         }
-        let count = output.remaining().min(self.current.len());
-        output.put_slice(&self.current[..count]);
-        self.current.advance(count);
+        if let Some(error) = self.error.lock().unwrap().as_ref() {
+            return Poll::Ready(Err(io::Error::other(error.clone())));
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -128,7 +123,7 @@ impl AsyncWrite for Stream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if !self.opened || self.input.is_closed() {
+        if !self.opened || self.input.as_ref().is_none_or(Reader::is_closed) {
             let error = self.error.lock().unwrap();
             return Poll::Ready(Err(error.as_ref().map_or_else(
                 || io::ErrorKind::BrokenPipe.into(),
@@ -169,7 +164,9 @@ impl AsyncWrite for Stream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.opened {
-            if !self.input.is_closed() {
+            // Release the carrier reader before waiting for space in the outgoing queue.
+            // A pending shutdown already took the input on its first poll.
+            if self.input.take().is_none_or(|input| !input.is_closed()) {
                 ready!(self.output.poll_reserve(cx)).map_err(broken_pipe)?;
                 if let Some(mut peer) = self.remove_peer() {
                     self.closing_lease = peer.lease.take();
@@ -198,6 +195,7 @@ impl AsyncWrite for Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        self.input = None;
         let Some(peer) = self.remove_peer() else {
             return;
         };

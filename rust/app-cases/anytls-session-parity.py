@@ -18,6 +18,8 @@ def main():
         overlay.write_text(json.dumps({"Replace": {
             str(original / "transport/anytls/session/mahoro_pool_test.go"):
                 str(cases / "fixtures/anytls-pool_test.go"),
+            str(original / "transport/anytls/session/mahoro_pipe_test.go"):
+                str(cases / "fixtures/anytls-pipe_test.go"),
             str(original / "transport/anytls/util/mahoro_util_test.go"):
                 str(cases / "fixtures/anytls-util_test.go"),
         }}))
@@ -26,7 +28,7 @@ def main():
         ))
         subprocess.run([
             "go", "test", "-mod=readonly", "-overlay", str(overlay), "-count=2",
-            "-run", "^TestMahoroAnyTLS(PoolOrdering|Util.*)$", "./transport/anytls/session",
+            "-run", "^TestMahoroAnyTLS(PoolOrdering|PipeDelivery|Util.*)$", "./transport/anytls/session",
             "./transport/anytls/util",
         ], cwd=original, env=env, check=True, timeout=60)
         subprocess.run([
@@ -39,7 +41,7 @@ def main():
         env = dict(os.environ, MAHORO_ANYTLS_SESSION_PROBE=str(peer))
         subprocess.run([
             "cargo", "test", "-p", "mahoro-transport", "--test", "anytls_session",
-            "pinned_mihomo_interop", "--", "--ignored", "--nocapture",
+            "--", "--include-ignored", "--nocapture",
         ], cwd=root, env=env, check=True)
 
 
