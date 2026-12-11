@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
+use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, FindProcessMode, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
@@ -1426,6 +1427,26 @@ impl DnsRoute {
 }
 
 impl UpstreamRouter for DnsRoute {
+    fn exchange_easytier<'a>(&'a self, name: &'a str, request: &'a Message) -> DnsIo<'a, Message> {
+        Box::pin(async move {
+            let tunnel = self.tunnel()?;
+            let proxy = tunnel
+                .proxy_providers()
+                .values()
+                .rev()
+                .find_map(|provider| provider.find_proxy(name, ProxyType::EasyTier))
+                .or_else(|| {
+                    tunnel
+                        .get_proxy(name)
+                        .filter(|proxy| proxy.proxy_type() == ProxyType::EasyTier)
+                })
+                .ok_or_else(|| {
+                    io::Error::other(format!("proxy {name:?} does not provide EasyTier DNS"))
+                })?;
+            proxy.exchange_dns(request, &tunnel.dial_context()).await
+        })
+    }
+
     fn connect<'a>(
         &'a self,
         route: &'a str,

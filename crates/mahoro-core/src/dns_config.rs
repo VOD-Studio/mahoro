@@ -383,7 +383,9 @@ pub(crate) fn primary_nameservers(
     let bootstrap = parse_nameservers(dns.default_nameserver.iter().map(String::as_str), false)?;
     if bootstrap.iter().any(|server| match server.protocol {
         NameServerProtocol::System => false,
-        NameServerProtocol::Rcode(_) | NameServerProtocol::Dhcp => true,
+        NameServerProtocol::Rcode(_) | NameServerProtocol::Dhcp | NameServerProtocol::EasyTier => {
+            true
+        }
         _ => server.socket_addr().is_none(),
     }) {
         return Err("default nameserver should be pure IP".into());

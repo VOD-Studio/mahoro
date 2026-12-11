@@ -15,6 +15,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -844,6 +845,15 @@ pub trait ProxyAdapter: Send + Sync {
 
     fn rematch_target(&self) -> Option<&RematchTarget> {
         None
+    }
+
+    /// Queries the outbound's own DNS service, if it has one.
+    fn exchange_dns<'a>(
+        &'a self,
+        _request: &'a Message,
+        _ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<Message>> {
+        Box::pin(async { Err(io::Error::from(io::ErrorKind::Unsupported)) })
     }
 
     /// Dials an outbound TCP stream to `metadata`'s destination.

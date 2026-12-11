@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use hickory_proto::op::Message;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::tcp_brutal;
@@ -180,6 +181,14 @@ impl ProxyAdapter for SingMuxAdapter {
 
     fn rematch_target(&self) -> Option<&RematchTarget> {
         self.adapter.rematch_target()
+    }
+
+    fn exchange_dns<'a>(
+        &'a self,
+        request: &'a Message,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<Message>> {
+        self.adapter.exchange_dns(request, ctx)
     }
 
     fn dial_tcp<'a>(

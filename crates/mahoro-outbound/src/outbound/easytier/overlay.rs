@@ -62,6 +62,28 @@ pub(super) fn lookup_overlay_host(host: &str, zone: &str, nodes: &[Node]) -> Opt
     })
 }
 
+/// Finds the fully qualified MagicDNS name of an overlay IPv4 address.
+pub(super) fn lookup_overlay_ptr(ip: Ipv4Addr, zone: &str, nodes: &[Node]) -> Option<String> {
+    nodes
+        .iter()
+        .filter(|node| node.ipv4 == Some(ip))
+        .find_map(|node| {
+            overlay_names(&node.hostname, zone)
+                .pop()
+                .map(|name| name + ".")
+        })
+}
+
+pub(super) fn parse_ipv4_ptr(name: &str) -> Option<Ipv4Addr> {
+    let name = normalize_dns_name(name);
+    let mut labels = name.strip_suffix(".in-addr.arpa")?.rsplit('.');
+    let mut octets = [0; 4];
+    for octet in &mut octets {
+        *octet = u8::try_from(labels.next()?.parse::<i32>().ok()?).ok()?;
+    }
+    labels.next().is_none().then(|| Ipv4Addr::from(octets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
-proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:hickory-proto", "dep:socket2", "dep:tracing", "dep:url"]
+proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:socket2", "dep:tracing", "dep:url"]
 proto-openvpn = []
 proto-tailscale = []
 proto-zerotier = []
@@ -37,7 +37,7 @@ fancy-regex = "0.21"
 futures-util = "0.3"
 gotatun = { version = "=0.7.0", default-features = false, features = ["device", "ring"], optional = true }
 hex = { version = "0.4", optional = true }
-hickory-proto = { workspace = true, optional = true }
+hickory-proto.workspace = true
 http = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }

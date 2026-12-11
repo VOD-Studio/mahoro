@@ -67,12 +67,16 @@ static SYSTEM_RESPONSE_CACHE: OnceLock<Arc<WireCache>> = OnceLock::new();
 pub enum DnsError {
     /// Upstream nameserver URL is invalid.
     InvalidNameServer(String),
+    /// An EasyTier nameserver has no proxy name in its URL.
+    MissingEasyTierProxyName,
     /// Domain name could not be encoded as a DNS name.
     InvalidDomain(String),
     /// No upstream nameservers are configured.
     NoNameServers,
     /// All upstream queries failed or timed out.
     ResolveFailed(String),
+    /// A proxy-side DNS client returned an error.
+    ProxyDnsFailed(String),
     /// The requested IPv4 or IPv6 family does not match the literal address.
     IpVersionMismatch,
     /// IPv6 resolution is disabled.
@@ -93,9 +97,11 @@ impl fmt::Display for DnsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidNameServer(s) => write!(f, "invalid nameserver: {s}"),
+            Self::MissingEasyTierProxyName => f.write_str("missing EasyTier proxy name"),
             Self::InvalidDomain(s) => write!(f, "invalid domain name: {s}"),
             Self::NoNameServers => f.write_str("no upstream nameservers configured"),
             Self::ResolveFailed(s) | Self::NoAddresses(s) => write!(f, "dns resolve failed: {s}"),
+            Self::ProxyDnsFailed(s) => write!(f, "all DNS requests failed, first error: {s}"),
             Self::IpVersionMismatch => f.write_str("dns resolve failed: IP version mismatch"),
             Self::Ipv6Disabled => f.write_str("dns resolve failed: IPv6 disabled"),
             Self::Io(err) => write!(f, "dns I/O error: {err}"),
@@ -134,6 +140,7 @@ pub enum NameServerProtocol {
     Http3,
     System,
     Dhcp,
+    EasyTier,
     Rcode(ResponseCode),
 }
 
@@ -211,6 +218,31 @@ impl NameServer {
             return Ok(Self {
                 protocol: NameServerProtocol::Rcode(code),
                 host: name.to_owned(),
+                port: 0,
+                path: None,
+                tag,
+                disabled_types,
+                ecs,
+                quic_security: QuicSecurity::default(),
+                http_authorization: None,
+                disable_tls_reuse: false,
+            });
+        }
+        if let Some((scheme, rest)) = base.split_once("://")
+            && (scheme.eq_ignore_ascii_case("easytier") || scheme.eq_ignore_ascii_case("et"))
+        {
+            let authority = rest.split(['/', '?']).next().unwrap_or_default();
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            if host.is_empty() {
+                return Err(DnsError::MissingEasyTierProxyName);
+            }
+            let host = easytier_proxy_name(host)
+                .ok_or_else(|| DnsError::InvalidNameServer(raw.to_owned()))?;
+            return Ok(Self {
+                protocol: NameServerProtocol::EasyTier,
+                host,
                 port: 0,
                 path: None,
                 tag,
@@ -319,6 +351,39 @@ impl NameServer {
         let ip: IpAddr = self.host.parse().ok()?;
         Some(SocketAddr::new(ip, self.port))
     }
+}
+
+fn easytier_proxy_name(authority: &str) -> Option<String> {
+    // The entire URL host (including any port) is a case-sensitive proxy name.
+    let port = if authority.starts_with('[') {
+        &authority[authority.rfind(']')? + 1..]
+    } else {
+        authority.rfind(':').map_or("", |index| &authority[index..])
+    };
+    if !port.is_empty()
+        && !port
+            .strip_prefix(':')?
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if authority
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || authority.split('%').skip(1).any(|part| {
+            part.get(..2)
+                .filter(|escape| escape.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|escape| u8::from_str_radix(escape, 16).ok())
+                .is_none_or(|byte| byte < 0x80 && byte != b'%')
+        })
+    {
+        return None;
+    }
+    percent_decode_str(authority)
+        .decode_utf8()
+        .ok()
+        .map(|value| value.into_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1632,7 +1697,7 @@ async fn exchange_upstream(
 ) -> Result<Message, DnsError> {
     if matches!(
         server.protocol,
-        NameServerProtocol::System | NameServerProtocol::Dhcp
+        NameServerProtocol::System | NameServerProtocol::Dhcp | NameServerProtocol::EasyTier
     ) {
         return exchange_upstream_at(server, query, options, &[]).await;
     }
@@ -1690,6 +1755,19 @@ async fn exchange_upstream_at(
             return tokio::time::timeout(timeout, discover_and_query)
                 .await
                 .map_err(|_| DnsError::ResolveFailed("DHCP DNS query timed out".into()))?;
+        }
+        NameServerProtocol::EasyTier => {
+            let unavailable = || format!("proxy {:?} does not provide EasyTier DNS", server.host);
+            let router = options
+                .router
+                .as_ref()
+                .ok_or_else(|| DnsError::ProxyDnsFailed(unavailable()))?;
+            let request =
+                Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
+            return tokio::time::timeout(timeout, router.exchange_easytier(&server.host, &request))
+                .await
+                .map_err(|_| DnsError::ProxyDnsFailed("context deadline exceeded".into()))?
+                .map_err(|error| DnsError::ProxyDnsFailed(error.to_string()));
         }
         _ => {}
     }

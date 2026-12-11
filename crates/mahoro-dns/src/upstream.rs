@@ -55,6 +55,14 @@ pub use mahoro_net::datagram_queue::ConnectedDatagram as DnsDatagram;
 
 /// Routes a DNS query through the configured outbound rules, proxy, or interface.
 pub trait UpstreamRouter: Debug + Send + Sync {
+    fn exchange_easytier<'a>(&'a self, name: &'a str, _request: &'a Message) -> DnsIo<'a, Message> {
+        Box::pin(async move {
+            Err(io::Error::other(format!(
+                "proxy {name:?} does not provide EasyTier DNS"
+            )))
+        })
+    }
+
     fn connect<'a>(
         &'a self,
         route: &'a str,

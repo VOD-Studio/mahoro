@@ -20,6 +20,9 @@ use easytier_core::connectivity::composite::ConnectorHostAdapter;
 use easytier_core::gateway::{DataPlaneTcpStream, DataPlaneUdpSocket};
 use easytier_core::instance::{CoreHostAdapters, CoreInstance, CoreInstanceState};
 use easytier_core::process_runtime::CoreProcessRuntime;
+use hickory_proto::op::{Message, OpCode, ResponseCode};
+use hickory_proto::rr::rdata::{A, PTR};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::StructureDecoder;
@@ -40,6 +43,7 @@ use self::overlay::Node;
 
 const DEFAULT_STATE_DIR: &str = "easytier";
 const INSTANCE_ID_FILE: &str = "instance_id";
+const DNS_TTL: u32 = 60;
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -368,6 +372,50 @@ impl ProxyAdapter for EasyTier {
 
     fn is_l3_protocol(&self, _: &Metadata) -> bool {
         true
+    }
+
+    fn exchange_dns<'a>(
+        &'a self,
+        request: &'a Message,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<Message>> {
+        Box::pin(async move {
+            let question = request
+                .queries
+                .first()
+                .ok_or_else(|| io::Error::other("should have one question at least"))?;
+            let overlay = self.ensure_started(context).await?;
+            let nodes = overlay.nodes().await;
+            let zone = &overlay.settings.zone;
+            let name = question.name().to_utf8();
+            let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+            response.metadata.authoritative = true;
+            response.metadata.recursion_available = true;
+            if request.metadata.op_code == OpCode::Query {
+                response.metadata.recursion_desired = request.metadata.recursion_desired;
+                response.metadata.checking_disabled = request.metadata.checking_disabled;
+            }
+            response.add_query(question.clone());
+
+            let answer = match question.query_type() {
+                RecordType::A => {
+                    overlay::lookup_overlay_host(&name, zone, &nodes).map(|ip| RData::A(A(ip)))
+                }
+                RecordType::PTR => overlay::parse_ipv4_ptr(&name)
+                    .and_then(|ip| overlay::lookup_overlay_ptr(ip, zone, &nodes))
+                    .map(Name::from_ascii)
+                    .transpose()
+                    .map_err(io::Error::other)?
+                    .map(|name| RData::PTR(PTR(name))),
+                _ => return Ok(response),
+            };
+            if let Some(answer) = answer {
+                response.add_answer(Record::from_rdata(question.name().clone(), DNS_TTL, answer));
+            } else {
+                response.metadata.response_code = ResponseCode::NXDomain;
+            }
+            Ok(response)
+        })
     }
 
     fn dial_tcp<'a>(

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::safe_path::SafePath;
@@ -3670,6 +3671,18 @@ impl ProxyAdapter for ConfiguredProxy {
 
     fn dialer_proxy(&self) -> Option<&str> {
         self.upstream.as_deref()
+    }
+
+    fn exchange_dns<'a>(
+        &'a self,
+        request: &'a Message,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<Message>> {
+        Box::pin(async move {
+            self.adapter
+                .exchange_dns(request, &self.dial_context(ctx))
+                .await
+        })
     }
 
     fn dial_tcp<'a>(

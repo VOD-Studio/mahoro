@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Local};
 use fancy_regex::Regex;
+use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -269,6 +270,17 @@ impl ProxyProvider {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn find_proxy(&self, name: &str, kind: ProxyType) -> Option<Arc<dyn ProxyAdapter>> {
+        if matches!(self.source, Source::Compatible) {
+            return None;
+        }
+        self.snapshot()
+            .proxies
+            .iter()
+            .find(|proxy| proxy.name() == name && proxy.proxy_type() == kind)
+            .cloned()
     }
 
     pub fn expected_status(&self) -> String {
@@ -839,6 +851,13 @@ impl ProxyAdapter for ProviderProxy {
     }
     fn rematch_target(&self) -> Option<&RematchTarget> {
         self.adapter.rematch_target()
+    }
+    fn exchange_dns<'a>(
+        &'a self,
+        request: &'a Message,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, std::io::Result<Message>> {
+        self.adapter.exchange_dns(request, context)
     }
     fn dial_tcp<'a>(
         &'a self,
