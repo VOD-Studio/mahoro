@@ -5,7 +5,7 @@ mod dns;
 mod socket;
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -19,8 +19,9 @@ use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnet::IpNet;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::{IpFamily, NameServer};
+use mahoro_dns::resolver::{DnsError, IpFamily, NameServer};
 use mahoro_net::dialer::DialOptions;
+use mahoro_net::interfaces::scoped_socket_address;
 use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpCongestion, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, OnceCell, mpsc};
@@ -161,17 +162,31 @@ impl WireGuard {
     async fn resolve_endpoints(&self, context: &DialContext) -> io::Result<Vec<socket::Endpoint>> {
         let mut endpoints = Vec::with_capacity(self.peers.len());
         for config in &self.peers {
-            let metadata = Metadata {
-                host: config.host.clone(),
-                dst_port: config.port,
-                ..Default::default()
+            let address = if self.awg.is_none()
+                && let Some(address) = literal_endpoint(&config.host, config.port)
+            {
+                let family = if address.is_ipv4() {
+                    IpFamily::V4
+                } else {
+                    IpFamily::V6
+                };
+                if self.preference.only().is_some_and(|only| only != family) {
+                    return Err(io::Error::other(DnsError::IpVersionMismatch));
+                }
+                address
+            } else {
+                let metadata = Metadata {
+                    host: config.host.clone(),
+                    dst_port: config.port,
+                    ..Default::default()
+                };
+                resolve_direct_udp_target(
+                    context.resolver.proxy_server(),
+                    &metadata,
+                    self.preference,
+                )
+                .await?
             };
-            let address = resolve_direct_udp_target(
-                context.resolver.proxy_server(),
-                &metadata,
-                self.preference,
-            )
-            .await?;
             endpoints.push((address, config.reserved));
         }
         Ok(endpoints)
@@ -370,6 +385,26 @@ impl PeerConfig {
             reserved: reserved(config)?.unwrap_or(default_reserved),
         })
     }
+}
+
+fn literal_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip.to_canonical(), port))
+        .or_else(|| {
+            let mut endpoint = scoped_socket_address(host, port)?;
+            // A loopback reply is reported without a scope ID.
+            if let SocketAddr::V6(address) = &mut endpoint
+                && address.ip().is_loopback()
+            {
+                address.set_scope_id(0);
+            }
+            Some(endpoint)
+        })
 }
 
 fn string(config: &StructureDecoder<'_>, name: &str) -> Result<String, String> {

@@ -667,6 +667,66 @@ class GlobalDns(socketserver.BaseRequestHandler):
         udp.sendto(denied, self.client_address)
 
 
+def verify_literal_endpoints(binary, fixture, fallback_log):
+    with ExitStack() as stack:
+        dns = socketserver.UDPServer((LOOPBACK, 0), GlobalDns)
+        dns.questions = []
+        nameserver = f"{LOOPBACK}:{stack.enter_context(serving(dns))}"
+
+        def exercise(host, preference=None, *, outer_ipv6=False, multiple=False, reachable=True):
+            with ExitStack() as case:
+                first = case.enter_context(peer(fixture, "10.173.0.1", "fd73::1", outer_ipv6=outer_ipv6))
+                other = None
+                if multiple:
+                    other = case.enter_context(peer(fixture, "10.173.0.3", "fd73::3", first["client-public"]))
+                mixed, ctl = free_ports(2)
+                body = json.loads(config(mixed, first, second=other))
+                body["dns"] = {"enable": True, "ipv6": False, "nameserver": [nameserver],
+                               "proxy-server-nameserver": [nameserver]}
+                wg = body["proxies"][0]
+                endpoint = wg["peers"][0] if other else wg
+                endpoint["server"] = host
+                if preference is not None:
+                    wg["ip-version"] = preference
+                services = [first["echo"][0], other["echo"][1]] if other else first["echo"]
+
+                case.enter_context(daemon(str(binary), json.dumps(body), ctl, mixed,
+                                          env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+                if reachable:
+                    # The controller can be ready while Mihomo still starts its ingress.
+                    for attempt in range(3):
+                        try:
+                            check_tcp(mixed, services[0])
+                            break
+                        except (OSError, AssertionError):
+                            if attempt == 2:
+                                raise
+                    for service in services[1:]:
+                        check_tcp(mixed, service)
+                    check_udp(mixed, services)
+                else:
+                    try:
+                        check_tcp(mixed, services[0])
+                    except (OSError, AssertionError):
+                        pass
+                    else:
+                        raise AssertionError((binary, host, preference, "unexpected connection"))
+            assert not dns.questions, (binary, host, dns.questions)
+            assert not fallback_log.exists() or not fallback_log.read_bytes(), fallback_log
+            result = "IPv4/IPv6 TCP and UDP passed" if reachable else "mismatched family rejected"
+            print(f"{binary.name}: literal endpoint {host}, {preference or 'auto'}, {result}", flush=True)
+
+        exercise(LOOPBACK, "ipv4")
+        exercise("::1", "ipv6", outer_ipv6=True)
+        exercise("[::1]", outer_ipv6=True)
+        interfaces = {name for _, name in socket.if_nameindex()}
+        zone = next((name for name in ("lo", "lo0") if name in interfaces), None)
+        if zone is not None:
+            exercise(f"[::1%{zone}]", "ipv6", outer_ipv6=True)
+        exercise("[::1]", outer_ipv6=True, multiple=True)
+        exercise(LOOPBACK, "ipv6", reachable=False)
+
+
 def verify_remote_dns(binary, fixture, fallback_log, protocol):
     with ExitStack() as stack:
         peer_log = fixture.with_name("peer-dns.log")
@@ -736,6 +796,8 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--only-literal-endpoints", action="store_true",
+                           help="only run numeric peer endpoint cases")
     selection.add_argument("--only-dns", action="store_true", help="only run in-tunnel DNS cases")
     selection.add_argument("--only-congestion", action="store_true", help="only run congestion control cases")
     selection.add_argument("--only-roaming", action="store_true", help="only run the endpoint roaming case")
@@ -749,10 +811,14 @@ def main():
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
-        if not (args.only_dns or args.only_roaming or args.only_awg or args.only_awg_templates
+        if not (args.only_literal_endpoints or args.only_dns or args.only_roaming or args.only_awg
+                or args.only_awg_templates
                 or args.only_awg_timers):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+            if args.only_literal_endpoints:
+                verify_literal_endpoints(binary, fixture, fallback_log)
+                continue
             if args.only_roaming:
                 verify_reserved_roaming(binary, fixture, fallback_log)
                 continue
@@ -778,6 +844,7 @@ def main():
                     with relay((LOOPBACK, first["port"])) as (udp, upstream):
                         verify(binary, first, fallback_log, upstream=upstream)
                         assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
+                verify_literal_endpoints(binary, fixture, fallback_log)
                 for use_relay in (False, True):
                     verify_refresh(binary, fixture, fallback_log, use_relay)
                 verify_reserved_roaming(binary, fixture, fallback_log)
