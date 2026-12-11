@@ -62,6 +62,25 @@ const METHODS: [&[u8]; 7] = [
 ];
 const LINE_CAPACITY: usize = 4096;
 
+pub(crate) fn random_cover_headers() -> [(&'static str, &'static str); 4] {
+    let mut rng = rand::rng();
+    [
+        (
+            "User-Agent",
+            USER_AGENTS[rng.random_range(0..USER_AGENTS.len())],
+        ),
+        ("Accept", ACCEPTS[rng.random_range(0..ACCEPTS.len())]),
+        (
+            "Accept-Language",
+            LANGUAGES[rng.random_range(0..LANGUAGES.len())],
+        ),
+        (
+            "Accept-Encoding",
+            ENCODINGS[rng.random_range(0..ENCODINGS.len())],
+        ),
+    ]
+}
+
 enum Template {
     WebSocket([u8; 16]),
     Upload {
@@ -96,12 +115,14 @@ impl Header {
                 referer: rng.random_range(0..3) == 0,
             }
         };
+        let path = PATHS[rng.random_range(0..PATHS.len())];
+        let [(_, user_agent), (_, accept), (_, language), (_, encoding)] = random_cover_headers();
         Self {
-            path: PATHS[rng.random_range(0..PATHS.len())],
-            user_agent: USER_AGENTS[rng.random_range(0..USER_AGENTS.len())],
-            accept: ACCEPTS[rng.random_range(0..ACCEPTS.len())],
-            language: LANGUAGES[rng.random_range(0..LANGUAGES.len())],
-            encoding: ENCODINGS[rng.random_range(0..ENCODINGS.len())],
+            path,
+            user_agent,
+            accept,
+            language,
+            encoding,
             template,
         }
     }

@@ -307,12 +307,20 @@ pub struct WsStream<IO> {
     is_client: bool,
     read_raw: Vec<u8>,
     frame: FramePayload,
+    fragmented: Option<bool>,
     flush_control: bool,
     eof: bool,
-    close_on_shutdown: bool,
+    shutdown: ShutdownMode,
     close_sent: bool,
     write_buf: Vec<u8>,
     write_pos: usize,
+}
+
+#[derive(PartialEq, Eq)]
+enum ShutdownMode {
+    Socket,
+    CloseFrame,
+    Flush,
 }
 
 #[derive(Default)]
@@ -323,6 +331,7 @@ struct FramePayload {
 }
 
 struct FrameHeader {
+    flags: u8,
     opcode: u8,
     length: usize,
     mask: Option<[u8; 4]>,
@@ -367,6 +376,7 @@ impl FrameHeader {
             None
         };
         Ok(Some(Self {
+            flags: first & 0xf0,
             opcode: first & 0x0f,
             length,
             mask,
@@ -383,9 +393,10 @@ impl<IO> WsStream<IO> {
             is_client,
             read_raw: Vec::with_capacity(4096),
             frame: FramePayload::default(),
+            fragmented: None,
             flush_control: false,
             eof: false,
-            close_on_shutdown: false,
+            shutdown: ShutdownMode::Socket,
             close_sent: false,
             write_buf: Vec::new(),
             write_pos: 0,
@@ -394,8 +405,42 @@ impl<IO> WsStream<IO> {
 
     /// Sends an RFC 6455 normal close before shutting down the underlying stream.
     pub fn with_close_on_shutdown(mut self) -> Self {
-        self.close_on_shutdown = true;
+        self.shutdown = ShutdownMode::CloseFrame;
         self
+    }
+
+    /// Flushes buffered frames on write shutdown and keeps the WebSocket open for reading.
+    pub fn with_flush_only_shutdown(mut self) -> Self {
+        self.shutdown = ShutdownMode::Flush;
+        self
+    }
+
+    /// Enforces RFC 6455 header rules without negotiated extensions.
+    pub fn with_strict_frame_headers(mut self) -> Self {
+        self.fragmented = Some(false);
+        self
+    }
+
+    fn validate_frame_header(&mut self, header: &FrameHeader) -> io::Result<()> {
+        let Some(fragmented) = &mut self.fragmented else {
+            return Ok(());
+        };
+        let final_frame = header.flags & 0x80 != 0;
+        let control = header.opcode & 0x08 != 0;
+        if header.flags & 0x70 != 0
+            || header.mask.is_some() == self.is_client
+            || (control && !final_frame)
+            || (!control && (*fragmented != (header.opcode == OP_CONT)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid WS frame header",
+            ));
+        }
+        if !control {
+            *fragmented = !final_frame;
+        }
+        Ok(())
     }
 
     fn read_buffered(&mut self, output: &mut ReadBuf<'_>) -> io::Result<()> {
@@ -421,6 +466,7 @@ impl<IO> WsStream<IO> {
             let Some(header) = FrameHeader::parse(&self.read_raw)? else {
                 return Ok(());
             };
+            self.validate_frame_header(&header)?;
             if matches!(header.opcode, OP_CONT | OP_TEXT | OP_BINARY) {
                 self.read_raw.drain(..header.size);
                 self.frame = FramePayload {
@@ -546,7 +592,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.close_on_shutdown && this.close_sent && !buf.is_empty() {
+        if this.shutdown == ShutdownMode::CloseFrame && this.close_sent && !buf.is_empty() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if this.write_pos < this.write_buf.len() {
@@ -627,7 +673,10 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.close_on_shutdown && !this.close_sent {
+        if this.shutdown == ShutdownMode::Flush {
+            return Pin::new(this).poll_flush(cx);
+        }
+        if this.shutdown == ShutdownMode::CloseFrame && !this.close_sent {
             ready!(Pin::new(&mut *this).poll_flush(cx))?;
             encode_ws_frame(
                 OP_CLOSE,
@@ -736,8 +785,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        WsOptions, accept_httpupgrade, accept_ws, compute_ws_accept, connect_httpupgrade,
-        connect_ws,
+        WsOptions, WsStream, accept_httpupgrade, accept_ws, compute_ws_accept, connect_httpupgrade,
+        connect_ws, encode_ws_frame,
     };
 
     #[test]
@@ -747,6 +796,68 @@ mod tests {
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[tokio::test]
+    async fn flush_only_shutdown_keeps_the_websocket_carrier_open() {
+        let (client, server) = tokio::io::duplex(4096);
+        let mut client = WsStream::new(client, true).with_flush_only_shutdown();
+        let mut server = WsStream::new(server, false).with_flush_only_shutdown();
+
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut request = [0; 7];
+        server.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"request");
+
+        client.write_all(b"more").await.unwrap();
+        client.flush().await.unwrap();
+        let mut more = [0; 4];
+        server.read_exact(&mut more).await.unwrap();
+        assert_eq!(&more, b"more");
+
+        server.write_all(b"reply").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+    }
+
+    #[tokio::test]
+    async fn strict_headers_enforce_mask_roles_and_fragment_order() {
+        for (first, masked, client_role) in [
+            (0x82, false, false),
+            (0x82, true, true),
+            (0xc2, true, false),
+            (0x09, true, false),
+            (0x80, true, false),
+        ] {
+            let (mut peer, io) = tokio::io::duplex(64);
+            let mut stream = WsStream::new(io, client_role).with_strict_frame_headers();
+            let mut frame = Vec::new();
+            encode_ws_frame(first & 0x0f, masked, b"a", &mut frame);
+            frame[0] = first;
+            peer.write_all(&frame).await.unwrap();
+            assert_eq!(
+                stream.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData,
+            );
+        }
+
+        let (mut peer, io) = tokio::io::duplex(64);
+        let mut stream = WsStream::new(io, false).with_strict_frame_headers();
+        let mut frames = Vec::new();
+        encode_ws_frame(2, true, b"a", &mut frames);
+        frames[0] = 0x02;
+        encode_ws_frame(9, true, b"ping", &mut frames);
+        encode_ws_frame(0, true, b"b", &mut frames);
+        peer.write_all(&frames).await.unwrap();
+        let mut message = [0; 2];
+        stream.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"ab");
+        let mut pong = [0; 6];
+        peer.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"\x8a\x04ping");
     }
 
     #[tokio::test]

@@ -922,11 +922,12 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Sudoku 已能识别握手后的 TCP、多路复用和 UDP-over-TCP 会话请求。UDP 封包的七组固定版字节覆盖 IPv4、IPv6、IPv4 映射地址、区域名和域名。测试核对半途取消发送后的帧完整性、短缓冲区丢包、忽略域名来源、地址填充和 65535 字节上限。
 - Sudoku 混淆层与固定版核对了六组表、36 组纯模式与压缩模式字节向量，以及两组 65,537 字节记录。Rust 实测覆盖方向表提示切换、部分读写、半关闭，以及回落需转发的原始字节捕获。
 - Sudoku 的原始 TCP 承载已将表探测、KIP、会话换钥和目标请求串联起来。通过固定版 `ClientHandshake` 和 `ServerHandshake` 双向互通 **6/6**，覆盖三种加密、方向表轮换、压缩下行和非零填充。未通过握手的原始字节可完整重放。用上述 Go 夹具构建后，可通过 `cargo test -p mahoro-transport --lib interoperability_with_full_pinned_raw_sudoku_handshake -- --ignored` 复测，原生出入站和 Front Door 已通过流量对照。
-- Sudoku 的 legacy HTTPMask 覆盖 POST 和 WebSocket 样式的 GET 头部、Host、路径前缀、可选识别及回落。Go 和 Rust 在三种加密模式下共通过 **6/6** 个混合 TCP 会话。五组固定版监听器回落样本覆盖完整报文、畸形请求、截断和超长行，保留参考的转发边界。现代 HTTP 隧道模式仍待迁移。
+- Sudoku 的 legacy HTTPMask 覆盖 POST 和 WebSocket 样式的 GET 头部、Host、路径前缀、可选识别及回落。Go 和 Rust 在三种加密模式下共通过 **6/6** 个混合 TCP 会话。五组固定版监听器回落样本覆盖完整报文、畸形请求、截断和超长行，保留参考的转发边界。
 - 独立 Mahoro 已原生处理 Sudoku 的 raw 和默认 legacy HTTPMask 出站。固定版监听器对照通过三种加密下的 TCP、UDP-over-TCP、表轮换、`dialer-proxy`、多流复用和底层连接断开后的预热重连。现有配置的路径前缀、嵌套字段优先级和控制面 `Sudoku`、`udp`、`uot` 字段也通过对照。
-- 命名 Sudoku 入站已接入 raw 和默认 legacy HTTPMask。独立版、Front Door 和固定版互换客户端及监听器通过 TCP、UDP、复用、回落、路由元数据和密钥热重载。同一 mux 承载上的已建立子流在规则重载期间继续传输，新子流即时采用更新后的策略。上述原生用例的 Front Door 回退日志为空，WebSocket 隧道仍按配置由固定版接管。[守护进程对照](app-cases/sudoku-parity.py) · [复用重载对照](app-cases/sudoku-mux-reload-parity.py)
+- 命名 Sudoku 入站已接入 raw 和默认 legacy HTTPMask。独立版、Front Door 和固定版互换客户端及监听器通过 TCP、UDP、复用、回落、路由元数据和密钥热重载。同一 mux 承载上的已建立子流在规则重载期间继续传输，新子流即时采用更新后的策略。上述原生用例的 Front Door 回退日志为空。[守护进程对照](app-cases/sudoku-parity.py) · [复用重载对照](app-cases/sudoku-mux-reload-parity.py)
+- Sudoku 的 WebSocket HTTPMask 已接入原生出站和命名入站。固定版、独立 Mahoro 和 Front Door 互通覆盖 TCP、UDP-over-TCP、复用、路径前缀、WSS 系统证书信任、Host、拨号端口与 SNI 覆盖，以及鉴权失败时的原始字节回落。WSS 实测也验证了省略早期数据后在升级流上完成 KIP 握手。原生用例的 Front Door 回退日志为空。[WebSocket 守护进程对照](app-cases/sudoku-parity.py) · [固定版 HTTP 握手夹具](app-cases/fixtures/sudoku-ws-oracle_test.go)
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
-- 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。启用 `stream`、`poll`、`auto` 或 `ws` 的 Sudoku HTTPMask 配置也保留参考实现接管。
+- 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。启用 `stream`、`poll` 或 `auto` 的 Sudoku HTTPMask 配置也保留参考实现接管。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

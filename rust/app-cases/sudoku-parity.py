@@ -2,18 +2,22 @@
 """Compare Sudoku proxy traffic with the pinned mihomo daemon."""
 
 import argparse
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 import os
+from queue import Queue
 from pathlib import Path
 import runpy
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import tempfile
 import time
+from urllib.parse import parse_qs, urlsplit
 
 tcp = runpy.run_path(str(Path(__file__).with_name("shadowsocks-tcp-parity.py")))
 udp = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
@@ -37,6 +41,63 @@ class UdpEndpoint(socketserver.UDPServer):
     max_packet_size = 65535
 
 
+class TlsRelay(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def __init__(self, backend, context):
+        self.backend = backend
+        self.context = context
+        self.requests = Queue()
+        self.strip_early = False
+        super().__init__((LOOPBACK, 0), TlsRelayHandler)
+
+
+class TlsRelayHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        with suppress(OSError, asyncio.IncompleteReadError):
+            asyncio.run(self.relay())
+
+    async def relay(self):
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await loop.connect_accepted_socket(
+            lambda: protocol, self.request, ssl=self.server.context, ssl_shutdown_timeout=1,
+        )
+        client = asyncio.StreamWriter(transport, protocol, reader, loop)
+        async with asyncio.timeout(8):
+            server = None
+            try:
+                header = await reader.readuntil(b"\r\n\r\n")
+                tls = client.get_extra_info("ssl_object")
+                self.server.requests.put((tls.fixture_sni, header))
+                if self.server.strip_early:
+                    line, rest = header.split(b"\r\n", 1)
+                    method, target, version = line.split()
+                    path, query = target.split(b"?", 1)
+                    query = b"&".join(field for field in query.split(b"&") if not field.startswith(b"ed="))
+                    header = b" ".join((method, path + b"?" + query, version)) + b"\r\n" + rest
+                responses, server = await asyncio.open_connection(LOOPBACK, self.server.backend)
+                server.write(header)
+                await server.drain()
+                tasks = [asyncio.create_task(self.copy(src, dst))
+                         for src, dst in ((reader, server), (responses, client))]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*done)
+            finally:
+                if server:
+                    server.close()
+                client.close()
+
+    @staticmethod
+    async def copy(reader, writer):
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+
+
 def check_validation(binary, *, front_door=False):
     base = {"name": "sample", "type": "sudoku", "server": LOOPBACK, "port": 38401, "key": MASTER_KEY}
     cases = [
@@ -44,6 +105,7 @@ def check_validation(binary, *, front_door=False):
         ({"http-mask": False, "http-mask-mode": "stream"}, None),
         ({"padding-max": 3}, None),
         ({"padding-min": 95}, None),
+        ({"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}, None),
         ({"multiplex": "bad", "http-mask-multiplex": "bad", "httpmask": {"multiplex": "auto"}}, None),
         ({"key": ""}, "key is required"),
         ({"port": 0}, "invalid port: 0"),
@@ -55,7 +117,7 @@ def check_validation(binary, *, front_door=False):
         ({"path-root": "multi/path"}, "must be a single path segment"),
     ]
     if front_door:
-        cases.append(({"httpmask": {"mode": "ws"}}, None))
+        cases.append(({"httpmask": {"mode": "stream"}}, None))
     with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-validate-") as home:
         config = Path(home, "config.yaml")
         fallback = Path(home, "fallback")
@@ -72,19 +134,20 @@ def check_validation(binary, *, front_door=False):
                 assert result.returncode == 0, (options, output)
             else:
                 assert result.returncode != 0 and error in output, (options, output)
-            if options.get("httpmask", {}).get("mode") == "ws":
+            if options.get("httpmask", {}).get("mode") == "stream":
                 assert fallback.is_file() and fallback.read_bytes(), output
             elif error is None:
                 assert not fallback.is_file() or not fallback.read_bytes(), output
 
 
-def connect_tcp(mixed, port, data=PAYLOAD):
+def connect_tcp(mixed, port, data=PAYLOAD, *, half_close=True):
     with proxy_client(mixed, port, "socks5") as stream:
         assert read(stream, len(GREETING)) == GREETING
         stream.sendall(data)
         assert read(stream, len(data)) == data
-        stream.shutdown(socket.SHUT_WR)
-        assert stream.recv(1) == b""
+        if half_close:
+            stream.shutdown(socket.SHUT_WR)
+            assert stream.recv(1) == b""
 
 
 def carrier_ids(ctl, relay_port):
@@ -116,17 +179,22 @@ def wait_for_listener(port):
     raise AssertionError(f"Sudoku listener did not bind port {port}")
 
 
-def verify_fallback(port, raw):
+def verify_fallback(port, raw, websocket):
     request = b"GET /health HTTP/1.1\r\nHost: fixture.test\r\n\r\n" + b"invalid-Sudoku-data"
     if raw:
         request = b"plain carrier data that must reach the fallback"
+    if websocket:
+        request = (
+            b"GET /ws-cover/ws HTTP/1.1\r\nHost: fixture.test\r\nConnection: Upgrade\r\n"
+            b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer invalid\r\n\r\n"
+        )
     with socket.create_connection((LOOPBACK, port), timeout=5) as peer:
         peer.sendall(request)
         assert read(peer, len(request)) == request
 
 
 def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fallback_port):
-    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(9)
     variants = [
         ("raw-packed", {
             "aead-method": "chacha20-poly1305", "table-type": "up_entropy_down_ascii",
@@ -140,7 +208,16 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
             "aead-method": "none", "table-type": "prefer_ascii", "padding-max": 0,
         }, {"multiplex": "off", "http-mask-multiplex": "off", "httpmask": {"multiplex": "on"},
             "dialer-proxy": "hop"}, {}),
+        ("ws", {
+            "aead-method": "aes-128-gcm", "table-type": "up_ascii_down_entropy",
+            "custom-tables": CUSTOM, "enable-pure-downlink": False, "padding-max": 7,
+        }, {"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}},
+            {"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}),
+        ("ws-mux", {"aead-method": "none", "padding-max": 0},
+            {"httpmask": {"mode": "ws", "path-root": "/ws-cover/", "multiplex": "on"},
+             "dialer-proxy": "hop"}, {"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}),
     ]
+    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(6 + len(variants))
     proxies, listeners = [], []
     for (name, options, client, listener), port in zip(variants, ports, strict=True):
         shared = {"name": name, "type": "sudoku", "port": port} | options
@@ -189,10 +266,11 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
                     and row["metadata"]["destinationPort"] == str(tcp_port)
                 ]
                 assert any(row["chains"] == ["Relay"] for row in matching), rows
-                stream.shutdown(socket.SHUT_WR)
-                assert stream.recv(1) == b""
+                if name != "ws":
+                    stream.shutdown(socket.SHUT_WR)
+                    assert stream.recv(1) == b""
 
-            if name == "legacy-mux":
+            if name.endswith("-mux"):
                 with ThreadPoolExecutor(4) as parallel:
                     list(parallel.map(lambda i: connect_tcp(mixed, tcp_port, bytes([i]) * 70000), range(4)))
                 old = wait_for_carrier(ctl, relay_port)
@@ -211,7 +289,7 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
                 tracker = udp["connection"](ctl, udp_client)
                 assert tracker["chains"] == [name, "Choose"], tracker
                 assert tracker["metadata"]["remoteDestination"] == LOOPBACK, tracker
-            verify_fallback(relay_port, raw=name == "raw-packed")
+            verify_fallback(relay_port, raw=name == "raw-packed", websocket=name.startswith("ws"))
             print(f"{Path(client_binary).name} -> {Path(listener_binary).name}: {name} TCP, UDP and fallback passed", flush=True)
 
         assert request(ctl, "PUT", "/proxies/Choose", {"name": "raw-packed"})[0] == 204
@@ -234,7 +312,7 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
 
 def check_modern_fallback(front_door, tcp_port):
     ctl, mixed, relay_ctl, relay_mixed, port = free_ports(5)
-    options = {"name": "websocket", "type": "sudoku", "port": port, "httpmask": {"mode": "ws"}}
+    options = {"name": "stream-mask", "type": "sudoku", "port": port, "httpmask": {"mode": "stream"}}
     listener = json.dumps({
         "mixed-port": relay_mixed, "mode": "direct", "log-level": "warning",
         "listeners": [options | {"key": PUBLIC_KEY, "listen": LOOPBACK}],
@@ -242,9 +320,9 @@ def check_modern_fallback(front_door, tcp_port):
     client = json.dumps({
         "mixed-port": mixed, "mode": "rule", "log-level": "warning",
         "proxies": [options | {"key": MASTER_KEY, "server": LOOPBACK}],
-        "rules": ["MATCH,websocket"],
+        "rules": ["MATCH,stream-mask"],
     })
-    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-ws-fallback-") as home, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-stream-fallback-") as home, ExitStack() as stack:
         logs = []
         for name, payload, controller, ready_port in (
             ("listener", listener, relay_ctl, relay_mixed), ("client", client, ctl, mixed),
@@ -284,7 +362,71 @@ def check_modern_fallback(front_door, tcp_port):
             stream.sendall(PAYLOAD)
             assert read(stream, len(PAYLOAD)) == PAYLOAD
         assert all(log.is_file() and log.read_bytes() for log in logs)
-    print("Front Door: WebSocket configuration preserved by fallback in both directions", flush=True)
+    print("Front Door: stream configuration preserved by fallback in both directions", flush=True)
+
+
+def check_websocket_tls(binary, listener_binary, tcp_port):
+    ctl, mixed, relay_ctl, relay_mixed, relay_port = free_ports(5)
+    host = "mask.fixture.test"
+    path = "wss-cover"
+    options = {"name": "tls-ws", "type": "sudoku", "port": relay_port, "httpmask": {"mode": "ws", "path-root": path}}
+    listener = {"mixed-port": relay_mixed, "mode": "direct", "log-level": "warning", "listeners": [options | {"key": PUBLIC_KEY, "listen": LOOPBACK}]}
+    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-wss-") as home, ExitStack() as stack:
+        ca, ca_key, cert, key, csr, extensions, fallback = (
+            Path(home, name)
+            for name in ("ca.pem", "ca.key", "cert.pem", "key.pem", "leaf.csr", "leaf.ext", "fallback")
+        )
+        extensions.write_text(f"basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{host}\n")
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=Sudoku WSS fixture", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-keyout", str(ca_key), "-out", str(ca),
+        ], check=True, capture_output=True, timeout=8)
+        subprocess.run([
+            "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
+            "-keyout", str(key), "-out", str(csr),
+        ], check=True, capture_output=True, timeout=8)
+        subprocess.run([
+            "openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+            "-set_serial", "1", "-days", "1", "-extfile", str(extensions), "-out", str(cert),
+        ], check=True, capture_output=True, timeout=8)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+
+        def record_sni(tls, server_name, _context):
+            tls.fixture_sni = server_name
+
+        ctx.set_servername_callback(record_sni)
+        relay = TlsRelay(relay_port, ctx)
+        tls_port = stack.enter_context(serving(relay))
+        env = {"SSL_CERT_FILE": str(ca), "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(daemon(listener_binary, json.dumps(listener), relay_ctl, relay_mixed, env=env))
+        wait_for_listener(relay_port)
+        client = {
+            "mixed-port": mixed, "mode": "rule", "log-level": "warning", "rules": ["MATCH,tls-ws"],
+            "proxies": [options | {"key": MASTER_KEY, "server": LOOPBACK, "httpmask": {
+                "mode": "ws", "tls": True, "host": f"{host}:{tls_port}", "path-root": path,
+            }}],
+        }
+        stack.enter_context(daemon(binary, json.dumps(client), ctl, mixed, env=env))
+        connect_tcp(mixed, tcp_port, half_close=False)
+        sni, wire = relay.requests.get(timeout=3)
+        line, *headers = wire.decode().split("\r\n")
+        method, target, version = line.split()
+        headers = {name.lower(): value.strip() for name, value in (line.split(":", 1) for line in headers if line)}
+        query = parse_qs(urlsplit(target).query)
+        assert (method, urlsplit(target).path, version) == ("GET", f"/{path}/ws", "HTTP/1.1"), line
+        assert (sni, headers["host"]) == (host, f"{host}:{tls_port}"), (sni, headers)
+        assert headers["authorization"] == "Bearer " + query["auth"][0] and query["ed"][0], query
+        relay.strip_early = True
+        connect_tcp(mixed, tcp_port, half_close=False)
+        relay.requests.get(timeout=3)
+        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    print(
+        f"{Path(binary).name} -> {Path(listener_binary).name}: "
+        "Sudoku WSS trust, host/port override and handshake with and without early data passed",
+        flush=True,
+    )
 
 
 def stop_process_group(process):
@@ -311,6 +453,7 @@ def main():
         udp_ports = [resources.enter_context(serving(UdpEndpoint((LOOPBACK, 0), udp["Echo"]))) for _ in range(2)]
         endpoint_args = (original, tcp_peer, udp_ports, fallback)
         exercise(original, original, *endpoint_args)
+        check_websocket_tls(original, original, tcp_peer)
         if args.reference_only:
             return
         for path, is_front_door in ((args.build, False), (args.front_door, True)):
@@ -320,8 +463,10 @@ def main():
             check_validation(binary, front_door=is_front_door)
             if args.direction in ("outbound", "both"):
                 exercise(binary, original, *endpoint_args)
+                check_websocket_tls(binary, original, tcp_peer)
             if args.direction in ("inbound", "both"):
                 exercise(original, binary, *endpoint_args)
+                check_websocket_tls(original, binary, tcp_peer)
             if args.direction == "both":
                 exercise(binary, binary, *endpoint_args)
             if is_front_door:

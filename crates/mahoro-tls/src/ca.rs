@@ -160,6 +160,18 @@ pub fn build_root_store(
     Ok(store)
 }
 
+/// Loads the operating system's TLS trust anchors without the embedded certificate set.
+pub fn system_trust_roots() -> RootCertStore {
+    static ROOTS: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            roots
+        })
+        .clone()
+}
+
 /// Includes the runtime's enabled system and embedded roots, plus configured certificates.
 pub fn global_trust_roots(certificates: &[String]) -> RootCertStore {
     static ROOTS: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
@@ -170,10 +182,11 @@ pub fn global_trust_roots(certificates: &[String]) -> RootCertStore {
                     matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
                 })
             };
-            let mut roots = RootCertStore::empty();
-            if !disabled("DISABLE_SYSTEM_CA") {
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            }
+            let mut roots = if disabled("DISABLE_SYSTEM_CA") {
+                RootCertStore::empty()
+            } else {
+                system_trust_roots()
+            };
             if !disabled("DISABLE_EMBED_CA") {
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }

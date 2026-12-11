@@ -108,11 +108,16 @@ impl NamedSudoku {
 
     /// Raw carriers can still specify a modern HTTPMask mode when HTTPMask is disabled.
     pub fn transport_is_available(&self) -> bool {
-        self.mask_disabled || !matches!(self.mode().as_str(), "stream" | "poll" | "auto" | "ws")
+        self.mask_disabled || !matches!(self.mode().as_str(), "stream" | "poll" | "auto")
     }
 
     pub fn uses_legacy_mask(&self) -> bool {
         !self.mask_disabled && matches!(self.mode().as_str(), "" | "legacy")
+    }
+
+    pub fn websocket_path_root(&self) -> Option<&str> {
+        (!self.mask_disabled && self.mask_mode.trim().eq_ignore_ascii_case("ws"))
+            .then_some(self.path_root.as_str())
     }
 
     fn mode(&self) -> String {

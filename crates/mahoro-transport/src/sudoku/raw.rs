@@ -19,6 +19,7 @@ mod early;
 mod legacy;
 
 pub use early::{EarlyClient, EarlyServer};
+pub(crate) use legacy::random_cover_headers;
 pub use legacy::validate_legacy_path_root;
 
 const MAX_PROBE_BYTES: usize = 64 * 1024;
@@ -150,7 +151,17 @@ impl Config {
         &self,
         io: IO,
     ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
-        self.accept_carrier(io, false).await
+        self.accept_with_timeout(io, false, self.options.handshake_timeout)
+            .await
+    }
+
+    /// Allows the tunneled handshake the same 15-second minimum as the reference.
+    pub async fn accept_tunneled<IO: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: IO,
+    ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
+        let timeout = self.options.handshake_timeout.max(Duration::from_secs(15));
+        self.accept_with_timeout(io, false, timeout).await
     }
 
     /// Send the legacy HTTP request prefix and then negotiate Sudoku over the same carrier.
@@ -169,15 +180,17 @@ impl Config {
         &self,
         io: IO,
     ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
-        self.accept_carrier(io, true).await
+        self.accept_with_timeout(io, true, self.options.handshake_timeout)
+            .await
     }
 
-    async fn accept_carrier<IO: AsyncRead + AsyncWrite + Unpin>(
+    async fn accept_with_timeout<IO: AsyncRead + AsyncWrite + Unpin>(
         &self,
         mut io: IO,
         legacy_mask: bool,
+        timeout: Duration,
     ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
-        let Some(deadline) = Instant::now().checked_add(self.options.handshake_timeout) else {
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
             return Err(Rejected {
                 error: invalid_input("handshake timeout too large"),
                 fallback: None,
@@ -398,7 +411,7 @@ pub struct PrefixedIo<IO> {
 }
 
 impl<IO> PrefixedIo<IO> {
-    fn new(io: IO, prefix: Vec<u8>) -> Self {
+    pub(crate) fn new(io: IO, prefix: Vec<u8>) -> Self {
         Self {
             io,
             prefix: Bytes::from(prefix),

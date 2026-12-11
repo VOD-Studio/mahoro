@@ -13,6 +13,7 @@ use mahoro_common::buffer_pool::PooledBuffer;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+pub mod httpmask;
 pub mod kip;
 pub mod multiplex;
 pub mod obfs;

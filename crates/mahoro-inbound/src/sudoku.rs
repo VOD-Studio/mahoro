@@ -13,7 +13,7 @@ use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::sudoku::session::{SessionRequest, decode_address};
-use mahoro_transport::sudoku::{multiplex, raw, uot};
+use mahoro_transport::sudoku::{httpmask, multiplex, raw, uot};
 use tokio::io::AsyncRead;
 use tokio::sync::mpsc;
 
@@ -25,6 +25,7 @@ use crate::{ProxyConnection, ProxyRoute};
 pub struct SudokuService {
     transport: SudokuServerTransport,
     legacy_mask: bool,
+    websocket_path_root: Option<String>,
     fallback: String,
     mux: MuxOptions,
 }
@@ -37,6 +38,7 @@ impl SudokuService {
         Ok(Self {
             transport: options.server_transport()?,
             legacy_mask: options.uses_legacy_mask(),
+            websocket_path_root: options.websocket_path_root().map(str::to_owned),
             fallback: options.fallback.clone(),
             mux,
         })
@@ -55,12 +57,77 @@ impl SudokuService {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, error.clone()));
             }
         };
+        if let Some(path_root) = &self.websocket_path_root {
+            let upgraded = httpmask::accept_websocket(
+                stream,
+                path_root,
+                transport.seed(),
+                !self.fallback.is_empty(),
+                |request| async move {
+                    let prepared = transport.prepare_early_server(&request).await?;
+                    Ok((prepared.response_payload().to_vec(), prepared))
+                },
+            )
+            .await?;
+            return match upgraded {
+                httpmask::WebSocketAccept::Upgraded {
+                    stream,
+                    early: Some(early),
+                } => {
+                    self.handle_session(early.wrap(stream)?, connection, route, current_tunnel)
+                        .await
+                }
+                httpmask::WebSocketAccept::Upgraded {
+                    stream,
+                    early: None,
+                } => {
+                    self.handle_accepted(
+                        transport.accept_tunneled(stream).await,
+                        connection,
+                        route,
+                        current_tunnel,
+                    )
+                    .await
+                }
+                httpmask::WebSocketAccept::PassThrough {
+                    stream,
+                    rejected: false,
+                } => {
+                    self.handle_accepted(
+                        transport.accept(stream).await,
+                        connection,
+                        route,
+                        current_tunnel,
+                    )
+                    .await
+                }
+                httpmask::WebSocketAccept::PassThrough {
+                    stream,
+                    rejected: true,
+                } => {
+                    let upstream = connect_tcp_address(&current_tunnel(), &self.fallback, "")?;
+                    relay_fallback(stream, upstream, 0).await
+                }
+                httpmask::WebSocketAccept::Done => Ok(()),
+            };
+        }
         let accepted = if self.legacy_mask {
             transport.accept_legacy(stream).await
         } else {
             transport.accept(stream).await
         };
-        let (mut stream, _user_hash) = match accepted {
+        self.handle_accepted(accepted, connection, route, current_tunnel)
+            .await
+    }
+
+    async fn handle_accepted<IO: MuxStream + 'static>(
+        &self,
+        accepted: Result<(raw::ServerStream<IO>, [u8; 8]), raw::Rejected<IO>>,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: impl Fn() -> Arc<Tunnel> + Send + Sync,
+    ) -> io::Result<()> {
+        let (stream, _user_hash) = match accepted {
             Ok(session) => session,
             Err(raw::Rejected { error, fallback }) => {
                 if let Some(inbound) = fallback.filter(|_| !self.fallback.is_empty()) {
@@ -70,6 +137,17 @@ impl SudokuService {
                 return Err(error);
             }
         };
+        self.handle_session(stream, connection, route, current_tunnel)
+            .await
+    }
+
+    async fn handle_session(
+        &self,
+        mut stream: impl MuxStream + 'static,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: impl Fn() -> Arc<Tunnel> + Send + Sync,
+    ) -> io::Result<()> {
         match SessionRequest::read(&mut stream).await? {
             SessionRequest::Tcp(target) => {
                 let metadata = metadata(&target, &connection, route);

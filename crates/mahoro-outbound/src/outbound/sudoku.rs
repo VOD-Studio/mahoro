@@ -1,5 +1,6 @@
 //! The named Sudoku outbound and its persistent multiplex carrier.
 
+use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,10 @@ use std::time::Duration;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
+use mahoro_tls::{ca::system_trust_roots, client::TlsClient};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::sudoku::{
-    multiplex,
+    httpmask, multiplex,
     raw::{self, ClientStream},
     session::{SessionRequest, encode_address},
     uot,
@@ -37,10 +39,20 @@ struct Endpoint {
     host: String,
     port: u16,
     config: raw::Config,
-    legacy_path_root: Option<String>,
+    mask: Mask,
     interface: Option<String>,
     routing_mark: Option<u32>,
     ip_preference: DirectIpPreference,
+}
+
+enum Mask {
+    Disabled,
+    Legacy(String),
+    WebSocket {
+        path_root: String,
+        tls: bool,
+        host: String,
+    },
 }
 
 impl SudokuAdapter {
@@ -102,9 +114,8 @@ impl SudokuAdapter {
         {
             mux = legacy_mux;
         }
-        // These flat fields are used by the tunnel modes.
-        flag("http-mask-tls")?;
-        text("http-mask-host")?;
+        let mut mask_tls = flag("http-mask-tls")?.unwrap_or_default();
+        let mut mask_host = text("http-mask-host")?.unwrap_or_default();
         match fields.get("httpmask") {
             Some(DynValue::Map(mapping)) => {
                 let nested = StructureDecoder::new_proxy_or_inbound(mapping);
@@ -117,10 +128,11 @@ impl SudokuAdapter {
                     .get_bool_opt("disable")
                     .map_err(|error| error.to_string())?
                     .unwrap_or(false);
-                nested
+                mask_tls = nested
                     .get_bool_opt("tls")
-                    .map_err(|error| error.to_string())?;
-                nested_text("host")?;
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default();
+                mask_host = nested_text("host")?.unwrap_or_default();
                 if let Some(value) = nested_text("mode")?.filter(|value| !value.is_empty()) {
                     mode = value;
                 }
@@ -156,18 +168,23 @@ impl SudokuAdapter {
                 r#"invalid multiplex: {mux:?}, must be one of: off, auto, on"#
             ));
         }
-        if mask && !matches!(mode_kind.as_str(), "" | "legacy") {
-            return Err(format!(
-                "Sudoku HTTPMask {mode_kind} outbound is unavailable"
-            ));
-        }
+        let mask = match (mask, mode_kind.as_str()) {
+            (false, _) => Mask::Disabled,
+            (true, "" | "legacy") => Mask::Legacy(root.to_owned()),
+            (true, "ws") => Mask::WebSocket {
+                path_root: root.to_owned(),
+                tls: mask_tls,
+                host: mask_host,
+            },
+            (true, mode) => return Err(format!("Sudoku HTTPMask {mode} outbound is unavailable")),
+        };
         Ok(Self {
             name,
             endpoint: Arc::new(Endpoint {
                 host,
                 port,
                 config,
-                legacy_path_root: mask.then(|| root.to_owned()),
+                mask,
                 interface: text("interface-name")?.filter(|name| !name.is_empty()),
                 routing_mark: integer("routing-mark")?
                     .map(|mark| mark as u32)
@@ -242,8 +259,8 @@ impl SudokuAdapter {
 }
 
 impl Endpoint {
-    async fn dial_tcp(&self, context: &DialContext) -> io::Result<BoxedStream> {
-        if let Some(upstream) = context.dial_via_proxy(&self.host, self.port).await? {
+    async fn dial_tcp(&self, port: u16, context: &DialContext) -> io::Result<BoxedStream> {
+        if let Some(upstream) = context.dial_via_proxy(&self.host, port).await? {
             return Ok(upstream);
         }
         let resolver = context.resolver.proxy_server();
@@ -254,10 +271,10 @@ impl Endpoint {
                 .map_err(io::Error::other)?
                 .ips
                 .into_iter()
-                .map(|address| SocketAddr::new(address.to_canonical(), self.port))
+                .map(|address| SocketAddr::new(address.to_canonical(), port))
                 .collect()
         } else {
-            resolve_target_addrs(&self.host, None, self.port, resolver).await?
+            resolve_target_addrs(&self.host, None, port, resolver).await?
         };
         let mut options = context.dialer.default_options().clone();
         options.interface_name = self.interface.clone().or(options.interface_name);
@@ -281,21 +298,131 @@ impl Endpoint {
         &self,
         context: &DialContext,
     ) -> io::Result<(ClientStream<BoxedStream>, Option<IpAddr>)> {
-        let stream = self.dial_tcp(context).await?;
-        let peer = stream.remote_ip();
-        let stream = if let Some(path_root) = &self.legacy_path_root {
-            let authority = if self.host.contains(':') {
-                format!("[{}]:{}", self.host, self.port)
-            } else {
-                format!("{}:{}", self.host, self.port)
-            };
-            self.config
-                .connect_legacy(stream, &authority, path_root)
-                .await?
-        } else {
-            self.config.connect(stream).await?
+        let ws = match &self.mask {
+            Mask::WebSocket { tls, host, .. } => {
+                Some(WebSocketTarget::new(&self.host, self.port, *tls, host)?)
+            }
+            Mask::Disabled | Mask::Legacy(_) => None,
+        };
+        let stream = self
+            .dial_tcp(ws.as_ref().map_or(self.port, |target| target.port), context)
+            .await?;
+        let peer = stream.as_ref().remote_ip();
+        let stream = match (&self.mask, ws) {
+            (Mask::Legacy(path_root), _) => {
+                let authority = format!("{}:{}", authority_host(&self.host), self.port);
+                self.config
+                    .connect_legacy(stream, &authority, path_root)
+                    .await?
+            }
+            (Mask::WebSocket { path_root, tls, .. }, Some(target)) => {
+                self.connect_websocket(stream, &target, path_root, *tls)
+                    .await?
+            }
+            _ => self.config.connect(stream).await?,
         };
         Ok((stream, peer))
+    }
+
+    async fn connect_websocket(
+        &self,
+        stream: BoxedStream,
+        target: &WebSocketTarget<'_>,
+        path_root: &str,
+        tls: bool,
+    ) -> io::Result<ClientStream<BoxedStream>> {
+        let stream: BoxedStream = if tls {
+            let tls =
+                TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
+            Box::new(
+                tls.connect(stream, target.server_name)
+                    .await
+                    .map_err(io::Error::other)?,
+            )
+        } else {
+            stream
+        };
+        let mut early = self.config.prepare_early_client().await?;
+        let (stream, response) = httpmask::connect_websocket(
+            stream,
+            &target.host_header,
+            path_root,
+            self.config.seed(),
+            early.request_payload(),
+        )
+        .await?;
+        if let Some(response) = response {
+            early.handle_response(&response).await?;
+            early.wrap(Box::new(stream))
+        } else {
+            self.config.connect(Box::new(stream) as BoxedStream).await
+        }
+    }
+}
+
+struct WebSocketTarget<'a> {
+    port: u16,
+    server_name: &'a str,
+    host_header: String,
+}
+
+impl<'a> WebSocketTarget<'a> {
+    fn new(
+        server: &'a str,
+        server_port: u16,
+        tls: bool,
+        host_override: &'a str,
+    ) -> io::Result<Self> {
+        let original_port = server_port.to_string();
+        let (host, port) = if host_override.is_empty() {
+            (server, original_port.as_str())
+        } else if let Some((host, port)) = split_host_port(host_override) {
+            (
+                if host.is_empty() { host_override } else { host },
+                if port.is_empty() {
+                    original_port.as_str()
+                } else {
+                    port
+                },
+            )
+        } else {
+            (host_override, original_port.as_str())
+        };
+        let socket_port = port.parse::<u16>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid Sudoku HTTPMask port: {port}"),
+            )
+        })?;
+        let authority = authority_host(host);
+        let host_header = if port == if tls { "443" } else { "80" } {
+            authority.into_owned()
+        } else {
+            format!("{authority}:{port}")
+        };
+        Ok(Self {
+            port: socket_port,
+            server_name: host,
+            host_header,
+        })
+    }
+}
+
+fn authority_host(host: &str) -> Cow<'_, str> {
+    if host.contains(':') {
+        Cow::Owned(format!("[{host}]"))
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
+fn split_host_port(authority: &str) -> Option<(&str, &str)> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, port) = bracketed.split_once("]:")?;
+        (!port.contains(':')).then_some((host, port))
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        (!host.contains(':')).then_some((host, port))
     }
 }
 
