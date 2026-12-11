@@ -38,7 +38,7 @@ use tokio::task::JoinSet;
 
 use crate::controller_listeners::ControllerListeners;
 use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
-use crate::flags::Flags;
+pub use crate::flags::Flags;
 pub use mahoro_api::print_log as log_line;
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -119,11 +119,15 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
             _ => {}
         }
     }
-    let flags = Flags::parse(args).map_err(|error| (2, error))?;
-    if flags.enabled("h") || flags.enabled("help") {
-        flags::usage();
-        return Ok(());
-    }
+    let flags = match Flags::parse(args) {
+        Ok(flags) => flags,
+        Err(error) => {
+            return match error.report() {
+                0 => Ok(()),
+                code => Err((code, String::new())),
+            };
+        }
+    };
     if let Some(compatible) = version_mode(&flags) {
         print_version(compatible);
         return Ok(());
@@ -212,9 +216,6 @@ fn version_mode(flags: &Flags) -> Option<bool> {
 /// Handles a supported version request without loading configuration.
 pub fn try_run_version(args: &[String]) -> Option<ExitCode> {
     let flags = Flags::parse(args).ok()?;
-    if flags.enabled("h") || flags.enabled("help") {
-        return None;
-    }
     print_version(version_mode(&flags)?);
     Some(ExitCode::SUCCESS)
 }
@@ -251,7 +252,7 @@ fn print_version(compatible: bool) {
 /// Resolves the configuration home used by both the daemon and `-t`.
 pub fn configuration_home(cwd: &Path, home_flag: &str) -> PathBuf {
     if !home_flag.is_empty() {
-        return cwd.join(home_flag);
+        return resolve_config_path(cwd, Path::new(home_flag));
     }
     let default_home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -263,6 +264,15 @@ pub fn configuration_home(cwd: &Path, home_flag: &str) -> PathBuf {
         Some(xdg) if !default_home.exists() => PathBuf::from(xdg).join("mihomo"),
         _ => default_home,
     }
+}
+
+/// Joins a relative command-line path to the current directory and removes dot components.
+pub fn resolve_config_path(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_owned();
+    }
+    let path = cwd.join(path);
+    mahoro_common::safe_path::clean_absolute(&path).unwrap_or(path)
 }
 
 /// Reads a configured YAML file, reporting its path when it contains no bytes.
@@ -326,7 +336,7 @@ impl Settings {
                 }
                 "-" => return Err("stdin configuration".to_owned()),
                 "" => ConfigSource::File(home.join("config.yaml")),
-                path => ConfigSource::File(cwd.join(path)),
+                path => ConfigSource::File(resolve_config_path(&cwd, Path::new(path))),
             }
         };
         if !flags.value("age-secret-key").is_empty() {
@@ -381,7 +391,7 @@ fn decode_config_string(value: &str) -> Result<Vec<u8>, usize> {
 pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     mahoro_common::local_time::initialize();
     let flags = Flags::parse(args).ok()?;
-    if ["h", "help", "t", "v", "compat-version"]
+    if ["t", "v", "compat-version"]
         .iter()
         .any(|flag| flags.enabled(flag))
     {

@@ -51,7 +51,8 @@ impl SafePath {
     }
 }
 
-fn clean_absolute(path: &Path) -> io::Result<PathBuf> {
+/// Resolves an absolute path lexically, without following symbolic links.
+pub fn clean_absolute(path: &Path) -> io::Result<PathBuf> {
     let mut result = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         match component {

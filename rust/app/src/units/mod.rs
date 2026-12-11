@@ -27,8 +27,12 @@ fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
         .flatten()
         .map(|arg| arg.to_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
+    let flags = match mahoro_cli::Flags::parse(&args) {
+        Ok(flags) => flags,
+        Err(error) => return Some(ExitCode::from(error.report())),
+    };
     mahoro_cli::try_run_version(&args)
-        .or_else(|| test_config::run(matches))
+        .or_else(|| test_config::run(&args, &flags))
         .or_else(|| {
             if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original")
             {

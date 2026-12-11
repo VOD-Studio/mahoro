@@ -2,13 +2,13 @@
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use clap::ArgMatches;
+use mahoro_cli::Flags;
 use mahoro_core::config::parse_and_validate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
@@ -16,106 +16,31 @@ use mahoro_crypto::age;
 
 const KILL_SWITCH: &str = "RUST_ANYTHING_UNIT_CONFIG";
 
-struct RootFlags {
-    home_dir: String,
-    config_file: String,
-    config_string: String,
-    age_secret_key: String,
-    geodata_mode: bool,
-    test_config: bool,
-}
-
-impl RootFlags {
-    fn from_env_and_args(args: &[String]) -> Option<Self> {
-        let mut flags = Self {
-            home_dir: std::env::var("CLASH_HOME_DIR").unwrap_or_default(),
-            config_file: std::env::var("CLASH_CONFIG_FILE").unwrap_or_default(),
-            config_string: std::env::var("CLASH_CONFIG_STRING").unwrap_or_default(),
-            age_secret_key: std::env::var("CLASH_AGE_SECRET_KEY").unwrap_or_default(),
-            geodata_mode: false,
-            test_config: false,
-        };
-
-        let mut i = 0;
-        while i < args.len() {
-            let arg = args[i].as_str();
-            let norm = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
-            let Some(flag_raw) = norm else {
-                break;
-            };
-            let (name, inline_val) = match flag_raw.split_once('=') {
-                Some((k, v)) => (k, Some(v)),
-                None => (flag_raw, None),
-            };
-            let next_val = |idx: &mut usize| -> Option<String> {
-                if let Some(v) = inline_val {
-                    Some(v.to_owned())
-                } else {
-                    *idx += 1;
-                    args.get(*idx).cloned()
-                }
-            };
-            match name {
-                "t" => flags.test_config = true,
-                "m" => flags.geodata_mode = true,
-                "v" | "compat-version" => match inline_val {
-                    Some("0" | "f" | "F" | "false" | "FALSE" | "False") => {}
-                    _ => return None,
-                },
-                "d" => flags.home_dir = next_val(&mut i)?,
-                "f" => flags.config_file = next_val(&mut i)?,
-                "config" => flags.config_string = next_val(&mut i)?,
-                "age-secret-key" => flags.age_secret_key = next_val(&mut i)?,
-                // Known override flags accepted by mihomo (no-ops during `-t` config test)
-                "ext-ui"
-                | "ext-ctl"
-                | "ext-ctl-tls"
-                | "ext-ctl-unix"
-                | "ext-ctl-pipe"
-                | "ext-ctl-routing-mark"
-                | "secret"
-                | "post-up"
-                | "post-down" => {
-                    let _ = next_val(&mut i)?;
-                }
-                _ => return None,
-            }
-            i += 1;
-        }
-        Some(flags)
-    }
-}
-
-pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
+pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
     if std::env::var_os(KILL_SWITCH).is_some_and(|v| v == "original") {
         return None;
     }
-    let args: Vec<String> = matches
-        .get_many::<OsString>("args")
-        .map(|vals| {
-            vals.map(|v| v.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let flags = RootFlags::from_env_and_args(&args)?;
-    if !flags.test_config {
+    let config_string = flags.value("config");
+    let config_file = flags.value("f");
+    let age_secret_key = flags.value("age-secret-key");
+    let home_dir = flags.value("d");
+    if !flags.enabled("t") {
         return None;
     }
 
-    if !flags.age_secret_key.is_empty() {
-        if age::verify_secret_keys(&[&flags.age_secret_key]).is_err() {
+    if !age_secret_key.is_empty() {
+        if age::verify_secret_keys(&[age_secret_key]).is_err() {
             return None;
         }
-        age::set_global_secret_keys([flags.age_secret_key.clone()]);
+        age::set_global_secret_keys([age_secret_key]);
     }
 
-    let (config_bytes, display_path) = if !flags.config_string.is_empty() {
-        let Ok(bytes) = BASE64_STD.decode(&flags.config_string) else {
-            return Some(mahoro_cli::run(&args));
+    let (config_bytes, display_path) = if !config_string.is_empty() {
+        let Ok(bytes) = BASE64_STD.decode(config_string) else {
+            return Some(mahoro_cli::run(args));
         };
         (bytes, "config.yaml".to_owned())
-    } else if flags.config_file == "-" {
+    } else if config_file == "-" {
         let mut buf = Vec::new();
         if std::io::stdin().read_to_end(&mut buf).is_err() {
             return None;
@@ -123,11 +48,11 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         (buf, "config.yaml".to_owned())
     } else {
         let cwd = std::env::current_dir().ok()?;
-        let home_dir = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
-        let cfg_path = if flags.config_file.is_empty() {
+        let home_dir = mahoro_cli::configuration_home(&cwd, home_dir);
+        let cfg_path = if config_file.is_empty() {
             home_dir.join("config.yaml")
         } else {
-            resolve_path(&cwd, Path::new(&flags.config_file))
+            mahoro_cli::resolve_config_path(&cwd, Path::new(config_file))
         };
         mahoro_cli::initialize_config_file(&home_dir, &cfg_path).ok()?;
         let bytes = match mahoro_cli::read_config_file(&cfg_path) {
@@ -144,8 +69,8 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     };
 
     let start = Instant::now();
-    let failure_path = (flags.config_string.is_empty() && flags.config_file != "-")
-        .then_some(display_path.as_str());
+    let failure_path =
+        (config_string.is_empty() && config_file != "-").then_some(display_path.as_str());
     let mut validated = match parse_and_validate(&config_bytes) {
         Ok(config) => Some(config),
         Err(error) => {
@@ -156,7 +81,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         }
     };
     if let Some(config) = &mut validated {
-        config.raw.geodata_mode |= flags.geodata_mode;
+        config.raw.geodata_mode |= flags.enabled("m");
     }
     let validate_dns = validated.as_ref().is_some_and(|config| {
         Tunnel::needs_geodata(config)
@@ -170,7 +95,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     if let Some(config) = &validated {
         let dns_result = if validate_dns {
             let cwd = std::env::current_dir().ok()?;
-            let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
+            let home = mahoro_cli::configuration_home(&cwd, home_dir);
             mahoro_cli::validate_config_at(config, &home)
         } else {
             config.raw.dns.validate_nameservers()
@@ -187,7 +112,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
             && config.raw.proxies.is_empty())
     {
         let cwd = std::env::current_dir().ok()?;
-        let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
+        let home = mahoro_cli::configuration_home(&cwd, home_dir);
         if let Err(error) =
             Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home)
         {
@@ -199,7 +124,7 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     }
     let Some(validated) = validated else {
         // Keep mihomo's diagnostic wording for config errors, including configs supplied on stdin.
-        if flags.config_file == "-" && flags.config_string.is_empty() {
+        if config_file == "-" && config_string.is_empty() {
             let args = args.iter().map(OsString::from).collect::<Vec<_>>();
             return Some(crate::original::run_with_stdin(&args, &config_bytes));
         }
@@ -247,20 +172,4 @@ fn report_failure(error: &str, display_path: Option<&str>) -> ExitCode {
         println!("configuration test failed");
     }
     ExitCode::FAILURE
-}
-fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        let joined = cwd.join(path);
-        // Clean trailing `/.` or `./` without resolving symlinks inconsistently
-        let mut clean = PathBuf::new();
-        for comp in joined.components() {
-            match comp {
-                std::path::Component::CurDir => {}
-                other => clean.push(other),
-            }
-        }
-        clean
-    }
 }
