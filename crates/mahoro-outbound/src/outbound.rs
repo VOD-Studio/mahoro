@@ -3719,6 +3719,22 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 }
 
 /// Parses a proxy whose relative file references use the configuration home.
+/// Proxy types the reference parses that this build cannot construct yet. They fail with an
+/// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
+const UNPORTED_PROXY_TYPES: &[&str] = &[
+    "dns",
+    "easytier",
+    "gost-relay",
+    "masque",
+    "mieru",
+    "openvpn",
+    "ssh",
+    "sudoku",
+    "tailscale",
+    "trusttunnel",
+    "zerotier",
+];
+
 pub fn parse_proxy_at(
     map: &IndexMap<String, DynValue>,
     home: &Path,
@@ -3776,6 +3792,11 @@ fn parse_base_proxy(
             multipath,
             fast_open,
         ));
+    }
+    if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
+        || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
+    {
+        return Err(format!("{proxy_type} outbound is unavailable"));
     }
     if proxy_type == "direct" {
         let string = |key| {
@@ -4195,7 +4216,26 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::adapter::{DialContext, ProxyAdapter, ProxyType, url_test_delay};
-    use crate::outbound::{DirectAdapter, RejectAdapter, Socks5Adapter, parse_proxy};
+    use crate::outbound::{
+        DirectAdapter, RejectAdapter, Socks5Adapter, UNPORTED_PROXY_TYPES, parse_proxy,
+        parse_proxy_at,
+    };
+
+    #[test]
+    fn unported_proxy_types_are_unavailable_rather_than_invalid() {
+        for kind in UNPORTED_PROXY_TYPES {
+            let map: IndexMap<String, DynValue> = [
+                ("name".to_owned(), DynValue::String("vpn".to_owned())),
+                ("type".to_owned(), DynValue::String((*kind).to_owned())),
+            ]
+            .into_iter()
+            .collect();
+            let error = parse_proxy_at(&map, std::path::Path::new("."))
+                .err()
+                .expect("unported type");
+            assert_eq!(error, format!("{kind} outbound is unavailable"));
+        }
+    }
 
     fn test_ctx() -> DialContext {
         DialContext::new(
