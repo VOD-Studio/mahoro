@@ -82,12 +82,13 @@ impl ResourceFile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("open {}: {}", path.display(), file_error(&error))),
         };
-        let mut staging = tempfile::Builder::new();
         #[cfg(unix)]
-        staging.permissions(std::fs::Permissions::from_mode(self.mode));
-        let mut temporary = staging
-            .tempfile_in(parent)
-            .map_err(|error| error.to_string())?;
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(self.mode))
+            .tempfile_in(parent);
+        #[cfg(not(unix))]
+        let temporary = tempfile::NamedTempFile::new_in(parent);
+        let mut temporary = temporary.map_err(|error| error.to_string())?;
         temporary
             .write_all(bytes)
             .map_err(|error| error.to_string())?;
