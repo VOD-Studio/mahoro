@@ -4,6 +4,7 @@ mod providers;
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use self::providers::{ProviderPlan, ProviderUpdates};
-use super::{mac_address_digits, route_prefixes};
+use super::{RouteFilters, mac_address_digits, route_prefixes};
 use crate::executor::Live;
 
 const TABLE: &str = "mihomo";
@@ -46,13 +47,6 @@ pub(super) fn supports(tun: &RawTun) -> bool {
         })
 }
 
-pub(super) fn supports_marked(tun: &RawTun) -> bool {
-    tun.include_uid.is_empty()
-        && tun.include_uid_range.is_empty()
-        && tun.exclude_uid.is_empty()
-        && tun.exclude_uid_range.is_empty()
-}
-
 pub(super) struct Table {
     active: Arc<Mutex<bool>>,
     updates: Option<ProviderUpdates>,
@@ -64,6 +58,7 @@ impl Table {
         device: &str,
         options: &TunOptions,
         port: u16,
+        filters: &RouteFilters,
         marks: Option<TunRedirectMarks>,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
@@ -73,15 +68,17 @@ impl Table {
         ];
         let initial = local_prefixes()?;
         let mut commands = vec![json!({"create":{"table":{"family":"inet","name":TABLE}}})];
-        let providers = marks.map(|marks| {
+        let providers = if let Some(marks) = marks {
             let current = live.borrow();
             let tunnel = &current.running.tunnel;
             let updates = tunnel.rule_provider_updates();
-            let plan = ProviderPlan::new(tun, families, marks, tunnel);
+            let plan = ProviderPlan::new(tun, families, marks, tunnel, uid_exclusions(filters)?);
             let snapshot = plan.snapshot(tunnel);
             plan.install(&mut commands, &snapshot);
-            (plan, updates, snapshot)
-        });
+            Some((plan, updates, snapshot))
+        } else {
+            None
+        };
         add_rules(
             &mut commands,
             tun,
@@ -173,6 +170,7 @@ fn add_rules(
                 OUTPUT,
                 compare(meta("mark"), "==", json!(marks.output)),
             ));
+            providers.add_uid_exclusions(commands, OUTPUT);
             destination_exclusions(commands, OUTPUT, tun, options, families, Some(providers))?;
             reject_missing(commands, OUTPUT, tun.strict_route, families);
             redirect(commands, OUTPUT, &[]);
@@ -195,6 +193,7 @@ fn add_rules(
                     compare(mark, "==", json!(marks.output)),
                 ));
             }
+            providers.add_uid_exclusions(commands, OUTPUT_DATAGRAM);
             destination_exclusions(
                 commands,
                 OUTPUT_DATAGRAM,
@@ -583,6 +582,71 @@ fn payload(protocol: &str, field: &str) -> Value {
 
 fn counter() -> Value {
     json!({"counter":null})
+}
+
+struct UidExclusion {
+    condition: Value,
+    interval: bool,
+}
+
+impl UidExclusion {
+    fn rule(&self, chain: &str) -> Value {
+        let mut command = return_matching(chain, self.condition.clone());
+        if self.interval {
+            command["add"]["rule"]["comment"] = json!("not a bug :(");
+        }
+        command
+    }
+}
+
+fn uid_exclusions(filters: &RouteFilters) -> Result<Vec<UidExclusion>, String> {
+    [(&filters.include_uids, "!="), (&filters.exclude_uids, "==")]
+        .into_iter()
+        .filter(|(ranges, _)| !ranges.is_empty())
+        .map(|(ranges, operation)| {
+            let (right, interval) = match ranges.as_slice() {
+                [one] if one.start() == one.end() => (json!(one.start()), false),
+                _ => (uid_interval_set(ranges)?, true),
+            };
+            Ok(UidExclusion {
+                condition: compare(meta("skuid"), operation, right),
+                interval,
+            })
+        })
+        .collect()
+}
+
+fn uid_interval_set(ranges: &[RangeInclusive<u32>]) -> Result<Value, String> {
+    let mut endpoints = Vec::with_capacity(ranges.len() * 2);
+    let mut intervals = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        // The reference encodes anonymous UID interval boundaries in native byte order.
+        // nftables interprets these keys as big-endian integers and skips a leading end marker.
+        let start = range.start().to_be();
+        let end = range.end().wrapping_add(1).to_be();
+        endpoints.extend([start, end]);
+        intervals.push((start, if end > start { end - 1 } else { u32::MAX }));
+    }
+    endpoints.sort_unstable();
+    intervals.sort_unstable();
+    if endpoints.windows(2).any(|pair| pair[0] == pair[1])
+        || intervals.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+    {
+        return Err(
+            "conn.Receive: netlink receive: file exists\nnetlink receive: file exists".to_owned(),
+        );
+    }
+    let elements: Vec<_> = intervals
+        .into_iter()
+        .map(|(start, end)| {
+            if start == end {
+                json!(start)
+            } else {
+                json!({"range":[start,end]})
+            }
+        })
+        .collect();
+    Ok(json!({"set":elements}))
 }
 
 fn ethernet_address(address: &str) -> u64 {

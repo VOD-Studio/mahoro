@@ -84,10 +84,17 @@ impl Redirect {
                 .map_err(|error| format!("auto redirect: {error}"))?;
             Rules::Iptables(rules)
         } else {
-            let table =
-                nft::Table::install(tun, listener.name(), options, port, marks, live.clone())
-                    .await
-                    .map_err(|error| format!("auto redirect: {error}"))?;
+            let table = nft::Table::install(
+                tun,
+                listener.name(),
+                options,
+                port,
+                filters,
+                marks,
+                live.clone(),
+            )
+            .await
+            .map_err(|error| format!("auto redirect: {error}"))?;
             Rules::Nftables(table)
         };
         let mut route = options.route.clone();

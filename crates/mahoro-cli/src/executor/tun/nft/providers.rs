@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use super::{TABLE, apply, elements, warn};
+use super::{TABLE, UidExclusion, apply, elements, warn};
 use crate::executor::Live;
 
 const SETS: [&str; 4] = [
@@ -25,6 +25,7 @@ pub(super) struct ProviderPlan {
     names: [Vec<String>; 2],
     families: [bool; 2],
     shared_exclusions: Vec<IpNet>,
+    uid_exclusions: Vec<UidExclusion>,
     pub(super) marks: TunRedirectMarks,
 }
 
@@ -34,6 +35,7 @@ impl ProviderPlan {
         families: [bool; 2],
         marks: TunRedirectMarks,
         tunnel: &Tunnel,
+        uid_exclusions: Vec<UidExclusion>,
     ) -> Self {
         let names = [
             tun.route_address_set.clone(),
@@ -49,8 +51,17 @@ impl ProviderPlan {
             names,
             families,
             shared_exclusions,
+            uid_exclusions,
             marks,
         }
+    }
+
+    pub(super) fn add_uid_exclusions(&self, commands: &mut Vec<Value>, chain: &str) {
+        commands.extend(
+            self.uid_exclusions
+                .iter()
+                .map(|exclude| exclude.rule(chain)),
+        );
     }
 
     fn sets(&self) -> impl Iterator<Item = (usize, &'static str)> {

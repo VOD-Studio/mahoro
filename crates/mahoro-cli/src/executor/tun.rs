@@ -785,8 +785,7 @@ fn redirect_config_error(tun: &RawTun, raw: &RawConfig) -> Option<String> {
 
 fn supports_redirect(tun: &RawTun) -> bool {
     #[cfg(target_os = "linux")]
-    return redirect::use_iptables()
-        || (nft::supports(tun) && (!marked_redirect(tun) || nft::supports_marked(tun)));
+    return redirect::use_iptables() || nft::supports(tun);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = tun;

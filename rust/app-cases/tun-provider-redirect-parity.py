@@ -112,6 +112,41 @@ def check_loopback(ctl, config):
     return checks
 
 
+def check_uids(ctl, config, home, baseline):
+    checks = []
+    for i, (label, include, ranges, exclude, routed) in enumerate([
+        ("include-uid", [0], [], [], True),
+        ("exclude-uid", [], [], [0], False),
+        ("include-uid-ranges", [], ["0:4", "12:13"], [42], True),
+        ("uid-range-byte-boundary", [], ["254:256", "260:262"], [], False),
+    ]):
+        config["tun"].update({
+            "include-uid": include,
+            "include-uid-range": ranges,
+            "exclude-uid": exclude,
+            "mtu": 1410 - i,
+        })
+        assert strict["update"](ctl, config)["enable"]
+        await_sets({OUT4: EXCLUDE_V4, OUT6: []})
+        check_traffic(ctl, routed, routed)
+        rules = [row["rule"] for row in nft["table"]() if "rule" in row and "skuid" in str(row)]
+        assert {rule["chain"] for rule in rules} == {"output", "output_udp_icmp"}
+        checks.append(snapshot(label))
+
+    config["tun"].update({"include-uid-range": ["2:5", "4:9"], "mtu": 1401})
+    assert strict["update"](ctl, config).get("enable") is False
+    assert "netlink receive: file exists" in Path(home, "process.log").read_text()
+    assert device() is None and not nft["table"]() and strict["policy"]() == baseline
+    checks.append(snapshot("overlapping-nft-uid-intervals"))
+
+    for option in ("include-uid", "include-uid-range", "exclude-uid"):
+        del config["tun"][option]
+    assert strict["update"](ctl, config)["enable"]
+    await_sets({OUT4: EXCLUDE_V4, OUT6: []})
+    check_traffic(ctl, True, True)
+    return checks
+
+
 def run(binary, parent):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-provider-") as directory:
@@ -166,8 +201,9 @@ def run(binary, parent):
             checks.append(snapshot("provider-update-after-config-reload"))
 
             checks.extend(check_loopback(ctl, config))
-            index = device()["ifindex"]
             config["tun"]["loopback-address"] = []
+            checks.extend(check_uids(ctl, config, home, baseline))
+            index = device()["ifindex"]
             config["tun"]["dns-mode"] = "hijack"
             assert strict["update"](ctl, config)["enable"] and device()["ifindex"] != index
             await_sets({OUT4: EXCLUDE_V4, OUT6: []})
