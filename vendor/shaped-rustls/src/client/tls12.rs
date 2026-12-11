@@ -843,6 +843,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
                 self.config
                     .client_auth_cert_resolver
                     .as_ref(),
+                ProtocolVersion::TLSv1_2,
                 Some(&certreq.canames),
                 &signature_schemes,
                 None,

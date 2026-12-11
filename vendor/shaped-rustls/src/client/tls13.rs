@@ -1275,6 +1275,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             self.config
                 .client_auth_cert_resolver
                 .as_ref(),
+            ProtocolVersion::TLSv1_3,
             certreq
                 .extensions
                 .authority_names

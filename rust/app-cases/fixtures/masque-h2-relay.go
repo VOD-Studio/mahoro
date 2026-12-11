@@ -25,6 +25,7 @@ func main() {
 	port := flag.Int("port", 0, "listen port")
 	status := flag.Int("status", 200, "response status")
 	tls12 := flag.Bool("tls12", false, "only negotiate TLS 1.2")
+	tls12Signature := flag.String("tls12-signature", "", "force the TLS 1.2 ECDSA server signature (sha256, sha384 or sha512)")
 	sni := flag.String("sni", "consumer-masque.cloudflareclient.com", "expected TLS server name")
 	authority := flag.String("authority", "masque.example.test:443", "expected CONNECT authority")
 	flag.Parse()
@@ -104,9 +105,29 @@ func main() {
 			}
 		}),
 	}
-	if *tls12 {
+	if *tls12 || *tls12Signature != "" {
 		server.TLSConfig.MinVersion = tls.VersionTLS12
 		server.TLSConfig.MaxVersion = tls.VersionTLS12
+	}
+	if *tls12Signature != "" {
+		identity, err := tls.LoadX509KeyPair(*cert, *key)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var scheme tls.SignatureScheme
+		switch *tls12Signature {
+		case "sha256":
+			scheme = tls.ECDSAWithP256AndSHA256
+		case "sha384":
+			scheme = tls.ECDSAWithP384AndSHA384
+		case "sha512":
+			scheme = tls.ECDSAWithP521AndSHA512
+		default:
+			log.Fatal("invalid TLS 1.2 signature")
+		}
+		identity.SupportedSignatureAlgorithms = []tls.SignatureScheme{scheme}
+		server.TLSConfig.Certificates = []tls.Certificate{identity}
+		*cert, *key = "", ""
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)))
 	if err != nil {

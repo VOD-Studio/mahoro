@@ -15,14 +15,14 @@ type Mapping = (
     &'static [&'static dyn SignatureVerificationAlgorithm],
 );
 
+// TLS 1.3 only tries the first algorithm. TLS 1.2 allows the other curves.
+pub(crate) const ALGORITHMS: &[&dyn SignatureVerificationAlgorithm] =
+    &[&EcdsaSha512::P521, &EcdsaSha512::P256, &EcdsaSha512::P384];
+
 pub(crate) fn configure(provider: &mut CryptoProvider) {
     static MAPPING: OnceLock<Vec<Mapping>> = OnceLock::new();
     provider.signature_verification_algorithms.mapping = MAPPING.get_or_init(|| {
         let mut mapping = provider.signature_verification_algorithms.mapping.to_vec();
-        // TLS 1.3 takes the first algorithm and requires the matching P-521
-        // key. TLS 1.2 treats the scheme as ECDSA with SHA-512 on any curve.
-        const ALGORITHMS: &[&dyn SignatureVerificationAlgorithm] =
-            &[&EcdsaSha512::P521, &EcdsaSha512::P256, &EcdsaSha512::P384];
         mapping.push((SignatureScheme::ECDSA_NISTP521_SHA512, ALGORITHMS));
         mapping
     });

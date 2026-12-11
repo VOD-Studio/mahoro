@@ -251,9 +251,9 @@ pub fn client_config(
 }
 
 #[derive(Debug)]
-pub(crate) struct QuicVerifier {
-    pub(crate) certificates: Arc<dyn rustls::client::danger::ServerCertVerifier>,
-    pub(crate) provider: Arc<CryptoProvider>,
+struct QuicVerifier {
+    certificates: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    provider: Arc<CryptoProvider>,
 }
 
 impl ServerCertVerifier for QuicVerifier {

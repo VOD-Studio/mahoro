@@ -207,7 +207,11 @@ impl P521ClientKey {
         Ok(certified)
     }
 
-    fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn public_key_der(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    pub(crate) fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>, Error> {
         let signature: p521::ecdsa::DerSignature = self
             .key
             .sign_prehash(digest)

@@ -2,7 +2,7 @@
 """Replay P-521 and P-224 MASQUE compatibility in a Linux network namespace."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import runpy
 import socketserver
@@ -21,6 +21,26 @@ def build_relay(directory, mode):
     return relay
 
 
+@contextmanager
+def tcp_peer(h2):
+    far = h2["FAR"][0]
+    with ExitStack() as stack:
+        fd = stack.enter_context(h2["tun"]())
+        echo = stack.enter_context(socketserver.ThreadingTCPServer((far, 0), h2["TcpEcho"]))
+        echo.daemon_threads = True
+        target = stack.enter_context(h2["serving"](echo))
+        yield fd, far, target
+
+
+def exchange_tls12(binary, h2, relay, client, server, fd, far, target, fallback, *, signature=None):
+    ctl, mixed = h2["free_ports"](2)
+    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with h2["relay"](relay, server, client, fd, tls12=True, tls12_signature=signature) as (port, _):
+        config = h2["config"](mixed, port, client, server)
+        with h2["daemon"](binary, config, ctl, mixed, env=env):
+            h2["exchange_tcp"](mixed, far, target)
+
+
 def exercise_p224(binary, cases, relays, directory):
     h2, h3 = cases["h2"], cases["h3"]
     identity = h2["identity"]
@@ -30,18 +50,8 @@ def exercise_p224(binary, cases, relays, directory):
     modern_server = identity(directory, "relay-256", "P-256")
     fallback = directory / "fallback.log"
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-    far = h2["FAR"][0]
-    with ExitStack() as stack:
-        fd = stack.enter_context(h2["tun"]())
-        echo = stack.enter_context(socketserver.ThreadingTCPServer((far, 0), h2["TcpEcho"]))
-        echo.daemon_threads = True
-        target = stack.enter_context(h2["serving"](echo))
-
-        ctl, mixed = h2["free_ports"](2)
-        with h2["relay"](relays["h2"], legacy_server, legacy_client, fd, tls12=True) as (port, _):
-            config = h2["config"](mixed, port, legacy_client, legacy_server)
-            with h2["daemon"](binary, config, ctl, mixed, env=env):
-                h2["exchange_tcp"](mixed, far, target)
+    with tcp_peer(h2) as (fd, far, target):
+        exchange_tls12(binary, h2, relays["h2"], legacy_client, legacy_server, fd, far, target, fallback)
 
         ctl, mixed = h2["free_ports"](2)
         with h3["relay"](relays["h3"], modern_server, legacy_client, fd) as (port, _):
@@ -77,8 +87,17 @@ def main():
             client = identity(directory, "client-521", "P-521")
             server = identity(directory, "relay-521", "P-521")
             foreign = identity(directory, "wrong-pin", "P-256")
+            fallback = directory / "fallback.log"
             for mode in modes:
-                cases[mode]["exercise"](binary, relays[mode], client, server, foreign, directory / "fallback.log")
+                cases[mode]["exercise"](binary, relays[mode], client, server, foreign, fallback)
+            with tcp_peer(cases["h2"]) as (fd, far, target):
+                for signature in ("sha256", "sha384", "sha512"):
+                    exchange_tls12(
+                        binary, cases["h2"], relays["h2"], client, server, fd, far, target, fallback,
+                        signature=signature,
+                    )
+            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+            print(f"{binary}: P-521 HTTP/2 TLS 1.2 mutual authentication passed", flush=True)
 
 
 if __name__ == "__main__":

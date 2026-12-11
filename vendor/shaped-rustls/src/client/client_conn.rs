@@ -122,6 +122,16 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<sign::CertifiedKey>>;
 
+    /// Resolve client credentials for the negotiated protocol version.
+    fn resolve_for_version(
+        &self,
+        _version: ProtocolVersion,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        self.resolve(root_hint_subjects, sigschemes)
+    }
+
     /// Return true if the client only supports raw public keys.
     ///
     /// See [RFC 7250](https://www.rfc-editor.org/rfc/rfc7250).
