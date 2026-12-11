@@ -65,7 +65,7 @@
 | 0 | `component/geodata/strmatcher/` | 570 | 22 | 3 (1) | cgo-unit + wire | done (Full/Substr/Domain/Regex + MatcherGroup) |
 | 0 | `component/wildcard/` | 58 | 100 | 1 (1) | cgo-unit + wire | done (gate pass, 272/272 exact) |
 | 0 | `constant/features/` | 86 | 83 | 1 (1) | cgo-unit + wire | done (Cargo feature tags in mahoro-cli/core/tls/outbound) |
-| 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | open |
+| 0 | `test/util.go` | 42 | 97 | 3 (1) | cgo-unit + wire | done (The test harness holds real ephemeral TCP and UDP listeners and verifies TCP readiness. Pinned Go, standalone and Front Door passed 15 live workload profiles across DIRECT, Shadowsocks, Trojan, VMess and Snell, with TCP/UDP integrity and bidirectional 16 KiB transfers.) |
 | 1 | `common/xsync/` | 981 | 0 | 4 (0) | native-rust + app-replay | done (Native maps preserve the live controller tracker, NAT association and socket reuse, loopback cleanup, proxy health history, and TUIC v4/v5 UDP ownership. Pinned Go race tests and live controller, TProxy, UDP dispatch and TUIC traffic replays verified these consumers.) |
 | 1 | `log/` | 192 | 60 | 9 (0) | native-rust + app-replay | done (native console levels, nanosecond timestamps, colored/uncolored Go text formatting and independent controller filtering, with nine exact CLI cases and EasyTier lifecycle replay) |
 | 2 | `common/convert/` | 1373 | 0 | 7 (5) | cgo-unit + wire | in_progress (Native provider replay covers Base64 and HTTP, SOCKS, SS, SSR, Trojan, AnyTLS, Hysteria 1 and 2, TUIC, VLESS and VMess share links. Mieru conversion vectors pass. Runtime and remaining schemes and utilities need verification.) |
