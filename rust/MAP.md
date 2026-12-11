@@ -220,7 +220,7 @@
 | 0 | `android_tz.go` | 12 | 93 | 0 (0) | native-rust + app-replay | done (Startup Bionic offset, fractional and out-of-range offsets, CLI and age timestamps, and controller REST/WS timestamps verified against pinned Mihomo on Android API 37. Standalone and Front Door each passed 10/10.) |
 | 0 | `transport/mkcp/` | 1409 | 0 | 2 (0) | native-rust + app-replay | done (17 pinned Go wire vectors and 14 bidirectional stream cases with 128 KiB full duplex, loss and reordering. VMess inbound and outbound support UDP-only listeners, both network aliases, plaintext and TLS, SOCKS5 dialer-proxy and credential reload. Both default and ECH builds passed 136 live checks with the pinned Go binary, standalone Mahoro and Front Door.) |
 | 1 | `transport/openvpn/` | 4589 | 0 | 27 (9) | cgo-eligible | open |
-| 1 | `transport/sudoku/crypto/` | 481 | 15 | 6 (0) | native-rust + app-replay | open |
+| 1 | `transport/sudoku/crypto/` | 481 | 15 | 6 (0) | native-rust + app-replay | in_progress (Split key generation and shared seed derivation match pinned Go for public, split, master and literal keys, including ambiguous and noncanonical point encodings. Encrypted records and runtime wiring are pending.) |
 | 1 | `transport/sudoku/multiplex/` | 686 | 10 | 2 (0) | native-rust + app-replay | open |
 | 1 | `transport/sudoku/obfs/sudoku/` | 1330 | 0 | 9 (2) | cgo-eligible | open |
 | 2 | `transport/kcptun/` | 408 | 11 | 3 (0) | native-rust + app-replay | open |

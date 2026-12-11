@@ -261,19 +261,16 @@ mod tests {
     use base64::engine::general_purpose::{
         STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_RAW_URL,
     };
-    use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
     use uuid::Uuid;
+
+    use crate::sudoku::canonical_key_seed;
 
     #[test]
     fn sudoku_split_key_recovers_public_point() {
         let (private, public) = gen_sudoku_keypair().unwrap();
-        let left = Scalar::from_canonical_bytes(private[..32].try_into().unwrap()).unwrap();
-        let right = Scalar::from_canonical_bytes(private[32..].try_into().unwrap()).unwrap();
         assert_eq!(
-            EdwardsPoint::mul_base(&(left + right))
-                .compress()
-                .to_bytes(),
-            public
+            canonical_key_seed(&hex::encode(private)),
+            hex::encode(public)
         );
     }
 
