@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::io;
 
+use bytes::Bytes;
 use http::header::{AUTHORIZATION, HOST, REFERER};
-use http::uri::Scheme;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use http::uri::{PathAndQuery, Scheme};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use percent_encoding::percent_decode;
 
 use super::super::authority::{lookup_host, punycode_host, url_authority, wire_host};
@@ -19,6 +20,7 @@ pub(super) struct Redirect {
     host_override: Option<HeaderValue>,
     url_authority: String,
     empty_url_path: bool,
+    raw_query: Option<Bytes>,
     authorization: Option<HeaderValue>,
     referer: Option<HeaderValue>,
     fragment: Option<String>,
@@ -41,6 +43,7 @@ impl Redirect {
             host_override,
             url_authority: authority.to_owned(),
             empty_url_path: false,
+            raw_query: None,
             authorization: None,
             referer: None,
             fragment: None,
@@ -67,6 +70,22 @@ impl Redirect {
         Ok(host)
     }
 
+    pub fn set_wire_query<B>(&self, request: &mut Request<B>) -> io::Result<()> {
+        if let Some(raw) = &self.raw_query {
+            let h1 = hyper::ext::RawQuery::new(raw.clone()).ok_or_else(invalid_location)?;
+            let h2 = h2::ext::RawQuery::new(raw.clone()).ok_or_else(invalid_location)?;
+            request.extensions_mut().insert(h1);
+            request.extensions_mut().insert(h2);
+        }
+        Ok(())
+    }
+
+    fn query(&self) -> Option<&[u8]> {
+        self.raw_query
+            .as_deref()
+            .or_else(|| self.uri.query().map(str::as_bytes))
+    }
+
     pub fn follow(
         &mut self,
         status: StatusCode,
@@ -82,24 +101,31 @@ impl Redirect {
             return Err(io::Error::other("stopped after 10 redirects"));
         }
         let reference = Reference::parse(location.as_bytes())?;
-        let (uri, empty_url_path) = reference.resolve(&self.uri, self.empty_url_path)?;
+        let Resolved {
+            uri,
+            empty_url_path,
+            raw_query,
+        } = reference.resolve(self)?;
         self.referer =
             if self.uri.scheme() == Some(&Scheme::HTTPS) && uri.scheme() == Some(&Scheme::HTTP) {
                 None
             } else {
                 let scheme = self.uri.scheme_str().ok_or_else(invalid_location)?;
-                let path = self.uri.path_and_query().map_or("", |path| path.as_str());
                 let path = if self.empty_url_path {
-                    path.strip_prefix('/').unwrap_or(path)
+                    ""
                 } else {
-                    path
+                    self.uri.path()
                 };
-                let mut referer = format!("{scheme}://{}{path}", self.url_authority);
-                if let Some(fragment) = &self.fragment {
-                    referer.push('#');
-                    referer.push_str(fragment);
+                let mut referer = format!("{scheme}://{}{path}", self.url_authority).into_bytes();
+                if let Some(query) = self.query() {
+                    referer.push(b'?');
+                    referer.extend_from_slice(query);
                 }
-                Some(HeaderValue::from_bytes(referer.as_bytes()).map_err(io::Error::other)?)
+                if let Some(fragment) = &self.fragment {
+                    referer.push(b'#');
+                    referer.extend_from_slice(fragment.as_bytes());
+                }
+                Some(HeaderValue::from_bytes(&referer).map_err(io::Error::other)?)
             };
         if reference.scheme.is_some()
             || self.host_override.as_ref().is_some_and(|host| {
@@ -145,9 +171,16 @@ impl Redirect {
         }
         self.uri = uri;
         self.empty_url_path = empty_url_path;
+        self.raw_query = raw_query;
         self.requests += 1;
         Ok(true)
     }
+}
+
+struct Resolved {
+    uri: Uri,
+    empty_url_path: bool,
+    raw_query: Option<Bytes>,
 }
 
 struct Reference<'a> {
@@ -161,10 +194,16 @@ struct Reference<'a> {
 
 impl<'a> Reference<'a> {
     fn parse(location: &'a [u8]) -> io::Result<Self> {
-        if location.iter().any(u8::is_ascii_control) {
+        let (reference, fragment) = split(location, b'#');
+        if reference.iter().any(u8::is_ascii_control)
+            || fragment.is_some_and(|fragment| {
+                fragment
+                    .iter()
+                    .any(|&byte| byte.is_ascii_control() && byte != b'\t')
+            })
+        {
             return Err(invalid_location());
         }
-        let (reference, fragment) = split(location, b'#');
         let fragment = fragment.filter(|fragment| !fragment.is_empty());
         let (mut path, query) = split(reference, b'?');
         let mut scheme = None;
@@ -213,7 +252,7 @@ impl<'a> Reference<'a> {
         })
     }
 
-    fn resolve(&self, base: &Uri, empty_base_path: bool) -> io::Result<(Uri, bool)> {
+    fn resolve(&self, base: &Redirect) -> io::Result<Resolved> {
         let new_origin =
             self.scheme.is_some() || self.authority.is_some_and(|host| !host.is_empty());
         let authority = if new_origin {
@@ -224,7 +263,8 @@ impl<'a> Reference<'a> {
                 true,
             )?
         } else {
-            base.authority()
+            base.uri
+                .authority()
                 .ok_or_else(invalid_location)?
                 .as_str()
                 .to_owned()
@@ -232,39 +272,41 @@ impl<'a> Reference<'a> {
         let scheme = self
             .scheme
             .as_ref()
-            .or(base.scheme())
+            .or(base.uri.scheme())
             .ok_or_else(invalid_location)?;
-        let old_path = if new_origin || empty_base_path {
+        let old_path = if new_origin || base.empty_url_path {
             ""
         } else {
-            base.path()
+            base.uri.path()
         };
         let path = resolve_path(old_path, &escaped_component(self.path, false));
-        let empty_path = path.is_empty();
-        let mut path = if empty_path { "/".to_owned() } else { path };
+        let empty_url_path = path.is_empty();
+        let path = if empty_url_path { "/" } else { &path };
         let query = self.query.or_else(|| {
             (!new_origin && self.path.is_empty())
-                .then(|| {
-                    base.query()
-                        .filter(|query| !query.is_empty())
-                        .map(str::as_bytes)
-                })
+                .then(|| base.query().filter(|query| !query.is_empty()))
                 .flatten()
         });
-        if let Some(query) = query {
-            path.push('?');
-            match str::from_utf8(query) {
-                Ok(raw) if !raw.contains(' ') => path.push_str(raw),
-                _ => path.push_str(&encode_bytes(query.iter().copied(), u8::is_ascii_graphic)),
-            }
-        }
-        Uri::builder()
+        let path_with_query = query
+            .and_then(|raw| str::from_utf8(raw).ok())
+            .and_then(|query| format!("{path}?{query}").parse::<PathAndQuery>().ok());
+        let raw_query = if path_with_query.is_none() {
+            query.map(Bytes::copy_from_slice)
+        } else {
+            None
+        };
+        let path_and_query = path_with_query.map_or_else(|| path.parse(), Ok);
+        let uri = Uri::builder()
             .scheme(scheme.clone())
             .authority(authority)
-            .path_and_query(path)
+            .path_and_query(path_and_query.map_err(io::Error::other)?)
             .build()
-            .map(|uri| (uri, empty_path))
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        Ok(Resolved {
+            uri,
+            empty_url_path,
+            raw_query,
+        })
     }
 }
 
@@ -608,3 +650,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod raw_query_tests;

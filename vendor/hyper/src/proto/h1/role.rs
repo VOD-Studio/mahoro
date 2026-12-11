@@ -1246,8 +1246,23 @@ impl Http1Transaction for Client {
 
         extend(dst, msg.head.subject.0.as_str().as_bytes());
         extend(dst, b" ");
-        //TODO: add API to http::Uri to encode without std::fmt
-        let _ = write!(FastWrite(dst), "{} ", msg.head.subject.1);
+        let uri = &msg.head.subject.1;
+        let raw_query = msg.head.extensions.get::<crate::ext::RawQuery>();
+        if let Some(query) = raw_query
+            .filter(|_| msg.head.subject.0 != Method::CONNECT && uri.path().starts_with('/'))
+        {
+            let target = uri.to_string();
+            let target = target
+                .split_once('?')
+                .map_or(target.as_str(), |(path, _)| path);
+            extend(dst, target.as_bytes());
+            extend(dst, b"?");
+            extend(dst, query.as_bytes());
+            extend(dst, b" ");
+        } else {
+            //TODO: add API to http::Uri to encode without std::fmt
+            let _ = write!(FastWrite(dst), "{} ", uri);
+        }
 
         match msg.head.version {
             Version::HTTP_10 => extend(dst, b"HTTP/1.0"),

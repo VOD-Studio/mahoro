@@ -14,7 +14,7 @@ pub enum Header<T = HeaderName> {
     Authority(BytesStr),
     Method(Method),
     Scheme(BytesStr),
-    Path(BytesStr),
+    Path(Bytes),
     Protocol(Protocol),
     Status(StatusCode),
 }
@@ -80,7 +80,7 @@ impl Header {
                     Ok(Header::Scheme(value))
                 }
                 b"path" => {
-                    let value = BytesStr::try_from(value)?;
+                    std::str::from_utf8(&value)?;
                     Ok(Header::Path(value))
                 }
                 b"protocol" => {
@@ -236,7 +236,10 @@ impl<'a> Name<'a> {
             Name::Authority => Ok(Header::Authority(BytesStr::try_from(value)?)),
             Name::Method => Ok(Header::Method(Method::from_bytes(&value)?)),
             Name::Scheme => Ok(Header::Scheme(BytesStr::try_from(value)?)),
-            Name::Path => Ok(Header::Path(BytesStr::try_from(value)?)),
+            Name::Path => {
+                std::str::from_utf8(&value)?;
+                Ok(Header::Path(value))
+            }
             Name::Protocol => Ok(Header::Protocol(Protocol::try_from(value)?)),
             Name::Status => {
                 match StatusCode::from_bytes(&value) {
@@ -304,5 +307,20 @@ impl AsRef<[u8]> for BytesStr {
 impl fmt::Debug for BytesStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_utf8_incoming_path_for_literal_or_indexed_names() {
+        let raw = Bytes::from_static(b"/step?q=\xff");
+        assert_eq!(
+            Header::new(Bytes::from_static(b":path"), raw.clone()),
+            Err(DecoderError::InvalidUtf8)
+        );
+        assert_eq!(Name::Path.into_entry(raw), Err(DecoderError::InvalidUtf8));
     }
 }

@@ -141,7 +141,7 @@ use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
 use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{uri, HeaderMap, Method, Request, Response, Version};
 use std::fmt;
 use std::future::Future;
@@ -1648,6 +1648,7 @@ impl Peer {
         request: Request<()>,
         protocol: Option<Protocol>,
         authority: Option<crate::ext::ConnectAuthority>,
+        raw_query: Option<crate::ext::RawQuery>,
         end_of_stream: bool,
     ) -> Result<Headers, SendError> {
         use http::request::Parts;
@@ -1668,7 +1669,21 @@ impl Peer {
 
         // Build the set pseudo header set. All requests will include `method`
         // and `path`.
+        let raw_path = raw_query
+            .filter(|_| !is_connect && uri.path().starts_with('/'))
+            .map(|query| {
+                let path = uri.path().as_bytes();
+                let query = query.as_bytes();
+                let mut path_and_query = BytesMut::with_capacity(path.len() + 1 + query.len());
+                path_and_query.extend_from_slice(path);
+                path_and_query.extend_from_slice(b"?");
+                path_and_query.extend_from_slice(query);
+                path_and_query.freeze()
+            });
         let mut pseudo = Pseudo::request(method, uri, protocol);
+        if let Some(path) = raw_path {
+            pseudo.path = Some(path);
+        }
         if let Some(authority) = authority.filter(|_| plain_connect) {
             pseudo.set_authority(authority.into_inner());
         }

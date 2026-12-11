@@ -6,7 +6,7 @@ use crate::hpack::{self, BytesStr};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{uri, HeaderMap, Method, Request, StatusCode, Uri};
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use std::fmt;
 use std::io::Cursor;
@@ -70,7 +70,7 @@ pub struct Pseudo {
     pub method: Option<Method>,
     pub scheme: Option<BytesStr>,
     pub authority: Option<BytesStr>,
-    pub path: Option<BytesStr>,
+    pub path: Option<Bytes>,
     pub protocol: Option<Protocol>,
 
     // Response
@@ -566,15 +566,15 @@ impl Pseudo {
         } else {
             let path = parts
                 .path_and_query
-                .map(|v| BytesStr::from(v.as_str()))
-                .unwrap_or(BytesStr::from_static(""));
+                .map(|value| Bytes::copy_from_slice(value.as_str().as_bytes()))
+                .unwrap_or_default();
 
             let path = if !path.is_empty() {
                 path
             } else if method == Method::OPTIONS {
-                BytesStr::from_static("*")
+                Bytes::from_static(b"*")
             } else {
-                BytesStr::from_static("/")
+                Bytes::from_static(b"/")
             };
 
             (parts.scheme, Some(path))
@@ -889,7 +889,7 @@ impl HeaderBlock {
         }
 
         macro_rules! set_pseudo {
-            ($field:ident, $val:expr) => {{
+            ($field:ident, $val:expr, $value_len:expr) => {{
                 if reg {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
                     malformed = true;
@@ -898,8 +898,7 @@ impl HeaderBlock {
                     malformed = true;
                 } else {
                     let __val = $val;
-                    headers_size +=
-                        decoded_header_size(stringify!($field).len() + 1, __val.as_str().len());
+                    headers_size += decoded_header_size(stringify!($field).len() + 1, $value_len);
                     if check_size!().is_break() {
                         return ControlFlow::Break(());
                     }
@@ -919,6 +918,7 @@ impl HeaderBlock {
         let res = decoder.decode(&mut cursor, |header| {
             use crate::hpack::Header::*;
 
+            let value_len = header.value_slice().len();
             match header {
                 Field { name, value } => {
                     // Connection level header fields are not supported and must
@@ -957,12 +957,12 @@ impl HeaderBlock {
                         }
                     }
                 }
-                Authority(v) => set_pseudo!(authority, v),
-                Method(v) => set_pseudo!(method, v),
-                Scheme(v) => set_pseudo!(scheme, v),
-                Path(v) => set_pseudo!(path, v),
-                Protocol(v) => set_pseudo!(protocol, v),
-                Status(v) => set_pseudo!(status, v),
+                Authority(v) => set_pseudo!(authority, v, value_len),
+                Method(v) => set_pseudo!(method, v, value_len),
+                Scheme(v) => set_pseudo!(scheme, v, value_len),
+                Path(v) => set_pseudo!(path, v, value_len),
+                Protocol(v) => set_pseudo!(protocol, v, value_len),
+                Status(v) => set_pseudo!(status, v, value_len),
             }
 
             ControlFlow::Continue(())
@@ -1024,7 +1024,12 @@ impl HeaderBlock {
             + pseudo_size!(scheme)
             + pseudo_size!(status)
             + pseudo_size!(authority)
-            + pseudo_size!(path)
+            + self
+                .pseudo
+                .path
+                .as_ref()
+                .map(|path| decoded_header_size(b":path".len(), path.len()))
+                .unwrap_or(0)
             + self.field_size
     }
 }
@@ -1163,7 +1168,7 @@ mod test {
                 method: Method::CONNECT.into(),
                 authority: BytesStr::from_static("example.com:8443").into(),
                 scheme: BytesStr::from_static("https").into(),
-                path: BytesStr::from_static("/").into(),
+                path: Bytes::from_static(b"/").into(),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1179,7 +1184,7 @@ mod test {
                 method: Method::CONNECT.into(),
                 authority: BytesStr::from_static("example.com:8443").into(),
                 scheme: BytesStr::from_static("https").into(),
-                path: BytesStr::from_static("/test").into(),
+                path: Bytes::from_static(b"/test").into(),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1195,7 +1200,7 @@ mod test {
                 method: Method::CONNECT.into(),
                 authority: BytesStr::from_static("example.com").into(),
                 scheme: BytesStr::from_static("http").into(),
-                path: BytesStr::from_static("/a/b/c").into(),
+                path: Bytes::from_static(b"/a/b/c").into(),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1212,7 +1217,7 @@ mod test {
             Pseudo {
                 method: Method::OPTIONS.into(),
                 authority: BytesStr::from_static("example.com:8080").into(),
-                path: BytesStr::from_static("*").into(),
+                path: Bytes::from_static(b"*").into(),
                 ..Default::default()
             }
         );
@@ -1325,7 +1330,7 @@ mod test {
                     method: method.clone().into(),
                     authority: BytesStr::from_static("example.com:8080").into(),
                     scheme: BytesStr::from_static("http").into(),
-                    path: BytesStr::from_static("/").into(),
+                    path: Bytes::from_static(b"/").into(),
                     ..Default::default()
                 }
             );
@@ -1339,7 +1344,7 @@ mod test {
                     method: method.into(),
                     authority: BytesStr::from_static("example.com").into(),
                     scheme: BytesStr::from_static("https").into(),
-                    path: BytesStr::from_static("/a/b/c").into(),
+                    path: Bytes::from_static(b"/a/b/c").into(),
                     ..Default::default()
                 }
             );

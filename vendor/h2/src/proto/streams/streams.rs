@@ -287,6 +287,8 @@ where
             request.headers_mut().remove(http::header::HOST);
         }
 
+        let raw_query = request.extensions_mut().remove::<crate::ext::RawQuery>();
+
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
 
@@ -340,6 +342,7 @@ where
             request,
             protocol,
             authority,
+            raw_query,
             end_of_stream,
         )?;
 

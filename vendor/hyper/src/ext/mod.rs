@@ -70,6 +70,11 @@ pub use request_flushed::on_request_flushed;
 #[cfg(all(feature = "http1", feature = "client"))]
 pub(crate) use request_flushed::OnRequestFlushed;
 
+#[cfg(all(feature = "http1", feature = "client"))]
+mod raw_query;
+#[cfg(all(feature = "http1", feature = "client"))]
+pub use raw_query::RawQuery;
+
 #[cfg(feature = "http2")]
 /// Extension type representing the `:protocol` pseudo-header in HTTP/2.
 ///

@@ -365,6 +365,7 @@ impl Transport {
                 .map_err(invalid_input)?;
             *req.headers_mut() = request_headers;
             req.extensions_mut().insert(h2::ext::OmitHost);
+            redirect.set_wire_query(&mut req)?;
             let mut capture = capture_connection(&mut req);
             let written = RequestWritten::arm(&mut req);
             let response = written

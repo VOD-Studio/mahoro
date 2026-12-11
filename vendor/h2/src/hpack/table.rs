@@ -758,9 +758,9 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
             "https" => Some((7, true)),
             _ => Some((6, false)),
         },
-        Header::Path(ref v) => match &**v {
-            "/" => Some((4, true)),
-            "/index.html" => Some((5, true)),
+        Header::Path(ref v) => match v.as_ref() {
+            b"/" => Some((4, true)),
+            b"/index.html" => Some((5, true)),
             _ => Some((4, false)),
         },
         Header::Protocol(..) => None,
