@@ -181,6 +181,7 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
+    parser.add_argument("--inbound-only", action="store_true", help="use only the pinned outbound")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -199,9 +200,10 @@ def main():
                 binary = str(Path(binary).resolve())
                 actual = verify(original, binary, cover, tcp, datagram, **options)
                 assert actual == expected, (actual, expected)
-                actual = verify(binary, original, cover, tcp, datagram, **options)
-                assert actual == expected, (actual, expected)
-        if args.build:
+                if not args.inbound_only:
+                    actual = verify(binary, original, cover, tcp, datagram, **options)
+                    assert actual == expected, (actual, expected)
+        if args.build and not args.inbound_only:
             build = str(Path(args.build).resolve())
             actual = verify(build, build, cover, tcp, datagram, **options)
             assert actual == expected, (actual, expected)
