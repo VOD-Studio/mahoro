@@ -2,13 +2,14 @@
 
 use std::borrow::Cow;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
+use mahoro_net::interfaces::scoped_socket_address;
 use mahoro_tls::{
     ca::{global_trust_roots, system_trust_roots},
     client::TlsClient,
@@ -897,24 +898,6 @@ fn authority_host(host: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(host)
     }
-}
-
-fn scoped_socket_address(host: &str, port: u16) -> Option<SocketAddr> {
-    let (address, zone) = host.split_once('%')?;
-    if zone.is_empty() {
-        return None;
-    }
-    let address = address.parse::<Ipv6Addr>().ok()?;
-    if let Some(ipv4) = address.to_ipv4_mapped() {
-        return Some(SocketAddr::new(ipv4.into(), port));
-    }
-    let scope = mahoro_net::interfaces::interfaces()
-        .and_then(|table| table.by_name(zone).map(|interface| interface.index))
-        .unwrap_or_else(|_| {
-            let digits = zone.bytes().take_while(u8::is_ascii_digit).count();
-            zone[..digits].parse().unwrap_or(0)
-        });
-    Some(SocketAddrV6::new(address, port, 0, scope).into())
 }
 
 struct CachedRoute {

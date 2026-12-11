@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use mahoro_common::metadata::ScopedIpv6;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
 /// Maximum age before re-stating the system hosts file (matches `cacheMaxAge = 5s`).
@@ -18,11 +19,23 @@ const SYSTEM_HOSTS_MAX_AGE: Duration = Duration::from_secs(5);
 pub enum HostValue {
     /// Static IPv4 or IPv6 address.
     Ip(IpAddr),
+    /// An IPv6 address with its local interface zone retained for dialing.
+    ScopedIpv6(ScopedIpv6),
     /// Domain alias (`hosts: { 'a.example': 'b.example' }`).
     Domain(String),
 }
 
 impl HostValue {
+    /// Returns the address bytes without any local zone.
+    #[must_use]
+    pub fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ip(ip) => Some(*ip),
+            Self::ScopedIpv6(scope) => Some(scope.address.into()),
+            Self::Domain(_) => None,
+        }
+    }
+
     /// Parses a string as a literal IP if possible, otherwise as a domain alias.
     #[must_use]
     pub fn parse(raw: &str) -> Self {

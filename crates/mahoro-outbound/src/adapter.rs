@@ -28,6 +28,7 @@ use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{Dialer, TcpConnection};
+use mahoro_net::interfaces::scoped_ipv6_socket;
 use mahoro_net::tcp_brutal::BrutalSocket;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -801,6 +802,13 @@ pub async fn resolve_direct_udp_target(
     metadata: &Metadata,
     preference: DirectIpPreference,
 ) -> io::Result<SocketAddr> {
+    if let Some(scope) = metadata.scoped_destination() {
+        return Ok(scoped_ipv6_socket(
+            scope.address,
+            &scope.zone,
+            metadata.dst_port,
+        ));
+    }
     if metadata.dst_ip.is_some() {
         return resolve_udp_target(resolver, metadata).await;
     }
@@ -813,11 +821,10 @@ pub async fn resolve_direct_udp_target(
         None => resolver.resolve_real_ip(&metadata.host).await,
     };
     let preferred = preference.preferred().unwrap_or(IpFamily::V4);
-    let ip = address
+    address
         .map_err(io::Error::other)?
-        .choose_ip(preferred)
-        .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?;
-    Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
+        .choose_socket_addr(preferred, metadata.dst_port)
+        .ok_or_else(|| io::Error::other("UDP destination did not resolve"))
 }
 
 pub struct TrackedDatagram {

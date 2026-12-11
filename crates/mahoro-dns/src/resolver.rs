@@ -24,7 +24,9 @@ use hyper::header::HeaderValue;
 use ipnet::IpNet;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
+use mahoro_common::metadata::ScopedIpv6;
 use mahoro_net::dialer::{DialOptions, Dialer};
+use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
@@ -516,6 +518,9 @@ pub struct ResolveResult {
     pub ttl: u32,
     pub from_fakeip: bool,
     pub from_cache: bool,
+    // Hosts can have the same IPv6 address on more than one interface.
+    // Keep the zone alongside its position in the ordered address list.
+    scopes: Vec<(usize, ScopedIpv6)>,
 }
 
 impl ResolveResult {
@@ -528,12 +533,41 @@ impl ResolveResult {
     /// Selects one address at random in the preferred family, falling back to the other family.
     #[must_use]
     pub fn choose_ip(&self, preferred: IpFamily) -> Option<IpAddr> {
-        let ips = self.ips.iter().map(IpAddr::to_canonical);
+        self.choose_address_index(preferred)
+            .map(|index| self.ips[index].to_canonical())
+    }
+
+    /// Selects a destination using the same address-family rule as `choose_ip`.
+    #[must_use]
+    pub fn choose_socket_addr(&self, preferred: IpFamily, port: u16) -> Option<SocketAddr> {
+        self.choose_address_index(preferred)
+            .map(|index| canonical_socket_address(self.socket_addr(index, port)))
+    }
+
+    /// Returns socket endpoints in resolver order, retaining any configured zone.
+    pub fn socket_addrs(&self, port: u16) -> impl Iterator<Item = SocketAddr> + '_ {
+        (0..self.ips.len()).map(move |index| self.socket_addr(index, port))
+    }
+
+    fn choose_address_index(&self, preferred: IpFamily) -> Option<usize> {
+        let indexes = 0..self.ips.len();
         let mut rng = rand::rng();
-        ips.clone()
-            .filter(|ip| preferred.matches(*ip))
+        indexes
+            .clone()
+            .filter(|index| preferred.matches(self.ips[*index]))
             .choose(&mut rng)
-            .or_else(|| ips.choose(&mut rng))
+            .or_else(|| indexes.choose(&mut rng))
+    }
+
+    fn socket_addr(&self, index: usize, port: u16) -> SocketAddr {
+        if let Ok(scope_index) = self
+            .scopes
+            .binary_search_by_key(&index, |(index, _)| *index)
+        {
+            let scope = &self.scopes[scope_index].1;
+            return scoped_ipv6_socket(scope.address, &scope.zone, port);
+        }
+        SocketAddr::new(self.ips[index], port)
     }
 }
 
@@ -878,6 +912,7 @@ impl DnsResolver {
                 ttl: MAX_CACHE_TTL_SECS,
                 from_fakeip: false,
                 from_cache: false,
+                scopes: Vec::new(),
             });
         }
 
@@ -886,19 +921,21 @@ impl DnsResolver {
         // 1. Custom & system hosts lookup.
         if let Some(entries) = self.config.hosts.lookup(&lowered) {
             let mut ips = Vec::new();
+            let mut scopes = Vec::new();
             let mut alias = None;
             for entry in entries {
-                match entry {
-                    HostValue::Ip(ip) => {
-                        if family.is_none_or(|family| family.matches(ip)) {
-                            ips.push(ip.to_canonical());
-                        }
+                if let Some(ip) = entry
+                    .ip()
+                    .filter(|ip| family.is_none_or(|family| family.matches(*ip)))
+                {
+                    if let HostValue::ScopedIpv6(scope) = entry {
+                        scopes.push((ips.len(), scope));
                     }
-                    HostValue::Domain(target) => {
-                        if alias.is_none() {
-                            alias = Some(target);
-                        }
-                    }
+                    ips.push(ip.to_canonical());
+                } else if let HostValue::Domain(target) = entry
+                    && alias.is_none()
+                {
+                    alias = Some(target);
                 }
             }
             if !ips.is_empty() {
@@ -907,6 +944,7 @@ impl DnsResolver {
                     ttl: 60,
                     from_fakeip: false,
                     from_cache: false,
+                    scopes,
                 });
             }
             if let Some(next_host) = alias {
@@ -940,6 +978,7 @@ impl DnsResolver {
                     ttl: self.config.fakeip_ttl,
                     from_fakeip: true,
                     from_cache: false,
+                    scopes: Vec::new(),
                 });
             }
         }
@@ -987,6 +1026,7 @@ impl DnsResolver {
             ttl: clamped_ttl,
             from_fakeip: false,
             from_cache,
+            scopes: Vec::new(),
         })
     }
 
@@ -1032,16 +1072,12 @@ impl DnsResolver {
         {
             let ips: Vec<_> = hosts
                 .iter()
-                .filter_map(|host| match host {
-                    HostValue::Ip(ip)
-                        if matches!(
-                            (qtype, ip),
-                            (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-                        ) =>
-                    {
-                        Some(*ip)
-                    }
-                    _ => None,
+                .filter_map(HostValue::ip)
+                .filter(|ip| {
+                    matches!(
+                        (qtype, ip),
+                        (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                    )
                 })
                 .collect();
             if !ips.is_empty() {
@@ -1559,6 +1595,9 @@ async fn resolve_bootstrap_addrs(
         .flatten()
         .filter_map(|entry| match entry {
             HostValue::Ip(ip) if ipv6 || ip.is_ipv4() => Some(SocketAddr::new(ip, port)),
+            HostValue::ScopedIpv6(scope) if ipv6 => {
+                Some(scoped_ipv6_socket(scope.address, &scope.zone, port))
+            }
             _ => None,
         })
         .collect();
@@ -2248,6 +2287,48 @@ mod tests {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
+
+    #[test]
+    fn socket_addresses_keep_each_zone_for_repeated_ipv6_bytes() {
+        let address = "fe80::1234".parse().unwrap();
+        let v4 = Ipv4Addr::LOCALHOST.into();
+        let resolved = super::ResolveResult {
+            ips: vec![address, v4, address],
+            ttl: 60,
+            from_fakeip: false,
+            from_cache: false,
+            scopes: vec![
+                (
+                    0,
+                    super::ScopedIpv6 {
+                        address: "fe80::1234".parse().unwrap(),
+                        zone: "40001".to_owned(),
+                    },
+                ),
+                (
+                    2,
+                    super::ScopedIpv6 {
+                        address: "fe80::1234".parse().unwrap(),
+                        zone: "40002".to_owned(),
+                    },
+                ),
+            ],
+        };
+        let expected = [
+            "[fe80::1234%40001]:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            "[fe80::1234%40002]:443".parse().unwrap(),
+        ];
+        assert_eq!(resolved.socket_addrs(443).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            resolved.choose_socket_addr(super::IpFamily::V4, 443),
+            Some(expected[1])
+        );
+        let preferred_v6 = resolved.choose_socket_addr(super::IpFamily::V6, 443);
+        assert!(
+            matches!(preferred_v6, Some(address) if address == expected[0] || address == expected[2])
+        );
+    }
 
     use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
     use hickory_proto::rr::{RData, Record, RecordType};

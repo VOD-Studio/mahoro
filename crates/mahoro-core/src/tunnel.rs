@@ -54,6 +54,14 @@ use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 use crate::udp::UdpPacket;
 use crate::udp_dispatch::UdpDispatcher;
 
+fn set_hosts_destination(metadata: &mut Metadata, destination: HostValue) {
+    metadata.dst_ip = destination.ip().map(|ip| ip.to_canonical());
+    metadata.dst_ip_scope = match destination {
+        HostValue::ScopedIpv6(scope) => Some(scope),
+        _ => None,
+    };
+}
+
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
     chrono::DateTime::from_timestamp(timestamp as i64, 0)
         .unwrap_or_default()
@@ -1075,9 +1083,10 @@ impl Tunnel {
 
     async fn match_proxy_for_destination(&self, metadata: &mut Metadata) -> MatchOutcome {
         if !metadata.host.is_empty()
-            && let Some(HostValue::Ip(ip)) = self.resolver.host_override(&metadata.host)
+            && let Some(destination) = self.resolver.host_override(&metadata.host)
+            && destination.ip().is_some()
         {
-            metadata.dst_ip = Some(ip.to_canonical());
+            set_hosts_destination(metadata, destination);
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
         let mut process_pending = (mahoro_net::process::SUPPORTED
@@ -1222,11 +1231,12 @@ impl Tunnel {
             if resolver.is_fakeip(dst_ip) {
                 metadata.dns_mode = DnsMode::FakeIp;
                 metadata.dst_ip = None;
+                metadata.dst_ip_scope = None;
             } else {
                 metadata.dns_mode = DnsMode::Mapping;
                 match resolver.host_override(&metadata.host) {
-                    Some(HostValue::Ip(ip)) => metadata.dst_ip = Some(ip.to_canonical()),
                     Some(HostValue::Domain(host)) => metadata.host = host,
+                    Some(destination) => set_hosts_destination(metadata, destination),
                     None => {}
                 }
             }
@@ -1332,11 +1342,12 @@ impl Tunnel {
         let matched = self.match_inbound(&mut metadata).await?;
         let ctx = self.dial_context();
         let hosts_target = if !metadata.host.is_empty()
-            && let Some(HostValue::Ip(ip)) = self.resolver.host_override(&metadata.host)
+            && let Some(destination) = self.resolver.host_override(&metadata.host)
+            && let Some(ip) = destination.ip()
             && !self.resolver.is_fakeip(ip)
         {
             metadata.dns_mode = DnsMode::Hosts;
-            metadata.dst_ip = Some(ip.to_canonical());
+            set_hosts_destination(&mut metadata, destination);
             Some(metadata.pure())
         } else {
             None

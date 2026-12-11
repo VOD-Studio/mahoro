@@ -22,6 +22,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
+use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration, LoopbackRejection};
 use mahoro_tls::ca::parse_fingerprint;
 use mahoro_tls::client::{TlsClient, TlsClientOptions, connect_with_finalized_hello};
@@ -732,25 +733,36 @@ impl DirectAdapter {
                 || metadata.host.is_empty()
                 || metadata.inbound_type == InboundType::Inner
         });
-        let socket_addrs = |ips: Vec<IpAddr>| {
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip.to_canonical(), metadata.dst_port))
-                .collect::<Vec<_>>()
-        };
         let resolver = direct.unwrap_or(&ctx.resolver);
         let preference = self.config.ip_preference;
         let addrs = if let Some(family) = preference.only() {
             let host = ip.map_or_else(|| metadata.host.clone(), |ip| ip.to_string());
-            socket_addrs(
-                resolver
-                    .resolve_real_ip_family(&host, family)
-                    .await
-                    .map_err(io::Error::other)?
-                    .ips,
-            )
+            resolver
+                .resolve_real_ip_family(&host, family)
+                .await
+                .map_err(io::Error::other)?
+                .socket_addrs(metadata.dst_port)
+                .map(canonical_socket_address)
+                .collect()
+        } else if ip.is_none() && !metadata.host.is_empty() {
+            resolver
+                .resolve_real_ip(&metadata.host)
+                .await
+                .map_err(io::Error::other)?
+                .socket_addrs(metadata.dst_port)
+                .collect()
         } else {
             resolve_target_addrs(&metadata.host, ip, metadata.dst_port, resolver).await?
         };
+        if ip.is_some()
+            && let Some(scope) = metadata.scoped_destination()
+        {
+            return Ok(vec![scoped_ipv6_socket(
+                scope.address,
+                &scope.zone,
+                metadata.dst_port,
+            )]);
+        }
         Ok(addrs)
     }
 }
@@ -789,10 +801,7 @@ impl DatagramSocket for DirectDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let (len, source) = self.socket.recv_from(buffer).await?;
-            Ok((
-                len,
-                SocketAddr::new(source.ip().to_canonical(), source.port()),
-            ))
+            Ok((len, canonical_socket_address(source)))
         })
     }
 }

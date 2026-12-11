@@ -222,20 +222,14 @@ impl Tunnel {
                     Ok(None) => continue,
                     Err(_) => return Ok(()),
                 };
-                let source_ip = restored_ips
+                let source = restored_ips
                     .lock()
                     .expect("UDP destination map")
                     .get(&from.ip())
-                    .copied()
-                    .unwrap_or(from.ip());
+                    .map_or(from, |ip| SocketAddr::new(*ip, from.port()));
                 tracker.0.record_download(size as i64);
                 let reply = reply.lock().expect("UDP reply target").clone();
-                write_back(
-                    reply,
-                    SocketAddr::new(source_ip, from.port()),
-                    buffer[..size].to_vec(),
-                )
-                .await?;
+                write_back(reply, source, buffer[..size].to_vec()).await?;
             }
         };
         tokio::select! {

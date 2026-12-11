@@ -1,7 +1,7 @@
 //! Per-connection routing metadata mirroring `reference/mihomo/constant/metadata.go`.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use serde::{Serialize, Serializer};
 
@@ -186,6 +186,13 @@ fn serialize_opt_ip<S: Serializer>(val: &Option<IpAddr>, serializer: S) -> Resul
     }
 }
 
+/// A configured IPv6 destination and its interface name or index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedIpv6 {
+    pub address: Ipv6Addr,
+    pub zone: String,
+}
+
 /// Connection routing metadata mirroring `constant.Metadata` (`constant/metadata.go:190`).
 ///
 /// JSON field names and string-encoded ports match mihomo's External Controller `/connections`
@@ -204,6 +211,9 @@ pub struct Metadata {
     /// Destination IP address.
     #[serde(rename = "destinationIP", serialize_with = "serialize_opt_ip")]
     pub dst_ip: Option<IpAddr>,
+    /// Local zone associated with a selected Hosts destination.
+    #[serde(skip)]
+    pub dst_ip_scope: Option<ScopedIpv6>,
     /// Source GeoIP lookup codes (`None` = never queried -> JSON `null`; `Some([])` -> JSON `[]`).
     #[serde(rename = "sourceGeoIP")]
     pub src_geo_ip: Option<Vec<String>>,
@@ -266,6 +276,14 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Returns the destination scope while it still corresponds to the selected IP.
+    #[must_use]
+    pub fn scoped_destination(&self) -> Option<&ScopedIpv6> {
+        self.dst_ip_scope
+            .as_ref()
+            .filter(|scope| self.dst_ip == Some(scope.address.into()))
+    }
+
     /// Returns the host used by domain rules (`SniffHost` if non-empty, else `Host`).
     #[must_use]
     pub fn rule_host(&self) -> &str {
