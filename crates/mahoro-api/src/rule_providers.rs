@@ -6,6 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{MethodRouter, put};
 use mahoro_core::rule_provider::RuleProvider;
+use mahoro_outbound::provider::VehicleType;
 use serde_json::{Value, json};
 
 use crate::{ApiError, Controller};
@@ -21,7 +22,7 @@ pub async fn list(State(state): State<Controller>) -> Result<Json<Value>, ApiErr
         .into_iter()
         .map(|(name, provider)| {
             let info = provider.info();
-            let provider_type = if info.vehicle_type == "Inline" {
+            let provider_type = if provider.vehicle() == VehicleType::Inline {
                 "*provider.InlineProvider"
             } else {
                 "*provider.RuleSetProvider"

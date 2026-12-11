@@ -9,6 +9,42 @@ use fancy_regex::Regex;
 
 use crate::adapter::ProxyAdapter;
 
+/// How a provider obtains its entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleType {
+    File,
+    Http,
+    Compatible,
+    Inline,
+}
+
+impl VehicleType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Http => "HTTP",
+            Self::Compatible => "Compatible",
+            Self::Inline => "Inline",
+        }
+    }
+}
+
+/// The kind of entries exposed by a provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderType {
+    Proxy,
+    Rule,
+}
+
+impl ProviderType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "Proxy",
+            Self::Rule => "Rule",
+        }
+    }
+}
+
 /// One immutable generation of a provider's proxies.
 pub type ProxySnapshot = Arc<[Arc<dyn ProxyAdapter>]>;
 

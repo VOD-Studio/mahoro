@@ -23,7 +23,7 @@ use mahoro_outbound::adapter::{
 use mahoro_outbound::group::{CompatibleGroup, DEFAULT_TEST_TIMEOUT};
 use mahoro_outbound::outbound::parse_proxy_from_provider;
 use mahoro_outbound::provider::{
-    NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
+    NameFilters, ProviderActivity, ProxySnapshot, ProxySource, VehicleType, parse_expected_status,
 };
 
 use serde::{Deserialize, Serialize};
@@ -257,11 +257,15 @@ impl ProxyProvider {
     }
 
     pub fn vehicle_type(&self) -> &'static str {
+        self.vehicle().as_str()
+    }
+
+    pub fn vehicle(&self) -> VehicleType {
         match self.source {
-            Source::Inline => "Inline",
-            Source::Compatible => "Compatible",
-            Source::File { .. } => "File",
-            Source::Http { .. } => "HTTP",
+            Source::Inline => VehicleType::Inline,
+            Source::Compatible => VehicleType::Compatible,
+            Source::File { .. } => VehicleType::File,
+            Source::Http { .. } => VehicleType::Http,
         }
     }
 

@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use mahoro_common::local_time::wire_timestamp;
 use mahoro_core::proxy_provider::ProxyProvider;
 use mahoro_outbound::adapter::ProxyAdapter;
+use mahoro_outbound::provider::{ProviderType, VehicleType};
 use serde_json::{Value, json};
 
 use crate::{ApiError, Controller, RunningConfig, proxies};
@@ -99,10 +100,11 @@ fn get_node(
 
 fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Result<Value, ApiError> {
     let snapshot = provider.snapshot();
-    let provider_type = match provider.vehicle_type() {
-        "Inline" => "*provider.InlineProvider",
-        "Compatible" => "*provider.CompatibleProvider",
-        _ => "*provider.ProxySetProvider",
+    let vehicle = provider.vehicle();
+    let provider_type = match vehicle {
+        VehicleType::Inline => "*provider.InlineProvider",
+        VehicleType::Compatible => "*provider.CompatibleProvider",
+        VehicleType::File | VehicleType::Http => "*provider.ProxySetProvider",
     };
     let proxies = snapshot
         .proxies
@@ -114,8 +116,8 @@ fn provider_json(config: &RunningConfig, provider: &ProxyProvider) -> Result<Val
         .map_err(|error| ApiError::timestamp(error).with_marshaler(provider_type))?;
     let mut response = json!({
         "name": provider.name(),
-        "type": "Proxy",
-        "vehicleType": provider.vehicle_type(),
+        "type": ProviderType::Proxy.as_str(),
+        "vehicleType": vehicle.as_str(),
         "proxies": proxies,
         "testUrl": provider.test_url(),
         "expectedStatus": provider.expected_status(),

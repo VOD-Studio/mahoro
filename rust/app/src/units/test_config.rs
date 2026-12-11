@@ -181,20 +181,23 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         }
     }
     // Proxy constructors validate transport options that raw YAML parsing leaves dynamic.
-    let validated = validated.filter(|config| {
-        if validate_dns
-            || (config.raw.rule_providers.is_empty()
-                && config.raw.proxy_providers.is_empty()
-                && config.raw.proxies.is_empty())
-        {
-            return true;
-        }
-        let Ok(cwd) = std::env::current_dir() else {
-            return false;
-        };
+    if let Some(config) = &validated
+        && !validate_dns
+        && !(config.raw.rule_providers.is_empty()
+            && config.raw.proxy_providers.is_empty()
+            && config.raw.proxies.is_empty())
+    {
+        let cwd = std::env::current_dir().ok()?;
         let home = mahoro_cli::configuration_home(&cwd, &flags.home_dir);
-        Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home).is_ok()
-    });
+        if let Err(error) =
+            Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home)
+        {
+            if is_provider_type_diagnostic(&error) {
+                return Some(report_failure(&error, failure_path));
+            }
+            validated = None;
+        }
+    }
     let Some(validated) = validated else {
         // Keep mihomo's diagnostic wording for config errors, including configs supplied on stdin.
         if flags.config_file == "-" && flags.config_string.is_empty() {
@@ -224,6 +227,14 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     );
     println!("configuration file {display_path} test is successful");
     Some(ExitCode::SUCCESS)
+}
+
+fn is_provider_type_diagnostic(error: &str) -> bool {
+    error.starts_with("unsupported behavior type: ")
+        || error.starts_with("unsupported format type: ")
+        || error.starts_with("unsupported vehicle type: ")
+        || (error.starts_with("parse proxy provider ")
+            && error.contains(" error: unsupport vehicle type: "))
 }
 
 fn report_failure(error: &str, display_path: Option<&str>) -> ExitCode {

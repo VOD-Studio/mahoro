@@ -8,6 +8,7 @@ use chrono::{DateTime, FixedOffset, Local};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_outbound::provider::{ProviderType, VehicleType};
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::mrs::{RuleBehavior, RuleFormat};
 use mahoro_rules::provider::ProviderRules;
@@ -82,11 +83,12 @@ impl RuleProvider {
                 .map(|value| value.unwrap_or_default())
                 .map_err(|error| error.to_string())
         };
-        let behavior = RuleBehavior::parse(&get("behavior")?).map_err(|error| error.to_string())?;
-        let format = match get("format")?.as_str() {
-            "" => RuleFormat::Yaml,
-            value => RuleFormat::parse(value).map_err(|error| error.to_string())?,
-        };
+        let behavior = get("behavior")?;
+        let behavior = RuleBehavior::parse(&behavior)
+            .map_err(|_| format!("unsupported behavior type: {behavior}"))?;
+        let format = get("format")?;
+        let format =
+            RuleFormat::parse(&format).map_err(|_| format!("unsupported format type: {format}"))?;
         let source = match get("type")?.as_str() {
             "inline" => Source::Inline,
             "file" => Source::File(ResourceFile::new(home, Path::new(&get("path")?))?),
@@ -174,31 +176,31 @@ impl RuleProvider {
         Ok(())
     }
 
+    pub fn vehicle(&self) -> VehicleType {
+        match self.source {
+            Source::Inline => VehicleType::Inline,
+            Source::File(_) => VehicleType::File,
+            Source::Http(_) => VehicleType::Http,
+        }
+    }
+
     pub fn info(&self) -> RuleProviderInfo {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vehicle = self.vehicle();
         RuleProviderInfo {
             name: self.name.clone(),
-            behavior: match self.behavior {
-                RuleBehavior::Domain => "Domain",
-                RuleBehavior::IpCidr => "IPCIDR",
-                RuleBehavior::Classical => "Classical",
-            },
-            format: match (&self.source, self.format) {
-                (Source::Inline, _) => "",
-                (_, RuleFormat::Yaml) => "YamlRule",
-                (_, RuleFormat::Text) => "TextRule",
-                (_, RuleFormat::Mrs) => "MrsRule",
+            behavior: self.behavior.as_str(),
+            format: if vehicle == VehicleType::Inline {
+                ""
+            } else {
+                self.format.as_str()
             },
             rule_count: state.rules.count(),
-            provider_type: "Rule",
-            vehicle_type: match self.source {
-                Source::Inline => "Inline",
-                Source::File(_) => "File",
-                Source::Http(_) => "HTTP",
-            },
+            provider_type: ProviderType::Rule.as_str(),
+            vehicle_type: vehicle.as_str(),
             updated_at: state.updated_at,
             payload: if matches!(self.source, Source::Inline) {
                 self.payload.clone()

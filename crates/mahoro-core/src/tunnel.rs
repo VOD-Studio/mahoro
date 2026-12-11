@@ -342,8 +342,7 @@ impl Tunnel {
         };
         let mut rule_providers = RuleProviders::new();
         for (name, definition) in &raw.rule_providers {
-            let provider = RuleProvider::from_config(name, definition, home, geo.clone())
-                .map_err(|error| format!("rule provider {name}: {error}"))?;
+            let provider = RuleProvider::from_config(name, definition, home, geo.clone())?;
             rule_providers.insert(name.clone(), Arc::new(provider));
         }
         let proxy_nameservers = crate::dns_config::parse_nameservers(

@@ -45,6 +45,15 @@ impl RuleBehavior {
         }
     }
 
+    /// Returns the behavior name used by the controller.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Domain => "Domain",
+            Self::IpCidr => "IPCIDR",
+            Self::Classical => "Classical",
+        }
+    }
+
     /// Returns the MRSv1 wire byte (`0` = Domain, `1` = IPCIDR, `2` = Classical).
     #[must_use]
     pub const fn wire_byte(self) -> u8 {
@@ -75,6 +84,15 @@ impl RuleFormat {
             "text" => Ok(Self::Text),
             "mrs" => Ok(Self::Mrs),
             other => Err(MrsError::InvalidFormat(other.to_owned())),
+        }
+    }
+
+    /// Returns the format name used by the controller.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yaml => "YamlRule",
+            Self::Text => "TextRule",
+            Self::Mrs => "MrsRule",
         }
     }
 }
