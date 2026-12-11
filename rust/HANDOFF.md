@@ -1,10 +1,10 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **136 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **137 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## 70% 迁移里程碑
 
-已核实 **136/187（72.7%）**，达到 70% 里程碑。[迁移地图](MAP.md)
+已核实 **137/187（73.3%）**，达到 70% 里程碑。[迁移地图](MAP.md)
 
 - `transport/vmess/` 已结项。VMess、VLESS 和 Trojan 的普通 TLS 承载原生支持浏览器 `client-fingerprint`，TCP、WebSocket、HTTPUpgrade、gRPC 和 ECH 均按 uTLS 预设发送 ClientHello。WebSocket 和 HTTPUpgrade 只通告 HTTP/1.1，ECH 内层只携带 uTLS 标准 Go 握手的字段。VMess 和 VLESS 的 HTTP/2 与 HTTP/1.1 承载另核对 ClientHello。固定版 Mihomo、独立 Mahoro 和 Front Door 各 **286** 组用例，其中 **171** 组完成 TCP 和 UDP 转发，Front Door 回退日志为空。HTTP 和 SOCKS5 出站与参考版一致，使用不带指纹的标准 TLS。[普通 TLS 指纹对照](app-cases/tls-fingerprint-parity.py) · [gRPC 指纹对照](app-cases/gun-fingerprint-parity.py)
 
@@ -37,6 +37,7 @@
 - VMess、VLESS 和 Trojan 的 gRPC 连接也会按 WebSocket 路由处理普通 HTTP/2 请求。实测覆盖匹配请求的 `200`、握手响应头和错误正文、HEAD 的空正文、带 `Allow` 的 `405`、未知路径的 `404`、补末尾斜杠和规范化路径的 `307`，包含查询串的 HTML 转义。[同端口对照](app-cases/trojan-websocket-inbound-parity.py)
 - 命名 VMess 只配置 `client-auth-cert` 时会自动要求并验证客户端证书。TLS 1.2 和 1.3 各测试了受信证书、未受信证书和未提供证书，固定版、独立版和 Front Door 各通过 **6/6**。[VMess 对照](app-cases/vmess-inbound-parity.py)
 - `component/power` 已接入 Rust 的 Windows 电源事件订阅，释放订阅时注销 Win32 注册。参考版在 Wine 中把成功注册报告为 `Success.` 错误，Rust 按 Win32 返回码判断成功。Linux 返回参考版的“不支持”诊断。Windows MSVC 严格 Clippy 通过，GNU 构建在 Wine 中验证了注册、三个模拟回调和注销后通知丢弃。参考版的守护进程没有使用这个组件，原生 Windows 注册和真实睡眠唤醒待验。
+- `common/batch` 已完成 Rust 迁移，保留可选并发上限、首个错误、键控结果、父级取消和排队任务完成。固定版 Go 的三组测试与 Rust 的三组场景均通过，Rust 另外核对了重复键与结果快照。
 
 ## 60% 迁移里程碑
 

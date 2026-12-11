@@ -3,6 +3,7 @@
 pub mod arc;
 pub mod backoff;
 pub mod bandwidth;
+pub mod batch;
 pub mod buffer_pool;
 pub mod constant;
 pub mod local_time;
