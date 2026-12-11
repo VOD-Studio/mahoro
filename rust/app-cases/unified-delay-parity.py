@@ -85,6 +85,7 @@ def verify_history(proxy, url, delay):
     extra = proxy["extra"][url]
     assert extra["alive"] == (delay > 0), extra
     assert extra["history"][-1]["delay"] == delay, extra
+    assert proxy["history"][-1]["time"] == extra["history"][-1]["time"], proxy
     assert proxy["alive"], proxy
 
 

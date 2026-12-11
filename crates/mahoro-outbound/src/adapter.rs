@@ -364,10 +364,12 @@ impl DelayStore {
         });
     }
 
-    fn push_url(&self, url: &str, delay: u16) {
+    fn push_probe(&self, url: &str, delay: u16, url_delay: u16) {
+        let time = Utc::now();
+        self.history.push(|| DelayHistory { time, delay });
         let sample = || DelayHistory {
-            time: Utc::now(),
-            delay,
+            time,
+            delay: url_delay,
         };
         if let Ok(urls) = self.urls.read()
             && let Some(history) = urls.get(url)
@@ -1085,16 +1087,18 @@ pub async fn url_test_delay_expected(
     expected: &[RangeInclusive<u16>],
 ) -> io::Result<u16> {
     let result = delay::measure(adapter, ctx, url, timeout).await;
-    adapter.record_delay(result.as_ref().map_or(0, |&(_, delay)| delay));
+    let delay = result.as_ref().map_or(0, |&(_, delay)| delay);
     if let Some(store) = adapter.delay_store() {
-        let delay = result.as_ref().map_or(0, |&(status, delay)| {
+        let url_delay = result.as_ref().map_or(0, |&(status, delay)| {
             if expected.is_empty() || expected.iter().any(|range| range.contains(&status)) {
                 delay
             } else {
                 0
             }
         });
-        store.push_url(url, delay);
+        store.push_probe(url, delay, url_delay);
+    } else {
+        adapter.record_delay(delay);
     }
     result.map(|(_, delay)| delay)
 }
