@@ -1,4 +1,4 @@
-//! Per-link systemd-resolved settings for Linux TUN automatic routing.
+//! Per-link systemd-resolved settings for Linux TUN.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -17,10 +17,11 @@ impl ResolvedDns {
     pub(super) fn apply(
         name: &str,
         mode: &str,
+        auto_route: bool,
         inet4: &[IpNet],
         inet6: &[IpNet],
     ) -> io::Result<Option<Self>> {
-        if mode == "disabled" {
+        if mode == "disabled" || (mode.is_empty() && !auto_route) {
             return Ok(None);
         }
         let Some(paths) = std::env::var_os("PATH") else {

@@ -125,16 +125,14 @@ impl TunSlot {
             } else {
                 None
             };
-            if tun.auto_route || !options.inet6_address.is_empty() {
-                match TunRouting::start(&listener, &options, tun) {
-                    Ok(routing) => self.routing = Some(routing),
-                    Err(error) => {
-                        if let Some(monitor) = monitor {
-                            monitor.close().await;
-                        }
-                        listener.close().await;
-                        return Err(format!("configure tun interface: {error}"));
+            match TunRouting::start(&listener, &options, tun) {
+                Ok(routing) => self.routing = Some(routing),
+                Err(error) => {
+                    if let Some(monitor) = monitor {
+                        monitor.close().await;
                     }
+                    listener.close().await;
+                    return Err(format!("configure tun interface: {error}"));
                 }
             }
             self.interface_monitor = monitor;
@@ -182,12 +180,33 @@ impl TunSlot {
 #[cfg(target_os = "linux")]
 struct TunRouting {
     dns: Option<ResolvedDns>,
-    routes: TunRoutes,
+    routes: Option<TunRoutes>,
 }
 
 #[cfg(target_os = "linux")]
 impl TunRouting {
     fn start(listener: &TunListener, options: &TunOptions, tun: &RawTun) -> std::io::Result<Self> {
+        let routes = if tun.auto_route || !options.inet6_address.is_empty() {
+            Some(Self::install_routes(listener, options, tun)?)
+        } else {
+            None
+        };
+        let dns = ResolvedDns::apply(
+            listener.name(),
+            &tun.dns_mode,
+            tun.auto_route,
+            &options.inet4_address,
+            &options.inet6_address,
+        )
+        .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?;
+        Ok(Self { dns, routes })
+    }
+
+    fn install_routes(
+        listener: &TunListener,
+        options: &TunOptions,
+        tun: &RawTun,
+    ) -> std::io::Result<TunRoutes> {
         let mode = if tun.auto_route {
             TunRouteMode::Automatic {
                 indices: TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?,
@@ -208,7 +227,7 @@ impl TunRouting {
             &tun.inet4_route_exclude_address,
             &tun.inet6_route_exclude_address,
         ])?;
-        let routes = TunRoutes::install(
+        TunRoutes::install(
             listener.index(),
             listener.name(),
             &options.inet4_address,
@@ -218,24 +237,14 @@ impl TunRouting {
                 include: &include,
                 exclude: &exclude,
             },
-        )?;
-        let dns = if tun.auto_route {
-            ResolvedDns::apply(
-                listener.name(),
-                &tun.dns_mode,
-                &options.inet4_address,
-                &options.inet6_address,
-            )
-            .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?
-        } else {
-            None
-        };
-        Ok(Self { dns, routes })
+        )
     }
 
     fn close(self) {
         drop(self.dns);
-        if let Err(error) = self.routes.close() {
+        if let Some(routes) = self.routes
+            && let Err(error) = routes.close()
+        {
             crate::log_line(
                 LogLevel::Warning.as_str(),
                 &format!("[TUN] clean up policy routing: {error}"),
