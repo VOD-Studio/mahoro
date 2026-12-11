@@ -6,6 +6,8 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 
 use ipnet::IpNet;
 use tcpip::{Clock, Interface, ListenOptions, Local, Prefix, Route, TcpOptions, UdpOptions};
@@ -56,13 +58,24 @@ impl TunDevice {
             builder = builder.address(*address);
         }
         let (device, queues) = builder.build()?;
+        Self::start_stack(device, queues, config.mtu)
+    }
+
+    /// Starts the stack on a queue whose interface was configured by its owner.
+    #[cfg(target_os = "linux")]
+    pub fn from_fd(fd: OwnedFd, mtu: u32) -> io::Result<Self> {
+        let (device, queue) = xtun::Device::from_fd(fd)?;
+        Self::start_stack(device, vec![queue], mtu)
+    }
+
+    fn start_stack(device: xtun::Device, queues: Vec<xtun::Queue>, mtu: u32) -> io::Result<Self> {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|error| io::Error::other(error.to_string()))?;
         let clock = Clock::real();
         let stack = tcpip::Stack::builder(seed)
             .clock(clock.clone())
             .build(clock.now());
-        let mtu = usize::try_from(config.mtu).map_err(io::Error::other)?;
+        let mtu = usize::try_from(mtu).map_err(io::Error::other)?;
         let interface = stack.add_interface(
             Interface::ip()
                 .mtu(mtu)
@@ -131,7 +144,7 @@ impl TunDevice {
         Ok(self.stack.pings()?)
     }
 
-    /// Stops the stack and closes the interface, once nothing reads or writes it any more.
+    /// Stops the stack and releases the device after the packet queues stop.
     pub async fn close(mut self) {
         self.drivers.shutdown().await;
         drop(self.device);

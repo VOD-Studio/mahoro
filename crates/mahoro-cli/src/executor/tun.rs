@@ -5,6 +5,8 @@ mod resolved_dns;
 
 #[cfg(target_os = "linux")]
 use std::ops::RangeInclusive;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use mahoro_core::config::{
     DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, RawConfig, RawTun, check_dns_mode, parse_dns_hijack,
     tun_inet4_address,
 };
-use mahoro_inbound::tun::{Congestion, TunListener, TunOptions};
+use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
@@ -96,7 +98,8 @@ impl TunSlot {
         let filters = RouteFilters::parse(tun)?;
         options.congestion = mipstack_congestion(tun)?;
         let active = live.clone();
-        let listener = TunListener::start(
+        let listener = open_listener(
+            tun.file_descriptor,
             &options,
             Arc::new(move || active.borrow().running.tunnel.clone()),
         )?;
@@ -137,14 +140,16 @@ impl TunSlot {
             } else {
                 None
             };
-            match TunRouting::start(&listener, &options, tun, &filters) {
-                Ok(routing) => self.routing = Some(routing),
-                Err(error) => {
-                    if let Some(monitor) = monitor {
-                        monitor.close().await;
+            if tun.file_descriptor == 0 {
+                match TunRouting::start(&listener, &options, tun, &filters) {
+                    Ok(routing) => self.routing = Some(routing),
+                    Err(error) => {
+                        if let Some(monitor) = monitor {
+                            monitor.close().await;
+                        }
+                        listener.close().await;
+                        return Err(format!("configure tun interface: {error}"));
                     }
-                    listener.close().await;
-                    return Err(format!("configure tun interface: {error}"));
                 }
             }
             self.interface_monitor = monitor;
@@ -152,8 +157,13 @@ impl TunSlot {
         if !tun.auto_detect_interface {
             live.borrow().running.tunnel.resolver().reset_connections();
         }
+        let fd_label = if tun.file_descriptor == 0 {
+            String::new()
+        } else {
+            format!("(fd={})", tun.file_descriptor)
+        };
         let address = format!(
-            "{}({},{}), mtu: {}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
+            "{}{fd_label}({},{}), mtu: {}, auto route: {}, auto redir: {}, ip stack: {}, dns mode: {}",
             listener.name(),
             go_list(&options.inet4_address),
             go_list(&options.inet6_address),
@@ -175,14 +185,19 @@ impl TunSlot {
 
     pub(super) fn controller_config(&self) -> Option<RunningTunConfig> {
         let (config, inet4) = self.last.as_ref()?;
+        let device = self.device()?;
         Some(RunningTunConfig {
-            device: self.device()?,
+            device: if config.file_descriptor == 0 {
+                device
+            } else {
+                config.device.clone()
+            },
             raw: config.clone(),
             inet4_address: inet4.clone(),
         })
     }
 
-    /// Stops the listener and removes its interface.
+    /// Stops the listener and releases its network resources.
     pub(super) async fn close(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(routing) = self.routing.take() {
@@ -196,6 +211,36 @@ impl TunSlot {
             listener.close().await;
         }
     }
+}
+
+fn open_listener(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] file_descriptor: i64,
+    options: &TunOptions,
+    tunnel: CurrentTunnel,
+) -> Result<TunListener, String> {
+    #[cfg(target_os = "linux")]
+    if file_descriptor != 0 {
+        let fd = duplicate_descriptor(file_descriptor)
+            .map_err(|error| format!("configure tun interface: {error}"))?;
+        return TunListener::start_from_fd(options, tunnel, fd);
+    }
+    TunListener::start(options, tunnel)
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "duplication takes a raw descriptor number from the configuration"
+)]
+fn duplicate_descriptor(fd: i64) -> std::io::Result<OwnedFd> {
+    let fd = RawFd::try_from(fd).map_err(|_| std::io::Error::from_raw_os_error(libc::EBADF))?;
+    // SAFETY: fcntl checks the descriptor and the duplication command takes one integer.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful F_DUPFD_CLOEXEC returns a new descriptor that we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
 #[cfg(target_os = "linux")]
@@ -453,7 +498,7 @@ fn log(raw: &RawConfig, level: LogLevel, message: &str) {
 /// Validates Linux policy indices before the daemon can install its TUN routes.
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
-    if !tun.enable {
+    if !tun.enable || tun.file_descriptor != 0 {
         return Ok(());
     }
     if tun.auto_route {
@@ -478,7 +523,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     validate_route_indices(tun)?;
     let unsupported = [
         ("auto-redirect", tun.auto_redirect),
-        ("file-descriptor", tun.file_descriptor != 0),
         ("include-mac-address", !tun.include_mac_address.is_empty()),
         ("exclude-mac-address", !tun.exclude_mac_address.is_empty()),
     ];

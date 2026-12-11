@@ -7,6 +7,8 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,23 +66,38 @@ pub struct TunListener {
 impl TunListener {
     /// Creates the interface and starts routing its traffic through the current tunnel.
     pub fn start(options: &TunOptions, tunnel: CurrentTunnel) -> Result<Self, String> {
-        let dns = dns_hijack_addresses(
-            &options.dns_hijack,
-            options.inet4_address.iter().chain(&options.inet6_address),
-        );
-        let addresses: Vec<_> = options
-            .inet4_address
-            .iter()
-            .chain(&options.inet6_address)
-            .copied()
-            .collect();
         let device = TunDevice::open(&DeviceConfig {
             name: options.device.clone(),
             mtu: options.mtu,
-            addresses: addresses.clone(),
+            addresses: options
+                .inet4_address
+                .iter()
+                .chain(&options.inet6_address)
+                .copied()
+                .collect(),
             offload: options.gso,
-        })
-        .map_err(|error| format!("configure tun interface: {error}"))?;
+        });
+        Self::serve(options, tunnel, device)
+    }
+
+    /// Routes traffic from an already configured interface through the current tunnel.
+    #[cfg(target_os = "linux")]
+    pub fn start_from_fd(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        fd: OwnedFd,
+    ) -> Result<Self, String> {
+        Self::serve(options, tunnel, TunDevice::from_fd(fd, options.mtu))
+    }
+
+    fn serve(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        device: io::Result<TunDevice>,
+    ) -> Result<Self, String> {
+        let device = device.map_err(|error| format!("configure tun interface: {error}"))?;
+        let addresses = options.inet4_address.iter().chain(&options.inet6_address);
+        let dns = dns_hijack_addresses(&options.dns_hijack, addresses.clone());
         // The derived interface addresses follow the explicit DNS hijack entries.
         let system_dns_blacklist = SystemDnsBlacklist::register(&dns[options.dns_hijack.len()..]);
         let opened = (|| {
@@ -94,7 +111,7 @@ impl TunListener {
         let name = device.name().unwrap_or_else(|_| options.device.clone());
         let handler = Handler {
             dns: dns.into(),
-            prefixes: addresses.into(),
+            prefixes: addresses.copied().collect(),
             disable_icmp_forwarding: options.disable_icmp_forwarding,
             icmp_timeout: options.icmp_timeout,
             tunnel,
@@ -122,7 +139,7 @@ impl TunListener {
         self.device.index()
     }
 
-    /// Stops routing, ends the connections it accepted and removes the interface.
+    /// Stops routing, ends the connections it accepted and closes its device handle.
     pub async fn close(mut self) {
         drop(self.system_dns_blacklist);
         self.tasks.shutdown().await;
