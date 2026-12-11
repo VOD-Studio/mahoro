@@ -254,6 +254,7 @@ pub enum ProxyType {
     Hysteria,
     Hysteria2,
     ShadowQuic,
+    GostRelay,
     Tuic,
     WireGuard,
     EasyTier,
@@ -289,6 +290,7 @@ impl ProxyType {
             Self::Hysteria => "Hysteria",
             Self::Hysteria2 => "Hysteria2",
             Self::ShadowQuic => "ShadowQuic",
+            Self::GostRelay => "GostRelay",
             Self::Tuic => "Tuic",
             Self::WireGuard => "WireGuard",
             Self::EasyTier => "EasyTier",
@@ -887,6 +889,10 @@ pub trait ProxyAdapter: Send + Sync {
     /// Whether this adapter supports UDP relay.
     fn support_udp(&self) -> bool;
 
+    fn support_smux(&self) -> bool {
+        false
+    }
+
     /// Reports whether this route needs the DNS caller to resolve a destination to an IP.
     fn is_l3_protocol(&self, _metadata: &Metadata) -> bool {
         false
@@ -1039,7 +1045,7 @@ pub trait ProxyAdapter: Send + Sync {
             tfo: false,
             mptcp: false,
             xudp: false,
-            smux: false,
+            smux: self.support_smux(),
             uot: false,
             alive: self.alive(),
             history: self.delay_history(),

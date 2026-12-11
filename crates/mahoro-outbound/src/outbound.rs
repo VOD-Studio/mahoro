@@ -84,6 +84,7 @@ mod dns;
 #[cfg(feature = "proto-easytier")]
 mod easytier;
 mod ech;
+mod gost;
 mod hysteria;
 mod hysteria2;
 mod mekya;
@@ -3870,7 +3871,6 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
 const UNPORTED_PROXY_TYPES: &[&str] = &[
-    "gost-relay",
     "masque",
     "mieru",
     "openvpn",
@@ -3956,6 +3956,16 @@ fn parse_base_proxy(
         return Ok(ConfiguredProxy::wrap(
             Arc::new(dns::DnsAdapter::new(name)),
             None,
+            multipath,
+            fast_open,
+        ));
+    }
+    if proxy_type == "gost-relay" {
+        let adapter = gost::GostRelay::from_config(name, &decoder, home)?;
+        let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
             multipath,
             fast_open,
         ));

@@ -4,6 +4,13 @@ mod client;
 
 pub(crate) use client::ClientSession;
 
+/// Opens one SMUX v1 stream and keeps its dedicated session alive until the stream is dropped.
+pub async fn open_single(
+    carrier: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send> {
+    ClientSession::start(carrier).reserve()?.open().await
+}
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
