@@ -8,7 +8,7 @@ use quinn_jls::udp::{RecvMeta, Transmit};
 use quinn_jls::{AsyncUdpSocket, UdpSender};
 use tokio::sync::oneshot;
 
-pub(super) fn track_release(
+pub(crate) fn track_release(
     socket: Box<dyn AsyncUdpSocket>,
 ) -> (Box<dyn AsyncUdpSocket>, oneshot::Receiver<()>) {
     let (release, released) = oneshot::channel();

@@ -13,10 +13,11 @@ use quinn_proto_jls::congestion::ControllerSwitch;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::quic_socket;
+
 use super::{BrutalServer, CongestionOptions, ServerBandwidth, Session, configure_receive_windows};
 
 mod forward;
-mod socket;
 use forward::Forwarder;
 pub use forward::{FALLBACK_IDLE_TIMEOUT, FallbackFlow, FallbackReply};
 
@@ -103,7 +104,8 @@ impl Server {
             .supported_versions(options.versions.clone())
             .jls_packet_forwarder(Arc::new(forwarder));
         let runtime = Arc::new(TokioRuntime);
-        let (socket, socket_released) = socket::track_release(runtime.wrap_udp_socket(socket)?);
+        let (socket, socket_released) =
+            quic_socket::track_release(runtime.wrap_udp_socket(socket)?);
         let mut sender = socket.create_sender();
         let endpoint =
             Endpoint::new_with_abstract_socket(config, Some(server.clone()), socket, runtime)?;

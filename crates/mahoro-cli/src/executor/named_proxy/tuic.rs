@@ -235,6 +235,6 @@ async fn serve(
             }
         }
     }
-    server.close().await;
+    server.close_and_release().await;
     tasks.shutdown().await;
 }

@@ -19,9 +19,10 @@ use quinn_jls::{
     ServerConfig, TokioRuntime, TransportConfig, VarInt,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+use crate::quic_socket;
 use crate::shadowquic::{CongestionOptions, configure_receive_windows};
 use crate::socks5::SocksAddr;
 
@@ -89,7 +90,8 @@ struct Policy {
 
 /// Listening TUIC QUIC server (`tuic.Server`).
 pub struct Server {
-    endpoint: Endpoint,
+    endpoint: Option<Endpoint>,
+    socket_released: oneshot::Receiver<()>,
     policy: Arc<Policy>,
     config: Arc<ServerConfig>,
 }
@@ -195,7 +197,8 @@ impl Server {
         let config = Arc::new(config);
 
         let runtime = Arc::new(TokioRuntime);
-        let socket = runtime.wrap_udp_socket(socket.into_std()?)?;
+        let (socket, socket_released) =
+            quic_socket::track_release(runtime.wrap_udp_socket(socket.into_std()?)?);
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some((*config).clone()),
@@ -212,33 +215,48 @@ impl Server {
             max_udp_v5: options.max_udp_relay_packet_size.min(v5::MAX_FRAG_SIZE),
         });
         Ok(Self {
-            endpoint,
+            endpoint: Some(endpoint),
+            socket_released,
             policy,
             config,
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.endpoint.local_addr()
+        self.endpoint
+            .as_ref()
+            .ok_or_else(closed_error)?
+            .local_addr()
     }
 
     pub async fn accept(&self) -> Option<Incoming> {
         Some(Incoming {
-            offer: self.endpoint.accept().await?,
+            offer: self.endpoint.as_ref()?.accept().await?,
             policy: self.policy.clone(),
             config: self.config.clone(),
         })
     }
 
     pub async fn close(&self) {
-        self.endpoint.close(0u32.into(), b"listener closed");
-        self.endpoint.wait_idle().await;
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.close(0u32.into(), b"listener closed");
+            endpoint.wait_idle().await;
+        }
+    }
+
+    /// Closes the listener and waits until the UDP port can be bound again.
+    pub async fn close_and_release(mut self) {
+        self.close().await;
+        drop(self.endpoint.take());
+        let _ = (&mut self.socket_released).await;
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.endpoint.close(0u32.into(), b"listener closed");
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.close(0u32.into(), b"listener closed");
+        }
     }
 }
 

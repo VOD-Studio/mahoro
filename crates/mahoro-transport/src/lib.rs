@@ -14,6 +14,7 @@ pub mod mekya;
 pub mod mkcp;
 pub mod packet_stream;
 pub mod packetaddr;
+mod quic_socket;
 mod replay;
 pub mod response_prefix;
 pub mod restls;

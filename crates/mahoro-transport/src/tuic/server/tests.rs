@@ -79,6 +79,22 @@ async fn dial_local(client: &ClientConfig, server: SocketAddr) -> io::Result<Dia
     })
 }
 
+#[tokio::test]
+async fn shutdown_releases_the_socket_before_returning() {
+    let (tls, _, _) = quic_configs();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut server = Server::bind(socket, tls.clone(), dual_options()).unwrap();
+    for _ in 0..8 {
+        tokio::time::timeout(Duration::from_secs(3), server.close_and_release())
+            .await
+            .expect("UDP port release timed out");
+        let socket = UdpSocket::bind(address).await.unwrap();
+        server = Server::bind(socket, tls.clone(), dual_options()).unwrap();
+    }
+    server.close_and_release().await;
+}
+
 async fn start_echo_server(
     bind: &str,
     options: ServerOptions,
