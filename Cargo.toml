@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/h3",
     "vendor/hickory-proto",
     "vendor/quinn-proto-jls",
     "vendor/serde-saphyr",
@@ -65,6 +66,8 @@ panic = "abort"
 [patch.crates-io]
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.
 zstd = { path = "crates/mahoro-zstd" }
+# Backport the upstream standard-CONNECT fix from hyperium/h3#322.
+h3 = { path = "vendor/h3" }
 hickory-proto = { path = "vendor/hickory-proto" }
 quinn-proto-jls = { path = "vendor/quinn-proto-jls" }
 # Scope literal, ordered YAML entries to the DNS policy maps.

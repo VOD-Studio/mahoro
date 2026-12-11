@@ -477,10 +477,23 @@ async fn http3_echo_server() -> (std::net::SocketAddr, Vec<u8>, tokio::task::Joi
                 .unwrap();
                 while let Ok(Some(resolver)) = connection.accept().await {
                     tokio::spawn(async move {
-                        let Ok((_, stream)) = resolver.resolve_request().await else {
+                        let Ok((request, stream)) = resolver.resolve_request().await else {
                             return;
                         };
                         let (mut send, mut receive) = stream.split();
+                        if request.method() == Method::CONNECT
+                            && request.extensions().get::<h3::ext::Protocol>().is_none()
+                            && (request.uri().scheme().is_some()
+                                || request.uri().path_and_query().is_some())
+                        {
+                            let response = http::Response::builder()
+                                .status(http::StatusCode::BAD_REQUEST)
+                                .body(())
+                                .unwrap();
+                            send.send_response(response).await.unwrap();
+                            let _ = send.finish().await;
+                            return;
+                        }
                         send.send_response(http::Response::new(())).await.unwrap();
                         while let Ok(Some(mut data)) = receive.recv_data().await {
                             use bytes::Buf as _;
@@ -533,6 +546,42 @@ fn quic_dial(
             })
         })
     })
+}
+
+#[tokio::test]
+async fn http3_standard_connect_tunnels_to_an_authority() {
+    use bytes::{Buf, Bytes};
+
+    use crate::hysteria2::http3::Http3Connection;
+
+    let (address, certificate, server) = http3_echo_server().await;
+    let dialed = quic_dial(address, certificate, Arc::default())()
+        .await
+        .unwrap();
+    let (mut connection, mut client) =
+        h3::client::new(Http3Connection::new(dialed.connection.clone()))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(async move { connection.wait_idle().await });
+    let request = http::Request::builder()
+        .method(Method::CONNECT)
+        .uri("destination.test:443")
+        .body(())
+        .unwrap();
+    let mut stream = client.send_request(request).await.unwrap();
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    stream
+        .send_data(Bytes::from_static(b"tunnel"))
+        .await
+        .unwrap();
+    stream.finish().await.unwrap();
+    let mut output = Vec::new();
+    while let Some(mut data) = stream.recv_data().await.unwrap() {
+        output.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+    }
+    assert_eq!(output, b"tunnel");
+    driver.abort();
+    server.abort();
 }
 
 #[tokio::test]
