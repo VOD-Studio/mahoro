@@ -150,6 +150,9 @@ async fn make_request(io: impl AsyncRead + AsyncWrite + Unpin, config: &Config, 
     let mut response = [0; 8];
     stream.read_exact(&mut response).await.unwrap();
     assert_eq!(&response, b"response");
+    // Keep the receiving half alive until the peer flushes its remaining wire padding.
+    let mut trailing = [0];
+    assert_eq!(stream.read(&mut trailing).await.unwrap(), 0);
 }
 
 #[tokio::test]
