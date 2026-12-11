@@ -32,6 +32,15 @@ impl<T> HistoryQueue<T> {
     }
 }
 
+impl<T: Clone> HistoryQueue<T> {
+    pub fn snapshot(&self) -> Vec<T> {
+        self.items
+            .read()
+            .map(|items| items.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,14 +65,5 @@ mod tests {
         queue.push(|| 256);
         assert_eq!(queue.snapshot(), (247..257).collect::<Vec<_>>());
         assert_eq!(previous.last(), Some(&255));
-    }
-}
-
-impl<T: Clone> HistoryQueue<T> {
-    pub fn snapshot(&self) -> Vec<T> {
-        self.items
-            .read()
-            .map(|items| items.iter().cloned().collect())
-            .unwrap_or_default()
     }
 }

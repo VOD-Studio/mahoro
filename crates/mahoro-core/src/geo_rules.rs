@@ -322,6 +322,43 @@ fn get_matcher<T: ?Sized>(
     entry.get_or_init(|| load().map(Arc::from)).clone()
 }
 
+#[derive(Default)]
+pub(crate) struct GeoRuleLists<'a> {
+    pub(crate) sites: BTreeSet<&'a str>,
+    pub(crate) countries: BTreeSet<&'a str>,
+    pub(crate) asn: bool,
+}
+
+impl<'a> GeoRuleLists<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sites.is_empty() && self.countries.is_empty() && !self.asn
+    }
+
+    pub(crate) fn from_rules(rules: impl IntoIterator<Item = &'a RuleRef>) -> Self {
+        let mut lists = Self::default();
+        for rule in rules {
+            lists.collect(rule.as_ref());
+        }
+        lists
+    }
+
+    fn collect(&mut self, rule: &'a dyn Rule) {
+        match rule.rule_type() {
+            RuleType::GeoSite => {
+                self.sites.insert(rule.payload());
+            }
+            RuleType::GeoIp | RuleType::SrcGeoIp if rule.payload() != "lan" => {
+                self.countries.insert(rule.payload());
+            }
+            RuleType::IpAsn | RuleType::SrcIpAsn => self.asn = true,
+            _ => {}
+        }
+        for child in rule.children() {
+            self.collect(child.as_ref());
+        }
+    }
+}
+
 #[cfg(test)]
 mod matcher_tests {
     use super::*;
@@ -374,42 +411,5 @@ mod matcher_tests {
             *get_matcher(&matchers, "country", || Ok(Box::new(7))).unwrap(),
             7
         );
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct GeoRuleLists<'a> {
-    pub(crate) sites: BTreeSet<&'a str>,
-    pub(crate) countries: BTreeSet<&'a str>,
-    pub(crate) asn: bool,
-}
-
-impl<'a> GeoRuleLists<'a> {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sites.is_empty() && self.countries.is_empty() && !self.asn
-    }
-
-    pub(crate) fn from_rules(rules: impl IntoIterator<Item = &'a RuleRef>) -> Self {
-        let mut lists = Self::default();
-        for rule in rules {
-            lists.collect(rule.as_ref());
-        }
-        lists
-    }
-
-    fn collect(&mut self, rule: &'a dyn Rule) {
-        match rule.rule_type() {
-            RuleType::GeoSite => {
-                self.sites.insert(rule.payload());
-            }
-            RuleType::GeoIp | RuleType::SrcGeoIp if rule.payload() != "lan" => {
-                self.countries.insert(rule.payload());
-            }
-            RuleType::IpAsn | RuleType::SrcIpAsn => self.asn = true,
-            _ => {}
-        }
-        for child in rule.children() {
-            self.collect(child.as_ref());
-        }
     }
 }
