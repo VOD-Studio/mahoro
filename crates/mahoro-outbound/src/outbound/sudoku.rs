@@ -440,10 +440,9 @@ impl Endpoint {
         let env_proxy = proxy_for(tls, target.server_name, target.port_text())?;
         let origin_tls = if tls {
             let roots = global_trust_roots(context.custom_trust_certificates());
-            let mut config =
-                TlsClient::rustls_config_with_trust_roots(roots).map_err(io::Error::other)?;
-            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            Some(Arc::new(TlsClient::from_rustls_config(config, None)))
+            Some(Arc::new(
+                TlsClient::new_httpmask(roots, true).map_err(io::Error::other)?,
+            ))
         } else {
             None
         };
@@ -554,12 +553,9 @@ impl Endpoint {
     ) -> io::Result<ClientStream<BoxedStream>> {
         let stream: BoxedStream = if tls {
             let tls =
-                TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
+                TlsClient::new_httpmask(system_trust_roots(), false).map_err(io::Error::other)?;
             let name = tls_host(target.server_name);
-            if !name.is_ascii() {
-                return Err(tls.reject_non_ascii_sni(stream, &name).await);
-            }
-            Box::new(tls.connect(stream, &name).await.map_err(io::Error::other)?)
+            connect_httpmask_tls(&tls, stream, &name).await?.0
         } else {
             stream
         };
@@ -655,7 +651,7 @@ impl SplitRoute {
                 connector.clone()
             } else {
                 Arc::new(
-                    TlsClient::new_with_trust_roots(system_trust_roots())
+                    TlsClient::new_httpmask(system_trust_roots(), false)
                         .map_err(io::Error::other)?,
                 )
             })
@@ -754,7 +750,7 @@ impl SplitProxy {
             Some((origin_tls.clone(), origin_name.to_owned()))
         } else {
             let connector =
-                TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
+                TlsClient::new_httpmask(system_trust_roots(), false).map_err(io::Error::other)?;
             Some((
                 Arc::new(connector),
                 httpmask::authority::tls_host(&endpoint.host).into_owned(),
@@ -782,15 +778,26 @@ async fn split_connect_tls(
     stream: BoxedStream,
     name: &str,
 ) -> io::Result<(BoxedStream, bool)> {
-    if !name.is_ascii() {
-        return Err(tokio::time::timeout(
-            Duration::from_secs(10),
-            connector.reject_non_ascii_sni(stream, name),
-        )
-        .await?);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        connect_httpmask_tls(connector, stream, name),
+    )
+    .await?
+}
+
+async fn connect_httpmask_tls(
+    connector: &TlsClient,
+    stream: BoxedStream,
+    name: &str,
+) -> io::Result<(BoxedStream, bool)> {
+    if TlsClient::httpmask_uses_raw_name(name) {
+        let stream = connector.connect_httpmask_raw_name(stream, name).await?;
+        let http2 = stream.alpn_protocol() == Some(b"h2");
+        return Ok((Box::new(stream), http2));
     }
-    let stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(stream, name))
-        .await?
+    let stream = connector
+        .connect(stream, name)
+        .await
         .map_err(io::Error::other)?;
     let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
     Ok((Box::new(stream), http2))

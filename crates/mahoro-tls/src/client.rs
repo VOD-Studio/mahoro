@@ -94,6 +94,7 @@ impl From<io::Error> for TlsClientError {
 pub struct TlsClient {
     connector: TokioTlsConnector,
     default_server_name: Option<String>,
+    httpmask_roots: Option<Arc<rustls::RootCertStore>>,
 }
 
 impl fmt::Debug for TlsClient {
@@ -121,7 +122,7 @@ impl TlsClient {
 
     /// Builds a TLS configuration with caller-selected trust anchors.
     pub fn rustls_config_with_trust_roots(
-        roots: rustls::RootCertStore,
+        roots: impl Into<Arc<rustls::RootCertStore>>,
     ) -> Result<ClientConfig, TlsClientError> {
         Ok(ClientConfig::builder_with_details(
             default_crypto_provider(),
@@ -161,7 +162,20 @@ impl TlsClient {
         Self {
             connector: TokioTlsConnector::from(Arc::new(config)),
             default_server_name,
+            httpmask_roots: None,
         }
+    }
+
+    /// Builds the HTTPMask TLS client, sharing trust anchors with its raw-name path.
+    pub fn new_httpmask(roots: rustls::RootCertStore, http2: bool) -> Result<Self, TlsClientError> {
+        let roots = Arc::new(roots);
+        let mut config = Self::rustls_config_with_trust_roots(roots.clone())?;
+        if http2 {
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        let mut client = Self::from_rustls_config(config, None);
+        client.httpmask_roots = Some(roots);
+        Ok(client)
     }
 
     /// Builds a shared TLS configuration, optionally verifying against a name distinct from SNI.
@@ -228,12 +242,33 @@ impl TlsClient {
         Ok(config)
     }
 
-    /// Sends a raw non-ASCII ClientHello SNI for HTTPMask and rejects the certificate name.
-    pub async fn reject_non_ascii_sni<IO>(&self, stream: IO, raw_name: &str) -> io::Error
+    /// Reports whether HTTPMask needs the raw ClientHello and certificate-name path.
+    pub fn httpmask_uses_raw_name(name: &str) -> bool {
+        ServerName::try_from(name).is_err()
+    }
+
+    /// Connects HTTPMask with a name that the standard server-name type cannot carry.
+    pub async fn connect_httpmask_raw_name<IO>(
+        &self,
+        stream: IO,
+        raw_name: &str,
+    ) -> io::Result<crate::record_tls::RecordTlsStream<IO>>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
-        crate::raw_dns_sni::reject(stream, raw_name, &self.connector.config().alpn_protocols).await
+        let roots = self.httpmask_roots.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing HTTPMask trust anchors",
+            )
+        })?;
+        crate::raw_dns_sni::connect(
+            stream,
+            raw_name,
+            &self.connector.config().alpn_protocols,
+            roots,
+        )
+        .await
     }
 
     /// Performs an async TLS handshake over `stream` using `server_name` (or the configured default SNI).

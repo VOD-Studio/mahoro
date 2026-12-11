@@ -25,17 +25,17 @@ daemon, free_ports, request, serving = (
 )
 
 
-def certificates(directory):
+def certificates(directory, host=HOST):
     ca, ca_key, cert, key, csr, extensions = (
         directory / name for name in ("ca.pem", "ca.key", "leaf.pem", "leaf.key", "leaf.csr", "leaf.ext")
     )
-    extensions.write_text(f"basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{HOST}\n")
+    extensions.write_text(f"basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{host}\n")
     commands = [
         ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
          "-subj", "/CN=Sudoku split fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
          "-keyout", ca_key, "-out", ca],
         ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-         "-subj", f"/CN={HOST}", "-keyout", key, "-out", csr],
+         "-subj", f"/CN={host}", "-keyout", key, "-out", csr],
         ["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-set_serial", "1", "-days", "1",
          "-extfile", extensions, "-out", cert],
     ]

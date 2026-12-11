@@ -1,4 +1,4 @@
-//! Raw DNS SNI for pinned HTTPMask handshakes that must reject the certificate name.
+//! Raw TLS names and Go hostname matching for Sudoku HTTPMask.
 
 use std::io;
 use std::sync::Arc;
@@ -9,40 +9,51 @@ use rustls_shaped::client::danger::{
 use rustls_shaped::client::{
     ClientHelloContext, ClientHelloCustomizer, ClientHelloExactExtension,
     ClientHelloExactExtensions, ClientHelloPlan, Resumption,
+    verify_server_cert_signed_by_trust_anchor,
 };
 use rustls_shaped::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls_shaped::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls_shaped::server::ParsedCertificate;
 use rustls_shaped::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, RootCertStore,
+    SignatureScheme,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use x509_parser::extensions::GeneralName;
 
 use crate::record_tls::RecordTlsStream;
 
 const PLACEHOLDER_NAME: &str = "sudoku.invalid";
 const SNI_EXTENSION: u16 = 0;
 
-pub(crate) async fn reject<IO: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
     stream: IO,
     raw_name: &str,
     alpn_protocols: &[Vec<u8>],
-) -> io::Error {
-    let connection = match connection(raw_name, alpn_protocols) {
-        Ok(connection) => connection,
-        Err(error) => return io::Error::new(io::ErrorKind::InvalidInput, error),
-    };
-    match RecordTlsStream::connect_shaped_connection(stream, connection).await {
-        Err(error) => error,
-        Ok(_) => io::Error::other("non-ASCII TLS certificate name unexpectedly verified"),
-    }
+    roots: &rustls::RootCertStore,
+) -> io::Result<RecordTlsStream<IO>> {
+    let connection = connection(raw_name, alpn_protocols, roots)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    RecordTlsStream::connect_shaped_connection(stream, connection).await
 }
 
-fn connection(raw_name: &str, alpn_protocols: &[Vec<u8>]) -> Result<ClientConnection, Error> {
-    if raw_name.is_ascii() {
-        return Err(Error::General("expected a non-ASCII TLS DNS name".into()));
+fn connection(
+    raw_name: &str,
+    alpn_protocols: &[Vec<u8>],
+    roots: &rustls::RootCertStore,
+) -> Result<ClientConnection, Error> {
+    if ServerName::try_from(raw_name).is_ok()
+        || raw_name
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(Error::General("invalid raw TLS DNS name".into()));
     }
     // Go omits trailing dots from ClientHello while verifying the original name.
     let name = raw_name.trim_end_matches('.').as_bytes();
+    if name.is_empty() {
+        return Err(Error::General("empty raw TLS DNS name".into()));
+    }
     let length = u16::try_from(name.len())
         .ok()
         .filter(|length| *length <= u16::MAX - 5)
@@ -58,11 +69,18 @@ fn connection(raw_name: &str, alpn_protocols: &[Vec<u8>]) -> Result<ClientConnec
     )?])?;
 
     let provider = Arc::new(rustls_shaped::crypto::ring::default_provider());
+    // Go parses DNS SANs as IA5 strings, so a non-ASCII name can never match.
+    let identity = raw_name.is_ascii().then(|| RawIdentity {
+        name: raw_name.to_owned(),
+        roots: RootCertStore {
+            roots: roots.roots.clone(),
+        },
+    });
     let mut config =
         ClientConfig::builder_with_details(provider.clone(), Arc::new(crate::time::NtpTime))
             .with_safe_default_protocol_versions()?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(RejectName(provider)))
+            .with_custom_certificate_verifier(Arc::new(RawNameVerifier { provider, identity }))
             .with_no_client_auth();
     config.resumption = Resumption::disabled();
     config.enable_sni = false;
@@ -86,21 +104,97 @@ impl ClientHelloCustomizer for RawSni {
     }
 }
 
-// Go verifies the original DNS name without IDNA mapping. Its parsed DNS SANs
-// contain only IA5 bytes, so a non-ASCII DNS name cannot match.
 #[derive(Debug)]
-struct RejectName(Arc<CryptoProvider>);
+struct RawIdentity {
+    name: String,
+    roots: RootCertStore,
+}
 
-impl ServerCertVerifier for RejectName {
+#[derive(Debug)]
+struct RawNameVerifier {
+    provider: Arc<CryptoProvider>,
+    identity: Option<RawIdentity>,
+}
+
+fn valid_hostname(name: &str, pattern: bool) -> bool {
+    name != "*"
+        && name.split('.').enumerate().all(|(index, label)| {
+            if pattern && index == 0 && label == "*" {
+                return true;
+            }
+            !label.is_empty()
+                && !label.starts_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
+fn matches_dns_san(name: &str, san: &str) -> bool {
+    if matches!(san, "" | ".") {
+        return false;
+    }
+    let trimmed_name = name.strip_suffix('.').unwrap_or(name);
+    if valid_hostname(trimmed_name, false) && valid_hostname(san, true) {
+        if let Some(suffix) = san.strip_prefix("*.") {
+            return trimmed_name
+                .split_once('.')
+                .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(suffix));
+        }
+        trimmed_name.eq_ignore_ascii_case(san)
+    } else {
+        name.eq_ignore_ascii_case(san)
+    }
+}
+
+fn verify_name(cert: &CertificateDer<'_>, name: &str) -> Result<(), Error> {
+    let (rest, cert) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|_| CertificateError::BadEncoding)?;
+    if !rest.is_empty() {
+        return Err(CertificateError::BadEncoding.into());
+    }
+    let san = cert
+        .subject_alternative_name()
+        .map_err(|_| CertificateError::BadEncoding)?
+        .ok_or(CertificateError::NotValidForName)?;
+    let mut matched = false;
+    for general_name in &san.value.general_names {
+        match general_name {
+            GeneralName::DNSName(dns) if dns.is_ascii() => matched |= matches_dns_san(name, dns),
+            GeneralName::DNSName(_) | GeneralName::Invalid(_, _) => {
+                return Err(CertificateError::BadEncoding.into());
+            }
+            _ => {}
+        }
+    }
+    matched
+        .then_some(())
+        .ok_or(CertificateError::NotValidForName.into())
+}
+
+impl ServerCertVerifier for RawNameVerifier {
     fn verify_server_cert(
         &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
-        _: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        Err(Error::InvalidCertificate(CertificateError::NotValidForName))
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or(CertificateError::NotValidForName)?;
+        let parsed = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &parsed,
+            &identity.roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        verify_name(end_entity, &identity.name)?;
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -113,7 +207,7 @@ impl ServerCertVerifier for RejectName {
             message,
             cert,
             signature,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -127,12 +221,14 @@ impl ServerCertVerifier for RejectName {
             message,
             cert,
             signature,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -143,7 +239,8 @@ mod tests {
     #[test]
     fn client_hello_writes_raw_dns_name_and_no_placeholder() {
         let name = "Bücher.Fixture.test";
-        let mut client = connection(&format!("{name}.."), &[b"h2".to_vec()]).unwrap();
+        let roots = rustls::RootCertStore::empty();
+        let mut client = connection(&format!("{name}.."), &[b"h2".to_vec()], &roots).unwrap();
         let mut record = Vec::new();
         client.write_tls(&mut record).unwrap();
         let name_len = u16::try_from(name.len()).unwrap();
@@ -165,6 +262,66 @@ mod tests {
                 .windows(PLACEHOLDER_NAME.len())
                 .any(|window| window == PLACEHOLDER_NAME.as_bytes())
         );
-        assert!(connection("ascii.fixture.test", &[]).is_err());
+        assert!(connection("ascii.fixture.test", &[], &roots).is_err());
+    }
+
+    #[test]
+    fn raw_dns_names_follow_go_exact_and_wildcard_matching() {
+        assert!(matches_dns_san("edge%.fixture.test", "EDGE%.fixture.test"));
+        assert!(!matches_dns_san("edge%.fixture.test", "*.fixture.test"));
+        assert!(!matches_dns_san(
+            "edge%.fixture.test.",
+            "edge%.fixture.test"
+        ));
+        assert!(matches_dns_san("edge-.fixture.test.", "*.fixture.test"));
+        assert!(!matches_dns_san("one.two.fixture.test.", "*.fixture.test"));
+        assert!(!matches_dns_san("edge%.fixture.test", ""));
+    }
+
+    #[test]
+    fn unusual_ascii_names_require_a_trusted_chain_and_a_matching_dns_san() {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let issue = |name: &str| {
+            rcgen::CertificateParams::new(vec![name.to_owned()])
+                .unwrap()
+                .signed_by(&leaf_key, &issuer)
+                .unwrap()
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let mut verifier = RawNameVerifier {
+            provider: Arc::new(rustls_shaped::crypto::ring::default_provider()),
+            identity: Some(RawIdentity {
+                name: "edge%.fixture.test".to_owned(),
+                roots,
+            }),
+        };
+        let placeholder = ServerName::try_from(PLACEHOLDER_NAME).unwrap();
+        for (san, accepted) in [
+            ("EDGE%.fixture.test", true),
+            ("*.fixture.test", false),
+            ("wrong%.fixture.test", false),
+        ] {
+            let leaf = issue(san);
+            assert_eq!(
+                verifier
+                    .verify_server_cert(leaf.der(), &[], &placeholder, &[], UnixTime::now())
+                    .is_ok(),
+                accepted,
+                "{san}",
+            );
+        }
+        verifier.identity.as_mut().unwrap().roots = RootCertStore::empty();
+        let leaf = issue("edge%.fixture.test");
+        assert!(
+            verifier
+                .verify_server_cert(leaf.der(), &[], &placeholder, &[], UnixTime::now())
+                .is_err()
+        );
     }
 }
