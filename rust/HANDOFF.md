@@ -4,6 +4,8 @@
 
 ## 60% 迁移里程碑
 
+本轮完成 **16** 个整单元，从 **98/187** 增至 **114/187（61.0%）**。工作区严格 Clippy 通过，测试 **327 通过、35 忽略**。控制面实机对照 **123/123**，Front Door 历史回放 **20/20**，Go 回退 **0/20**。全量切换仍有六类义务待人工签核。[迁移地图](MAP.md) · [回放报告](app-cases/replay-report.md)。
+
 - AnyTLS 的设置与填充解析共用字节映射，SYNACK 超时和空闲清理沿用参考定时行为。固定版 Go 的映射向量 **10/10**，原生 AnyTLS 单元测试 **7/7**，Go 与 Rust 会话双向互通。见 [AnyTLS 实机对照](app-cases/anytls-session-parity.py)。
 - 代理 provider 的健康检查合并并发请求，复用一秒内完成的结果。固定版 Go 生命周期对照 **6/6**，Front Door 的 provider 实机对照 **70/70**。见 [并发对照](app-cases/singledo-parity.py)。
 - 原生命令执行按顺序捕获标准输出和标准错误。启动前脚本失败会终止守护进程，退出后脚本失败会记录错误。固定版 Go 命令对照 **12/12**，三个二进制的生命周期用例各 **3/3**，Front Door 无回退。见 [命令与钩子对照](app-cases/lifecycle-command-parity.py)。
@@ -11,8 +13,10 @@
 - DNS 上游并行请求选取第一个有效应答，取消其余请求。全部失败时报告第一个错误。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **6/6**。见 [DNS 上游选择对照](app-cases/dns-picker-parity.py)。
 - 代理延迟历史支持并发写入、独立的探测 URL 和按顺序淘汰。固定版 Mihomo 与独立 Mahoro 通过 **5/5** 实机用例，原生并发快照测试通过。见 [延迟历史对照](app-cases/delay-history-parity.py)。
 - AnyTLS DATA 帧在接收端读完或关闭读侧后才释放承载连接。固定版 Go 和 Rust 实测部分读取阻塞、超时后恢复读取以及关闭读侧释放承载。原生会话集成测试 **6/6** 并含 Go 双向互通。见 [AnyTLS 实机对照](app-cases/anytls-session-parity.py)。
+- ShadowTLS v2 的组合测试在覆盖站启用 TLS 1.3 票据时偶发首包超时，固定版 Mihomo 客户端和服务端之间也复现。三种二进制都通过了无票据对照，之后使用默认覆盖站配置重跑完整 AnyTLS 入站矩阵也通过。见 [AnyTLS 入站对照](app-cases/anytls-inbound-parity.py)。
 - 网卡查询复用快照，支持按名称、精确地址和最长前缀查找，并在配置重载后刷新。Linux 私有网络命名空间对照固定版 Go **32/32**。独立 Mahoro 和 Front Door 的 DHCP 与回环检查通过，Windows GNU 和 Android x86_64 严格 Clippy 通过。见 [网卡对照](app-cases/interface-parity.py)。
 - 共用的 LRU 按参考实现使用秒级过期，接入粘性会话、嗅探失败记录和 TUIC 分片。FakeIP 正查与反查均刷新两个索引。固定版 Go 的 LRU 和 FakeIP 包测试通过，三种二进制各通过 **22/22** TCP 嗅探用例。见 [负载均衡对照](app-cases/load-balance-parity.py)。
+- TUIC v5 分片和重组的固定版线格式用例通过。完整 TUIC 出站对照中，独立 Mahoro 通过，Front Door 有连接数差异，另一次运行在固定版 Mihomo 的 TCP 用例中遇到 EOF。见 [TUIC 出站对照](app-cases/tuic-outbound-parity.py)。
 - 代理和规则 provider 共用类型名称，规则行为、格式和来源的诊断与固定版一致。配置检查和失败重载对照 **6/6**，Front Door 无回退。代理 provider **70/70**、规则 provider **33/33**、MRS **78/78**。见 [provider 类型对照](app-cases/provider-type-parity.py)。
 - DNS 复用同一问题的在途查询，清空缓存后启动新一轮查询。GeoSite 和 GeoIP 在各自键内合并加载并保留成功或失败结果，数据库更新后失效。固定版 Go 并发对照 **6/6**，控制面 Geo 数据更新和 DNS 缓存实机对照通过。见 [并发对照](app-cases/fixtures/singleflight-probe.go)。
 - Android 的网卡枚举支持 FORCE_ANET，并核对无地址接口和硬件地址的处理。API 37 x86_64 模拟器中默认与强制路径各通过 **33/33** 固定版 Go 对照，Linux 对照 **33/33**。见 [网卡对照](app-cases/interface-parity.py)。
