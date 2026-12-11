@@ -18,6 +18,8 @@ use mahoro_transport::sudoku::{
     httpmask,
     httpmask::{
         TunnelMode,
+        env_proxy::{ProxyEndpoint, ProxyKind, proxy_for},
+        proxy_tunnel::{basic_authorization, connect_http, connect_socks5},
         split_client::{SplitClient, SplitDial, SplitDialed, SplitReady},
         split_codec::SplitMode,
     },
@@ -282,13 +284,22 @@ impl SudokuAdapter {
 
 impl Endpoint {
     async fn dial_tcp(&self, port: u16, context: &DialContext) -> io::Result<BoxedStream> {
-        if let Some(upstream) = context.dial_via_proxy(&self.host, port).await? {
+        self.dial_address(&self.host, port, context).await
+    }
+
+    async fn dial_address(
+        &self,
+        host: &str,
+        port: u16,
+        context: &DialContext,
+    ) -> io::Result<BoxedStream> {
+        if let Some(upstream) = context.dial_via_proxy(host, port).await? {
             return Ok(upstream);
         }
         let resolver = context.resolver.proxy_server();
         let targets = if let Some(family) = self.ip_preference.only() {
             resolver
-                .resolve_real_ip_family(&self.host, family)
+                .resolve_real_ip_family(host, family)
                 .await
                 .map_err(io::Error::other)?
                 .ips
@@ -296,7 +307,7 @@ impl Endpoint {
                 .map(|address| SocketAddr::new(address.to_canonical(), port))
                 .collect()
         } else {
-            resolve_target_addrs(&self.host, None, port, resolver).await?
+            resolve_target_addrs(host, None, port, resolver).await?
         };
         let mut options = context.dialer.default_options().clone();
         options.interface_name = self.interface.clone().or(options.interface_name);
@@ -385,7 +396,8 @@ impl Endpoint {
         {
             return Ok(cached.client.clone());
         }
-        let connector = if tls {
+        let env_proxy = proxy_for(tls, target.server_name, target.port_text())?;
+        let origin_tls = if tls {
             let roots = global_trust_roots(context.custom_trust_certificates());
             let mut config =
                 TlsClient::rustls_config_with_trust_roots(roots).map_err(io::Error::other)?;
@@ -394,40 +406,44 @@ impl Endpoint {
         } else {
             None
         };
-        let endpoint = self.clone();
         let context = PooledDialContext::new(context);
-        let route = context.clone();
-        let port = target.port;
-        let name = Arc::<str>::from(target.server_name);
-        let dial: SplitDial = Arc::new(move || {
-            let endpoint = endpoint.clone();
-            let route = route.context();
-            let connector = connector.clone();
-            let name = name.clone();
-            Box::pin(async move {
-                let stream = endpoint.dial_tcp(port, &route).await?;
-                let peer = stream.as_ref().remote_ip();
-                let (stream, http2): (Box<dyn mahoro_transport::sing_mux::MuxStream>, bool) =
-                    if let Some(connector) = connector {
-                        let stream = tokio::time::timeout(
-                            Duration::from_secs(10),
-                            connector.connect(stream, &name),
-                        )
-                        .await?
-                        .map_err(io::Error::other)?;
-                        let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                        (Box::new(stream), http2)
-                    } else {
-                        (Box::new(stream), false)
-                    };
-                Ok(SplitDialed {
-                    stream,
-                    peer,
-                    http2,
-                })
+        let proxy = env_proxy
+            .map(|proxy| SplitProxy::new(proxy, origin_tls.as_ref(), target.server_name))
+            .transpose()?;
+        let forward_proxy = proxy
+            .as_ref()
+            .filter(|proxy| !tls && proxy.endpoint.kind() != ProxyKind::Socks5);
+        let authorization = forward_proxy
+            .and_then(SplitProxy::credentials)
+            .map(|(username, password)| {
+                http::HeaderValue::from_str(&basic_authorization(username, password))
             })
+            .transpose()
+            .map_err(io::Error::other)?;
+        let forward = forward_proxy.is_some();
+        let route = Arc::new(SplitRoute {
+            endpoint: self.clone(),
+            context: context.clone(),
+            port: target.port,
+            server_name: target.server_name.to_owned(),
+            authority: target.authority.clone(),
+            origin_tls,
+            proxy,
         });
-        let client = SplitClient::new(&target.host_header, tls, dial)?;
+        let dial: SplitDial = Arc::new(move || {
+            let route = route.clone();
+            Box::pin(async move { route.dial().await })
+        });
+        let client = if forward {
+            SplitClient::new_forward_proxy(
+                &target.authority,
+                &target.host_header,
+                authorization,
+                dial,
+            )?
+        } else {
+            SplitClient::new(&target.host_header, tls, dial)?
+        };
         if let Some(cached) = &mut cached {
             **cached = Some(CachedSplitClient {
                 context,
@@ -540,10 +556,116 @@ struct CachedSplitClient {
     client: SplitClient,
 }
 
+struct SplitRoute {
+    endpoint: Arc<Endpoint>,
+    context: PooledDialContext,
+    port: u16,
+    server_name: String,
+    authority: String,
+    origin_tls: Option<Arc<TlsClient>>,
+    proxy: Option<SplitProxy>,
+}
+
+impl SplitRoute {
+    async fn dial(&self) -> io::Result<SplitDialed> {
+        let (host, port) = self
+            .proxy
+            .as_ref()
+            .map_or((self.endpoint.host.as_str(), self.port), |proxy| {
+                (proxy.endpoint.host.as_str(), proxy.port)
+            });
+        let context = self.context.context();
+        let mut stream = self.endpoint.dial_address(host, port, &context).await?;
+        let peer = stream.as_ref().remote_ip();
+        if let Some(proxy) = &self.proxy {
+            if let Some((connector, name)) = &proxy.tls {
+                (stream, _) = split_connect_tls(connector, stream, name).await?;
+            }
+            stream = match proxy.endpoint.kind() {
+                ProxyKind::Socks5 => {
+                    connect_socks5(stream, &self.server_name, self.port, proxy.credentials())
+                        .await?
+                }
+                _ if self.origin_tls.is_some() => {
+                    connect_http(stream, &self.authority, proxy.credentials()).await?
+                }
+                _ => stream,
+            };
+        }
+        let mut http2 = false;
+        if let Some(connector) = &self.origin_tls {
+            (stream, http2) = split_connect_tls(connector, stream, &self.server_name).await?;
+        }
+        Ok(SplitDialed {
+            stream: Box::new(stream),
+            peer,
+            http2,
+        })
+    }
+}
+
+struct SplitProxy {
+    endpoint: &'static ProxyEndpoint,
+    port: u16,
+    tls: Option<(Arc<TlsClient>, String)>,
+}
+
+impl SplitProxy {
+    fn new(
+        endpoint: &'static ProxyEndpoint,
+        origin_tls: Option<&Arc<TlsClient>>,
+        origin_name: &str,
+    ) -> io::Result<Self> {
+        let port = endpoint.port.parse::<u16>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Sudoku HTTPMask proxy port",
+            )
+        })?;
+        let tls = if endpoint.kind() != ProxyKind::Https {
+            None
+        } else if let Some(origin_tls) = origin_tls {
+            // The pinned CONNECT dialer preserves the configured origin TLS name.
+            Some((origin_tls.clone(), origin_name.to_owned()))
+        } else {
+            let connector =
+                TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
+            Some((Arc::new(connector), endpoint.host.clone()))
+        };
+        Ok(Self {
+            endpoint,
+            port,
+            tls,
+        })
+    }
+
+    fn credentials(&self) -> Option<(&[u8], &[u8])> {
+        self.endpoint.credentials.as_ref().map(|credentials| {
+            (
+                credentials.username.as_slice(),
+                credentials.password.as_slice(),
+            )
+        })
+    }
+}
+
+async fn split_connect_tls(
+    connector: &TlsClient,
+    stream: BoxedStream,
+    name: &str,
+) -> io::Result<(BoxedStream, bool)> {
+    let stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(stream, name))
+        .await?
+        .map_err(io::Error::other)?;
+    let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    Ok((Box::new(stream), http2))
+}
+
 struct HttpMaskTarget<'a> {
     port: u16,
     server_name: &'a str,
     host_header: String,
+    authority: String,
 }
 
 impl<'a> HttpMaskTarget<'a> {
@@ -574,17 +696,23 @@ impl<'a> HttpMaskTarget<'a> {
                 format!("invalid Sudoku HTTPMask port: {port}"),
             )
         })?;
-        let authority = authority_host(host);
+        let authority_host = authority_host(host);
+        let authority = format!("{authority_host}:{port}");
         let host_header = if port == if tls { "443" } else { "80" } {
-            authority.into_owned()
+            authority_host.into_owned()
         } else {
-            format!("{authority}:{port}")
+            authority.clone()
         };
         Ok(Self {
             port: socket_port,
             server_name: host,
             host_header,
+            authority,
         })
+    }
+
+    fn port_text(&self) -> Option<&str> {
+        split_host_port(&self.authority).map(|(_, port)| port)
     }
 }
 
