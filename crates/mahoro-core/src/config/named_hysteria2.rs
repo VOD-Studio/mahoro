@@ -5,11 +5,13 @@ use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::hysteria2::Obfuscation;
 
-use super::named_tunnel::{decode_flag, decode_text, go_kind};
+use super::named_tunnel::{decode_flag, decode_int, decode_text, go_kind};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamedHysteria2 {
     pub alpn: Vec<String>,
+    /// Retained for listener comparisons. Mihomo uses the transport's default idle timeout.
+    pub max_idle_time: i64,
     pub obfuscation: Option<Obfuscation>,
     pub send_bps: u64,
     pub receive_bps: u64,
@@ -147,6 +149,7 @@ impl NamedHysteria2 {
                 scheme => return Err(format!("unknown masquerade URL scheme: {scheme}")),
             }
         };
+        let max_idle_time = decode_int(fields, "max-idle-time")?;
         let mut alpn = fields
             .get_string_slice_opt("alpn")
             .map_err(|error| error.to_string())?
@@ -157,6 +160,7 @@ impl NamedHysteria2 {
 
         Ok(Self {
             alpn,
+            max_idle_time,
             obfuscation,
             send_bps: parse_bandwidth(&text("up")?),
             receive_bps: parse_bandwidth(&text("down")?),
@@ -196,5 +200,28 @@ pub(super) fn users(value: Option<&DynValue>) -> Result<Option<Vec<(String, Stri
             Ok(Some(users))
         }
         other => Err(format!("'users' expected a map, got '{}'", go_kind(other))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indexmap::IndexMap;
+
+    #[test]
+    fn named_max_idle_time_is_checked_and_participates_in_reload_comparison() {
+        let decode = |value| {
+            let options = IndexMap::from([("max-idle-time".to_owned(), value)]);
+            NamedHysteria2::decode(&StructureDecoder::new_proxy_or_inbound(&options))
+        };
+        let default = decode(DynValue::Null).unwrap();
+        let configured = decode(DynValue::String("0x200".to_owned())).unwrap();
+        assert_eq!(default.max_idle_time, 0);
+        assert_eq!(configured.max_idle_time, 512);
+        assert_ne!(default, configured);
+        assert_eq!(
+            decode(DynValue::Bool(true)).expect_err("booleans are not Go int values"),
+            "'max-idle-time' expected type 'int', got unconvertible type 'bool'"
+        );
     }
 }
