@@ -205,7 +205,10 @@ impl Transport {
                         self.request(mode, Method::POST, path, Bytes::new()).await?;
                     let status = response.status();
                     let _ = read_control_body(response.into_body()).await;
-                    check_status(status)
+                    match status {
+                        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => Ok(()),
+                        _ => check_status(status),
+                    }
                 }
                 .await;
                 match result {
@@ -370,13 +373,24 @@ mod tests {
                 assert!(lower.contains("\r\nx-sudoku-tunnel: poll\r\n"));
                 assert!(!lower.contains("\r\naccept-encoding:"));
                 let first = request.lines().next().unwrap();
-                let body = match first {
-                    "GET /cover/session?ed=YWJj HTTP/1.1" => "token=key_1\ned=ZGVm\ncap=upload-seq",
-                    "POST /cover/api/v1/upload?token=key_1&fin=1 HTTP/1.1" => "OK",
+                let (status, body) = match first {
+                    "GET /cover/session?ed=YWJj HTTP/1.1" => {
+                        ("200 OK", "token=key_1\ned=ZGVm\ncap=upload-seq")
+                    }
+                    "POST /cover/api/v1/upload?token=key_1&fin=1 HTTP/1.1" => ("200 OK", "OK"),
+                    "POST /cover/api/v1/upload?token=key_1&close=1 HTTP/1.1" => {
+                        ("410 Gone", "gone")
+                    }
+                    "POST /cover/api/v1/upload?token=key_1&close=1&status=403 HTTP/1.1" => {
+                        ("403 Forbidden", "forbidden")
+                    }
+                    "POST /cover/api/v1/upload?token=key_1&close=1&status=404 HTTP/1.1" => {
+                        ("404 Not Found", "not found")
+                    }
                     _ => panic!("unexpected request {first:?}"),
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 server
@@ -409,6 +423,17 @@ mod tests {
         http.control(SplitMode::Poll, &auth.paths.fin)
             .await
             .unwrap();
+        http.control(SplitMode::Poll, &auth.paths.close)
+            .await
+            .unwrap();
+        for status in [403, 404] {
+            http.control(
+                SplitMode::Poll,
+                &format!("{}&status={status}", auth.paths.close),
+            )
+            .await
+            .unwrap();
+        }
     }
 
     #[test]
