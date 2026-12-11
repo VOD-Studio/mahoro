@@ -1,11 +1,9 @@
 //! On Android, use the fixed offset Bionic reports at application startup.
 
-use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, TimeZone, Utc};
 
 #[cfg(not(target_os = "android"))]
 use chrono::Local;
-#[cfg(target_os = "android")]
-use chrono::TimeDelta;
 
 /// Capture the Android process's local offset before starting work.
 pub fn initialize() {
@@ -18,7 +16,7 @@ pub fn initialize() {
 pub fn log_now() -> String {
     #[cfg(target_os = "android")]
     {
-        android_rfc3339(Utc::now(), android_offset(), Fraction::Nanos)
+        rfc3339_with_offset(Utc::now(), android_offset(), Fraction::Nanos)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -29,7 +27,7 @@ pub fn log_now() -> String {
 pub fn rfc3339_now_seconds() -> String {
     #[cfg(target_os = "android")]
     {
-        android_rfc3339(Utc::now(), android_offset(), Fraction::None)
+        rfc3339_with_offset(Utc::now(), android_offset(), Fraction::None)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -75,7 +73,11 @@ pub fn wire_timestamp<Tz: TimeZone>(time: &DateTime<Tz>) -> Result<String, &'sta
         if offset.unsigned_abs() >= 24 * 60 * 60 {
             return Err("timezone hour outside of range [0,23]");
         }
-        Ok(android_rfc3339(time.to_utc(), offset, Fraction::Trimmed))
+        Ok(rfc3339_with_offset(
+            time.to_utc(),
+            offset,
+            Fraction::Trimmed,
+        ))
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -89,6 +91,20 @@ pub fn serialize<Tz: TimeZone, S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&wire_timestamp(time).map_err(serde::ser::Error::custom)?)
+}
+
+/// Serializes a timestamp originally captured in the process's local timezone.
+pub fn serialize_local<S: serde::Serializer>(
+    time: &DateTime<Utc>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[cfg(target_os = "android")]
+    return serialize(time, serializer);
+    #[cfg(not(target_os = "android"))]
+    {
+        let offset = time.with_timezone(&Local).offset().local_minus_utc();
+        serializer.serialize_str(&rfc3339_with_offset(*time, offset, Fraction::Trimmed))
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -117,21 +133,22 @@ fn android_offset() -> i32 {
     })
 }
 
-#[cfg(target_os = "android")]
 enum Fraction {
+    #[cfg(target_os = "android")]
     None,
+    #[cfg(target_os = "android")]
     Nanos,
     Trimmed,
 }
 
-#[cfg(target_os = "android")]
-fn android_rfc3339(time: DateTime<Utc>, offset: i32, fraction: Fraction) -> String {
+fn rfc3339_with_offset(time: DateTime<Utc>, offset: i32, fraction: Fraction) -> String {
     use std::fmt::Write;
 
     let local = time + TimeDelta::seconds(i64::from(offset));
     let mut result = local.format("%Y-%m-%dT%H:%M:%S").to_string();
     let nanos = local.timestamp_subsec_nanos();
     match fraction {
+        #[cfg(target_os = "android")]
         Fraction::Nanos => {
             let _ = write!(result, ".{nanos:09}");
         }
@@ -139,7 +156,9 @@ fn android_rfc3339(time: DateTime<Utc>, offset: i32, fraction: Fraction) -> Stri
             result.push('.');
             result.push_str(format!("{nanos:09}").trim_end_matches('0'));
         }
-        Fraction::None | Fraction::Trimmed => {}
+        #[cfg(target_os = "android")]
+        Fraction::None => {}
+        Fraction::Trimmed => {}
     }
     if offset == 0 {
         result.push('Z');
@@ -151,7 +170,6 @@ fn android_rfc3339(time: DateTime<Utc>, offset: i32, fraction: Fraction) -> Stri
     result
 }
 
-#[cfg(target_os = "android")]
 fn offset_minutes(offset: i32) -> (char, u32, u32) {
     let minutes = offset / 60;
     let sign = if minutes < 0 { '-' } else { '+' };

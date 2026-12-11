@@ -153,7 +153,7 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
             process = subprocess.Popen(
                 [*prefix, binary, "-d", native_path(home), "-f", native_path(config),
                  "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET],
-                stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **(env or {}), "TZ": "UTC"},
+                stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "TZ": "UTC", **(env or {})},
             )
             try:
                 for _ in range(200):
@@ -318,7 +318,7 @@ rules:
 """ + dns_config
     delay_query = urllib.parse.urlencode({"url": f"http://{LOOPBACK}:{http_port}/delay", "timeout": "1000", "expected": "200-299"})
     cases = {}
-    with daemon(binary, config, port, mixed):
+    with daemon(binary, config, port, mixed, env={"TZ": "Asia/Shanghai"}):
         def case(name, method, path, body=None, *, auth=BEARER, headers=None, dynamic=None, http10=False):
             result = request(port, method, path, body, auth, headers, http10=http10)
             cases[name] = set_dynamic_fields(result, dynamic) if dynamic else result
@@ -441,15 +441,32 @@ rules:
                         assert upstream.recv(2, socket.MSG_WAITALL) == b"up"
                         upstream.sendall(b"down")
                         assert client.recv(4, socket.MSG_WAITALL) == b"down"
-                        snapshot = request(port, "GET", "/connections")[2]
-                        active = snapshot["connections"]
-                        assert len(active) == 1, snapshot
+                        deadline = time.monotonic() + 2
+                        while True:
+                            snapshot = request(port, "GET", "/connections")[2]
+                            active = snapshot["connections"]
+                            if (active and active[0]["upload"] >= 2 and active[0]["download"] >= 4):
+                                break
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.01)
+                        assert active and len(active) == 1, snapshot
                         tracked = active[0]
                         assert tracked["upload"] >= 2 and tracked["download"] >= 4, tracked
                         tracked["id"] = str(uuid.UUID(tracked["id"]))
+                        alternate_id = tracked["id"].replace("-", "")
+                        ignored = request(port, "DELETE", f"/connections/{alternate_id}")
+                        assert ignored[0] == 204, ignored
+                        remaining = request(port, "GET", "/connections")[2]["connections"]
+                        assert [item["id"] for item in remaining] == [tracked["id"]], remaining
+                        cases[f"{name} noncanonical ID"] = ignored
                         result = request(port, "DELETE", f"/connections/{tracked['id']}")
                         assert client.recv(1) == b""
                         tracked["id"] = "<connection ID>"
+                        start = re.search(r"T\d\d:\d\d:\d\d(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$", tracked["start"])
+                        assert start and start[2] == "+08:00", tracked["start"]
+                        assert not start[1] or not start[1].endswith("0"), tracked["start"]
+                        cases[f"{name} start timezone"] = start[2]
                         tracked["start"] = "<start time>"
                         metadata = tracked["metadata"]
                         assert metadata["sourcePort"] == str(client.getsockname()[1])
@@ -460,6 +477,22 @@ rules:
                         tracked["download"] = "<download bytes>"
                         cases[f"{name} tracker"] = tracked
                         cases[f"{name} closed"] = result
+
+            with contextlib.ExitStack() as stack:
+                clients = [stack.enter_context(proxy_client(mixed, target, "http")) for _ in range(2)]
+                for client in clients:
+                    upstream, _ = backend.accept()
+                    stack.enter_context(upstream).settimeout(5)
+                    client.sendall(b"both")
+                    assert upstream.recv(4, socket.MSG_WAITALL) == b"both"
+                active = request(port, "GET", "/connections")[2]["connections"]
+                assert len(active) == 2, active
+                result = request(port, "DELETE", "/connections")
+                assert result[0] == 204, result
+                assert all(client.recv(1) == b"" for client in clients)
+                snapshot = request(port, "GET", "/connections")[2]
+                assert snapshot["connections"] is None, snapshot
+                cases["close all active connections"] = result
 
         with websocket(port, f"/logs?{TOKEN_QUERY}&level=info&format=structured") as receive:
             case("PATCH HTTP port", "PATCH", "/configs", {"port": next_port})

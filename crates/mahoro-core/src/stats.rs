@@ -19,10 +19,7 @@ pub struct TrackerInfo {
     pub metadata: Metadata,
     pub upload: i64,
     pub download: i64,
-    #[cfg_attr(
-        target_os = "android",
-        serde(serialize_with = "mahoro_common::local_time::serialize")
-    )]
+    #[serde(serialize_with = "mahoro_common::local_time::serialize_local")]
     pub start: DateTime<Utc>,
     pub chains: Vec<String>,
     #[serde(rename = "providerChains")]
@@ -137,13 +134,18 @@ impl ConnectionTracker {
         }
     }
 
-    /// Attaches a cancellation callback invoked when [`Self::close`] is called.
+    /// Attaches a cancellation callback or invokes it immediately if already closed.
     pub fn set_on_close<F>(&self, callback: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
         if let Ok(mut guard) = self.on_close.write() {
-            *guard = Some(Box::new(callback));
+            if self.is_closed() {
+                drop(guard);
+                callback();
+            } else {
+                *guard = Some(Box::new(callback));
+            }
         }
     }
 
@@ -267,6 +269,13 @@ impl ConnectionManager {
     #[must_use]
     pub fn get_by_str(&self, id: &str) -> Option<Arc<ConnectionTracker>> {
         let uuid = Uuid::parse_str(id).ok()?;
+        if uuid
+            .as_hyphenated()
+            .encode_lower(&mut Uuid::encode_buffer())
+            != id
+        {
+            return None;
+        }
         self.get(&uuid)
     }
 
@@ -470,11 +479,18 @@ mod tests {
         assert_eq!(json["connections"][0]["providerChains"][0], "airport-a");
         assert_eq!(json["connections"][0]["metadata"]["host"], "example.com");
 
-        // Close via manager API
+        // Only the exact connection ID shown in the snapshot closes it.
+        assert!(!mgr.close_connection(&tracker.id().simple().to_string()));
+        assert!(!closed_flag.load(Ordering::SeqCst));
         assert!(mgr.close_connection(&tracker.id_string()));
         assert!(closed_flag.load(Ordering::SeqCst));
         assert!(tracker.is_closed());
         assert!(mgr.is_empty());
+
+        // Registration can race a controller closing the newly published tracker.
+        let late_flag = Arc::clone(&closed_flag);
+        tracker.set_on_close(move || late_flag.store(false, Ordering::SeqCst));
+        assert!(!closed_flag.load(Ordering::SeqCst));
 
         // Reset clears totals
         mgr.reset_statistic();
