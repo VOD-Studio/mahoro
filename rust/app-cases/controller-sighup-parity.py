@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+from unittest.mock import patch
 
 
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
@@ -176,13 +177,45 @@ external-controller-unix: nested/new.sock
         assert not (home / "nested/new.sock").exists()
 
 
-def verify_overrides(binary, home):
-    configured, override = controller["free_ports"](2)
-    config = f"external-controller: {LOOPBACK}:{configured}\nsecret: ignored\nmode: global\n"
+def verify_overrides(binary, certificate, key, home):
+    configured, override, secure = controller["free_ports"](3)
+    context = ssl.create_default_context(cafile=certificate)
+    local = restart["LocalConnection"]
+    override_ui = home / "override-ui"
+    override_ui.mkdir()
+    (override_ui / "marker.txt").write_text("override panel")
+    (home / "controller.pem").write_bytes(certificate.read_bytes())
+    (home / "controller-key.pem").write_bytes(key.read_bytes())
+    config = f"""external-controller: {LOOPBACK}:{configured}
+external-controller-unix: ignored.sock
+external-ui: ignored
+secret: ignored
+mode: global
+tls:
+  certificate: controller.pem
+  private-key: controller-key.pem
+"""
     encoded = base64.b64encode(config.encode()).decode()
-    args = ["-config", encoded, "-ext-ctl", f"{LOOPBACK}:{override}", "-secret", "old-token"]
-    with daemon(binary, home, args) as (process, _):
+    args = [
+        "-config", encoded, "-ext-ctl", f"{LOOPBACK}:{override}", "-secret", "old-token",
+        "-ext-ctl-tls", f"{LOOPBACK}:{secure}", "-ext-ctl-unix", "override.sock",
+        "-ext-ui", "override-ui",
+    ]
+
+    def check_overrides():
         await_result(lambda: check_mode(tcp(override), "global", OLD))
+        await_result(lambda: check_mode(local(home / "override.sock"), "global"))
+        await_result(lambda: check_mode(
+            http.client.HTTPSConnection(LOOPBACK, secure, timeout=2, context=context), "global", OLD))
+        assert not (home / "ignored.sock").exists()
+        with socket.socket() as unused:
+            assert unused.connect_ex((LOOPBACK, configured)) != 0
+        with contextlib.closing(tcp(override)) as connection:
+            assert request(connection, token="Bearer ignored")[0] == 401
+            assert request(connection, "/ui/marker.txt")[2] == b"override panel"
+
+    with daemon(binary, home, args) as (process, _):
+        check_overrides()
         # The reference starts accepting before it registers its signal handlers.
         time.sleep(0.1)
         with contextlib.closing(tcp(override)) as connection:
@@ -190,24 +223,29 @@ def verify_overrides(binary, home):
             assert json.loads(request(connection, token=OLD)[2])["mode"] == "rule"
             process.send_signal(signal.SIGHUP)
             assert connection.sock.recv(1) == b""
-            await_result(lambda: check_mode(tcp(override), "global", OLD))
-        with contextlib.closing(tcp(override)) as connection:
-            assert request(connection, token="Bearer ignored")[0] == 401
-        with socket.socket() as unused:
-            assert unused.connect_ex((LOOPBACK, configured)) != 0
+        check_overrides()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with restart["loopback_certificate"]() as (certificate, key):
-        for binary in (args.original, args.build):
+        for binary in filter(None, (args.original, args.build, args.front_door)):
+            binary = str(Path(binary).resolve())
+            front_door = args.front_door and binary == str(Path(args.front_door).resolve())
             with tempfile.TemporaryDirectory(prefix="mahoro-sighup-") as directory:
                 home = Path(directory)
-                verify(binary, certificate, key, home)
-                verify_overrides(binary, home)
+                for name, run in (("reload", verify), ("override", verify_overrides)):
+                    case = home / name
+                    case.mkdir()
+                    fallback = case / "fallback.log"
+                    with patch.dict(os.environ, RUST_ANYTHING_FALLBACK_LOG=str(fallback)):
+                        run(binary, certificate, key, case)
+                    if front_door:
+                        assert fallback.read_bytes() == b""
             print(f"{binary}: controller SIGHUP replacement, partial bind failure and CLI overrides passed")
 
 
