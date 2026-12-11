@@ -1,5 +1,6 @@
-//! Sudoku's WebSocket HTTPMask carrier and its optional early handshake.
+//! Sudoku's WebSocket and split HTTPMask carriers and their early handshake.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
@@ -11,16 +12,23 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rand::RngExt as _;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use crate::sing_mux::MuxStream;
 use crate::ws::{WsStream, compute_mihomo_ws_accept, compute_ws_accept};
 
 use super::raw::{PrefixedIo, random_cover_headers, validate_legacy_path_root};
 
 mod auth;
 mod http;
+mod split_authorize;
+pub mod split_client;
 pub mod split_codec;
+mod split_server;
 pub mod split_session;
 
 use self::http::{Head, header, invalid_http, request_line, strip_line_end};
+use self::split_codec::SplitMode;
+use self::split_server::{SplitAccept, SplitServer, accept_split};
+use self::split_session::SplitSessions;
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_PATH: &str = "/ws";
@@ -36,6 +44,135 @@ pub enum WebSocketAccept<IO, S> {
         rejected: bool,
     },
     Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TunnelMode {
+    WebSocket,
+    Stream,
+    Poll,
+    Auto,
+}
+
+pub enum TunnelAccept<IO, S> {
+    Upgraded {
+        stream: Box<dyn MuxStream>,
+        early: Option<S>,
+    },
+    PassThrough {
+        stream: PrefixedIo<IO>,
+        rejected: bool,
+    },
+    Done,
+}
+
+/// The HTTPMask modes and split sessions owned by one Sudoku listener.
+pub struct TunnelServer {
+    mode: TunnelMode,
+    path_root: String,
+    websocket_path: String,
+    fallback: bool,
+    sessions: SplitSessions,
+}
+
+impl TunnelServer {
+    pub fn new(mode: TunnelMode, path_root: &str, fallback: bool) -> io::Result<Self> {
+        let path_root = validate_legacy_path_root(path_root)?.to_owned();
+        Ok(Self {
+            mode,
+            websocket_path: websocket_path(&path_root),
+            path_root,
+            fallback,
+            sessions: SplitSessions::new(Duration::ZERO),
+        })
+    }
+
+    pub async fn accept<IO, S, Prepare, Fut>(
+        &self,
+        mut io: IO,
+        seed: &str,
+        prepare: Prepare,
+    ) -> io::Result<TunnelAccept<IO, S>>
+    where
+        IO: MuxStream + 'static,
+        Prepare: FnOnce(Vec<u8>) -> Fut,
+        Fut: Future<Output = io::Result<(Vec<u8>, S)>>,
+    {
+        let (head, end) = probe_request(&mut io).await?;
+        let request = end.and_then(|end| Request::parse(&head.bytes[..end]).map(|req| (end, req)));
+        let Some((end, request)) = request else {
+            return Ok(pass_through(io, head.bytes, false).into());
+        };
+        let mode = request.tunnel_mode();
+        if mode.is_empty() {
+            return Ok(pass_through(io, head.bytes, false).into());
+        }
+        let accepts = |requested| self.mode == TunnelMode::Auto || self.mode == requested;
+        if mode.eq_ignore_ascii_case("ws") && accepts(TunnelMode::WebSocket) {
+            return accept_websocket_request(
+                io,
+                head,
+                end,
+                &self.websocket_path,
+                seed,
+                self.fallback,
+                prepare,
+            )
+            .await
+            .map(Into::into);
+        }
+        let mode = if mode.eq_ignore_ascii_case("stream") && accepts(TunnelMode::Stream) {
+            SplitMode::Stream
+        } else if mode.eq_ignore_ascii_case("poll") && accepts(TunnelMode::Poll) {
+            SplitMode::Poll
+        } else {
+            return Ok(reject(io, head, self.fallback, StatusCode::NOT_FOUND)
+                .await
+                .into());
+        };
+        let accepted = accept_split(
+            io,
+            head,
+            end,
+            SplitServer {
+                mode,
+                path_root: &self.path_root,
+                fallback: self.fallback,
+                sessions: &self.sessions,
+            },
+            prepare,
+        )
+        .await?;
+        Ok(match accepted {
+            SplitAccept::Authorized { stream, early } => TunnelAccept::Upgraded {
+                stream: Box::new(stream),
+                early,
+            },
+            SplitAccept::FullDuplex { stream } => TunnelAccept::Upgraded {
+                stream: Box::new(stream),
+                early: None,
+            },
+            SplitAccept::PassThrough { stream, rejected } => {
+                TunnelAccept::PassThrough { stream, rejected }
+            }
+            SplitAccept::Done => TunnelAccept::Done,
+        })
+    }
+}
+
+impl<IO: MuxStream + 'static, S> From<WebSocketAccept<IO, S>> for TunnelAccept<IO, S> {
+    fn from(accepted: WebSocketAccept<IO, S>) -> Self {
+        match accepted {
+            WebSocketAccept::Upgraded { stream, early } => Self::Upgraded {
+                stream: Box::new(stream),
+                early,
+            },
+            WebSocketAccept::PassThrough { stream, rejected } => {
+                Self::PassThrough { stream, rejected }
+            }
+            WebSocketAccept::Done => Self::Done,
+        }
+    }
 }
 
 /// Open the WS carrier; the caller negotiates Sudoku on it if no early response arrived.
@@ -77,33 +214,56 @@ where
     Fut: Future<Output = io::Result<(Vec<u8>, S)>>,
 {
     let path = configured_path(path_root)?;
-    let mut head = Head::default();
-    let header_end = match tokio::time::timeout(HEADER_TIMEOUT, head.request(&mut io)).await {
-        Ok(Ok(Some(end))) => end,
-        Ok(Err(error)) if head.bytes.is_empty() => return Err(error),
-        Err(_) if head.bytes.is_empty() => return Err(io::ErrorKind::TimedOut.into()),
-        _ => return Ok(pass_through(io, head.bytes, false)),
-    };
-    let request = Request::parse(&head.bytes[..header_end]);
-    let Some(request) = request else {
+    let (head, end) = probe_request(&mut io).await?;
+    let request = end.and_then(|end| Request::parse(&head.bytes[..end]).map(|req| (end, req)));
+    let Some((end, request)) = request else {
         return Ok(pass_through(io, head.bytes, false));
     };
-    let upgrade = request.is_websocket();
-    let mode = request.field("X-Sudoku-Tunnel");
-    if !upgrade && mode.is_empty() {
+    let mode = request.tunnel_mode();
+    if mode.is_empty() {
         return Ok(pass_through(io, head.bytes, false));
     }
-    if !upgrade && !mode.eq_ignore_ascii_case("ws") {
+    if !mode.eq_ignore_ascii_case("ws") {
         return Ok(reject(io, head, fallback, StatusCode::NOT_FOUND).await);
     }
+    accept_websocket_request(io, head, end, &path, seed, fallback, prepare).await
+}
 
+async fn probe_request(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(Head, Option<usize>)> {
+    let mut head = Head::default();
+    let end = match tokio::time::timeout(HEADER_TIMEOUT, head.request(io)).await {
+        Ok(Ok(end)) => end,
+        Ok(Err(error)) if head.bytes.is_empty() => return Err(error),
+        Err(_) if head.bytes.is_empty() => return Err(io::ErrorKind::TimedOut.into()),
+        _ => None,
+    };
+    Ok((head, end))
+}
+
+async fn accept_websocket_request<IO, S, Prepare, Fut>(
+    mut io: IO,
+    head: Head,
+    header_end: usize,
+    path: &str,
+    seed: &str,
+    fallback: bool,
+    prepare: Prepare,
+) -> io::Result<WebSocketAccept<IO, S>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Prepare: FnOnce(Vec<u8>) -> Fut,
+    Fut: Future<Output = io::Result<(Vec<u8>, S)>>,
+{
+    let Some(request) = Request::parse(&head.bytes[..header_end]) else {
+        return Ok(pass_through(io, head.bytes, false));
+    };
     let Some((target, query)) = target_parts(request.target) else {
         return Ok(reject(io, head, fallback, StatusCode::BAD_REQUEST).await);
     };
     if target != path.as_bytes() {
         return Ok(reject(io, head, fallback, StatusCode::NOT_FOUND).await);
     }
-    if !request.method.eq_ignore_ascii_case(b"GET") || !upgrade {
+    if !request.method.eq_ignore_ascii_case(b"GET") || !request.is_websocket() {
         return Ok(reject(io, head, fallback, StatusCode::BAD_REQUEST).await);
     }
 
@@ -111,7 +271,7 @@ where
     let auth_value = if header.is_empty() {
         query_value(query, "auth")
     } else {
-        header.into()
+        header
     };
     if !auth::verify(seed, &auth_value, auth::now()) {
         return Ok(reject(io, head, fallback, StatusCode::NOT_FOUND).await);
@@ -170,12 +330,15 @@ where
 }
 
 fn configured_path(root: &str) -> io::Result<String> {
-    let root = validate_legacy_path_root(root)?;
-    Ok(if root.is_empty() {
+    Ok(websocket_path(validate_legacy_path_root(root)?))
+}
+
+fn websocket_path(root: &str) -> String {
+    if root.is_empty() {
         WS_PATH.to_owned()
     } else {
         format!("/{root}{WS_PATH}")
-    })
+    }
 }
 
 fn upgrade_request(host: &str, path: &str, key: &str, token: Option<&str>, early: &[u8]) -> String {
@@ -319,21 +482,32 @@ impl<'a> Request<'a> {
             .take_while(|line| !line.is_empty())
     }
 
-    fn field(&self, name: &str) -> &'a str {
+    fn field(&self, name: &str) -> Cow<'a, str> {
         for line in self.fields() {
             let Some((header, value)) = header(line) else {
                 continue;
             };
             if str::from_utf8(header).is_ok_and(|header| header.trim().eq_ignore_ascii_case(name)) {
-                return str::from_utf8(value).unwrap_or_default().trim();
+                return match String::from_utf8_lossy(value) {
+                    Cow::Borrowed(value) => Cow::Borrowed(value.trim()),
+                    Cow::Owned(value) => Cow::Owned(value.trim().to_owned()),
+                };
             }
         }
-        ""
+        Cow::Borrowed("")
     }
 
     fn is_websocket(&self) -> bool {
         self.field("Upgrade").eq_ignore_ascii_case("websocket")
             && has_upgrade_token(self.field("Connection").as_bytes())
+    }
+
+    fn tunnel_mode(&self) -> Cow<'a, str> {
+        if self.is_websocket() {
+            Cow::Borrowed("ws")
+        } else {
+            self.field("X-Sudoku-Tunnel")
+        }
     }
 
     fn upgrade_key(&self, (major, minor): (u32, u32)) -> Result<&'a [u8], UpgradeError> {
@@ -406,28 +580,118 @@ fn has_upgrade_token(value: &[u8]) -> bool {
         .any(|part| part.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
 }
 
-fn target_parts(target: &[u8]) -> Option<(Vec<u8>, &str)> {
+fn target_parts(target: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     if target.iter().any(u8::is_ascii_control) {
         return None;
     }
-    let text = str::from_utf8(target).ok()?;
-    let (path, query) = text.split_once('?').unwrap_or((text, ""));
-    let uri;
-    let path = if path.starts_with('/') || path == "*" {
+    if target == b"*" {
+        return Some((target.to_vec(), b""));
+    }
+    let mut parts = target.splitn(2, |&byte| byte == b'?');
+    let path = parts.next()?;
+    let query = parts.next().unwrap_or_default();
+    let path = if path.starts_with(b"/") {
         path
     } else {
-        uri = text.parse::<::http::Uri>().ok()?;
-        uri.scheme()?;
-        uri.path()
+        let scheme_end = path.iter().position(|&byte| byte == b':')?;
+        let (scheme, rest) = path.split_at(scheme_end);
+        if !scheme.first().is_some_and(u8::is_ascii_alphabetic)
+            || !scheme
+                .iter()
+                .all(|&byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+        {
+            return None;
+        }
+        let rest = &rest[1..];
+        if let Some(authority) = rest.strip_prefix(b"//") {
+            let end = authority
+                .iter()
+                .position(|&byte| byte == b'/')
+                .unwrap_or(authority.len());
+            let (authority, path) = authority.split_at(end);
+            if !valid_request_authority(authority, scheme) {
+                return None;
+            }
+            path
+        } else if rest.starts_with(b"/") {
+            rest
+        } else {
+            // Go treats a scheme followed by a rootless path as opaque.
+            b""
+        }
     };
     if !valid_url_escapes(path) {
         return None;
     }
-    Some((percent_encoding::percent_decode_str(path).collect(), query))
+    Some((percent_encoding::percent_decode(path).collect(), query))
 }
 
-fn valid_url_escapes(value: &str) -> bool {
-    let bytes = value.as_bytes();
+fn valid_request_authority(authority: &[u8], scheme: &[u8]) -> bool {
+    let mut parts = authority.rsplitn(2, |&byte| byte == b'@');
+    let host = parts.next().unwrap_or_default();
+    if let Some(user) = parts.next()
+        && (!valid_url_escapes(user)
+            || !user
+                .iter()
+                .all(|&byte| byte.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&byte)))
+    {
+        return false;
+    }
+    if let Some(literal) = host.strip_prefix(b"[") {
+        let Some(end) = literal.iter().rposition(|&byte| byte == b']') else {
+            return false;
+        };
+        let (address, port) = literal.split_at(end);
+        let zone = address.windows(3).position(|bytes| bytes == b"%25");
+        let (address, zone) = address.split_at(zone.unwrap_or(address.len()));
+        return valid_request_port(&port[1..])
+            && str::from_utf8(address)
+                .is_ok_and(|address| address.parse::<std::net::Ipv6Addr>().is_ok())
+            && (zone.is_empty() || (zone.len() > 3 && valid_host_escapes(zone, true)));
+    }
+    let colon = |&byte: &u8| byte == b':';
+    let port = if scheme.eq_ignore_ascii_case(b"http") || scheme.eq_ignore_ascii_case(b"https") {
+        host.iter().position(colon)
+    } else {
+        host.iter().rposition(colon)
+    };
+    !host.contains(&b'[')
+        && port.is_none_or(|port| valid_request_port(&host[port..]))
+        && valid_host_escapes(host, false)
+}
+
+fn valid_request_port(port: &[u8]) -> bool {
+    port.is_empty()
+        || port
+            .strip_prefix(b":")
+            .is_some_and(|port| port.iter().all(u8::is_ascii_digit))
+}
+
+fn valid_host_byte(byte: u8) -> bool {
+    !byte.is_ascii() || byte.is_ascii_alphanumeric() || b"!$&'()*+,;=:[]<>\"-_.~".contains(&byte)
+}
+
+fn valid_host_escapes(bytes: &[u8], zone: bool) -> bool {
+    valid_url_escapes(bytes)
+        && bytes.iter().enumerate().all(|(offset, &byte)| {
+            if byte == b'%' {
+                let escaped = &bytes[offset..offset + 3];
+                if zone {
+                    percent_encoding::percent_decode(escaped)
+                        .next()
+                        .is_some_and(|value| {
+                            value == b'%' || value == b' ' || valid_host_byte(value)
+                        })
+                } else {
+                    escaped[1] >= b'8' || escaped == b"%25"
+                }
+            } else {
+                valid_host_byte(byte)
+            }
+        })
+}
+
+fn valid_url_escapes(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .enumerate()
@@ -439,11 +703,11 @@ fn valid_url_escapes(value: &str) -> bool {
         })
 }
 
-fn query_value<'a>(query: &'a str, key: &str) -> std::borrow::Cow<'a, str> {
+fn query_value<'a>(query: &'a [u8], key: &str) -> Cow<'a, str> {
     query
-        .split('&')
-        .filter(|pair| !pair.contains(';') && valid_url_escapes(pair))
-        .flat_map(|pair| form_urlencoded::parse(pair.as_bytes()))
+        .split(|&byte| byte == b'&')
+        .filter(|pair| !pair.contains(&b';') && valid_url_escapes(pair))
+        .flat_map(form_urlencoded::parse)
         .find_map(|(field, value)| (field == key).then_some(value))
         .unwrap_or_default()
 }

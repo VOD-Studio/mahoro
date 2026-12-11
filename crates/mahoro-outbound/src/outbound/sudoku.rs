@@ -9,11 +9,20 @@ use std::time::Duration;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
-use mahoro_tls::{ca::system_trust_roots, client::TlsClient};
+use mahoro_tls::{
+    ca::{global_trust_roots, system_trust_roots},
+    client::TlsClient,
+};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::sudoku::{
-    httpmask, multiplex,
-    raw::{self, ClientStream},
+    httpmask,
+    httpmask::{
+        TunnelMode,
+        split_client::{SplitClient, SplitDial, SplitDialed, SplitReady},
+        split_codec::SplitMode,
+    },
+    multiplex,
+    raw::{self, ClientStream, EarlyClient},
     session::{SessionRequest, encode_address},
     uot,
 };
@@ -32,6 +41,7 @@ pub(super) struct SudokuAdapter {
     name: String,
     endpoint: Arc<Endpoint>,
     multiplex: Option<Mutex<Option<CachedRoute>>>,
+    split_pool: Option<Mutex<Option<CachedSplitClient>>>,
     delays: DelayStore,
 }
 
@@ -48,7 +58,8 @@ struct Endpoint {
 enum Mask {
     Disabled,
     Legacy(String),
-    WebSocket {
+    Tunnel {
+        mode: TunnelMode,
         path_root: String,
         tls: bool,
         host: String,
@@ -168,16 +179,26 @@ impl SudokuAdapter {
                 r#"invalid multiplex: {mux:?}, must be one of: off, auto, on"#
             ));
         }
-        let mask = match (mask, mode_kind.as_str()) {
+        let tunnel_mode = match mode_kind.as_str() {
+            "ws" => Some(TunnelMode::WebSocket),
+            "stream" => Some(TunnelMode::Stream),
+            "poll" => Some(TunnelMode::Poll),
+            "auto" => Some(TunnelMode::Auto),
+            _ => None,
+        };
+        let mask = match (mask, tunnel_mode) {
             (false, _) => Mask::Disabled,
-            (true, "" | "legacy") => Mask::Legacy(root.to_owned()),
-            (true, "ws") => Mask::WebSocket {
+            (true, None) => Mask::Legacy(root.to_owned()),
+            (true, Some(mode)) => Mask::Tunnel {
+                mode,
                 path_root: root.to_owned(),
                 tls: mask_tls,
                 host: mask_host,
             },
-            (true, mode) => return Err(format!("Sudoku HTTPMask {mode} outbound is unavailable")),
         };
+        let split_pool = (mux == "auto"
+            && matches!(mask, Mask::Tunnel { mode, .. } if mode != TunnelMode::WebSocket))
+        .then(Mutex::default);
         Ok(Self {
             name,
             endpoint: Arc::new(Endpoint {
@@ -194,6 +215,7 @@ impl SudokuAdapter {
                 ),
             }),
             multiplex: (mux == "on").then(Mutex::default),
+            split_pool,
             delays: DelayStore::new(),
         })
     }
@@ -295,39 +317,186 @@ impl Endpoint {
     }
 
     async fn connect(
-        &self,
+        self: &Arc<Self>,
         context: &DialContext,
-    ) -> io::Result<(ClientStream<BoxedStream>, Option<IpAddr>)> {
-        let ws = match &self.mask {
-            Mask::WebSocket { tls, host, .. } => {
-                Some(WebSocketTarget::new(&self.host, self.port, *tls, host)?)
+        pool: Option<&Mutex<Option<CachedSplitClient>>>,
+    ) -> io::Result<Connected> {
+        if let Mask::Tunnel {
+            mode,
+            path_root,
+            tls,
+            host,
+        } = &self.mask
+        {
+            let target = HttpMaskTarget::new(&self.host, self.port, *tls, host)?;
+            if *mode != TunnelMode::WebSocket {
+                let client = self.split_client(context, pool, &target, *tls)?;
+                let mut early = if pool.is_some() {
+                    None
+                } else {
+                    Some(self.config.prepare_early_client().await?)
+                };
+                return self
+                    .connect_split_mode(&client, *mode, path_root, &mut early)
+                    .await;
             }
-            Mask::Disabled | Mask::Legacy(_) => None,
-        };
-        let stream = self
-            .dial_tcp(ws.as_ref().map_or(self.port, |target| target.port), context)
-            .await?;
+            let stream = self.dial_tcp(target.port, context).await?;
+            let peer = stream.as_ref().remote_ip();
+            let stream = self
+                .connect_websocket(stream, &target, path_root, *tls)
+                .await?;
+            return Ok(Connected {
+                stream,
+                peer,
+                ready: None,
+            });
+        }
+        let stream = self.dial_tcp(self.port, context).await?;
         let peer = stream.as_ref().remote_ip();
-        let stream = match (&self.mask, ws) {
-            (Mask::Legacy(path_root), _) => {
+        let stream = match &self.mask {
+            Mask::Legacy(path_root) => {
                 let authority = format!("{}:{}", authority_host(&self.host), self.port);
                 self.config
                     .connect_legacy(stream, &authority, path_root)
                     .await?
             }
-            (Mask::WebSocket { path_root, tls, .. }, Some(target)) => {
-                self.connect_websocket(stream, &target, path_root, *tls)
-                    .await?
-            }
             _ => self.config.connect(stream).await?,
         };
-        Ok((stream, peer))
+        Ok(Connected {
+            stream,
+            peer,
+            ready: None,
+        })
+    }
+
+    fn split_client(
+        self: &Arc<Self>,
+        context: &DialContext,
+        pool: Option<&Mutex<Option<CachedSplitClient>>>,
+        target: &HttpMaskTarget<'_>,
+        tls: bool,
+    ) -> io::Result<SplitClient> {
+        let mut cached = pool.map(|pool| {
+            pool.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if let Some(cached) = cached.as_ref().and_then(|cache| cache.as_ref())
+            && cached.context.matches(context)
+        {
+            return Ok(cached.client.clone());
+        }
+        let connector = if tls {
+            let roots = global_trust_roots(context.custom_trust_certificates());
+            let mut config =
+                TlsClient::rustls_config_with_trust_roots(roots).map_err(io::Error::other)?;
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Some(Arc::new(TlsClient::from_rustls_config(config, None)))
+        } else {
+            None
+        };
+        let endpoint = self.clone();
+        let context = PooledDialContext::new(context);
+        let route = context.clone();
+        let port = target.port;
+        let name = Arc::<str>::from(target.server_name);
+        let dial: SplitDial = Arc::new(move || {
+            let endpoint = endpoint.clone();
+            let route = route.context();
+            let connector = connector.clone();
+            let name = name.clone();
+            Box::pin(async move {
+                let stream = endpoint.dial_tcp(port, &route).await?;
+                let peer = stream.as_ref().remote_ip();
+                let (stream, http2): (Box<dyn mahoro_transport::sing_mux::MuxStream>, bool) =
+                    if let Some(connector) = connector {
+                        let stream = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            connector.connect(stream, &name),
+                        )
+                        .await?
+                        .map_err(io::Error::other)?;
+                        let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                        (Box::new(stream), http2)
+                    } else {
+                        (Box::new(stream), false)
+                    };
+                Ok(SplitDialed {
+                    stream,
+                    peer,
+                    http2,
+                })
+            })
+        });
+        let client = SplitClient::new(&target.host_header, tls, dial)?;
+        if let Some(cached) = &mut cached {
+            **cached = Some(CachedSplitClient {
+                context,
+                client: client.clone(),
+            });
+        }
+        Ok(client)
+    }
+
+    async fn connect_split_mode(
+        &self,
+        client: &SplitClient,
+        mode: TunnelMode,
+        path_root: &str,
+        early: &mut Option<EarlyClient>,
+    ) -> io::Result<Connected> {
+        if mode == TunnelMode::Poll {
+            return self
+                .connect_split(client, SplitMode::Poll, path_root, early)
+                .await;
+        }
+        let stream = self.connect_split(client, SplitMode::Stream, path_root, early);
+        if mode == TunnelMode::Stream {
+            return stream.await;
+        }
+        let attempt = tokio::time::timeout(Duration::from_secs(20), stream)
+            .await
+            .map_err(io::Error::from)
+            .and_then(|result| result);
+        match attempt {
+            Ok(connected) => Ok(connected),
+            Err(stream) => self
+                .connect_split(client, SplitMode::Poll, path_root, early)
+                .await
+                .map_err(|poll| {
+                    io::Error::other(format!(
+                        "auto tunnel failed: stream: {stream}; poll: {poll}"
+                    ))
+                }),
+        }
+    }
+
+    async fn connect_split(
+        &self,
+        client: &SplitClient,
+        mode: SplitMode,
+        path_root: &str,
+        early: &mut Option<EarlyClient>,
+    ) -> io::Result<Connected> {
+        let request = early.as_ref().map_or(&[][..], EarlyClient::request_payload);
+        let carrier = client.connect(mode, path_root, request).await?;
+        let stream: BoxedStream = Box::new(carrier.stream);
+        let stream = if let Some(early) = early.as_mut().filter(|_| !carrier.early.is_empty()) {
+            early.handle_response(&carrier.early).await?;
+            early.wrap(stream)?
+        } else {
+            self.config.connect(stream).await?
+        };
+        Ok(Connected {
+            stream,
+            peer: carrier.peer,
+            ready: Some(carrier.ready),
+        })
     }
 
     async fn connect_websocket(
         &self,
         stream: BoxedStream,
-        target: &WebSocketTarget<'_>,
+        target: &HttpMaskTarget<'_>,
         path_root: &str,
         tls: bool,
     ) -> io::Result<ClientStream<BoxedStream>> {
@@ -360,13 +529,24 @@ impl Endpoint {
     }
 }
 
-struct WebSocketTarget<'a> {
+struct Connected {
+    stream: ClientStream<BoxedStream>,
+    peer: Option<IpAddr>,
+    ready: Option<SplitReady>,
+}
+
+struct CachedSplitClient {
+    context: PooledDialContext,
+    client: SplitClient,
+}
+
+struct HttpMaskTarget<'a> {
     port: u16,
     server_name: &'a str,
     host_header: String,
 }
 
-impl<'a> WebSocketTarget<'a> {
+impl<'a> HttpMaskTarget<'a> {
     fn new(
         server: &'a str,
         server_port: u16,
@@ -454,8 +634,15 @@ impl MuxRoute {
         if let Some(live) = live.as_ref().filter(|(session, _)| !session.is_closed()) {
             return Ok(live.clone());
         }
-        let (mut stream, peer) = self.endpoint.connect(context).await?;
+        let Connected {
+            mut stream,
+            peer,
+            ready,
+        } = self.endpoint.connect(context, None).await?;
         SessionRequest::Multiplex.write(&mut stream).await?;
+        if let Some(mut ready) = ready {
+            ready.wait().await?;
+        }
         let session = (multiplex::Session::client(stream), peer);
         *live = Some(session.clone());
         Ok(session)
@@ -515,7 +702,12 @@ impl ProxyAdapter for SudokuAdapter {
             if let Some(cache) = &self.multiplex {
                 return self.open_mux(cache, context, &target).await;
             }
-            let (mut stream, peer) = self.endpoint.connect(context).await?;
+            let Connected {
+                mut stream, peer, ..
+            } = self
+                .endpoint
+                .connect(context, self.split_pool.as_ref())
+                .await?;
             SessionRequest::Tcp(target).write(&mut stream).await?;
             Ok(with_remote_ip(Box::new(stream), peer))
         })
@@ -529,7 +721,10 @@ impl ProxyAdapter for SudokuAdapter {
         Box::pin(async move {
             validate_destination(metadata)?;
             let destination = resolve_udp_target(&context.resolver, metadata).await?;
-            let (mut stream, _) = self.endpoint.connect(context).await?;
+            let Connected { mut stream, .. } = self
+                .endpoint
+                .connect(context, self.split_pool.as_ref())
+                .await?;
             SessionRequest::UdpOverTcp.write(&mut stream).await?;
             Ok(TrackedDatagram {
                 socket: Box::new(uot::Client::new(stream)),

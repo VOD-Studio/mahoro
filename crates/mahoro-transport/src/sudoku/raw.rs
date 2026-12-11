@@ -19,8 +19,8 @@ mod early;
 mod legacy;
 
 pub use early::{EarlyClient, EarlyServer};
-pub(crate) use legacy::random_cover_headers;
 pub use legacy::validate_legacy_path_root;
+pub(crate) use legacy::{HTTPMASK_COVER_PATHS, random_cover_headers};
 
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 const PROBE_CHUNK: usize = 4096;

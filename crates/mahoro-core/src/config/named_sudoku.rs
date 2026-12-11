@@ -4,6 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_transport::sudoku::httpmask::TunnelMode;
 use mahoro_transport::sudoku::raw;
 
 use super::named_tunnel::{collect_error, decode_flag, decode_int, decode_text, go_kind};
@@ -106,18 +107,22 @@ impl NamedSudoku {
         self.key.is_empty()
     }
 
-    /// Raw carriers can still specify a modern HTTPMask mode when HTTPMask is disabled.
-    pub fn transport_is_available(&self) -> bool {
-        self.mask_disabled || !matches!(self.mode().as_str(), "stream" | "poll" | "auto")
-    }
-
     pub fn uses_legacy_mask(&self) -> bool {
         !self.mask_disabled && matches!(self.mode().as_str(), "" | "legacy")
     }
 
-    pub fn websocket_path_root(&self) -> Option<&str> {
-        (!self.mask_disabled && self.mask_mode.trim().eq_ignore_ascii_case("ws"))
-            .then_some(self.path_root.as_str())
+    pub fn httpmask_tunnel(&self) -> Option<(TunnelMode, &str)> {
+        if self.mask_disabled {
+            return None;
+        }
+        let mode = match self.mode().as_str() {
+            "ws" => TunnelMode::WebSocket,
+            "stream" => TunnelMode::Stream,
+            "poll" => TunnelMode::Poll,
+            "auto" => TunnelMode::Auto,
+            _ => return None,
+        };
+        Some((mode, &self.path_root))
     }
 
     fn mode(&self) -> String {
@@ -269,7 +274,7 @@ mod tests {
         ))
         .unwrap();
         let raw = raw.named_proxy[0].sudoku.as_ref().unwrap();
-        assert!(raw.transport_is_available());
+        assert!(raw.httpmask_tunnel().is_none());
         assert!(!raw.uses_legacy_mask());
         assert!(matches!(
             raw.server_transport(),

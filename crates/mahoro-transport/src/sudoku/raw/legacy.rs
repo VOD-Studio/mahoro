@@ -34,7 +34,7 @@ const LANGUAGES: [&str; 5] = [
     "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
 ];
 const ENCODINGS: [&str; 3] = ["gzip, deflate, br", "gzip, deflate", "br, gzip, deflate"];
-const PATHS: [&str; 10] = [
+pub(crate) const HTTPMASK_COVER_PATHS: [&str; 10] = [
     "/api/v1/upload",
     "/data/sync",
     "/uploads/raw",
@@ -115,7 +115,7 @@ impl Header {
                 referer: rng.random_range(0..3) == 0,
             }
         };
-        let path = PATHS[rng.random_range(0..PATHS.len())];
+        let path = HTTPMASK_COVER_PATHS[rng.random_range(0..HTTPMASK_COVER_PATHS.len())];
         let [(_, user_agent), (_, accept), (_, language), (_, encoding)] = random_cover_headers();
         Self {
             path,
@@ -324,7 +324,7 @@ mod tests {
 
         // Go's WriteRandomRequestHeaderWithPathRoot with its math/rand source seeded with 0.
         let upload = Header {
-            path: PATHS[4],
+            path: HTTPMASK_COVER_PATHS[4],
             user_agent: USER_AGENTS[3],
             accept: ACCEPTS[0],
             language: LANGUAGES[2],
@@ -355,7 +355,7 @@ mod tests {
             .decode("6wYfCSc4FMDzbusUNMR/Lw==")
             .unwrap();
         let upgrade = Header {
-            path: PATHS[2],
+            path: HTTPMASK_COVER_PATHS[2],
             user_agent: USER_AGENTS[0],
             accept: ACCEPTS[1],
             language: LANGUAGES[2],

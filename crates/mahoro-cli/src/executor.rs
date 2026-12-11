@@ -1594,14 +1594,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     }) {
         return Err("requested Snell inbound transport is unavailable".to_owned());
     }
-    if config.named_proxy.iter().any(|proxy| {
-        proxy
-            .sudoku
-            .as_ref()
-            .is_some_and(|sudoku| !sudoku.transport_is_available())
-    }) {
-        return Err("requested Sudoku inbound HTTPMask mode is unavailable".to_owned());
-    }
     if !cfg!(feature = "controller-ech")
         && config.named_proxy.iter().any(|proxy| {
             let tls = &proxy.tls;

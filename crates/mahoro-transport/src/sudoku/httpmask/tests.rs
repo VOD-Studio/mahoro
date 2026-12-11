@@ -30,6 +30,203 @@ const BAD_REQUEST: &str = concat!(
 );
 
 #[test]
+fn request_targets_match_pinned_absolute_and_origin_form() {
+    let valid: &[(&[u8], &[u8], &[u8])] = &[
+        (b"*", b"*", b""),
+        (b"/mask/\xff?token=first", b"/mask/\xff", b"token=first"),
+        (b"//x/mask/session", b"//x/mask/session", b""),
+        (b"https:other", b"", b""),
+        (b"http:/mask/session", b"/mask/session", b""),
+        (b"http:///mask/session", b"/mask/session", b""),
+        (
+            b"http://x/mask/session#suffix",
+            b"/mask/session#suffix",
+            b"",
+        ),
+        (
+            b"http://x/mask/session?ed=x#suffix",
+            b"/mask/session",
+            b"ed=x#suffix",
+        ),
+        (b"https://u@x/mask/%73ession", b"/mask/session", b""),
+        (
+            b"http://[fe80::1%25en0]:80/mask/session",
+            b"/mask/session",
+            b"",
+        ),
+    ];
+    for &(target, path, query) in valid {
+        let parsed = target_parts(target).unwrap();
+        assert_eq!(parsed, (path.to_vec(), query));
+    }
+    for target in [
+        &b"http://host:bad/mask/session"[..],
+        b"http://[::1/mask/session",
+        b"http://%78/mask/session",
+        b"http://u%o@x/mask/session",
+        b"/mask/%XX",
+        b"relative/path",
+        b"*?x",
+    ] {
+        assert!(target_parts(target).is_none(), "{target:?}");
+    }
+}
+
+#[tokio::test]
+async fn tunnel_dispatch_replays_wrong_modes_and_plain_carriers() {
+    for (request, fallback, rejected) in [
+        (
+            "GET /mask/session HTTP/1.1\r\nX-Sudoku-Tunnel: poll\r\n\r\nbody",
+            true,
+            true,
+        ),
+        (
+            "GET /mask/ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nframe",
+            true,
+            true,
+        ),
+        (
+            "GET /mask/session HTTP/1.1\r\nX-Sudoku-Tunnel: custom\r\n\r\nbody",
+            false,
+            true,
+        ),
+        (
+            "GET /mask/session HTTP/1.1\r\nHost: cover.test\r\n\r\nbody",
+            true,
+            false,
+        ),
+        ("raw carrier payload", true, false),
+    ] {
+        let server = TunnelServer::new(TunnelMode::Stream, "mask", fallback).unwrap();
+        let (mut client, io) = tokio::io::duplex(4096);
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        match server.accept(io, "", unused_early).await.unwrap() {
+            TunnelAccept::PassThrough {
+                mut stream,
+                rejected: flagged,
+            } => {
+                assert_eq!(flagged, rejected);
+                let mut replay = Vec::new();
+                stream.read_to_end(&mut replay).await.unwrap();
+                assert_eq!(replay, request.as_bytes());
+            }
+            TunnelAccept::Done if !fallback && rejected => {
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                assert_eq!(response, NOT_FOUND);
+            }
+            _ => panic!("unexpected tunnel route for {request:?}"),
+        }
+    }
+}
+
+async fn unused_early(_: Vec<u8>) -> io::Result<(Vec<u8>, ())> {
+    panic!("unexpected early request")
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_the_mode_is_routed_as_an_explicit_rejection() {
+    const REQUEST: &[u8] = b"GET /mask/session HTTP/1.1\r\nX-Sudoku-Tunnel: \xff\r\n\r\nbody";
+    let server = TunnelServer::new(TunnelMode::Auto, "mask", true).unwrap();
+    let (mut client, io) = tokio::io::duplex(4096);
+    client.write_all(REQUEST).await.unwrap();
+    client.shutdown().await.unwrap();
+    let TunnelAccept::PassThrough {
+        mut stream,
+        rejected: true,
+    } = server.accept(io, "", unused_early).await.unwrap()
+    else {
+        panic!("invalid mode was not rejected")
+    };
+    let mut replay = Vec::new();
+    stream.read_to_end(&mut replay).await.unwrap();
+    assert_eq!(replay, REQUEST);
+}
+
+#[tokio::test]
+async fn auto_upgrades_websocket_over_an_explicit_split_header() {
+    let server = TunnelServer::new(TunnelMode::Auto, "/mask/", true).unwrap();
+    let (mut client, io) = tokio::io::duplex(4096);
+    client
+        .write_all(
+            format!("GET /mask/ws HTTP/1.1\r\nX-Sudoku-Tunnel: poll\r\n{VALID_UPGRADE}\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let accepted = server.accept(io, "", unused_early).await.unwrap();
+    assert!(matches!(
+        accepted,
+        TunnelAccept::Upgraded { early: None, .. }
+    ));
+    drop(accepted);
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert_eq!(response, format!("{SWITCH}\r\n"));
+}
+
+#[tokio::test]
+async fn split_client_and_auto_server_transfer_early_data_and_half_close() {
+    use std::sync::Arc;
+
+    use super::split_client::{SplitClient, SplitDial, SplitDialed};
+
+    let server = Arc::new(TunnelServer::new(TunnelMode::Auto, "/mask/", true).unwrap());
+    let (finished, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let dial: SplitDial = Arc::new(move || {
+        let server = server.clone();
+        let finished = finished.clone();
+        Box::pin(async move {
+            let (client, io) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let accepted = server
+                    .accept(io, "", |early| async move {
+                        assert_eq!(early, b"client early");
+                        Ok((b"server early".to_vec(), ()))
+                    })
+                    .await
+                    .unwrap();
+                if let TunnelAccept::Upgraded { mut stream, early } = accepted {
+                    assert_eq!(early, Some(()));
+                    let mut payload = [0u8; 12_000];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(payload, [0x55; 12_000]);
+                    stream.write_all(b"response").await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    assert_eq!(stream.read(&mut [0u8; 1]).await.unwrap(), 0);
+                    finished.send(()).unwrap();
+                }
+            });
+            Ok(SplitDialed {
+                stream: Box::new(client),
+                peer: None,
+                http2: false,
+            })
+        })
+    });
+    let client = SplitClient::new("example.test:80", false, dial).unwrap();
+    for mode in [SplitMode::Stream, SplitMode::Poll] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut session = client
+                .connect(mode, "/mask/", b"client early")
+                .await
+                .unwrap();
+            assert_eq!(session.early, b"server early");
+            session.stream.write_all(&[0x55; 12_000]).await.unwrap();
+            session.ready.wait().await.unwrap();
+            session.stream.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            session.stream.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"response");
+            assert_eq!(finished_rx.recv().await, Some(()));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
 fn matches_the_pinned_websocket_auth_vector() {
     assert_eq!(
         auth::token(TEST_SEED, FIXED_TIMESTAMP).as_deref(),
@@ -380,14 +577,14 @@ async fn websocket_client_sends_verified_early_data_and_keeps_immediate_frames()
         assert!(!request.field("User-Agent").is_empty());
         assert_eq!(
             STANDARD
-                .decode(request.field("Sec-WebSocket-Key"))
+                .decode(request.field("Sec-WebSocket-Key").as_bytes())
                 .unwrap()
                 .len(),
             16
         );
         let (path, query) = target_parts(request.target).unwrap();
         assert_eq!(path, b"/mask/ws");
-        assert!(query.starts_with("auth="));
+        assert!(query.starts_with(b"auth="));
         let token = query_value(query, "auth");
         assert_eq!(request.field("Authorization"), format!("Bearer {token}"));
         assert!(auth::verify(TEST_SEED, &token, auth::now()));
@@ -396,7 +593,7 @@ async fn websocket_client_sends_verified_early_data_and_keeps_immediate_frames()
             b"client setup"
         );
 
-        let accept = compute_ws_accept(request.field("Sec-WebSocket-Key"));
+        let accept = compute_ws_accept(&request.field("Sec-WebSocket-Key"));
         let mut response = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
              Sec-WebSocket-Accept: {accept}\r\nX-Sudoku-Early: c2VydmVyIHNldHVw\r\n\r\n"

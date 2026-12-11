@@ -10,12 +10,12 @@ import os
 from queue import Queue
 from pathlib import Path
 import runpy
-import signal
 import socket
 import socketserver
 import ssl
 import subprocess
 import tempfile
+from threading import Condition
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -98,7 +98,86 @@ class TlsRelayHandler(socketserver.BaseRequestHandler):
             await writer.drain()
 
 
-def check_validation(binary, *, front_door=False):
+class SplitHttpRelay(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def __init__(self, backend, *, reject_stream=False):
+        self.backend = backend
+        self.reject_stream = reject_stream
+        self.requests = []
+        self.changed = Condition()
+        super().__init__((LOOPBACK, 0), SplitHttpRelayHandler)
+
+    def record(self, method, target, mode, rejected):
+        url = urlsplit(target)
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        if "ed" in query:
+            query["ed"] = "<present>"
+        with self.changed:
+            self.requests.append((method, url.path, mode, query, rejected))
+            self.changed.notify_all()
+
+    def observed(self):
+        with self.changed:
+            return list(self.requests)
+
+    def wait_for_pull(self, old_token):
+        def new_pull_seen():
+            return any(
+                path.endswith("/stream") and not rejected and query.get("token", "") not in ("", old_token)
+                for _, path, _, query, rejected in self.requests
+            )
+
+        with self.changed:
+            assert self.changed.wait_for(new_pull_seen, timeout=8), self.requests
+
+
+class SplitHttpRelayHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        with suppress(OSError, TimeoutError, asyncio.IncompleteReadError):
+            asyncio.run(self.relay())
+
+    async def relay(self):
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await loop.connect_accepted_socket(lambda: protocol, self.request)
+        client = asyncio.StreamWriter(transport, protocol, reader, loop)
+        server = None
+        try:
+            async with asyncio.timeout(8):
+                header = await reader.readuntil(b"\r\n\r\n")
+            line, *fields = header.decode("ascii").strip().split("\r\n")
+            method, target, _ = line.split()
+            headers = {
+                name.lower(): value.strip()
+                for name, value in (field.split(":", 1) for field in fields)
+            }
+            mode = headers.get("x-sudoku-tunnel", "")
+            rejected = self.server.reject_stream and mode == "stream"
+            self.server.record(method, target, mode, rejected)
+            if rejected:
+                client.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await client.drain()
+                return
+            responses, server = await asyncio.open_connection(LOOPBACK, self.server.backend)
+            server.write(header)
+            await server.drain()
+            tasks = [
+                asyncio.create_task(TlsRelayHandler.copy(src, dst))
+                for src, dst in ((reader, server), (responses, client))
+            ]
+            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            if server:
+                server.close()
+            client.close()
+
+
+def check_validation(binary):
     base = {"name": "sample", "type": "sudoku", "server": LOOPBACK, "port": 38401, "key": MASTER_KEY}
     cases = [
         ({}, None),
@@ -106,6 +185,8 @@ def check_validation(binary, *, front_door=False):
         ({"padding-max": 3}, None),
         ({"padding-min": 95}, None),
         ({"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}, None),
+        *[({"httpmask": {"mode": mode, "path-root": "/split/"}}, None)
+          for mode in ("stream", "poll", "auto")],
         ({"multiplex": "bad", "http-mask-multiplex": "bad", "httpmask": {"multiplex": "auto"}}, None),
         ({"key": ""}, "key is required"),
         ({"port": 0}, "invalid port: 0"),
@@ -116,8 +197,6 @@ def check_validation(binary, *, front_door=False):
         ({"table-type": "bad"}, "table-type must be"),
         ({"path-root": "multi/path"}, "must be a single path segment"),
     ]
-    if front_door:
-        cases.append(({"httpmask": {"mode": "stream"}}, None))
     with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-validate-") as home:
         config = Path(home, "config.yaml")
         fallback = Path(home, "fallback")
@@ -134,9 +213,7 @@ def check_validation(binary, *, front_door=False):
                 assert result.returncode == 0, (options, output)
             else:
                 assert result.returncode != 0 and error in output, (options, output)
-            if options.get("httpmask", {}).get("mode") == "stream":
-                assert fallback.is_file() and fallback.read_bytes(), output
-            elif error is None:
+            if error is None:
                 assert not fallback.is_file() or not fallback.read_bytes(), output
 
 
@@ -148,6 +225,19 @@ def connect_tcp(mixed, port, data=PAYLOAD, *, half_close=True):
         if half_close:
             stream.shutdown(socket.SHUT_WR)
             assert stream.recv(1) == b""
+
+
+def check_udp_path(mixed, ctl, udp_ports, name):
+    with ExitStack() as sockets:
+        udp_client = udp["start_client"](sockets)
+        first, second = (udp["target"](LOOPBACK, port) for port in udp_ports)
+        udp["exchange"](udp_client, mixed, first, bytes(range(256)) * 31)
+        udp["exchange"](udp_client, mixed, second, b"")
+        domain = udp["target"]("udp-target.test", udp_ports[0])
+        udp["exchange"](udp_client, mixed, domain, b"host", origin=first)
+        tracker = udp["connection"](ctl, udp_client)
+        assert tracker["chains"] == [name, "Choose"], tracker
+        assert tracker["metadata"]["remoteDestination"] == LOOPBACK, tracker
 
 
 def carrier_ids(ctl, relay_port):
@@ -279,16 +369,7 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
                 wait_for_carrier(ctl, relay_port, previous=old)
                 connect_tcp(mixed, tcp_port)
 
-            with ExitStack() as sockets:
-                udp_client = udp["start_client"](sockets)
-                first, second = (udp["target"](LOOPBACK, port) for port in udp_ports)
-                udp["exchange"](udp_client, mixed, first, bytes(range(256)) * 31)
-                udp["exchange"](udp_client, mixed, second, b"")
-                domain = udp["target"]("udp-target.test", udp_ports[0])
-                udp["exchange"](udp_client, mixed, domain, b"host", origin=first)
-                tracker = udp["connection"](ctl, udp_client)
-                assert tracker["chains"] == [name, "Choose"], tracker
-                assert tracker["metadata"]["remoteDestination"] == LOOPBACK, tracker
+            check_udp_path(mixed, ctl, udp_ports, name)
             verify_fallback(relay_port, raw=name == "raw-packed", websocket=name.startswith("ws"))
             print(f"{Path(client_binary).name} -> {Path(listener_binary).name}: {name} TCP, UDP and fallback passed", flush=True)
 
@@ -310,59 +391,174 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
         assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
-def check_modern_fallback(front_door, tcp_port):
-    ctl, mixed, relay_ctl, relay_mixed, port = free_ports(5)
-    options = {"name": "stream-mask", "type": "sudoku", "port": port, "httpmask": {"mode": "stream"}}
-    listener = json.dumps({
-        "mixed-port": relay_mixed, "mode": "direct", "log-level": "warning",
-        "listeners": [options | {"key": PUBLIC_KEY, "listen": LOOPBACK}],
-    })
-    client = json.dumps({
-        "mixed-port": mixed, "mode": "rule", "log-level": "warning",
-        "proxies": [options | {"key": MASTER_KEY, "server": LOOPBACK}],
-        "rules": ["MATCH,stream-mask"],
-    })
-    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-stream-fallback-") as home, ExitStack() as stack:
-        logs = []
-        for name, payload, controller, ready_port in (
-            ("listener", listener, relay_ctl, relay_mixed), ("client", client, ctl, mixed),
-        ):
-            directory = Path(home, name)
-            directory.mkdir()
-            config = directory / "config.yaml"
-            config.write_text(payload)
-            fallback = directory / "fallback"
-            logs.append(fallback)
-            output = stack.enter_context((directory / "output.log").open("w+"))
-            process = subprocess.Popen(
-                [front_door, "-d", str(directory), "-f", str(config), "-ext-ctl", f"{LOOPBACK}:{controller}"],
-                env=dict(os.environ, RUST_ANYTHING_FALLBACK_LOG=str(fallback)),
-                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
-            )
-            stack.callback(stop_process_group, process)
-            for _ in range(200):
-                if process.poll() is not None:
-                    break
-                try:
-                    if request(controller, "GET", "/configs", auth=None)[0] == 200:
-                        with socket.create_connection((LOOPBACK, ready_port), timeout=0.2):
-                            pass
-                        break
-                except OSError:
-                    pass
-                time.sleep(0.025)
+def check_split_fallback(port, root, mode):
+    ordinary = (
+        f"GET /{root}/public?from=probe HTTP/1.1\r\nHost: fixture.test\r\n"
+        "Authorization: Basic Zml4dHVyZTpjb3Zlcg==\r\n\r\n"
+    ).encode() + b"ordinary cover bytes"
+    rejected_token = (
+        f"GET /{root}/stream?token=unknown HTTP/1.1\r\nHost: fixture.test\r\n"
+        f"X-Sudoku-Tunnel: {mode}\r\nAuthorization: Bearer ordinary-cover\r\n\r\n"
+    ).encode()
+    rejected_early = (
+        f"GET /{root}/session?ed=Zg HTTP/1.1\r\nHost: fixture.test\r\n"
+        f"X-Sudoku-Tunnel: {mode}\r\n\r\n"
+    ).encode()
+    for probe in (ordinary, rejected_token, rejected_early):
+        with socket.create_connection((LOOPBACK, port), timeout=5) as peer:
+            peer.sendall(probe)
+            assert read(peer, len(probe)) == probe
+
+
+def check_empty_stream_upload(port):
+    probe = (
+        b"POST /cover-stream-empty/api/v1/upload HTTP/1.1\r\n"
+        b"Host: fixture.test\r\nX-Sudoku-Tunnel: stream\r\nContent-Length: 0\r\n\r\n"
+    )
+    expected = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+        b"Transfer-Encoding: chunked\r\nCache-Control: no-store\r\nPragma: no-cache\r\n"
+        b"Connection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n0\r\n\r\n"
+    )
+    with socket.create_connection((LOOPBACK, port), timeout=5) as peer:
+        peer.sendall(probe)
+        assert read(peer, len(expected)) == expected
+        assert peer.recv(1) == b""
+
+
+def split_phases(observations, root, expected_mode):
+    paths = {
+        ("GET", f"/{root}/session"),
+        ("GET", f"/{root}/stream"),
+        ("POST", f"/{root}/api/v1/upload"),
+    }
+    accepted = [(method, path, query) for method, path, mode, query, rejected in observations if not rejected]
+    assert accepted and all((method, path) in paths for method, path, _ in accepted), observations
+    assert all(mode == expected_mode for _, _, mode, _, rejected in observations if not rejected), observations
+    sessions = [query for _, path, query in accepted if path.endswith("/session")]
+    pulls = {query.get("token") for _, path, query in accepted if path.endswith("/stream")}
+    uploads = [
+        query for _, path, query in accepted
+        if path.endswith("/upload") and "fin" not in query and "close" not in query
+    ]
+    assert sessions and pulls and None not in pulls and uploads, observations
+    assert all(query.get("seq", "").isdigit() and int(query["seq"]) > 0 for query in uploads), observations
+    return sessions, pulls
+
+
+def check_split_httpmask(binary, listener_binary, tcp_port, udp_ports, fallback_port):
+    variants = (
+        ("stream-auto", "stream", "auto", False),
+        ("stream-mux", "stream", "on", False),
+        ("poll-auto", "poll", "auto", False),
+        ("poll-mux", "poll", "on", False),
+        ("auto-stream", "auto", "off", False),
+        ("auto-poll", "auto", "auto", True),
+    )
+    ctl, mixed, relay_ctl, relay_mixed, stream_one_port, *ports = free_ports(5 + len(variants))
+    proxies, listeners, cases = [], [], []
+    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-split-") as home, ExitStack() as stack:
+        fallback = Path(home, "fallback")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        for (name, mode, mux, reject_stream), port in zip(variants, ports, strict=True):
+            root = f"cover-{name}"
+            mask = {"mode": mode, "path-root": f"/{root}/"}
+            options = {
+                "name": name, "type": "sudoku", "aead-method": "aes-128-gcm",
+                "table-type": "up_ascii_down_entropy", "custom-tables": CUSTOM, "padding-max": 7,
+            }
+            relay = SplitHttpRelay(port, reject_stream=reject_stream)
+            client_port = stack.enter_context(serving(relay))
+            proxies.append(options | {
+                "server": LOOPBACK, "port": client_port, "key": MASTER_KEY,
+                "httpmask": mask | {"multiplex": mux},
+            })
+            listeners.append(options | {
+                "listen": LOOPBACK, "port": port, "key": PUBLIC_KEY, "httpmask": mask,
+                "fallback": f"{LOOPBACK}:{fallback_port}", "proxy": "Relay",
+            })
+            cases.append((name, relay, port, root, mode, mux, reject_stream))
+        listeners.append({
+            "name": "stream-empty", "type": "sudoku", "listen": LOOPBACK, "port": stream_one_port,
+            "key": PUBLIC_KEY, "httpmask": {"mode": "stream", "path-root": "/cover-stream-empty/"},
+        })
+
+        names = [case[0] for case in cases]
+        server_config = json.dumps({
+            "mixed-port": relay_mixed, "mode": "rule", "log-level": "warning",
+            "find-process-mode": "off", "proxies": [{"name": "Relay", "type": "direct"}],
+            "rules": ["IN-TYPE,INNER,Relay", "MATCH,REJECT"], "listeners": listeners,
+        })
+        client_config = json.dumps({
+            "mixed-port": mixed, "mode": "rule", "log-level": "warning", "find-process-mode": "off",
+            "proxies": proxies, "hosts": {"udp-target.test": LOOPBACK},
+            "proxy-groups": [{"name": "Choose", "type": "select", "proxies": names}],
+            "rules": ["MATCH,Choose"],
+        })
+        stack.enter_context(daemon(listener_binary, server_config, relay_ctl, relay_mixed, env=env))
+        for port in (*ports, stream_one_port):
+            wait_for_listener(port)
+        check_empty_stream_upload(stream_one_port)
+        print(f"{Path(listener_binary).name}: tokenless stream upload sent the empty chunk terminator", flush=True)
+        stack.enter_context(daemon(binary, client_config, ctl, mixed, env=env))
+
+        for name, relay, backend, root, mode, mux, reject_stream in cases:
+            expected = ("poll" if reject_stream else "stream") if mode == "auto" else mode
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with proxy_client(mixed, tcp_port, "socks5") as stream:
+                assert read(stream, len(GREETING)) == GREETING
+                stream.sendall(PAYLOAD)
+                assert read(stream, len(PAYLOAD)) == PAYLOAD
+                tracked = tcp["get_connection"](ctl, stream, len(PAYLOAD), len(GREETING) + len(PAYLOAD))
+                assert tracked["chains"] == [name, "Choose"], tracked
+                rows = snapshot(relay_ctl)["connections"]
+                assert any(
+                    row["metadata"]["inboundName"] == name
+                    and row["metadata"]["type"] == "Sudoku"
+                    and row["metadata"]["destinationPort"] == str(tcp_port)
+                    and row["chains"] == ["Relay"]
+                    for row in rows
+                ), rows
+                stream.shutdown(socket.SHUT_WR)
+                assert stream.recv(1) == b""
+
+            with ThreadPoolExecutor(3) as parallel:
+                list(parallel.map(lambda i: connect_tcp(mixed, tcp_port, bytes([i]) * 70000), range(3)))
+            observations = relay.observed()
+            sessions, tokens = split_phases(observations, root, expected)
+            expected_sessions = 1 if mux == "on" else 4
+            assert len(sessions) == len(tokens) == expected_sessions, observations
+            # The shared HTTP client in multiplex:auto performs KIP after authorization.
+            assert all(bool(query.get("ed")) == (mux != "auto") for query in sessions), observations
+            if reject_stream:
+                authorize_modes = [(wire_mode, rejected) for _, path, wire_mode, _, rejected in observations
+                                   if path.endswith("/session")]
+                assert authorize_modes[0] == ("stream", True), observations
+                assert authorize_modes.count(("stream", True)) == expected_sessions, observations
+                assert authorize_modes.count(("poll", False)) == expected_sessions, observations
+                assert len(authorize_modes) == expected_sessions * 2, observations
             else:
-                output.seek(0)
-                raise AssertionError(output.read())
-            assert process.poll() is None, (directory / "output.log").read_text()
-            if name == "listener":
-                wait_for_listener(port)
-        with proxy_client(mixed, tcp_port, "socks5") as stream:
-            assert read(stream, len(GREETING)) == GREETING
-            stream.sendall(PAYLOAD)
-            assert read(stream, len(PAYLOAD)) == PAYLOAD
-        assert all(log.is_file() and log.read_bytes() for log in logs)
-    print("Front Door: stream configuration preserved by fallback in both directions", flush=True)
+                assert all(not rejected for *_, rejected in observations), observations
+
+            if mux == "on":
+                token = next(iter(tokens))
+                close_path = f"/{root}/api/v1/upload?token={token}&close=1"
+                response = request(backend, "POST", close_path, auth=None,
+                                   headers={"X-Sudoku-Tunnel": expected})
+                assert response[0] == 200, response
+                relay.wait_for_pull(token)
+                connect_tcp(mixed, tcp_port)
+
+            check_udp_path(mixed, ctl, udp_ports, name)
+            check_split_fallback(backend, root, expected)
+            observed_mode = "stream rejected, poll accepted" if reject_stream else expected
+            recovery = ", warm recovery" if mux == "on" else ""
+            print(
+                f"{Path(binary).name} -> {Path(listener_binary).name}: {name} ({observed_mode}) "
+                f"TCP, UDP, prefixed paths, {expected_sessions} TCP session(s){recovery} and fallback passed",
+                flush=True,
+            )
+        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def check_websocket_tls(binary, listener_binary, tcp_port):
@@ -429,14 +625,6 @@ def check_websocket_tls(binary, listener_binary, tcp_port):
     )
 
 
-def stop_process_group(process):
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    process.wait(timeout=5)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -454,23 +642,25 @@ def main():
         endpoint_args = (original, tcp_peer, udp_ports, fallback)
         exercise(original, original, *endpoint_args)
         check_websocket_tls(original, original, tcp_peer)
+        check_split_httpmask(original, original, tcp_peer, udp_ports, fallback)
         if args.reference_only:
             return
-        for path, is_front_door in ((args.build, False), (args.front_door, True)):
+        for path in (args.build, args.front_door):
             if not path:
                 continue
             binary = str(Path(path).resolve())
-            check_validation(binary, front_door=is_front_door)
+            check_validation(binary)
             if args.direction in ("outbound", "both"):
                 exercise(binary, original, *endpoint_args)
                 check_websocket_tls(binary, original, tcp_peer)
+                check_split_httpmask(binary, original, tcp_peer, udp_ports, fallback)
             if args.direction in ("inbound", "both"):
                 exercise(original, binary, *endpoint_args)
                 check_websocket_tls(original, binary, tcp_peer)
+                check_split_httpmask(original, binary, tcp_peer, udp_ports, fallback)
             if args.direction == "both":
                 exercise(binary, binary, *endpoint_args)
-            if is_front_door:
-                check_modern_fallback(binary, tcp_peer)
+                check_split_httpmask(binary, binary, tcp_peer, udp_ports, fallback)
 
 
 if __name__ == "__main__":
