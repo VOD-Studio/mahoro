@@ -1922,6 +1922,7 @@ impl ShadowsocksAdapter {
 struct ShadowsocksDatagram {
     relay: DatagramRelay,
     cipher: ShadowsocksUdpCipher,
+    domain_source_fallback: Option<SocketAddr>,
 }
 
 enum ShadowsocksUdpCipher {
@@ -2024,9 +2025,12 @@ impl DatagramSocket for ShadowsocksDatagram {
                 }
                 ShadowsocksUdpCipher::Plain => unpack_shadowsocks_datagram(buffer, 0..size)?,
             };
-            let source = source.to_socket_addr().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
-            })?;
+            let source = source
+                .to_socket_addr()
+                .or(self.domain_source_fallback)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
+                })?;
             Ok((
                 payload_len,
                 SocketAddr::new(source.ip().to_canonical(), source.port()),
@@ -2131,7 +2135,13 @@ impl ProxyAdapter for ShadowsocksAdapter {
                         }
                         (ShadowsocksCipher::Plain, None) => ShadowsocksUdpCipher::Plain,
                     };
-                    Box::new(ShadowsocksDatagram { relay, cipher })
+                    Box::new(ShadowsocksDatagram {
+                        relay,
+                        cipher,
+                        // Mihomo uses the first resolved target for a reply from a domain.
+                        domain_source_fallback: (self.proxy_type == ProxyType::Shadowsocks)
+                            .then_some(target),
+                    })
                 }
             };
             Ok(TrackedDatagram {

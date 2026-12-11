@@ -377,6 +377,7 @@
 
 ## Shadowsocks
 
+- Shadowsocks UDP 出站收到以域名标记来源的回包时，使用该会话解析后的首个目的地址和端口交付。IPv4 和 IPv6 对照验证了发往不同端口的请求、域名回包后的会话复用和保留数字地址的后续回包，也验证了 ShadowsocksR 对域名来源的丢弃行为。固定版、独立 Mahoro 和 Front Door 各通过 8 项检查。[UDP 回包地址对照](app-cases/shadowsocks-udp-reply-address-parity.py)
 - 传统流加密的十种方法通过 **70/70** 组固定版 Go 线格式对照，其中 TCP 10 组、UDP 60 组。TCP 覆盖短读写、IV 读取中途取消、显式空首写和半关闭。Shadowsocks 入出站和 SSR 出站直接在 UDP 接收缓冲区解密，SSR 随后在同一数据上完成协议认证。每个数据报使用独立 IV，流加密发送端沿用 Go 的 64 KiB 封装上限。[Go 向量](app-cases/fixtures/shadowstream-vectors.txt) · [固定版 UDP 封装](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/shadowsocks/shadowstream/packet.go)
 - 内嵌核心的 `ListCipher` 与 `Kdf` 通过 rust-anything 门禁，**61/61** 条固定版 Go 记录逐字节匹配，零长度 KDF 在桥接端保留 Go 的 nil 输出。原生 `PickCipher` 对照通过 **224/224** 组，覆盖 20 个常规方法、`DUMMY`、别名与大小写、二进制密码、显式密钥和长度错误。SSR、Trojan-SS、内嵌 AEAD 与顶层 `ss-config` 的 TCP 和 UDP 实机回归通过。cgo 微基准的耗时几何平均为直接 Go 调用的 3.9 倍，守护进程通过 Cargo 直接调用 Rust。[差分 crate](units/ss-core-rs/README.md) · [选择向量](app-cases/fixtures/shadowsocks-core-vectors.txt) · [固定版 Go 核心](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/transport/shadowsocks/core/cipher.go)
 - ShadowsocksR 公共工具的 MD5、SHA-1 和完整 HMAC 输出通过 rust-anything 门禁，固定版 Go 录制的 **241/241** 条有效用例逐字节一致。XorShift128Plus 验证 **72/72** 组 Go 种子向量，每组比较八个输出。随机填充验证 **5/5** 组追加长度与前缀保留。生产路径直接调用 Rust。含跨语言开销的 cgo 微基准耗时几何平均为直接调用 Go 的 3.0 倍。[差分 crate](units/ssr-tools-rs/README.md) · [Go 参考向量](app-cases/fixtures/ssr-tools-vectors.txt)
