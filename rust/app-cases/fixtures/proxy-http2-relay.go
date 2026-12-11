@@ -68,6 +68,17 @@ func certificate() tls.Certificate {
 	return pair
 }
 
+type gunEnvelopeWriter struct{ http.ResponseWriter }
+
+func (w gunEnvelopeWriter) Write(frame []byte) (int, error) {
+	// Gun reads the varint following these six bytes, independently of the envelope.
+	prefix := []byte{0, 0, 0, 0, 0, 0x0a}
+	testFrame := append(prefix, frame[len(prefix):]...)
+	return w.ResponseWriter.Write(testFrame)
+}
+
+func (w gunEnvelopeWriter) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
+
 func relay(upstream *net.TCPAddr, grpc, encryptedUpstream bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		event := map[string]any{
@@ -99,6 +110,9 @@ func relay(upstream *net.TCPAddr, grpc, encryptedUpstream bool) http.HandlerFunc
 		}
 
 		if grpc {
+			if r.URL.Path == "/gun-payload-length" {
+				w = gunEnvelopeWriter{w}
+			}
 			gun.NewServerHandler(gun.ServerOption{
 				ServiceName: r.URL.Path,
 				ConnHandler: func(front net.Conn) {

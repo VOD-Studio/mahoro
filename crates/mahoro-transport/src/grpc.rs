@@ -304,7 +304,7 @@ enum Response {
 
 #[derive(Default)]
 struct MessageHeader {
-    bytes: [u8; 11],
+    bytes: [u8; 16],
     used: usize,
 }
 
@@ -320,10 +320,10 @@ impl MessageHeader {
             let mut read = ReadBuf::new(&mut self.bytes[self.used..end]);
             ready!(body.poll_read(cx, &mut read))?;
             if read.filled().is_empty() {
-                return if self.used == 0 {
+                return if self.used < 6 {
                     Poll::Ready(Ok(None))
                 } else {
-                    Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+                    Poll::Ready(Err(Self::invalid_length()))
                 };
             }
             self.used += read.filled().len();
@@ -333,33 +333,23 @@ impl MessageHeader {
                 return Poll::Ready(Ok(Some(length)));
             }
         }
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid gRPC message length",
-        )))
+        Poll::Ready(Err(Self::invalid_length()))
+    }
+
+    fn invalid_length() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid gRPC message length")
     }
 
     fn length(&self) -> io::Result<usize> {
-        let message_len = u32::from_be_bytes(self.bytes[1..5].try_into().unwrap()) as usize;
-        let field_len = self.bytes[6..self.used]
-            .iter()
-            .enumerate()
-            .fold(0_u64, |len, (index, byte)| {
-                len | u64::from(byte & 0x7f) << (index * 7)
-            });
-        let valid_len = message_len
-            .checked_sub(self.used - 5)
-            .filter(|&size| size as u64 == field_len);
-        if self.bytes[0] == 0
-            && self.bytes[5] == 0x0a
-            && let Some(length) = valid_len
-        {
-            return Ok(length);
+        let varint = &self.bytes[6..self.used];
+        if varint.len() == 10 && varint[9] > 1 {
+            return Err(Self::invalid_length());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid gRPC message framing",
-        ))
+        // Gun skips the gRPC envelope and protobuf tag and reads the payload length alone.
+        let length = varint.iter().enumerate().fold(0_u64, |len, (index, byte)| {
+            len | u64::from(byte & 0x7f) << (index * 7)
+        }) as isize;
+        Ok(usize::try_from(length).unwrap_or_default())
     }
 }
 

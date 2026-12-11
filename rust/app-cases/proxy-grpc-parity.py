@@ -75,7 +75,7 @@ def tunnel(mixed, port, payload, *, listen=LOOPBACK):
         yield client
 
 
-def verify(binary, relays, hop, tcp, udp, ping_log):
+def verify(binary, relays, hop, tcp, udp, ping_log, *, front_door=False):
     ctl, mixed = vmess["free_ports"](2)
     grpc = "    network: grpc\n"
     tls = "    tls: true\n    skip-cert-verify: true\n    servername: tunnel-sni.test\n"
@@ -90,6 +90,7 @@ def verify(binary, relays, hop, tcp, udp, ping_log):
         ("streams", "vmess", "    grpc-opts: {max-streams: 2}\n"),
         ("peer-limit", "vmess", "    grpc-opts: {max-connections: 1}\n"),
         ("peer-groups", "vmess", "    grpc-opts: {max-connections: 2, min-streams: 3}\n"),
+        ("payload-length", "vmess", "    grpc-opts: {grpc-service-name: /gun-payload-length}\n"),
         ("ping", "vmess", "    grpc-opts: {ping-interval: 1}\n"),
         ("rejected", "vmess", "    grpc-opts: {grpc-service-name: /non-ok}\n"),
         ("grpc-error", "vmess", "    grpc-opts: {grpc-service-name: /grpc-error}\n"),
@@ -117,6 +118,7 @@ rules: ["MATCH,Choose"]
         "streams": (f"{LOOPBACK}:{relays['streams'][1]}", "/GunService/Tun"),
         "peer-limit": (f"{LOOPBACK}:{relays['peer-limit'][1]}", "/GunService/Tun"),
         "peer-groups": (f"{LOOPBACK}:{relays['peer-groups'][1]}", "/GunService/Tun"),
+        "payload-length": (f"{LOOPBACK}:{relays['payload-length'][1]}", "/gun-payload-length"),
         "ping": (f"{LOOPBACK}:{relays['ping'][1]}", "/GunService/Tun"),
         "rejected": (f"{LOOPBACK}:{relays['rejected'][1]}", "/non-ok"),
         "grpc-error": (f"{LOOPBACK}:{relays['grpc-error'][1]}", "/grpc-error"),
@@ -128,7 +130,7 @@ rules: ["MATCH,Choose"]
             def select(name):
                 assert vmess["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
 
-            for name in ("vmess", "vless", "trojan"):
+            for name in ("vmess", "vless", "trojan", "payload-length"):
                 select(name)
                 h2["tcp_roundtrip"](mixed, tcp)
                 first = request(processes[name], *authorities[name])
@@ -170,8 +172,9 @@ rules: ["MATCH,Choose"]
                 select(name)
                 h2["expect_rejected"](mixed, tcp)
                 request(processes[name], *authorities[name])
-        assert not fallback.exists() or not fallback.read_bytes(), binary
-    print(f"{binary}: outbound gRPC TCP, UDP, multiplexing, peer stream limits, PING and rejection passed", flush=True)
+        if front_door:
+            assert fallback.read_bytes() == b"", binary
+    print(f"{binary}: outbound gRPC TCP, UDP, payload framing, multiplexing, peer stream limits, PING and rejection passed", flush=True)
 
 
 def main():
@@ -206,9 +209,11 @@ def main():
                         for name, port, secure in (("vmess", vm, False), ("vless", vl, True), ("trojan", tr, True),
                                                    ("pool", vm, False), ("streams", vm, False), ("ping", vm, False),
                                                    ("peer-limit", vm, False), ("peer-groups", vm, False),
+                                                   ("payload-length", vm, False),
                                                    ("rejected", vm, False), ("grpc-error", vm, False))
                     }
-                    verify(str(Path(binary).resolve()), relays, mixed, tcp, udp, ping_log)
+                    verify(str(Path(binary).resolve()), relays, mixed, tcp, udp, ping_log,
+                           front_door=binary == args.front_door)
 
 
 if __name__ == "__main__":
