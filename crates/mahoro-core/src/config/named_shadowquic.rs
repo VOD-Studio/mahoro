@@ -47,7 +47,10 @@ impl NamedShadowQuic {
             alpn.push("h3".to_owned());
         }
         let versions = parse_versions(&strings(fields, "quic-versions")?)?;
-        let congestion = text("congestion-controller")?;
+        let congestion = match fields.get("congestion-controller") {
+            None | Some(DynValue::Null) => "bbr".to_owned(),
+            Some(_) => text("congestion-controller")?,
+        };
         let cwnd = fields
             .get_i64_opt("cwnd")
             .map_err(|error| error.to_string())?
@@ -99,4 +102,42 @@ fn strings(fields: &StructureDecoder<'_>, key: &str) -> Result<Vec<String>, Stri
         .get_string_slice_opt(key)
         .map(Option::unwrap_or_default)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use mahoro_transport::shadowquic::CongestionOptions;
+
+    use crate::config::parse_and_validate;
+
+    #[test]
+    fn named_shadowquic_uses_bbr_for_an_omitted_or_null_controller() {
+        let base = r#"
+listeners:
+  - name: fixture
+    type: shadowquic
+    jls-upstream: {addr: "127.0.0.1:9"}
+    cwnd: 96
+"#;
+        for (value, controller) in [
+            (None, "bbr"),
+            (Some("null"), "bbr"),
+            (Some("bbr"), "bbr"),
+            (Some("\"\""), ""),
+            (Some("unknown"), "unknown"),
+            (Some("cubic"), "cubic"),
+        ] {
+            let mut config = base.to_owned();
+            if let Some(value) = value {
+                config.push_str(&format!("    congestion-controller: {value}\n"));
+            }
+            let config = parse_and_validate(config.as_bytes()).unwrap();
+            let listener = config.named_proxy[0].shadowquic.as_ref().unwrap();
+            assert_eq!(
+                listener.server.congestion,
+                CongestionOptions::from_config(controller, 96, ""),
+                "{value:?}",
+            );
+        }
+    }
 }
