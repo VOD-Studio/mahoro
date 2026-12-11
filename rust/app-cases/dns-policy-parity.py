@@ -4,10 +4,12 @@
 import argparse
 from collections import Counter
 from http.server import ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import runpy
 import subprocess
+import tempfile
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
@@ -46,7 +48,7 @@ def check_config(binary, home, config, error=None, *, env=None):
     assert (error or "test is successful") in diagnostic, diagnostic
 
 
-def exercise(binary):
+def exercise(binary, env):
     ctl, mixed, listen = free_ports(3)
     config = f"""
 mixed-port: {mixed}
@@ -82,7 +84,7 @@ dns:
     sites = geosite("CN", ("overlap.test", "untagged.test"), tagged=("overlap.test",))
     sites += geosite("OTHER", ("other.test", "after.group.test"))
     fixtures = {"GeoSite.dat": sites, "dynamic.txt": b"old.test\nrule-first.test\n"}
-    with daemon(binary, config, ctl, mixed, fixtures) as home:
+    with daemon(binary, config, ctl, mixed, fixtures, env=env) as home:
         expect_dns(listen, "default.test", 0, ready=True)
         for name, code in {
             "ALPHA.test": 1,
@@ -108,7 +110,7 @@ dns:
         expect_dns(listen, "new.test", 5)
         expect_dns(listen, "rule-first.test", 3)
 
-        check_config(binary, home, config)
+        check_config(binary, home, config, env=env)
         for invalid, diagnostic in (
             ("rule-set:missing", "not found rule-set: missing"),
             ("rule-set:IpOnly", "rule provider type error, expect domain,actual IPCIDR"),
@@ -119,12 +121,12 @@ dns:
             )
             status, _, response = request(ctl, "PUT", "/configs", {"payload": rejected})
             assert status == 400 and diagnostic in response["message"], (status, response)
-            check_config(binary, home, rejected, diagnostic)
+            check_config(binary, home, rejected, diagnostic, env=env)
         expect_dns(listen, "extra.test", 5)
     print(f"{binary}: DNS policy ordering, provider refresh and config validation passed")
 
 
-def exercise_download(binary):
+def exercise_download(binary, env):
     ctl, mixed, listen = free_ports(3)
     sites = geosite("CN", ("downloaded.test",))
     assets = ThreadingHTTPServer((LOOPBACK, 0), fallback["GeodataSource"])
@@ -143,14 +145,14 @@ dns:
   nameserver-policy:
     'geosite:cn': rcode://name_error
 """
-        with daemon(binary, config, ctl, mixed) as home:
+        with daemon(binary, config, ctl, mixed, env=env) as home:
             expect_dns(listen, "downloaded.test", 3, ready=True)
             data_file = home / "GeoSite.dat"
             assert data_file.read_bytes() == sites
             assert assets.downloads["/sites.dat"] == 1
 
             data_file.unlink()
-            check_config(binary, home, config)
+            check_config(binary, home, config, env=env)
             assert data_file.read_bytes() == sites
             assert assets.downloads["/sites.dat"] == 2
 
@@ -162,7 +164,7 @@ dns:
     print(f"{binary}: GeoSite policy downloads at startup, -t and reload passed")
 
 
-def exercise_yaml(binary):
+def exercise_yaml(binary, env):
     ctl, mixed, listen = free_ports(3)
     config = f"""
 mixed-port: {mixed}
@@ -185,11 +187,11 @@ dns:
   nameserver: [rcode://success]
   nameserver-policy: *policy
 """
-    with daemon(binary, config, ctl, mixed) as home:
+    with daemon(binary, config, ctl, mixed, env=env) as home:
         expect_dns(listen, "overlap.test", 3, ready=True)
         expect_dns(listen, "rule-only.test", 2)
         expect_dns(listen, "<<", 5)
-        check_config(binary, home, config)
+        check_config(binary, home, config, env=env)
 
         updated = config.replace("rcode://name_error", "rcode://not_implemented")
         assert request(ctl, "PUT", "/configs", {"payload": updated})[0] == 204
@@ -202,17 +204,58 @@ dns:
     print(f"{binary}: DNS policy YAML duplicates, literal merge keys, aliases and reload passed")
 
 
+def exercise_json(binary, env):
+    ctl, mixed, listen = free_ports(3)
+    config = {
+        "mixed-port": mixed,
+        "log-level": "warning",
+        "rule-providers": {
+            "First": {
+                "type": "inline",
+                "behavior": "domain",
+                "payload": ["overlap.test", "rule-only.test"],
+            },
+        },
+        "dns": {
+            "enable": True,
+            "listen": f"{LOOPBACK}:{listen}",
+            "nameserver": ["rcode://success"],
+            "nameserver-policy": {
+                "overlap.test": None,
+                "rule-set:First": "rcode://server_failure",
+            },
+        },
+    }
+    # JSON goes through the same config parser, including duplicate object members.
+    encoded = json.dumps(config).replace(
+        '"rule-set:First": "rcode://server_failure"',
+        '"rule-set:First": "rcode://server_failure", "overlap.test": "rcode://name_error"',
+    )
+    with daemon(binary, encoded, ctl, mixed, env=env) as home:
+        expect_dns(listen, "overlap.test", 3, ready=True)
+        expect_dns(listen, "rule-only.test", 2)
+        check_config(binary, home, encoded, env=env)
+    print(f"{binary}: JSON DNS policy duplicate values retain their original positions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
-    for binary in (args.original, args.build):
-        if binary:
-            binary = str(Path(binary).resolve())
-            exercise(binary)
-            exercise_download(binary)
-            exercise_yaml(binary)
+    with tempfile.TemporaryDirectory(prefix="mahoro-dns-policy-") as work:
+        fallback = Path(work, "fallback.log")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        for binary in (args.original, args.build, args.front_door):
+            if binary:
+                binary = str(Path(binary).resolve())
+                exercise(binary, env)
+                exercise_download(binary, env)
+                exercise_yaml(binary, env)
+                exercise_json(binary, env)
+        if args.front_door:
+            assert fallback.exists() and fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

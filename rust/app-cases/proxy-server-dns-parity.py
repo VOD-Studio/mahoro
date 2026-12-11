@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
+import tempfile
 
 
 direct = runpy.run_path(str(Path(__file__).with_name("direct-dns-parity.py")))
@@ -55,7 +56,7 @@ def expect_udp(mixed, address):
         assert source == (LOOPBACK, mixed), source
 
 
-def exercise(binary, port, upstreams, assets):
+def exercise(binary, port, upstreams, assets, env):
     ctl, mixed = free_ports(2)
     main, proxy, policy = upstreams
     main.answer, proxy.answer, policy.answer = LOOPBACK, PROXY, POLICY
@@ -110,7 +111,7 @@ dns:
         if udp:
             expect_udp(mixed, address)
 
-    with daemon(binary, with_policy, ctl, mixed, {"relays.txt": b"rule.relay.test\n"}) as home:
+    with daemon(binary, with_policy, ctl, mixed, {"relays.txt": b"rule.relay.test\n"}, env=env) as home:
         assert assets.downloads["/sites.dat"] == 1
         assert (home / "GeoSite.dat").read_bytes() == assets.files["/sites.dat"]
         for name, addr in (
@@ -131,7 +132,7 @@ dns:
         verify("rule", PROXY, udp=True)
 
         validate = policy_cases["check_config"]
-        validate(binary, home, with_policy)
+        validate(binary, home, with_policy, env=env)
         for invalid, error in (
             (policy_anchor + config + policy_lines, "disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set"),
             (config + "  respect-rules: true\n", "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty"),
@@ -141,7 +142,7 @@ dns:
         ):
             status, _, result = request(ctl, "PUT", "/configs", {"payload": invalid})
             assert status == 400 and error in result["message"], (status, result)
-            validate(binary, home, invalid, error)
+            validate(binary, home, invalid, error, env=env)
         verify("geo", POLICY)
 
         assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
@@ -149,7 +150,7 @@ dns:
     print(f"{binary}: proxy server DNS, policy selectors, cache and reload passed")
 
 
-def exercise_shadowsocks(binary, original, upstreams):
+def exercise_shadowsocks(binary, original, upstreams, env):
     ctl, mixed, relay_ctl, relay_mixed, relay_port = free_ports(5)
     main, proxy, _ = upstreams
     main.answer, proxy.answer = LOOPBACK, PROXY
@@ -184,7 +185,7 @@ dns:
   proxy-server-nameserver: [{LOOPBACK}:{proxy.server_address[1]}]
 """
     echo = socketserver.UDPServer((LOOPBACK, 0), direct["socks"]["Echo"])
-    with serving(echo) as port, daemon(original, relay, relay_ctl, relay_mixed), daemon(binary, config, ctl, mixed):
+    with serving(echo) as port, daemon(original, relay, relay_ctl, relay_mixed), daemon(binary, config, ctl, mixed, env=env):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(3)
             direct["socks"]["exchange"](sock, mixed, target(LOOPBACK, port), b"Shadowsocks endpoint")
@@ -195,8 +196,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
+        work = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-proxy-dns-"))
+        fallback = Path(work, "fallback.log")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)))
         for addr in (LOOPBACK, PROXY, POLICY):
             if addr != LOOPBACK:
@@ -209,12 +214,14 @@ def main():
         assets.files = {"/sites.dat": policy_cases["geosite"]("CN", ("geo.relay.test",), tagged=("geo.relay.test",))}
         assets.downloads = Counter()
         stack.enter_context(serving(assets))
-        for binary in (args.original, args.build):
+        for binary in (args.original, args.build, args.front_door):
             if binary:
                 binary = str(Path(binary).resolve())
-                exercise(binary, port, upstreams, assets)
+                exercise(binary, port, upstreams, assets, env)
                 original = str(Path(args.original or "reference/mihomo/bin/mihomo").resolve())
-                exercise_shadowsocks(binary, original, upstreams)
+                exercise_shadowsocks(binary, original, upstreams, env)
+        if args.front_door:
+            assert fallback.exists() and fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":
