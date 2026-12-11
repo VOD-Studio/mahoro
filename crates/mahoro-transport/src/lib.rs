@@ -28,6 +28,7 @@ pub mod socks4;
 pub mod socks5;
 pub mod ssr;
 mod stream_limits;
+pub mod sudoku;
 pub mod tlsmirror;
 pub mod trojan;
 pub mod tuic;
