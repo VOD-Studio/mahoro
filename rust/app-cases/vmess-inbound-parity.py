@@ -26,14 +26,14 @@ WS_CLEAR, WS_SECURE, WS_RELOADED = "/bridge/", "/secure", "/replacement/"
 WS_STANDALONE = "/standalone/session/"
 
 
-def inspect(control, network, name, user, origin):
+def inspect(control, network, name, user, origin, kind="Vmess"):
     entries = [row for row in flows(control)
                if row["metadata"]["inboundName"] == name and row["metadata"]["network"] == network
                and row["metadata"]["destinationPort"] == str(origin)]
     row, = entries
     meta = row["metadata"]
     assert (meta["type"], meta["inboundUser"], row["rule"], row["chains"]) == (
-        "Vmess", user, "InUser", ["DIRECT"],
+        kind, user, "InUser", ["DIRECT"],
     ), row
     return meta
 

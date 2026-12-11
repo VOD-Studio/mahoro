@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare VMess ShadowTLS clients and named listeners with pinned mihomo."""
+"""Compare VMess and VLESS ShadowTLS named listeners with pinned mihomo."""
 
 import argparse
 from contextlib import ExitStack, suppress
@@ -58,7 +58,7 @@ def check_configs(binary):
     print(f"{binary}: {len(variants)} VMess ShadowTLS config cases passed", flush=True)
 
 
-def exercise(client, server, covers, client_identity, tcp, origin):
+def exercise(client, server, covers, client_identity, tcp, origin, protocol="vmess"):
     cases = [(version, carrier, "modern" if version == 3 else "legacy")
              for version in (1, 2, 3) for carrier in CARRIERS]
     cases += [(1, "MutualFile", "mutual"), (1, "MutualPEM", "mutual"), (2, "Modern", "v2-modern")]
@@ -82,17 +82,23 @@ def exercise(client, server, covers, client_identity, tcp, origin):
         if cover in ("modern", "v2-modern"):
             hostname = "mapped.test"
             layer["handshake-for-server-name"] = {hostname: upstreams[cover]}
-        listeners.append({"type": "vmess", "name": name, "listen": LOOPBACK, "port": port,
-                          "shadow-tls": layer, "users": [{"username": "inside", "uuid": UUID, "alterId": 1}]})
+        user = {"username": "inside", "uuid": UUID}
+        if protocol == "vmess":
+            user["alterId"] = 1
+        listeners.append({"type": protocol, "name": name, "listen": LOOPBACK, "port": port,
+                          "shadow-tls": layer, "users": [user]})
         options = {"version": version}
         if version != 1:
             options["password"] = OUTER
         if name == "V2-TCP":
             del options["version"]
-        node = {"type": "vmess", "name": name, "server": LOOPBACK, "port": port, "uuid": UUID,
-                "cipher": "aes-128-gcm", "tls": True, "servername": hostname, "udp": True,
-                "alterId": int(carrier in ("TCP", "HTTPUpgrade")), "shadow-tls-opts": options,
+        node = {"type": protocol, "name": name, "server": LOOPBACK, "port": port, "uuid": UUID,
+                "tls": True, "servername": hostname, "udp": True, "shadow-tls-opts": options,
                 "fingerprint": pin, "name-cert-verify": "localhost"}
+        if protocol == "vmess":
+            node.update({"cipher": "aes-128-gcm", "alterId": int(carrier in ("TCP", "HTTPUpgrade"))})
+        else:
+            node["packet-encoding"] = "packetaddr" if carrier == "WebSocket" else "xudp"
         if carrier in ("WebSocket", "HTTPUpgrade"):
             listeners[-1]["ws-path"] = "/bridge/"
             node["network"] = "ws"
@@ -131,11 +137,11 @@ def exercise(client, server, covers, client_identity, tcp, origin):
             for version, carrier, cover in cases:
                 name = f"V{version}-{carrier}"
                 assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
-                with mux["grpc"]["tunnel"](client_mixed, tcp, b"VMess over ShadowTLS"), ExitStack() as clients:
+                with mux["grpc"]["tunnel"](client_mixed, tcp, b"TCP over ShadowTLS"), ExitStack() as clients:
                     channel = udp["start_client"](clients, seconds=5)
                     udp["exchange"](channel, client_mixed, udp["target"](LOOPBACK, origin), b"ShadowTLS UDP")
-                    vmess["inspect"](ctl, "tcp", name, "inside", tcp)
-                    vmess["inspect"](ctl, "udp", name, "inside", origin)
+                    vmess["inspect"](ctl, "tcp", name, "inside", tcp, protocol.capitalize())
+                    vmess["inspect"](ctl, "udp", name, "inside", origin, protocol.capitalize())
                 assert request(ctl, "DELETE", "/connections")[0] == 204
                 tls = "TLSv1.3" if cover in ("modern", "v2-modern") else "TLSv1.2"
                 for _ in range(1 if carrier == "gRPC" else 2):
@@ -176,11 +182,14 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--protocol", choices=("vmess", "vless"), default="vmess")
+    parser.add_argument("--inbound-only", action="store_true", help="use only the pinned outbound")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    for binary in (args.original, args.build, args.front_door):
-        if binary:
-            check_configs(str(Path(binary).resolve()))
+    if args.protocol == "vmess":
+        for binary in (args.original, args.build, args.front_door):
+            if binary:
+                check_configs(str(Path(binary).resolve()))
     with ExitStack() as stack:
         mtls = shadow["trojan"]["mtls"]
         identity = stack.enter_context(mtls["provider"]["loopback_certificate"]("localhost"))
@@ -199,14 +208,15 @@ def main():
             covers[name] = cover
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         origin = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        case = covers, client_identity, tcp, origin
+        case = covers, client_identity, tcp, origin, args.protocol
         exercise(original, original, *case)
         for binary in (args.build, args.front_door):
             if binary:
                 native = str(Path(binary).resolve())
                 exercise(original, native, *case)
-                exercise(native, original, *case)
-        if args.build:
+                if not args.inbound_only:
+                    exercise(native, original, *case)
+        if args.build and not args.inbound_only:
             native = str(Path(args.build).resolve())
             exercise(native, native, *case)
 
