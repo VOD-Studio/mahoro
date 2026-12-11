@@ -146,10 +146,14 @@ pub fn build_root_store(
     include_embed_ca: bool,
     custom_certs: &[String],
 ) -> Result<RootCertStore, CaError> {
-    let mut store = RootCertStore::empty();
-    if include_embed_ca {
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
+    static EMBEDDED: std::sync::LazyLock<RootCertStore> = std::sync::LazyLock::new(|| {
+        RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+    });
+    let mut store = if include_embed_ca {
+        EMBEDDED.clone()
+    } else {
+        RootCertStore::empty()
+    };
     for raw in custom_certs {
         add_certificates_to_store(&mut store, raw.as_bytes())?;
     }
