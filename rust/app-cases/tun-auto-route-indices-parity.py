@@ -165,7 +165,7 @@ def exercise(binary, kind):
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-indices-") as temp:
         folder = Path(temp)
         fallback = folder / "fallback.log"
-        env = {"PATH": temp, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": temp, "DISABLE_NFTABLES": "false", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         ctl, mixed = controller["free_ports"](2)
         # IPv6 duplicate-address detection can add the veth's local route after link creation.
         tun["wait_for"](

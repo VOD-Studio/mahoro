@@ -357,12 +357,13 @@ def unavailable(binary, front_door):
     with tempfile.TemporaryDirectory(prefix="mahoro-tun-unavailable-") as home:
         config_path = Path(home, "config.yaml")
         config_path.write_text(config(**{"auto-redirect": True, "auto-route": True, "dns-mode": "disabled"}))
+        env = os.environ | {"DISABLE_NFTABLES": "false"}
         result = subprocess.run([binary, "-d", home, "-f", str(config_path)], capture_output=True,
-                                text=True, timeout=30)
+                                env=env, text=True, timeout=30)
         assert result.returncode != 0 and "TUN auto-redirect is unavailable" in result.stdout + result.stderr, result
         if front_door:
             fallback = Path(home, "fallback.log")
-            env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            env |= {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
             daemon = subprocess.Popen([front_door, "-d", home, "-f", str(config_path)], stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, env=env, start_new_session=True)
             try:

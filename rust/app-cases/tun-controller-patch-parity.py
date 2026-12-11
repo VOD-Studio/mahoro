@@ -66,7 +66,8 @@ def exercise(binary, parent, native):
         start = config(mixed, enabled=False, auto_route=False, ipv6=False, mtu=4400,
                        **{"exclude-src-port": [62001]})
         fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, "DISABLE_NFTABLES": "false",
+               "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         baseline = policy()
         with controller["daemon"](binary, json.dumps(start), ctl, mixed, env=env) as home:
             state = patch(ctl, {"tun": {"enable": True}})

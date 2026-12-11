@@ -1,6 +1,8 @@
 //! The top-level and named TUN listeners and their Linux network state.
 
 #[cfg(target_os = "linux")]
+mod redirect;
+#[cfg(target_os = "linux")]
 mod resolved_dns;
 
 use std::collections::HashMap;
@@ -180,6 +182,8 @@ struct TunRuntime {
     #[cfg(target_os = "linux")]
     routing: Option<TunRouting>,
     #[cfg(target_os = "linux")]
+    redirect: Option<redirect::Redirect>,
+    #[cfg(target_os = "linux")]
     interface_monitor: Option<InterfaceMonitor>,
     listener: TunListener,
 }
@@ -204,7 +208,7 @@ impl TunRuntime {
             Arc::new(move || active.borrow().running.tunnel.clone()),
         )?;
         #[cfg(target_os = "linux")]
-        let (routing, interface_monitor) = {
+        let (routing, interface_monitor, redirect) = {
             let monitor = if tun.auto_route || tun.auto_detect_interface {
                 let active = live.clone();
                 let notify = move |name: Option<&str>| {
@@ -257,7 +261,26 @@ impl TunRuntime {
             } else {
                 None
             };
-            (routing, monitor)
+            let redirect = if tun.auto_redirect {
+                match redirect::Redirect::start(tun, &listener, &options, &filters, live.clone())
+                    .await
+                {
+                    Ok(redirect) => Some(redirect),
+                    Err(error) => {
+                        if let Some(routing) = routing {
+                            routing.close();
+                        }
+                        if let Some(monitor) = monitor {
+                            monitor.close().await;
+                        }
+                        listener.close().await;
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            (routing, monitor, redirect)
         };
         if !tun.auto_detect_interface {
             live.borrow().running.tunnel.resolver().reset_connections();
@@ -283,12 +306,18 @@ impl TunRuntime {
             routing,
             #[cfg(target_os = "linux")]
             interface_monitor,
+            #[cfg(target_os = "linux")]
+            redirect,
             listener,
         };
         Ok((active, address))
     }
 
     async fn close(self) {
+        #[cfg(target_os = "linux")]
+        if let Some(redirect) = self.redirect {
+            redirect.close().await;
+        }
         #[cfg(target_os = "linux")]
         if let Some(routing) = self.routing {
             routing.close();
@@ -670,11 +699,24 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     validate_route_indices(tun)?;
-    if tun.auto_redirect {
+    if tun.auto_redirect && !supports_redirect(tun) {
         return Err("TUN auto-redirect is unavailable".to_owned());
     }
     // Provider address sets are consumed by auto-redirect.
     Ok(())
+}
+
+fn supports_redirect(tun: &RawTun) -> bool {
+    #[cfg(target_os = "linux")]
+    return tun.auto_route
+        && redirect::use_iptables()
+        && tun.route_address_set.is_empty()
+        && tun.route_exclude_address_set.is_empty();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tun;
+        false
+    }
 }
 
 #[cfg(test)]

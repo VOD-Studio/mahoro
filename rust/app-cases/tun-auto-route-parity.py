@@ -402,7 +402,7 @@ def check_unsupported(binary, kind, config, tools, env, fallback):
     path = tools / "unsupported.json"
     path.write_text(body)
     command = [binary, "-d", str(tools), "-f", str(path)]
-    environment = os.environ | env
+    environment = os.environ | env | {"DISABLE_NFTABLES": "false"}
     if kind == "front-door":
         ctl, = controller["free_ports"](1)
         command.extend(["-ext-ctl", f"127.0.0.1:{ctl}", "-secret", controller["SECRET"]])

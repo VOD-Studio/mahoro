@@ -144,20 +144,20 @@ impl Firewall {
     }
 }
 
-struct Invocation {
+pub(super) struct Invocation {
     program: &'static str,
     args: Vec<String>,
 }
 
 impl Invocation {
-    fn new(program: &'static str, args: &[&str]) -> Self {
+    pub(super) fn new(program: &'static str, args: &[&str]) -> Self {
         Self {
             program,
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         }
     }
 
-    fn run(&self) -> Result<Vec<u8>, String> {
+    pub(super) fn run(&self) -> Result<Vec<u8>, String> {
         crate::command::exec(self.program, &self.args)
             .map_err(|error| format!("{} {}: {error}", self.program, self.args.join(" ")))
     }
