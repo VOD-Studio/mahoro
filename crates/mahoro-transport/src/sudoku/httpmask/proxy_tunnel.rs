@@ -4,18 +4,17 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use ::http::header::{CONTENT_LENGTH, HeaderName, HeaderValue, TRAILER, TRANSFER_ENCODING};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::http_connect::read_response;
 use crate::socks5::{ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, CMD_CONNECT, SocksAddr, VERSION};
 
 use super::authority::{http1_host, punycode_host};
-use super::http::{invalid_http, strip_line_end, version};
+use super::http::invalid_http;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-const RESPONSE_LIMIT: u64 = 10 << 20;
 
 /// Encode proxy URL user information for an HTTP Proxy-Authorization header.
 pub fn basic_authorization(username: &[u8], password: &[u8]) -> String {
@@ -59,130 +58,21 @@ pub async fn connect_http<IO: AsyncRead + AsyncWrite + Unpin>(
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         io.write_all(request.as_bytes()).await?;
         io.flush().await?;
-        read_connect_response(&mut io).await
+        // Go discards the reader's read-ahead before starting TLS to the destination.
+        let mut reader = BufReader::with_capacity(4096, &mut io);
+        let response = read_response(&mut reader).await?;
+        if response.status_code != 200 {
+            return Err(io::Error::other(
+                response
+                    .reason
+                    .unwrap_or_else(|| "unknown status code".to_owned()),
+            ));
+        }
+        Ok(())
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy CONNECT timed out"))??;
     Ok(io)
-}
-
-async fn read_connect_response(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-    // Go discards the reader's read-ahead before starting TLS to the destination.
-    let mut response = BufReader::with_capacity(4096, io.take(RESPONSE_LIMIT));
-    let mut line = Vec::new();
-    response.read_until(b'\n', &mut line).await?;
-    let first = strip_line_end(&line);
-    let (proto, status) = split_at_first(first, b' ')
-        .ok_or_else(|| invalid_http("malformed HTTP proxy CONNECT response"))?;
-    let proto = version(proto)
-        .filter(|_| proto.len() == 8)
-        .ok_or_else(|| invalid_http("malformed HTTP proxy CONNECT version"))?;
-    let leading_spaces = status.iter().take_while(|&&byte| byte == b' ').count();
-    let status = &status[leading_spaces..];
-    let (code, reason) =
-        split_at_first(status, b' ').map_or((status, None), |(code, reason)| (code, Some(reason)));
-    let status_code = str::from_utf8(code)
-        .ok()
-        .filter(|code| code.len() == 3)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| invalid_http("malformed HTTP proxy CONNECT status"))?;
-    let reason = reason.map(|reason| String::from_utf8_lossy(reason).into_owned());
-
-    let mut framing = Vec::new();
-    let mut previous = None::<(HeaderName, Vec<u8>)>;
-    loop {
-        line.clear();
-        if response.read_until(b'\n', &mut line).await? == 0 || !line.ends_with(b"\n") {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let header = strip_line_end(&line);
-        if header.starts_with(b" ") || header.starts_with(b"\t") {
-            let (_, value) = previous
-                .as_mut()
-                .ok_or_else(|| invalid_http("unexpected continuation in HTTP proxy response"))?;
-            let continuation = header_value(header)?;
-            value.push(b' ');
-            value.extend_from_slice(continuation);
-            continue;
-        }
-        if let Some((field, value)) = previous.take()
-            && [CONTENT_LENGTH, TRANSFER_ENCODING, TRAILER].contains(&field)
-        {
-            framing.push((field, value.trim_ascii().to_vec()));
-        }
-        if header.is_empty() {
-            break;
-        }
-        let (name, value) = split_at_first(header, b':')
-            .ok_or_else(|| invalid_http("malformed HTTP proxy response header"))?;
-        let name = HeaderName::from_bytes(name)
-            .map_err(|_| invalid_http("invalid HTTP proxy response header name"))?;
-        previous = Some((name, header_value(value)?.to_vec()));
-    }
-    validate_framing(proto, &framing)?;
-
-    if status_code != 200 {
-        return Err(io::Error::other(
-            reason.unwrap_or_else(|| "unknown status code".to_owned()),
-        ));
-    }
-    Ok(())
-}
-
-fn split_at_first(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
-    let split = bytes.iter().position(|&byte| byte == delimiter)?;
-    Some((&bytes[..split], &bytes[split + 1..]))
-}
-
-fn header_value(value: &[u8]) -> io::Result<&[u8]> {
-    HeaderValue::from_bytes(value)
-        .map_err(|_| invalid_http("invalid HTTP proxy response header value"))?;
-    Ok(value.trim_ascii())
-}
-
-fn validate_framing(proto: (u32, u32), fields: &[(HeaderName, Vec<u8>)]) -> io::Result<()> {
-    let values = |name| {
-        fields
-            .iter()
-            .filter(move |(field, _)| *field == name)
-            .map(|(_, value)| value.as_slice())
-    };
-    let mut encodings = values(TRANSFER_ENCODING);
-    let chunked = if proto >= (1, 1) || proto == (0, 0) {
-        if let Some(encoding) = encodings.next() {
-            if !encoding.eq_ignore_ascii_case(b"chunked") || encodings.next().is_some() {
-                return Err(invalid_http(
-                    "unsupported HTTP proxy response transfer encoding",
-                ));
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let mut lengths = values(CONTENT_LENGTH);
-    if let Some(length) = lengths.next()
-        && (!length.iter().all(u8::is_ascii_digit)
-            || !str::from_utf8(length).is_ok_and(|length| length.parse::<i64>().is_ok())
-            || lengths.any(|other| length != other))
-    {
-        return Err(invalid_http("invalid HTTP proxy response Content-Length"));
-    }
-    if chunked
-        && values(TRAILER)
-            .flat_map(|value| value.split(|&byte| byte == b','))
-            .map(<[u8]>::trim_ascii)
-            .any(|field| {
-                field.eq_ignore_ascii_case(b"content-length")
-                    || field.eq_ignore_ascii_case(b"transfer-encoding")
-                    || field.eq_ignore_ascii_case(b"trailer")
-            })
-    {
-        return Err(invalid_http("invalid HTTP proxy response trailer"));
-    }
-    Ok(())
 }
 
 /// Ask SOCKS5 or SOCKS5h to connect to the logical destination without local DNS.

@@ -30,6 +30,7 @@
 - HTTP 传输工具保留实际承载地址，并区分 HTTP/1.1 活跃请求的自然结束与 HTTP/2、HTTP/3 的主动关闭。资源请求验证了请求头、重定向、证书选择、握手超时和经隧道的 INNER 路由。Realm 在 IPv6 和双栈场景出现过间歇连接重置，分场景复测通过。[承载对照](app-cases/http-transport-parity.py) · [资源 HTTP 对照](app-cases/resource-http-parity.py) · [INNER 对照](app-cases/inner-http-parity.py)
 - 控制面连接统计核对精确的关闭 ID、本地时区以及空闲和活跃连接生命周期。独立 Mahoro 和 Front Door 各通过 **134/134**。TCP 代理拨号 **11/11**，SOCKS5 UDP 的内外层计数和 WireGuard 经命名代理的 IPv4、IPv6 流量也通过。[控制面对照](app-cases/controller-parity.py) · [代理拨号对照](app-cases/dialer-proxy-parity.py)
 - HTTP CONNECT 出站发送默认请求头并应用 `headers` 覆盖，按固定版顺序处理代理认证。固定版、独立 Mahoro 和 Front Door 各通过 6 项流量和 27 项配置对照。Rust 在拨号前拒绝非法请求头名称或值。[HTTP 出站对照](app-cases/http-outbound-headers-parity.py)
+- HTTP CONNECT 出站完整读取代理应答头后交接隧道流，并保留随应答抵达的首批数据。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过四项双向流量与四项状态诊断对照，覆盖 10 KiB 应答头、分段结束符和 HTTP/1.0。[HTTP 出站应答对照](app-cases/http-outbound-replies-parity.py)
 - VLESS 命名入站已通过 Restls 的 5 种承载和 ShadowTLS 的 15 种承载组合，包含 TCP、UDP、TLS 回落、凭据和路由元数据。固定版、独立版和 Front Door 均通过。[Restls 对照](app-cases/trojan-restls-parity.py) · [ShadowTLS 对照](app-cases/vmess-shadowtls-parity.py)
 - 资源 provider 的共享缓存、文件监听、归档回落和定时与手动刷新已结项。JLS 命名入站补齐 VLESS 和 Shadowsocks 对照，覆盖认证路由、回落与限速，JLS 监听单元已结项。[资源 provider 对照](app-cases/resource-provider-parity.py) · [Shadowsocks JLS 对照](app-cases/shadowsocks-jls-parity.py)
 - FreeBSD 15.1 的 TCP、UDP 进程归属由固定版、独立版和 Front Door 各通过 **30/30**。原生 RSS 采集在 Linux 控制面各通过 **5/5**，FreeBSD 进程探针 **3/3**，Windows 在 Wine 中返回有效采样。macOS 完成交叉 Clippy，原生运行待验。[BSD 对照](app-cases/process-routing-bsd-parity.py) · [RSS 对照](app-cases/controller-memory-parity.py)

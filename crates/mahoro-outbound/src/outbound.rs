@@ -32,6 +32,7 @@ use mahoro_tls::reality::{RealityClient, RealityClientConfig};
 use mahoro_tls::record_tls::RecordTlsStream;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
 use mahoro_transport::h2stream::{Http2Options, connect_http2};
+use mahoro_transport::http_connect::read_response as read_connect_response;
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::mkcp;
 use mahoro_transport::packetaddr::{self, PacketAddr};
@@ -67,7 +68,7 @@ use mahoro_transport::vmess::{
 };
 use mahoro_transport::ws::WsOptions;
 use mahoro_transport::xudp::Xudp;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -1280,25 +1281,28 @@ impl ProxyAdapter for HttpAdapter {
             stream.write_all(request.as_bytes()).await?;
             stream.flush().await?;
 
-            // Read until \r\n\r\n
-            let mut resp = Vec::with_capacity(256);
-            let mut b = [0u8; 1];
-            while resp.len() < 8192 {
-                stream.read_exact(&mut b).await?;
-                resp.push(b[0]);
-                if resp.ends_with(b"\r\n\r\n") {
-                    break;
-                }
+            let mut reader = BufReader::with_capacity(4096, stream);
+            let response = read_connect_response(&mut reader).await?;
+            let error = match response.status_code {
+                200 => None,
+                407 => Some("HTTP need auth".to_owned()),
+                405 => Some("CONNECT method not allowed by proxy".to_owned()),
+                code if code >= 500 => Some(match response.reason {
+                    Some(reason) => format!("{code} {reason}"),
+                    None => code.to_string(),
+                }),
+                code => Some(format!("can not connect remote err code: {code}")),
+            };
+            if let Some(error) = error {
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, error));
             }
-            let head = String::from_utf8_lossy(&resp);
-            let status_line = head.lines().next().unwrap_or("");
-            if !status_line.contains(" 200") {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("HTTP proxy CONNECT failed: {status_line}"),
-                ));
+
+            if reader.buffer().is_empty() {
+                Ok(reader.into_inner())
+            } else {
+                let peer = reader.get_ref().as_ref().remote_ip();
+                Ok(with_remote_ip(Box::new(reader), peer))
             }
-            Ok(stream)
         })
     }
     fn record_delay(&self, delay_ms: u16) {

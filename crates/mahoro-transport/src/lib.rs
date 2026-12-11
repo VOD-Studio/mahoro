@@ -5,6 +5,7 @@ pub mod gost;
 pub mod grpc;
 pub mod h2stream;
 pub mod http1stream;
+pub mod http_connect;
 pub mod http_connection;
 mod http_path;
 pub mod hysteria;
