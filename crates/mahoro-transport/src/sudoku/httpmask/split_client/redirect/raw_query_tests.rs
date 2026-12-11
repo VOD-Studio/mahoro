@@ -12,7 +12,7 @@ const BUDGET: Duration = Duration::from_secs(5);
 const RAW_QUERY: &[u8] = b"q=\xff x\"";
 
 fn raw_redirect() -> Redirect {
-    let mut redirect = Redirect::new(
+    let mut redirect = test_redirect(
         "http://cover.test:80/session".parse().unwrap(),
         Method::GET,
         "cover.test:80",

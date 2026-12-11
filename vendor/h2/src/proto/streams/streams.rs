@@ -275,6 +275,9 @@ where
         let authority = request
             .extensions_mut()
             .remove::<crate::ext::ConnectAuthority>();
+        let request_authority = request
+            .extensions_mut()
+            .remove::<crate::ext::RequestAuthority>();
         let on_request_flushed = request
             .extensions_mut()
             .remove::<crate::ext::OnRequestFlushed>();
@@ -342,6 +345,7 @@ where
             request,
             protocol,
             authority,
+            request_authority,
             raw_query,
             end_of_stream,
         )?;

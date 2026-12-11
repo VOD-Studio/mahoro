@@ -76,23 +76,32 @@ pub fn url_authority(host: &str, port: &str) -> io::Result<String> {
 /// HTTP/1 additionally removes any IPv6 zone from the value it writes.
 pub fn wire_host(authority: &str) -> io::Result<Cow<'_, str>> {
     let authority = punycode_host(authority)?;
+    match http1_host(&authority) {
+        Some(Cow::Borrowed(_)) => Ok(authority),
+        Some(Cow::Owned(host)) => Ok(Cow::Owned(host)),
+        None => Err(invalid("invalid Sudoku HTTPMask Host header")),
+    }
+}
+
+/// Go validates the Host before removing a zone for HTTP/1 writes.
+pub(super) fn http1_host(authority: &str) -> Option<Cow<'_, str>> {
     if !authority
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&byte))
     {
-        return Err(invalid("invalid Sudoku HTTPMask Host header"));
+        return None;
     }
     if authority.starts_with('[')
         && let Some(close) = authority.rfind(']')
         && let Some(zone) = authority[..close].rfind('%')
     {
-        return Ok(Cow::Owned(format!(
+        return Some(Cow::Owned(format!(
             "{}{}",
             &authority[..zone],
             &authority[close..]
         )));
     }
-    Ok(authority)
+    Some(Cow::Borrowed(authority))
 }
 
 /// The wire profile preserves ASCII case and splits labels only on the ASCII dot.

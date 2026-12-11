@@ -7,13 +7,15 @@ use http::uri::{PathAndQuery, Scheme};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use percent_encoding::percent_decode;
 
-use super::super::authority::{lookup_host, punycode_host, url_authority, wire_host};
+use super::super::authority::{http1_host, lookup_host, punycode_host, url_authority};
 use super::super::proxy_tunnel::basic_authorization;
 use super::super::{valid_request_authority, valid_url_escapes};
+use super::origin::Origin;
 
 const MAX_REQUESTS: usize = 10;
 
 pub(super) struct Redirect {
+    pub origin: Origin,
     pub uri: Uri,
     pub method: Method,
     pub include_body: bool,
@@ -29,6 +31,7 @@ pub(super) struct Redirect {
 
 impl Redirect {
     pub fn new(
+        origin: Origin,
         uri: Uri,
         method: Method,
         authority: &str,
@@ -37,6 +40,7 @@ impl Redirect {
         let host_override =
             (host_override != authority_header(authority)?).then_some(host_override);
         Ok(Self {
+            origin,
             uri,
             method,
             include_body: true,
@@ -51,23 +55,24 @@ impl Redirect {
         })
     }
 
-    pub fn set_headers(&self, headers: &mut HeaderMap) -> io::Result<HeaderValue> {
+    pub fn set_headers(&self, headers: &mut HeaderMap) -> io::Result<Option<HeaderValue>> {
         let host = match &self.host_override {
             Some(value) => value.clone(),
             None => authority_header(&self.url_authority)?,
         };
-        let http1_host = wire_host(host.to_str().map_err(io::Error::other)?)?;
-        headers.insert(
-            HOST,
-            HeaderValue::from_str(&http1_host).map_err(io::Error::other)?,
-        );
+        let http1_host = http1_host(host.to_str().map_err(io::Error::other)?);
+        let header = match &http1_host {
+            Some(value) => HeaderValue::from_str(value).map_err(io::Error::other)?,
+            None => HeaderValue::from_static(""),
+        };
+        headers.insert(HOST, header);
         if let Some(authorization) = &self.authorization {
             headers.insert(AUTHORIZATION, authorization.clone());
         }
         if let Some(referer) = &self.referer {
             headers.insert(REFERER, referer.clone());
         }
-        Ok(host)
+        Ok(http1_host.is_some().then_some(host))
     }
 
     pub fn set_wire_query<B>(&self, request: &mut Request<B>) -> io::Result<()> {
@@ -102,6 +107,7 @@ impl Redirect {
         }
         let reference = Reference::parse(location.as_bytes())?;
         let Resolved {
+            origin,
             uri,
             empty_url_path,
             raw_query,
@@ -169,6 +175,7 @@ impl Redirect {
             }
             self.include_body = false;
         }
+        self.origin = origin;
         self.uri = uri;
         self.empty_url_path = empty_url_path;
         self.raw_query = raw_query;
@@ -178,6 +185,7 @@ impl Redirect {
 }
 
 struct Resolved {
+    origin: Origin,
     uri: Uri,
     empty_url_path: bool,
     raw_query: Option<Bytes>,
@@ -255,25 +263,18 @@ impl<'a> Reference<'a> {
     fn resolve(&self, base: &Redirect) -> io::Result<Resolved> {
         let new_origin =
             self.scheme.is_some() || self.authority.is_some_and(|host| !host.is_empty());
-        let authority = if new_origin {
-            escaped_authority(
+        let origin = if new_origin {
+            let authority = escaped_authority(
                 self.authority
                     .filter(|host| !host.is_empty())
                     .ok_or_else(invalid_location)?,
                 true,
-            )?
+            )?;
+            let scheme = self.scheme.as_ref().unwrap_or(&base.origin.scheme).clone();
+            Origin::new(scheme, &authority)?
         } else {
-            base.uri
-                .authority()
-                .ok_or_else(invalid_location)?
-                .as_str()
-                .to_owned()
+            base.origin.clone()
         };
-        let scheme = self
-            .scheme
-            .as_ref()
-            .or(base.uri.scheme())
-            .ok_or_else(invalid_location)?;
         let old_path = if new_origin || base.empty_url_path {
             ""
         } else {
@@ -296,13 +297,9 @@ impl<'a> Reference<'a> {
             None
         };
         let path_and_query = path_with_query.map_or_else(|| path.parse(), Ok);
-        let uri = Uri::builder()
-            .scheme(scheme.clone())
-            .authority(authority)
-            .path_and_query(path_and_query.map_err(io::Error::other)?)
-            .build()
-            .map_err(io::Error::other)?;
+        let uri = origin.uri(path_and_query.map_err(io::Error::other)?)?;
         Ok(Resolved {
+            origin,
             uri,
             empty_url_path,
             raw_query,
@@ -429,12 +426,26 @@ fn invalid_location() -> io::Error {
 }
 
 #[cfg(test)]
+fn test_redirect(
+    uri: Uri,
+    method: Method,
+    url_authority: &str,
+    host: HeaderValue,
+) -> io::Result<Redirect> {
+    let origin = Origin::new(
+        uri.scheme().unwrap().clone(),
+        uri.authority().unwrap().as_str(),
+    )?;
+    Redirect::new(origin, uri, method, url_authority, host)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn preserves_go_path_encoding_and_relative_host_override() {
-        let mut redirect = Redirect::new(
+        let mut redirect = test_redirect(
             "http://cover.test:80/mask/session?ed=abc".parse().unwrap(),
             Method::GET,
             "cover.test:80",
@@ -484,7 +495,7 @@ mod tests {
 
     #[test]
     fn carries_an_empty_url_path_and_original_utf8_query_in_the_referer() {
-        let mut redirect = Redirect::new(
+        let mut redirect = test_redirect(
             "http://cover.test:80/mask/session".parse().unwrap(),
             Method::GET,
             "cover.test:80",
@@ -515,7 +526,7 @@ mod tests {
 
     #[test]
     fn does_not_inherit_an_empty_query_marker_on_a_fragment_redirect() {
-        let mut redirect = Redirect::new(
+        let mut redirect = test_redirect(
             "http://cover.test:80/mask/session".parse().unwrap(),
             Method::GET,
             "cover.test:80",
@@ -538,7 +549,7 @@ mod tests {
 
     #[test]
     fn stops_overriding_host_once_the_url_has_the_same_name() {
-        let mut redirect = Redirect::new(
+        let mut redirect = test_redirect(
             "http://cover.test:80/mask/session".parse().unwrap(),
             Method::GET,
             "cover.test:80",
@@ -559,7 +570,7 @@ mod tests {
 
     #[test]
     fn writes_a_scoped_authority_only_in_http2() {
-        let redirect = Redirect::new(
+        let redirect = test_redirect(
             "https://[::1%25lo]:443/mask".parse().unwrap(),
             Method::GET,
             "[::1%25lo]:443",
@@ -567,7 +578,7 @@ mod tests {
         )
         .unwrap();
         let mut headers = HeaderMap::new();
-        let authority = redirect.set_headers(&mut headers).unwrap();
+        let authority = redirect.set_headers(&mut headers).unwrap().unwrap();
         assert_eq!(headers[HOST], "[::1]");
         assert_eq!(authority, "[::1%lo]");
         assert!(http::uri::Authority::try_from(authority.as_bytes()).is_ok());
@@ -575,7 +586,7 @@ mod tests {
 
     #[test]
     fn applies_post_redirect_rules_and_scrubs_userinfo_from_referer() {
-        let mut redirect = Redirect::new(
+        let mut redirect = test_redirect(
             "https://secure.test:443/upload".parse().unwrap(),
             Method::POST,
             "secure.test:443",
@@ -624,7 +635,7 @@ mod tests {
 
     #[test]
     fn ignores_missing_location_and_limits_loops() {
-        let mut redirect = Redirect::new(
+        let mut redirect = test_redirect(
             "http://loop.test/".parse().unwrap(),
             Method::HEAD,
             "loop.test",

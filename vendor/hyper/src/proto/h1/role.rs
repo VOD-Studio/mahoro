@@ -1238,17 +1238,37 @@ impl Http1Transaction for Client {
         );
 
         *msg.req_method = Some(msg.head.subject.0.clone());
-
         let body = Client::set_length(msg.head, msg.body);
-
+        let method = &msg.head.subject.0;
+        let uri = &msg.head.subject.1;
+        let proxy_authority = msg.head.extensions.get::<crate::ext::ProxyAuthority>();
+        let proxy_target = if let Some(authority) = proxy_authority {
+            let scheme = uri.scheme_str().filter(|_| *method != Method::CONNECT);
+            Some((
+                scheme.ok_or_else(crate::Error::new_user_header)?,
+                authority.as_bytes().ok_or_else(crate::Error::new_user_header)?,
+            ))
+        } else {
+            None
+        };
         let init_cap = 30 + msg.head.headers.len() * AVERAGE_HEADER_SIZE;
         dst.reserve(init_cap);
 
         extend(dst, msg.head.subject.0.as_str().as_bytes());
         extend(dst, b" ");
-        let uri = &msg.head.subject.1;
         let raw_query = msg.head.extensions.get::<crate::ext::RawQuery>();
-        if let Some(query) = raw_query
+        if let Some((scheme, authority)) = proxy_target {
+            extend(dst, scheme.as_bytes());
+            extend(dst, b"://");
+            extend(dst, authority);
+            let path = uri.path();
+            extend(dst, if path.is_empty() { b"/" } else { path.as_bytes() });
+            if let Some(query) = raw_query.map(|query| query.as_bytes()).or_else(|| uri.query().map(str::as_bytes)) {
+                extend(dst, b"?");
+                extend(dst, query);
+            }
+            extend(dst, b" ");
+        } else if let Some(query) = raw_query
             .filter(|_| msg.head.subject.0 != Method::CONNECT && uri.path().starts_with('/'))
         {
             let target = uri.to_string();

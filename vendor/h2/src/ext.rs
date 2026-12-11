@@ -43,6 +43,33 @@ impl fmt::Debug for OnRequestFlushed {
 #[derive(Clone, Copy, Debug)]
 pub struct OmitHost;
 
+/// An explicit outgoing `:authority` for a request other than CONNECT.
+#[derive(Clone, Debug)]
+pub struct RequestAuthority(Option<BytesStr>);
+
+impl RequestAuthority {
+    /// Accepts only bytes in the HTTP Host character set.
+    pub fn new(authority: &str) -> Option<Self> {
+        if authority.is_empty()
+            || !authority
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&byte))
+        {
+            return None;
+        }
+        Some(Self(Some(BytesStr::from(authority))))
+    }
+
+    /// Rejects an HTTP/2 request before encoding its headers.
+    pub fn reject() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn into_inner(self) -> Option<BytesStr> {
+        self.0
+    }
+}
+
 /// An outgoing query override for an origin or absolute request target.
 ///
 /// The query excludes its initial question mark. It may contain byte values

@@ -469,7 +469,8 @@ impl Endpoint {
             proxy,
         });
         let initial = route.http_route()?;
-        let redirects: SplitRouteFactory = Arc::new(move |uri| route.redirect(uri));
+        let redirects: SplitRouteFactory =
+            Arc::new(move |scheme, authority| route.redirect(scheme, authority));
         let client = SplitClient::new_routed(
             &target.uri_authority,
             &target.authority,
@@ -631,27 +632,23 @@ impl SplitRoute {
         })
     }
 
-    fn redirect(&self, uri: &http::Uri) -> io::Result<SplitHttpRoute> {
-        let tls = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
-        let host = uri
-            .host()
-            .ok_or_else(|| io::Error::other("missing HTTPMask redirect host"))?;
+    fn redirect(&self, scheme: &http::uri::Scheme, authority: &str) -> io::Result<SplitHttpRoute> {
+        let tls = scheme == &http::uri::Scheme::HTTPS;
+        let (host, port) = split_host_port(authority).unwrap_or((authority, ""));
         let host = host
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host);
-        let host = host.replace("%25", "%");
-        let port_text = uri
-            .authority()
-            .and_then(|authority| split_host_port(authority.as_str()))
-            .map(|(_, port)| port)
-            .filter(|port| !port.is_empty())
-            .unwrap_or(if tls { "443" } else { "80" });
-        let authority = format!("{}:{port_text}", authority_host(&host));
+        let port_text = if port.is_empty() {
+            if tls { "443" } else { "80" }
+        } else {
+            port
+        };
+        let authority = format!("{}:{port_text}", authority_host(host));
         let dial_host = if authority == self.authority {
             self.dial_host.clone()
         } else {
-            host.clone()
+            host.to_owned()
         };
         let origin_tls = if tls {
             Some(if let Some(connector) = &self.origin_tls {
@@ -665,20 +662,20 @@ impl SplitRoute {
         } else {
             None
         };
-        let proxy = proxy_for(tls, &host, Some(port_text))?
+        let proxy = proxy_for(tls, host, Some(port_text))?
             .map(|proxy| SplitProxy::new(proxy, self.origin_tls.as_ref(), &self.server_name))
             .transpose()?;
         let server_name = if self.origin_tls.is_some() {
             self.server_name.clone()
         } else {
-            httpmask::authority::tls_host(&host).into_owned()
+            httpmask::authority::tls_host(host).into_owned()
         };
         Arc::new(Self {
             endpoint: self.endpoint.clone(),
             context: self.context.clone(),
             dial_host,
             port: port_text.parse().ok(),
-            logical_host: host,
+            logical_host: host.to_owned(),
             server_name,
             authority,
             origin_tls,

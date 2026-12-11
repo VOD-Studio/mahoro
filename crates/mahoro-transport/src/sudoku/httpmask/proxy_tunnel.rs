@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 use crate::socks5::{ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, CMD_CONNECT, SocksAddr, VERSION};
 
+use super::authority::{http1_host, punycode_host};
 use super::http::{invalid_http, strip_line_end, version};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -43,7 +44,8 @@ pub async fn connect_http<IO: AsyncRead + AsyncWrite + Unpin>(
             "invalid HTTP proxy CONNECT authority",
         ));
     }
-    let host = remove_zone(authority);
+    let normalized = punycode_host(authority)?;
+    let host = http1_host(&normalized).unwrap_or_default();
     let mut request = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Go-http-client/1.1\r\n"
     );
@@ -62,16 +64,6 @@ pub async fn connect_http<IO: AsyncRead + AsyncWrite + Unpin>(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy CONNECT timed out"))??;
     Ok(io)
-}
-
-fn remove_zone(authority: &str) -> std::borrow::Cow<'_, str> {
-    if authority.starts_with('[')
-        && let Some(end) = authority.rfind(']')
-        && let Some(zone) = authority[..end].rfind('%')
-    {
-        return format!("{}{}", &authority[..zone], &authority[end..]).into();
-    }
-    authority.into()
 }
 
 async fn read_connect_response(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {

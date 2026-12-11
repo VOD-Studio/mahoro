@@ -75,6 +75,11 @@ mod raw_query;
 #[cfg(all(feature = "http1", feature = "client"))]
 pub use raw_query::RawQuery;
 
+#[cfg(all(feature = "http1", feature = "client"))]
+mod proxy_authority;
+#[cfg(all(feature = "http1", feature = "client"))]
+pub use proxy_authority::ProxyAuthority;
+
 #[cfg(feature = "http2")]
 /// Extension type representing the `:protocol` pseudo-header in HTTP/2.
 ///

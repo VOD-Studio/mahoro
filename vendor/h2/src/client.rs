@@ -1648,6 +1648,7 @@ impl Peer {
         request: Request<()>,
         protocol: Option<Protocol>,
         authority: Option<crate::ext::ConnectAuthority>,
+        request_authority: Option<crate::ext::RequestAuthority>,
         raw_query: Option<crate::ext::RawQuery>,
         end_of_stream: bool,
     ) -> Result<Headers, SendError> {
@@ -1686,6 +1687,10 @@ impl Peer {
         }
         if let Some(authority) = authority.filter(|_| plain_connect) {
             pseudo.set_authority(authority.into_inner());
+        }
+        if let Some(authority) = request_authority.filter(|_| !is_connect) {
+            let authority = authority.into_inner().ok_or(UserError::MalformedHeaders)?;
+            pseudo.set_authority(authority);
         }
 
         if pseudo.scheme.is_none() {

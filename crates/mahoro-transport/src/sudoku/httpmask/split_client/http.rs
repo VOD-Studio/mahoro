@@ -18,6 +18,7 @@ use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::capture_connection;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use percent_encoding::percent_decode;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
@@ -29,6 +30,7 @@ use super::super::preconnect::PreparedSockets;
 use super::super::split_authorize::parse_response;
 use super::super::split_codec::SplitMode;
 use super::REQUEST_TIMEOUT;
+use super::origin::Origin;
 use super::redirect::Redirect;
 use super::request_written::{RequestWritten, response_timeout_is_transient};
 use crate::sudoku::raw::{random_cover_headers, validate_legacy_path_root};
@@ -55,8 +57,8 @@ pub struct SplitForwardProxy {
     pub authorization: Option<HeaderValue>,
 }
 
-/// Resolves the logical URL of a redirect to a fresh dial route.
-pub type SplitRouteFactory = Arc<dyn Fn(&Uri) -> io::Result<SplitHttpRoute> + Send + Sync>;
+/// Resolves a redirect's scheme and decoded canonical authority to a dial route.
+pub type SplitRouteFactory = Arc<dyn Fn(&Scheme, &str) -> io::Result<SplitHttpRoute> + Send + Sync>;
 
 #[derive(Clone)]
 struct Connector {
@@ -97,9 +99,9 @@ impl Service<Uri> for Connector {
 
 pub(super) struct Transport {
     initial: Arc<Route>,
-    redirects: Mutex<VecDeque<(Uri, Arc<Route>)>>,
+    redirects: Mutex<VecDeque<(Origin, Arc<Route>)>>,
     factory: Option<SplitRouteFactory>,
-    origin: Uri,
+    origin: Origin,
     url_authority: String,
     host: HeaderValue,
     closed: CancellationToken,
@@ -186,12 +188,7 @@ impl Transport {
         preconnect: bool,
     ) -> io::Result<Self> {
         let host = HeaderValue::from_str(host).map_err(invalid_input)?;
-        let origin = Uri::builder()
-            .scheme(if tls { Scheme::HTTPS } else { Scheme::HTTP })
-            .authority(authority)
-            .path_and_query("/")
-            .build()
-            .map_err(invalid_input)?;
+        let origin = Origin::new(if tls { Scheme::HTTPS } else { Scheme::HTTP }, authority)?;
         let closed = CancellationToken::new();
         Ok(Self {
             initial: Arc::new(Route::new(initial, preconnect, closed.clone())),
@@ -216,8 +213,8 @@ impl Transport {
         }
     }
 
-    fn route(&self, uri: &Uri) -> io::Result<Arc<Route>> {
-        if same_origin(uri, &self.origin) {
+    fn route(&self, origin: &Origin) -> io::Result<Arc<Route>> {
+        if origin == &self.origin {
             return Ok(self.initial.clone());
         }
         let factory = self
@@ -228,20 +225,25 @@ impl Transport {
             .redirects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = routes
-            .iter()
-            .position(|(origin, _)| same_origin(origin, uri))
+        if let Some(index) = routes.iter().position(|(candidate, _)| candidate == origin)
             && let Some(entry) = routes.remove(index)
         {
             let route = entry.1.clone();
             routes.push_back(entry);
             return Ok(route);
         }
-        let route = Arc::new(Route::new(factory(uri)?, false, self.closed.clone()));
+        let authority = percent_decode(origin.authority.as_bytes())
+            .decode_utf8()
+            .map_err(invalid_input)?;
+        let route = Arc::new(Route::new(
+            factory(&origin.scheme, &authority)?,
+            false,
+            self.closed.clone(),
+        ));
         if routes.len() == MAX_REDIRECT_ORIGINS {
             routes.pop_front();
         }
-        routes.push_back((uri.clone(), route.clone()));
+        routes.push_back((origin.clone(), route.clone()));
         Ok(route)
     }
 
@@ -310,10 +312,14 @@ impl Transport {
         payload: Bytes,
     ) -> io::Result<(Response<Incoming>, Option<IpAddr>)> {
         let upload = method == Method::POST && !payload.is_empty();
-        let mut parts = self.origin.clone().into_parts();
-        parts.path_and_query = Some(path.parse().map_err(invalid_input)?);
-        let uri = Uri::from_parts(parts).map_err(invalid_input)?;
-        let mut redirect = Redirect::new(uri, method, &self.url_authority, self.host.clone())?;
+        let uri = self.origin.uri(path.parse().map_err(invalid_input)?)?;
+        let mut redirect = Redirect::new(
+            self.origin.clone(),
+            uri,
+            method,
+            &self.url_authority,
+            self.host.clone(),
+        )?;
         let mut headers = HeaderMap::new();
         for (name, value) in random_cover_headers() {
             let name = HeaderName::from_bytes(name.as_bytes()).expect("static HTTP cover header");
@@ -332,7 +338,7 @@ impl Transport {
             );
         }
         loop {
-            let route = self.route(&redirect.uri)?;
+            let route = self.route(&redirect.origin)?;
             let mut request_headers = headers.clone();
             let http2_authority = redirect.set_headers(&mut request_headers)?;
             if let Some(authorization) = route
@@ -342,16 +348,6 @@ impl Transport {
             {
                 request_headers.insert(PROXY_AUTHORIZATION, authorization.clone());
             }
-            // HTTP/1 absolute-form uses its Host, while HTTP/2 keeps IPv6 zones in :authority.
-            let wire_authority = if route.forward_proxy.is_some() {
-                &request_headers[HOST]
-            } else {
-                &http2_authority
-            };
-            let mut parts = redirect.uri.clone().into_parts();
-            parts.authority =
-                Some(Authority::try_from(wire_authority.as_bytes()).map_err(invalid_input)?);
-            let wire_uri = Uri::from_parts(parts).map_err(invalid_input)?;
             let request_body = if redirect.include_body {
                 payload.clone()
             } else {
@@ -360,11 +356,16 @@ impl Transport {
             };
             let mut req = Request::builder()
                 .method(redirect.method.clone())
-                .uri(wire_uri)
+                .uri(redirect.uri.clone())
                 .body(Full::new(request_body))
                 .map_err(invalid_input)?;
             *req.headers_mut() = request_headers;
             req.extensions_mut().insert(h2::ext::OmitHost);
+            set_wire_authority(
+                &mut req,
+                route.forward_proxy.is_some(),
+                http2_authority.as_ref(),
+            )?;
             redirect.set_wire_query(&mut req)?;
             let mut capture = capture_connection(&mut req);
             let written = RequestWritten::arm(&mut req);
@@ -464,9 +465,43 @@ impl Route {
     }
 }
 
-fn same_origin(a: &Uri, b: &Uri) -> bool {
-    a.scheme() == b.scheme()
-        && a.authority().map(Authority::as_str) == b.authority().map(Authority::as_str)
+fn set_wire_authority<B>(
+    request: &mut Request<B>,
+    forward_proxy: bool,
+    host: Option<&HeaderValue>,
+) -> io::Result<()> {
+    // HTTP/1 absolute form uses its Host. HTTP/2 keeps IPv6 zones in :authority.
+    let authority = host.map(|host| {
+        if forward_proxy {
+            &request.headers()[HOST]
+        } else {
+            host
+        }
+    });
+    if let Some(value) = authority
+        && let Ok(authority) = Authority::try_from(value.as_bytes())
+    {
+        let mut parts = request.uri().clone().into_parts();
+        parts.authority = Some(authority);
+        *request.uri_mut() = Uri::from_parts(parts).map_err(invalid_input)?;
+    } else if forward_proxy {
+        let extension = match authority {
+            Some(value) => {
+                hyper::ext::ProxyAuthority::new(Bytes::copy_from_slice(value.as_bytes()))
+                    .ok_or_else(|| io::Error::other("invalid HTTP proxy request authority"))?
+            }
+            None => hyper::ext::ProxyAuthority::reject(),
+        };
+        request.extensions_mut().insert(extension);
+    } else {
+        let extension = match authority {
+            Some(value) => h2::ext::RequestAuthority::new(value.to_str().map_err(invalid_input)?)
+                .ok_or_else(|| io::Error::other("invalid HTTP/2 request authority"))?,
+            None => h2::ext::RequestAuthority::reject(),
+        };
+        request.extensions_mut().insert(extension);
+    }
+    Ok(())
 }
 
 async fn drain_redirect(response: Response<Incoming>) {

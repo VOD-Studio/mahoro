@@ -55,6 +55,27 @@ User-Agent: Go-http-client/1.1\r\n\r\n";
 }
 
 #[tokio::test]
+async fn http_connect_keeps_the_raw_target_when_go_empties_host() {
+    for (authority, host) in [
+        ("edge<.fixture.test:443", ""),
+        ("edge%.fixture.test:443", "edge%.fixture.test:443"),
+    ] {
+        let (client, mut proxy) = duplex(4096);
+        let expected = format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Go-http-client/1.1\r\n\r\n"
+        );
+        let exchange = async {
+            let mut wire = vec![0; expected.len()];
+            proxy.read_exact(&mut wire).await.unwrap();
+            assert_eq!(wire, expected.as_bytes());
+            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        };
+        let (result, ()) = tokio::join!(connect_http(client, authority, None), exchange);
+        assert!(result.is_ok());
+    }
+}
+
+#[tokio::test]
 async fn http_connect_uses_the_first_status_and_requires_exactly_200() {
     for (response, error) in [
         (
