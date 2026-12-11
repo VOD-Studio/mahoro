@@ -886,7 +886,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 ## DNS 出站
 
-- `type: dns` 通过当前 DNS 服务处理 TCP 长度帧和 UDP 数据报，支持直接配置与 provider 节点。固定版 Mihomo、独立 Mahoro 和 Front Door 对照覆盖 Hosts、上游应答、NXDOMAIN、EDNS 截断、请求大小边界、域名目的地址的 UDP 回包，以及重载和 DNS 停用时的存量会话。DNS 停用时返回 SERVFAIL。Front Door 回退日志为空。[DNS 出站对照](app-cases/dns-outbound-parity.py)
+- `type: dns` 通过当前 DNS 服务处理 TCP 长度帧和 UDP 数据报，支持直接配置与 provider 节点。固定版 Mihomo、独立 Mahoro 和 Front Door 对照覆盖 Hosts、上游应答、NXDOMAIN、EDNS 截断、请求大小边界、域名目的地址的 UDP 回包，以及重载和 DNS 停用时的存量会话。DNS 停用时返回 SERVFAIL。控制面核对了数字接口名和引号内的路由标记，并核对出站能力与代理组的 UDP 开关。Front Door 回退日志为空。[DNS 出站对照](app-cases/dns-outbound-parity.py)
 
 ## GOST
 

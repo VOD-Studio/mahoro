@@ -78,7 +78,16 @@ dns:
   use-system-hosts: false
   nameserver: [{LOOPBACK}:{upstream}]
 proxies:
-  - {{name: dns-relay, type: dns, udp: false, tfo: true, mptcp: true}}
+  - name: dns-relay
+    type: dns
+    udp: false
+    tfo: true
+    mptcp: true
+    interface-name: 123
+    routing-mark: "42"
+    dialer-proxy: DIRECT
+    udp-over-tcp: true
+    disable-udp: true
 proxy-providers:
   inline-dns:
     type: inline
@@ -86,6 +95,7 @@ proxy-providers:
       - {{name: supplied-dns, type: dns}}
 proxy-groups:
   - {{name: DNS-route, type: select, proxies: [dns-relay]}}
+  - {{name: DNS-no-udp, type: select, proxies: [dns-relay], disable-udp: true}}
   - {{name: provider-route, type: select, use: [inline-dns]}}
 rules:
   - DST-PORT,{original_destination},DNS-route
@@ -97,9 +107,13 @@ rules:
         api = dns["request"]
         status, _, node = api(ctl, "GET", "/proxies/dns-relay")
         assert status == 200
-        assert {key: node[key] for key in ("type", "udp", "tfo", "mptcp", "xudp")} == {
+        expected = {
             "type": "Dns", "udp": True, "tfo": True, "mptcp": True, "xudp": False,
-        }, node
+            "uot": False, "interface": "123", "routing-mark": 42, "dialer-proxy": "",
+        }
+        assert {key: node[key] for key in expected} == expected, node
+        status, _, group = api(ctl, "GET", "/proxies/DNS-no-udp")
+        assert status == 200 and group["udp"] is False, group
         tcp, _ = connect_socks(mixed, 1, unreachable_target)
         stack.enter_context(tcp)
         control, relay = connect_socks(mixed, 3, target("0.0.0.0", 0))

@@ -67,7 +67,7 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Result
     let history = serde_json::to_value(proxy.delay_history()).map_err(history_error)?;
     let alive = proxy.delay_store().is_none_or(|store| store.alive());
     let uot = info.uot
-        || (!group && flag("udp-over-tcp"))
+        || (info.proxy_type == ProxyType::Shadowsocks && flag("udp-over-tcp"))
         || matches!(
             info.proxy_type,
             ProxyType::Snell
@@ -84,17 +84,28 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Result
         ProxyType::Vmess => flag("xudp") || string("packet-encoding") == "xudp",
         _ => info.xudp,
     };
+    let outbound_options = definition
+        .filter(|_| !group)
+        .map(StructureDecoder::new_proxy_or_inbound);
+    let interface = outbound_options
+        .as_ref()
+        .and_then(|decoder| decoder.get_string_opt("interface-name").ok().flatten())
+        .unwrap_or_default();
+    let routing_mark = outbound_options
+        .as_ref()
+        .and_then(|decoder| decoder.get_i64_opt("routing-mark").ok().flatten())
+        .unwrap_or_default();
+    let dialer_proxy = if group || matches!(info.proxy_type, ProxyType::Direct | ProxyType::Dns) {
+        ""
+    } else {
+        string("dialer-proxy")
+    };
     let mut result = json!({
-        "type": info.proxy_type, "name": info.name, "udp": info.udp && !flag("disable-udp"),
+        "type": info.proxy_type, "name": info.name, "udp": info.udp,
         "uot": uot, "xudp": xudp, "tfo": info.tfo, "mptcp": info.mptcp,
-        "smux": info.smux, "interface": if group { "" } else { string("interface-name") },
-        "routing-mark": match definition.filter(|_| !group).and_then(|def| def.get("routing-mark")) {
-            Some(DynValue::Int(value)) => *value,
-            Some(DynValue::Uint(value)) => *value as i64,
-            _ => 0,
-        },
+        "smux": info.smux, "interface": interface, "routing-mark": routing_mark,
         "provider-name": proxy.provider_name(),
-        "dialer-proxy": if group || info.proxy_type == ProxyType::Direct { "" } else { string("dialer-proxy") },
+        "dialer-proxy": dialer_proxy,
         "alive": alive,
         "history": history, "extra": extra,
     });
