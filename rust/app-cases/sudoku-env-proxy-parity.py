@@ -30,11 +30,13 @@ PROXY_ENV = dict.fromkeys((
     "ALL_PROXY", "all_proxy", "REQUEST_METHOD",
 ), "")
 PROFILES = {
-    "absolute-http": ("http", "stream", False, False),
-    "https-connect": ("connect", "poll", True, False),
-    "socks5h": ("socks5h", "stream", False, False),
-    "no-proxy": ("http", "poll", False, False),
-    "nested-https-connect": ("connect", "stream", True, True),
+    "absolute-http": ("http", "stream", False, False, None),
+    "absolute-http-large-port": ("http", "stream", False, False, 65536),
+    "https-connect": ("connect", "poll", True, False, None),
+    "https-connect-large-port": ("connect", "poll", True, False, 65536),
+    "socks5h": ("socks5h", "stream", False, False, None),
+    "no-proxy": ("http", "poll", False, False, None),
+    "nested-https-connect": ("connect", "stream", True, True, None),
 }
 daemon, free_ports, serving, read = (sudoku[name] for name in ("daemon", "free_ports", "serving", "read"))
 
@@ -74,8 +76,9 @@ def bridge(left, right):
 class Relay(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
-    def __init__(self, backend, role, context=None):
+    def __init__(self, backend, role, context=None, authority=None):
         self.backend = backend
+        self.authority = authority if authority is not None else f"{HOST}:{backend[1]}"
         self.role = role
         self.context = context
         self.events = []
@@ -86,7 +89,7 @@ class Relay(socketserver.ThreadingTCPServer):
 
     @property
     def destination(self):
-        return HOST.encode() + b":" + str(self.backend[1]).encode()
+        return self.authority.encode()
 
     def get_request(self):
         connection = super().get_request()
@@ -208,7 +211,7 @@ def connect_when_running(mixed, tcp_port, origin, proxy):
 
 
 def check(binary, name, certs, directory, backend_port, tcp_port, udp_ports):
-    role, mode, target_tls, proxy_tls = PROFILES[name]
+    role, mode, target_tls, proxy_tls, authority_port = PROFILES[name]
     ca, cert, key = certs
     ctl, mixed = free_ports(2)
     fallback = directory / "fallback"
@@ -219,8 +222,9 @@ def check(binary, name, certs, directory, backend_port, tcp_port, udp_ports):
     with ExitStack() as stack:
         origin = Relay((LOOPBACK, backend_port), "origin", tls_context(cert, key) if target_tls else None)
         target_port = stack.enter_context(serving(origin))
-        authority = f"{HOST}:{target_port}"
-        proxy = Relay((LOOPBACK, target_port), role, tls_context(cert, key) if proxy_tls else None)
+        authority = f"{HOST}:{authority_port if authority_port is not None else target_port}"
+        proxy_context = tls_context(cert, key) if proxy_tls else None
+        proxy = Relay((LOOPBACK, target_port), role, proxy_context, authority=authority)
         proxy_port = stack.enter_context(serving(proxy))
         scheme = "socks5h" if role == "socks5h" else ("https" if proxy_tls else "http")
         setting = "HTTPS_PROXY" if target_tls else "HTTP_PROXY"

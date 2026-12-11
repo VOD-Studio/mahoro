@@ -383,7 +383,16 @@ impl Endpoint {
                 return result;
             }
             let target = HttpMaskTarget::new(&self.host, self.port, *tls, host)?;
-            let stream = self.dial_tcp(target.port, context).await?;
+            let port = target.port.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid Sudoku HTTPMask port: {}",
+                        target.port_text().unwrap_or_default()
+                    ),
+                )
+            })?;
+            let stream = self.dial_tcp(port, context).await?;
             let peer = stream.as_ref().remote_ip();
             let stream = self
                 .connect_websocket(stream, &target, path_root, *tls)
@@ -452,7 +461,7 @@ impl Endpoint {
             endpoint: self.clone(),
             context: context.clone(),
             dial_host: target.split_dial_host.to_string(),
-            port: Some(target.port),
+            port: target.port,
             logical_host: target.logical_host.to_string(),
             server_name: httpmask::authority::tls_host(target.server_name).into_owned(),
             authority: target.canonical_authority.clone(),
@@ -791,7 +800,7 @@ async fn split_connect_tls(
 }
 
 struct HttpMaskTarget<'a> {
-    port: u16,
+    port: Option<u16>,
     server_name: &'a str,
     host_header: String,
     authority: String,
@@ -824,12 +833,6 @@ impl<'a> HttpMaskTarget<'a> {
             (host_override, original_port.as_str())
         };
         let authority = url_authority(host, port)?;
-        let socket_port = port.parse::<u16>().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid Sudoku HTTPMask port: {port}"),
-            )
-        })?;
         let header_host = authority_host(host);
         let canonical_authority = format!("{header_host}:{port}");
         let host_header = if port == if tls { "443" } else { "80" } {
@@ -838,7 +841,7 @@ impl<'a> HttpMaskTarget<'a> {
             canonical_authority.clone()
         };
         Ok(Self {
-            port: socket_port,
+            port: port.parse().ok(),
             server_name: host,
             host_header,
             uri_authority: authority.clone(),
@@ -1086,7 +1089,7 @@ mod authority_tests {
         assert_eq!(split.host_header, "xn--Bcher-kva.Fixture.test");
         assert_eq!(split.logical_host, "xn--bcher-kva.fixture.test");
         assert_eq!(split.split_dial_host, "xn--bcher-kva.fixture.test");
-        assert_eq!(split.port, 80);
+        assert_eq!(split.port, Some(80));
         assert_eq!(split.server_name, "Bücher.Fixture.test");
 
         let ws = HttpMaskTarget::new(physical, 18443, false, raw).unwrap();
@@ -1106,7 +1109,7 @@ mod authority_tests {
         let physical = "127.0.0.2";
         let scoped = "[fe80::1%fixture]:0443";
         let split = HttpMaskTarget::new_split(physical, 18443, true, scoped).unwrap();
-        assert_eq!(split.port, 443);
+        assert_eq!(split.port, Some(443));
         assert_eq!(split.port_text(), Some("0443"));
         assert_eq!(split.uri_authority, "[fe80::1%25fixture]:0443");
         assert_eq!(split.canonical_authority, "[fe80::1%fixture]:0443");
@@ -1120,6 +1123,19 @@ mod authority_tests {
         assert_eq!(ipv6.host_header, "[2001:db8::5]:18443");
         let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "[2001:db8::5]:80").unwrap();
         assert_eq!(ipv6.host_header, "[2001:db8::5]");
+    }
+
+    #[test]
+    fn split_preserves_port_text_outside_socket_range() {
+        for port in ["65536", "00065536", "18446744073709551616"] {
+            let cover = format!("cover.fixture.test:{port}");
+            let target = HttpMaskTarget::new_split("127.0.0.2", 18443, false, &cover).unwrap();
+            assert_eq!(target.port, None);
+            assert_eq!(target.port_text(), Some(port));
+            assert_eq!(target.uri_authority, cover);
+            assert_eq!(target.canonical_authority, cover);
+            assert_eq!(target.host_header, cover);
+        }
     }
 
     #[test]

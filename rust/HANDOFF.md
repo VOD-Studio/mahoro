@@ -929,7 +929,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Sudoku HTTPMask 的 `stream` 与 `poll` 共用载荷格式已移植。固定版对照覆盖流式字节、轮询 Base64 行、上传序号、HTTP 分块、空闲轮询和 EOF 尾部。Rust 测试同时核对大小边界、异常输入和读取顺序。[固定版分流编解码夹具](app-cases/fixtures/sudoku-split-codec-peer_test.go)
 - Sudoku HTTPMask 的分流服务端会话已移植。固定版对照覆盖重复上传的确认、跳号拒绝、上下行独立半关闭、抢占旧拉流及连接重置后的待发数据。Rust 测试还核对上传阻塞、取消时的数据完整性和会话空闲回收。[固定版分流会话夹具](app-cases/fixtures/sudoku-split-session-peer_test.go)
 - Sudoku 原生出入站已支持 HTTPMask 的 `stream`、`poll` 和 `auto`。固定版、独立 Mahoro 和 Front Door 实机通过六种分流配置，覆盖 TCP、UDP、半关闭、预热重连、路径前缀及回落。强制复用共享同一个会话，`multiplex: auto` 复用 HTTP 客户端并省略早期 KIP。实测 `auto` 收到 HTTP 403 后切换到 `poll`。TLS HTTP/2 对照分别验证系统证书与配置证书、Host、拨号端口和 SNI 覆盖。[分流实机对照](app-cases/sudoku-parity.py) · [TLS HTTP/2 对照](app-cases/sudoku-split-tls-parity.py)
-- 分流出站按固定版处理 `HTTP_PROXY`、`HTTPS_PROXY` 与 `NO_PROXY`。五组实机对照涵盖带认证的 HTTP 转发、HTTPS CONNECT、SOCKS5h 远端域名、排除规则和嵌套 TLS SNI，并核对代理凭据仅出现在代理连接。[环境代理实机对照](app-cases/sudoku-env-proxy-parity.py)
+- 分流出站按固定版处理 `HTTP_PROXY`、`HTTPS_PROXY` 与 `NO_PROXY`。七组实机对照涵盖带认证的 HTTP 转发、HTTPS CONNECT、SOCKS5h 远端域名、排除规则和嵌套 TLS SNI。HTTP 转发和 HTTPS CONNECT 均验证原始端口文本 65536，代理凭据仅出现在代理连接。[环境代理实机对照](app-cases/sudoku-env-proxy-parity.py)
 - 分流的直连共享客户端在授权前预连接，单池最多三条，进程最多 64 条，套接字租期四秒。对照覆盖按完成顺序取连接、取消授权、回收空闲连接及传输失败后淘汰缓存。重复使用和环境代理的实机矩阵均已通过。[固定版预连接夹具](app-cases/fixtures/sudoku-preconnect-peer_test.go)
 - HTTPMask 响应头的 20 秒计时从完整请求写出时开始。固定版与 Rust 测试覆盖阻塞写入、HTTP/2 并发流、100 与 103 中间响应、响应体读取以及 HTTP/1.1 和 HTTP/2 各自的重试行为。[固定版超时夹具](app-cases/fixtures/sudoku-header-timeout-peer_test.go)
 - HTTPMask 分流实现重定向后的拨号和代理选择。stream 与 poll 实机验证 302 改用 GET、307 与 308 保留上传、空 URL 路径、UTF-8 查询、Referer、路径转义及代理凭据边界。三组实机覆盖斜杠和点段解析、转发代理保留重定向目标端口 65536，以及 TCP 与 UDP 转发。[重定向实机对照](app-cases/sudoku-redirect-parity.py)
