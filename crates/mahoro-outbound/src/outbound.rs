@@ -16,6 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
+use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -801,7 +802,8 @@ impl DatagramSocket for DirectDatagram {
         buffer: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
-            let (len, source) = self.socket.recv_from(buffer).await?;
+            let limit = buffer.len().min(UDP_RECEIVE_BUFFER_SIZE);
+            let (len, source) = self.socket.recv_from(&mut buffer[..limit]).await?;
             Ok((len, canonical_socket_address(source)))
         })
     }

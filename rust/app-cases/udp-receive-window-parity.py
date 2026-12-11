@@ -22,10 +22,18 @@ def fingerprint(data):
     return struct.pack("!I", len(data)) + hashlib.sha256(data).digest()
 
 
-class Fingerprint(socketserver.BaseRequestHandler):
+def payload_bytes(size):
+    return (bytes(range(251)) * (size // 251 + 1))[:size]
+
+
+class DatagramPeer(socketserver.BaseRequestHandler):
     def handle(self):
         data, sock = self.request
-        sock.sendto(fingerprint(data), self.client_address)
+        if len(data) == 5 and data.startswith(b"\xff"):
+            reply = payload_bytes(int.from_bytes(data[1:], "big"))
+        else:
+            reply = fingerprint(data)
+        sock.sendto(reply, self.client_address)
 
 
 class UdpServer(socketserver.UDPServer):
@@ -56,8 +64,8 @@ def wait_for_udp(port, header):
 def exercise(binary, limit):
     checks = []
     with ExitStack() as stack:
-        echo4 = stack.enter_context(serving(UdpServer(("127.0.0.1", 0), Fingerprint)))
-        echo6 = stack.enter_context(serving(UdpServerV6(("::1", 0), Fingerprint)))
+        echo4 = stack.enter_context(serving(UdpServer(("127.0.0.1", 0), DatagramPeer)))
+        echo6 = stack.enter_context(serving(UdpServerV6(("::1", 0), DatagramPeer)))
         ctl, socks_port, mixed, raw = free_ports(4)
         config = {
             "socks-port": socks_port, "mixed-port": mixed, "mode": "rule", "ipv6": True,
@@ -83,7 +91,7 @@ def exercise(binary, limit):
                             client.connect(("127.0.0.1", port))
                             window = limit - len(header)
                             for size in (0, 1, window - 1, window, window + 1, 32769, 65000, 3):
-                                payload = (bytes(range(251)) * (size // 251 + 1))[:size]
+                                payload = payload_bytes(size)
                                 client.send(header + payload)
                                 try:
                                     response = client.recv(128)
@@ -95,7 +103,15 @@ def exercise(binary, limit):
                                     listener, len(header), size, window,
                                     struct.unpack("!I", received[:4])[0],
                                 )
-                                checks.append([listener, len(header), size, received.hex()])
+                                checks.append(["ingress", listener, len(header), size, received.hex()])
+                            for size in (0, 1, limit - 1, limit, limit + 1, 32769, 65000, 3):
+                                client.send(header + b"\xff" + size.to_bytes(4, "big"))
+                                response = client.recv(65535)
+                                expected = payload_bytes(min(size, limit))
+                                assert response == header + expected, (
+                                    "DIRECT reply", listener, len(header), size, len(response) - len(header),
+                                )
+                                checks.append(["direct-reply", listener, len(header), size, fingerprint(expected).hex()])
             assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return checks
 

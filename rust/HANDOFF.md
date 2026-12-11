@@ -492,7 +492,7 @@
 - UDP 会话接通 Selector、URLTest、Fallback、LoadBalance 和 GLOBAL。实机覆盖嵌套组、健康节点轮询、`disable-udp`、连接快照链路和运行时切换 Selector。已建立的会话沿用原节点。
 - 规则可通过 `use:` 选择 provider 的 SOCKS5 UDP 节点。文件原子替换后，新会话使用刷新后的节点，既有会话继续使用原中继。实机核对了新旧 UDP 流量及 `providerChains`。
 - 命名 `dialer-proxy` 同时承载 SOCKS5 出站的 TCP 控制流和 UDP 中继。两跳实机核对了每一跳的收发、内层 TCP 与 UDP 连接记录、全局流量去重，以及删除内层 UDP 连接后对外层会话的清理。
-- Linux SOCKS5、Mixed 和固定目标 UDP 隧道按固定版接收缓冲区处理数据报，标准构建为 16 KiB，低内存构建为 8 KiB。两种构建的三个入口各通过 40 项对照，覆盖双栈目标、零长度载荷、读满和超出边界，以及截断后继续接收。Windows 接收语义尚待实测。[UDP 接收边界对照](app-cases/udp-receive-window-parity.py)
+- Linux SOCKS5、Mixed 和固定目标 UDP 隧道按固定版接收缓冲区处理数据报，标准构建为 16 KiB，低内存构建为 8 KiB。两种构建的三个入口各通过 80 项对照，覆盖双栈目标、零长度载荷、入站与 DIRECT 回包的读满和超出边界，以及截断后继续接收。Windows 接收语义尚待实测。[UDP 接收边界对照](app-cases/udp-receive-window-parity.py)
 
 ## 代理 provider
 
