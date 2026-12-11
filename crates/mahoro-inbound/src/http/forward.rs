@@ -103,10 +103,11 @@ impl Service<Uri> for TunnelConnector {
 }
 
 pub(super) fn set_destination(metadata: &mut Metadata, host: &str, port: u16) {
+    let host = host.trim_end_matches('.');
     metadata.dst_port = port;
     metadata.dst_ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
     if metadata.dst_ip.is_none() {
-        metadata.host = host.trim_end_matches('.').to_owned();
+        metadata.host = host.to_owned();
     } else {
         metadata.host.clear();
     }

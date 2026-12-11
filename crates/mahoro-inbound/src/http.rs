@@ -224,7 +224,7 @@ impl Proxy<'_> {
         let mut metadata = self.inbound.clone();
         metadata.inbound_type = InboundType::Https;
         metadata.in_user = user;
-        set_destination(&mut metadata, host, authority.port_u16().unwrap_or(443));
+        set_destination(&mut metadata, host, authority.port_u16().unwrap_or(80));
         let tunnel = self.tunnel.clone();
         let upgrade = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {

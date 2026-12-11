@@ -91,7 +91,7 @@ pub(crate) fn socks_addr_to_metadata(
             String::new(),
             *port,
         ),
-        SocksAddr::Domain(host, port) => (None, host.clone(), *port),
+        SocksAddr::Domain(host, port) => (None, host.trim_end_matches('.').to_owned(), *port),
     };
     let sing_inbound = matches!(
         inbound_type,
