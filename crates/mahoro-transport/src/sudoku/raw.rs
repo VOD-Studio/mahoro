@@ -15,6 +15,10 @@ use super::RecordStream;
 use super::kip::{self, ALL_FEATURES, ClientHello};
 use super::obfs::{AsciiMode, ObfsStream, Table};
 
+mod legacy;
+
+pub use legacy::validate_legacy_path_root;
+
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 const PROBE_CHUNK: usize = 4096;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,7 +146,34 @@ impl Config {
 
     pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(
         &self,
+        io: IO,
+    ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
+        self.accept_carrier(io, false).await
+    }
+
+    /// Send the legacy HTTP request prefix and then negotiate Sudoku over the same carrier.
+    pub async fn connect_legacy<IO: AsyncRead + AsyncWrite + Unpin>(
+        &self,
         mut io: IO,
+        host: &str,
+        path_root: &str,
+    ) -> io::Result<ClientStream<IO>> {
+        legacy::write_header(&mut io, host, path_root).await?;
+        self.connect(io).await
+    }
+
+    /// Accept Sudoku with or without a legacy HTTP request prefix.
+    pub async fn accept_legacy<IO: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: IO,
+    ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
+        self.accept_carrier(io, true).await
+    }
+
+    async fn accept_carrier<IO: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut io: IO,
+        legacy_mask: bool,
     ) -> Result<(ServerStream<IO>, [u8; 8]), Rejected<IO>> {
         let Some(deadline) = Instant::now().checked_add(self.options.handshake_timeout) else {
             return Err(Rejected {
@@ -151,11 +182,41 @@ impl Config {
             });
         };
         let mut probe = Vec::new();
-        let picked = timeout_at(deadline, self.probe_table(&mut io, &mut probe)).await;
-        let table = match picked {
-            Ok(Ok(table)) => table,
-            Ok(Err(error)) => return Err(Rejected::with_fallback(error, io, probe)),
-            Err(_) => return Err(Rejected::with_fallback(timeout_error(), io, probe)),
+        let mut mask = Vec::new();
+        if legacy_mask {
+            match timeout_at(deadline, legacy::read_header(&mut io, &mut probe)).await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(length)) => {
+                    mask = probe;
+                    probe = mask.split_off(length);
+                }
+                Ok(Err(error)) => return Err(Rejected::with_fallback(error, io, probe)),
+                Err(_) => {
+                    let mut error = timeout_error();
+                    if legacy::looks_like_header(&probe) {
+                        // The reference consumes the incomplete line on a read timeout.
+                        probe.truncate(
+                            probe
+                                .iter()
+                                .rposition(|&byte| byte == b'\n')
+                                .map_or(0, |end| end + 1),
+                        );
+                        error =
+                            io::Error::new(error.kind(), format!("invalid http header: {error}"));
+                    }
+                    return Err(Rejected::with_fallback(error, io, probe));
+                }
+            }
+        }
+        let table = match timeout_at(deadline, self.probe_table(&mut io, &mut probe))
+            .await
+            .unwrap_or_else(|_| Err(timeout_error()))
+        {
+            Ok(table) => table,
+            Err(error) => {
+                mask.append(&mut probe);
+                return Err(Rejected::with_fallback(error, io, mask));
+            }
         };
 
         let obfs = self.server_obfs(PrefixedIo::new(io, probe), table.clone(), true);
@@ -190,6 +251,7 @@ impl Config {
         let replay = obfs.buffered_and_recorded();
         let mut fallback = obfs.into_inner();
         fallback.prepend(replay);
+        fallback.prepend(mask);
         Err(Rejected {
             error,
             fallback: Some(fallback),
@@ -342,6 +404,9 @@ impl<IO> PrefixedIo<IO> {
     }
 
     fn prepend(&mut self, prefix: Vec<u8>) {
+        if prefix.is_empty() {
+            return;
+        }
         if self.prefix.is_empty() {
             self.prefix = Bytes::from(prefix);
         } else {

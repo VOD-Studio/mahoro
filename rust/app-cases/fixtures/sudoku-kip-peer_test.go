@@ -3,6 +3,7 @@
 package sudoku
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 )
 
 const mahoroKIPKey = "0200000000000000000000000000000000000000000000000000000000000000"
+const mahoroLegacyHost = "[2001:db8::1]:8443"
+const mahoroLegacyPath = "suite-legacy"
 
 func TestMahoroKIPPeer(t *testing.T) {
 	side, addr, method := os.Getenv("MAHORO_KIP_SIDE"), os.Getenv("MAHORO_KIP_ADDR"), os.Getenv("MAHORO_KIP_METHOD")
@@ -129,7 +132,9 @@ func TestMahoroRawSudokuPeer(t *testing.T) {
 		t.Skip("run using Mahoro's pinned raw Sudoku peer test")
 	}
 	cfg := DefaultConfig()
-	cfg.Key, cfg.AEADMethod, cfg.DisableHTTPMask = mahoroKIPKey, method, true
+	cfg.Key, cfg.AEADMethod = mahoroKIPKey, method
+	cfg.DisableHTTPMask = os.Getenv("MAHORO_SUDOKU_LEGACY") == ""
+	cfg.ServerAddress, cfg.HTTPMaskPathRoot = mahoroLegacyHost, mahoroLegacyPath
 	cfg.PaddingMin, cfg.PaddingMax = 3, 7
 	cfg.EnablePureDownlink = os.Getenv("MAHORO_SUDOKU_PACKED") == ""
 	mode := os.Getenv("MAHORO_SUDOKU_TABLE")
@@ -190,9 +195,23 @@ func TestMahoroRawSudokuPeer(t *testing.T) {
 	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	stream, meta, err := ServerHandshake(conn, cfg)
+	var raw net.Conn = conn
+	var record *mahoroMaskRecorder
+	if !cfg.DisableHTTPMask {
+		record = &mahoroMaskRecorder{Conn: conn}
+		raw = record
+	}
+	stream, meta, err := ServerHandshake(raw, cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if record != nil {
+		header, _, ok := bytes.Cut(record.prefix, []byte("\r\n\r\n"))
+		parts := bytes.SplitN(header, []byte(" "), 3)
+		if !ok || len(parts) != 3 || !bytes.HasPrefix(parts[1], []byte("/"+mahoroLegacyPath+"/")) ||
+			!bytes.Contains(header, []byte("\r\nHost: "+mahoroLegacyHost+"\r\n")) {
+			t.Fatalf("unexpected legacy mask %q", header)
+		}
 	}
 	session, err := ReadServerSession(stream, meta)
 	if err != nil {
@@ -208,6 +227,19 @@ func TestMahoroRawSudokuPeer(t *testing.T) {
 	if _, err := session.Conn.Write([]byte("response")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type mahoroMaskRecorder struct {
+	net.Conn
+	prefix []byte
+}
+
+func (r *mahoroMaskRecorder) Read(p []byte) (int, error) {
+	n, err := r.Conn.Read(p)
+	if !bytes.Contains(r.prefix, []byte("\r\n\r\n")) {
+		r.prefix = append(r.prefix, p[:n]...)
+	}
+	return n, err
 }
 
 func mahoroRawPayload(t *testing.T, stream net.Conn, request, response string) {
