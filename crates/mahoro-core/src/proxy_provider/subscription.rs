@@ -1,6 +1,7 @@
 //! Converts share links from plaintext or Base64 subscriptions into proxy definitions.
 
 mod mieru;
+mod ss_userinfo;
 mod v2ray;
 
 use std::borrow::Cow;
@@ -8,7 +9,7 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use base64::alphabet;
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use mahoro_common::structure::DynValue;
 use mahoro_transport::ws::random_user_agent;
@@ -209,26 +210,16 @@ fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definit
         let legacy = STANDARD_NO_PAD.decode(link.host_str()?).ok()?;
         link = parse_uri(std::str::from_utf8(&legacy).ok()?)?;
     }
-    let username = unescape(link.username());
-    let cipher;
-    let password;
-    let decoded;
-    if let Some(secret) = link.password() {
-        cipher = username.as_ref();
-        password = unescape(secret);
+    let username: Vec<_> = percent_decode_str(link.username()).collect();
+    let (cipher, password) = if let Some(secret) = link.password() {
+        (username, percent_decode_str(secret).collect())
     } else {
-        decoded = URL_SAFE_NO_PAD
-            .decode(username.as_bytes())
-            .or_else(|_| BASE64.decode(username.as_bytes()))
-            .ok()?;
-        let (method, secret) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
-        cipher = method;
-        password = Cow::Borrowed(secret);
-    }
+        ss_userinfo::decode(&username)?
+    };
     let mut definition = proxy_definition("ss", name, hostname(&link)?, link.port()?);
     definition.extend([
-        ("cipher".to_owned(), text(cipher)),
-        ("password".to_owned(), text(&password)),
+        ("cipher".to_owned(), subscription_string(cipher)),
+        ("password".to_owned(), subscription_string(password)),
         ("udp".to_owned(), DynValue::Bool(true)),
     ]);
     let query = query_values(&link);

@@ -152,8 +152,15 @@ impl SsCipherKind {
     /// - For legacy AEAD: OpenSSL `EVP_BytesToKey` (MD5)
     /// - For SS 2022: Base64-decoded PSK matching exact key length
     pub fn derive_master_key(self, password: &str) -> Result<Vec<u8>, SsError> {
+        self.derive_master_key_bytes(password.as_bytes())
+    }
+
+    /// Derives the master key without replacing non-UTF-8 bytes in a legacy password.
+    pub fn derive_master_key_bytes(self, password: &[u8]) -> Result<Vec<u8>, SsError> {
         let key_len = self.key_len();
         if self.is_ss2022() {
+            let password = std::str::from_utf8(password)
+                .map_err(|_| SsError::InvalidKey("SS 2022 password must be valid base64"))?;
             let decoded = BASE64_STD
                 .decode(password.trim())
                 .map_err(|_| SsError::InvalidKey("SS 2022 password must be valid base64"))?;
@@ -164,7 +171,7 @@ impl SsCipherKind {
             }
             Ok(decoded)
         } else {
-            Ok(evp_bytes_to_key_md5(password.as_bytes(), key_len))
+            Ok(evp_bytes_to_key_md5(password, key_len))
         }
     }
 

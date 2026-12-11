@@ -154,8 +154,10 @@ rules: ["MATCH,choose"]
 
 
 def shadowsocks(original, binary):
-    upstream_ctl, upstream_mixed, ss_port, ctl, mixed = free_ports(5)
+    upstream_ctl, upstream_mixed, ss_port, binary_port, ctl, mixed = free_ports(6)
     cipher, password = "aes-128-gcm", "fixture+secret!"
+    binary_password = b"fixture\x00\xff"
+    binary_yaml = base64.b64encode(binary_password).decode()
     upstream = f"""
 mixed-port: {upstream_mixed}
 log-level: silent
@@ -166,16 +168,26 @@ listeners:
     port: {ss_port}
     cipher: "{cipher}"
     password: "{password}"
+  - name: ss-binary-fixture
+    type: shadowsocks
+    listen: "{LOOPBACK}"
+    port: {binary_port}
+    cipher: "{cipher}"
+    password: !!binary {binary_yaml}
 rules: ["MATCH,DIRECT"]
 """
     authority = f"{LOOPBACK}:{ss_port}"
     standard = base64.b64encode(f"{cipher}:{password}".encode()).decode()
     url_safe = base64.urlsafe_b64encode(f"{cipher}:{password}".encode()).decode().rstrip("=")
     legacy = base64.b64encode(f"{cipher}:{password}@{authority}".encode()).decode().rstrip("=")
+    binary_authority = f"{LOOPBACK}:{binary_port}"
+    binary_userinfo = base64.urlsafe_b64encode(cipher.encode() + b":" + binary_password).decode().rstrip("=")
     feed = f"""ss://{cipher}:fixture%2Bsecret%21@{authority}#Plain
 ss://{url_safe}@{authority}/?uot=1#SIP002
 ss://{standard}@{authority}#Standard%20Base64
 ss://{legacy}#Legacy
+ss://{binary_userinfo}@{binary_authority}#Binary%20Base64
+ss://{cipher}:fixture%00%FF@{binary_authority}#Binary%20Plain
 ss://malformed@{authority}#Ignored
 """
     config = f"""
@@ -195,7 +207,7 @@ rules: ["MATCH,choose"]
         serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
         daemon(binary, config, ctl, mixed, {"shadowsocks.txt": feed.encode()}),
     ):
-        names = ["Plain", "SIP002", "Standard Base64", "Legacy"]
+        names = ["Plain", "SIP002", "Standard Base64", "Legacy", "Binary Base64", "Binary Plain"]
         cases["all share link forms"] = provider_state(ctl, "nodes", names)
         assert cases["all share link forms"][2]["proxies"][1]["uot"]
         for name in names:

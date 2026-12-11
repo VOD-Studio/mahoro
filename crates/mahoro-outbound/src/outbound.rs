@@ -1517,25 +1517,34 @@ impl ShadowsocksAdapter {
         password: &str,
         udp: bool,
     ) -> Result<Self, String> {
+        Self::new_with_password(name, server, port, cipher_name, password.as_bytes(), udp)
+    }
+
+    fn new_with_password(
+        name: String,
+        server: String,
+        port: u16,
+        cipher_name: &str,
+        password: &[u8],
+        udp: bool,
+    ) -> Result<Self, String> {
         let cipher = match SsCipherKind::parse(cipher_name) {
             Ok(kind) => {
                 let (identities, password) = if kind.supports_ss2022_identities() {
-                    password
-                        .rsplit_once(':')
-                        .map_or((None, password), |(identities, key)| {
-                            (Some(identities), key)
-                        })
+                    let mut keys = password.rsplitn(2, |byte| *byte == b':');
+                    let key = keys.next().unwrap_or_default();
+                    (keys.next(), key)
                 } else {
                     (None, password)
                 };
                 let key = kind
-                    .derive_master_key(password)
+                    .derive_master_key_bytes(password)
                     .map_err(|error| error.to_string())?;
                 let identities = identities
                     .into_iter()
-                    .flat_map(|keys| keys.split(':'))
+                    .flat_map(|keys| keys.split(|byte| *byte == b':'))
                     .map(|key| {
-                        kind.derive_master_key(key)
+                        kind.derive_master_key_bytes(key)
                             .map_err(|error| error.to_string())
                     })
                     .collect::<Result<_, _>>()?;
@@ -4001,9 +4010,16 @@ fn parse_base_proxy(
         "ss" => {
             let cipher = get_str(map, "cipher")
                 .ok_or_else(|| format!("ss proxy `{name}` missing `cipher`"))?;
-            let password = get_str(map, "password")
-                .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?;
-            let mut adapter = ShadowsocksAdapter::new(name, server, port, &cipher, &password, udp)?;
+            let password = match map.get("password") {
+                Some(DynValue::ByteString(bytes)) => Cow::Borrowed(bytes.as_slice()),
+                _ => Cow::Owned(
+                    get_str(map, "password")
+                        .ok_or_else(|| format!("ss proxy `{name}` missing `password`"))?
+                        .into_bytes(),
+                ),
+            };
+            let mut adapter =
+                ShadowsocksAdapter::new_with_password(name, server, port, &cipher, &password, udp)?;
             let plugin = get_str(map, "plugin");
             adapter.plugin = match plugin.as_deref() {
                 Some("v2ray-plugin") => Some(ShadowsocksPlugin::V2ray(Box::new(
