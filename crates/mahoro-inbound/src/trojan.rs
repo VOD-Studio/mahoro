@@ -10,7 +10,6 @@ use std::sync::Arc;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
-use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
 use mahoro_transport::sing_mux::{self, MuxOptions, MuxStream, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
@@ -55,15 +54,7 @@ where
 {
     match web_upgrade::accept(stream, &options).await? {
         Some(ProxyHttp::Grpc(stream)) => {
-            handle_trojan_grpc(
-                stream,
-                connection,
-                route,
-                auth,
-                tunnel,
-                options.grpc_service,
-            )
-            .await
+            handle_trojan_grpc(stream, connection, route, auth, tunnel, options).await
         }
         Some(ProxyHttp::Upgrade(mut stream)) => {
             let result = handle_trojan_route(&mut stream, connection, route, &auth, tunnel).await;
@@ -80,7 +71,7 @@ async fn handle_trojan_grpc<IO>(
     route: ProxyRoute<'_>,
     auth: Arc<TrojanUsers>,
     tunnel: Arc<Tunnel>,
-    service: &str,
+    options: TrojanHttpOptions<'_>,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
@@ -89,7 +80,7 @@ where
     let rule: Arc<str> = Arc::from(route.rule);
     let proxy: Arc<str> = Arc::from(route.proxy);
     connection.brutal = Carrier::grpc();
-    serve_grpc(stream, service, move |stream| {
+    web_upgrade::serve_grpc(stream, options, move |stream| {
         let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
         let (auth, tunnel) = (auth.clone(), tunnel.clone());
         let connection = connection.clone();

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -15,14 +16,14 @@ use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     ALLOW, CONNECTION, CONTENT_TYPE, HOST, HeaderValue, LOCATION, SEC_WEBSOCKET_ACCEPT,
-    SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
+    SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, UPGRADE, X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mahoro_transport::grpc::H2_PREFACE;
+use mahoro_transport::grpc::{self, GrpcStream, H2_PREFACE};
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::ws::{WsStream, compute_mihomo_ws_accept};
 use percent_encoding::percent_decode_str;
@@ -39,6 +40,36 @@ pub struct ProxyHttpOptions<'a> {
 pub(crate) enum ProxyHttp<IO> {
     Grpc(PrefixedStream<IO>),
     Upgrade(ProxyUpgrade),
+}
+
+pub(crate) async fn serve_grpc<IO, Handle, Task>(
+    io: IO,
+    options: ProxyHttpOptions<'_>,
+    handle: Handle,
+) -> io::Result<()>
+where
+    IO: MuxStream,
+    Handle: Fn(GrpcStream) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
+    let route = (!options.websocket_path.is_empty())
+        .then(|| Pattern::parse(options.websocket_path))
+        .transpose()?;
+    grpc::serve_grpc_with_fallback(io, options.grpc_service, handle, |request| {
+        route.as_ref().map(|route| {
+            route_response(request, route).unwrap_or_else(|| {
+                // Go's WebSocket handler writes an error body after HTTP/2 rejects hijacking.
+                let mut response =
+                    Response::new(Bytes::from_static(b"invalid connection, maybe HTTP/2\n"));
+                response.headers_mut().insert(
+                    SEC_WEBSOCKET_ACCEPT,
+                    websocket_accept(websocket_key(request.headers())),
+                );
+                response
+            })
+        })
+    })
+    .await
 }
 
 type UpgradedStream = PrefixedStream<Box<dyn MuxStream>>;
@@ -179,6 +210,47 @@ fn handle(
     route: &Pattern,
     upgrade: &Mutex<Option<PendingUpgrade>>,
 ) -> Response<Full<Bytes>> {
+    if let Some(response) = route_response(&request, route) {
+        return response.map(Full::new);
+    }
+    let headers = request.headers();
+    let key = websocket_key(headers);
+    let raw = headers
+        .get(UPGRADE)
+        .is_some_and(|value| value == "websocket")
+        && key.is_empty();
+    let accept = (!raw).then(|| websocket_accept(key));
+    let early_data = headers
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|header| header.to_str().ok())
+        .map(|header| {
+            let value = header.replace('+', "-").replace('/', "_").replace('=', "");
+            EARLY_DATA.decode(value).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    *upgrade.lock().unwrap() = Some((accept.is_some(), early_data));
+    let mut response = Response::new(Full::default());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    if let Some(accept) = accept {
+        headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
+    }
+    response
+}
+
+fn websocket_key(headers: &HeaderMap) -> &[u8] {
+    headers
+        .get(SEC_WEBSOCKET_KEY)
+        .map_or(&[][..], HeaderValue::as_bytes)
+}
+
+fn websocket_accept(key: &[u8]) -> HeaderValue {
+    HeaderValue::from_str(&compute_mihomo_ws_accept(key)).unwrap()
+}
+
+fn route_response<T>(request: &Request<T>, route: &Pattern) -> Option<Response<Bytes>> {
     let original = request.uri().path();
     let mut path = clean_path(original);
     let host = request
@@ -200,55 +272,22 @@ fn handle(
             path.push('?');
             path.push_str(query);
         }
-        let mut response = response(StatusCode::TEMPORARY_REDIRECT, "");
-        if let Ok(location) = HeaderValue::from_str(&path) {
-            response.headers_mut().insert(LOCATION, location);
-        }
-        return response;
+        return Some(redirect(path, request.method()));
     }
     if !matches_host || !route.matches(&path) {
-        return response(StatusCode::NOT_FOUND, "404 page not found\n");
+        return Some(text_response(StatusCode::NOT_FOUND, "404 page not found\n"));
     }
     if !matches_method {
-        let mut response = response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
+        let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
         let allow = match route.method.as_ref() {
             Some(&Method::GET) => HeaderValue::from_static("GET, HEAD"),
             Some(method) => HeaderValue::from_str(method.as_str()).unwrap(),
             None => unreachable!("unrestricted route always matches"),
         };
         response.headers_mut().insert(ALLOW, allow);
-        return response;
+        return Some(response);
     }
-    let headers = request.headers();
-    let key = headers
-        .get(SEC_WEBSOCKET_KEY)
-        .map_or(&[][..], HeaderValue::as_bytes);
-    let raw = headers
-        .get(UPGRADE)
-        .is_some_and(|value| value == "websocket")
-        && key.is_empty();
-    let accept = (!raw).then(|| compute_mihomo_ws_accept(key));
-    let early_data = headers
-        .get(SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|header| header.to_str().ok())
-        .map(|header| {
-            let value = header.replace('+', "-").replace('/', "_").replace('=', "");
-            EARLY_DATA.decode(value).unwrap_or_default()
-        })
-        .unwrap_or_default();
-    *upgrade.lock().unwrap() = Some((accept.is_some(), early_data));
-    let mut response = Response::new(Full::default());
-    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let headers = response.headers_mut();
-    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
-    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
-    if let Some(accept) = accept {
-        headers.insert(
-            SEC_WEBSOCKET_ACCEPT,
-            HeaderValue::from_str(&accept).unwrap(),
-        );
-    }
-    response
+    None
 }
 
 const EARLY_DATA: GeneralPurpose = GeneralPurpose::new(
@@ -256,13 +295,41 @@ const EARLY_DATA: GeneralPurpose = GeneralPurpose::new(
     NO_PAD.with_decode_allow_trailing_bits(true),
 );
 
-fn response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+fn text_response(status: StatusCode, body: &'static str) -> Response<Bytes> {
+    let mut response = Response::new(Bytes::from_static(body.as_bytes()));
     *response.status_mut() = status;
     response.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn redirect(path: String, method: &Method) -> Response<Bytes> {
+    let mut response = Response::new(Bytes::new());
+    *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+    if let Ok(location) = HeaderValue::from_str(&path) {
+        response.headers_mut().insert(LOCATION, location);
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+    }
+    if *method == Method::GET {
+        let href = path
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&#34;")
+            .replace('\'', "&#39;");
+        *response.body_mut() =
+            Bytes::from(format!("<a href=\"{href}\">Temporary Redirect</a>.\n\n"));
+    }
     response
 }
 

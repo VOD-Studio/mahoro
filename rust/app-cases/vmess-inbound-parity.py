@@ -61,7 +61,7 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
         listeners[0]["grpc-service-name"] = SERVICE
         listeners[1]["grpc-service-name"] = CUSTOM_PATH
     if web_transport:
-        listeners[0]["ws-path"] = WS_CLEAR
+        listeners[0]["ws-path"] = "GET " + WS_CLEAR
         listeners[1]["ws-path"] = WS_SECURE
         listeners.append(listener | {"name": "WebOnly", "port": web_only,
                                      "ws-path": "GET localhost/standalone/{name}/{$}"})
@@ -163,6 +163,7 @@ def exercise(client_binary, server_binary, tcp, primary, alternate, cert, key, *
                 check_http_grpc(grpc_probe, plain, secure, ech_config, websocket=bool(web_transport))
             if web_transport:
                 check_http_upgrade(websocket, plain, secure, web_only, cert)
+                websocket["check_http2_routes"](grpc_probe[1], plain)
             for name, port, _, extra in cases:
                 assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
                 if name == "WrongUUID":

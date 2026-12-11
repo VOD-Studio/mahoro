@@ -161,10 +161,16 @@ func request(target, service, method, content string, config *vmess.TLSConfig) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	err = json.NewEncoder(os.Stdout).Encode(map[string]any{
+	result := map[string]any{
 		"status": response.StatusCode, "http": response.Proto,
 		"content": response.Header.Get("Content-Type"), "body": string(body),
-	})
+	}
+	for key, name := range map[string]string{"allow": "Allow", "location": "Location", "accept": "Sec-WebSocket-Accept"} {
+		if value := response.Header.Get(name); value != "" {
+			result[key] = value
+		}
+	}
+	err = json.NewEncoder(os.Stdout).Encode(result)
 	if err != nil {
 		log.Fatal(err)
 	}

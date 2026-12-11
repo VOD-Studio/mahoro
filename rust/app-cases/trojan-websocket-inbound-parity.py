@@ -114,6 +114,26 @@ def payload(stream, expected):
     assert received == expected, (len(received), len(expected))
 
 
+def check_http2_routes(executable, port):
+    text = {"content": "text/plain; charset=utf-8"}
+    matched = {"status": 200, "content": "", "accept": "X7sdFi1aZDLMcFz+yURsFmFjwvU="}
+    cases = [
+        ("GET", "/bridge/", matched | {"body": "invalid connection, maybe HTTP/2\n"}),
+        ("HEAD", "/bridge/", matched | {"body": ""}),
+        ("POST", "/bridge/", text | {"status": 405, "body": "Method Not Allowed\n", "allow": "GET, HEAD"}),
+        ("GET", "/bridge", {"status": 307, "content": "text/html; charset=utf-8", "location": "/bridge/",
+                            "body": '<a href="/bridge/">Temporary Redirect</a>.\n\n'}),
+        ("GET", "/bridge//child?a=1&b=2", {"status": 307, "content": "text/html; charset=utf-8",
+                                          "location": "/bridge/child?a=1&b=2",
+                                          "body": '<a href="/bridge/child?a=1&amp;b=2">Temporary Redirect</a>.\n\n'}),
+        ("GET", "/other", text | {"status": 404, "body": "404 page not found\n"}),
+    ]
+    for method, path, expected in cases:
+        args = grpc["arguments"](executable, port, path, False, "")
+        actual = json.loads(subprocess.check_output(args + ["-method", method, "-content", "text/plain"], timeout=5))
+        assert actual == expected | {"http": "HTTP/2.0"}, (method, path, actual)
+
+
 def verify(binary, executable, tcp, udp, cert, key, ech_keys, protocol="trojan"):
     ctl, mixed, clear, secure, lone = free_ports(5)
     common = {"type": protocol, "listen": LOOPBACK}
@@ -143,7 +163,7 @@ def verify(binary, executable, tcp, udp, cert, key, ech_keys, protocol="trojan")
             trojan["expect_route"](ctl, stream, network, name, "ws", "DIRECT", "InUser")
 
     listeners = [
-        common | {"name": "Clear", "port": clear, "allow-insecure": True, "ws-path": "/bridge/",
+        common | {"name": "Clear", "port": clear, "allow-insecure": True, "ws-path": "GET /bridge/",
                   "grpc-service-name": "Coexist"},
         common | {"name": "Secure", "port": secure, "ws-path": "/secure",
                   "certificate": "server.pem", "private-key": "server.key", "grpc-service-name": "Coexist"},
@@ -168,6 +188,7 @@ listeners: {json.dumps(listeners)}
     with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-ws-inbound-") as directory:
         fallback = Path(directory, "fallback.log")
         with daemon(binary, config, ctl, mixed, fixtures, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            check_http2_routes(executable, clear)
             with trojan["connect"](clear) as stream:
                 split = len(tcp_header) // 2
                 prefix, rest = tcp_header[:split], tcp_header[split:]

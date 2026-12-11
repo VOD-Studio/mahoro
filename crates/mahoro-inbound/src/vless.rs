@@ -9,7 +9,6 @@ use std::task::{Context, Poll};
 use mahoro_common::metadata::InboundType;
 use mahoro_core::config::NamedVlessUser;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_transport::grpc::serve_grpc;
 use mahoro_transport::response_prefix::ResponsePrefix;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
@@ -113,7 +112,7 @@ impl VlessService {
     ) -> io::Result<()> {
         match web_upgrade::accept(stream, &options).await? {
             Some(ProxyHttp::Grpc(stream)) => {
-                self.handle_grpc(stream, connection, route, tunnel, options.grpc_service)
+                self.handle_grpc_with_http(stream, connection, route, tunnel, options)
                     .await
             }
             Some(ProxyHttp::Upgrade(mut stream)) => {
@@ -130,16 +129,32 @@ impl VlessService {
     pub async fn handle_grpc(
         self: &Arc<Self>,
         stream: impl MuxStream,
-        mut connection: ProxyConnection,
+        connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
         service: &str,
+    ) -> io::Result<()> {
+        let options = ProxyHttpOptions {
+            websocket_path: "",
+            grpc_service: service,
+        };
+        self.handle_grpc_with_http(stream, connection, route, tunnel, options)
+            .await
+    }
+
+    async fn handle_grpc_with_http(
+        self: &Arc<Self>,
+        stream: impl MuxStream,
+        mut connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         let name: Arc<str> = Arc::from(route.name);
         let rule: Arc<str> = Arc::from(route.rule);
         let proxy: Arc<str> = Arc::from(route.proxy);
         connection.brutal = Carrier::grpc();
-        serve_grpc(stream, service, move |stream| {
+        web_upgrade::serve_grpc(stream, options, move |stream| {
             let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
             let (listener, tunnel, connection) = (self.clone(), tunnel.clone(), connection.clone());
             async move {

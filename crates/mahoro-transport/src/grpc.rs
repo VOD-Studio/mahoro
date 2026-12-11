@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use h2::client::ResponseFuture;
-use h2::{SendStream, server};
+use h2::{RecvStream, SendStream, server};
 use http::header::{CONTENT_TYPE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response as HttpResponse, StatusCode, Uri, Version,
@@ -217,10 +217,21 @@ async fn read_h2_preface(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
 }
 
 /// Serves independent Gun streams on one accepted HTTP/2 connection.
-pub async fn serve_grpc<IO, Handle, Task>(
+pub async fn serve_grpc<IO, Handle, Task>(io: IO, service: &str, handle: Handle) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(GrpcStream) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
+    serve_grpc_with_fallback(io, service, handle, |_| None).await
+}
+
+/// Serves Gun streams and sends a fallback response to other HTTP/2 requests.
+pub async fn serve_grpc_with_fallback<IO, Handle, Task>(
     mut io: IO,
     service: &str,
     handle: Handle,
+    fallback: impl Fn(&Request<RecvStream>) -> Option<HttpResponse<Bytes>>,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -265,17 +276,13 @@ where
                 .get(CONTENT_TYPE)
                 .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
         {
-            let mut response = HttpResponse::new(());
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            response.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-            response
-                .headers_mut()
-                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-            if let Ok(mut body) = reply.send_response(response, false) {
-                let _ = body.send_data(Bytes::from_static(b"404 page not found\n"), true);
+            let (parts, bytes) = fallback(&request).unwrap_or_else(not_found).into_parts();
+            let end_stream = bytes.is_empty() || request.method() == Method::HEAD;
+            if let Ok(mut body) =
+                reply.send_response(HttpResponse::from_parts(parts, ()), end_stream)
+                && !end_stream
+            {
+                let _ = body.send_data(bytes, true);
             }
             continue;
         }
@@ -294,6 +301,19 @@ where
     // Let the proxy handlers observe the connection ending and unregister their statistics.
     streams.detach_all();
     result
+}
+
+fn not_found() -> HttpResponse<Bytes> {
+    let mut response = HttpResponse::new(Bytes::from_static(b"404 page not found\n"));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 enum Response {
