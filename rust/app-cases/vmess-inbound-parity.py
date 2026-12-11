@@ -280,6 +280,33 @@ def check_http_upgrade(websocket, plain, secure, web_only, cert):
         upgrade(wire, WS_STANDALONE, framed=False, host="other.test", status=404)
 
 
+def check_client_certificates(binary, websocket, cert, key, ca, authorized, foreign):
+    control, mixed, port = free_ports(3)
+    listener = {"type": "vmess", "name": "MutualTLS", "listen": LOOPBACK, "port": port,
+                "ws-path": WS_SECURE, "certificate": "server.pem", "private-key": "server.key",
+                "client-auth-cert": "client-ca.pem", "users": [{"username": "main", "uuid": UUID}]}
+    files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes(), "client-ca.pem": ca.read_bytes()}
+    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-mtls-") as directory:
+        fallback = Path(directory, "fallback.log")
+        with daemon(binary, config(mixed, listeners=[listener]), control, mixed, files,
+                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+                for identity, expected in ((None, False), (foreign, False), (authorized, True)):
+                    context = ssl.create_default_context(cafile=str(cert))
+                    context.minimum_version = context.maximum_version = version
+                    if identity:
+                        context.load_cert_chain(*identity)
+                    try:
+                        with websocket["trojan"]["connect"](port, context) as wire:
+                            websocket["upgrade"](wire, WS_SECURE, framed=True)
+                        authorized_connection = True
+                    except (ssl.SSLError, ConnectionError, EOFError):
+                        authorized_connection = False
+                    assert authorized_connection == expected, (binary, version, identity, authorized_connection)
+        assert not fallback.exists() or not fallback.read_bytes(), binary
+    print(f"{binary}: VMess client certificate inference on TLS 1.2 and TLS 1.3 passed 6/6", flush=True)
+
+
 def check_http_grpc(grpc_probe, plain, secure, ech_config, *, websocket):
     expect_not_found, executable = grpc_probe
     for port, service, tls, encrypted in (
@@ -333,6 +360,12 @@ def main():
         websocket = None
         if args.web_transport:
             websocket = runpy.run_path(str(CASES / "trojan-websocket-inbound-parity.py"))
+            mtls = runpy.run_path(str(CASES / "controller-mtls-parity.py"))
+            client_home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vmess-client-")))
+            client_certificates = mtls["credentials"](client_home)
+            for binary in (original, args.build, args.front_door):
+                if binary:
+                    check_client_certificates(str(Path(binary).resolve()), websocket, *identity, *client_certificates)
         if args.grpc or args.web_transport or args.ech:
             http = runpy.run_path(str(CASES / "trojan-grpc-inbound-parity.py"))
         if args.grpc or args.web_transport:
