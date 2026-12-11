@@ -9,7 +9,7 @@ use mahoro_common::constant::LogLevel;
 use mahoro_core::config::RawTun;
 use mahoro_inbound::tun::{INBOUND_NAME, TunListener, TunOptions};
 use mahoro_inbound::tunnel::{ForwardTarget, serve_tcp};
-use mahoro_net::interfaces::auto_route::next_address_on_link;
+use mahoro_net::interfaces::auto_route::{TunRedirectMarks, next_address_on_link};
 use mahoro_net::listener::{TcpListenOptions, bind_tcp_listener};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -40,6 +40,7 @@ impl Redirect {
         listener: &TunListener,
         options: &TunOptions,
         filters: &RouteFilters,
+        marks: Option<TunRedirectMarks>,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
         let iptables = use_iptables();
@@ -83,9 +84,10 @@ impl Redirect {
                 .map_err(|error| format!("auto redirect: {error}"))?;
             Rules::Iptables(rules)
         } else {
-            let table = nft::Table::install(tun, listener.name(), options, port)
-                .await
-                .map_err(|error| format!("auto redirect: {error}"))?;
+            let table =
+                nft::Table::install(tun, listener.name(), options, port, marks, live.clone())
+                    .await
+                    .map_err(|error| format!("auto redirect: {error}"))?;
             Rules::Nftables(table)
         };
         let mut route = options.route.clone();

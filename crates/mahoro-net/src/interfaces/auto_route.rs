@@ -104,7 +104,7 @@ pub enum TunRouteMode {
 /// Linux policy routing marks and the fallback lookup used with rule-provider redirection.
 #[derive(Clone, Copy)]
 pub struct TunRedirectMarks {
-    input: NonZeroU32,
+    pub input: NonZeroU32,
     pub output: NonZeroU32,
     fallback: u32,
 }

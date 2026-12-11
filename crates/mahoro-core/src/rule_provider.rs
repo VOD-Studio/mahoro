@@ -9,12 +9,14 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_outbound::provider::{ProviderType, VehicleType};
+use mahoro_rules::cidr::IpCidrSet;
 use mahoro_rules::geodata::router::DomainMatcher;
-use mahoro_rules::mrs::{RuleBehavior, RuleFormat};
+use mahoro_rules::mrs::{MrsRuleset, RuleBehavior, RuleFormat};
 use mahoro_rules::provider::ProviderRules;
 use mahoro_rules::rule::RuleMatchHelper;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::geo_rules::GeoRuleLists;
 use crate::geo_runtime::GeoRuntime;
@@ -36,6 +38,7 @@ pub struct RuleProvider {
     payload: Vec<String>,
     geo: Arc<GeoRuntime>,
     state: RwLock<ProviderState>,
+    updates: watch::Sender<()>,
 }
 
 enum Source {
@@ -75,6 +78,7 @@ impl RuleProvider {
         cfg: &IndexMap<String, DynValue>,
         home: &Path,
         geo: Arc<GeoRuntime>,
+        updates: watch::Sender<()>,
     ) -> Result<Self, String> {
         let decoder = StructureDecoder::new_weak(cfg);
         let get = |key| {
@@ -123,6 +127,7 @@ impl RuleProvider {
             bundle,
             payload,
             geo,
+            updates,
             update_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ProviderState {
                 rules: Arc::new(rules),
@@ -314,6 +319,7 @@ impl RuleProvider {
                 hash: Some(new_hash),
                 updated_at: Local::now().fixed_offset(),
             };
+            self.updates.send_replace(());
             Ok(true)
         } else {
             self.mark_updated();
@@ -387,6 +393,7 @@ impl RuleProvider {
                 hash: Some(hash),
                 updated_at,
             };
+            self.updates.send_replace(());
             Ok(true)
         } else {
             self.state
@@ -399,6 +406,20 @@ impl RuleProvider {
 
     pub(crate) fn behavior(&self) -> RuleBehavior {
         self.behavior
+    }
+
+    /// Returns a snapshot of the addresses supplied by an IP CIDR provider.
+    #[must_use]
+    pub fn ip_cidr_set(&self) -> Option<IpCidrSet> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.rules.as_ref() {
+            ProviderRules::Compiled(MrsRuleset::IpCidr { set, .. }) => Some(set.clone()),
+            ProviderRules::Empty if self.behavior == RuleBehavior::IpCidr => Some(IpCidrSet::new()),
+            _ => None,
+        }
     }
 
     pub fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> bool {

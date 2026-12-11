@@ -982,6 +982,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - nftables 自动重定向按地址族排除 `loopback-address`，让匹配的 TCP 继续由 TUN 反射。三套实现的四组新增对照覆盖单族筛选、双栈反射、含 zone 的 IPv6 集合元素、普通 UDP、仅修改 loopback 的 PATCH，以及下次重建时清除旧集合。[loopback 与自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
 - 自动重定向在创建设备前校验自动路由开关和规则 Provider 依赖。三套实现对缺失的包含与排除 Provider 给出同样的诊断，保持原有路由和防火墙状态，并在修正配置后恢复 TCP 转发。Rust 单元测试覆盖自动路由前置条件。[依赖诊断对照](app-cases/tun-auto-redirect-nft-parity.py)
 - iptables 后端配置规则 Provider 后启用标记路由，集合内容由 nftables 后端消费。三套实现各通过十一组实机对照，其中五组新增用例核对双栈默认与自定义标记、兜底优先级、全局标记冲突后的恢复和停用清理。测试通过防火墙计数器确认了实际出站 TCP 套接字标记。[iptables 标记路由对照](app-cases/tun-auto-redirect-iptables-parity.py)
+- nftables 后端将规则 Provider 的 IP CIDR 写入双栈地址集合，刷新时以事务更新已有集合，保留 TUN 接口和策略路由。三套实现各通过七组隔离网络对照，验证双栈 TCP/UDP、包含与排除规则更新、单地址族为空时的默认行为、配置重载后的继续更新、DNS DNAT 规则和停用清理。Provider 模式与 loopback、UID 筛选组合仍待移植。[nftables Provider 对照](app-cases/tun-provider-redirect-parity.py)
 - TUN 的 nftables 自动重定向、动态 Provider 地址集合和 MAC 过滤，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

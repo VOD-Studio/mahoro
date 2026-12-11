@@ -1,21 +1,31 @@
 //! Linux TUN redirection through an owned nftables table.
 
+mod providers;
+
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use ipnet::IpNet;
 use mahoro_common::constant::LogLevel;
 use mahoro_core::config::RawTun;
 use mahoro_inbound::tun::TunOptions;
-use mahoro_net::interfaces::auto_route::next_address_on_link;
+use mahoro_net::interfaces::auto_route::{TunRedirectMarks, next_address_on_link};
 use mahoro_net::interfaces::{flush_interface_cache, interfaces};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
+use self::providers::{ProviderPlan, ProviderUpdates};
 use super::{mac_address_digits, route_prefixes};
+use crate::executor::Live;
 
 const TABLE: &str = "mihomo";
+const PRE: &str = "prerouting";
+const OUTPUT: &str = "output";
+const OUTPUT_DATAGRAM: &str = "output_udp_icmp";
+const PRE_DATAGRAM: &str = "prerouting_udp_icmp";
 const LOCAL_SETS: [&str; 2] = ["inet4_local_address_set", "inet6_local_address_set"];
 const REDIRECT_SETS: [&str; 2] = [
     "inet4_local_redirect_address_set",
@@ -36,7 +46,18 @@ pub(super) fn supports(tun: &RawTun) -> bool {
         })
 }
 
-pub(super) struct Table;
+pub(super) fn supports_marked(tun: &RawTun) -> bool {
+    tun.loopback_address.is_empty()
+        && tun.include_uid.is_empty()
+        && tun.include_uid_range.is_empty()
+        && tun.exclude_uid.is_empty()
+        && tun.exclude_uid_range.is_empty()
+}
+
+pub(super) struct Table {
+    active: Arc<Mutex<bool>>,
+    updates: Option<ProviderUpdates>,
+}
 
 impl Table {
     pub(super) async fn install(
@@ -44,25 +65,62 @@ impl Table {
         device: &str,
         options: &TunOptions,
         port: u16,
+        marks: Option<TunRedirectMarks>,
+        live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
         let families = [
             !options.inet4_address.is_empty(),
             !options.inet6_address.is_empty(),
         ];
         let initial = local_prefixes()?;
-        let commands = commands(tun, options, families, &initial, device, port)?;
-        tokio::task::spawn_blocking(move || apply(&commands).map(|()| Self))
-            .await
-            .map_err(|error| error.to_string())?
+        let mut commands = vec![json!({"create":{"table":{"family":"inet","name":TABLE}}})];
+        let providers = marks.map(|marks| {
+            let current = live.borrow();
+            let tunnel = &current.running.tunnel;
+            let updates = tunnel.rule_provider_updates();
+            let plan = ProviderPlan::new(tun, families, marks, tunnel);
+            let snapshot = plan.snapshot(tunnel);
+            plan.install(&mut commands, &snapshot);
+            (plan, updates, snapshot)
+        });
+        add_rules(
+            &mut commands,
+            tun,
+            options,
+            &initial,
+            device,
+            port,
+            providers.as_ref().map(|(plan, _, _)| plan),
+        )?;
+        let mut table = tokio::task::spawn_blocking(move || {
+            apply(&commands).map(|()| Self {
+                active: Arc::new(Mutex::new(true)),
+                updates: None,
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if let Some((plan, updates, snapshot)) = providers {
+            table.updates = Some(plan.watch(live, updates, snapshot, table.active.clone()));
+        }
+        Ok(table)
     }
 
-    pub(super) async fn close(self) {
+    pub(super) async fn close(mut self) {
+        if let Some(updates) = self.updates.take() {
+            updates.close().await;
+        }
         let _ = tokio::task::spawn_blocking(move || drop(self)).await;
     }
 }
 
 impl Drop for Table {
     fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = false;
         let delete = json!({"delete":{"table":{"family":"inet","name":TABLE}}});
         if let Err(error) = apply(&[delete]) {
             warn("clean up TUN nftables table", &error);
@@ -70,15 +128,19 @@ impl Drop for Table {
     }
 }
 
-fn commands(
+fn add_rules(
+    commands: &mut Vec<Value>,
     tun: &RawTun,
     options: &TunOptions,
-    families: [bool; 2],
     local: &[Vec<IpNet>; 2],
     device: &str,
     port: u16,
-) -> Result<Vec<Value>, String> {
-    let mut commands = vec![json!({"create":{"table":{"family":"inet","name":TABLE}}})];
+    providers: Option<&ProviderPlan>,
+) -> Result<(), String> {
+    let families = [
+        !options.inet4_address.is_empty(),
+        !options.inet6_address.is_empty(),
+    ];
     for (i, &enabled) in families.iter().enumerate() {
         if enabled {
             commands.push(json!({"add":{"set":{
@@ -88,7 +150,7 @@ fn commands(
             }}}));
         }
     }
-    let destinations = redirect_destinations(&mut commands, tun, families);
+    let destinations = redirect_destinations(commands, tun, families);
     let redirect = |commands: &mut Vec<Value>, chain, prefix: &[Value]| {
         for destination in &destinations {
             let mut expressions = prefix.to_vec();
@@ -105,17 +167,112 @@ fn commands(
         && !tun.include_interface.iter().any(|name| name == "lo"))
         || tun.exclude_interface.iter().any(|name| name == "lo");
     if !skip_output {
-        commands.push(chain("output", -150));
-        redirect(
-            &mut commands,
-            "output",
-            &[compare(meta("oifname"), "==", json!(device))],
-        );
+        commands.push(chain(OUTPUT, OUTPUT, "nat", -150));
+        if let Some(providers) = providers {
+            let marks = providers.marks;
+            commands.push(return_matching(
+                OUTPUT,
+                compare(meta("mark"), "==", json!(marks.output)),
+            ));
+            destination_exclusions(commands, OUTPUT, tun, options, families, Some(providers))?;
+            reject_missing(commands, OUTPUT, tun.strict_route, families);
+            redirect(commands, OUTPUT, &[]);
+            commands.push(chain(OUTPUT_DATAGRAM, OUTPUT, "route", -150));
+            commands.push(datagrams_only(OUTPUT_DATAGRAM));
+            for mark in [meta("mark"), ct_mark()] {
+                commands.push(return_matching(
+                    OUTPUT_DATAGRAM,
+                    compare(mark, "==", json!(marks.output)),
+                ));
+            }
+            destination_exclusions(
+                commands,
+                OUTPUT_DATAGRAM,
+                tun,
+                options,
+                families,
+                Some(providers),
+            )?;
+            reject_missing(commands, OUTPUT_DATAGRAM, tun.strict_route, families);
+            commands.push(rule(
+                OUTPUT_DATAGRAM,
+                mark_new_flows(marks.input.get(), true),
+            ));
+        } else {
+            redirect(
+                commands,
+                OUTPUT,
+                &[compare(meta("oifname"), "==", json!(device))],
+            );
+        }
     }
-    const PRE: &str = "prerouting";
-    commands.push(chain(PRE, -99));
+    commands.push(chain(PRE, PRE, "nat", -99));
+    ingress_exclusions(commands, PRE, tun, device);
+    destination_exclusions(commands, PRE, tun, options, families, providers)?;
+    reject_missing(commands, PRE, tun.strict_route, families);
+    redirect(commands, PRE, &[]);
+    if let Some(providers) = providers {
+        let marks = providers.marks;
+        commands.push(rule(PRE, mark_new_flows(marks.input.get(), true)));
+        commands.push(chain(PRE_DATAGRAM, PRE, "filter", -98));
+        commands.push(datagrams_only(PRE_DATAGRAM));
+        commands.push(return_matching(
+            PRE_DATAGRAM,
+            compare(meta("iifname"), "==", json!(device)),
+        ));
+        commands.push(rule(
+            PRE_DATAGRAM,
+            vec![
+                compare(meta("iifname"), "!=", json!(device)),
+                compare(ct_mark(), "==", json!(marks.input)),
+                mangle(meta("mark"), ct_mark()),
+                counter(),
+            ],
+        ));
+        let mut unmarked = vec![compare(ct_mark(), "!=", json!(marks.input))];
+        unmarked.extend(mark_new_flows(marks.output.get(), false));
+        commands.push(rule(PRE_DATAGRAM, unmarked));
+    }
+    Ok(())
+}
+
+fn ct_mark() -> Value {
+    json!({"ct":{"key":"mark"}})
+}
+
+fn mangle(key: Value, value: Value) -> Value {
+    json!({"mangle":{"key":key,"value":value}})
+}
+
+fn datagrams_only(chain: &str) -> Value {
+    rule(
+        chain,
+        vec![
+            compare(
+                meta("l4proto"),
+                "!=",
+                json!({"set":["icmp","udp","ipv6-icmp"]}),
+            ),
+            json!({"return":null}),
+        ],
+    )
+}
+
+fn mark_new_flows(mark: u32, return_after: bool) -> Vec<Value> {
+    let mut expressions = vec![
+        mangle(meta("mark"), json!(mark)),
+        mangle(ct_mark(), meta("mark")),
+        counter(),
+    ];
+    if return_after {
+        expressions.push(json!({"return":null}));
+    }
+    expressions
+}
+
+fn ingress_exclusions(commands: &mut Vec<Value>, chain: &str, tun: &RawTun, device: &str) {
     commands.push(return_matching(
-        PRE,
+        chain,
         compare(meta("iifname"), "==", json!(device)),
     ));
     for (names, operation) in [
@@ -124,19 +281,19 @@ fn commands(
     ] {
         if let [one] = names.as_slice() {
             commands.push(return_matching(
-                PRE,
+                chain,
                 compare(meta("iifname"), operation, json!(one)),
             ));
         } else if !names.is_empty() {
             commands.push(return_matching(
-                PRE,
+                chain,
                 compare(meta("iifname"), operation, json!({"set":names})),
             ));
         }
     }
     if !tun.include_mac_address.is_empty() {
         commands.push(return_matching(
-            PRE,
+            chain,
             compare(meta("iiftype"), "!=", json!("ether")),
         ));
     }
@@ -157,8 +314,18 @@ fn commands(
         };
         // Ethernet source address starts after the 48-bit destination.
         let source = json!({"payload":{"base":"ll","offset":48,"len":48}});
-        commands.push(return_matching(PRE, compare(source, operation, right)));
+        commands.push(return_matching(chain, compare(source, operation, right)));
     }
+}
+
+fn destination_exclusions(
+    commands: &mut Vec<Value>,
+    chain: &str,
+    tun: &RawTun,
+    options: &TunOptions,
+    families: [bool; 2],
+    providers: Option<&ProviderPlan>,
+) -> Result<(), String> {
     for (lists, operation) in [
         (
             [
@@ -186,7 +353,7 @@ fn commands(
                 .collect();
             if !family.is_empty() {
                 commands.push(return_matching(
-                    PRE,
+                    chain,
                     compare(
                         payload(protocol, "daddr"),
                         operation,
@@ -196,7 +363,7 @@ fn commands(
             }
         }
     }
-    if matches!(tun.dns_mode.as_str(), "" | "hijack") {
+    if chain != OUTPUT_DATAGRAM && matches!(tun.dns_mode.as_str(), "" | "hijack") {
         for (i, (protocol, addresses)) in [
             ("ip", &options.inet4_address),
             ("ip6", &options.inet6_address),
@@ -205,27 +372,32 @@ fn commands(
         .enumerate()
         {
             if let Some(dns) = addresses.first().and_then(|ip| next_address_on_link(*ip)) {
-                commands.push(rule(
-                    PRE,
+                let mut expressions = if chain == OUTPUT {
                     vec![
-                        compare(
-                            payload(protocol, "saddr"),
-                            "==",
-                            json!(format!("@{}", LOCAL_SETS[i])),
-                        ),
-                        compare(meta("l4proto"), "==", json!({"set":["tcp","udp"]})),
-                        compare(payload("th", "dport"), "==", json!(53)),
-                        counter(),
-                        json!({"dnat":{"family":protocol,"addr":dns.to_string()}}),
-                    ],
-                ));
+                        compare(meta("nfproto"), "==", json!(["ipv4", "ipv6"][i])),
+                        compare(meta("oifname"), "!=", json!("lo")),
+                    ]
+                } else {
+                    vec![compare(
+                        payload(protocol, "saddr"),
+                        "==",
+                        json!(format!("@{}", LOCAL_SETS[i])),
+                    )]
+                };
+                expressions.extend([
+                    compare(meta("l4proto"), "==", json!({"set":["tcp","udp"]})),
+                    compare(payload("th", "dport"), "==", json!(53)),
+                    counter(),
+                    json!({"dnat":{"family":protocol,"addr":dns.to_string()}}),
+                ]);
+                commands.push(rule(chain, expressions));
             }
         }
     }
     for (i, protocol) in ["ip", "ip6"].into_iter().enumerate() {
         if families[i] {
             commands.push(return_matching(
-                PRE,
+                chain,
                 compare(
                     payload(protocol, "daddr"),
                     "==",
@@ -234,15 +406,31 @@ fn commands(
             ));
         }
     }
+    if let Some(providers) = providers {
+        for (protocol, operation, name) in providers.destinations() {
+            commands.push(return_matching(
+                chain,
+                compare(
+                    payload(protocol, "daddr"),
+                    operation,
+                    json!(format!("@{name}")),
+                ),
+            ));
+        }
+    }
     commands.push(rule(
-        PRE,
+        chain,
         vec![
             compare(json!({"tcp option":{"name":"mptcp"}}), "==", json!(true)),
             counter(),
             json!({"drop":null}),
         ],
     ));
-    if tun.strict_route {
+    Ok(())
+}
+
+fn reject_missing(commands: &mut Vec<Value>, chain: &str, strict: bool, families: [bool; 2]) {
+    if strict {
         let reject = match families {
             [true, false] => Some(("ipv6", "icmpv6", "no-route")),
             [false, true] => Some(("ipv4", "icmp", "net-unreachable")),
@@ -250,7 +438,7 @@ fn commands(
         };
         if let Some((family, protocol, code)) = reject {
             commands.push(rule(
-                PRE,
+                chain,
                 vec![
                     compare(meta("nfproto"), "==", json!(family)),
                     counter(),
@@ -259,8 +447,6 @@ fn commands(
             ));
         }
     }
-    redirect(&mut commands, PRE, &[]);
-    Ok(commands)
 }
 
 fn redirect_destinations(
@@ -311,9 +497,9 @@ fn redirect_destinations(
     destinations
 }
 
-fn chain(hook: &str, priority: i32) -> Value {
-    json!({"add":{"chain":{"family":"inet","table":TABLE,"name":hook,
-                         "type":"nat","hook":hook,"prio":priority,"policy":"accept"}}})
+fn chain(name: &str, hook: &str, kind: &str, priority: i32) -> Value {
+    json!({"add":{"chain":{"family":"inet","table":TABLE,"name":name,
+                         "type":kind,"hook":hook,"prio":priority,"policy":"accept"}}})
 }
 
 fn rule(chain: &str, expressions: Vec<Value>) -> Value {

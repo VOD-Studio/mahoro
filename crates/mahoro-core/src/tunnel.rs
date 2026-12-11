@@ -35,7 +35,7 @@ use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
 use mahoro_transport::tlsmirror::enrollment;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
 use crate::config::{NamedProxyConfig, RawConfig, ValidatedConfig};
@@ -138,6 +138,7 @@ pub struct Tunnel {
     sub_rules: SubRulesMap,
     geo: Option<Arc<GeoRuntime>>,
     rule_providers: RuleProviders,
+    rule_provider_updates: watch::Sender<()>,
     rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
     provider_tasks: Mutex<tokio::task::JoinSet<()>>,
@@ -186,6 +187,7 @@ impl Tunnel {
             rules: RwLock::new(Vec::new()),
             geo: None,
             rule_providers: RuleProviders::new(),
+            rule_provider_updates: watch::Sender::new(()),
             sub_rules: SubRulesMap::default(),
             rule_file_watcher: Mutex::new(None),
             proxy_file_watcher: Mutex::new(None),
@@ -337,8 +339,15 @@ impl Tunnel {
             Arc::default()
         };
         let mut rule_providers = RuleProviders::new();
+        let rule_provider_updates = watch::Sender::new(());
         for (name, definition) in &raw.rule_providers {
-            let provider = RuleProvider::from_config(name, definition, home, geo.clone())?;
+            let provider = RuleProvider::from_config(
+                name,
+                definition,
+                home,
+                geo.clone(),
+                rule_provider_updates.clone(),
+            )?;
             rule_providers.insert(name.clone(), Arc::new(provider));
         }
         let proxy_nameservers = crate::dns_config::parse_nameservers(
@@ -409,6 +418,7 @@ impl Tunnel {
             .get_or_init(|| raw.tls.custom_certificates.clone());
         tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
         tunnel.rule_providers = rule_providers;
+        tunnel.rule_provider_updates = rule_provider_updates;
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
         tunnel.enrollment_routes = named_proxy
             .iter()
@@ -658,6 +668,12 @@ impl Tunnel {
     #[must_use]
     pub fn rule_providers(&self) -> &RuleProviders {
         &self.rule_providers
+    }
+
+    /// Subscribes to successful replacements of the rule provider contents.
+    #[must_use]
+    pub fn rule_provider_updates(&self) -> watch::Receiver<()> {
+        self.rule_provider_updates.subscribe()
     }
 
     pub async fn refresh_rule_provider(
