@@ -208,7 +208,7 @@ impl UdpSessions {
         current_tunnel: impl Fn() -> Arc<Tunnel>,
     ) -> io::Result<()> {
         let local = socket.local_addr()?;
-        let mut buffer = PooledBuffer::new(u16::MAX as usize);
+        let mut buffer = PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE);
         let mut control = PooledBuffer::new(1024);
         loop {
             if let Some(packet) = transparent::recv_udp(&socket, &mut buffer, &mut control).await? {
@@ -531,7 +531,7 @@ impl WriteBack {
         // This connected socket can receive subsequent datagrams for the same endpoints.
         // Its reader stays with the NAT session, including after the listener is replaced.
         state.readers.spawn(async move {
-            let mut buf = PooledBuffer::new(u16::MAX as usize);
+            let mut buf = PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE);
             loop {
                 let size = match reader.recv(&mut buf).await {
                     Ok(size) => size,

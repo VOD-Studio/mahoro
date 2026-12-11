@@ -2,6 +2,7 @@
 """Compare Linux TPROXY over live TCP and UDP with an origin in another network namespace."""
 
 import argparse
+import hashlib
 from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
@@ -26,6 +27,21 @@ ORIGIN_ADDRS = ("198.18.0.2", "fd00:27e::2")
 FAMILIES = (socket.AF_INET, socket.AF_INET6)
 MARK = "0x87"
 TABLE = "187"
+WINDOW_PROBE = b"UDP receive window:"
+
+
+def packet_digest(packet):
+    return struct.pack("!I", len(packet)) + hashlib.sha256(packet).digest()
+
+
+class UdpEcho(tunnel["UdpEcho"]):
+    def handle(self):
+        data, sock = self.request
+        if data.startswith(WINDOW_PROBE):
+            source = struct.pack("!H", self.client_address[1])
+            sock.sendto(self.server.tag + source + packet_digest(data), self.client_address)
+        else:
+            super().handle()
 
 
 def python_entry(function, launcher):
@@ -48,9 +64,9 @@ def echo_origins():
         for version, family, host in zip((4, 6), FAMILIES, ORIGIN_ADDRS, strict=True):
             for protocol, parent, handler in (
                 ("tcp", socketserver.ThreadingTCPServer, tunnel["TcpEcho"]),
-                ("udp", socketserver.ThreadingUDPServer, tunnel["UdpEcho"]),
+                ("udp", socketserver.ThreadingUDPServer, UdpEcho),
             ):
-                server_type = type("EchoServer", (parent,), {"address_family": family})
+                server_type = type("EchoServer", (parent,), {"address_family": family, "max_packet_size": 65535})
                 server = server_type((host, 0), handler)
                 server.daemon_threads = True
                 server.tag = bytes([version])
@@ -143,7 +159,24 @@ def udp_echo(client, target, version, payload):
     return struct.unpack("!H", echoed[1:3])[0]
 
 
-def exercise(binary, ports, env):
+def check_udp_window(client, target, version, limit):
+    suffix = bytes(range(251)) * (65000 // 251 + 1)
+    source_port = None
+    for size in (limit + 1, limit - 1, limit, 65000):
+        packet = WINDOW_PROBE + suffix[:size - len(WINDOW_PROBE)]
+        client.send(packet)
+        echoed, remote = client.recvfrom(128)
+        assert remote[:2] == target
+        if source_port is None:
+            source_port = struct.unpack("!H", echoed[1:3])[0]
+        assert echoed[:3] == bytes([version]) + struct.pack("!H", source_port), (
+            version, size, source_port, client.getsockname(), echoed.hex(),
+        )
+        assert echoed[3:] == packet_digest(packet[:limit]), (version, size, limit, echoed.hex())
+    return source_port
+
+
+def exercise(binary, ports, env, receive_limit):
     ctl, mixed, proxy4, proxy6, tcp_only, replacement = free_ports(6)
     base = f"""mixed-port: {mixed}
 mode: rule
@@ -198,7 +231,8 @@ sub-rules:
 
             target = destination("udp", version)
             udp[version] = clients.enter_context(intercepted("udp", version, target, port, tos=184))
-            udp_source[version] = udp_echo(udp[version], target, version, b"transparent UDP response")
+            udp_source[version] = check_udp_window(udp[version], target, version, receive_limit)
+            assert udp_echo(udp[version], target, version, b"transparent UDP response") == udp_source[version]
             check_route(ctl, udp[version], target, port, "udp", name, chain, rule, dscp=46)
             assert udp_echo(udp[version], target, version, b"reused UDP session") == udp_source[version]
             assert udp_echo(udp[version], target, version, b"") == udp_source[version]
@@ -218,7 +252,7 @@ sub-rules:
     print(f"{binary}: TPROXY TCP, UDP source addresses, DSCP, session reuse and reload passed", flush=True)
 
 
-def exercise_default(binary, ports, env, kind):
+def exercise_default(binary, ports, env, kind, receive_limit):
     ctl, mixed, port, occupied, replacement = free_ports(5)
     port_key = kind + "-port"
     is_redir = kind == "redir"
@@ -252,7 +286,8 @@ rules: ["IN-NAME,DEFAULT-REDIR,DIRECT", "IN-NAME,DEFAULT-TPROXY,DIRECT", "MATCH,
                 inbound_ip=("::1" if version == 6 else LOOPBACK) if is_redir else "::",
             )
             udp = clients.enter_context(intercepted("udp", version, target("udp", version), port))
-            udp_echo(udp, target("udp", version), version, b"default transparent UDP")
+            source_port = check_udp_window(udp, target("udp", version), version, receive_limit)
+            assert udp_echo(udp, target("udp", version), version, b"default transparent UDP") == source_port
             check_route(ctl, udp, target("udp", version), port, "udp", "DEFAULT-TPROXY", "DIRECT", "InName")
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
@@ -298,6 +333,7 @@ def main():
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
     parser.add_argument("--front-door", type=Path)
+    parser.add_argument("--receive-limit", type=int, choices=(8192, 16384), default=16384)
     parser.add_argument("--top-level", nargs="?", const="tproxy", choices=("tproxy", "redir"),
                         help="exercise tproxy-port or redir-port instead of named listeners")
     args = parser.parse_args()
@@ -309,9 +345,9 @@ def main():
         for binary in binaries:
             env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
             if args.top_level:
-                exercise_default(binary.resolve(), ports, env, args.top_level)
+                exercise_default(binary.resolve(), ports, env, args.top_level, args.receive_limit)
             else:
-                exercise(binary.resolve(), ports, env)
+                exercise(binary.resolve(), ports, env, args.receive_limit)
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
             redir["nft"]("flush chain inet mahoro_tproxy output\n"
                          "flush chain inet mahoro_tproxy input_hook\n"
