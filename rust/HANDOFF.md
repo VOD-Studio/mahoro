@@ -1,6 +1,18 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **114 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **122 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## 向 70% 推进
+
+目前已核实 **122/187（65.2%）**，距离 **131/187** 还有 9 个整单元。[迁移地图](MAP.md)
+
+- DoT 连接队列验证了最近使用连接优先复用、最旧连接淘汰、失效重拨和重载。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过，Front Door 回退日志为空。[DoT 实机对照](app-cases/dns-dot-parity.py)
+- HTTP 传输工具保留实际承载地址，并区分 HTTP/1.1 活跃请求的自然结束与 HTTP/2、HTTP/3 的主动关闭。资源请求验证了请求头、重定向、证书选择、握手超时和经隧道的 INNER 路由。Realm 在 IPv6 和双栈场景出现过间歇连接重置，分场景复测通过。[承载对照](app-cases/http-transport-parity.py) · [资源 HTTP 对照](app-cases/resource-http-parity.py) · [INNER 对照](app-cases/inner-http-parity.py)
+- 控制面连接统计核对精确的关闭 ID、本地时区以及空闲和活跃连接生命周期。独立 Mahoro 和 Front Door 各通过 **134/134**。TCP 代理拨号 **11/11**，SOCKS5 UDP 的内外层计数和 WireGuard 经命名代理的 IPv4、IPv6 流量也通过。[控制面对照](app-cases/controller-parity.py) · [代理拨号对照](app-cases/dialer-proxy-parity.py)
+- VLESS 命名入站已通过 Restls 的 5 种承载和 ShadowTLS 的 15 种承载组合，包含 TCP、UDP、TLS 回落、凭据和路由元数据。固定版、独立版和 Front Door 均通过。[Restls 对照](app-cases/trojan-restls-parity.py) · [ShadowTLS 对照](app-cases/vmess-shadowtls-parity.py)
+- CLI 的 17 项参数、帮助与错误输出对照通过，标准输入的空输入处理及守护进程启动、SIGHUP 重载已实测，Front Door 无回退。还有旧输入和错误边界待核对。[CLI 对照](app-cases/cli-flags-parity.py)
+- FreeBSD 15.1 的 TCP、UDP 进程归属由固定版、独立版和 Front Door 各通过 **30/30**。原生 RSS 采集在 Linux 控制面各通过 **5/5**，FreeBSD 进程探针 **3/3**，Windows 在 Wine 中返回有效采样。macOS 完成交叉 Clippy，原生运行待验。[BSD 对照](app-cases/process-routing-bsd-parity.py) · [RSS 对照](app-cases/controller-memory-parity.py)
+- SOCKS 的 TCP 保活、不受支持的命令、ECH/mTLS 和证书轮换实测通过。参考版的 UDP 端口共享和显式空认证库的 password-only 握手行为仍有差异。[SOCKS 对照](app-cases/named-socks-parity.py)
 
 ## 60% 迁移里程碑
 
