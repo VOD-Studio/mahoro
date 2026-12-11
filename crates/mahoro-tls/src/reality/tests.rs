@@ -196,7 +196,7 @@ struct CoverServer {
 
 async fn spawn_cover_tls_server(
     host: &str,
-    suite: rustls_shaped::SupportedCipherSuite,
+    suite: Option<rustls_shaped::SupportedCipherSuite>,
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
     alpn: Vec<Vec<u8>>,
     http_body: &'static [u8],
@@ -205,7 +205,9 @@ async fn spawn_cover_tls_server(
     let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
     let ca_pem = cert.cert.pem();
     let mut provider = rustls_shaped::crypto::ring::default_provider();
-    provider.cipher_suites = vec![suite];
+    if let Some(suite) = suite {
+        provider.cipher_suites = vec![suite];
+    }
     provider.kx_groups = kx_groups;
     let mut server_cfg = rustls_shaped::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls_shaped::version::TLS13])
@@ -364,16 +366,17 @@ async fn reality_client_and_server_interop_across_suites_groups_and_fingerprints
     let short_id = "10f897e26c4b9478";
 
     for (suite, mlkem, fp) in [
-        (TLS13_AES_128_GCM_SHA256, false, "chrome"),
-        (TLS13_AES_256_GCM_SHA384, false, "firefox"),
-        (TLS13_CHACHA20_POLY1305_SHA256, false, "safari"),
-        (TLS13_AES_128_GCM_SHA256, false, "ios"),
-        (TLS13_AES_128_GCM_SHA256, false, "edge"),
-        (TLS13_AES_128_GCM_SHA256, false, "qq"),
-        (TLS13_AES_128_GCM_SHA256, false, "randomized"),
-        (TLS13_AES_128_GCM_SHA256, true, "chrome"),
-        (TLS13_AES_256_GCM_SHA384, true, "firefox"),
-        (TLS13_CHACHA20_POLY1305_SHA256, true, "safari"),
+        (Some(TLS13_AES_128_GCM_SHA256), false, "chrome"),
+        (Some(TLS13_AES_256_GCM_SHA384), false, "firefox"),
+        (Some(TLS13_CHACHA20_POLY1305_SHA256), false, "safari"),
+        (Some(TLS13_AES_128_GCM_SHA256), false, "ios"),
+        (Some(TLS13_AES_128_GCM_SHA256), false, "edge"),
+        (Some(TLS13_AES_128_GCM_SHA256), false, "qq"),
+        // A randomized ClientHello can omit individual TLS 1.3 cipher suites.
+        (None, false, "randomized"),
+        (Some(TLS13_AES_128_GCM_SHA256), true, "chrome"),
+        (Some(TLS13_AES_256_GCM_SHA384), true, "firefox"),
+        (Some(TLS13_CHACHA20_POLY1305_SHA256), true, "safari"),
     ] {
         let kx_groups: Vec<&'static dyn SupportedKxGroup> = if mlkem {
             vec![crate::kem::X25519_MLKEM768, X25519]
@@ -452,7 +455,7 @@ async fn reality_record_tls_and_server_stream_support_vision_direct_copy() {
     let (priv_b64, pub_b64) = gen_reality_keypair();
     let cover = spawn_cover_tls_server(
         "vision.example",
-        TLS13_AES_128_GCM_SHA256,
+        Some(TLS13_AES_128_GCM_SHA256),
         vec![crate::kem::X25519_MLKEM768, X25519],
         vec![b"http/1.1".to_vec()],
         b"cover",
@@ -528,7 +531,7 @@ async fn reality_fallback_forwards_unauthenticated_clients_and_rate_limits() {
     let (req_tx, req_rx) = oneshot::channel();
     let cover = spawn_cover_tls_server(
         "fallback.example",
-        TLS13_AES_128_GCM_SHA256,
+        Some(TLS13_AES_128_GCM_SHA256),
         vec![X25519],
         vec![b"http/1.1".to_vec()],
         b"REAL-COVER-BODY",
@@ -591,7 +594,7 @@ async fn reality_fallback_forwards_unauthenticated_clients_and_rate_limits() {
     let body_48k: &'static [u8] = Box::leak(vec![b'X'; 48 * 1024].into_boxed_slice());
     let cover2 = spawn_cover_tls_server(
         "fallback.example",
-        TLS13_AES_128_GCM_SHA256,
+        Some(TLS13_AES_128_GCM_SHA256),
         vec![X25519],
         vec![b"http/1.1".to_vec()],
         body_48k,
@@ -654,7 +657,7 @@ async fn reality_server_enforces_max_time_difference_and_server_names() {
     let (priv_b64, pub_b64) = gen_reality_keypair();
     let cover = spawn_cover_tls_server(
         "allowed.example",
-        TLS13_AES_128_GCM_SHA256,
+        Some(TLS13_AES_128_GCM_SHA256),
         vec![X25519],
         vec![b"http/1.1".to_vec()],
         b"cover",
