@@ -177,7 +177,7 @@ def network():
             ip("route", "add", "default", "via", tun["PEER"])
             ip("-6", "addr", "add", f"{V6_LOCAL}/64", "dev", VETH, "nodad")
             ip("-6", "route", "add", "default", "via", V6_GATEWAY, "dev", VETH)
-            yield
+            yield process.pid
         finally:
             process.stdin.close()
             process.wait(timeout=6)

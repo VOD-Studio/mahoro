@@ -13,14 +13,16 @@ use mahoro_net::interfaces::auto_route::next_address_on_link;
 use mahoro_net::interfaces::{flush_interface_cache, interfaces};
 use serde_json::{Value, json};
 
-use super::route_prefixes;
+use super::{mac_address_digits, route_prefixes};
 
 const TABLE: &str = "mihomo";
 const LOCAL_SETS: [&str; 2] = ["inet4_local_address_set", "inet6_local_address_set"];
 
 pub(super) fn supports(tun: &RawTun) -> bool {
-    tun.include_mac_address.is_empty()
-        && tun.exclude_mac_address.is_empty()
+    tun.include_mac_address
+        .iter()
+        .chain(&tun.exclude_mac_address)
+        .all(|address| mac_address_digits(address).is_none_or(|digits| digits == 12))
         && tun.loopback_address.is_empty()
         && !tun.strict_route
         && std::env::var_os("PATH").is_some_and(|paths| {
@@ -121,6 +123,31 @@ fn commands(
                 compare(meta("iifname"), operation, json!({"set":names})),
             ));
         }
+    }
+    if !tun.include_mac_address.is_empty() {
+        commands.push(return_matching(
+            PRE,
+            compare(meta("iiftype"), "!=", json!("ether")),
+        ));
+    }
+    for (addresses, operation) in [
+        (&tun.include_mac_address, "!="),
+        (&tun.exclude_mac_address, "=="),
+    ] {
+        let mut values: Vec<_> = addresses
+            .iter()
+            .map(|address| ethernet_address(address))
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        let right = match values.as_slice() {
+            [] => continue,
+            [one] => json!(one),
+            _ => json!({"set":values}),
+        };
+        // Ethernet source address starts after the 48-bit destination.
+        let source = json!({"payload":{"base":"ll","offset":48,"len":48}});
+        commands.push(return_matching(PRE, compare(source, operation, right)));
     }
     for (lists, operation) in [
         (
@@ -236,6 +263,13 @@ fn payload(protocol: &str, field: &str) -> Value {
 
 fn counter() -> Value {
     json!({"counter":null})
+}
+
+fn ethernet_address(address: &str) -> u64 {
+    address
+        .chars()
+        .filter_map(|digit| digit.to_digit(16))
+        .fold(0, |value, digit| (value << 4) | u64::from(digit))
 }
 
 fn elements(prefixes: &[IpNet]) -> Vec<Value> {

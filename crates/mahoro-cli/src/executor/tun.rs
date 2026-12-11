@@ -338,7 +338,10 @@ fn validate_mac_filters(tun: &RawTun) -> Result<(), String> {
         ("include_mac_address", &tun.include_mac_address),
         ("exclude_mac_address", &tun.exclude_mac_address),
     ] {
-        if let Some(address) = addresses.iter().find(|address| !is_mac_address(address)) {
+        if let Some(address) = addresses
+            .iter()
+            .find(|address| mac_address_digits(address).is_none())
+        {
             let name = if address.is_empty() {
                 String::new()
             } else {
@@ -351,12 +354,15 @@ fn validate_mac_filters(tun: &RawTun) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn is_mac_address(address: &str) -> bool {
+fn mac_address_digits(address: &str) -> Option<usize> {
     let bytes = address.as_bytes();
     let (separator, width) = match (bytes.get(2), bytes.get(4)) {
         (Some(&separator @ (b':' | b'-')), _) => (separator, 2),
         (_, Some(b'.')) => (b'.', 4),
-        _ => return matches!(bytes.len(), 12 | 16 | 40) && bytes.iter().all(u8::is_ascii_hexdigit),
+        _ if bytes.iter().all(u8::is_ascii_hexdigit) => {
+            return Some(bytes.len()).filter(|len| matches!(len, 12 | 16 | 40));
+        }
+        _ => return None,
     };
     let digits = bytes
         .split(|&byte| byte == separator)
@@ -364,7 +370,7 @@ fn is_mac_address(address: &str) -> bool {
             (group.len() == width && group.iter().all(u8::is_ascii_hexdigit))
                 .then_some(count + width)
         });
-    matches!(digits, Some(12 | 16 | 40))
+    digits.filter(|len| matches!(len, 12 | 16 | 40))
 }
 
 fn open_listener(

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import socket
 import subprocess
 import sys
@@ -58,9 +59,88 @@ def own_networks():
     return {row["set"]["name"]: row["set"].get("elem", []) for row in table() if "set" in row}
 
 
+def enter(pid, *args):
+    return ["nsenter", "-t", str(pid), "-n", *args]
+
+
+def ingress_tcp(ctl, pid, redirected):
+    sender = """
+import socket
+import sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=4) as peer:
+    peer.sendall(b"ingress MAC filter")
+    assert peer.recv(64) == b"ingress MAC filter"
+    print(peer.getsockname()[1], flush=True)
+    sys.stdin.readline()
+"""
+    with subprocess.Popen(enter(pid, sys.executable, "-c", sender, TARGETS[0], str(tun["TCP_PORT"])),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
+        try:
+            assert select.select([client.stdout], [], [], 6)[0]
+            port = int(client.stdout.readline())
+            status, _, connections = controller["request"](ctl, "GET", "/connections")
+            assert status == 200
+            matching = [entry["metadata"] for entry in connections["connections"] or []
+                        if entry["metadata"]["sourceIP"] == "192.0.2.2"
+                        and int(entry["metadata"]["sourcePort"]) == port]
+            assert [entry["type"] for entry in matching] == (["Redir"] if redirected else [])
+        finally:
+            client.stdin.close()
+            assert client.wait(timeout=6) == 0
+
+
+def verify_mac(binary, peer_pid, ctl, mixed, env):
+    command = ["unshare", "--net", "sh", "-c", "echo ready; read -r _ || :"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as ingress:
+        try:
+            assert select.select([ingress.stdout], [], [], 5)[0]
+            assert ingress.stdout.readline() == "ready\n"
+            ip("link", "add", "mac-in", "type", "veth", "peer", "name", "mac-out")
+            ip("link", "set", "mac-out", "netns", ingress.pid)
+            for args in [("link", "set", "mac-out", "address", "02:00:00:00:00:02"),
+                         ("addr", "add", "192.0.2.2/24", "dev", "mac-out"),
+                         ("link", "set", "mac-out", "up"),
+                         ("route", "add", "default", "via", "192.0.2.1")]:
+                subprocess.run(enter(ingress.pid, "ip", *args), check=True)
+            ip("addr", "add", "192.0.2.1/24", "dev", "mac-in")
+            ip("link", "set", "mac-in", "up")
+            ip("rule", "add", "pref", "100", "iif", "mac-in", "lookup", "main")
+            subprocess.run(enter(peer_pid, "ip", "route", "add", "192.0.2.0/24",
+                                 "via", tun["CLIENT"]), check=True)
+            subprocess.run(["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"], check=True)
+            config = strict["config"](mixed, enabled=False, **{
+                "auto-redirect": True,
+                "route-address": [TARGETS[0] + "/32", TARGETS[1] + "/128"],
+            })
+            config["interface-name"] = base["VETH"]
+            checks = []
+            with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env):
+                config["tun"]["enable"] = True
+                for label, include, exclude, redirected in [
+                    ("include-single", ["0200.0000.0002"], [], True),
+                    ("include-miss", ["02:00:00:00:00:04"], [], False),
+                    ("include-set", ["02-00-00-00-00-04", "020000000002"], [], True),
+                    ("exclude-set", ["02:00:00:00:00:02"],
+                     ["02-00-00-00-00-06", "020000000002"], False),
+                    ("exclude-miss", [], ["02:00:00:00:00:04"], True),
+                ]:
+                    config["tun"].update({"include-mac-address": include, "exclude-mac-address": exclude})
+                    assert strict["update"](ctl, config)["enable"]
+                    try:
+                        ingress_tcp(ctl, ingress.pid, redirected)
+                    except AssertionError as error:
+                        raise AssertionError(label) from error
+                    checks.append([label, table()])
+            assert not table() and device() is None
+            return checks
+        finally:
+            ingress.stdin.close()
+            assert ingress.wait(timeout=6) == 0
+
+
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
-    with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
+    with base["network"]() as peer_pid, tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
         fallback = Path(directory, "fallback.log")
         resolver = Path(directory, "resolvectl")
         resolver.write_text("#!/bin/sh\nexit 0\n")
@@ -148,8 +228,9 @@ def run(binary, parent, native):
             assert table() == verified
             checks.append(["restart", table()])
         assert device() is None and not table() and strict["policy"]() == before
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         checks.append(["shutdown", table()])
+        checks.extend(verify_mac(binary, peer_pid, ctl, mixed, env))
+        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)
 
 
