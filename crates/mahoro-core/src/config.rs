@@ -1278,9 +1278,7 @@ listeners:
   - {name: known, type: http, listen: 127.0.0.1, port: 8899}
   - {name: typo, type: misspelled-listener}
 "#;
-        let error = parse_and_validate(yaml)
-            .err()
-            .expect("unknown listener type");
+        let error = parse_and_validate(yaml).expect_err("unknown listener type");
         assert_eq!(
             error.to_string(),
             "listener 1: unsupport proxy type: misspelled-listener"
