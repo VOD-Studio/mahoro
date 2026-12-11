@@ -1,0 +1,145 @@
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+
+	"github.com/metacubex/quic-go/quicvarint"
+)
+
+func main() {
+	cert := flag.String("cert", "", "relay certificate")
+	key := flag.String("key", "", "relay private key")
+	client := flag.String("client-spki", "", "required client public key in DER")
+	tunFD := flag.Int("tun-fd", 3, "inherited interface descriptor")
+	port := flag.Int("port", 0, "listen port")
+	status := flag.Int("status", 200, "response status")
+	sni := flag.String("sni", "consumer-masque.cloudflareclient.com", "expected TLS server name")
+	authority := flag.String("authority", "masque.example.test:443", "expected CONNECT authority")
+	flag.Parse()
+	spki, err := os.ReadFile(*client)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tun := os.NewFile(uintptr(*tunFD), "relay interface")
+	packets := make(chan []byte, 64)
+	go func() {
+		defer close(packets)
+		for {
+			buf := make([]byte, 65575)
+			n, err := tun.Read(buf)
+			if err != nil {
+				return
+			}
+			packets <- buf[:n]
+		}
+	}()
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	server := &http.Server{
+		Protocols: protocols,
+		TLSConfig: &tls.Config{
+			ClientAuth: tls.RequireAnyClientCert,
+			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if len(raw) != 1 {
+					return errors.New("expected one client certificate")
+				}
+				leaf, err := x509.ParseCertificate(raw[0])
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(leaf.RawSubjectPublicKeyInfo, spki) {
+					return errors.New("unexpected client public key")
+				}
+				return nil
+			},
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect || r.ProtoMajor != 2 || r.Host != *authority ||
+				r.TLS.ServerName != *sni || r.Header.Get("Cf-Connect-Proto") != "cf-connect-ip" ||
+				r.Header.Get("Pq-Enabled") != "false" || r.Header.Get("User-Agent") != "" {
+				log.Printf("unexpected request: %s %s %s %s %v", r.Method, r.Proto, r.Host, r.TLS.ServerName, r.Header)
+				http.Error(w, "unexpected MASQUE request", http.StatusBadRequest)
+				return
+			}
+			fmt.Println("CONNECT")
+			w.WriteHeader(*status)
+			if *status != http.StatusOK {
+				return
+			}
+			flush := w.(http.Flusher).Flush
+			flush()
+			// Unknown capsule and an invalid IPv4 packet precede the IP traffic.
+			writeCapsule(w, 64, []byte("ignored capsule"))
+			writeCapsule(w, 0, []byte{0x40})
+			flush()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				readPackets(r.Body, tun)
+			}()
+			for {
+				select {
+				case <-done:
+					return
+				case <-r.Context().Done():
+					return
+				case packet, ok := <-packets:
+					if !ok || writeCapsule(w, 0, packet) != nil {
+						return
+					}
+					flush()
+				}
+			}
+		}),
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(listener.Addr().(*net.TCPAddr).Port)
+	log.Fatal(server.ServeTLS(listener, *cert, *key))
+}
+
+func writeCapsule(w io.Writer, kind uint64, data []byte) error {
+	header := quicvarint.Append(nil, kind)
+	header = quicvarint.Append(header, uint64(len(data)))
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+func readPackets(in io.Reader, tun io.Writer) {
+	reader := quicvarint.NewReader(in)
+	for {
+		kind, err := quicvarint.Read(reader)
+		if err != nil {
+			return
+		}
+		length, err := quicvarint.Read(reader)
+		if err != nil || kind != 0 || length > 65575 {
+			log.Printf("invalid outbound capsule: type=%d length=%d error=%v", kind, length, err)
+			return
+		}
+		packet := make([]byte, length)
+		if _, err := io.ReadFull(reader, packet); err != nil {
+			return
+		}
+		if _, err := tun.Write(packet); err != nil {
+			log.Print(err)
+			return
+		}
+	}
+}

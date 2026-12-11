@@ -64,6 +64,19 @@ pub async fn connect_http2(
     options: &Http2Options,
 ) -> io::Result<Http2Stream> {
     let request = options.request()?;
+    let (status, stream) = connect_request(io, request).await?;
+    if !status.is_success() {
+        return Err(io::Error::other(format!(
+            "HTTP/2 proxy request returned {status}"
+        )));
+    }
+    Ok(stream)
+}
+
+pub(crate) async fn connect_request(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    request: Request<()>,
+) -> io::Result<(StatusCode, Http2Stream)> {
     let (client, connection) = h2::client::handshake(io).await.map_err(io::Error::other)?;
     let mut driver = JoinSet::new();
     driver.spawn(async move {
@@ -74,19 +87,16 @@ pub async fn connect_http2(
         .send_request(request, false)
         .map_err(io::Error::other)?;
     let response = response.await.map_err(io::Error::other)?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "HTTP/2 proxy request returned {}",
-            response.status()
-        )));
-    }
-    Ok(Http2Stream {
-        send,
-        read: ResponseBody::Reading(ReceiveBody::new(response.into_body())),
-        shutdown: false,
-        _driver: Some(driver),
-        _lease: None,
-    })
+    Ok((
+        response.status(),
+        Http2Stream {
+            send,
+            read: ResponseBody::Reading(ReceiveBody::new(response.into_body())),
+            shutdown: false,
+            _driver: Some(driver),
+            _lease: None,
+        },
+    ))
 }
 
 /// An open request body (writes) and response body (reads) on one HTTP/2 connection.

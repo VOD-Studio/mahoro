@@ -86,6 +86,10 @@ mod ech;
 mod gost;
 mod hysteria;
 mod hysteria2;
+#[cfg(any(feature = "proto-wireguard", feature = "proto-masque"))]
+mod ip_stack_config;
+#[cfg(feature = "proto-masque")]
+mod masque;
 mod mekya;
 mod quic_socket;
 mod rematch;
@@ -3872,7 +3876,6 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
 const UNPORTED_PROXY_TYPES: &[&str] = &[
-    "masque",
     "mieru",
     "openvpn",
     "ssh",
@@ -3996,6 +3999,13 @@ fn parse_base_proxy(
     if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
         || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
         || (!cfg!(feature = "proto-easytier") && proxy_type == "easytier")
+        || (proxy_type == "masque"
+            && (!cfg!(feature = "proto-masque")
+                || decoder
+                    .get_string_opt("network")
+                    .map_err(|error| error.to_string())?
+                    .as_deref()
+                    != Some("h2")))
     {
         return Err(format!("{proxy_type} outbound is unavailable"));
     }
@@ -4056,6 +4066,8 @@ fn parse_base_proxy(
         "hysteria2" => Arc::new(hysteria2::Hysteria2::from_config(
             name, server, port, &decoder, home,
         )?),
+        #[cfg(feature = "proto-masque")]
+        "masque" => Arc::new(masque::Masque::from_config(name, server, port, &decoder)?),
         "snell" => Arc::new(snell::SnellAdapter::from_config(
             name, server, port, &decoder, home,
         )?),

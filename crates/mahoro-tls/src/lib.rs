@@ -18,6 +18,7 @@ pub use rustls_shaped as shaped;
 pub mod ech;
 mod ech_hpke;
 pub mod jls;
+pub mod masque;
 #[cfg(feature = "openssl-ech")]
 pub mod openssl_ech;
 #[cfg(feature = "openssl-ech")]

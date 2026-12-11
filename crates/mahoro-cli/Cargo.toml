@@ -16,7 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["tun-userspace", "proto-faketcp", "proto-wireguard", "proto-easytier"]
+default = ["tun-userspace", "proto-faketcp", "proto-wireguard", "proto-easytier", "proto-masque"]
 tun-userspace = ["mahoro-core/tun-userspace"]
 low-memory = ["mahoro-core/low-memory"]
 android-cmfa = ["mahoro-api/android-cmfa", "mahoro-core/android-cmfa"]
@@ -25,6 +25,7 @@ controller-ech = ["mahoro-tls/openssl-ech", "dep:openssl", "dep:tokio-openssl"]
 proto-faketcp = ["mahoro-outbound/proto-faketcp"]
 proto-wireguard = ["mahoro-outbound/proto-wireguard"]
 proto-easytier = ["mahoro-outbound/proto-easytier"]
+proto-masque = ["mahoro-outbound/proto-masque"]
 proto-openvpn = ["mahoro-outbound/proto-openvpn"]
 proto-tailscale = ["mahoro-outbound/proto-tailscale"]
 proto-zerotier = ["mahoro-outbound/proto-zerotier"]

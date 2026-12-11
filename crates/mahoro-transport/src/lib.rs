@@ -9,6 +9,7 @@ pub mod http_connection;
 mod http_path;
 pub mod hysteria;
 pub mod hysteria2;
+pub mod masque;
 pub mod mekya;
 pub mod mkcp;
 pub mod packet_stream;
