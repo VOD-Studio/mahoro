@@ -171,6 +171,12 @@ sub-rules:
             tcp_echo(stream, b"T", b"SOCKS4 with explicit empty users")
             expect_route(ctl, stream, "tcp", "Open", open_port, "Socks4", "ident", "Forced", "", "deny", "Forced")
 
+        with connect(open_port, "127.0.0.2") as stream:
+            assert authenticate(stream, b"ident", b"unused", methods=(2,)) == b"\x01\x00"
+            command(stream, target_tcp)
+            tcp_echo(stream, b"T", b"SOCKS5 password-only greeting with explicit empty users")
+            expect_route(ctl, stream, "tcp", "Open", open_port, "Socks5", "ident", "Forced", "", "deny", "Forced")
+
         for unsupported in (2, 0x80):
             with connect(open_port) as stream:
                 assert greeting(stream, 0) == b"\x05\x00"

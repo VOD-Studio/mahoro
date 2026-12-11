@@ -321,10 +321,11 @@ pub async fn server_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     io.read_exact(&mut methods).await?;
 
     let mut authed_user = None;
-    let require_auth = auth.is_some_and(|a| !a.is_empty());
+    // An empty configured store disables authentication, just like an absent authenticator.
+    let auth = auth.filter(|store| !store.is_empty());
     let client_only_userpass = nmethods == 1 && methods[0] == 0x02;
 
-    if require_auth || client_only_userpass {
+    if auth.is_some() || client_only_userpass {
         // Match mihomo by selecting password authentication when the listener requires it.
         io.write_all(&[VERSION, 0x02]).await?;
 
