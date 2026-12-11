@@ -86,16 +86,6 @@ impl NamedShadowQuic {
             cwnd,
             &profile,
         );
-        let upstream_sni = if sni.is_empty() {
-            let host = split_tunnel_address(&upstream).map_or(upstream.as_str(), |(host, _)| host);
-            if host.contains(':') || host.parse::<IpAddr>().is_ok() {
-                String::new()
-            } else {
-                host.to_owned()
-            }
-        } else {
-            sni
-        };
         Ok(Self {
             server: ServerOptions {
                 alpn,
@@ -108,7 +98,8 @@ impl NamedShadowQuic {
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
                 congestion: CongestionOptions::from_config(&congestion, cwnd, &profile),
                 bandwidth,
-                upstream_sni,
+                // Compare the configured name on reload, before applying its default.
+                upstream_sni: sni,
                 rate_limit,
             },
             version_labels,
@@ -131,6 +122,13 @@ impl NamedShadowQuic {
             })?;
         let mut server = self.server.clone();
         server.versions = versions;
+        if server.upstream_sni.is_empty() {
+            let host = split_tunnel_address(&self.upstream)
+                .map_or(self.upstream.as_str(), |(host, _)| host);
+            if !host.contains(':') && host.parse::<IpAddr>().is_err() {
+                server.upstream_sni = host.to_owned();
+            }
+        }
         Ok(server)
     }
 }
