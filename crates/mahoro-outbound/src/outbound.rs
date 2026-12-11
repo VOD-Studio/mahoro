@@ -706,9 +706,10 @@ impl Default for DirectAdapter {
 }
 
 struct DirectDatagram {
+    // Release loopback tracking before the underlying socket closes.
+    _registration: Option<LoopbackRegistration<u16>>,
     socket: UdpSocket,
     dual_stack: bool,
-    _registration: Option<LoopbackRegistration<u16>>,
 }
 
 impl DatagramSocket for DirectDatagram {
@@ -790,8 +791,8 @@ impl mkcp::Datagram for DatagramRelay {
 }
 
 struct DirectStream {
-    stream: TcpConnection,
     _registration: LoopbackRegistration<SocketAddr>,
+    stream: TcpConnection,
 }
 
 impl AsyncRead for DirectStream {
@@ -881,8 +882,8 @@ impl ProxyAdapter for DirectAdapter {
                 let peer = tcp.peer_addr().ip().to_canonical();
                 let pending_handshake = tcp.needs_handshake();
                 let tracked = DirectStream {
-                    stream: tcp,
                     _registration: detector.register_tcp(addr),
+                    stream: tcp,
                 };
                 drop(pending);
                 if pending_handshake {
@@ -931,9 +932,9 @@ impl ProxyAdapter for DirectAdapter {
             });
             Ok(TrackedDatagram {
                 socket: Box::new(DirectDatagram {
+                    _registration: registration,
                     socket,
                     dual_stack,
-                    _registration: registration,
                 }),
                 destination: target,
                 direct_ip_preference: Some(self.config.ip_preference),

@@ -2,13 +2,15 @@
 //!
 //! Ported from `reference/mihomo/adapter/adapter.go` and `constant/adapters.go`.
 
+#[cfg(test)]
+mod callback_tests;
 mod history;
 
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
@@ -129,6 +131,16 @@ struct StreamWithPeer {
     first_write: Option<FirstWriteCallback>,
 }
 
+impl StreamWithPeer {
+    fn complete_write(&mut self, result: io::Result<usize>) -> Poll<io::Result<usize>> {
+        self.pending_handshake = false;
+        if let Some(callback) = self.first_write.take() {
+            callback(result.as_ref().err());
+        }
+        Poll::Ready(result)
+    }
+}
+
 pub fn with_remote_ip(stream: BoxedStream, peer: Option<IpAddr>) -> BoxedStream {
     Box::new(StreamWithPeer {
         stream,
@@ -177,11 +189,20 @@ impl AsyncWrite for StreamWithPeer {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = std::task::ready!(Pin::new(&mut self.stream).poll_write(cx, data));
-        self.pending_handshake = false;
-        if let Some(callback) = self.first_write.take() {
-            callback(result.as_ref().err());
-        }
-        Poll::Ready(result)
+        self.complete_write(result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = std::task::ready!(Pin::new(&mut self.stream).poll_write_vectored(cx, data));
+        self.complete_write(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
