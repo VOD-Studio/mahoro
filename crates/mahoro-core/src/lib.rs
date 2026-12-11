@@ -17,6 +17,7 @@ mod sniffer;
 pub mod stats;
 pub mod tunnel;
 pub mod udp;
+pub mod udp_dispatch;
 pub mod ui;
 
 /// Aggregates compile-time feature tags from core subsystems.

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
 use mahoro_transport::sing_mux::{self, MuxOptions, MuxStream, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
+use crate::udp::FramedIngress;
 use crate::web_upgrade::{self, ProxyHttp};
 pub use crate::{ProxyConnection as TrojanConnection, ProxyHttpOptions as TrojanHttpOptions};
 use crate::{ProxyConnection, ProxyRoute};
@@ -189,7 +190,7 @@ where
     relay_request(stream, metadata, command, mux, tunnel).await
 }
 
-fn set_target(metadata: &mut Metadata, target: SocksAddr) {
+pub(crate) fn set_target(metadata: &mut Metadata, target: SocksAddr) {
     let destination = target.to_socket_addr().map(crate::canonical_socket_addr);
     if metadata.raw_src_addr.is_some() {
         metadata.raw_dst_addr = destination;
@@ -520,84 +521,9 @@ pub(crate) async fn route_datagrams_current<'a>(
     current_tunnel: impl Fn() -> Cow<'a, Arc<Tunnel>> + Send + Sync,
     replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
-    let can_reply = reader.can_reply();
-    let mut receive = async || {
-        loop {
-            let (target, payload) = reader.receive().await?;
-            let tunnel = current_tunnel();
-            if tunnel.accepts_udp_target(&target) {
-                return Ok::<_, io::Error>((
-                    UdpPacket {
-                        target,
-                        payload,
-                        resolver: tunnel.resolver().clone(),
-                        reply: (),
-                    },
-                    tunnel,
-                ));
-            }
-        }
-    };
-    let mut pending = None;
+    let ingress = FramedIngress::new(metadata, replies, reader.can_reply());
     loop {
-        let (first, tunnel) = match pending.take() {
-            Some(first) => first,
-            None => receive().await?,
-        };
-        let mut session_metadata = metadata.clone();
-        if session_metadata.inbound_type != InboundType::Snell {
-            session_metadata.raw_src_addr = metadata.raw_src_addr.or_else(|| {
-                metadata
-                    .src_ip
-                    .map(|ip| SocketAddr::new(ip, metadata.src_port))
-            });
-        }
-        set_target(&mut session_metadata, first.target.clone());
-        let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
-        let upload = async {
-            loop {
-                let (packet, tunnel) = receive().await?;
-                if let Err(mpsc::error::TrySendError::Closed(packet)) = sender.try_send(packet) {
-                    return Ok::<_, io::Error>((packet, tunnel));
-                }
-            }
-        };
-        let mut relay = tokio::spawn({
-            let tunnel = tunnel.into_owned();
-            let replies = replies.clone();
-            async move {
-                tunnel
-                    .handle_udp(
-                        session_metadata,
-                        first,
-                        packets,
-                        UdpSessionLifetime::IdleTimeout,
-                        |()| {},
-                        |(), source, payload| {
-                            let replies = &replies;
-                            async move {
-                                if !can_reply {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "packetaddr has no outer reply address",
-                                    ));
-                                }
-                                replies
-                                    .send((source, payload))
-                                    .await
-                                    .map_err(io::Error::other)
-                            }
-                        },
-                    )
-                    .await
-            }
-        });
-        // Closing the ingress drops its sender; the route then expires independently.
-        // Closing the route first leaves the stream ready for its next datagram.
-        tokio::select! {
-            biased;
-            _ = &mut relay => {}
-            packet = upload => pending = Some(packet?),
-        }
+        let (target, payload) = reader.receive().await?;
+        ingress.forward(&current_tunnel(), target, payload);
     }
 }

@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use crate::config::split_tunnel_address;
 use crate::tunnel::Tunnel;
 use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+use crate::udp_dispatch::{UdpAssociationId, UdpDispatchKey, UdpDispatcher};
 
 fn metadata(network: Network, host: &str, port: u16, proxy: &str) -> Metadata {
     let dst_ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
@@ -68,9 +69,11 @@ pub fn relay_tcp(tunnel: &Arc<Tunnel>, metadata: Metadata) -> DuplexStream {
 pub struct DatagramSender<R> {
     packets: mpsc::Sender<UdpPacket<R>>,
     resolver: Arc<DnsResolver>,
+    dispatcher: Arc<UdpDispatcher>,
+    key: UdpDispatchKey,
 }
 
-impl<R> DatagramSender<R> {
+impl<R: Send + 'static> DatagramSender<R> {
     /// Enqueues an outbound datagram. A full queue drops the datagram, like a UDP socket.
     pub fn send(&self, target: &SocksAddr, payload: Vec<u8>, reply: R) -> io::Result<()> {
         if matches!(target, SocksAddr::Domain(domain, _) if domain.len() > u8::MAX as usize) {
@@ -79,15 +82,22 @@ impl<R> DatagramSender<R> {
                 "invalid UDP target address",
             ));
         }
-        match self.packets.try_send(UdpPacket {
-            target: target.clone(),
-            payload,
-            reply,
-            resolver: self.resolver.clone(),
-        }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        if self.packets.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
+        self.dispatcher.dispatch(self.key, || {
+            let packets = self.packets.clone();
+            let packet = UdpPacket {
+                target: target.clone(),
+                payload,
+                reply,
+                resolver: self.resolver.clone(),
+            };
+            move || {
+                let _ = packets.try_send(packet);
+            }
+        });
+        Ok(())
     }
 }
 
@@ -118,6 +128,7 @@ pub fn connect_udp<R: Clone + Send + 'static>(
     let (packets, mut inbound) = mpsc::channel::<UdpPacket<R>>(UDP_QUEUE_CAPACITY);
     let (write_back, replies) = mpsc::channel(UDP_QUEUE_CAPACITY);
     let resolver = tunnel.resolver().clone();
+    let dispatcher = tunnel.udp_dispatcher().clone();
     let tunnel = tunnel.clone();
     let proxy = proxy.to_owned();
     let worker = tokio::spawn(async move {
@@ -154,7 +165,12 @@ pub fn connect_udp<R: Clone + Send + 'static>(
             .await;
     });
     (
-        DatagramSender { packets, resolver },
+        DatagramSender {
+            packets,
+            resolver,
+            dispatcher,
+            key: UdpDispatchKey::Association(UdpAssociationId::new()),
+        },
         DatagramReceiver { replies, worker },
     )
 }

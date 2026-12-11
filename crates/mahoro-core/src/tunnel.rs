@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use hickory_proto::op::Message;
@@ -52,6 +52,7 @@ use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 use crate::udp::UdpPacket;
+use crate::udp_dispatch::UdpDispatcher;
 
 fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
     chrono::DateTime::from_timestamp(timestamp as i64, 0)
@@ -137,6 +138,7 @@ pub struct Tunnel {
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
     cache: Option<Arc<CacheStore>>,
+    udp_dispatcher: OnceLock<Arc<UdpDispatcher>>,
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
 }
 
@@ -193,6 +195,7 @@ impl Tunnel {
             resolver,
             dialer: RwLock::new(dialer),
             cache,
+            udp_dispatcher: OnceLock::new(),
             enrollment_routes: HashMap::new(),
         }
     }
@@ -506,6 +509,19 @@ impl Tunnel {
         if let (Some(geo), Some(previous)) = (&self.geo, &previous.geo) {
             geo.inherit_usage(previous);
         }
+    }
+
+    /// Keeps queued ingress packets and their partitions through daemon reload.
+    pub fn inherit_udp_dispatcher(&self, previous: &Self) {
+        assert!(
+            self.udp_dispatcher
+                .set(previous.udp_dispatcher().clone())
+                .is_ok()
+        );
+    }
+
+    pub fn udp_dispatcher(&self) -> &Arc<UdpDispatcher> {
+        self.udp_dispatcher.get_or_init(Arc::default)
     }
 
     /// Returns the timestamp of the first existing database in Geo update order.

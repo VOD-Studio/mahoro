@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use mahoro_common::buffer_pool::PooledBuffer;
-use mahoro_common::metadata::{InboundType, Network};
+use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+use mahoro_core::udp_dispatch::{UdpAssociationId, UdpDispatchKey};
 use mahoro_net::transparent;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{Ss2022UdpReply, SsCipherKind, encrypt_udp_packet};
@@ -21,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::socks::socks_addr_to_metadata;
+use crate::trojan::set_target;
 use crate::tunnel::TunnelRoute;
 
 #[derive(Clone)]
@@ -51,12 +53,13 @@ pub(crate) struct UdpIngress<'a> {
 }
 
 type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
+type FramedResponse = (SocketAddr, Vec<u8>);
 type PacketSender = mpsc::Sender<UdpPacket<Reply>>;
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-enum SessionKey {
-    Source(SocketAddr),
-    Shadowsocks2022(u64),
+struct Incoming<'a> {
+    target: SocksAddr,
+    payload: Cow<'a, [u8]>,
+    reply: Reply,
 }
 
 #[derive(Clone)]
@@ -67,13 +70,17 @@ enum Reply {
         format: UdpReplyFormat,
     },
     Roaming(Arc<RoamingReply>),
+    Framed {
+        sender: mpsc::Sender<FramedResponse>,
+        can_reply: bool,
+    },
     Transparent,
     /// Answers go back into a TUN interface from the address they came from.
     Tun(TunSocket),
 }
 
 struct RoamingReply {
-    route_id: u64,
+    route_id: UdpAssociationId,
     source: SocketAddr,
     local: SocketAddr,
     peer: Mutex<SocketAddr>,
@@ -85,7 +92,6 @@ struct RoamingReply {
 struct RoamingReplies {
     entries: HashMap<u64, (Instant, Arc<RoamingReply>)>,
     last_clean: Option<Instant>,
-    next_route: u64,
 }
 
 impl RoamingReplies {
@@ -117,14 +123,13 @@ impl RoamingReplies {
             return reply.clone();
         }
         let reply = Arc::new(RoamingReply {
-            route_id: self.next_route,
+            route_id: UdpAssociationId::new(),
             source: peer,
             local,
             peer: Mutex::new(peer),
             sender: sender.clone(),
             codec,
         });
-        self.next_route = self.next_route.wrapping_add(1);
         self.entries.insert(id, (now, reply.clone()));
         reply
     }
@@ -133,7 +138,7 @@ impl RoamingReplies {
 /// Reuses the chosen outbound across UDP listeners receiving the same ingress session.
 #[derive(Clone, Default)]
 pub struct UdpSessions {
-    senders: Arc<DashMap<SessionKey, PacketSender>>,
+    senders: Arc<DashMap<UdpDispatchKey, PacketSender>>,
     roaming: Arc<Mutex<RoamingReplies>>,
 }
 
@@ -236,9 +241,6 @@ impl UdpSessions {
         reply: Reply,
         dscp: u8,
     ) {
-        if !ingress.tunnel.accepts_udp_target(&ingress.target) {
-            return;
-        }
         let (peer, local) = match &reply {
             Reply::Roaming(route) => (route.source, Some(route.local)),
             _ => (peer, local),
@@ -248,15 +250,75 @@ impl UdpSessions {
             IpAddr::V6(_) => peer,
         };
         let key = match &reply {
-            Reply::Roaming(route) => SessionKey::Shadowsocks2022(route.route_id),
-            _ => SessionKey::Source(source),
+            Reply::Roaming(route) => UdpDispatchKey::Association(route.route_id),
+            _ => UdpDispatchKey::Source(source),
         };
-        let packet = UdpPacket {
-            target: ingress.target,
-            payload: ingress.payload.into_owned(),
-            resolver: ingress.tunnel.resolver().clone(),
-            reply,
-        };
+        self.enqueue(
+            key,
+            &ingress.tunnel,
+            Incoming {
+                target: ingress.target,
+                payload: ingress.payload,
+                reply,
+            },
+            UdpSessionLifetime::Ingress,
+            move |target| {
+                let mut metadata = socks_addr_to_metadata(
+                    target,
+                    ingress.inbound_type,
+                    source,
+                    local.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+                    &ingress.name,
+                    ingress.user,
+                );
+                if local.is_none() {
+                    // A TUN datagram has no listener address.
+                    metadata.in_ip = None;
+                    metadata.in_port = 0;
+                }
+                metadata.network = Network::Udp;
+                metadata.raw_src_addr = Some(source);
+                metadata.raw_dst_addr = target.to_socket_addr().map(crate::canonical_socket_addr);
+                metadata.dscp = dscp;
+                metadata.special_proxy = ingress.proxy;
+                metadata.special_rules = ingress.rule;
+                metadata
+            },
+        );
+    }
+
+    fn enqueue(
+        &self,
+        key: UdpDispatchKey,
+        tunnel: &Arc<Tunnel>,
+        incoming: Incoming<'_>,
+        lifetime: UdpSessionLifetime,
+        metadata: impl FnOnce(&SocksAddr) -> Metadata + Send + 'static,
+    ) {
+        tunnel.udp_dispatcher().dispatch(key, || {
+            let sessions = self.clone();
+            let tunnel = tunnel.clone();
+            let packet = UdpPacket {
+                target: incoming.target,
+                payload: incoming.payload.into_owned(),
+                resolver: tunnel.resolver().clone(),
+                reply: incoming.reply,
+            };
+            move || sessions.admit(key, tunnel, packet, lifetime, metadata)
+        });
+    }
+
+    fn admit(
+        &self,
+        key: UdpDispatchKey,
+        tunnel: Arc<Tunnel>,
+        packet: UdpPacket<Reply>,
+        lifetime: UdpSessionLifetime,
+        metadata: impl FnOnce(&SocksAddr) -> Metadata,
+    ) {
+        if !tunnel.accepts_udp_target(&packet.target) {
+            return;
+        }
         let entry = self.senders.entry(key);
         let packet = if let Entry::Occupied(existing) = &entry {
             match existing.get().try_send(packet) {
@@ -266,33 +328,11 @@ impl UdpSessions {
         } else {
             packet
         };
-        let mut metadata = socks_addr_to_metadata(
-            &packet.target,
-            ingress.inbound_type,
-            source,
-            local.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
-            &ingress.name,
-            ingress.user,
-        );
-        if local.is_none() {
-            // A TUN datagram has no listener address.
-            metadata.in_ip = None;
-            metadata.in_port = 0;
-        }
-        metadata.network = Network::Udp;
-        metadata.raw_src_addr = Some(source);
-        metadata.raw_dst_addr = packet
-            .target
-            .to_socket_addr()
-            .map(crate::canonical_socket_addr);
-        metadata.dscp = dscp;
-        metadata.special_proxy = ingress.proxy;
-        metadata.special_rules = ingress.rule;
+        let metadata = metadata(&packet.target);
         let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let write_back = WriteBack {
-            peer: source,
             packets: sender.downgrade(),
-            tunnel: ingress.tunnel.clone(),
+            tunnel: tunnel.clone(),
             sockets: Mutex::new(TransparentSockets::default()),
         };
         drop(entry.insert(sender));
@@ -312,16 +352,15 @@ impl UdpSessions {
                 }
             )
             .then(|| packet.reply.clone());
-            let _ = ingress
-                .tunnel
+            let _ = tunnel
                 .handle_udp(
                     metadata,
                     packet,
                     packets,
-                    UdpSessionLifetime::Ingress,
+                    lifetime,
                     |_| {},
                     |reply, origin, payload| {
-                        write_back.send(pinned_reply.clone().unwrap_or(reply), origin, payload)
+                        write_back.send(pinned_reply.clone().unwrap_or(reply), key, origin, payload)
                     },
                 )
                 .await;
@@ -332,8 +371,58 @@ impl UdpSessions {
     }
 }
 
+pub(crate) struct FramedIngress {
+    sessions: UdpSessions,
+    key: UdpDispatchKey,
+    metadata: Arc<Metadata>,
+    reply: Reply,
+}
+
+impl FramedIngress {
+    pub(crate) fn new(
+        mut metadata: Metadata,
+        sender: mpsc::Sender<FramedResponse>,
+        can_reply: bool,
+    ) -> Self {
+        if metadata.inbound_type != InboundType::Snell {
+            metadata.raw_src_addr = metadata.raw_src_addr.or_else(|| {
+                metadata
+                    .src_ip
+                    .map(|ip| SocketAddr::new(ip, metadata.src_port))
+            });
+        }
+        Self {
+            sessions: UdpSessions {
+                senders: Arc::new(DashMap::with_shard_amount(2)),
+                roaming: Arc::default(),
+            },
+            key: UdpDispatchKey::Association(UdpAssociationId::new()),
+            metadata: Arc::new(metadata),
+            reply: Reply::Framed { sender, can_reply },
+        }
+    }
+
+    pub(crate) fn forward(&self, tunnel: &Arc<Tunnel>, target: SocksAddr, payload: Vec<u8>) {
+        let base = self.metadata.clone();
+        self.sessions.enqueue(
+            self.key,
+            tunnel,
+            Incoming {
+                target,
+                payload: Cow::Owned(payload),
+                reply: self.reply.clone(),
+            },
+            UdpSessionLifetime::IdleTimeout,
+            move |target| {
+                let mut metadata = (*base).clone();
+                set_target(&mut metadata, target.clone());
+                metadata
+            },
+        );
+    }
+}
+
 struct WriteBack {
-    peer: SocketAddr,
     packets: mpsc::WeakSender<UdpPacket<Reply>>,
     tunnel: Arc<Tunnel>,
     sockets: Mutex<TransparentSockets>,
@@ -346,7 +435,13 @@ struct TransparentSockets {
 }
 
 impl WriteBack {
-    async fn send(&self, reply: Reply, origin: SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+    async fn send(
+        &self,
+        reply: Reply,
+        key: UdpDispatchKey,
+        origin: SocketAddr,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
         match reply {
             Reply::Listener {
                 peer,
@@ -383,17 +478,42 @@ impl WriteBack {
                 let peer = *route.peer.lock().expect("Shadowsocks 2022 reply peer");
                 send_datagram(peer, route.sender.clone(), packet).await
             }
-            Reply::Transparent => self.reply_socket(origin)?.send(&payload).await.map(|_| ()),
-            Reply::Tun(socket) => socket.send(origin, self.peer, payload).await,
+            Reply::Framed { sender, can_reply } => {
+                if !can_reply {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packetaddr has no outer reply address",
+                    ));
+                }
+                sender
+                    .send((origin, payload))
+                    .await
+                    .map_err(io::Error::other)
+            }
+            Reply::Transparent => {
+                let UdpDispatchKey::Source(peer) = key else {
+                    unreachable!("transparent UDP source")
+                };
+                self.reply_socket(peer, origin)?
+                    .send(&payload)
+                    .await
+                    .map(|_| ())
+            }
+            Reply::Tun(socket) => {
+                let UdpDispatchKey::Source(peer) = key else {
+                    unreachable!("TUN UDP source")
+                };
+                socket.send(origin, peer, payload).await
+            }
         }
     }
 
-    fn reply_socket(&self, origin: SocketAddr) -> io::Result<Arc<UdpSocket>> {
+    fn reply_socket(&self, peer: SocketAddr, origin: SocketAddr) -> io::Result<Arc<UdpSocket>> {
         let mut state = self.sockets.lock().expect("transparent UDP sockets");
         if let Some(socket) = state.sockets.get(&origin) {
             return Ok(socket.clone());
         }
-        let socket = Arc::new(transparent::connect_reply(origin, self.peer)?);
+        let socket = Arc::new(transparent::connect_reply(origin, peer)?);
         let reader = socket.clone();
         let packets = self.packets.clone();
         let tunnel = self.tunnel.clone();
@@ -418,18 +538,22 @@ impl WriteBack {
                 let Some(sender) = packets.upgrade() else {
                     break;
                 };
-                let packet = UdpPacket {
-                    target: target.clone(),
-                    payload: buf[..size].to_vec(),
-                    resolver: tunnel.resolver().clone(),
-                    reply: Reply::Transparent,
-                };
-                if matches!(
-                    sender.try_send(packet),
-                    Err(mpsc::error::TrySendError::Closed(_))
-                ) {
+                if sender.is_closed() {
                     break;
                 }
+                tunnel
+                    .udp_dispatcher()
+                    .dispatch(UdpDispatchKey::Source(peer), || {
+                        let packet = UdpPacket {
+                            target: target.clone(),
+                            payload: buf[..size].to_vec(),
+                            resolver: tunnel.resolver().clone(),
+                            reply: Reply::Transparent,
+                        };
+                        move || {
+                            let _ = sender.try_send(packet);
+                        }
+                    });
             }
         });
         state.sockets.insert(origin, socket.clone());

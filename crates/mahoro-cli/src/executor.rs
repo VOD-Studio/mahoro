@@ -1085,6 +1085,7 @@ impl Executor {
         )?;
         tunnel.set_outbound_logger(self.outbound_logs.clone());
         tunnel.inherit_geodata_usage(&old.tunnel);
+        tunnel.inherit_udp_dispatcher(&old.tunnel);
         tunnel.initialize_providers().await;
         Self::bind_dns_service(&tunnel, &self.live);
         let live = Live::new(config.raw, tunnel).await?;
