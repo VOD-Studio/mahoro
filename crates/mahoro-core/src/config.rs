@@ -33,6 +33,7 @@ mod named_realm;
 mod named_shadowquic;
 mod named_tuic;
 mod named_tunnel;
+mod tun;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
@@ -49,6 +50,10 @@ pub use named_shadowquic::NamedShadowQuic;
 pub use named_tuic::{NamedTuic, build_server_options as tuic_server_options};
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
+};
+pub use tun::{
+    DEFAULT_TUN_DEVICE, DEFAULT_TUN_GSO_MAX_SIZE, DEFAULT_TUN_MTU, RawTun, check_dns_mode,
+    parse_dns_hijack, tun_inet4_address,
 };
 
 /// Built-in proxy adapter names always available in mihomo configs.
@@ -500,61 +505,6 @@ impl Default for RawNtp {
             interval: 30,
             dialer_proxy: String::new(),
             write_to_system: false,
-        }
-    }
-}
-
-/// `tun:` section (all 52 keys accepted).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-pub struct RawTun {
-    pub enable: bool,
-    pub device: String,
-    pub stack: String,
-    pub dns_hijack: Vec<String>,
-    pub auto_route: bool,
-    pub auto_detect_interface: bool,
-    pub mtu: u32,
-    pub gso: bool,
-    pub gso_max_size: u32,
-    pub inet4_address: Vec<String>,
-    pub inet6_address: Vec<String>,
-    pub auto_redirect: bool,
-    pub strict_route: bool,
-    pub endpoint_independent_nat: bool,
-    pub udp_timeout: i64,
-    pub icmp_timeout: i64,
-    pub disable_icmp_forwarding: bool,
-    pub file_descriptor: i32,
-    pub recvmsgx: bool,
-    pub sendmsgx: bool,
-    pub processors_per_channel: usize,
-}
-
-impl Default for RawTun {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            device: String::new(),
-            stack: "mixed".to_owned(),
-            dns_hijack: vec!["0.0.0.0:53".to_owned()],
-            auto_route: true,
-            auto_detect_interface: true,
-            mtu: 0,
-            gso: false,
-            gso_max_size: 0,
-            inet4_address: Vec::new(),
-            inet6_address: vec!["fdfe:dcba:9876::1/126".to_owned()],
-            auto_redirect: false,
-            strict_route: false,
-            endpoint_independent_nat: false,
-            udp_timeout: 0,
-            icmp_timeout: 0,
-            disable_icmp_forwarding: false,
-            file_descriptor: 0,
-            recvmsgx: true,
-            sendmsgx: false,
-            processors_per_channel: 1,
         }
     }
 }

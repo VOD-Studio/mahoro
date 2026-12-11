@@ -292,6 +292,76 @@ impl Dialer {
     }
 }
 
+/// An ICMP echo socket connected to one destination.
+#[derive(Debug)]
+pub struct IcmpSocket {
+    socket: UdpSocket,
+    privileged: bool,
+}
+
+impl IcmpSocket {
+    /// Whether the socket is raw. An unprivileged socket has the system choose the identifier
+    /// of each request and only hands over replies that carry it.
+    pub fn privileged(&self) -> bool {
+        self.privileged
+    }
+
+    /// Sends one ICMP message.
+    pub async fn send(&self, message: &[u8]) -> io::Result<()> {
+        self.socket.send(message).await.map(|_| ())
+    }
+
+    /// Receives one ICMP message into `buffer` and returns where it lies. A raw IPv4 socket
+    /// hands over the IP header too, which is skipped.
+    pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<std::ops::Range<usize>> {
+        let size = self.socket.recv(buffer).await?;
+        let start = match (self.privileged, self.socket.peer_addr()?) {
+            (true, SocketAddr::V4(_)) if size > 0 => usize::from(buffer[0] & 0x0f) * 4,
+            _ => 0,
+        };
+        Ok(start.min(size)..size)
+    }
+}
+
+impl Dialer {
+    /// Opens an ICMP echo socket connected to `destination`, with the routing mark and
+    /// interface of the dialer. As sing-tun does on Linux, a raw socket is tried first and an
+    /// unprivileged one is used when raw sockets are not permitted.
+    pub fn connect_icmp(
+        &self,
+        destination: IpAddr,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<IcmpSocket> {
+        let opts = opts.unwrap_or(&self.default_options);
+        let (domain, protocol) = match destination {
+            IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+            IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
+        };
+        let raw = if cfg!(any(target_os = "linux", target_os = "android")) {
+            match Socket::new(domain, Type::RAW, Some(protocol)) {
+                Ok(sock) => Some(sock),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let privileged = raw.is_some();
+        let sock = match raw {
+            Some(sock) => sock,
+            None => Socket::new(domain, Type::DGRAM, Some(protocol))?,
+        };
+        sock.set_nonblocking(true)?;
+        apply_platform_options(&sock, opts, Some(destination))?;
+        sock.connect(&SocketAddr::new(destination, 0).into())?;
+        let std_udp: std::net::UdpSocket = sock.into();
+        Ok(IcmpSocket {
+            socket: UdpSocket::from_std(std_udp)?,
+            privileged,
+        })
+    }
+}
+
 async fn dial_tcp_addr(addr: SocketAddr, opts: &DialOptions) -> io::Result<TcpConnection> {
     let connect = async {
         #[cfg(any(target_os = "linux", target_os = "android"))]

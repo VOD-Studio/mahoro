@@ -1,0 +1,127 @@
+//! A host TUN interface served by a userspace TCP/IP stack.
+//!
+//! The stack takes packets to every destination, the way the forwarders of sing-tun's gVisor
+//! stack do: the host's connections arrive as streams bound to the address they were opened
+//! to, its datagrams with their original destination, and its echo requests as pings to answer.
+
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use ipnet::IpNet;
+use tcpip::tcp::congestion::Algorithm;
+use tcpip::{Clock, Interface, ListenOptions, Local, Prefix, Route, TcpOptions, UdpOptions};
+use tokio::task::JoinSet;
+
+pub use bytes::Bytes;
+pub use tcpip::{Datagram, Ping, Pings, TcpListener, TcpStream, UdpSocket};
+
+/// How a TUN interface is created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceConfig {
+    /// The interface name.
+    pub name: String,
+    /// The MTU of the interface and of the stack behind it.
+    pub mtu: u32,
+    /// The host's addresses on the interface, each with a route to its subnet.
+    pub addresses: Vec<IpNet>,
+    /// Whether the interface hands over TCP and UDP segments larger than the MTU whole.
+    pub offload: bool,
+}
+
+/// The congestion controller of the connections the stack accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Congestion {
+    Reno,
+    Cubic,
+    Bbr,
+}
+
+/// An open TUN interface and the stack that answers for every address behind it.
+pub struct TunDevice {
+    device: xtun::Device,
+    stack: tcpip::Stack,
+    drivers: JoinSet<io::Result<()>>,
+}
+
+impl TunDevice {
+    /// Creates the interface, brings it up with its addresses and starts the stack on it.
+    pub fn open(config: &DeviceConfig) -> io::Result<Self> {
+        let mut builder = xtun::Tun::builder()
+            .name(config.name.clone())
+            .mtu(config.mtu)
+            .offload(config.offload);
+        for address in &config.addresses {
+            builder = builder.address(*address);
+        }
+        let (device, queues) = builder.build()?;
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).map_err(|error| io::Error::other(error.to_string()))?;
+        let clock = Clock::real();
+        let stack = tcpip::Stack::builder(seed)
+            .clock(clock.clone())
+            .build(clock.now());
+        let mtu = usize::try_from(config.mtu).map_err(io::Error::other)?;
+        let interface = stack.add_interface(
+            Interface::ip()
+                .mtu(mtu)
+                .ports(queues.len())
+                .offload(tcpip::xtun::offload(&device))
+                .any_address(true),
+        )?;
+        for default in [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()] {
+            let prefix = Prefix::new(default, 0).map_err(io::Error::other)?;
+            stack.add_route(prefix, Route::through(&interface))?;
+        }
+        let mut drivers = JoinSet::new();
+        for (index, queue) in queues.into_iter().enumerate() {
+            let (reader, writer) = queue.split()?;
+            drivers.spawn(tcpip::drive(interface.port(index), reader, writer));
+        }
+        Ok(Self {
+            device,
+            stack,
+            drivers,
+        })
+    }
+
+    /// The interface name the system gave the device.
+    pub fn name(&self) -> io::Result<String> {
+        self.device.name()
+    }
+
+    /// Takes every TCP connection the host opens through the interface.
+    pub fn listen_tcp(&self, congestion: Option<Congestion>) -> io::Result<TcpListener> {
+        let mut connection = TcpOptions::default();
+        if let Some(congestion) = congestion {
+            connection.congestion = match congestion {
+                Congestion::Reno => Algorithm::Reno,
+                Congestion::Cubic => Algorithm::Cubic,
+                Congestion::Bbr => Algorithm::Bbr,
+            };
+        }
+        Ok(self.stack.tcp_listen(
+            Local::Any,
+            ListenOptions {
+                connection,
+                ..ListenOptions::default()
+            },
+        )?)
+    }
+
+    /// Takes every UDP datagram the host sends through the interface. Answers go out from
+    /// the address and port each datagram names as its source.
+    pub fn bind_udp(&self) -> io::Result<UdpSocket> {
+        Ok(self.stack.udp_bind(Local::Any, UdpOptions::default())?)
+    }
+
+    /// The echo requests the host sends through the interface.
+    pub fn pings(&self) -> io::Result<Pings> {
+        Ok(self.stack.pings()?)
+    }
+
+    /// Stops the stack and closes the interface, once nothing reads or writes it any more.
+    pub async fn close(mut self) {
+        self.drivers.shutdown().await;
+        drop(self.device);
+    }
+}

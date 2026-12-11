@@ -461,6 +461,15 @@ cargo build -p mahoro-cli
 python3 rust/app-cases/rule-provider-parity.py
 ```
 
+## TUN 入站
+
+- 顶层 `tun:` 已在 Linux 接入守护进程。`mahoro-tun` 的 `device` 特性用 `xtun` 创建接口，由 `tcpip` 用户态栈接收发往任意目的地址的 TCP、UDP 和 ICMP 回显，`stack` 的三种取值共用该栈。接口名缺省为 `Meta`，MTU 缺省为 9000，IPv4 地址取 `fake-ip-range` 首地址并改为 `/30`，`inet6-address` 沿用配置加载时的 IPv6 判定。启动和失败日志与参考一致。`/configs` 的 `tun` 报告运行中的接口名和 `gso-max-size`，启动失败时报告 `enable: false`。
+- TCP 和 UDP 按参考元数据进入隧道，类型为 `Tun`，入站名为 `DEFAULT-TUN`。TCP 的入站地址取目的地址，UDP 不带入站地址。UDP 回包以原目的地址为源写回接口，与 SOCKS 等入站共用会话表。`dns-hijack` 按参考规则去掉协议前缀并替换首个 `any`，并追加接口地址的下一个地址的 53 端口。未指定地址的条目劫持所有发往 53 端口的查询。UDP 应答截断到 2048 字节，TCP 按长度帧连续应答且不截断。解析错误沿用 Go `netip.ParseAddrPort` 的文案。
+- 发往接口网段或 FakeIP 的 ICMP 回显，以及启用 `disable-icmp-forwarding` 时的全部回显，均由本地应答。其他目的地址按 `interface-name` 和 `routing-mark` 直连转发，收到对端回包后再应答。与 sing-tun 一致，先使用原始 ICMP 套接字，无权限时改用非特权套接字。
+- 重载和 PATCH 按 `ReCreateTun` 比较排序后的配置。配置相同则保留接口，变化则先关闭旧接口再创建。启动失败时记录错误并报告 TUN 已关闭。`PATCH {"tun":{"enable":false}}` 关闭接口，开启 TUN 的 PATCH 仍返回不可用。守护进程退出时删除接口。
+- 首期未接入 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`，以及 UID、端口范围和 MAC 过滤。启用 TUN 时这些选项和非 Linux 平台返回以 `is unavailable` 结尾的错误，由 Front Door 交给参考实现。`udp-timeout` 与 `endpoint-independent-nat` 暂沿用入站共用的 UDP 会话超时和回包方式。
+- 固定版 Mihomo、独立 Mahoro 和 Front Door 在两个隔离网络命名空间中各通过 **20/20** 项对照，Front Door 回退日志为空。对照覆盖接口属性、`/configs`、TCP/UDP 回显及连接元数据、UDP 与 TCP DNS 劫持、FakeIP、REJECT、ICMP 本地应答与转发、相同与变更配置的重载、无效 `dns-hijack` 后恢复、PATCH 关闭、退出清理和日志。用例同时验证不可用选项使独立 Mahoro 拒绝启动、Front Door 回退。Windows GNU（zig cc 提供 C 工具链）与 Android ARM64 通过严格 Clippy。[TUN 实机对照](app-cases/tun-parity.py) · [ADR-008 修订](DECISIONS.md#adr-008-tun-用户态-tcpip-协议栈首期选型)
+
 ## Wave 2E 交付
 
 - `mahoro-api` 提供版本、配置查询与热更新、代理和代理组选择及延迟测试、规则开关、连接快照及关闭、DNS 查询、缓存清理和持久化存储。连接、流量、内存和日志支持 WebSocket。控制面支持 Bearer、WebSocket 查询令牌和 CORS。
@@ -504,7 +513,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - [版本契约实机用例](app-cases/version-contract.py) 核对 `-v` 原生 Mahoro 输出、`--compat-version` 兼容前缀、构建信息、功能标签、`/version` 及默认 `global-ua`。按 ADR-011，版本号与固定基线的发行标签 `v1.19.34` 一致，用例同时核对 `reference/mihomo` 的标签。历史回放保留原版本快照，并按 ADR-006 在比较时归一化品牌、编译器和功能标签。原始 Rust 输出另由版本用例校验。
 - [配置文件实机对照](app-cases/yaml-config-parity.py) 覆盖 YAML 首文档、空值默认配置、UTF-8 与 UTF-16 BOM，以及文件、标准输入和 Base64 参数。用例还核对启动样例配置、控制面从 UTF-16 文件重载和拒绝零字节文件。
 - [YAML 语法诊断实机对照](app-cases/yaml-diagnostics-parity.py) **25/25**，核对文件、标准输入、Base64 和控制面重载的错误文案及行号。失败重载保留当前运行配置。历史无效 YAML 用例已由 Rust 提供诊断。
-- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**214/214**，另有 20 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
+- 工作区 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 和 `cargo test --workspace` 通过，**289/289**，另有 33 项需单独执行。Windows GNU 目标的 CLI 通过交叉检查，关闭 `proto-wireguard` 的出站构建也通过。
 - 固定 TLS 证书指纹时，匹配到签发证书会继续验证叶证书的签发链及名称。测试覆盖有效链、附带固定签发证书但未经其签发的叶证书，以及名称不匹配。[证书指纹回归](../crates/mahoro-tls/src/ca.rs)
 - 控制面实机对照 **123/123**，VLESS、ECH 和 Sudoku 生成器 **4/4**。控制面用例覆盖 REST 状态码、响应 JSON、鉴权与 CORS、WebSocket 帧、DNS 查询、真实代理流量和连接关闭。独立二进制和 Front Door 均通过，实机用例的 Front Door 回退日志为空。[控制面实机对照](app-cases/controller-parity.py)
 - `/dns/query` 的 `SVCB` 和 `HTTPS` 响应与固定版 Mihomo 对照 **6/6**。AliasMode 保留目标名的 ASCII 标签，ServiceMode 核对 ALPN、端口、地址提示、ECH、`dohpath`、`ohttp` 和私用参数。包含非 UTF-8 字节的 ALPN 在三个响应区段中原样转义。UDP 和 TCP DNS 监听器逐字节转发 ALPN，连续通过 UDP、TCP 和 REST 查询每种记录只触发一次上游请求。Hickory Proto 0.26.4 回移上游的字节存储改动，依赖库测试通过 **234/234**。[RFC 9460 §7.1](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1) · [依赖来源](../vendor/hickory-proto/MAHORO.md) · [DNS 转发实机对照](app-cases/dns-upstream-types-parity.py)
@@ -539,6 +548,7 @@ python3 rust/app-cases/controller-core-upgrade-parity.py --front-door
 cargo build --manifest-path rust/app/Cargo.toml
 python3 rust/app-cases/tunnel-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/named-tunnel-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/tun-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/process-routing-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/http-inbound-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/http-forwarding-parity.py --front-door rust/app/target/debug/mihomo
@@ -811,6 +821,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 Mieru。VLESS XHTTP 还缺 JLS/ShadowTLS/Restls 承载，以及与 WebSocket、gRPC 同端口共存。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

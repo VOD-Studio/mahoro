@@ -13,9 +13,11 @@ workspace = true
 
 [features]
 default = ["tun-userspace"]
-tun-userspace = []
+tun-userspace = ["device"]
 android-cmfa = []
 ip-stack = ["dep:bytes", "dep:futures-util", "dep:getrandom", "dep:ipnet", "dep:tcpip", "dep:tokio", "dep:tokio-smoltcp", "dep:tokio-util"]
+# A host TUN interface whose packets a userspace stack turns into connections and datagrams.
+device = ["dep:bytes", "dep:getrandom", "dep:ipnet", "dep:tcpip", "tcpip/xtun", "dep:tokio", "dep:xtun"]
 [dependencies]
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
@@ -25,4 +27,7 @@ tcpip = { version = "0.2", optional = true }
 tokio = { version = "1", features = ["macros", "rt", "sync"], optional = true }
 tokio-smoltcp = { version = "=0.5.2", default-features = false, features = ["proto-ipv4", "proto-ipv6"], optional = true }
 tokio-util = { version = "0.7", optional = true }
+xtun = { version = "0.2.1", optional = true }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }

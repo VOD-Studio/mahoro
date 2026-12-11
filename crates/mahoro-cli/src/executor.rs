@@ -38,6 +38,7 @@ use crate::firewall::Firewall;
 
 mod named_proxy;
 mod service_ports;
+mod tun;
 
 #[derive(Clone, Copy)]
 enum Inbound {
@@ -823,6 +824,7 @@ pub struct Executor {
     global_shadowsocks: Arc<Mutex<named_proxy::GlobalShadowsocks>>,
     global_vmess: Arc<Mutex<named_proxy::GlobalVmess>>,
     global_tuic: Arc<Mutex<named_proxy::GlobalTuic>>,
+    tun: Arc<Mutex<tun::TunSlot>>,
     #[cfg(target_os = "linux")]
     firewall: Firewall,
     source: Arc<ConfigSource>,
@@ -911,6 +913,8 @@ impl Executor {
         global_tuic
             .update(&raw.tuic_server, rx.clone(), &home)
             .await;
+        let mut tun = tun::TunSlot::default();
+        tun.update(&raw, rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(
@@ -932,6 +936,7 @@ impl Executor {
             global_shadowsocks: Arc::new(Mutex::new(global_shadowsocks)),
             global_vmess: Arc::new(Mutex::new(global_vmess)),
             global_tuic: Arc::new(Mutex::new(global_tuic)),
+            tun: Arc::new(Mutex::new(tun)),
             #[cfg(target_os = "linux")]
             firewall,
             source: Arc::new(source),
@@ -971,6 +976,11 @@ impl Executor {
                 // Parsing that string as a listener URL closes the listener.
                 raw.ss_config.clear();
                 raw.vmess_config.clear();
+                // A `tun` object that does not enable TUN disables it.
+                let tun_patched = patch.tun.is_some();
+                if tun_patched {
+                    raw.tun.enable = false;
+                }
                 patch.apply_to(&mut raw);
                 if let Some(tuic_patch) = tuic_patch {
                     tuic_patch.apply_to(&mut raw.tuic_server);
@@ -979,6 +989,9 @@ impl Executor {
                 live.sniffing_configured = configured;
                 self.replace_listeners(&mut listeners, live, false).await?;
                 self.update_global_proxies().await;
+                if tun_patched {
+                    self.update_tun().await;
+                }
                 Ok(())
             }
             ConfigChange::Reload {
@@ -1072,6 +1085,8 @@ impl Executor {
         if reload_global_proxies {
             self.update_global_proxies().await;
         }
+        // The reference recreates TUN whether or not the reload is forced.
+        self.update_tun().await;
         self.tunnels
             .lock()
             .await
@@ -1105,6 +1120,21 @@ impl Executor {
             .await
             .update(&raw.tuic_server, self.live.subscribe(), &self.home)
             .await;
+    }
+
+    async fn update_tun(&self) {
+        let raw = self.current().raw;
+        self.tun
+            .lock()
+            .await
+            .update(&raw, self.live.subscribe())
+            .await;
+    }
+
+    /// Stops the TUN listener and removes its interface.
+    pub(crate) async fn stop_tun(&self) {
+        let _listeners = self.listeners.lock().await;
+        self.tun.lock().await.close().await;
     }
 
     #[cfg(target_os = "linux")]
@@ -1356,6 +1386,10 @@ impl ConfigRuntime for Executor {
         Box::pin(async { self.global_tuic.lock().await.controller_config() })
     }
 
+    fn tun_device(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { self.tun.lock().await.device() })
+    }
+
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {
@@ -1466,8 +1500,8 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     {
         return Err("transparent listeners are unavailable on this platform".to_owned());
     }
-    if raw.tun.enable
-        || GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
+    tun::ensure_supported(&raw.tun)?;
+    if GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {
             !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
         })

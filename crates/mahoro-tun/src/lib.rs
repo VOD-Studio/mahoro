@@ -1,5 +1,7 @@
 //! Cross-platform TUN device, smoltcp userspace TCP/IP stack, and OS route automation.
 
+#[cfg(feature = "device")]
+pub mod device;
 #[cfg(feature = "ip-stack")]
 pub mod ip_stack;
 

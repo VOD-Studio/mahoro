@@ -549,6 +549,7 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         servers.drain(Duration::from_secs(2)).await;
     }
     servers.stop().await;
+    executor.stop_tun().await;
     #[cfg(target_os = "linux")]
     executor.stop_firewall().await?;
     if restart.is_none() {

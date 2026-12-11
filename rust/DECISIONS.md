@@ -49,6 +49,7 @@ Status: accepted (2026-12-08)
 Context: Rust 无原生 `gvisor` 协议栈，而 `tun.stack` 需兼容 `system`、`gvisor` 与 `mixed`。
 Decision: `system` 栈使用 OS 原生路由与本地 socket；`gvisor` 与 `mixed` 的用户态栈首期统一采用纯 Rust **`smoltcp`** 实现。若 Phase 3 压测显示高并发吞吐不达标，再作为可选 feature 引入 `lwip` 后端。
 Consequences: 避免早期引入 C 协议栈绑定复杂度，保障内存安全与跨平台一致性。
+Amendment (2026-12-11): 首个 TUN 切片改用纯 Rust 的 `tcpip` 0.2（MIT，`#![forbid(unsafe_code)]`，WireGuard 出站已在使用）作为用户态栈，配合同作者的 `xtun` 0.2.1（MIT）创建和读写设备。`tcpip` 可接收发往任意目的地址的 TCP 和 UDP，提供 ICMP 回显队列和 GSO 卸载，与 sing-tun gVisor 转发器的行为直接对应；`smoltcp` 需要自行实现任意地址接收和逐连接套接字管理。`system`、`gvisor` 与 `mixed` 暂共用该栈，压测后再评估 `system` 的原生实现。
 
 ## ADR-009: 本地持久化缓存替换（`bbolt` → `redb`）
 Status: accepted (2026-12-08)

@@ -114,12 +114,23 @@ async fn answer(resolver: &DnsResolver, wire: &[u8], udp: bool) -> Option<Vec<u8
 
 /// Resolves a DNS packet received by a relay such as the controller's DoH endpoint.
 pub async fn relay_dns_packet(resolver: &DnsResolver, wire: &[u8]) -> Result<Vec<u8>, String> {
+    relay_dns_message(resolver, wire, true).await
+}
+
+/// Resolves a relayed DNS message. A datagram answer is cut to the size the query allows;
+/// one for a stream, such as hijacked TCP DNS, is whole.
+pub async fn relay_dns_message(
+    resolver: &DnsResolver,
+    wire: &[u8],
+    datagram: bool,
+) -> Result<Vec<u8>, String> {
     let query = decode_relay(wire)?;
     let result = timeout(DEFAULT_DNS_TIMEOUT, resolver.exchange(&query)).await;
     let (mut response, limit) = match result {
         Ok(Ok(mut response)) => {
             add_edns(&query, &mut response);
-            (response, Some(query.max_payload().min(SAFE_RELAY_SIZE)))
+            let limit = datagram.then(|| query.max_payload().min(SAFE_RELAY_SIZE));
+            (response, limit)
         }
         _ => (error_response(&query, ResponseCode::ServFail), None),
     };

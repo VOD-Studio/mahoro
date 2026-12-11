@@ -54,6 +54,10 @@ pub trait ConfigRuntime: Send + Sync {
     fn tuic_listener_config(&self) -> BoxFuture<'_, Option<RawTuicServer>> {
         Box::pin(async { None })
     }
+    /// The interface of the running TUN listener, if one runs.
+    fn tun_device(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
     fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("External UI updating is unavailable".to_owned()) })
     }

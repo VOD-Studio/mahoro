@@ -66,6 +66,8 @@ enum Reply {
     },
     Roaming(Arc<RoamingReply>),
     Transparent,
+    /// Answers go back into a TUN interface from the address they came from.
+    Tun(TunSocket),
 }
 
 struct RoamingReply {
@@ -177,7 +179,7 @@ impl UdpSessions {
                         format,
                     },
                 };
-                self.forward(peer, local, ingress, reply, 0);
+                self.forward(peer, Some(local), ingress, reply, 0);
             }
         }
     }
@@ -195,7 +197,7 @@ impl UdpSessions {
             if let Some(packet) = transparent::recv_udp(&socket, &mut buffer, &mut control).await? {
                 self.forward(
                     packet.peer,
-                    local,
+                    Some(local),
                     UdpIngress {
                         target: SocksAddr::from_socket_addr(packet.target),
                         payload: Cow::Borrowed(&buffer[..packet.size]),
@@ -213,10 +215,21 @@ impl UdpSessions {
         }
     }
 
+    /// Routes a datagram the host sent through a TUN interface. Answers go back into the
+    /// interface from where they came.
+    pub(crate) fn forward_tun(
+        &self,
+        peer: SocketAddr,
+        ingress: UdpIngress<'_>,
+        socket: mahoro_tun::device::UdpSocket,
+    ) {
+        self.forward(peer, None, ingress, Reply::Tun(TunSocket(socket)), 0);
+    }
+
     fn forward(
         &self,
         peer: SocketAddr,
-        local: SocketAddr,
+        local: Option<SocketAddr>,
         ingress: UdpIngress<'_>,
         reply: Reply,
         dscp: u8,
@@ -225,7 +238,7 @@ impl UdpSessions {
             return;
         }
         let (peer, local) = match &reply {
-            Reply::Roaming(route) => (route.source, route.local),
+            Reply::Roaming(route) => (route.source, Some(route.local)),
             _ => (peer, local),
         };
         let source = match peer.ip().to_canonical() {
@@ -255,10 +268,15 @@ impl UdpSessions {
             &packet.target,
             ingress.inbound_type,
             source,
-            local,
+            local.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
             &ingress.name,
             ingress.user,
         );
+        if local.is_none() {
+            // A TUN datagram has no listener address.
+            metadata.in_ip = None;
+            metadata.in_port = 0;
+        }
         metadata.network = Network::Udp;
         metadata.raw_src_addr = Some(source);
         metadata.raw_dst_addr = packet
@@ -368,6 +386,7 @@ impl WriteBack {
                 send_datagram(peer, route.sender.clone(), packet).await
             }
             Reply::Transparent => self.reply_socket(origin)?.send(&payload).await.map(|_| ()),
+            Reply::Tun(socket) => socket.send(origin, self.peer, payload).await,
         }
     }
 
@@ -417,6 +436,26 @@ impl WriteBack {
         });
         state.sockets.insert(origin, socket.clone());
         Ok(socket)
+    }
+}
+
+/// The socket of a TUN interface's stack that takes every datagram.
+#[derive(Clone)]
+pub(crate) struct TunSocket(mahoro_tun::device::UdpSocket);
+
+impl TunSocket {
+    /// Writes an answer from `origin` to the host's `peer`. An answer from an address of the
+    /// other family than the peer's, which no IP packet can carry, is dropped.
+    async fn send(&self, origin: SocketAddr, peer: SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+        let origin = match (origin.ip().to_canonical(), peer) {
+            (IpAddr::V4(ip), SocketAddr::V6(_)) => {
+                SocketAddr::new(ip.to_ipv6_mapped().into(), origin.port())
+            }
+            (IpAddr::V6(_), SocketAddr::V4(_)) => return Ok(()),
+            (ip, _) => SocketAddr::new(ip, origin.port()),
+        };
+        let datagram = mahoro_tun::device::Datagram::new(origin, peer, payload.into());
+        self.0.send(&[datagram]).await.map_err(io::Error::from)
     }
 }
 

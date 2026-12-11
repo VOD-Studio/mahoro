@@ -40,6 +40,7 @@ axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
+ipnet = "2"
 mahoro-api = { path = "../mahoro-api" }
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
