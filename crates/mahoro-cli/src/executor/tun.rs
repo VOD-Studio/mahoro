@@ -1,8 +1,9 @@
-//! The top-level TUN listener, recreated as `listener.ReCreateTun` does.
+//! The top-level and named TUN listeners and their Linux network state.
 
 #[cfg(target_os = "linux")]
 mod resolved_dns;
 
+use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::ops::RangeInclusive;
 #[cfg(target_os = "linux")]
@@ -18,10 +19,11 @@ use mahoro_common::structure::parse_go_uint32;
 #[cfg(target_os = "linux")]
 use mahoro_core::config::quote_diagnostic;
 use mahoro_core::config::{
-    DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, RawConfig, RawTun, check_dns_mode, parse_dns_hijack,
-    tun_inet4_address,
+    DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, NamedTunConfig, RawConfig, RawTun, check_dns_mode,
+    parse_dns_hijack, tun_inet4_address,
 };
 use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
+use mahoro_inbound::tunnel::TunnelRoute;
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
@@ -43,11 +45,7 @@ const ICMP_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct TunSlot {
     /// `LastTunConf`: the sorted configuration and interface address, disabled after a failed start.
     last: Option<(RawTun, String)>,
-    #[cfg(target_os = "linux")]
-    routing: Option<TunRouting>,
-    #[cfg(target_os = "linux")]
-    interface_monitor: Option<InterfaceMonitor>,
-    listener: Option<TunListener>,
+    active: Option<TunRuntime>,
 }
 
 impl TunSlot {
@@ -65,14 +63,21 @@ impl TunSlot {
         }
         self.close().await;
         if tun.enable {
-            match self.start(&tun, &inet4, live).await {
-                Ok((listener, address)) => {
+            match TunRuntime::start(
+                &tun,
+                std::slice::from_ref(&inet4),
+                TunnelRoute::default(),
+                live,
+            )
+            .await
+            {
+                Ok((active, address)) => {
                     log(
                         raw,
                         LogLevel::Info,
                         &format!("[TUN] Tun adapter listening at: {address}"),
                     );
-                    self.listener = Some(listener);
+                    self.active = Some(active);
                 }
                 Err(error) => {
                     log(
@@ -87,13 +92,105 @@ impl TunSlot {
         self.last = Some((tun, inet4));
     }
 
-    async fn start(
+    /// The interface of the running listener.
+    pub(super) fn device(&self) -> Option<String> {
+        self.active
+            .as_ref()
+            .map(|active| active.listener.name().to_owned())
+    }
+
+    pub(super) fn controller_config(&self) -> Option<RunningTunConfig> {
+        let (config, inet4) = self.last.as_ref()?;
+        let device = self.device()?;
+        Some(RunningTunConfig {
+            device: if config.file_descriptor == 0 {
+                device
+            } else {
+                config.device.clone()
+            },
+            raw: config.clone(),
+            inet4_address: inet4.clone(),
+        })
+    }
+
+    /// Stops the listener and releases its network resources.
+    pub(super) async fn close(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.close().await;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NamedTunListeners {
+    active: HashMap<String, (NamedTunConfig, TunRuntime)>,
+}
+
+impl NamedTunListeners {
+    pub(super) async fn update(
         &mut self,
-        tun: &RawTun,
-        inet4: &str,
+        configs: Vec<NamedTunConfig>,
         live: watch::Receiver<Arc<Live>>,
-    ) -> Result<(TunListener, String), String> {
-        let mut options = listener_options(tun, inet4)?;
+    ) {
+        let mut previous = std::mem::take(&mut self.active);
+        for config in configs {
+            let name = config.listener.name.clone();
+            if let Some((old, active)) = previous.remove(&name) {
+                if old == config {
+                    self.active.insert(name, (old, active));
+                    continue;
+                }
+                active.close().await;
+            }
+            let route = TunnelRoute {
+                name: Some(name.clone()),
+                proxy: config.listener.proxy.clone(),
+                rule: config.listener.rule.clone(),
+            };
+            match TunRuntime::start(&config.tun, &config.inet4_address, route, live.clone()).await {
+                Ok((active, address)) => {
+                    log(
+                        &live.borrow().running.raw,
+                        LogLevel::Info,
+                        &format!("Tun[{name}] proxy listening at: {address}"),
+                    );
+                    self.active.insert(name, (config, active));
+                }
+                Err(error) => log(
+                    &live.borrow().running.raw,
+                    LogLevel::Error,
+                    &format!("Listener {name} listen err: {error}"),
+                ),
+            }
+        }
+        for (_, active) in previous.into_values() {
+            active.close().await;
+        }
+    }
+
+    pub(super) async fn close(&mut self) {
+        for (_, (_, active)) in self.active.drain() {
+            active.close().await;
+        }
+    }
+}
+
+struct TunRuntime {
+    #[cfg(target_os = "linux")]
+    routing: Option<TunRouting>,
+    #[cfg(target_os = "linux")]
+    interface_monitor: Option<InterfaceMonitor>,
+    listener: TunListener,
+}
+
+impl TunRuntime {
+    async fn start(
+        tun: &RawTun,
+        inet4: &[String],
+        route: TunnelRoute,
+        live: watch::Receiver<Arc<Live>>,
+    ) -> Result<(Self, String), String> {
+        let mut options = listener_options(tun, inet4, route)?;
         #[cfg(target_os = "linux")]
         let filters = RouteFilters::parse(tun)?;
         #[cfg(target_os = "linux")]
@@ -106,7 +203,7 @@ impl TunSlot {
             Arc::new(move || active.borrow().running.tunnel.clone()),
         )?;
         #[cfg(target_os = "linux")]
-        {
+        let (routing, interface_monitor) = {
             let monitor = if tun.auto_route || tun.auto_detect_interface {
                 let active = live.clone();
                 let notify = move |name: Option<&str>| {
@@ -142,9 +239,9 @@ impl TunSlot {
             } else {
                 None
             };
-            if tun.file_descriptor == 0 {
+            let routing = if tun.file_descriptor == 0 {
                 match TunRouting::start(&listener, &options, tun, &filters) {
-                    Ok(routing) => self.routing = Some(routing),
+                    Ok(routing) => Some(routing),
                     Err(error) => {
                         if let Some(monitor) = monitor {
                             monitor.close().await;
@@ -153,9 +250,11 @@ impl TunSlot {
                         return Err(format!("configure tun interface: {error}"));
                     }
                 }
-            }
-            self.interface_monitor = monitor;
-        }
+            } else {
+                None
+            };
+            (routing, monitor)
+        };
         if !tun.auto_detect_interface {
             live.borrow().running.tunnel.resolver().reset_connections();
         }
@@ -175,43 +274,26 @@ impl TunSlot {
             tun.stack_name(),
             tun.dns_mode,
         );
-        Ok((listener, address))
+        let active = Self {
+            #[cfg(target_os = "linux")]
+            routing,
+            #[cfg(target_os = "linux")]
+            interface_monitor,
+            listener,
+        };
+        Ok((active, address))
     }
 
-    /// The interface of the running listener.
-    pub(super) fn device(&self) -> Option<String> {
-        self.listener
-            .as_ref()
-            .map(|listener| listener.name().to_owned())
-    }
-
-    pub(super) fn controller_config(&self) -> Option<RunningTunConfig> {
-        let (config, inet4) = self.last.as_ref()?;
-        let device = self.device()?;
-        Some(RunningTunConfig {
-            device: if config.file_descriptor == 0 {
-                device
-            } else {
-                config.device.clone()
-            },
-            raw: config.clone(),
-            inet4_address: inet4.clone(),
-        })
-    }
-
-    /// Stops the listener and releases its network resources.
-    pub(super) async fn close(&mut self) {
+    async fn close(self) {
         #[cfg(target_os = "linux")]
-        if let Some(routing) = self.routing.take() {
+        if let Some(routing) = self.routing {
             routing.close();
         }
         #[cfg(target_os = "linux")]
-        if let Some(monitor) = self.interface_monitor.take() {
+        if let Some(monitor) = self.interface_monitor {
             monitor.close().await;
         }
-        if let Some(listener) = self.listener.take() {
-            listener.close().await;
-        }
+        self.listener.close().await;
     }
 }
 
@@ -462,19 +544,23 @@ fn route_prefixes(fields: [&[String]; 3]) -> std::io::Result<Vec<IpNet>> {
         .collect()
 }
 
-fn listener_options(tun: &RawTun, inet4: &str) -> Result<TunOptions, String> {
+fn listener_options(
+    tun: &RawTun,
+    inet4: &[String],
+    route: TunnelRoute,
+) -> Result<TunOptions, String> {
     check_dns_mode(&tun.dns_mode)?;
     let dns_hijack = parse_dns_hijack(&tun.dns_hijack)?;
-    let inet4_address: Vec<IpNet> = vec![inet4.parse().map_err(|error| format!("{error}"))?];
-    let inet6_address = tun
-        .inet6_address
-        .iter()
-        .map(|prefix| {
-            prefix
-                .parse::<IpNet>()
-                .map_err(|_| format!("netip.ParsePrefix({prefix:?}): invalid prefix"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let parse_addresses = |prefixes: &[String]| {
+        prefixes
+            .iter()
+            .map(|prefix| {
+                prefix
+                    .parse::<IpNet>()
+                    .map_err(|_| format!("netip.ParsePrefix({prefix:?}): invalid prefix"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
     let device = if tun.device.is_empty() {
         DEFAULT_TUN_DEVICE.to_owned()
     } else {
@@ -493,12 +579,13 @@ fn listener_options(tun: &RawTun, inet4: &str) -> Result<TunOptions, String> {
         device,
         mtu,
         gso: tun.gso,
-        inet4_address,
-        inet6_address,
+        inet4_address: parse_addresses(inet4)?,
+        inet6_address: parse_addresses(&tun.inet6_address)?,
         dns_hijack,
         disable_icmp_forwarding: tun.disable_icmp_forwarding,
         icmp_timeout,
         congestion: None,
+        route,
     })
 }
 

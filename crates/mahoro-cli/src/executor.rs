@@ -39,8 +39,6 @@ use crate::firewall::Firewall;
 mod named_proxy;
 mod service_ports;
 mod tun;
-#[cfg(target_os = "linux")]
-pub(crate) use tun::validate_route_indices as validate_tun_route_indices;
 
 #[derive(Clone, Copy)]
 enum Inbound {
@@ -836,6 +834,7 @@ pub struct Executor {
     global_vmess: Arc<Mutex<named_proxy::GlobalVmess>>,
     global_tuic: Arc<Mutex<named_proxy::GlobalTuic>>,
     tun: Arc<Mutex<tun::TunSlot>>,
+    named_tun: Arc<Mutex<tun::NamedTunListeners>>,
     #[cfg(target_os = "linux")]
     firewall: Firewall,
     source: Arc<ConfigSource>,
@@ -937,6 +936,8 @@ impl Executor {
             .await;
         let mut tun = tun::TunSlot::default();
         tun.update(&raw, rx.clone()).await;
+        let mut named_tun = tun::NamedTunListeners::default();
+        named_tun.update(config.named_tun, rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
         tunnels
             .update(
@@ -959,6 +960,7 @@ impl Executor {
             global_vmess: Arc::new(Mutex::new(global_vmess)),
             global_tuic: Arc::new(Mutex::new(global_tuic)),
             tun: Arc::new(Mutex::new(tun)),
+            named_tun: Arc::new(Mutex::new(named_tun)),
             #[cfg(target_os = "linux")]
             firewall,
             source: Arc::new(source),
@@ -1112,6 +1114,11 @@ impl Executor {
         }
         // The reference recreates TUN whether or not the reload is forced.
         self.update_tun().await;
+        self.named_tun
+            .lock()
+            .await
+            .update(config.named_tun, self.live.subscribe())
+            .await;
         self.tunnels
             .lock()
             .await
@@ -1164,9 +1171,10 @@ impl Executor {
             .await;
     }
 
-    /// Stops the TUN listener and removes its interface.
+    /// Stops the top-level and named TUN interfaces.
     pub(crate) async fn stop_tun(&self) {
         let _listeners = self.listeners.lock().await;
+        self.named_tun.lock().await.close().await;
         self.tun.lock().await.close().await;
     }
 
@@ -1526,6 +1534,15 @@ pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, Stri
     crate::read_config_file(&resolved).map_err(|error| error.to_string())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_tun_route_indices(config: &ValidatedConfig) -> Result<(), String> {
+    tun::validate_route_indices(&config.raw.tun)?;
+    for inbound in &config.named_tun {
+        tun::validate_route_indices(&inbound.tun)?;
+    }
+    Ok(())
+}
+
 pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
     let raw = &config.raw;
     if !cfg!(any(target_os = "linux", target_os = "android"))
@@ -1534,9 +1551,12 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         return Err("transparent listeners are unavailable on this platform".to_owned());
     }
     tun::ensure_supported(&raw.tun)?;
+    for inbound in &config.named_tun {
+        tun::ensure_supported(&inbound.tun)?;
+    }
     if GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "sudoku" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "tun" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "sudoku" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());

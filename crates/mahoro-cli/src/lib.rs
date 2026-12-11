@@ -591,7 +591,7 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
     }
     let config = settings.load().ok()?;
     #[cfg(target_os = "linux")]
-    if let Err(error) = executor::validate_tun_route_indices(&config.raw.tun) {
+    if let Err(error) = executor::validate_tun_route_indices(&config) {
         eprintln!("{error}");
         return Some(ExitCode::FAILURE);
     }

@@ -27,6 +27,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::canonical_socket_addr;
+use crate::tunnel::TunnelRoute;
 use crate::udp::{UdpIngress, UdpSessions};
 
 /// The inbound name of the TUN listener.
@@ -53,6 +54,7 @@ pub struct TunOptions {
     pub disable_icmp_forwarding: bool,
     pub icmp_timeout: Duration,
     pub congestion: Option<Congestion>,
+    pub route: TunnelRoute,
 }
 
 /// A TUN interface and the tasks that route what arrives on it.
@@ -115,6 +117,7 @@ impl TunListener {
             disable_icmp_forwarding: options.disable_icmp_forwarding,
             icmp_timeout: options.icmp_timeout,
             tunnel,
+            route: options.route.clone(),
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(serve_tcp(tcp, handler.clone()));
@@ -180,9 +183,33 @@ struct Handler {
     disable_icmp_forwarding: bool,
     icmp_timeout: Duration,
     tunnel: CurrentTunnel,
+    route: TunnelRoute,
 }
 
 impl Handler {
+    fn inbound_name(&self) -> &str {
+        self.route.name.as_deref().unwrap_or(INBOUND_NAME)
+    }
+
+    fn tcp_metadata(&self, peer: SocketAddr, local: SocketAddr) -> Metadata {
+        Metadata {
+            network: Network::Tcp,
+            inbound_type: InboundType::Tun,
+            src_ip: Some(peer.ip()),
+            src_port: peer.port(),
+            dst_ip: Some(local.ip()),
+            dst_port: local.port(),
+            in_ip: Some(local.ip()),
+            in_port: local.port(),
+            in_name: self.inbound_name().to_owned(),
+            raw_src_addr: Some(peer),
+            raw_dst_addr: Some(local),
+            special_proxy: self.route.proxy.clone(),
+            special_rules: self.route.rule.clone(),
+            ..Default::default()
+        }
+    }
+
     fn hijacks_dns(&self, target: SocketAddr) -> bool {
         self.dns
             .iter()
@@ -213,34 +240,17 @@ async fn serve_tcp(listener: TcpListener, handler: Handler) {
         let peer = canonical_socket_addr(incoming.peer_addr());
         let local = canonical_socket_addr(incoming.local_addr());
         let tunnel = (handler.tunnel)();
-        let hijack = handler.hijacks_dns(local);
+        let metadata = (!handler.hijacks_dns(local)).then(|| handler.tcp_metadata(peer, local));
         connections.spawn(async move {
             let Ok(stream) = incoming.accept().await else {
                 return;
             };
-            if hijack {
+            if let Some(metadata) = metadata {
+                let _ = tunnel.handle_tcp(stream, metadata).await;
+            } else {
                 relay_dns_stream(stream, &tunnel).await;
-                return;
             }
-            let _ = tunnel.handle_tcp(stream, tcp_metadata(peer, local)).await;
         });
-    }
-}
-
-fn tcp_metadata(peer: SocketAddr, local: SocketAddr) -> Metadata {
-    Metadata {
-        network: Network::Tcp,
-        inbound_type: InboundType::Tun,
-        src_ip: Some(peer.ip()),
-        src_port: peer.port(),
-        dst_ip: Some(local.ip()),
-        dst_port: local.port(),
-        in_ip: Some(local.ip()),
-        in_port: local.port(),
-        in_name: INBOUND_NAME.to_owned(),
-        raw_src_addr: Some(peer),
-        raw_dst_addr: Some(local),
-        ..Default::default()
     }
 }
 
@@ -315,10 +325,10 @@ async fn serve_udp(socket: UdpSocket, handler: Handler) {
                     target: SocksAddr::from_socket_addr(dst),
                     payload: payload.into(),
                     inbound_type: InboundType::Tun,
-                    name: INBOUND_NAME.to_owned(),
+                    name: handler.inbound_name().to_owned(),
                     user: String::new(),
-                    proxy: String::new(),
-                    rule: String::new(),
+                    proxy: handler.route.proxy.clone(),
+                    rule: handler.route.rule.clone(),
                     tunnel: tunnel.clone(),
                 },
                 socket.clone(),
@@ -427,6 +437,7 @@ mod tests {
             disable_icmp_forwarding: false,
             icmp_timeout: Duration::from_secs(10),
             tunnel: Arc::new(|| unreachable!()),
+            route: TunnelRoute::default(),
         };
         assert!(handler.hijacks_dns("1.1.1.1:53".parse().unwrap()));
         assert!(handler.hijacks_dns("0.0.0.0:5353".parse().unwrap()));
