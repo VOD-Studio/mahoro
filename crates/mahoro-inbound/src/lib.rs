@@ -16,6 +16,7 @@ pub mod shadowquic;
 pub mod shadowsocks;
 pub mod snell;
 pub mod socks;
+pub mod sudoku;
 pub mod tlsmirror;
 pub mod trojan;
 pub mod tuic;

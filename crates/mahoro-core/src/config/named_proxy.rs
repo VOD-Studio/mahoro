@@ -13,7 +13,9 @@ use mahoro_transport::{mekya, mkcp};
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
 };
-use super::{ConfigError, NamedHysteria2, NamedShadowQuic, NamedTuic, RawTls, named_hysteria2};
+use super::{
+    ConfigError, NamedHysteria2, NamedShadowQuic, NamedSudoku, NamedTuic, RawTls, named_hysteria2,
+};
 
 /// Proxy listener declared under `listeners:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub struct NamedProxyConfig {
     pub tlsmirror: Option<TlsMirrorListener>,
     pub shadowsocks: Option<NamedShadowsocks>,
     pub snell: Option<NamedSnell>,
+    pub sudoku: Option<NamedSudoku>,
     pub shadowquic: Option<NamedShadowQuic>,
     pub hysteria2: Option<NamedHysteria2>,
     pub tuic: Option<NamedTuic>,
@@ -382,6 +385,7 @@ pub enum NamedProxyProtocol {
     Snell {
         extra_transport: bool,
     },
+    Sudoku,
     ShadowQuic,
     Hysteria2,
     Tuic,
@@ -407,6 +411,7 @@ impl NamedProxyConfig {
         let is_vmess = kind == "vmess";
         let is_shadowsocks = kind == "shadowsocks";
         let is_snell = kind == "snell";
+        let is_sudoku = kind == "sudoku";
         let is_shadowquic = kind == "shadowquic";
         let is_hysteria2 = kind == "hysteria2";
         let is_tuic = kind == "tuic";
@@ -430,7 +435,7 @@ impl NamedProxyConfig {
             decode_anytls_users(fields.get("users"), &mut errors)
         } else if is_hysteria2 || is_tuic {
             collect_error(&mut errors, named_hysteria2::users(fields.get("users")))
-        } else if is_shadowsocks || is_snell || is_vless || is_vmess || is_realm {
+        } else if is_shadowsocks || is_snell || is_sudoku || is_vless || is_vmess || is_realm {
             None
         } else {
             collect_error(&mut errors, decode_users(fields.get("users"), user_fields))
@@ -451,6 +456,7 @@ impl NamedProxyConfig {
         let mut tlsmirror = None;
         let mut shadowsocks = None;
         let mut snell = None;
+        let mut sudoku = None;
         let mut shadowquic = None;
         let mut hysteria2 = None;
         let mut tuic = None;
@@ -463,6 +469,10 @@ impl NamedProxyConfig {
             } else {
                 NamedProxyProtocol::Mixed { udp }
             }
+        } else if is_sudoku {
+            sudoku = Some(NamedSudoku::decode(&fields, &mut errors));
+            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            NamedProxyProtocol::Sudoku
         } else if is_shadowquic {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             shadowquic = collect_error(&mut errors, NamedShadowQuic::decode(&fields).map(Some));
@@ -662,7 +672,7 @@ impl NamedProxyConfig {
             NamedProxyProtocol::Http
         };
         let mut text = |key| collect_error(&mut errors, decode_text(&fields, key, key));
-        let tls = if is_shadowsocks || is_snell || is_shadowquic {
+        let tls = if is_shadowsocks || is_snell || is_sudoku || is_shadowquic {
             RawTls::default()
         } else {
             RawTls {
@@ -686,10 +696,17 @@ impl NamedProxyConfig {
             &["cipher", "name"]
         } else if is_snell {
             &["name", "psk"]
+        } else if is_sudoku {
+            &["key", "name"]
         } else {
             &["name"]
         };
         let listener = NamedListenerConfig::decode(index, &fields, errors, required)?;
+        if sudoku.as_ref().is_some_and(NamedSudoku::missing_key) {
+            return Err(ConfigError::ReferenceDiagnostic(format!(
+                "listener {index}: sudoku inbound requires key"
+            )));
+        }
         if let Some(snell) = &snell
             && !(1..=6).contains(&snell.version)
         {
@@ -729,6 +746,7 @@ impl NamedProxyConfig {
             tlsmirror,
             shadowsocks,
             snell,
+            sudoku,
             shadowquic,
             hysteria2,
             tuic,

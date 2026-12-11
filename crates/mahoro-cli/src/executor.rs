@@ -1525,7 +1525,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     tun::ensure_supported(&raw.tun)?;
     if GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
         || raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "sudoku" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());
@@ -1593,6 +1593,14 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         )
     }) {
         return Err("requested Snell inbound transport is unavailable".to_owned());
+    }
+    if config.named_proxy.iter().any(|proxy| {
+        proxy
+            .sudoku
+            .as_ref()
+            .is_some_and(|sudoku| !sudoku.transport_is_available())
+    }) {
+        return Err("requested Sudoku inbound HTTPMask mode is unavailable".to_owned());
     }
     if !cfg!(feature = "controller-ech")
         && config.named_proxy.iter().any(|proxy| {

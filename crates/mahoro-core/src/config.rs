@@ -31,6 +31,7 @@ mod named_hysteria2;
 mod named_proxy;
 mod named_realm;
 mod named_shadowquic;
+mod named_sudoku;
 mod named_tuic;
 mod named_tunnel;
 mod tun;
@@ -47,6 +48,7 @@ pub use named_proxy::{
 };
 pub use named_realm::NamedRealm;
 pub use named_shadowquic::NamedShadowQuic;
+pub use named_sudoku::{NamedSudoku, SudokuServerTransport};
 pub use named_tuic::{NamedTuic, build_server_options as tuic_server_options};
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
@@ -943,6 +945,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "anytls"
                         | "shadowsocks"
                         | "snell"
+                        | "sudoku"
                         | "shadowquic"
                         | "hysteria2"
                         | "hysteria2-realm"

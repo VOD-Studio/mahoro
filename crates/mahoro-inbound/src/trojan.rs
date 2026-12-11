@@ -1,5 +1,6 @@
 //! Authenticated TCP and UDP sessions accepted by a named Trojan listener.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -505,28 +506,41 @@ where
 }
 
 pub(crate) async fn route_datagrams(
-    mut reader: impl DatagramInput,
+    reader: impl DatagramInput,
     metadata: Metadata,
     tunnel: Arc<Tunnel>,
+    replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+) -> io::Result<()> {
+    route_datagrams_current(reader, metadata, || Cow::Borrowed(&tunnel), replies).await
+}
+
+pub(crate) async fn route_datagrams_current<'a>(
+    mut reader: impl DatagramInput,
+    metadata: Metadata,
+    current_tunnel: impl Fn() -> Cow<'a, Arc<Tunnel>> + Send + Sync,
     replies: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) -> io::Result<()> {
     let can_reply = reader.can_reply();
     let mut receive = async || {
         loop {
             let (target, payload) = reader.receive().await?;
+            let tunnel = current_tunnel();
             if tunnel.accepts_udp_target(&target) {
-                return Ok::<_, io::Error>(UdpPacket {
-                    target,
-                    payload,
-                    resolver: tunnel.resolver().clone(),
-                    reply: (),
-                });
+                return Ok::<_, io::Error>((
+                    UdpPacket {
+                        target,
+                        payload,
+                        resolver: tunnel.resolver().clone(),
+                        reply: (),
+                    },
+                    tunnel,
+                ));
             }
         }
     };
     let mut pending = None;
     loop {
-        let first = match pending.take() {
+        let (first, tunnel) = match pending.take() {
             Some(first) => first,
             None => receive().await?,
         };
@@ -542,14 +556,14 @@ pub(crate) async fn route_datagrams(
         let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let upload = async {
             loop {
-                let packet = receive().await?;
+                let (packet, tunnel) = receive().await?;
                 if let Err(mpsc::error::TrySendError::Closed(packet)) = sender.try_send(packet) {
-                    return Ok::<_, io::Error>(packet);
+                    return Ok::<_, io::Error>((packet, tunnel));
                 }
             }
         };
         let mut relay = tokio::spawn({
-            let tunnel = tunnel.clone();
+            let tunnel = tunnel.into_owned();
             let replies = replies.clone();
             async move {
                 tunnel

@@ -25,6 +25,7 @@ use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay
 use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_inbound::snell::SnellService;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
+use mahoro_inbound::sudoku::SudokuService;
 use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
@@ -217,6 +218,7 @@ enum Authentication {
     Vmess(Arc<VmessService>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
+    Sudoku(Arc<SudokuService>),
 }
 
 impl Authentication {
@@ -233,6 +235,10 @@ impl Authentication {
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if let Some(options) = &config.snell {
             Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
+        } else if let Some(options) = &config.sudoku {
+            Ok(Self::Sudoku(Arc::new(SudokuService::new(
+                options, config.mux,
+            )?)))
         } else if matches!(config.protocol, NamedProxyProtocol::AnyTls { .. }) {
             Ok(Self::AnyTls(Arc::new(AnyTlsService::new(
                 config.users.as_deref().unwrap_or_default(),
@@ -747,6 +753,19 @@ async fn serve(
                         listener_config.keep_alive_interval,
                     );
                 }
+                if let Authentication::Sudoku(service) = &auth {
+                    let (config, service, live) = (config.clone(), service.clone(), live.clone());
+                    tokio::spawn(async move {
+                        let socket = config
+                            .mux
+                            .brutal
+                            .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
+                        let connection = ProxyConnection::new(peer, local, socket.as_ref());
+                        let current_tunnel = || live.borrow().running.tunnel.clone();
+                        let _ = service.handle_tcp(stream, connection, route(&config), current_tunnel).await;
+                    });
+                    continue;
+                }
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let connection = async move {
                     let socket = config
@@ -1040,6 +1059,7 @@ where
                 .handle_tcp(stream, peer, local, route, tunnel, transport_user)
                 .await;
         }
+        Authentication::Sudoku(_) => unreachable!("the named listener handles Sudoku directly"),
         Authentication::Trojan(users) => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return handle_trojan_http(
@@ -1124,6 +1144,7 @@ where
         | NamedProxyProtocol::Vmess { .. }
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. }
+        | NamedProxyProtocol::Sudoku
         | NamedProxyProtocol::ShadowQuic
         | NamedProxyProtocol::Hysteria2
         | NamedProxyProtocol::Tuic
