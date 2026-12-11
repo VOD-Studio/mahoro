@@ -203,6 +203,48 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def mieru(binary):
+    ctl, mixed, destination = free_ports(3)
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), AuthenticatedSocksRelay)) as relay:
+        feed = (
+            f"mierus://alice:secret@{LOOPBACK}?port={relay}&port={relay}&protocol=TCP&protocol=UDP#Converted\n"
+            f"socks5://alice:secret@{LOOPBACK}:0{relay:o}#Ordinary\n"
+        )
+        config = f"""
+mixed-port: {mixed}
+log-level: silent
+proxy-providers:
+  converted:
+    type: file
+    path: feed.txt
+    filter: "^Converted:"
+    override:
+      override-expr:
+        - '.type = "socks5"'
+  excluded:
+    type: file
+    path: feed.txt
+    exclude-type: mieru
+proxy-groups:
+  - {{name: choose, type: select, use: [converted, excluded]}}
+rules: ["MATCH,choose"]
+"""
+        names = [f"Converted:{relay}/TCP", f"Converted:{relay}/UDP"]
+        with daemon(binary, config, ctl, mixed, {"feed.txt": feed.encode()}):
+            converted = provider_state(ctl, "converted", names)
+            route = route_through(ctl, mixed, destination, "choose", names[0], "converted")
+            for proxy, transport in zip(converted[2]["proxies"], ("TCP", "UDP")):
+                proxy["name"] = f"Converted:<port>/{transport}"
+            route["chains"][0] = converted[2]["proxies"][0]["name"]
+            return {
+                "paired Mieru bindings reach the provider override": converted,
+                "Mieru type exclusion preserves the SOCKS entry": provider_state(ctl, "excluded", ["Ordinary"]),
+                # Validate the converted server, port and credentials using the explicit SOCKS override.
+                "forward through converted definition": route,
+                "preserve the ordinary SOCKS port's inferred base": route_through(ctl, mixed, destination, "choose", "Ordinary", "excluded"),
+            }
+
+
 def shadowsocksr(original, binary):
     socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
     upstream_ctl, upstream_mixed, ss_port, binary_port, ctl, mixed = free_ports(6)
@@ -520,7 +562,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss", "ssr", "trojan", "anytls", "xray", "v2rayn"))
+    parser.add_argument("--case", choices=("basic", "ss", "ssr", "trojan", "anytls", "xray", "v2rayn", "mieru"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
@@ -530,6 +572,7 @@ def main():
         "anytls": lambda binary: anytls(args.original, binary),
         "xray": lambda binary: xray(args.original, binary),
         "v2rayn": lambda binary: v2rayn(args.original, binary),
+        "mieru": mieru,
     }
     selected = [args.case] if args.case else suites
     return bool(sum(compare(name, suites[name](args.original), suites[name](args.build), "Subscription")

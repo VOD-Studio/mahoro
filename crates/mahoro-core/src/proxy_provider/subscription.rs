@@ -1,5 +1,6 @@
 //! Converts share links from plaintext or Base64 subscriptions into proxy definitions.
 
+mod mieru;
 mod v2ray;
 
 use std::borrow::Cow;
@@ -58,30 +59,35 @@ pub(super) fn convert(bytes: &[u8]) -> Result<Vec<Definition>, &'static str> {
     let data = decode_base64(bytes);
     let text = String::from_utf8_lossy(&data);
     let mut names = HashMap::new();
-    let definitions: Vec<_> = text
-        .split('\n')
-        .filter_map(|line| {
-            let (scheme, body) = line.trim_end_matches([' ', '\r']).split_once("://")?;
-            let scheme = scheme.to_ascii_lowercase();
-            match scheme.as_str() {
-                "socks" | "socks5" | "socks5h" | "http" | "https" => {
-                    basic_proxy(&scheme, body, &mut names)
-                }
-                "ss" => shadowsocks(body, &mut names),
-                "ssr" => shadowsocksr(body, &mut names),
-                "trojan" => trojan(body, &mut names),
-                "anytls" => anytls(body, &mut names),
-                "hysteria" => hysteria(body, &mut names),
-                "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
-                    hysteria2(body, scheme.ends_with("+realm"), &mut names)
-                }
-                "tuic" => tuic(body, &mut names),
-                "vless" => v2ray::xray(&scheme, body, &mut names),
-                "vmess" => v2ray::vmess(body, &mut names),
-                _ => None,
+    let mut definitions = Vec::new();
+    for line in text.split('\n') {
+        let Some((scheme, body)) = line.trim_end_matches([' ', '\r']).split_once("://") else {
+            continue;
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        let definition = match scheme.as_str() {
+            "socks" | "socks5" | "socks5h" | "http" | "https" => {
+                basic_proxy(&scheme, body, &mut names)
             }
-        })
-        .collect();
+            "ss" => shadowsocks(body, &mut names),
+            "ssr" => shadowsocksr(body, &mut names),
+            "trojan" => trojan(body, &mut names),
+            "anytls" => anytls(body, &mut names),
+            "hysteria" => hysteria(body, &mut names),
+            "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
+                hysteria2(body, scheme.ends_with("+realm"), &mut names)
+            }
+            "tuic" => tuic(body, &mut names),
+            "vless" => v2ray::xray(&scheme, body, &mut names),
+            "vmess" => v2ray::vmess(body, &mut names),
+            "mierus" => {
+                mieru::append_links(body, &mut names, &mut definitions);
+                None
+            }
+            _ => None,
+        };
+        definitions.extend(definition);
+    }
     if definitions.is_empty() {
         return Err("convert v2ray subscribe error: format invalid");
     }
