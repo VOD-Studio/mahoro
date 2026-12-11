@@ -27,6 +27,7 @@ func main() {
 	tls12 := flag.Bool("tls12", false, "only negotiate TLS 1.2")
 	tls12Signature := flag.String("tls12-signature", "", "force the TLS 1.2 ECDSA server signature (sha256, sha384 or sha512)")
 	emptyClientCert := flag.Bool("empty-client-cert", false, "request a client certificate in TLS 1.3 and expect none")
+	keyExchange := flag.Uint("key-exchange", 0, "require the TLS named group by ID")
 	sni := flag.String("sni", "consumer-masque.cloudflareclient.com", "expected TLS server name")
 	authority := flag.String("authority", "masque.example.test:443", "expected CONNECT authority")
 	flag.Parse()
@@ -71,6 +72,10 @@ func main() {
 			},
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if *keyExchange != 0 && r.TLS.CurveID != tls.CurveID(*keyExchange) {
+				http.Error(w, "unexpected key exchange group", http.StatusBadRequest)
+				return
+			}
 			if *emptyClientCert && (r.TLS.Version != tls.VersionTLS13 || len(r.TLS.PeerCertificates) != 0) {
 				http.Error(w, "expected TLS 1.3 with no client certificate", http.StatusBadRequest)
 				return
@@ -112,6 +117,9 @@ func main() {
 				}
 			}
 		}),
+	}
+	if *keyExchange != 0 {
+		server.TLSConfig.CurvePreferences = []tls.CurveID{tls.CurveID(*keyExchange)}
 	}
 	if *emptyClientCert {
 		server.TLSConfig.MinVersion = tls.VersionTLS13

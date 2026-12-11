@@ -1,6 +1,7 @@
 //! A MASQUE client identity from a SEC1 key, with peer ECDSA public key pinning.
 
 mod ecdsa;
+mod key_exchange;
 
 use std::sync::Arc;
 
@@ -55,7 +56,9 @@ fn h2_client_config(
     skip_verify: bool,
 ) -> Result<Arc<shaped::ClientConfig>, String> {
     let identity = identity(private_key)?;
-    let provider = Arc::new(shaped::crypto::ring::default_provider());
+    let mut provider = shaped::crypto::ring::default_provider();
+    key_exchange::configure_stream(&mut provider);
+    let provider = Arc::new(provider);
     let verifier = PinnedPeer {
         public_key: peer_pin(peer_key, skip_verify)?,
         algorithms: provider.signature_verification_algorithms,
@@ -99,9 +102,10 @@ pub fn h3_client_config(
     private_key: &[u8],
     peer_key: &[u8],
     skip_verify: bool,
-    provider: Arc<rustls_jls::crypto::CryptoProvider>,
+    mut provider: Arc<rustls_jls::crypto::CryptoProvider>,
 ) -> Result<rustls_jls::ClientConfig, String> {
     let identity = identity(private_key)?;
+    key_exchange::configure_quic(&mut provider);
     let verifier = PinnedPeer {
         public_key: peer_pin(peer_key, skip_verify)?,
         algorithms: provider.signature_verification_algorithms,

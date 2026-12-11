@@ -28,6 +28,7 @@ func main() {
 	status := flag.Int("status", 200, "response status")
 	datagrams := flag.Bool("datagrams", true, "enable HTTP/3 datagrams")
 	emptyClientCert := flag.Bool("empty-client-cert", false, "request a client certificate and expect none")
+	keyExchange := flag.Uint("key-exchange", 0, "require the TLS named group by ID")
 	flag.Parse()
 	identity, err := tls.LoadX509KeyPair(*cert, *key)
 	if err != nil {
@@ -54,11 +55,16 @@ func main() {
 	if *emptyClientCert {
 		clientAuth = tls.RequestClientCert
 	}
+	var curves []tls.CurveID
+	if *keyExchange != 0 {
+		curves = []tls.CurveID{tls.CurveID(*keyExchange)}
+	}
 	server := &http3.Server{
 		EnableDatagrams: *datagrams,
 		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{
-			Certificates: []tls.Certificate{identity},
-			ClientAuth:   clientAuth,
+			Certificates:     []tls.Certificate{identity},
+			ClientAuth:       clientAuth,
+			CurvePreferences: curves,
 			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 				if *emptyClientCert && len(raw) == 0 {
 					return nil
@@ -77,6 +83,10 @@ func main() {
 			},
 		}),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if *keyExchange != 0 && r.TLS.CurveID != tls.CurveID(*keyExchange) {
+				http.Error(w, "unexpected key exchange group", http.StatusBadRequest)
+				return
+			}
 			if *emptyClientCert && len(r.TLS.PeerCertificates) != 0 {
 				http.Error(w, "expected no client certificate", http.StatusBadRequest)
 				return

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay P-521 and P-224 MASQUE compatibility in a Linux network namespace."""
+"""Replay MASQUE certificate and key-exchange groups in a Linux network namespace."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -84,18 +84,49 @@ def exercise_p224(binary, cases, relays, directory):
     )
 
 
+def exercise_key_exchange(binary, cases, relays, directory):
+    h2 = cases["h2"]
+    classical = (("X25519", 29), ("P-256", 23), ("P-384", 24), ("P-521", 25))
+    hybrid = (("X25519MLKEM768", 4588), ("SecP256r1MLKEM768", 4587), ("SecP384r1MLKEM1024", 4589))
+    client = h2["identity"](directory, "client", "P-256")
+    server = h2["identity"](directory, "relay", "P-256")
+    fallback = directory / "fallback.log"
+    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with tcp_peer(h2) as (fd, far, target):
+        for mode, tls12, groups in (
+            ("h2", True, classical),
+            ("h2", False, hybrid + classical),
+            ("h3", False, hybrid + classical),
+        ):
+            case = cases[mode]
+            options = {"tls12": True} if tls12 else {}
+            version = "1.2" if tls12 else "1.3"
+            for name, group in groups:
+                ctl, mixed = h2["free_ports"](2)
+                with case["relay"](relays[mode], server, client, fd, key_exchange=group, **options) as (port, _):
+                    config = case["config"](mixed, port, client, server)
+                    with h2["daemon"](binary, config, ctl, mixed, env=env):
+                        h2["exchange_tcp"](mixed, far, target)
+                print(f"{binary}: {mode} TLS {version} {name} passed", flush=True)
+    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--curve", required=True, choices=("P-224", "P-521"))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--curve", choices=("P-224", "P-521"))
+    mode.add_argument("--key-exchange", action="store_true")
     parser.add_argument("--build", default=str(REFERENCE / "bin/mihomo"))
     args = parser.parse_args()
     binary = str(Path(args.build).resolve())
-    modes = ("h2", "h3") if args.curve == "P-224" else ("h2", "h3", "l4")
+    modes = ("h2", "h3", "l4") if args.curve == "P-521" else ("h2", "h3")
     cases = {mode: runpy.run_path(str(CASES / f"masque-{mode}-parity.py")) for mode in modes}
     with tempfile.TemporaryDirectory(prefix="mahoro-masque-curves-") as directory:
         directory = Path(directory)
         relays = {mode: build_relay(directory, mode) for mode in modes}
-        if args.curve == "P-224":
+        if args.key_exchange:
+            exercise_key_exchange(binary, cases, relays, directory)
+        elif args.curve == "P-224":
             exercise_p224(binary, cases, relays, directory)
         else:
             identity = cases["h2"]["identity"]
