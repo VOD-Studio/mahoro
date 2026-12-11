@@ -543,7 +543,7 @@ def exercise_config_validation(binaries):
 def bin_label(path, original):
     if path == original:
         return "mihomo(ref)"
-    if "rust/app/" in str(path):
+    if path.stem == "mihomo" and "rust/app/" in path.as_posix():
         return "front-door"
     return path.name
 
