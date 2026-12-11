@@ -58,6 +58,102 @@ def verify_udp(family, target):
         assert data == b"ordinary TUN UDP" and source[:2] == (target, tun["UDP_PORT"])
 
 
+def verify_proxy(mixed, target):
+    address = f"[{target}]" if ":" in target else target
+    authority = f"{address}:{tun['TCP_PORT']}"
+    with socket.create_connection(("127.0.0.1", mixed), timeout=4) as proxy, proxy.makefile("rb") as reader:
+        proxy.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+        assert reader.readline().split()[1] == b"200"
+        for header in reader:
+            if header == b"\r\n":
+                break
+        else:
+            raise AssertionError("proxy closed before the end of its response")
+        proxy.sendall(b"marked proxy TCP")
+        assert reader.read(len(b"marked proxy TCP")) == b"marked proxy TCP"
+
+
+def mark_count(tool, mark):
+    state = subprocess.run([tool + "-save", "-c", "-t", "mangle"],
+                           check=True, text=True, capture_output=True).stdout
+    found = re.search(rf"^\[(\d+):\d+\] -A audit-marks -m mark --mark {mark:#x} -j RETURN$",
+                      state, re.MULTILINE)
+    assert found is not None, state
+    return int(found[1])
+
+
+def verify_marked_route(binary, ctl, mixed, env, baseline, firewall_baseline):
+    tools_by_target = list(zip(("iptables", "ip6tables"), TARGETS, strict=True))
+    for tool, target in tools_by_target:
+        for args in [("-N", "audit-marks"),
+                     ("-A", "OUTPUT", "-o", base["VETH"], "-d", target, "-j", "audit-marks"),
+                     *(("-A", "audit-marks", "-m", "mark", "--mark", hex(mark), "-j", "RETURN")
+                       for mark in (0, 0x2024, 0x6C02))]:
+            subprocess.run([tool, "-t", "mangle", *args], check=True)
+
+    config = strict["config"](mixed, enabled=False, **{
+        "auto-redirect": True,
+        "route-address": [TARGETS[0] + "/32", TARGETS[1] + "/128"],
+        "route-address-set": ["inclusion"],
+        "route-exclude-address-set": ["exclusion"],
+    })
+    config["interface-name"] = base["VETH"]
+    config["rule-providers"] = {
+        "inclusion": {"type": "inline", "behavior": "ipcidr", "payload": ["192.0.2.0/24"]},
+        "exclusion": {"type": "inline", "behavior": "ipcidr", "payload": ["203.0.113.10/32"]},
+    }
+    checks = []
+    with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env) as home:
+        config["tun"]["enable"] = True
+        for label, mark_in, mark_out, fallback, options in [
+            ("default-marks", 0x2023, 0x2024, 32768, {}),
+            ("custom-marks", 0x6C01, 0x6C02, 33321, {
+                "auto-redirect-input-mark": 0x6C01,
+                "auto-redirect-output-mark": 0x6C02,
+                "auto-redirect-iproute2-fallback-rule-index": 33321,
+                "mtu": 1420,
+            }),
+        ]:
+            config["tun"].update(options)
+            assert strict["update"](ctl, config)["enable"]
+            state = strict["policy"]()
+            for family in state.values():
+                rules = family["rules"]
+                assert any(row.get("fwmark") == hex(mark_out) and row.get("goto") == 4153 for row in rules)
+                assert any(row.get("fwmark") == hex(mark_in) and row.get("table") == "1823" for row in rules)
+                assert any(row["priority"] == fallback and row.get("table") == "1823" for row in rules)
+            for tool, target in tools_by_target:
+                before = mark_count(tool, mark_out)
+                verify_proxy(mixed, target)
+                assert mark_count(tool, mark_out) > before
+            checks.append([label, state, snapshot(label)[1]])
+
+        config["routing-mark"] = 0x6C03
+        config["tun"]["mtu"] = 1410
+        assert not strict["update"](ctl, config)["enable"]
+        diagnostic = "not allowed setting global routing-mark when working with autoRedirectMarkMode"
+        assert diagnostic in Path(home, "process.log").read_text()
+        assert device() is None and strict["policy"]() == baseline and firewall() == firewall_baseline
+        checks.append(["global-mark-conflict", diagnostic])
+
+        del config["routing-mark"]
+        assert strict["update"](ctl, config)["enable"]
+        before = mark_count("iptables", 0x6C02)
+        verify_proxy(mixed, TARGETS[0])
+        assert mark_count("iptables", 0x6C02) > before
+        checks.append(["recover", strict["policy"]()])
+
+        response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
+        assert response[0] == 204
+        assert device() is None and strict["policy"]() == baseline and firewall() == firewall_baseline
+        for tool, target in tools_by_target:
+            before = mark_count(tool, 0)
+            verify_proxy(mixed, target)
+            assert mark_count(tool, 0) > before
+        checks.append(["clear-marks-on-disable", strict["policy"]()])
+    return checks
+
+
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-redirect-") as directory:
@@ -125,8 +221,9 @@ def run(binary, parent, native):
             verify_tcp(ctl, TARGETS[0], "127.0.0.1")
             checks.append(snapshot("restart"))
         assert device() is None and firewall() == baseline and strict["policy"]() == before
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         checks.append(snapshot("shutdown"))
+        checks.extend(verify_marked_route(binary, ctl, mixed, env, before, baseline))
+        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)
 
 

@@ -7,6 +7,10 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::num::NonZeroU32;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
@@ -23,6 +27,32 @@ pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(600);
 /// Default TCP keepalive probe interval (`keep-alive-interval` default).
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+
+#[cfg(target_os = "linux")]
+static TUN_OUTPUT_MARK: AtomicU32 = AtomicU32::new(0);
+
+/// Owns the default outbound socket mark while a Linux TUN uses marked routing.
+#[cfg(target_os = "linux")]
+pub struct TunDialMark {
+    _owned: (),
+}
+
+#[cfg(target_os = "linux")]
+impl TunDialMark {
+    pub fn claim(mark: NonZeroU32) -> Option<Self> {
+        TUN_OUTPUT_MARK
+            .compare_exchange(0, mark.get(), Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { _owned: () })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TunDialMark {
+    fn drop(&mut self) {
+        TUN_OUTPUT_MARK.store(0, Ordering::Release);
+    }
+}
 
 /// Per-dial socket options mirroring `component/dialer.option`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,9 +533,13 @@ fn apply_platform_options(
 ) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
     {
-        if let Some(mark) = opts.routing_mark
-            && mark != 0
-        {
+        let mark = opts.routing_mark.filter(|&mark| mark != 0);
+        #[cfg(target_os = "linux")]
+        let mark = mark.or_else(|| {
+            let mark = TUN_OUTPUT_MARK.load(Ordering::Acquire);
+            (mark != 0).then_some(mark)
+        });
+        if let Some(mark) = mark {
             sock.set_mark(mark)?;
         }
         if bind_interface {

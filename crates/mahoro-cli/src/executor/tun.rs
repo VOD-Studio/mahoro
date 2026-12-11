@@ -30,10 +30,13 @@ use mahoro_core::config::{
 use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
 use mahoro_inbound::tunnel::TunnelRoute;
 #[cfg(target_os = "linux")]
+use mahoro_net::dialer::TunDialMark;
+#[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
     auto_route::{
-        TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes, TunRuleSelectors,
+        TunRedirectMarks, TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes,
+        TunRuleSelectors,
     },
 };
 #[cfg(target_os = "linux")]
@@ -187,6 +190,8 @@ struct TunRuntime {
     redirect: Option<redirect::Redirect>,
     #[cfg(target_os = "linux")]
     interface_monitor: Option<InterfaceMonitor>,
+    #[cfg(target_os = "linux")]
+    _dial_mark: Option<TunDialMark>,
     listener: TunListener,
 }
 
@@ -206,6 +211,30 @@ impl TunRuntime {
         if let Some(error) = redirect_config_error(tun, &live.borrow().running.raw) {
             return Err(error);
         }
+        #[cfg(target_os = "linux")]
+        let marks = marked_redirect(tun)
+            .then(|| {
+                TunRedirectMarks::new(
+                    tun.auto_redirect_input_mark,
+                    tun.auto_redirect_output_mark,
+                    tun.auto_redirect_iproute2_fallback_rule_index,
+                )
+            })
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        let dial_mark = marks
+            .map(|marks| {
+                let configured = live.borrow().running.raw.effective_routing_mark();
+                (configured == 0)
+                    .then(|| TunDialMark::claim(marks.output))
+                    .flatten()
+                    .ok_or_else(|| {
+                        "not allowed setting global routing-mark when working with autoRedirectMarkMode"
+                            .to_owned()
+                    })
+            })
+            .transpose()?;
         options.congestion = mipstack_congestion(tun)?;
         let active = live.clone();
         let listener = open_listener(
@@ -254,7 +283,7 @@ impl TunRuntime {
                 None
             };
             let routing = if tun.file_descriptor == 0 {
-                match TunRouting::start(&listener, &options, tun, &filters) {
+                match TunRouting::start(&listener, &options, tun, &filters, marks) {
                     Ok(routing) => Some(routing),
                     Err(error) => {
                         if let Some(monitor) = monitor {
@@ -312,6 +341,8 @@ impl TunRuntime {
             routing,
             #[cfg(target_os = "linux")]
             interface_monitor,
+            #[cfg(target_os = "linux")]
+            _dial_mark: dial_mark,
             #[cfg(target_os = "linux")]
             redirect,
             listener,
@@ -420,9 +451,12 @@ impl TunRouting {
         options: &TunOptions,
         tun: &RawTun,
         filters: &RouteFilters,
+        marks: Option<TunRedirectMarks>,
     ) -> std::io::Result<Self> {
         let routes = if tun.auto_route || !options.inet6_address.is_empty() {
-            Some(Self::install_routes(listener, options, tun, filters)?)
+            Some(Self::install_routes(
+                listener, options, tun, filters, marks,
+            )?)
         } else {
             None
         };
@@ -442,11 +476,16 @@ impl TunRouting {
         options: &TunOptions,
         tun: &RawTun,
         filters: &RouteFilters,
+        marks: Option<TunRedirectMarks>,
     ) -> std::io::Result<TunRoutes> {
         let mode = if tun.auto_route {
-            TunRouteMode::Automatic {
-                indices: TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?,
-                strict: tun.strict_route,
+            let indices = TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?;
+            match marks {
+                Some(marks) => TunRouteMode::Redirect { indices, marks },
+                None => TunRouteMode::Automatic {
+                    indices,
+                    strict: tun.strict_route,
+                },
             }
         } else {
             TunRouteMode::ManualIpv6 {
@@ -739,14 +778,18 @@ fn redirect_config_error(tun: &RawTun, raw: &RawConfig) -> Option<String> {
 
 fn supports_redirect(tun: &RawTun) -> bool {
     #[cfg(target_os = "linux")]
-    return (redirect::use_iptables() || nft::supports(tun))
-        && tun.route_address_set.is_empty()
-        && tun.route_exclude_address_set.is_empty();
+    return redirect::use_iptables() || (!marked_redirect(tun) && nft::supports(tun));
     #[cfg(not(target_os = "linux"))]
     {
         let _ = tun;
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn marked_redirect(tun: &RawTun) -> bool {
+    tun.auto_redirect
+        && (!tun.route_address_set.is_empty() || !tun.route_exclude_address_set.is_empty())
 }
 
 #[cfg(test)]

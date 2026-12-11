@@ -5,6 +5,7 @@ mod uid;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 use ipnet::IpNet;
@@ -91,9 +92,40 @@ pub enum TunRouteMode {
         indices: TunRouteIndices,
         strict: bool,
     },
+    Redirect {
+        indices: TunRouteIndices,
+        marks: TunRedirectMarks,
+    },
     ManualIpv6 {
         table: TunRouteTable,
     },
+}
+
+/// Linux policy routing marks and the fallback lookup used with rule-provider redirection.
+#[derive(Clone, Copy)]
+pub struct TunRedirectMarks {
+    input: NonZeroU32,
+    pub output: NonZeroU32,
+    fallback: u32,
+}
+
+impl TunRedirectMarks {
+    pub fn new(input: u32, output: u32, fallback: i64) -> io::Result<Self> {
+        let fallback = match fallback {
+            0 => DEFAULT_RULE_PRIORITY + 1,
+            value => u32::try_from(value).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("TUN auto-redirect-iproute2-fallback-rule-index {value} is outside the Linux unsigned 32-bit range"),
+                )
+            })?,
+        };
+        Ok(Self {
+            input: NonZeroU32::new(input).unwrap_or(NonZeroU32::new(0x2023).unwrap()),
+            output: NonZeroU32::new(output).unwrap_or(NonZeroU32::new(0x2024).unwrap()),
+            fallback,
+        })
+    }
 }
 
 /// Routing settings for a Linux TUN interface.
@@ -137,7 +169,9 @@ impl TunRoutes {
             selectors,
         } = options;
         let (table, inet4) = match mode {
-            TunRouteMode::Automatic { indices, .. } => (indices.table, inet4),
+            TunRouteMode::Automatic { indices, .. } | TunRouteMode::Redirect { indices, .. } => {
+                (indices.table, inet4)
+            }
             TunRouteMode::ManualIpv6 { table } => (table, &[][..]),
         };
         let socket = Socket::new(NETLINK_ROUTE)?;
@@ -171,6 +205,9 @@ impl TunRoutes {
         let rules = match mode {
             TunRouteMode::Automatic { indices, strict } => {
                 rules(name, inet4, inet6, indices, strict, &selectors)
+            }
+            TunRouteMode::Redirect { indices, marks } => {
+                redirect_rules(inet4, inet6, indices, marks)
             }
             TunRouteMode::ManualIpv6 { .. } if !inet6.is_empty() => {
                 let priority = policy.manual_ipv6_priority()?;
@@ -499,6 +536,41 @@ fn rules(
         rules.push(rule(family, bypass, RuleAction::Nop, Vec::new()));
     }
     rules
+}
+
+fn redirect_rules(
+    inet4: &[IpNet],
+    inet6: &[IpNet],
+    indices: TunRouteIndices,
+    marks: TunRedirectMarks,
+) -> Vec<RuleMessage> {
+    let first = indices.first_rule;
+    let table = indices.table.0;
+    [
+        (!inet4.is_empty(), AddressFamily::Inet),
+        (!inet6.is_empty(), AddressFamily::Inet6),
+    ]
+    .into_iter()
+    .filter(|(enabled, _)| *enabled)
+    .flat_map(|(_, family)| {
+        [
+            goto_rule(
+                family,
+                first,
+                first + 2,
+                vec![RuleAttribute::FwMark(marks.output.get())],
+            ),
+            lookup(
+                family,
+                first + 1,
+                table,
+                vec![RuleAttribute::FwMark(marks.input.get())],
+            ),
+            rule(family, first + 2, RuleAction::Nop, Vec::new()),
+            lookup(family, marks.fallback, table, Vec::new()),
+        ]
+    })
+    .collect()
 }
 
 fn exclusion_rules(
