@@ -1,4 +1,4 @@
-//! The iptables backend for Linux TUN automatic redirection.
+//! The TCP listener and firewall backends for Linux TUN automatic redirection.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use crate::executor::Live;
 use crate::firewall::Invocation;
 
-use super::{RouteFilters, log, route_prefixes};
+use super::{RouteFilters, log, nft, route_prefixes};
 
 pub(super) fn use_iptables() -> bool {
     std::env::var("DISABLE_NFTABLES")
@@ -25,8 +25,13 @@ pub(super) fn use_iptables() -> bool {
 }
 
 pub(super) struct Redirect {
-    rules: InstalledRules,
+    rules: Rules,
     listener: JoinSet<()>,
+}
+
+enum Rules {
+    Iptables(InstalledRules),
+    Nftables(nft::Table),
 }
 
 impl Redirect {
@@ -37,12 +42,13 @@ impl Redirect {
         filters: &RouteFilters,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
+        let iptables = use_iptables();
         let ipv4 = !options.inet4_address.is_empty();
-        if ipv4 && Invocation::new("iptables", &["-V"]).run().is_err() {
+        if iptables && ipv4 && Invocation::new("iptables", &["-V"]).run().is_err() {
             return Err("initialize auto redirect: iptables is required".to_owned());
         }
         let mut ipv6 = !options.inet6_address.is_empty();
-        if ipv6 && Invocation::new("ip6tables", &["-V"]).run().is_err() {
+        if iptables && ipv6 && Invocation::new("ip6tables", &["-V"]).run().is_err() {
             if !ipv4 {
                 return Err("initialize auto redirect: ip6tables is required".to_owned());
             }
@@ -69,11 +75,19 @@ impl Redirect {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let plan = Plan::new(tun, listener.name(), options, filters, port, ipv4, ipv6)?;
-        let rules = tokio::task::spawn_blocking(move || plan.install())
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| format!("auto redirect: {error}"))?;
+        let rules = if iptables {
+            let plan = Plan::new(tun, listener.name(), options, filters, port, ipv4, ipv6)?;
+            let rules = tokio::task::spawn_blocking(move || plan.install())
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| format!("auto redirect: {error}"))?;
+            Rules::Iptables(rules)
+        } else {
+            let table = nft::Table::install(tun, listener.name(), options, port)
+                .await
+                .map_err(|error| format!("auto redirect: {error}"))?;
+            Rules::Nftables(table)
+        };
         let mut route = options.route.clone();
         route.name.get_or_insert_with(|| INBOUND_NAME.to_owned());
         let mut listener = JoinSet::new();
@@ -92,7 +106,12 @@ impl Redirect {
             rules,
             mut listener,
         } = self;
-        let _ = tokio::task::spawn_blocking(move || drop(rules)).await;
+        match rules {
+            Rules::Iptables(rules) => {
+                let _ = tokio::task::spawn_blocking(move || drop(rules)).await;
+            }
+            Rules::Nftables(table) => table.close().await,
+        }
         listener.shutdown().await;
     }
 }

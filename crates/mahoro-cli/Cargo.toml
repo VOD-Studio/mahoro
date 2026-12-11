@@ -52,6 +52,7 @@ mahoro-rules.workspace = true
 notify = "8.2"
 openssl = { version = "0.10.82", optional = true }
 quinn-jls.workspace = true
+serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
 tokio-openssl = { version = "0.6.5", optional = true }
@@ -64,5 +65,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 libc = "0.2"
 
 [dev-dependencies]
-serde_json = "1"
 tempfile = "3"

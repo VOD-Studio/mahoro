@@ -1,6 +1,8 @@
 //! The top-level and named TUN listeners and their Linux network state.
 
 #[cfg(target_os = "linux")]
+mod nft;
+#[cfg(target_os = "linux")]
 mod redirect;
 #[cfg(target_os = "linux")]
 mod resolved_dns;
@@ -709,7 +711,7 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
 fn supports_redirect(tun: &RawTun) -> bool {
     #[cfg(target_os = "linux")]
     return tun.auto_route
-        && redirect::use_iptables()
+        && (redirect::use_iptables() || nft::supports(tun))
         && tun.route_address_set.is_empty()
         && tun.route_exclude_address_set.is_empty();
     #[cfg(not(target_os = "linux"))]
