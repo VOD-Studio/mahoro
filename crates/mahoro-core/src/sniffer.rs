@@ -118,16 +118,17 @@ impl Sniffer {
         })
     }
 
-    /// Returns any bytes consumed while deciding, so the caller can relay them intact.
+    /// Returns the bytes consumed while sniffing, including an empty prefix if the read ended
+    /// before receiving data. `None` means the connection was never read for sniffing.
     pub(crate) async fn sniff_tcp(
         &self,
         inbound: &mut (impl AsyncRead + Unpin),
         metadata: &mut Metadata,
         geo: Option<&GeoRuntime>,
-    ) -> (Vec<u8>, bool) {
+    ) -> (Option<Vec<u8>>, bool) {
         let force = self.force_domain.matches(&metadata.host);
         if !self.should_sniff(metadata, force, geo) {
-            return (Vec::new(), false);
+            return (None, false);
         }
         let mut candidates: Vec<_> = self
             .protocols
@@ -143,7 +144,7 @@ impl Sniffer {
             .collect();
         let target = (metadata.dst_ip, metadata.dst_port);
         if candidates.is_empty() || (!force && self.too_many_failures(target)) {
-            return (Vec::new(), false);
+            return (None, false);
         }
 
         let mut prefix = Vec::new();
@@ -169,7 +170,7 @@ impl Sniffer {
             }
             _ => false,
         };
-        (prefix, applied)
+        (Some(prefix), applied)
     }
 
     /// Waits for the initial QUIC flight and returns packets read ahead for ordered relay.

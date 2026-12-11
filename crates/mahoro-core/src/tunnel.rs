@@ -35,7 +35,7 @@ use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
 use mahoro_transport::tlsmirror::enrollment;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::cache::CacheStore;
 use crate::config::{NamedProxyConfig, RawConfig, ValidatedConfig};
@@ -74,6 +74,7 @@ const RELAY_BUF_SIZE: usize = if cfg!(feature = "low-memory") {
     32 * 1024
 };
 const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(200);
+const FIRST_PAYLOAD_LIMIT: usize = 4096;
 
 struct CloseTrackerOnDrop<'a>(&'a ConnectionTracker);
 
@@ -1327,71 +1328,98 @@ impl Tunnel {
             && metadata
                 .dst_ip
                 .is_some_and(|ip| self.resolver.is_fakeip(ip));
-        let (mut sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
+        let (sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
             self.sniffer
                 .sniff_tcp(&mut inbound, &mut metadata, self.geo.as_deref())
                 .await
         } else {
-            (Vec::new(), false)
+            (None, false)
         };
         if missing_fakeip && !sniffed {
             return Err(io::Error::other("fake DNS record missing"));
         }
 
-        let first_payload_deadline = tokio::time::Instant::now() + FIRST_PAYLOAD_TIMEOUT;
-        let matched = self.match_inbound(&mut metadata).await?;
-        let ctx = self.dial_context();
-        let hosts_target = if !metadata.host.is_empty()
-            && let Some(destination) = self.resolver.host_override(&metadata.host)
-            && let Some(ip) = destination.ip()
-            && !self.resolver.is_fakeip(ip)
-        {
-            metadata.dns_mode = DnsMode::Hosts;
-            set_hosts_destination(&mut metadata, destination);
-            Some(metadata.pure())
-        } else {
-            None
-        };
-        let mut initial_upload = 0;
-        let mut retry = DialRetry::new();
-        let dial = loop {
-            let establish = async {
-                let mut dial = matched
-                    .adapter
-                    .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
-                    .await?;
-                if dial.stream.as_ref().needs_handshake() {
-                    if sniffed_prefix.is_empty() {
-                        let mut first_payload = [0; 4096];
-                        if let Ok(Ok(read)) = tokio::time::timeout_at(
-                            first_payload_deadline,
-                            inbound.read(&mut first_payload),
-                        )
-                        .await
-                        {
-                            sniffed_prefix.extend_from_slice(&first_payload[..read]);
+        let (send_payload, mut prefetched) = oneshot::channel::<Vec<u8>>();
+        let mut early_payload = None;
+        let (dial, matched, initial_upload) = {
+            let dial = async {
+                let matched = self.match_inbound(&mut metadata).await?;
+                let ctx = self.dial_context();
+                let hosts_target = if !metadata.host.is_empty()
+                    && let Some(destination) = self.resolver.host_override(&metadata.host)
+                    && let Some(ip) = destination.ip()
+                    && !self.resolver.is_fakeip(ip)
+                {
+                    metadata.dns_mode = DnsMode::Hosts;
+                    set_hosts_destination(&mut metadata, destination);
+                    Some(metadata.pure())
+                } else {
+                    None
+                };
+                let mut initial_upload = 0;
+                let mut retry = DialRetry::new();
+                let dial = loop {
+                    let establish = async {
+                        let mut dial = matched
+                            .adapter
+                            .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
+                            .await?;
+                        if dial.stream.as_ref().needs_handshake() {
+                            let payload = match early_payload {
+                                Some(ref mut payload) => payload,
+                                None => early_payload
+                                    .insert((&mut prefetched).await.unwrap_or_default()),
+                            };
+                            if payload.is_empty() {
+                                let _ = dial.stream.write(&[]).await?;
+                            } else {
+                                dial.stream.write_all(payload).await?;
+                            }
+                            dial.stream.flush().await?;
+                            initial_upload = payload.len() as i64;
+                            payload.clear();
                         }
+                        Ok(dial)
+                    };
+                    if let Some(dial) = retry
+                        .attempt(establish, |error| {
+                            self.log_dial_error(&matched, &metadata, error)
+                        })
+                        .await?
+                    {
+                        break dial;
                     }
-                    if sniffed_prefix.is_empty() {
-                        let _ = dial.stream.write(&[]).await?;
-                    } else {
-                        dial.stream.write_all(&sniffed_prefix).await?;
-                    }
-                    dial.stream.flush().await?;
-                    initial_upload = sniffed_prefix.len() as i64;
-                    sniffed_prefix.clear();
-                }
-                Ok(dial)
+                };
+                Ok::<_, io::Error>((dial, matched, initial_upload))
             };
-            if let Some(dial) = retry
-                .attempt(establish, |error| {
-                    self.log_dial_error(&matched, &metadata, error)
-                })
-                .await?
-            {
-                break dial;
+            let prefetch = async {
+                let payload = match sniffed_prefix {
+                    Some(prefix) => prefix,
+                    None => {
+                        let mut prefix = Vec::with_capacity(FIRST_PAYLOAD_LIMIT);
+                        let mut reader = (&mut inbound).take(FIRST_PAYLOAD_LIMIT as u64);
+                        let _ = tokio::time::timeout(
+                            FIRST_PAYLOAD_TIMEOUT,
+                            reader.read_buf(&mut prefix),
+                        )
+                        .await;
+                        prefix
+                    }
+                };
+                let _ = send_payload.send(payload);
+            };
+            tokio::pin!(dial);
+            // A normal dial cancels a pending read. An early handshake can wait for
+            // the same bounded read, even after routing or a previous dial failed.
+            tokio::select! {
+                biased;
+                () = prefetch => dial.await,
+                result = &mut dial => result,
             }
-        };
+        }?;
+        let relay_prefix = early_payload
+            .or_else(|| prefetched.try_recv().ok())
+            .unwrap_or_default();
         let mut outbound = dial.stream;
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();
@@ -1415,7 +1443,7 @@ impl Tunnel {
             let (mut reader, mut writer) = tokio::io::split(inbound);
             tokio::join!(
                 async {
-                    if sniffed_prefix.is_empty() {
+                    if relay_prefix.is_empty() {
                         let mut buffer = PooledBuffer::new(RELAY_BUF_SIZE);
                         let _ = reader.read(&mut buffer).await;
                     }
@@ -1435,13 +1463,7 @@ impl Tunnel {
             cancel_hook.notify_one();
         });
 
-        // Replay any sniffed prefix bytes to outbound before starting the relay loop.
-        if !sniffed_prefix.is_empty() {
-            outbound.write_all(&sniffed_prefix).await?;
-            tracker.record_upload(sniffed_prefix.len() as i64);
-        }
-
-        relay_bidirectional(inbound, outbound, &tracker, &cancel).await
+        relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
     }
 }
 
@@ -1620,6 +1642,7 @@ impl DnsDatagram for DnsRouteDatagram {
 async fn relay_bidirectional<A, B>(
     a: A,
     b: B,
+    prefix: Vec<u8>,
     tracker: &ConnectionTracker,
     cancel: &Notify,
 ) -> io::Result<()>
@@ -1631,6 +1654,12 @@ where
     let (mut b_rd, mut b_wr) = tokio::io::split(b);
 
     let up_fut = async {
+        if !prefix.is_empty() {
+            b_wr.write_all(&prefix).await?;
+            tracker.record_upload(prefix.len() as i64);
+            b_wr.flush().await?;
+        }
+        drop(prefix);
         let mut buf = PooledBuffer::new(RELAY_BUF_SIZE);
         loop {
             let n = a_rd.read(&mut buf).await?;
@@ -1700,6 +1729,52 @@ mod tests {
 
     use crate::stats::ConnectionManager;
     use crate::tunnel::Tunnel;
+
+    #[tokio::test]
+    async fn prefetched_payload_does_not_block_server_first_data() {
+        use std::time::Duration;
+
+        use tokio::sync::Notify;
+
+        use crate::stats::NewTrackerParams;
+
+        let stats = ConnectionManager::new();
+        let tracker = stats.track(NewTrackerParams {
+            metadata: Metadata::default(),
+            chains: Vec::new(),
+            provider_chains: Vec::new(),
+            rule: String::new(),
+            rule_payload: String::new(),
+            initial_upload: 0,
+            initial_download: 0,
+            push_to_manager: true,
+        });
+        let cancel = Notify::new();
+        let (mut client, inbound) = tokio::io::duplex(32);
+        let (outbound, mut server) = tokio::io::duplex(1);
+        let relay =
+            super::relay_bidirectional(inbound, outbound, b"prefix ".to_vec(), &tracker, &cancel);
+        let exchange = async {
+            server.write_all(b"!").await.unwrap();
+            let mut greeting = [0];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"!");
+
+            client.write_all(b"tail").await.unwrap();
+            client.shutdown().await.unwrap();
+            server.shutdown().await.unwrap();
+            let mut payload = Vec::new();
+            server.read_to_end(&mut payload).await.unwrap();
+            assert_eq!(payload, b"prefix tail");
+        };
+        let (relay, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(relay, exchange)
+        })
+        .await
+        .unwrap();
+        relay.unwrap();
+        assert_eq!(stats.total(), (11, 1));
+    }
 
     #[tokio::test]
     async fn failed_early_handshake_replays_the_original_payload_once() {

@@ -950,7 +950,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)
-- TUIC v4 的错误 token 回放先确认守护进程已能路由真实 TCP 请求，再对照拒绝和握手次数。三端各两轮严格对照均通过。独立验证中，立即发送负载时固定版返回 EOF，Rust 返回 TCP reset。该差异仍在隧道层跟踪。[TUIC 出站实机对照](app-cases/tuic-outbound-parity.py)
+- TUIC v4 的错误 token 回放先确认守护进程已能路由真实 TCP 请求，再对照拒绝和握手次数。三端各两轮严格对照均通过。隧道在选路和拨号期间最多预读 200 毫秒。固定版与独立 Mahoro 在无负载或立即发送负载时均返回 EOF，延后 650 毫秒发送时均返回 TCP reset。回放同时核对负载没有出现在对端。[TUIC 出站实机对照](app-cases/tuic-outbound-parity.py)
 - 每次 Delay 探测在总体历史和该 URL 的历史中使用同一时间戳。期望状态码不匹配时，总体仍记录实测延迟，该 URL 记录为 0。固定版和独立 Mahoro 各通过十个用例。[探测实机对照](app-cases/unified-delay-parity.py)
 - UDP 入站按来源或协议关联分片，共用 64 槽分派队列。空闲分派任务直接接收首包，满队列丢弃新到的数据包，后续每关联队列仍为 128 槽。固定版、独立 Mahoro 与 Front Door 各通过五轮饱和突发对照，从 100 包中按序转发前 65 包。已复验 SOCKS、TUN、TProxy、命名隧道、TUIC、Snell、Trojan、Shadowsocks 2022 与 XUDP。[UDP 突发实机对照](app-cases/udp-dispatch-parity.py)
 - 完整迁移和切流以 [迁移地图](MAP.md)、[架构决议](DECISIONS.md) 与 obligations 门禁为准。后续继续使用 `rust-anything`，每个通过验证的功能点各提交一次。

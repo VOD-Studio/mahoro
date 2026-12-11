@@ -211,9 +211,13 @@ def exercise(binary, original, peer_binary, address, security, expected):
             else:
                 # Allow the five-second tunnel budget to expire before the observer times out.
                 timeout = 8 if ready_port is not None else 5
+                expect_eof = security == "v4-wrong-token"
                 for _ in range(2):
-                    with tcp(mixed, "echo.example", accepted=False, timeout=timeout):
-                        pass
+                    # The SOCKS handshake completes before TUIC checks the token.
+                    with tcp(mixed, "echo.example", accepted=expect_eof, timeout=timeout) as stream:
+                        if expect_eof:
+                            stream.sendall(b"must not forward")
+                            assert stream.recv(1) == b"", "TUIC v4 token rejection must close with EOF"
                     time.sleep(0.5)
             # Keep the connection open long enough for late events to arrive.
             time.sleep(0.3)
