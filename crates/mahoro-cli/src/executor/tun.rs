@@ -16,7 +16,7 @@ use mahoro_inbound::tun::{TunListener, TunOptions};
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
-    auto_route::{DEFAULT_RULE_INDEX, DEFAULT_TABLE, TunRoutes},
+    auto_route::{TunRouteIndices, TunRoutes},
 };
 #[cfg(target_os = "linux")]
 use resolved_dns::ResolvedDns;
@@ -121,7 +121,7 @@ impl TunSlot {
                 }
             };
             if tun.auto_route {
-                match TunRouting::start(&listener, &options, &tun.dns_mode) {
+                match TunRouting::start(&listener, &options, tun) {
                     Ok(routing) => self.routing = Some(routing),
                     Err(error) => {
                         monitor.close().await;
@@ -180,20 +180,18 @@ struct TunRouting {
 
 #[cfg(target_os = "linux")]
 impl TunRouting {
-    fn start(
-        listener: &TunListener,
-        options: &TunOptions,
-        dns_mode: &str,
-    ) -> std::io::Result<Self> {
+    fn start(listener: &TunListener, options: &TunOptions, tun: &RawTun) -> std::io::Result<Self> {
+        let indices = TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?;
         let routes = TunRoutes::install(
             listener.index(),
             listener.name(),
             &options.inet4_address,
             &options.inet6_address,
+            indices,
         )?;
         let dns = ResolvedDns::apply(
             listener.name(),
-            dns_mode,
+            &tun.dns_mode,
             &options.inet4_address,
             &options.inet6_address,
         )
@@ -264,6 +262,16 @@ fn log(raw: &RawConfig, level: LogLevel, message: &str) {
     }
 }
 
+/// Validates Linux policy indices before the daemon can install its TUN routes.
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
+    if tun.enable && tun.auto_route {
+        TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// Checks the TUN options this build serves. Each one it does not ends in "is unavailable" so
 /// the Front Door hands the configuration to mihomo.
 pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
@@ -273,6 +281,8 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("TUN is unavailable on this platform".to_owned());
     }
+    #[cfg(target_os = "linux")]
+    validate_route_indices(tun)?;
     let unsupported = [
         ("auto-redirect", tun.auto_redirect),
         ("file-descriptor", tun.file_descriptor != 0),
@@ -299,16 +309,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if tun.auto_route {
         let custom_routes = [
-            (
-                "iproute2-table-index",
-                tun.iproute2_table_index != 0
-                    && tun.iproute2_table_index != i64::from(DEFAULT_TABLE),
-            ),
-            (
-                "iproute2-rule-index",
-                tun.iproute2_rule_index != 0
-                    && tun.iproute2_rule_index != i64::from(DEFAULT_RULE_INDEX),
-            ),
             ("strict-route", tun.strict_route),
             ("route-address", !tun.route_address.is_empty()),
             ("route-address-set", !tun.route_address_set.is_empty()),

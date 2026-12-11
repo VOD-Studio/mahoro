@@ -1,4 +1,4 @@
-//! Default Linux TUN routing policy and ownership of the entries it installs.
+//! Linux TUN routing policy and ownership of the entries it installs.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -16,10 +16,60 @@ use netlink_packet_route::rule::{
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 
-pub const DEFAULT_TABLE: u32 = 2022;
-pub const DEFAULT_RULE_INDEX: u32 = 9000;
+const DEFAULT_TABLE: u32 = 2022;
+const DEFAULT_RULE_INDEX: u32 = 9000;
 const MAIN_TABLE: u32 = 254;
-const BYPASS: u32 = DEFAULT_RULE_INDEX + 10;
+const BYPASS_OFFSET: u32 = 10;
+const MAIN_RULE_PRIORITY: u32 = 32766;
+const DEFAULT_RULE_PRIORITY: u32 = 32767;
+
+/// The private Linux routing table and the policy rule band for a TUN listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TunRouteIndices {
+    table: u32,
+    first_rule: u32,
+}
+
+impl TunRouteIndices {
+    pub fn new(table: i64, first_rule: i64) -> io::Result<Self> {
+        let table = match table {
+            0 => DEFAULT_TABLE,
+            253..=255 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("TUN iproute2-table-index {table} selects a reserved Linux routing table"),
+                ));
+            }
+            table => u32::try_from(table).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("TUN iproute2-table-index {table} is outside the Linux unsigned 32-bit range"),
+                )
+            })?,
+        };
+        let first_rule = match first_rule {
+            0 => DEFAULT_RULE_INDEX,
+            priority => u32::try_from(priority)
+                .ok()
+                .filter(|priority| priority.checked_add(BYPASS_OFFSET).is_some())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("TUN iproute2-rule-index {priority} cannot fit its Linux bypass priority"),
+                    )
+                })?,
+        };
+        if first_rule <= DEFAULT_RULE_PRIORITY && first_rule + BYPASS_OFFSET >= MAIN_RULE_PRIORITY {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "TUN iproute2-rule-index {first_rule} overlaps the built-in Linux routing rules"
+                ),
+            ));
+        }
+        Ok(Self { table, first_rule })
+    }
+}
 
 /// A route and rule transaction for one Linux TUN interface.
 pub struct TunRoutes {
@@ -29,7 +79,13 @@ pub struct TunRoutes {
 }
 
 impl TunRoutes {
-    pub fn install(index: u32, name: &str, inet4: &[IpNet], inet6: &[IpNet]) -> io::Result<Self> {
+    pub fn install(
+        index: u32,
+        name: &str,
+        inet4: &[IpNet],
+        inet6: &[IpNet],
+        indices: TunRouteIndices,
+    ) -> io::Result<Self> {
         let socket = Socket::new(NETLINK_ROUTE)?;
         socket.connect(&SocketAddr::new(0, 0))?;
         let mut policy = Self {
@@ -38,7 +94,7 @@ impl TunRoutes {
             removals: Vec::new(),
         };
         for (position, &address) in inet4.first().into_iter().chain(inet6.first()).enumerate() {
-            let route = default_route(address, index);
+            let route = default_route(address, index, indices.table);
             policy
                 .insert(
                     RouteNetlinkMessage::NewRoute(route.clone()),
@@ -48,7 +104,7 @@ impl TunRoutes {
                     io::Error::new(error.kind(), format!("add route {position}: {error}"))
                 })?;
         }
-        let rules = rules(name, inet4, inet6);
+        let rules = rules(name, inet4, inet6, indices);
         let count = rules.len();
         for (position, rule) in rules.into_iter().enumerate() {
             policy
@@ -147,7 +203,7 @@ pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
     net.contains(&next).then_some(next)
 }
 
-fn default_route(address: IpNet, index: u32) -> RouteMessage {
+fn default_route(address: IpNet, index: u32, table: u32) -> RouteMessage {
     let mut route = RouteMessage::default();
     let (family, any) = if address.addr().is_ipv4() {
         (AddressFamily::Inet, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
@@ -160,9 +216,13 @@ fn default_route(address: IpNet, index: u32) -> RouteMessage {
     route.header.kind = RouteType::Unicast;
     route.attributes.extend([
         RouteAttribute::Destination(RouteAddress::from(any)),
-        RouteAttribute::Table(DEFAULT_TABLE),
         RouteAttribute::Oif(index),
     ]);
+    if let Ok(table_id) = u8::try_from(table) {
+        route.header.table = table_id;
+    } else {
+        route.attributes.push(RouteAttribute::Table(table));
+    }
     if let Some(gateway) = next_address_on_link(address) {
         route
             .attributes
@@ -171,8 +231,15 @@ fn default_route(address: IpNet, index: u32) -> RouteMessage {
     route
 }
 
-fn rules(name: &str, inet4: &[IpNet], inet6: &[IpNet]) -> Vec<RuleMessage> {
-    let start = DEFAULT_RULE_INDEX;
+fn rules(
+    name: &str,
+    inet4: &[IpNet],
+    inet6: &[IpNet],
+    indices: TunRouteIndices,
+) -> Vec<RuleMessage> {
+    let start = indices.first_rule;
+    let table = indices.table;
+    let bypass = start + BYPASS_OFFSET;
     let mut rules = Vec::new();
     if !inet4.is_empty() {
         let family = AddressFamily::Inet;
@@ -180,7 +247,7 @@ fn rules(name: &str, inet4: &[IpNet], inet6: &[IpNet]) -> Vec<RuleMessage> {
             let mut rule = lookup(
                 family,
                 start,
-                DEFAULT_TABLE,
+                table,
                 vec![RuleAttribute::Destination(address.network())],
             );
             rule.header.dst_len = address.prefix_len();
@@ -190,50 +257,47 @@ fn rules(name: &str, inet4: &[IpNet], inet6: &[IpNet]) -> Vec<RuleMessage> {
         rules.push(goto_bypass(
             family,
             start + 1,
+            bypass,
             vec![RuleAttribute::Iifname(name.to_owned())],
         ));
         let mut outside = lookup(
             family,
             start + 2,
-            DEFAULT_TABLE,
+            table,
             vec![RuleAttribute::Iifname("lo".to_owned())],
         );
         outside.header.flags = RuleFlags::Invert;
         rules.push(outside);
         let any = IpNet::new(Ipv4Addr::UNSPECIFIED.into(), 32).expect("valid IPv4 host prefix");
         for address in std::iter::once(&any).chain(inet4) {
-            let mut rule = lookup(
-                family,
-                start + 2,
-                DEFAULT_TABLE,
-                source_on_loopback(*address),
-            );
+            let mut rule = lookup(family, start + 2, table, source_on_loopback(*address));
             rule.header.src_len = address.prefix_len();
             rules.push(rule);
         }
-        rules.push(rule(family, BYPASS, RuleAction::Nop, Vec::new()));
+        rules.push(rule(family, bypass, RuleAction::Nop, Vec::new()));
     }
     if !inet6.is_empty() {
         let family = AddressFamily::Inet6;
         rules.push(main_lookup(family, start));
         for address in inet6 {
-            let mut rule = lookup(family, start, DEFAULT_TABLE, source_on_loopback(*address));
+            let mut rule = lookup(family, start, table, source_on_loopback(*address));
             rule.header.src_len = address.prefix_len();
             rules.push(rule);
         }
         rules.push(goto_bypass(
             family,
             start + 1,
+            bypass,
             vec![RuleAttribute::Iifname(name.to_owned())],
         ));
         for source in [0, 1 << 127] {
             let prefix = IpNet::new(Ipv6Addr::from_bits(source).into(), 1).expect("valid IPv6 /1");
-            let mut rule = goto_bypass(family, start + 1, source_on_loopback(prefix));
+            let mut rule = goto_bypass(family, start + 1, bypass, source_on_loopback(prefix));
             rule.header.src_len = prefix.prefix_len();
             rules.push(rule);
         }
-        rules.push(lookup(family, start + 2, DEFAULT_TABLE, Vec::new()));
-        rules.push(rule(family, BYPASS, RuleAction::Nop, Vec::new()));
+        rules.push(lookup(family, start + 2, table, Vec::new()));
+        rules.push(rule(family, bypass, RuleAction::Nop, Vec::new()));
     }
     rules
 }
@@ -277,9 +341,10 @@ fn lookup(
 fn goto_bypass(
     family: AddressFamily,
     priority: u32,
+    target: u32,
     mut attributes: Vec<RuleAttribute>,
 ) -> RuleMessage {
-    attributes.push(RuleAttribute::Goto(BYPASS));
+    attributes.push(RuleAttribute::Goto(target));
     rule(family, priority, RuleAction::Goto, attributes)
 }
 
@@ -295,4 +360,33 @@ fn rule(
     rule.header.action = action;
     rule.attributes = attributes;
     rule
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_route_indices_preserve_kernel_tables_and_priorities() {
+        assert_eq!(
+            TunRouteIndices::new(0, 0).unwrap(),
+            TunRouteIndices {
+                table: 2022,
+                first_rule: 9000
+            }
+        );
+        for table in [1, 252, 256, u32::MAX] {
+            for priority in [1, 32755, 32768, u32::MAX - BYPASS_OFFSET] {
+                let indices = TunRouteIndices::new(i64::from(table), i64::from(priority)).unwrap();
+                assert_eq!(indices.table, table);
+                assert_eq!(indices.first_rule, priority);
+            }
+        }
+        for table in [-1, 253, 254, 255, i64::from(u32::MAX) + 1] {
+            assert!(TunRouteIndices::new(table, 0).is_err());
+        }
+        for priority in [-1, 32756, 32767, i64::from(u32::MAX - BYPASS_OFFSET) + 1] {
+            assert!(TunRouteIndices::new(0, priority).is_err());
+        }
+    }
 }

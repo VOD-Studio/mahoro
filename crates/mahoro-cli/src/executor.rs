@@ -39,6 +39,8 @@ use crate::firewall::Firewall;
 mod named_proxy;
 mod service_ports;
 mod tun;
+#[cfg(target_os = "linux")]
+pub(crate) use tun::validate_route_indices as validate_tun_route_indices;
 
 #[derive(Clone, Copy)]
 enum Inbound {
