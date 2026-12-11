@@ -4,8 +4,9 @@ use std::process::{Child, Command, Stdio};
 use http_body_util::Full;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 use super::*;
@@ -72,6 +73,53 @@ impl Drop for GoPeer {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[tokio::test]
+async fn the_session_captures_its_selected_http_peer_and_stops_with_its_transport() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let handler = hyper::service::service_fn(|_| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), handler)
+            .await;
+    });
+    let options = ClientOptions {
+        url: format!("http://{address}/mekya").parse().unwrap(),
+        polling_interval: Duration::from_millis(20),
+        write_delay: Duration::from_millis(5),
+        max_request_size: 4096,
+    };
+    let closed = CancellationToken::new();
+    let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let fallback = "0.0.0.0:0".parse().unwrap();
+    let mut stream = options
+        .connect_until(
+            fallback,
+            &mkcp::Config::default(),
+            closed.clone(),
+            move |request| {
+                let response = client.request(request.map(Full::new));
+                async move { response.await.map_err(io::Error::other) }
+            },
+        )
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        while stream.peer_ip().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stream.peer_ip(), Some(address.ip()));
+        closed.cancel();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        serving.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

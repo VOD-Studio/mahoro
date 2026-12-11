@@ -23,10 +23,14 @@ struct Entry {
 impl Entry {
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            self.transport
+            let transport = self
+                .transport
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
+            if let Some(transport) = transport {
+                transport.close();
+            }
         }
     }
 
@@ -53,6 +57,12 @@ impl Entry {
     }
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// A transport borrowed for one XHTTP connection. Dropping it releases a reused transport.
 pub(crate) struct Lease {
     pub(crate) transport: Transport,
@@ -72,6 +82,8 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
             entry.release();
+        } else {
+            self.transport.close();
         }
     }
 }
@@ -209,18 +221,5 @@ impl ReuseManager {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .len()
-    }
-}
-
-impl Drop for ReuseManager {
-    fn drop(&mut self) {
-        for entry in self
-            .entries
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .drain(..)
-        {
-            entry.close();
-        }
     }
 }

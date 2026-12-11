@@ -790,6 +790,11 @@ struct VmessWriter {
 }
 
 impl<IO> VmessStream<IO> {
+    /// Returns the underlying carrier.
+    pub fn get_ref(&self) -> &IO {
+        &self.io
+    }
+
     /// Creates a VMess AEAD client stream, queuing the sealed AEAD request header for transmission.
     pub fn client(
         io: IO,

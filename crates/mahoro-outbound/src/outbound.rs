@@ -566,13 +566,16 @@ async fn dial_server_stream(
         // The control dial can run while the main pool is opening its TLS carrier.
         let control = ctx.enrollment.map(|_| client.independent());
         let client = control.as_ref().unwrap_or(client);
-        let (stream, peer) = tokio::time::timeout(
+        let (mut stream, peer) = tokio::time::timeout(
             DEFAULT_TCP_TIMEOUT,
             client.open(authority, || {
                 dial_server_transport(server, port, tls, true, ctx)
             }),
         )
         .await??;
+        if let Some(control) = control {
+            stream.keep_client(control);
+        }
         return Ok(with_remote_ip(Box::new(stream), peer));
     }
     let (mut stream, peer) = dial_server_transport(server, port, tls, false, ctx).await?;
@@ -2840,7 +2843,7 @@ impl ProxyAdapter for VmessAdapter {
                 return Ok(with_pending_handshake(Box::new(vmess), peer));
             }
             vmess.flush().await?;
-            Ok(with_remote_ip(Box::new(vmess), peer))
+            Ok(Box::new(vmess) as BoxedStream)
         })
     }
     fn dial_datagram<'a>(

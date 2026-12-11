@@ -6,8 +6,10 @@ pub use server::{Server, ServerOptions, Sessions};
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex as SyncMutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -16,10 +18,14 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{Method, Request, Response, Uri};
 use http_body::Body;
 use http_body_util::BodyExt;
+use hyper_util::client::legacy::connect::capture_connection;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
+use crate::http_connection::captured_peer;
 use crate::mkcp;
 
 const BUNDLE_OVERHEAD: usize = 2;
@@ -46,17 +52,98 @@ impl ClientOptions {
         Task: Future<Output = io::Result<Response<B>>> + Send + 'static,
         B: Body<Data = Bytes> + Send + Unpin + 'static,
     {
+        self.connect_until(peer, config, CancellationToken::new(), exchange)
+            .map(|stream| stream.inner)
+    }
+
+    /// Stops this session if its parent HTTP transport is retired.
+    pub fn connect_until<Exchange, Task, B>(
+        &self,
+        peer: SocketAddr,
+        config: &mkcp::Config,
+        closed: CancellationToken,
+        exchange: Exchange,
+    ) -> io::Result<Stream>
+    where
+        Exchange: Fn(Request<Bytes>) -> Task + Send + 'static,
+        Task: Future<Output = io::Result<Response<B>>> + Send + 'static,
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
+    {
         config.validate()?;
         let session = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
         let (requests, outgoing) = mpsc::channel(PACKET_QUEUE);
         let (incoming, responses) = mpsc::channel(PACKET_QUEUE);
-        let task = tokio::spawn(poll(self.clone(), session, exchange, outgoing, incoming));
+        let request_peer = Arc::new(SyncMutex::new(None));
+        let polling = poll(
+            self.clone(),
+            session,
+            exchange,
+            outgoing,
+            incoming,
+            request_peer.clone(),
+        );
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = closed.cancelled() => {}
+                () = polling => {}
+            }
+        });
         let datagram = HttpDatagrams {
             requests,
             responses: Mutex::new(responses),
             task,
         };
-        mkcp::Stream::connect_datagram(Box::new(datagram), peer, config)
+        Ok(Stream {
+            inner: mkcp::Stream::connect_datagram(Box::new(datagram), peer, config)?,
+            request_peer,
+        })
+    }
+}
+
+/// An mKCP session whose remote IP follows the carrier selected for its HTTP exchanges.
+pub struct Stream {
+    inner: mkcp::Stream,
+    request_peer: Arc<SyncMutex<Option<IpAddr>>>,
+}
+
+impl Stream {
+    pub fn peer_ip(&self) -> Option<IpAddr> {
+        let peer = *self
+            .request_peer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        peer.or_else(|| {
+            let peer = self.inner.peer_addr().ip();
+            (!peer.is_unspecified()).then_some(peer)
+        })
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -111,6 +198,7 @@ async fn poll<Exchange, Task, B>(
     exchange: Exchange,
     mut outgoing: mpsc::Receiver<Bytes>,
     incoming: mpsc::Sender<Bytes>,
+    request_peer: Arc<SyncMutex<Option<IpAddr>>>,
 ) where
     Exchange: Fn(Request<Bytes>) -> Task,
     Task: Future<Output = io::Result<Response<B>>> + Send + 'static,
@@ -120,7 +208,7 @@ async fn poll<Exchange, Task, B>(
     let mut next_packet = None;
     while let Some(body) = request_body(&options, &mut outgoing, &mut next_packet).await {
         while requests.try_join_next().is_some() {}
-        let Ok(request) = Request::builder()
+        let Ok(mut request) = Request::builder()
             .method(Method::POST)
             .uri(&options.url)
             .header("X-Session-ID", &session)
@@ -128,10 +216,29 @@ async fn poll<Exchange, Task, B>(
         else {
             return;
         };
+        let mut connection = capture_connection(&mut request);
         let response = exchange(request);
         let incoming = incoming.clone();
+        let request_peer = request_peer.clone();
         requests.spawn(async move {
-            if let Ok(response) = response.await {
+            let mut response = std::pin::pin!(response);
+            let save_peer = |peer| {
+                if let Some(peer) = peer {
+                    *request_peer.lock().unwrap_or_else(|error| error.into_inner()) = Some(peer);
+                }
+            };
+            let (result, observed) = tokio::select! {
+                biased;
+                peer = async { connection.wait_for_connection_metadata().await.as_ref().and_then(captured_peer) } => {
+                    save_peer(peer);
+                    (response.as_mut().await, true)
+                }
+                response = response.as_mut() => (response, false),
+            };
+            if !observed {
+                save_peer(connection.connection_metadata().as_ref().and_then(captured_peer));
+            }
+            if let Ok(response) = result {
                 read_response(response.into_body(), incoming).await;
             }
         });

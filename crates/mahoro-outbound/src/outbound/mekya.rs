@@ -13,24 +13,26 @@ use bytes::Bytes;
 use http::Uri;
 use http_body_util::Full;
 use hyper_util::client::legacy::Client as HyperClient;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::mekya::ClientOptions;
 use mahoro_transport::mkcp;
+use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
 use super::{ClientKeyFiles, StreamTls, TlsLayer, VmessAdapter, dial_server_with_alpn};
-use crate::adapter::{BoxedStream, DialContext, PooledDialContext, with_remote_ip};
-use mahoro_transport::http_connection::HttpConnection;
+use crate::adapter::{BoxedStream, DialContext, PooledDialContext};
+use mahoro_transport::http_connection::{HttpConnection, HttpExecutor};
 
 pub(super) struct Client {
     options: ClientOptions,
     config: mkcp::Config,
     h2_pool_size: usize,
     pool: Mutex<Option<Arc<HttpPool>>>,
+    closed: CancellationToken,
 }
 
 impl fmt::Debug for Client {
@@ -104,6 +106,7 @@ impl Client {
             config,
             h2_pool_size: size("h2-pool-size")?.max(1),
             pool: Mutex::new(None),
+            closed: CancellationToken::new(),
         })
     }
 
@@ -127,22 +130,23 @@ impl Client {
                 pool
             }
         };
-        let peer = *pool
-            .connector
-            .peer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let address = SocketAddr::new(
-            peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            adapter
+                .server
+                .parse()
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             adapter.port,
         );
-        let stream = self
-            .options
-            .connect(address, &self.config, move |request| {
+        let stream = self.options.connect_until(
+            address,
+            &self.config,
+            self.closed.clone(),
+            move |request| {
                 let response = pool.client().request(request.map(Full::new));
                 async move { response.await.map_err(io::Error::other) }
-            })?;
-        Ok(with_remote_ip(Box::new(stream), peer))
+            },
+        )?;
+        Ok(Box::new(stream))
     }
 
     fn new_pool(&self, adapter: &VmessAdapter, ctx: &DialContext) -> Arc<HttpPool> {
@@ -158,13 +162,19 @@ impl Client {
                         files: adapter.client_key_files.clone(),
                     })
                 }),
-                peer: Arc::new(Mutex::new(adapter.server.parse().ok())),
                 h2: Arc::new(AtomicBool::new(true)),
             },
             clients: Mutex::new(HashMap::new()),
             next: AtomicUsize::new(0),
             h2_pool_size: self.h2_pool_size,
+            closed: self.closed.clone(),
         })
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.closed.cancel();
     }
 }
 
@@ -205,6 +215,7 @@ struct HttpPool {
     clients: Mutex<HashMap<usize, HyperClient<Connector, Full<Bytes>>>>,
     next: AtomicUsize,
     h2_pool_size: usize,
+    closed: CancellationToken,
 }
 
 impl HttpPool {
@@ -219,7 +230,7 @@ impl HttpPool {
             .unwrap_or_else(|error| error.into_inner())
             .entry(index)
             .or_insert_with(|| {
-                HyperClient::builder(TokioExecutor::new())
+                HyperClient::builder(HttpExecutor(self.closed.clone()))
                     .pool_timer(TokioTimer::new())
                     .build(self.connector.clone())
             })
@@ -234,7 +245,6 @@ struct Connector {
     port: u16,
     tls: Option<Arc<CarrierTls>>,
     h2: Arc<AtomicBool>,
-    peer: Arc<Mutex<Option<IpAddr>>>,
 }
 
 impl Service<Uri> for Connector {
@@ -276,13 +286,9 @@ impl Service<Uri> for Connector {
             .await??;
             let h2 = transport.tls_h2.unwrap_or(true);
             connector.h2.store(h2, Ordering::Relaxed);
-            if let Some(peer) = transport.peer {
-                *connector
-                    .peer
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(peer);
-            }
-            Ok(TokioIo::new(HttpConnection::new(transport.stream, h2)))
+            Ok(TokioIo::new(
+                HttpConnection::new(transport.stream, h2).with_peer(transport.peer),
+            ))
         })
     }
 }

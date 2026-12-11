@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::{Buf as _, Bytes, BytesMut};
 use h3::client::{RequestStream, SendRequest};
 use http::header::{ACCEPT_ENCODING, CONTENT_LENGTH, RANGE};
-use http::{Extensions, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client as HyperClient;
@@ -23,12 +23,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Sleep, sleep, timeout};
-use tokio_util::sync::PollSender;
+use tokio_util::sync::{CancellationToken, PollSender};
 use tower_service::Service;
 
 use super::reuse::{Lease, ReuseManager};
 use super::{Config, Mode, Range, RequestTemplate, SessionIds};
-use crate::http_connection::HttpConnection;
+use crate::http_connection::{HttpConnection, HttpExecutor, captured_peer};
 use crate::hysteria2::http3::{Http3Connection, Open, Receive, Transmit};
 
 /// Idle HTTP connections close after this long, like other proxy transports.
@@ -113,7 +113,10 @@ pub struct Transport {
 
 #[derive(Clone)]
 enum Carrier {
-    Tcp(Arc<HyperClient<Connector, RequestBody>>),
+    Tcp {
+        client: Arc<HyperClient<Connector, RequestBody>>,
+        close_h2: Option<CancellationToken>,
+    },
     Quic(Arc<QuicPool>),
 }
 
@@ -128,9 +131,7 @@ impl RequestConnection {
         match self {
             Self::Http(mut capture) => {
                 let metadata = capture.wait_for_connection_metadata().await;
-                let mut extensions = Extensions::new();
-                metadata.as_ref()?.get_extras(&mut extensions);
-                Some(extensions.get::<IpAddr>().copied())
+                Some(captured_peer(metadata.as_ref()?))
             }
             Self::Quic(receiver) => receiver.await.ok(),
         }
@@ -141,7 +142,11 @@ impl Transport {
     /// `keep_alive_secs` is zero for the default ping interval and negative to disable pings.
     pub fn new(version: HttpVersion, keep_alive_secs: i64, dial: DialFn) -> Self {
         let h2 = version != HttpVersion::Http1;
-        let mut builder = HyperClient::builder(TokioExecutor::new());
+        let close_h2 = h2.then(CancellationToken::new);
+        let mut builder = match &close_h2 {
+            Some(close) => HyperClient::builder(HttpExecutor(close.clone())),
+            None => HyperClient::builder(TokioExecutor::new()),
+        };
         builder
             .pool_timer(TokioTimer::new())
             .timer(TokioTimer::new())
@@ -158,7 +163,10 @@ impl Transport {
         }
         let client = builder.build(Connector { dial, h2 });
         Self {
-            carrier: Carrier::Tcp(Arc::new(client)),
+            carrier: Carrier::Tcp {
+                client: Arc::new(client),
+                close_h2,
+            },
         }
     }
 
@@ -168,9 +176,21 @@ impl Transport {
         let pool = QuicPool {
             dial,
             current: AsyncMutex::new(None),
+            closed: CancellationToken::new(),
         };
         Self {
             carrier: Carrier::Quic(Arc::new(pool)),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        match &self.carrier {
+            Carrier::Tcp { close_h2, .. } => {
+                if let Some(close) = close_h2 {
+                    close.cancel();
+                }
+            }
+            Carrier::Quic(pool) => pool.closed.cancel(),
         }
     }
 
@@ -189,7 +209,7 @@ impl Transport {
         RequestConnection,
     ) {
         let (connected, signal) = match &self.carrier {
-            Carrier::Tcp(_) => (
+            Carrier::Tcp { .. } => (
                 RequestConnection::Http(capture_connection(&mut request)),
                 None,
             ),
@@ -209,15 +229,33 @@ impl Transport {
         let carrier = self.carrier.clone();
         async move {
             match carrier {
-                Carrier::Tcp(client) => client
-                    .request(request)
-                    .await
-                    .map(|response| response.map(ResponseBody::Hyper))
-                    .map_err(client_error),
-                Carrier::Quic(pool) => pool.request(request, connected).await,
+                Carrier::Tcp { client, close_h2 } => {
+                    let response = client.request(request);
+                    let response = if let Some(close) = close_h2 {
+                        tokio::select! {
+                            biased;
+                            () = close.cancelled() => return Err(closed_transport()),
+                            response = response => response,
+                        }
+                    } else {
+                        response.await
+                    };
+                    response
+                        .map(|response| response.map(ResponseBody::Hyper))
+                        .map_err(client_error)
+                }
+                Carrier::Quic(pool) => tokio::select! {
+                    biased;
+                    () = pool.closed.cancelled() => Err(closed_transport()),
+                    response = pool.request(request, connected) => response,
+                },
             }
         }
     }
+}
+
+fn closed_transport() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: transport closed")
 }
 
 #[derive(Clone)]
@@ -272,6 +310,7 @@ impl Drop for QuicCarrier {
 struct QuicPool {
     dial: DialQuicFn,
     current: AsyncMutex<Option<Arc<QuicCarrier>>>,
+    closed: CancellationToken,
 }
 
 impl QuicPool {
@@ -285,8 +324,14 @@ impl QuicPool {
         let (mut driver, sender) = h3::client::new(Http3Connection::new(dialed.connection.clone()))
             .await
             .map_err(io::Error::other)?;
+        let closed = self.closed.clone();
+        let connection = dialed.connection.clone();
         let driver = tokio::spawn(async move {
-            driver.wait_idle().await;
+            tokio::select! {
+                biased;
+                () = closed.cancelled() => connection.close(0u32.into(), b""),
+                _ = driver.wait_idle() => {}
+            }
         });
         let carrier = Arc::new(QuicCarrier {
             sender: Mutex::new(sender),
@@ -669,8 +714,9 @@ impl Client {
             download: Some(task),
             drained: Some(drained),
             closing: None,
-            _tasks: Vec::new(),
-            _leases: vec![upload],
+            tasks: Vec::new(),
+            leases: vec![upload],
+            packet_upload: None,
         })
     }
 
@@ -759,8 +805,9 @@ impl Client {
             download: Some(download_task),
             drained: Some(drained),
             closing: None,
-            _tasks: vec![AbortOnDrop(upload_task)],
-            _leases: leases,
+            tasks: vec![AbortOnDrop(upload_task)],
+            leases,
+            packet_upload: None,
         })
     }
 
@@ -785,7 +832,7 @@ impl Client {
         let max = usize::try_from(self.max_each_post.rand())
             .unwrap_or(1)
             .max(1);
-        tokio::spawn(write_packets(
+        let packet_upload = tokio::spawn(write_packets(
             receiver,
             poster,
             max,
@@ -803,8 +850,9 @@ impl Client {
             download: Some(download_task),
             drained: Some(drained),
             closing: None,
-            _tasks: Vec::new(),
-            _leases: download.into_iter().collect(),
+            tasks: Vec::new(),
+            leases: download.into_iter().collect(),
+            packet_upload: Some(packet_upload),
         })
     }
 }
@@ -1007,8 +1055,9 @@ pub struct ClientStream {
     /// Resolves once the upload has handed its last bytes to the transport.
     drained: Option<oneshot::Receiver<()>>,
     closing: Option<Pin<Box<Sleep>>>,
-    _tasks: Vec<AbortOnDrop>,
-    _leases: Vec<Lease>,
+    tasks: Vec<AbortOnDrop>,
+    leases: Vec<Lease>,
+    packet_upload: Option<JoinHandle<()>>,
 }
 
 impl ClientStream {
@@ -1074,6 +1123,30 @@ impl AsyncWrite for ClientStream {
         }
         this.reader.close();
         this.download = None;
+        this.tasks.clear();
+        this.leases.clear();
+        if let Some(upload) = this.packet_upload.take() {
+            upload.abort();
+        }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for ClientStream {
+    fn drop(&mut self) {
+        let Some(mut upload) = self.packet_upload.take() else {
+            return;
+        };
+        self.writer.sender.close();
+        // Give the final POST a bounded flush even when the caller drops the stream.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if timeout(CLOSE_FLUSH_TIMEOUT, &mut upload).await.is_err() {
+                    upload.abort();
+                }
+            });
+        } else {
+            upload.abort();
+        }
     }
 }

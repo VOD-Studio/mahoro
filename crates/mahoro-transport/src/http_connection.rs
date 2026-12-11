@@ -1,10 +1,42 @@
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use hyper_util::client::legacy::connect::{Connected, Connection};
+use http::Extensions;
+use hyper::rt::Executor;
+use hyper_util::client::legacy::connect::{Connected, Connection, HttpInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::sync::CancellationToken;
+
+/// The address supplied by the connection selected for this request, including pooled reuse.
+pub fn captured_peer(connection: &Connected) -> Option<IpAddr> {
+    let mut extras = Extensions::new();
+    connection.get_extras(&mut extras);
+    extras.get::<IpAddr>().copied().or_else(|| {
+        extras
+            .get::<HttpInfo>()
+            .map(|address| address.remote_addr().ip().to_canonical())
+    })
+}
+
+/// Gives a transport ownership of its Hyper connection tasks, including active HTTP/2 carriers.
+#[derive(Clone)]
+pub struct HttpExecutor(pub CancellationToken);
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for HttpExecutor {
+    fn execute(&self, task: F) {
+        let closed = self.0.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = closed.cancelled() => {}
+                () = task => {}
+            }
+        });
+    }
+}
 
 pub struct HttpConnection<S> {
     stream: S,

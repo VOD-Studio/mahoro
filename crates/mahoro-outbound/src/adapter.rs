@@ -54,6 +54,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
         if let Some(tcp) = stream.downcast_ref::<tokio::net::TcpStream>() {
             return tcp.peer_addr().ok().map(|peer| peer.ip().to_canonical());
         }
+        if let Some(vmess) =
+            stream.downcast_ref::<mahoro_transport::vmess::VmessStream<BoxedStream>>()
+        {
+            return vmess.get_ref().as_ref().remote_ip();
+        }
+        if let Some(mekya) = stream.downcast_ref::<mahoro_transport::mekya::Stream>() {
+            return mekya.peer_ip();
+        }
         stream
             .downcast_ref::<StreamWithPeer>()
             .and_then(|stream| stream.peer)

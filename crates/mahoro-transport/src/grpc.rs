@@ -114,6 +114,12 @@ impl GrpcClient {
     }
 }
 
+impl Drop for GrpcClient {
+    fn drop(&mut self) {
+        self.pool.close();
+    }
+}
+
 fn service_path(service: &str) -> String {
     if service.starts_with('/') {
         service.to_owned()
@@ -298,6 +304,7 @@ pub struct GrpcStream {
     remaining: usize,
     shutdown: bool,
     lease: Option<Lease>,
+    _client: Option<Box<GrpcClient>>,
 }
 
 impl GrpcStream {
@@ -309,7 +316,13 @@ impl GrpcStream {
             remaining: 0,
             shutdown: false,
             lease,
+            _client: None,
         }
+    }
+
+    /// Keeps a separate control dial's pool alive as long as the stream needs it.
+    pub fn keep_client(&mut self, client: GrpcClient) {
+        self._client = Some(Box::new(client));
     }
 }
 
@@ -429,5 +442,48 @@ impl AsyncWrite for GrpcStream {
             self.shutdown = true;
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn closing_a_gun_client_retires_its_active_carrier() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            serve_grpc(socket, "GunService", |mut stream| async move {
+                let mut value = [0; 1];
+                stream.read_exact(&mut value).await.unwrap();
+                stream.write_all(&value).await.unwrap();
+                assert!(!matches!(stream.read(&mut value).await, Ok(1)));
+            })
+            .await
+        });
+        let client = GrpcClient::new(GrpcOptions::default());
+        let (mut stream, peer) = client
+            .open("localhost", || async {
+                Ok((TcpStream::connect(address).await?, Some(address.ip())))
+            })
+            .await
+            .unwrap();
+        assert_eq!(peer, Some(address.ip()));
+        stream.write_all(b"a").await.unwrap();
+        let mut echoed = [0; 1];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"a");
+        drop(client);
+        timeout(Duration::from_secs(5), async {
+            assert!(!matches!(stream.read(&mut echoed).await, Ok(1)));
+            let _ = server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

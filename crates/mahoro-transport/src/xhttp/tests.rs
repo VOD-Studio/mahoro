@@ -580,6 +580,51 @@ async fn http3_streams_echo_and_reuse_one_quic_connection() {
 }
 
 #[tokio::test]
+async fn retiring_the_http_transport_closes_active_http2_and_http3_carriers() {
+    let config = Config {
+        path: "/retire".to_owned(),
+        host: "localhost".to_owned(),
+        mode: "stream-one".to_owned(),
+        ..Config::default()
+    };
+    let (tcp, _) = echo_server(config.clone()).await;
+    let (quic, certificate, quic_server) = http3_echo_server().await;
+    let client = Client::new(config, false).unwrap();
+    for transport in [
+        Transport::new(HttpVersion::Http1, 0, tcp_dial(tcp)),
+        Transport::new(HttpVersion::Http2, 0, tcp_dial(tcp)),
+        Transport::http3(quic_dial(quic, certificate, Arc::default())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (index, transport) = transport;
+        let reuse = client.reuse_set();
+        let mut stream = client
+            .dial(&reuse, &|| transport.clone(), None)
+            .await
+            .unwrap();
+        let mut echoed = [0; 1];
+        stream.write_all(b"a").await.unwrap();
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"a");
+        transport.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            if index == 0 {
+                stream.write_all(b"b").await.unwrap();
+                stream.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(&echoed, b"b");
+            } else {
+                assert!(!matches!(stream.read(&mut echoed).await, Ok(1)));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("HTTP/{} carrier did not observe retirement", index + 1));
+    }
+    quic_server.abort();
+}
+
+#[tokio::test]
 async fn closing_a_stream_ends_the_server_session_in_every_mode() {
     for mode in ["packet-up", "stream-up", "stream-one"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

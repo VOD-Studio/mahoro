@@ -15,7 +15,7 @@ use h2::{Ping, PingPong, SendStream};
 use http::Request;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::stream_limits::StreamLimits;
@@ -35,7 +35,7 @@ struct Connection {
     active: AtomicUsize,
     closed: Arc<AtomicBool>,
     peer: Option<IpAddr>,
-    _driver: JoinSet<()>,
+    driver: AbortHandle,
 }
 
 pub(crate) struct Lease(Arc<Connection>);
@@ -71,6 +71,13 @@ impl H2Pool {
             builder,
             respect_peer_capacity,
             connections: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Retires the HTTP/2 carriers, even when active requests still hold leases.
+    pub(crate) fn close(&mut self) {
+        for connection in self.connections.get_mut().drain(..) {
+            connection.driver.abort();
         }
     }
 
@@ -189,8 +196,7 @@ impl Connection {
             .map_err(io::Error::other)?;
         let closed = Arc::new(AtomicBool::new(false));
         let is_closed = Arc::clone(&closed);
-        let mut driver = JoinSet::new();
-        driver.spawn(async move {
+        let driver = tokio::spawn(async move {
             if let Some((ping, activity)) = connection.ping_pong().zip(activity) {
                 tokio::select! {
                     _ = connection => {}
@@ -206,8 +212,14 @@ impl Connection {
             active: AtomicUsize::new(0),
             closed,
             peer,
-            _driver: driver,
+            driver: driver.abort_handle(),
         })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.driver.abort();
     }
 }
 
