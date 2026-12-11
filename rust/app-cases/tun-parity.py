@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import socketserver
 import struct
@@ -256,6 +257,20 @@ def ping(address):
     return subprocess.run(["ping", "-n", "-c", "1", "-W", "2", address], capture_output=True).returncode == 0
 
 
+def stop(process):
+    """Stops a daemon with its process group: a Front Door that fell back does not pass SIGTERM on
+    to the mihomo it started."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(10)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(5)
+
+
 def reload(body):
     status, result = api("/configs?force=true", "PUT", {"payload": body})
     assert status == 204, (status, result)
@@ -276,7 +291,7 @@ def exercise(binary):
         env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with open(log_path, "w") as log:
             daemon = subprocess.Popen([binary, "-d", home, "-f", str(config_path)], stdout=log,
-                                      stderr=subprocess.STDOUT, env=env)
+                                      stderr=subprocess.STDOUT, env=env, start_new_session=True)
         try:
             wait_for(lambda: daemon.poll() is None and controller_up(), "controller")
             first = wait_for(link, "TUN interface")
@@ -322,8 +337,7 @@ def exercise(binary):
             seen["patch disable"] = {"status": status, "link": link() is not None,
                                      "configs": api("/configs")[1]["tun"]}
         finally:
-            daemon.terminate()
-            daemon.wait(10)
+            stop(daemon)
         seen["interface after exit"] = link() is not None
         seen["log"] = tun_lines(log_path)
         seen["fallbacks"] = fallback.read_text() if fallback.exists() else ""
@@ -350,13 +364,13 @@ def unavailable(binary, front_door):
             fallback = Path(home, "fallback.log")
             env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
             daemon = subprocess.Popen([front_door, "-d", home, "-f", str(config_path)], stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, env=env)
+                                      stderr=subprocess.DEVNULL, env=env, start_new_session=True)
             try:
                 wait_for(link, "TUN interface from mihomo")
                 assert fallback.exists() and fallback.read_text(), "Front Door did not fall back"
             finally:
-                daemon.terminate()
-                daemon.wait(10)
+                stop(daemon)
+            assert link() is None, "the fallback mihomo outlived the Front Door"
     print("unavailable TUN options fall back", flush=True)
 
 
