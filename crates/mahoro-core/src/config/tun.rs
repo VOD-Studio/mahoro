@@ -3,6 +3,8 @@
 //! Ported from `RawTun` in `reference/mihomo/config/config.go` and `Tun` in
 //! `reference/mihomo/listener/config/tun.go`.
 
+mod controller_patch;
+
 use std::cmp::Ordering;
 use std::net::{IpAddr, SocketAddr};
 
@@ -12,6 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::diagnostic::quote;
 use super::{IpPrefix, listen_address, null_default};
+
+pub use controller_patch::TunPatch;
 
 /// The interface name `listener/sing_tun` gives a TUN interface that names none.
 pub const DEFAULT_TUN_DEVICE: &str = "Meta";
@@ -89,7 +93,7 @@ pub struct RawTun {
     pub icmp_timeout: i64,
     pub disable_icmp_forwarding: bool,
     pub congestion_controller: String,
-    pub file_descriptor: i32,
+    pub file_descriptor: i64,
     #[serde(deserialize_with = "route_prefix_list")]
     pub inet4_route_address: Vec<String>,
     #[serde(deserialize_with = "route_prefix_list")]
@@ -100,7 +104,7 @@ pub struct RawTun {
     pub inet6_route_exclude_address: Vec<String>,
     pub recvmsgx: bool,
     pub sendmsgx: bool,
-    pub processors_per_channel: usize,
+    pub processors_per_channel: i64,
 }
 
 impl Default for RawTun {
@@ -187,6 +191,7 @@ impl RawTun {
     #[must_use]
     pub fn sorted(&self) -> Self {
         let mut tun = self.clone();
+        tun.stack = self.stack_name().to_ascii_lowercase();
         tun.dns_hijack.sort();
         for prefixes in [
             &mut tun.inet6_address,

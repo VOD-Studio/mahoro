@@ -54,8 +54,8 @@ pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
 };
 pub use tun::{
-    DEFAULT_TUN_DEVICE, DEFAULT_TUN_GSO_MAX_SIZE, DEFAULT_TUN_MTU, RawTun, check_dns_mode,
-    parse_dns_hijack, tun_inet4_address,
+    DEFAULT_TUN_DEVICE, DEFAULT_TUN_GSO_MAX_SIZE, DEFAULT_TUN_MTU, RawTun, TunPatch,
+    check_dns_mode, parse_dns_hijack, tun_inet4_address,
 };
 
 /// Built-in proxy adapter names always available in mihomo configs.

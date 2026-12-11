@@ -969,7 +969,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Linux 自动路由支持排除源端口和目的端口，以及包含两端的端口范围。仅修改端口排除项时保留已安装的规则，控制面继续显示生效配置。修改其他参与重建的设置后，新端口规则才会应用。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 18 项隔离对照，覆盖双栈 TCP/UDP、接口筛选优先级、范围解析、失败清理和恢复。[TUN 端口排除对照](app-cases/tun-port-exclusions-parity.py)
 - Linux 自动路由支持 UID 和 UID 范围的包含、排除及合并。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 18 项对照，使用有 subordinate UID/GID 映射的私有命名空间验证不同 UID 的 IPv4/IPv6 TCP、UDP、规则顺序、重载与回滚。Rust 的区间运算在一段排除范围跨多个包含区间时逐段推进。[TUN UID 对照](app-cases/tun-uid-selectors-parity.py)
 - Linux MIPS TUN 的 `congestion-controller` 支持 Reno、CUBIC、BBR v1 和 BBR v3。gVisor、Mixed 和 System 沿用固定版忽略该字段的行为。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 15 项隔离对照，覆盖双栈 TCP/UDP、大小写、热重载、失败恢复和启动。[TUN 拥塞控制对照](app-cases/tun-mips-congestion-parity.py)
-- TUN 的提供者路由地址集合、接口、UID、端口和 MAC 筛选、`auto-redirect`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
+- Linux 控制器 `PATCH /configs` 支持启用、关闭及更新 TUN。缺省配置字段保留现值，类型错误的请求在修改监听器前返回 400。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 22 项隔离对照，覆盖实际 TCP/UDP、规则更新、启用失败、清理和恢复。两个 Rust 入口还验证了不支持的选项和保留路由表的请求会保留活动设备，以及并发修改不同字段时保留两项变更。[TUN 控制面 PATCH 对照](app-cases/tun-controller-patch-parity.py)
+- TUN 的提供者路由地址集合、MAC 筛选、`auto-redirect`、`file-descriptor`，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)

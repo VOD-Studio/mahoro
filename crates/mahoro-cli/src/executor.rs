@@ -977,16 +977,13 @@ impl Executor {
         let old = self.current();
         match change {
             ConfigChange::Patch(mut patch) => {
-                if patch.tun.as_ref().is_some_and(|v| !v.is_object()) {
-                    return Err("Body invalid".to_owned());
-                }
+                let tun_patch = patch.take_tun_patch().map_err(str::to_owned)?;
                 let tuic_patch = patch.take_tuic_server_patch().map_err(str::to_owned)?;
-                if (!cfg!(any(target_os = "linux", target_os = "android"))
+                if !cfg!(any(target_os = "linux", target_os = "android"))
                     && [patch.redir_port, patch.tproxy_port]
                         .into_iter()
                         .flatten()
-                        .any(|port| port != 0))
-                    || patch.tun.as_ref().is_some_and(|v| v["enable"] == true)
+                        .any(|port| port != 0)
                 {
                     return Err("requested inbound type is unavailable".to_owned());
                 }
@@ -999,10 +996,10 @@ impl Executor {
                 // Parsing that string as a listener URL closes the listener.
                 raw.ss_config.clear();
                 raw.vmess_config.clear();
-                // A `tun` object that does not enable TUN disables it.
-                let tun_patched = patch.tun.is_some();
-                if tun_patched {
-                    raw.tun.enable = false;
+                let tun_patched = tun_patch.is_some();
+                if let Some(tun_patch) = tun_patch {
+                    tun_patch.apply_to(&mut raw.tun);
+                    tun::ensure_supported(&raw.tun)?;
                 }
                 patch.apply_to(&mut raw);
                 if let Some(tuic_patch) = tuic_patch {

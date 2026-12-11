@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use mahoro_common::constant::{FindProcessMode, LogLevel, TunnelMode};
-use mahoro_core::config::{RawConfig, RawTuicServer, tun_inet4_address};
+use mahoro_core::config::{RawConfig, RawTuicServer, TunPatch, tun_inet4_address};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -90,6 +90,15 @@ pub struct ConfigPatch {
 }
 
 impl ConfigPatch {
+    pub fn take_tun_patch(&mut self) -> Result<Option<TunPatch>, &'static str> {
+        match self.tun.take() {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => TunPatch::from_json(value)
+                .map(Some)
+                .map_err(|_| "Body invalid"),
+        }
+    }
+
     pub fn take_tuic_server_patch(&mut self) -> Result<Option<TuicServerPatch>, &'static str> {
         match self.tuic_server.take() {
             None | Some(Value::Null) => Ok(None),
