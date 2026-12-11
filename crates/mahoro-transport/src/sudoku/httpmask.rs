@@ -18,6 +18,7 @@ use super::raw::{PrefixedIo, random_cover_headers, validate_legacy_path_root};
 mod auth;
 mod http;
 pub mod split_codec;
+pub mod split_session;
 
 use self::http::{Head, header, invalid_http, request_line, strip_line_end};
 
