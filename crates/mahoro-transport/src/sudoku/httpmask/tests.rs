@@ -39,6 +39,17 @@ fn request_targets_match_pinned_absolute_and_origin_form() {
         (b"http:/mask/session", b"/mask/session", b""),
         (b"http:///mask/session", b"/mask/session", b""),
         (
+            b"http://proxy:test:4567/mask/session",
+            b"/mask/session",
+            b"",
+        ),
+        (
+            b"https://proxy:test:4567/mask/session",
+            b"/mask/session",
+            b"",
+        ),
+        (b"http://::1/mask/session", b"/mask/session", b""),
+        (
             b"http://x/mask/session#suffix",
             b"/mask/session#suffix",
             b"",

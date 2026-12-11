@@ -205,8 +205,7 @@ impl<'a> ProxyUrl<'a> {
             Some(rest) if !scheme.is_empty() || !path.starts_with("///") => {
                 let end = rest.find('/').unwrap_or(rest.len());
                 let (authority, path) = rest.split_at(end);
-                // The reference's go.mod keeps Go's historical last-colon port parsing.
-                if !valid_request_authority(authority.as_bytes(), b"") {
+                if !valid_request_authority(authority.as_bytes()) {
                     return None;
                 }
                 let (userinfo, host) = authority

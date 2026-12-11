@@ -612,7 +612,7 @@ fn target_parts(target: &[u8]) -> Option<(Vec<u8>, &[u8])> {
                 .position(|&byte| byte == b'/')
                 .unwrap_or(authority.len());
             let (authority, path) = authority.split_at(end);
-            if !valid_request_authority(authority, scheme) {
+            if !valid_request_authority(authority) {
                 return None;
             }
             path
@@ -629,7 +629,7 @@ fn target_parts(target: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     Some((percent_encoding::percent_decode(path).collect(), query))
 }
 
-fn valid_request_authority(authority: &[u8], scheme: &[u8]) -> bool {
+fn valid_request_authority(authority: &[u8]) -> bool {
     let mut parts = authority.rsplitn(2, |&byte| byte == b'@');
     let host = parts.next().unwrap_or_default();
     if let Some(user) = parts.next()
@@ -652,12 +652,8 @@ fn valid_request_authority(authority: &[u8], scheme: &[u8]) -> bool {
                 .is_ok_and(|address| address.parse::<std::net::Ipv6Addr>().is_ok())
             && (zone.is_empty() || (zone.len() > 3 && valid_host_escapes(zone, true)));
     }
-    let colon = |&byte: &u8| byte == b':';
-    let port = if scheme.eq_ignore_ascii_case(b"http") || scheme.eq_ignore_ascii_case(b"https") {
-        host.iter().position(colon)
-    } else {
-        host.iter().rposition(colon)
-    };
+    // The pinned Go module retains its historical last-colon port parsing.
+    let port = host.iter().rposition(|&byte| byte == b':');
     !host.contains(&b'[')
         && port.is_none_or(|port| valid_request_port(&host[port..]))
         && valid_host_escapes(host, false)
