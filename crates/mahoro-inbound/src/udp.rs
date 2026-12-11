@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, mapref::entry::Entry};
-use mahoro_common::buffer_pool::PooledBuffer;
+use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
@@ -149,7 +149,7 @@ impl UdpSessions {
         format: UdpReplyFormat,
         inbound: impl for<'a> Fn(SocketAddr, &'a [u8]) -> Option<UdpIngress<'a>>,
     ) -> io::Result<()> {
-        self.serve_decoded_datagrams(socket, |peer, data| {
+        self.serve_decoded_datagrams(socket, UDP_RECEIVE_BUFFER_SIZE, |peer, data| {
             Some((inbound(peer, data)?, format.clone()))
         })
         .await
@@ -158,10 +158,17 @@ impl UdpSessions {
     pub(crate) async fn serve_decoded_datagrams(
         self,
         socket: UdpSocket,
+        receive_limit: usize,
         inbound: impl for<'a> Fn(SocketAddr, &'a mut [u8]) -> Option<(UdpIngress<'a>, UdpReplyFormat)>,
     ) -> io::Result<()> {
         let local = socket.local_addr()?;
-        let mut buffer = PooledBuffer::new(u16::MAX as usize);
+        // Winsock reports an error for truncation, which the reference packet loop drops.
+        let socket_capacity = if cfg!(windows) {
+            u16::MAX as usize
+        } else {
+            receive_limit
+        };
+        let mut buffer = PooledBuffer::new(socket_capacity);
         let (replies, mut outgoing) = mpsc::channel::<UdpResponse>(128);
 
         loop {
@@ -172,6 +179,9 @@ impl UdpSessions {
                     continue;
                 }
             };
+            if size > receive_limit {
+                continue;
+            }
             if let Some((ingress, format)) = inbound(peer, &mut buffer[..size]) {
                 let reply = match format {
                     UdpReplyFormat::Shadowsocks2022(codec) => Reply::Roaming(

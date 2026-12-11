@@ -7,6 +7,13 @@ const MIN_CLASS: usize = 64;
 const MAX_CLASS: usize = 65_536;
 const CLASSES: usize = (MAX_CLASS.ilog2() - MIN_CLASS.ilog2() + 1) as usize;
 
+/// Socket receive buffer length for the pinned UDP packet readers.
+pub const UDP_RECEIVE_BUFFER_SIZE: usize = if cfg!(feature = "low-memory") {
+    8 * 1024
+} else {
+    16 * 1024
+};
+
 thread_local! {
     static BUFFERS: RefCell<[Option<Vec<u8>>; CLASSES]> =
         const { RefCell::new([const { None }; CLASSES]) };
