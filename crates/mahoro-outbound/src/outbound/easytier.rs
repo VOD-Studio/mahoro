@@ -23,6 +23,7 @@ use easytier_core::process_runtime::CoreProcessRuntime;
 use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, PTR};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
+use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::StructureDecoder;
@@ -168,7 +169,7 @@ async fn supervise(
             () = cancel.cancelled() => return,
             started = settings.start(&context) => started,
         };
-        let reason = match started {
+        match started {
             Ok(core) => {
                 backoff = MIN_BACKOFF;
                 state.send_replace(Some(core.clone()));
@@ -181,21 +182,23 @@ async fn supervise(
                 if !stopped {
                     return;
                 }
-                tracing::warn!(
-                    "[EasyTier]({}) instance stopped; restarting in {}s",
+                context.log(
+                    LogLevel::Warning,
+                    format!(
+                        "[EasyTier]({}) instance stopped; restarting in {}s",
+                        settings.name,
+                        backoff.as_secs()
+                    ),
+                );
+            }
+            Err(error) => context.log(
+                LogLevel::Warning,
+                format!(
+                    "[EasyTier]({}) start failed: {error:#}; retry in {}s",
                     settings.name,
                     backoff.as_secs()
-                );
-                None
-            }
-            Err(error) => Some(error),
-        };
-        if let Some(error) = reason {
-            tracing::warn!(
-                "[EasyTier]({}) start failed: {error:#}; retry in {}s",
-                settings.name,
-                backoff.as_secs()
-            );
+                ),
+            ),
         }
         tokio::select! {
             () = cancel.cancelled() => return,
@@ -229,14 +232,13 @@ impl Settings {
             Arc::new(DiscardPackets),
             CoreProcessRuntime::new(),
         );
-        adapters.events = Arc::new(EventLog {
-            name: self.name.clone(),
-        });
+        let events = Arc::new(EventLog::new(self.name.clone(), context.clone()));
+        adapters.events = events.clone();
         adapters.config.set_smoltcp_stack(true);
         let core = CoreInstance::from_toml(TomlConfig::new_from_str(&toml)?, adapters)?;
         write_instance_id(&self.state_dir, &id)?;
         core.start().await?;
-        tracing::info!("[EasyTier]({}) instance {id} running", self.name);
+        events.started(&id);
         Ok(core)
     }
 }

@@ -484,8 +484,17 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         CacheStore::open(settings.home.join(DEFAULT_CACHE_FILENAME))
             .map_err(|error| error.to_string())?,
     );
-    let executor =
-        Arc::new(Executor::start(config, settings.source, settings.home.clone(), cache).await?);
+    let (outbound_logs, mut outbound_events) = mpsc::channel(1024);
+    let executor = Arc::new(
+        Executor::start(
+            config,
+            settings.source,
+            settings.home.clone(),
+            cache,
+            outbound_logs,
+        )
+        .await?,
+    );
     let stats = executor.current().tunnel.stats().clone();
     let (restart, mut restart_requests) = mpsc::channel(1);
     let controller = Controller::new(executor.clone()).with_restart(restart);
@@ -501,6 +510,16 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         .await;
 
     let mut background_tasks = JoinSet::new();
+    let log_executor = executor.clone();
+    let log_controller = controller.clone();
+    background_tasks.spawn(async move {
+        while let Some((level, message)) = outbound_events.recv().await {
+            if level as u8 >= log_executor.current().raw.log_level as u8 {
+                log_line(level.as_str(), &message);
+            }
+            log_controller.log(level, message);
+        }
+    });
     let ticker_stats = stats.clone();
     background_tasks.spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));

@@ -55,13 +55,22 @@ def query(ctl, name, kind):
     return status, body
 
 
-def answer(ctl, name, kind, rcode, data=None):
+def answer(ctl, name, kind, rcode, data=None, *, fresh=True):
     status, body = query(ctl, name, kind)
     assert status == 200 and body["Status"] == rcode, (name, kind, status, body)
     assert body["RD"] and body["RA"], body
     records = body.get("Answer", [])
     assert [record["data"] for record in records] == ([] if data is None else [data]), body
-    assert all(record["TTL"] == 60 for record in records), body
+    if fresh:
+        assert all(record["TTL"] == 60 for record in records), body
+    return body
+
+
+def ready_answer(ctl, name, address):
+    body = until(time.monotonic() + 25, lambda: answer(ctl, name, "A", 0, address, fresh=False))
+    if body["Answer"][0]["TTL"] != 60:
+        assert request(ctl, "POST", "/cache/dns/flush")[0] == 204
+        return answer(ctl, name, "A", 0, address)
     return body
 
 
@@ -82,13 +91,13 @@ def wire_answer(port, tcp):
 def exchange(original, binary):
     a_ctl, a_mixed, a_dns, listen, r_ctl, relay, b_ctl, b_mixed, b_dns = free_ports(9)
     with daemon(original, server_config(a_mixed, listen, a_dns), a_ctl, a_mixed):
-        answer(a_ctl, "node-a", "A", 0, "10.144.0.1")
+        ready_answer(a_ctl, "node-a", "10.144.0.1")
         with daemon(original, overlay["relay_config"](relay), r_ctl, relay):
             with daemon(binary, client_config(b_mixed, listen, b_dns, relay), b_ctl, b_mixed) as home:
                 assert not Path(home, "easytier", "MiXeD", "instance_id").exists()
-                report = [answer(b_ctl, "NoDe-B.LAB.NET", "A", 0, "10.144.0.2")]
+                report = [ready_answer(b_ctl, "NoDe-B.LAB.NET", "10.144.0.2")]
                 assert Path(home, "easytier", "MiXeD", "instance_id").is_file()
-                report.append(until(time.monotonic() + 20, lambda: answer(b_ctl, "node-a.lab.net", "A", 0, "10.144.0.1")))
+                report.append(ready_answer(b_ctl, "node-a.lab.net", "10.144.0.1"))
                 report.append(answer(b_ctl, "2.0.144.10.IN-ADDR.ARPA", "PTR", 0, "node-b.lab.net."))
                 report.append(answer(b_ctl, "1.0.144.10.in-addr.arpa", "PTR", 0, "node-a.lab.net."))
                 report.append(answer(b_ctl, "node-b.lab.net", "AAAA", 0))
@@ -111,7 +120,7 @@ def exchange(original, binary):
                 config = client_config(b_mixed, listen, b_dns, relay, provider=True, hostname="node-c",
                                        upstream="et://%E7%8C%AB/path?ignored=true#DIRECT")
                 assert request(b_ctl, "PUT", "/configs", {"payload": config})[0] == 204
-                report.append(answer(b_ctl, "node-c.lab.net", "A", 0, "10.144.0.2"))
+                report.append(ready_answer(b_ctl, "node-c.lab.net", "10.144.0.2"))
                 report.append(answer(b_ctl, "node-b.lab.net", "A", 3))
     return report
 

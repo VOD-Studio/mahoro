@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
+use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
@@ -478,10 +479,19 @@ impl PooledDialContext {
             ..self.context.clone()
         }
     }
+
+    #[cfg(feature = "proto-easytier")]
+    pub(crate) fn log(&self, level: LogLevel, message: String) {
+        if let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade) {
+            runtime.log(level, message);
+        }
+    }
 }
 
 /// Dials through a named proxy in the active configuration.
 pub trait ProxyDialer: Send + Sync {
+    fn log(&self, _level: LogLevel, _message: String) {}
+
     fn track_tcp(&self, dial: TrackedStream, _metadata: Metadata) -> BoxedStream {
         dial.stream
     }

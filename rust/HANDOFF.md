@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **97 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **98 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## NTP 时间同步
 
@@ -382,9 +382,11 @@
 
 ## EasyTier 出站和 DNS
 
-- `type: easytier` 复用上游原生 Rust `easytier-core`（与固定版 Mihomo 内嵌的提交一致），由 Mahoro 拨号器实现 TCP/UDP 套接字、监听、DNS 和 STUN 解析接口，首次拨号时启动实例，失败后按 1–30 秒退避重启。`instance_id` 保存在 `state-dir` 中，权限 `0600`。配置校验文案与参考实现一致，含 `proxy N: ` 前缀。固定版 Mihomo、独立 Mahoro 和 Front Door 在 user/net 命名空间中两两互为服务端和客户端，经子网代理核对 TCP、UDP、控制面列表与 `instance_id` 持久化，另验证经 SOCKS5 `dialer-proxy` 承载的对端会话。Front Door 回退日志为空。构建需要 `protoc`，工作区 `rust-version` 随之升至 1.95。Mahoro 尚无出站运行日志通道，EasyTier 的启动、重启和对端事件日志暂不输出。[EasyTier 实机对照](app-cases/easytier-parity.py)
+- `type: easytier` 复用上游原生 Rust `easytier-core`（与固定版 Mihomo 内嵌的提交一致），由 Mahoro 拨号器实现 TCP/UDP 套接字、监听、DNS 和 STUN 解析接口，首次拨号或 DNS 查询时启动实例，失败后按 1–30 秒退避重启。`instance_id` 保存在 `state-dir` 中，权限 `0600`。配置校验文案与参考实现一致，含 `proxy N: ` 前缀。固定版 Mihomo、独立 Mahoro 和 Front Door 在 user/net 命名空间中两两互为服务端和客户端，经子网代理核对 TCP、UDP、控制面列表与 `instance_id` 持久化，另验证经 SOCKS5 `dialer-proxy` 承载的对端会话。Front Door 回退日志为空。构建需要 `protoc`，工作区 `rust-version` 随之升至 1.95。[EasyTier 实机对照](app-cases/easytier-parity.py)
 
 - DNS 上游支持 `easytier://` 和 `et://`，按区分大小写的代理名查询配置或 provider 中的 EasyTier 节点，可由 DNS 首次启动节点。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **16/16** 项对照和 **2/2** 项无效配置检查，覆盖本地和对端 A/PTR、自定义域与 60 秒 TTL、AAAA 和 MX 空应答、NXDOMAIN、UDP/TCP 监听、SOCKS5 拨号、缺失或类型错误的代理，以及重载到含中文名称的 provider 代理。Front Door 回退日志为空。[EasyTier DNS 实机对照](app-cases/easytier-dns-parity.py)
+
+- EasyTier 运行事件接入守护进程控制台和控制器 `/logs`。启动和对端加入、离开使用 info 级别，连接等细节使用 debug，启动失败与重启使用 warning。固定版 Mihomo、独立 Mahoro 和 Front Door 在隔离网络中核对启动顺序、对端与连接事件、两个输出通道的级别过滤，以及状态目录错误后的 1 秒、2 秒退避和恢复。重载后的新实例继续发送日志，Front Door 回退日志为空。Linux 工作区测试通过 309 项，Windows GNU 和 Android ARM64 默认构建通过严格交叉 Clippy。[EasyTier 日志实机对照](app-cases/easytier-logs-parity.py)
 
 ## AnyTLS
 
@@ -826,7 +828,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 - DNS 仍需接入 Tailscale 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 Mieru。VLESS XHTTP 还缺 JLS/ShadowTLS/Restls 承载，以及与 WebSocket、gRPC 同端口共存。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
-- macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
+- macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误、存储错误和 EasyTier 运行事件。
 - 尚未迁移的出站类型 `dns`、`gost-relay`、`masque`、`mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。

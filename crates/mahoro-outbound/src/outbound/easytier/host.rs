@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 
 use anyhow::{anyhow, bail};
@@ -29,6 +29,7 @@ use easytier_core::socket::{IpVersion, SocketContext};
 use easytier_proto::peer_rpc::GetIpListResponse;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
+use mahoro_common::constant::LogLevel;
 use mahoro_dns::resolver::IpFamily;
 use mahoro_net::dialer::DialOptions;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -41,6 +42,7 @@ use crate::adapter::{BoxedStream, DatagramSocket, PooledDialContext};
 
 const LISTEN_BACKLOG: i32 = 1024;
 const RELAY_QUEUE: usize = 128;
+const STARTUP_EVENT_QUEUE: usize = 256;
 
 /// Sockets, DNS and connector facts for one EasyTier instance.
 pub(super) struct Host {
@@ -324,16 +326,55 @@ impl PacketSink for DiscardPackets {
 
 /// Logs core events the way mihomo prints the EasyTier Go host's event stream.
 pub(super) struct EventLog {
-    pub name: String,
+    name: String,
+    context: PooledDialContext,
+    pending: StdMutex<Option<Vec<(LogLevel, String)>>>,
+}
+
+impl EventLog {
+    pub(super) fn new(name: String, context: PooledDialContext) -> Self {
+        Self {
+            name,
+            context,
+            pending: StdMutex::new(Some(Vec::new())),
+        }
+    }
+
+    pub(super) fn started(&self, id: &str) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.context.log(
+            LogLevel::Info,
+            format!("[EasyTier]({}) instance {id} running", self.name),
+        );
+        // The Go host drains queued core events after stating that the instance is running.
+        for (level, message) in pending.take().into_iter().flatten() {
+            self.context.log(level, message);
+        }
+    }
 }
 
 impl CoreEventSink for EventLog {
     fn emit(&self, event: CoreEvent) {
-        let kind = event_kind(&event);
-        if matches!(event, CoreEvent::PeerAdded(_) | CoreEvent::PeerRemoved(_)) {
-            tracing::info!("[EasyTier]({}) {kind}: {event:?}", self.name);
+        let level = if matches!(event, CoreEvent::PeerAdded(_) | CoreEvent::PeerRemoved(_)) {
+            LogLevel::Info
         } else {
-            tracing::debug!("[EasyTier]({}) {kind}: {event:?}", self.name);
+            LogLevel::Debug
+        };
+        let kind = event_kind(&event);
+        let message = format!("[EasyTier]({}) {kind}: {event:?}", self.name);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = pending.as_mut() {
+            if pending.len() < STARTUP_EVENT_QUEUE {
+                pending.push((level, message));
+            }
+        } else {
+            self.context.log(level, message);
         }
     }
 }

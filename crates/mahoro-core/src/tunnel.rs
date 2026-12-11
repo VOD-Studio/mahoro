@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
-use mahoro_common::constant::{DnsMode, FindProcessMode, RuleType, TunnelMode};
+use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::{HostValue, HostsTable};
@@ -181,6 +181,7 @@ impl Tunnel {
                 providers: Default::default(),
                 stats,
                 custom_trust_certificates: Default::default(),
+                logs: Default::default(),
             }),
             resolver,
             dialer: RwLock::new(dialer),
@@ -930,6 +931,11 @@ impl Tunnel {
     #[must_use]
     pub fn resolver(&self) -> &Arc<DnsResolver> {
         &self.resolver
+    }
+
+    /// Attaches the daemon's log channel before the runtime starts outbounds.
+    pub fn set_outbound_logger(&self, logs: mpsc::Sender<(LogLevel, String)>) {
+        let _ = self.proxy_dialer.logs.set(logs);
     }
 
     /// Returns the shared [`ConnectionManager`].

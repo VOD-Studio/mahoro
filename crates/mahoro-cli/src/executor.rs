@@ -29,7 +29,7 @@ use mahoro_outbound::adapter::BoxFuture;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -832,6 +832,7 @@ pub struct Executor {
     cache: Arc<CacheStore>,
     ui_updates: Arc<Mutex<()>>,
     geo_updates: Arc<Mutex<()>>,
+    outbound_logs: mpsc::Sender<(LogLevel, String)>,
 }
 
 impl Executor {
@@ -840,12 +841,14 @@ impl Executor {
         source: ConfigSource,
         home: PathBuf,
         cache: Arc<CacheStore>,
+        outbound_logs: mpsc::Sender<(LogLevel, String)>,
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         Firewall::validate(&config.raw).map_err(firewall_error)?;
         let stats = ConnectionManager::new();
         cache.set_store_selected(config.raw.profile.store_selected);
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
+        tunnel.set_outbound_logger(outbound_logs.clone());
         tunnel.initialize_providers().await;
         let mut live = Live::new(config.raw, tunnel).await?;
         let initial_routing_mark = live.running.raw.effective_routing_mark();
@@ -944,6 +947,7 @@ impl Executor {
             cache,
             ui_updates: Arc::new(Mutex::new(())),
             geo_updates: Arc::new(Mutex::new(())),
+            outbound_logs,
         };
         executor.auto_update_ui().await;
         Ok(executor)
@@ -1067,6 +1071,7 @@ impl Executor {
             old.tunnel.stats().clone(),
             &self.home,
         )?;
+        tunnel.set_outbound_logger(self.outbound_logs.clone());
         tunnel.inherit_geodata_usage(&old.tunnel);
         tunnel.initialize_providers().await;
         let live = Live::new(config.raw, tunnel).await?;
@@ -1616,6 +1621,7 @@ mod tests {
                 ConfigSource::Bytes(config.into_bytes()),
                 home.path().to_owned(),
                 Arc::new(cache),
+                mpsc::channel(1).0,
             )
             .await
             .unwrap(),

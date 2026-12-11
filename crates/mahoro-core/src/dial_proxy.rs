@@ -9,13 +9,14 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll, ready};
 
 use indexmap::IndexMap;
+use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_outbound::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer,
     TrackedDatagram, TrackedStream, with_pending_handshake, with_remote_ip,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, futures::OwnedNotified};
+use tokio::sync::{Notify, futures::OwnedNotified, mpsc};
 use tokio::task::JoinSet;
 
 use crate::proxy_provider::ProxyProviders;
@@ -26,6 +27,7 @@ pub(crate) struct RuntimeProxyDialer {
     pub(crate) providers: OnceLock<Arc<ProxyProviders>>,
     pub(crate) stats: Arc<ConnectionManager>,
     pub(crate) custom_trust_certificates: OnceLock<Vec<String>>,
+    pub(crate) logs: OnceLock<mpsc::Sender<(LogLevel, String)>>,
 }
 
 pub(crate) fn validate_upstreams(
@@ -63,6 +65,12 @@ pub(crate) fn validate_upstreams(
 }
 
 impl ProxyDialer for RuntimeProxyDialer {
+    fn log(&self, level: LogLevel, message: String) {
+        if let Some(logs) = self.logs.get() {
+            let _ = logs.try_send((level, message));
+        }
+    }
+
     fn track_tcp(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
         self.track(dial, metadata)
     }
