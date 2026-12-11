@@ -551,6 +551,7 @@ python3 rust/app-cases/rule-provider-parity.py
 
 ## TUN 入站
 
+- Linux 顶层和命名 TUN 都会转发零长度 UDP 数据报。固定版、独立 Mahoro 和 Front Door 通过空首包、同会话后续空包与普通数据报交替回显的对照。命名监听覆盖 IPv4、IPv6 和热重载后的会话。[顶层 TUN 对照](app-cases/tun-parity.py) · [命名 TUN 对照](app-cases/named-tun-parity.py)
 - 顶层 `tun:` 已在 Linux 接入守护进程。`mahoro-tun` 的 `device` 特性用 `xtun` 创建接口，由 `tcpip` 用户态栈接收发往任意目的地址的 TCP、UDP 和 ICMP 回显，`stack` 的三种取值共用该栈。接口名缺省为 `Meta`，MTU 缺省为 9000，IPv4 地址取 `fake-ip-range` 首地址并改为 `/30`，`inet6-address` 沿用配置加载时的 IPv6 判定。启动和失败日志与参考一致。`/configs` 的 `tun` 报告运行中的接口名和 `gso-max-size`，启动失败时报告 `enable: false`。
 - TCP 和 UDP 按参考元数据进入隧道，类型为 `Tun`，入站名为 `DEFAULT-TUN`。TCP 的入站地址取目的地址，UDP 不带入站地址。UDP 回包以原目的地址为源写回接口，与 SOCKS 等入站共用会话表。`dns-hijack` 按参考规则去掉协议前缀并替换首个 `any`，并追加接口地址的下一个地址的 53 端口。未指定地址的条目劫持所有发往 53 端口的查询。UDP 应答截断到 2048 字节，TCP 按长度帧连续应答且不截断。解析错误沿用 Go `netip.ParseAddrPort` 的文案。
 - 发往接口网段或 FakeIP 的 ICMP 回显，以及启用 `disable-icmp-forwarding` 时的全部回显，均由本地应答。其他目的地址按 `interface-name` 和 `routing-mark` 直连转发，收到对端回包后再应答。与 sing-tun 一致，先使用原始 ICMP 套接字，无权限时改用非特权套接字。

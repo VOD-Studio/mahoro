@@ -36,6 +36,12 @@ def traffic(control):
     for family, target in ((socket.AF_INET, strict["TARGET4"]), (socket.AF_INET6, strict["TARGET6"])):
         results = strict["probe"](family, target, expected=INTERFACE)
         assert results == {"tcp": (INTERFACE, "echo"), "udp": (INTERFACE, "echo")}
+        with socket.socket(family, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(3)
+            udp.connect((target, tun["UDP_PORT"]))
+            for payload in (b"", b"after empty", b"", b"after second empty"):
+                udp.send(payload)
+                assert udp.recv(128) == payload, (target, payload)
         with socket.create_connection((target, tun["TCP_PORT"]), timeout=3) as tcp:
             tcp.sendall(b"named TUN metadata")
             assert tcp.recv(128) == b"named TUN metadata"

@@ -243,12 +243,13 @@ def tcp_outcome(address):
         return "timeout"
 
 
-def udp_echo(payload):
+def udp_echo(*payloads):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(5)
-        sock.sendto(payload, (TARGET, UDP_PORT))
-        data, source = sock.recvfrom(4096)
-        assert data == payload, data
+        for payload in payloads:
+            sock.sendto(payload, (TARGET, UDP_PORT))
+            data, source = sock.recvfrom(4096)
+            assert data == payload and source == (TARGET, UDP_PORT), (data, source)
         time.sleep(0.3)
         return {"from": list(source), "connection": connection(UDP_PORT, "udp")}
 
@@ -300,7 +301,7 @@ def exercise(binary):
             seen["configs"] = api("/configs")[1]["tun"]
 
             seen["tcp"] = tcp_echo(TARGET, b"through the TUN interface")
-            seen["udp"] = udp_echo(b"datagram through the TUN interface")
+            seen["udp"] = udp_echo(b"", b"datagram through the TUN interface", b"", b"after empty")
 
             seen["dns udp any"] = udp_dns(HIJACK, "echo.test")
             seen["dns udp interface"] = udp_dns("198.18.0.2", "echo.test")

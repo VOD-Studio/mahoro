@@ -307,7 +307,10 @@ async fn serve_udp(socket: UdpSocket, handler: Handler) {
             .segment_size
             .map_or(datagram.payload.len(), usize::from)
             .max(1);
-        for payload in datagram.payload.chunks(size) {
+        let mut segments = datagram.payload.chunks(size);
+        // An empty payload still represents one UDP datagram.
+        let first = segments.next().unwrap_or_default();
+        for payload in std::iter::once(first).chain(segments) {
             if handler.hijacks_dns(dst) {
                 let socket = socket.clone();
                 let tunnel = tunnel.clone();
