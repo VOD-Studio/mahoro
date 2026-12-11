@@ -134,7 +134,12 @@ fn run_command(args: &[String]) -> Result<(), (u8, String)> {
     }
 
     let test = flags.enabled("t");
-    let settings = Settings::new(flags, true).map_err(|error| (1, error))?;
+    let settings = Settings::new(flags, || {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .map_err(|error| (1, error))?;
     if !test {
         let config = settings
             .load()
@@ -308,13 +313,14 @@ struct Settings {
     flags: Flags,
     home: PathBuf,
     source: ConfigSource,
+    initialize_file: bool,
 }
 
 impl Settings {
-    fn new(flags: Flags, may_read_stdin: bool) -> Result<Self, String> {
+    fn new(flags: Flags, read_stdin: impl FnOnce() -> io::Result<Vec<u8>>) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let home = configuration_home(&cwd, flags.value("d"));
-        let source = if !flags.value("config").is_empty() {
+        let (source, initialize_file) = if !flags.value("config").is_empty() {
             let bytes = decode_config_string(flags.value("config")).map_err(|offset| {
                 log_line(
                     "fatal",
@@ -324,20 +330,28 @@ impl Settings {
                 );
                 String::new()
             })?;
-            ConfigSource::Bytes(bytes)
+            (ConfigSource::Bytes(bytes), false)
         } else {
             match flags.value("f") {
-                "-" if may_read_stdin => {
-                    let mut bytes = Vec::new();
-                    io::stdin()
-                        .read_to_end(&mut bytes)
-                        .map_err(|error| error.to_string())?;
-                    ConfigSource::Bytes(bytes)
+                "-" => {
+                    let bytes = read_stdin().map_err(|error| {
+                        log_line("fatal", &format!("Initial configuration error: {error}"));
+                        String::new()
+                    })?;
+                    (ConfigSource::Bytes(bytes), false)
                 }
-                "-" => return Err("stdin configuration".to_owned()),
-                "" => ConfigSource::File(home.join("config.yaml")),
-                path => ConfigSource::File(resolve_config_path(&cwd, Path::new(path))),
+                "" => (ConfigSource::File(home.join("config.yaml")), true),
+                path => (
+                    ConfigSource::File(resolve_config_path(&cwd, Path::new(path))),
+                    true,
+                ),
             }
+        };
+        let source = match source {
+            ConfigSource::Bytes(bytes) if bytes.is_empty() => {
+                ConfigSource::File(PathBuf::from("config.yaml"))
+            }
+            source => source,
         };
         if !flags.value("age-secret-key").is_empty() {
             let key = flags.value("age-secret-key");
@@ -350,11 +364,14 @@ impl Settings {
             flags,
             home,
             source,
+            initialize_file,
         })
     }
 
     fn load(&self) -> Result<ValidatedConfig, String> {
-        if let ConfigSource::File(path) = &self.source {
+        if self.initialize_file
+            && let ConfigSource::File(path) = &self.source
+        {
             initialize_config_file(&self.home, path).map_err(|error| error.to_string())?;
         }
         let bytes = self.source.read().map_err(|error| error.to_string())?;
@@ -389,6 +406,15 @@ fn decode_config_string(value: &str) -> Result<Vec<u8>, usize> {
 
 /// Runs supported daemon invocations from the migration front door.
 pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
+    try_run_daemon_with_input(args, None)
+}
+
+/// Uses the Front Door's copy of standard input, which is also available to its fallback.
+pub fn try_run_daemon_from_stdin(args: &[String], bytes: &[u8]) -> Option<ExitCode> {
+    try_run_daemon_with_input(args, Some(bytes))
+}
+
+fn try_run_daemon_with_input(args: &[String], stdin: Option<&[u8]>) -> Option<ExitCode> {
     mahoro_common::local_time::initialize();
     let flags = Flags::parse(args).ok()?;
     if ["t", "v", "compat-version"]
@@ -399,8 +425,10 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     }
     if !flags.value("config").is_empty() {
         decode_config_string(flags.value("config")).ok()?;
+    } else if flags.value("f") == "-" && stdin.is_none() {
+        return None;
     }
-    let settings = Settings::new(flags, false).ok()?;
+    let settings = Settings::new(flags, || Ok(stdin.unwrap_or_default().to_vec())).ok()?;
     let config = settings.load().ok()?;
     ensure_supported_inbounds(&config).ok()?;
     check_controller(&config.raw).ok()?;

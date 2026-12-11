@@ -5,6 +5,7 @@ mod generate;
 mod test_config;
 
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::process::ExitCode;
 
 use clap::ArgMatches;
@@ -37,6 +38,14 @@ fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
             if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original")
             {
                 return None;
+            }
+            if !flags.enabled("t") && flags.value("f") == "-" && flags.value("config").is_empty() {
+                let mut bytes = Vec::new();
+                io::stdin().read_to_end(&mut bytes).ok()?;
+                return mahoro_cli::try_run_daemon_from_stdin(&args, &bytes).or_else(|| {
+                    let original_args: Vec<_> = args.iter().map(OsString::from).collect();
+                    Some(crate::original::run_with_stdin(&original_args, &bytes))
+                });
             }
             mahoro_cli::try_run_daemon(&args)
         })

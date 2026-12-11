@@ -39,11 +39,17 @@ pub fn run(args: &[String], flags: &Flags) -> Option<ExitCode> {
         let Ok(bytes) = BASE64_STD.decode(config_string) else {
             return Some(mahoro_cli::run(args));
         };
+        if bytes.is_empty() {
+            return Some(mahoro_cli::run(args));
+        }
         (bytes, "config.yaml".to_owned())
     } else if config_file == "-" {
         let mut buf = Vec::new();
         if std::io::stdin().read_to_end(&mut buf).is_err() {
             return None;
+        }
+        if buf.is_empty() {
+            return Some(mahoro_cli::run(args));
         }
         (buf, "config.yaml".to_owned())
     } else {

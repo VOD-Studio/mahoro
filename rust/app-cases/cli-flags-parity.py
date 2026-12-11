@@ -5,11 +5,15 @@ import argparse
 import os
 from pathlib import Path
 import re
+import runpy
+import signal
 import subprocess
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
+controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
 CASES = [
     (["-h"], 0),
     (["--help=false", "--unknown"], 0),
@@ -31,12 +35,12 @@ CASES = [
 ]
 
 
-def invocation(binary, arguments, home, env):
+def invocation(binary, arguments, home, env, data="mode: rule\n"):
     result = subprocess.run(
         [binary, *arguments],
         cwd=home,
         env=env,
-        input="mode: rule\n",
+        input=data,
         text=True,
         capture_output=True,
         timeout=5,
@@ -45,6 +49,51 @@ def invocation(binary, arguments, home, env):
     stdout = re.sub(r'time="[^"]+"', 'time="<timestamp>"', result.stdout)
     stdout = re.sub(r"total time: [0-9]+ms", "total time: <elapsed>", stdout)
     return result.returncode, stdout, stderr
+
+
+def daemon_from_stdin(binary, home, env):
+    port, mixed = controller["free_ports"](2)
+    args = [binary, "-d", home, "-f", "-", "-ext-ctl", f"127.0.0.1:{port}",
+            "-secret", controller["SECRET"]]
+    body = f"mixed-port: {mixed}\nmode: rule\nlog-level: info\n".encode()
+    env = {
+        **env,
+        "CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK": "0",
+        "CLASH_OVERRIDE_EXTERNAL_UI_DIR": "",
+    }
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.PIPE,
+                                   stdout=output, stderr=output)
+        try:
+            process.stdin.write(body)
+            process.stdin.close()
+
+            def wait_for_mode(mode):
+                deadline = time.monotonic() + 5
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        status, _, config = controller["request"](port, "GET", "/configs")
+                        if status == 200 and config["mixed-port"] == mixed and config["mode"] == mode:
+                            return
+                    except OSError:
+                        pass
+                    time.sleep(0.025)
+                output.seek(0)
+                raise AssertionError((binary, mode, output.read().decode(errors="replace")))
+
+            wait_for_mode("rule")
+            assert controller["request"](port, "PATCH", "/configs", {"mode": "global"})[0] == 204
+            wait_for_mode("global")
+            process.send_signal(signal.SIGHUP)
+            wait_for_mode("rule")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
 def main():
@@ -70,13 +119,20 @@ def main():
             invocation(options.original.resolve(), arguments, home, env) for arguments, _ in CASES
         ]
         assert [result[0] for result in expected] == [code for _, code in CASES], expected
+        empty = invocation(options.original.resolve(), ["-t", "-f", "-"], home, env, data="")
+        assert empty[0] == 0 and "configuration file config.yaml test is successful" in empty[1]
+        if os.name == "posix":
+            daemon_from_stdin(options.original.resolve(), home, env)
         for binary in (options.build, options.front_door):
             if binary is None:
                 continue
             for (arguments, _), result in zip(CASES, expected, strict=True):
                 actual = invocation(binary.resolve(), arguments, home, env)
                 assert actual == result, (binary, arguments, result, actual)
-            print(f"{binary}: root CLI flags {len(CASES)}/{len(CASES)}")
+            assert invocation(binary.resolve(), ["-t", "-f", "-"], home, env, data="") == empty
+            if os.name == "posix":
+                daemon_from_stdin(binary.resolve(), home, env)
+            print(f"{binary}: root flag, empty stdin, and daemon source checks passed")
         if options.front_door:
             assert fallback.exists() and fallback.stat().st_size == 0
 
