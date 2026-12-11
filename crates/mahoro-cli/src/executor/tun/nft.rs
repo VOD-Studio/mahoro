@@ -24,7 +24,6 @@ pub(super) fn supports(tun: &RawTun) -> bool {
         .chain(&tun.exclude_mac_address)
         .all(|address| mac_address_digits(address).is_none_or(|digits| digits == 12))
         && tun.loopback_address.is_empty()
-        && !tun.strict_route
         && std::env::var_os("PATH").is_some_and(|paths| {
             std::env::split_paths(&paths).any(|path| {
                 path.join("nft")
@@ -86,21 +85,31 @@ fn commands(
             }}}));
         }
     }
-    let redirect = || {
-        [
+    let redirect_family = match families {
+        [true, false] => Some("ipv4"),
+        [false, true] => Some("ipv6"),
+        _ => None,
+    };
+    let redirect = |chain, mut expressions: Vec<Value>| {
+        if let Some(family) = redirect_family {
+            expressions.push(compare(meta("nfproto"), "==", json!(family)));
+        }
+        expressions.extend([
             compare(meta("l4proto"), "==", json!("tcp")),
             counter(),
             json!({"redirect":{"port":port}}),
-        ]
+        ]);
+        rule(chain, expressions)
     };
     let skip_output = (!tun.include_interface.is_empty()
         && !tun.include_interface.iter().any(|name| name == "lo"))
         || tun.exclude_interface.iter().any(|name| name == "lo");
     if !skip_output {
         commands.push(chain("output", -150));
-        let mut expressions = vec![compare(meta("oifname"), "==", json!(device))];
-        expressions.extend(redirect());
-        commands.push(rule("output", expressions));
+        commands.push(redirect(
+            "output",
+            vec![compare(meta("oifname"), "==", json!(device))],
+        ));
     }
     const PRE: &str = "prerouting";
     commands.push(chain(PRE, -99));
@@ -232,7 +241,24 @@ fn commands(
             json!({"drop":null}),
         ],
     ));
-    commands.push(rule(PRE, Vec::from(redirect())));
+    if tun.strict_route {
+        let reject = match families {
+            [true, false] => Some(("ipv6", "icmpv6", "no-route")),
+            [false, true] => Some(("ipv4", "icmp", "net-unreachable")),
+            _ => None,
+        };
+        if let Some((family, protocol, code)) = reject {
+            commands.push(rule(
+                PRE,
+                vec![
+                    compare(meta("nfproto"), "==", json!(family)),
+                    counter(),
+                    json!({"reject":{"type":protocol,"expr":code}}),
+                ],
+            ));
+        }
+    }
+    commands.push(redirect(PRE, Vec::new()));
     Ok(commands)
 }
 

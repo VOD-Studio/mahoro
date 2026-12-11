@@ -34,7 +34,7 @@ def snapshot(label):
     }]
 
 
-def verify_tcp(ctl, target, inbound_ip):
+def verify_tcp(ctl, target, inbound_ip, inbound_name="DEFAULT-TUN"):
     with socket.create_connection((target, tun["TCP_PORT"]), timeout=4) as tcp:
         tcp.sendall(b"redirected TCP")
         assert tcp.recv(64) == b"redirected TCP"
@@ -46,7 +46,7 @@ def verify_tcp(ctl, target, inbound_ip):
                          and item["metadata"]["destinationIP"] == target
                          and item["chains"] == ["DIRECT"]), None)
         data = tun["wait_for"](metadata, f"redirected connection to {target}")
-        assert data["network"] == "tcp" and data["inboundName"] == "DEFAULT-TUN"
+        assert data["network"] == "tcp" and data["inboundName"] == inbound_name
         assert data["inboundIP"] == inbound_ip and int(data["destinationPort"]) == tun["TCP_PORT"]
 
 

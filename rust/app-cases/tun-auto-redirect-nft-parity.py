@@ -138,6 +138,88 @@ def verify_mac(binary, peer_pid, ctl, mixed, env):
             assert ingress.wait(timeout=6) == 0
 
 
+def rejects():
+    return [row["rule"]["expr"][-1]["reject"] for row in table()
+            if "rule" in row and "reject" in row["rule"]["expr"][-1]]
+
+
+def verify_ingress_reject(peer_pid, target):
+    probe = """
+import errno
+import socket
+import sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1,
+                                  source_address=(sys.argv[3], 0)):
+        raise AssertionError("unexpected TCP connection")
+except TimeoutError:
+    print("timeout")
+except OSError as error:
+    assert error.errno in {errno.EHOSTUNREACH, errno.ENETUNREACH}, error
+    print(errno.errorcode[error.errno])
+"""
+    result = subprocess.run(enter(peer_pid, sys.executable, "-c", probe, target,
+                                 str(tun["TCP_PORT"]), base["V6_GATEWAY"]),
+                            check=True, capture_output=True, text=True)
+    raw = json.loads(nft("-j", "list", "chain", "inet", "mihomo", "prerouting").stdout)
+    for row in raw["nftables"]:
+        if "rule" in row and "reject" in row["rule"]["expr"][-1]:
+            assert row["rule"]["expr"][-2]["counter"]["packets"] > 0, row
+            return result.stdout.strip()
+    raise AssertionError("missing prerouting reject counter")
+
+
+def verify_strict(binary, peer_pid, ctl, mixed, env):
+    baseline = strict["policy"]()
+    target6 = "2001:db8:99::12"
+    subprocess.run(enter(peer_pid, "ip", "-6", "route", "add", target6 + "/128",
+                         "via", base["V6_LOCAL"]), check=True)
+    config = strict["config"](mixed, ipv6=False, enabled=False, **{
+        "auto-redirect": True,
+        "route-address": [TARGETS[0] + "/32", TARGETS[1] + "/128", target6 + "/128"],
+    })
+    config["interface-name"] = base["VETH"]
+    checks = []
+    with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env):
+        config["tun"]["enable"] = True
+        assert strict["update"](ctl, config)["enable"]
+        assert not rejects()
+        verify_tcp(ctl, TARGETS[0], "127.0.0.1")
+        strict["probe"](socket.AF_INET6, TARGETS[1], expected=base["VETH"])
+        checks.append(["ipv4-only-relaxed", table()])
+
+        config["tun"]["strict-route"] = True
+        assert strict["update"](ctl, config)["enable"]
+        assert rejects() == [{"type": "icmpv6", "expr": "no-route"}]
+        verify_tcp(ctl, TARGETS[0], "127.0.0.1")
+        strict["probe"](socket.AF_INET6, TARGETS[1], expected="unreachable")
+        checks.append(["ipv4-only-strict", verify_ingress_reject(peer_pid, target6), table()])
+
+        config["ipv6"] = True
+        assert strict["update"](ctl, config)["enable"]
+        assert not rejects()
+        verify_tcp(ctl, TARGETS[0], "127.0.0.1")
+        verify_tcp(ctl, TARGETS[1], "::1")
+        checks.append(["dual-stack-strict", table()])
+
+        assert strict["update"](ctl, config | {"tun": {"enable": False}}).get("enable") is False
+        assert not table() and strict["policy"]() == baseline
+        name = "IPv6-ONLY"
+        config["listeners"] = [{key: value for key, value in config["tun"].items() if key != "enable"}
+                               | {"type": "tun", "name": name, "inet6-address": ["fdfe:dcba:9876::1/126"]}]
+        config["tun"] = {"enable": False}
+        assert strict["update"](ctl, config).get("enable") is False
+        assert device() and rejects() == [{"type": "icmp", "expr": "net-unreachable"}]
+        verify_tcp(ctl, TARGETS[1], "::1", name)
+        strict["probe"](socket.AF_INET, TARGETS[0], expected="unreachable")
+        checks.append(["named-ipv6-only-strict", table()])
+        assert strict["update"](ctl, config | {"listeners": []}).get("enable") is False
+        assert not table() and device() is None and strict["policy"]() == baseline
+        checks.append(["remove-named-listener", table()])
+    assert not table() and device() is None and strict["policy"]() == baseline
+    return checks
+
+
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"]() as peer_pid, tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
@@ -229,6 +311,7 @@ def run(binary, parent, native):
             checks.append(["restart", table()])
         assert device() is None and not table() and strict["policy"]() == before
         checks.append(["shutdown", table()])
+        checks.extend(verify_strict(binary, peer_pid, ctl, mixed, env))
         checks.extend(verify_mac(binary, peer_pid, ctl, mixed, env))
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)
