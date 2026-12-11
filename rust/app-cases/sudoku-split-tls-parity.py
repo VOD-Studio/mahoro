@@ -25,7 +25,7 @@ daemon, free_ports, request, serving = (
 )
 
 
-def certificates(directory, host=HOST):
+def certificates(directory, host=HOST, *, name_constraints=None):
     ca, ca_key, cert, key, csr, extensions = (
         directory / name for name in ("ca.pem", "ca.key", "leaf.pem", "leaf.key", "leaf.csr", "leaf.ext")
     )
@@ -39,6 +39,8 @@ def certificates(directory, host=HOST):
         ["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-set_serial", "1", "-days", "1",
          "-extfile", extensions, "-out", cert],
     ]
+    if name_constraints is not None:
+        commands[0].extend(("-addext", f"nameConstraints=critical,{name_constraints}"))
     for command in commands:
         subprocess.run(["openssl", *command], check=True, capture_output=True, timeout=8)
     return ca, cert, key

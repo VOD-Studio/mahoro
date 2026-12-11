@@ -9,7 +9,7 @@ use rustls_shaped::client::danger::{
 use rustls_shaped::client::{
     ClientHelloContext, ClientHelloCustomizer, ClientHelloExactExtension,
     ClientHelloExactExtensions, ClientHelloPlan, Resumption,
-    verify_server_cert_signed_by_trust_anchor,
+    verify_server_cert_signed_by_trust_anchor_with_go_dns_constraints,
 };
 use rustls_shaped::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls_shaped::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -186,7 +186,7 @@ impl ServerCertVerifier for RawNameVerifier {
             .as_ref()
             .ok_or(CertificateError::NotValidForName)?;
         let parsed = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(
+        verify_server_cert_signed_by_trust_anchor_with_go_dns_constraints(
             &parsed,
             &identity.roots,
             intermediates,

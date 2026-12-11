@@ -40,6 +40,32 @@ pub fn verify_server_cert_signed_by_trust_anchor(
     )
 }
 
+/// Verify a TLS server certificate chain with Go's DNS name constraints.
+///
+/// This explicit compatibility entry point changes only DNS subtree checks.
+/// The caller must still verify the peer identity and handle revocation.
+#[allow(dead_code)]
+pub fn verify_server_cert_signed_by_trust_anchor_with_go_dns_constraints(
+    cert: &ParsedCertificate<'_>,
+    roots: &RootCertStore,
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+    supported_algs: &[&dyn SignatureVerificationAlgorithm],
+) -> Result<(), Error> {
+    cert.0
+        .verify_for_usage_with_go_dns_constraints(
+            supported_algs,
+            &roots.roots,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map(|_| ())
+        .map_err(pki_error)
+}
+
 /// Verify that the `end_entity` has an alternative name matching the `server_name`.
 ///
 /// Note: this only verifies the name and should be used in conjunction with more verification

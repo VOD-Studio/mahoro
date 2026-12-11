@@ -95,6 +95,12 @@ def main():
             work = directory / key
             work.mkdir()
             certificates[key] = tls["certificates"](work, host)
+        for constraint in ("permitted", "excluded"):
+            work = directory / constraint
+            work.mkdir()
+            certificates[constraint] = tls["certificates"](
+                work, PERCENT_HOST, name_constraints=f"{constraint};DNS:.fixture.test",
+            )
         executable = directory / "http2-relay"
         subprocess.run(["go", "build", "-mod=readonly", "-o", executable,
                         CASES / "fixtures/sudoku-split-tls-relay.go"],
@@ -127,8 +133,11 @@ def main():
                         accepted=False)
             check_http1(binary, backend, endpoint, env, certificates["percent"], PERCENT_HOST, "stream",
                         accepted=False, trust=certificates["invalid"][0])
+            check_http1(binary, backend, endpoint, env, certificates["permitted"], PERCENT_HOST, "stream")
+            check_http1(binary, backend, endpoint, env, certificates["excluded"], PERCENT_HOST, "stream",
+                        accepted=False)
             assert not fallback.exists() or not fallback.read_bytes(), fallback
-            print(f"{binary}: eight raw ASCII TLS profiles matched SNI, HTTP authorities, certificate trust and alerts")
+            print(f"{binary}: ten raw ASCII TLS profiles matched SNI, HTTP authorities, certificate trust, DNS constraints and alerts")
 
 
 if __name__ == "__main__":

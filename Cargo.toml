@@ -8,6 +8,7 @@ exclude = [
     "vendor/hickory-proto",
     "vendor/hyper",
     "vendor/quinn-proto-jls",
+    "vendor/rustls-webpki",
     "vendor/serde-saphyr",
     "vendor/shaped-rustls",
 ]

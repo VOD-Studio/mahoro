@@ -21,7 +21,8 @@ pub use server_verifier::{ServerCertVerifierBuilder, WebPkiServerVerifier};
 // Conditionally exported from crate.
 #[allow(unreachable_pub)]
 pub use verify::{
-    ParsedCertificate, verify_server_cert_signed_by_trust_anchor, verify_server_name,
+    ParsedCertificate, verify_server_cert_signed_by_trust_anchor,
+    verify_server_cert_signed_by_trust_anchor_with_go_dns_constraints, verify_server_name,
 };
 pub use verify::{
     WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,

@@ -628,7 +628,8 @@ pub mod client {
     pub use crate::msgs::persist::{Tls12ClientSessionValue, Tls13ClientSessionValue};
     pub use crate::webpki::{
         ServerCertVerifierBuilder, VerifierBuilderError, WebPkiServerVerifier,
-        verify_server_cert_signed_by_trust_anchor, verify_server_name,
+        verify_server_cert_signed_by_trust_anchor,
+        verify_server_cert_signed_by_trust_anchor_with_go_dns_constraints, verify_server_name,
     };
 }
 
