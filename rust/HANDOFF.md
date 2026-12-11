@@ -1,6 +1,6 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **149 / 187（79.7%）**，另有 32 项进行中、6 项待开始。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **149 / 187（79.7%）**，另有 33 项进行中、5 项待开始。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## 70% 迁移里程碑
 
@@ -498,6 +498,7 @@
 - Linux 透明 UDP 在监听套接字和已连接回包套接字上都使用固定版接收上限。标准和低内存构建各验证了命名 TProxy、顶层 TProxy 和顶层 Redir 的双栈首包与后续包，覆盖边界和超长报文、回包源地址、会话复用和热重载。[透明 UDP 实机对照](app-cases/named-tproxy-parity.py)
 - Shadowsocks UDP 入站在解码前应用同一接收上限。标准和低内存构建的三个入口各通过 35 项专门对照，涵盖命名与内嵌明文监听器的双栈边界、经典 AEAD 和 Shadowsocks 2022 的超长帧丢弃及后续合法报文恢复。通用 UDP 对照也在两种构建的三个入口各通过 80 项。[Shadowsocks UDP 实机对照](app-cases/shadowsocks-udp-receive-window-parity.py)
 - SOCKS5 和 Shadowsocks 出站回包在解封装前应用同一上限。使用固定版代理作为本地上游，两种构建的三个入口各通过 48 项检查，覆盖 SOCKS5、明文 Shadowsocks、经典 AEAD 和 Shadowsocks 2022 的双栈目标、零长度回包、线格式长度边界及超长回包后恢复。[UDP 出站接收边界对照](app-cases/udp-outbound-window-parity.py)
+- DIRECT 和 SOCKS5 UDP 出站的空闲会话在 60 秒后注销。三个入口共通过 18 次到期观测，均在 60.01–60.08 秒，上传和下载各自续期。控制面核对了到期后同一客户端套接字建立的新关联。SOCKS5 用例覆盖固定版的 UDP deadline 包装器。[UDP 空闲超时对照](app-cases/udp-idle-deadline-parity.py)
 
 ## 代理 provider
 
