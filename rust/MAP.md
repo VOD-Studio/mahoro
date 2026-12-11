@@ -175,7 +175,7 @@
 | Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
 | ---: | --- | ---: | ---: | --- | --- | --- |
 | 0 | `component/memory/` | 1285 | 15 | 8 (2) | cgo-eligible | in_progress (native statm and HOST_PROC on Linux/Android, PSAPI on Windows, proc_pidinfo on macOS and sysctl on FreeBSD/OpenBSD. Linux controller parity 5/5 each; FreeBSD native probes 3/3, Windows under Wine RSS validated. Native macOS and OpenBSD runtime evidence pending.) |
-| 0 | `component/power/` | 85 | 75 | 2 (0) | native-rust + app-replay | open |
+| 0 | `component/power/` | 85 | 75 | 2 (0) | native-rust + app-replay | in_progress (Rust Win32 suspend, user resume and automatic resume subscription with drop-based cancellation. Linux unsupported behavior and Windows registration under Wine verified, including simulated callback delivery and late notification handling. Native Windows runtime and physical suspend/resume pending.) |
 | 0 | `transport/anytls/pipe/` | 205 | 50 | 2 (1) | cgo-eligible | done (native unbuffered DATA delivery, read cancellation and EOF unblock carrier reception; pinned Go overlay and six native session integration cases) |
 | 0 | `transport/anytls/skiplist/` | 683 | 0 | 6 (0) | native-rust + app-replay | done (BTreeMap backs the only caller, the AnyTLS idle pool; selection by creation sequence and ordered expiry match pinned Go) |
 | 0 | `transport/hysteria/congestion/` | 190 | 52 | 1 (0) | native-rust + app-replay | done (Hysteria Brutal matches 12 pinned Go checkpoints for congestion windows, pacing deadlines and loss compensation. Verified negotiated controller activation on authenticated native TCP and UDP loopback sessions.) |
