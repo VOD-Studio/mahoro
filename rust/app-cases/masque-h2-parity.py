@@ -97,7 +97,7 @@ def identity(directory, name, curve):
 
 @contextmanager
 def relay(probe, server, client, fd, *, port=0, status=200, tls12=False, tls12_signature=None,
-          empty_client_cert=False):
+          empty_client_cert=False, authority=None):
     cert, key, _, _ = server
     with tempfile.TemporaryFile() as logs:
         args = [probe, "-cert", cert, "-key", key, "-client-spki", client[2],
@@ -108,6 +108,8 @@ def relay(probe, server, client, fd, *, port=0, status=200, tls12=False, tls12_s
             args.extend(("-tls12-signature", tls12_signature))
         if empty_client_cert:
             args.append("-empty-client-cert")
+        if authority:
+            args.extend(("-authority", authority))
         with subprocess.Popen(args, pass_fds=(fd,), stdout=subprocess.PIPE, stderr=logs) as process:
             try:
                 line = process.stdout.readline()
@@ -229,8 +231,22 @@ def exercise(binary, probe, client, server, foreign, fallback):
                 with daemon(binary, body, control, mixed, env=env):
                     exchange_tcp(mixed, FAR[0], tcp_port, accepted=accepted)
 
+        for uri, authority in (
+            ("http://masque.example.test:80", "masque.example.test:80"),
+            ("https://masque.example.test:00443/path", "masque.example.test:00443"),
+            ("https://MASQUE.example.test/path", "MASQUE.example.test:443"),
+            ("https://[2001:db8::42]:443/path", "[2001:db8::42]:443"),
+            ("http://例子.test:80", "xn--fsqu00a.test:80"),
+        ):
+            control, mixed = free_ports(2)
+            with relay(probe, server, client, fd, authority=authority) as (port, _):
+                body = config(mixed, port, client, server, uri=uri)
+                with daemon(binary, body, control, mixed, env=env):
+                    exchange_tcp(mixed, FAR[0], tcp_port)
+
     assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: MASQUE HTTP/2 IPv4/IPv6 TCP and UDP, DNS, dialer-proxy, reconnect, mTLS and CONNECT status passed", flush=True)
+    print(f"{binary}: MASQUE HTTP/2 IPv4/IPv6 TCP and UDP, DNS, dialer-proxy, reconnect, mTLS, "
+          "CONNECT status and URI authorities passed", flush=True)
 
 
 def main():

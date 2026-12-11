@@ -327,7 +327,25 @@ fn connect_authority(uri: &str) -> io::Result<String> {
     let host = url
         .host_str()
         .ok_or_else(|| io::Error::other("connect-ip: missing URI host"))?;
-    // The reference supplies :443 when no port was specified, regardless of the URI path.
+    // Url normalizes default ports and host spelling. CONNECT uses the original authority.
+    if let Some((_, tail)) = uri.split_once("://") {
+        let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
+        let authority = authority.rsplit('@').next().unwrap_or_default();
+        let (original_host, port) = authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .unwrap_or((authority, ""));
+        let host = if original_host.is_empty()
+            || !original_host.is_ascii()
+            || original_host.contains(['%', '\\'])
+        {
+            host
+        } else {
+            original_host
+        };
+        let port = if port.is_empty() { "443" } else { port };
+        return Ok(format!("{host}:{port}"));
+    }
     Ok(format!("{host}:{}", url.port().unwrap_or(443)))
 }
 
