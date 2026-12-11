@@ -42,6 +42,7 @@ hex = { version = "0.4", optional = true }
 hickory-proto.workspace = true
 http = "1"
 http-body-util = "0.1"
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 indexmap = "2"
 ipnet = { version = "2", optional = true }

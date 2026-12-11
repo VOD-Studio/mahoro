@@ -297,15 +297,19 @@ pub(crate) async fn proxy_delay(
     query: &[(String, String)],
 ) -> Result<Json<Value>, ApiError> {
     let p = delay_params(query, false)?;
-    let delay = url_test_delay_expected(
+    let deadline = tokio::time::Instant::now() + p.timeout;
+    let result = url_test_delay_expected(
         proxy,
         &config.tunnel.dial_context(),
         p.url,
         p.timeout,
         &p.expected,
     )
-    .await
-    .map_err(|error| {
+    .await;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout"));
+    }
+    let delay = result.map_err(|error| {
         if error.kind() == std::io::ErrorKind::TimedOut {
             ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Timeout")
         } else {

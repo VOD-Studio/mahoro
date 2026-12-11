@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll, ready};
 
@@ -26,6 +27,7 @@ pub(crate) struct RuntimeProxyDialer {
     pub(crate) proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
     pub(crate) providers: OnceLock<Arc<ProxyProviders>>,
     pub(crate) stats: Arc<ConnectionManager>,
+    pub(crate) unified_delay: AtomicBool,
     pub(crate) custom_trust_certificates: OnceLock<Vec<String>>,
     pub(crate) dns_service: OnceLock<DnsService>,
     pub(crate) logs: OnceLock<mpsc::Sender<(LogLevel, String)>>,
@@ -66,6 +68,10 @@ pub(crate) fn validate_upstreams(
 }
 
 impl ProxyDialer for RuntimeProxyDialer {
+    fn unified_delay(&self) -> bool {
+        self.unified_delay.load(Ordering::Acquire)
+    }
+
     fn dns_service(&self) -> Option<&DnsService> {
         self.dns_service.get()
     }
@@ -375,6 +381,7 @@ mod tests {
             proxies: RwLock::default(),
             providers: OnceLock::new(),
             stats: ConnectionManager::new(),
+            unified_delay: AtomicBool::new(false),
             custom_trust_certificates: OnceLock::new(),
             dns_service: OnceLock::new(),
             logs: OnceLock::new(),

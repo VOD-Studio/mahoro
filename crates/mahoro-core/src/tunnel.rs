@@ -185,6 +185,7 @@ impl Tunnel {
                 proxies: RwLock::new(proxies),
                 providers: Default::default(),
                 stats,
+                unified_delay: AtomicBool::new(false),
                 custom_trust_certificates: Default::default(),
                 dns_service: Default::default(),
                 logs: Default::default(),
@@ -405,6 +406,10 @@ impl Tunnel {
         let resolver = Arc::new(resolver);
         let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
         tunnel
+            .proxy_dialer
+            .unified_delay
+            .store(raw.unified_delay, Ordering::Release);
+        tunnel
             .find_process_mode
             .store(raw.find_process_mode as u8, Ordering::Release);
         tunnel.geo = Some(geo.clone());
@@ -549,6 +554,9 @@ impl Tunnel {
     /// Applies hot settings without discarding the live rules, proxy selections, or DNS cache.
     pub fn apply_runtime_settings(&self, raw: &RawConfig) {
         self.set_mode(raw.mode);
+        self.proxy_dialer
+            .unified_delay
+            .store(raw.unified_delay, Ordering::Release);
         self.find_process_mode
             .store(raw.find_process_mode as u8, Ordering::Release);
         self.set_sniffer_enabled(raw.sniffer.enable);

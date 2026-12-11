@@ -936,6 +936,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - HTTPMask 分开处理 DNS 查询用的 IDNA、HTTP 线上 Host 及 TLS 证书校验。八个实机配置覆盖国际化域名、带区域名的 IPv6 及 HTTP/1.1、HTTP/2、WSS 的 authority。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
 - stream、poll 与 WSS 在 TLS 1.2 和 1.3 的六个实机用例中发送原始非 ASCII SNI，并与固定版一样对 Punycode SAN 返回 `bad_certificate`。[原始 SNI 实机对照](app-cases/sudoku-raw-sni-parity.py)
 - 端口、DSCP、UID 规则和代理提供者的探测状态共用无符号区间解析。固定版、独立 Mahoro 与 Front Door 通过 19 个配置用例和九个实机路由用例，覆盖并集、反向区间、截断规则及配置错误。代理组探测通过四个回归场景。[区间规则实机对照](app-cases/integer-range-rules-parity.py)
+- `unified-delay` 在连接可复用时发送第二个 HEAD，使用该次请求的耗时和状态。固定版、独立 Mahoro 和 Front Door 各通过十个实机用例，覆盖 HTTP、HTTPS、代理组、提供者、连接关闭、无效状态行及超时。两套 Rust 入口均通过 134 项控制面和 12 项提供者回归。[统一延迟实机对照](app-cases/unified-delay-parity.py)
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。

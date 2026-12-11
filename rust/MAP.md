@@ -41,7 +41,7 @@
 | Wave | Unit | LOC | Readiness | Exports (Bridgeable) | Mode | State |
 | ---: | --- | ---: | ---: | --- | --- | --- |
 | 0 | `common/arc/` | 208 | 51 | 2 (0) | native-rust + app-replay | done (native ARC resident and ghost lists, Unix-second expiry and 41-operation DNS eviction replay) |
-| 0 | `common/atomic/` | 360 | 29 | 9 (0) | native-rust + app-replay | open |
+| 0 | `common/atomic/` | 360 | 29 | 9 (0) | native-rust + app-replay | in_progress (The runtime unified-delay setting reaches controller, group and provider probes. Same-connection HTTP and HTTPS timing and status match the pinned reference. Dynamic TUN interface detection and other consumer boundaries remain under verification.) |
 | 0 | `common/batch/` | 88 | 64 | 2 (0) | native-rust + app-replay | done (native keyed results, optional concurrency cap, parent cancellation and first-error signalling. Pinned Go unit suite and three Rust cases verified, including queued completion, duplicate keys and snapshots.) |
 | 0 | `common/buf/` | 46 | 73 | 10 (0) | native-rust + app-replay | open |
 | 0 | `common/cmd/` | 58 | 76 | 2 (2) | cgo-unit + wire | done (native argv and shell execution with combined output, connected to firewall setup and lifecycle hooks; 12 Go command comparisons and three live daemon cases) |

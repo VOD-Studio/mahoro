@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod callback_tests;
+mod delay;
 mod history;
 
 use std::any::Any;
@@ -16,20 +17,20 @@ use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hickory_proto::op::Message;
 use history::HistoryQueue;
 use indexmap::IndexMap;
 use mahoro_common::constant::LogLevel;
-use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::dialer::{Dialer, TcpConnection};
 use mahoro_net::tcp_brutal::BrutalSocket;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Maximum delay history entries retained per proxy (matches mihomo's `maxHistory = 10`).
 pub const MAX_DELAY_HISTORY: usize = 10;
@@ -520,6 +521,10 @@ impl PooledDialContext {
 /// Dials through a named proxy in the active configuration.
 pub trait ProxyDialer: Send + Sync {
     fn log(&self, _level: LogLevel, _message: String) {}
+
+    fn unified_delay(&self) -> bool {
+        false
+    }
 
     fn dns_service(&self) -> Option<&DnsService> {
         None
@@ -1079,88 +1084,19 @@ pub async fn url_test_delay_expected(
     timeout: Duration,
     expected: &[RangeInclusive<u16>],
 ) -> io::Result<u16> {
-    let start = Instant::now();
-    let result = if timeout.is_zero() {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "URL test timed out",
-        ))
-    } else {
-        match tokio::time::timeout(timeout, async {
-            let (use_tls, host, port, path) = parse_http_url(url)?;
-            let meta = Metadata {
-                network: Network::Tcp,
-                host: host.clone(),
-                dst_port: port,
-                ..Default::default()
-            };
-            let stream = adapter.dial_tcp(&meta, ctx).await?;
-            let default_port = if use_tls { 443 } else { 80 };
-            let authority = if host.contains(':') {
-                format!("[{host}]")
-            } else {
-                host.clone()
-            };
-            let authority = if port == default_port {
-                authority
-            } else {
-                format!("{authority}:{port}")
-            };
-            let request =
-                format!("HEAD {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-
-            if use_tls {
-                let tls = mahoro_tls::client::TlsClient::new(&Default::default())
-                    .map_err(io::Error::other)?;
-                let mut stream = tls.connect(stream, &host).await.map_err(io::Error::other)?;
-                read_http_status(&mut stream, &request).await
-            } else {
-                let mut stream = stream;
-                read_http_status(&mut stream, &request).await
-            }
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "URL test timed out",
-            )),
-        }
-    };
-    let delay = start.elapsed().as_millis().clamp(1, u128::from(u16::MAX)) as u16;
-    adapter.record_delay(if result.is_ok() { delay } else { 0 });
+    let result = delay::measure(adapter, ctx, url, timeout).await;
+    adapter.record_delay(result.as_ref().map_or(0, |&(_, delay)| delay));
     if let Some(store) = adapter.delay_store() {
-        let satisfied = result.as_ref().is_ok_and(|status| {
-            expected.is_empty() || expected.iter().any(|range| range.contains(status))
+        let delay = result.as_ref().map_or(0, |&(status, delay)| {
+            if expected.is_empty() || expected.iter().any(|range| range.contains(&status)) {
+                delay
+            } else {
+                0
+            }
         });
-        store.push_url(url, if satisfied { delay } else { 0 });
+        store.push_url(url, delay);
     }
-    result.map(|_| delay)
-}
-
-async fn read_http_status(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    request: &str,
-) -> io::Result<u16> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    let mut line = Vec::new();
-    BufReader::new(stream)
-        .take(1024)
-        .read_until(b'\n', &mut line)
-        .await?;
-    let status = std::str::from_utf8(&line).ok().and_then(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        fields
-            .next()
-            .filter(|version| version.starts_with("HTTP/"))?;
-        fields.next()?.parse::<u16>().ok()
-    });
-    status
-        .filter(|status| (100..=999).contains(status))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status line"))
+    result.map(|(_, delay)| delay)
 }
 
 fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {
