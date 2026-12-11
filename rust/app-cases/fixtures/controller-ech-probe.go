@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -30,6 +32,8 @@ func run() error {
 	http2 := flag.Bool("h2", false, "offer HTTP/2")
 	proxyTarget := flag.String("proxy-target", "", "absolute URL for a forward proxy request")
 	proxyAuth := flag.String("proxy-auth", "", "forward proxy credentials")
+	socksTarget := flag.Int("socks-target", 0, "SOCKS5 loopback target port")
+	socksUDP := flag.Bool("socks-udp", false, "relay one datagram through SOCKS5")
 	flag.Parse()
 
 	pem, err := os.ReadFile(*root)
@@ -56,6 +60,9 @@ func run() error {
 		settings.Certificates = []tls.Certificate{certificate}
 	}
 	encode := json.NewEncoder(os.Stdout)
+	if *socksTarget != 0 {
+		return checkSocks(encode, settings, *port, *socksTarget, *proxyAuth, *socksUDP)
+	}
 	if *proxyTarget != "" {
 		return checkProxy(encode, settings, *port, *proxyTarget, *proxyAuth)
 	}
@@ -81,6 +88,114 @@ func run() error {
 		"status": response.StatusCode, "ech": response.TLS.ECHAccepted, "protocol": response.Proto,
 		"cert": fmt.Sprintf("%x", sha256.Sum256(response.TLS.PeerCertificates[0].Raw)),
 	})
+}
+
+func checkSocks(encode *json.Encoder, settings *tls.Config, port, target int, auth string, udp bool) error {
+	conn, err := tls.DialWithDialer(
+		&net.Dialer{Timeout: 3 * time.Second}, "tcp", fmt.Sprintf("127.0.0.1:%d", port), settings,
+	)
+	if err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+
+	state := conn.ConnectionState()
+	reply := map[string]any{
+		"ech": state.ECHAccepted, "cert": fmt.Sprintf("%x", sha256.Sum256(state.PeerCertificates[0].Raw)),
+		"alpn": state.NegotiatedProtocol,
+	}
+	methods := []byte{5, 1, 0}
+	if auth != "" {
+		methods = []byte{5, 2, 0, 2}
+	}
+	if _, err := conn.Write(methods); err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	var result [2]byte
+	if _, err := io.ReadFull(conn, result[:]); err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	if result != [2]byte{5, 2} {
+		return fmt.Errorf("unexpected SOCKS5 authentication method %x", result)
+	}
+	if auth == "" {
+		reply["status"] = "auth-required"
+		return encode.Encode(reply)
+	}
+	user, password, ok := strings.Cut(auth, ":")
+	if !ok || len(user) > 255 || len(password) > 255 {
+		return errors.New("expected SOCKS5 username and password")
+	}
+	credentials := append([]byte{1, byte(len(user))}, user...)
+	credentials = append(append(credentials, byte(len(password))), password...)
+	if _, err := conn.Write(credentials); err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	if _, err := io.ReadFull(conn, result[:]); err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	if result != [2]byte{1, 0} {
+		reply["status"] = "auth-rejected"
+		return encode.Encode(reply)
+	}
+
+	request := []byte{5, 1, 0, 1, 127, 0, 0, 1, byte(target >> 8), byte(target)}
+	if udp {
+		request = []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}
+	}
+	if _, err := conn.Write(request); err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	var connected [10]byte
+	if _, err := io.ReadFull(conn, connected[:]); err != nil {
+		return encodeConnectionError(encode, err)
+	}
+	if connected != [10]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)} {
+		return fmt.Errorf("unexpected SOCKS5 connect reply %x", connected)
+	}
+	payload := []byte("named listener forwarded over ECH\n")
+	body := make([]byte, len(payload))
+	if udp {
+		body, err = relayUDP(port, target, payload)
+	} else {
+		if _, err = conn.Write(payload); err == nil {
+			_, err = io.ReadFull(conn, body)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	reply["status"] = "ok"
+	reply["body"] = string(body)
+	return encode.Encode(reply)
+}
+
+func relayUDP(port, target int, payload []byte) ([]byte, error) {
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	conn, err := net.DialUDP("udp4", nil, peer)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return nil, err
+	}
+	header := []byte{0, 0, 0, 1, 127, 0, 0, 1, byte(target >> 8), byte(target)}
+	if _, err := conn.Write(append(header, payload...)); err != nil {
+		return nil, err
+	}
+	reply := make([]byte, len(header)+len(payload)+1)
+	length, err := conn.Read(reply)
+	if err != nil {
+		return nil, err
+	}
+	if length < len(header) || !bytes.Equal(reply[:len(header)], header) {
+		return nil, fmt.Errorf("unexpected SOCKS5 UDP reply %x", reply[:length])
+	}
+	return reply[len(header):length], nil
 }
 
 func checkProxy(encode *json.Encoder, settings *tls.Config, port int, target, auth string) error {

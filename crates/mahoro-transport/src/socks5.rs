@@ -383,9 +383,6 @@ pub async fn server_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     let target = SocksAddr::read_async(io).await?;
 
     if cmd != CMD_CONNECT && cmd != CMD_UDP_ASSOCIATE {
-        let mut reply = vec![VERSION, 0x07, 0x00];
-        SocksAddr::from_socket_addr(bind_addr).encode(&mut reply)?;
-        let _ = io.write_all(&reply).await;
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("SOCKS5 command {cmd:#x} not supported"),

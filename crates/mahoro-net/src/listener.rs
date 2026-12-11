@@ -41,8 +41,8 @@ pub fn original_tcp_destination(_: &TcpStream, _: SocketAddr) -> io::Result<Sock
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Applies keepalive to an accepted REDIR or TPROXY socket, including the Go listener defaults.
-pub fn configure_transparent_tcp(
+/// Applies TCP no-delay and keepalive to an accepted socket using the Go listener defaults.
+pub fn configure_accepted_tcp(
     stream: &TcpStream,
     disable_keepalive: bool,
     idle: i32,
@@ -71,7 +71,13 @@ pub fn configure_transparent_tcp(
             interval as u64
         }));
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     let options = options.with_retries(9);
     let _ = socket.set_tcp_keepalive(&options);
 }
@@ -202,4 +208,29 @@ fn before_listen_fast_open(_: &Socket) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "TCP Fast Open listeners are unavailable on this platform",
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn accepted_tcp_applies_no_delay_and_keepalive_parameters() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _client = TcpStream::connect(listener.local_addr()?).await?;
+        let (stream, _) = listener.accept().await?;
+        let socket = SockRef::from(&stream);
+
+        configure_accepted_tcp(&stream, false, 29, 17);
+        assert!(socket.tcp_nodelay()?);
+        assert!(socket.keepalive()?);
+        assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(29));
+        assert_eq!(socket.tcp_keepalive_interval()?, Duration::from_secs(17));
+        assert_eq!(socket.tcp_keepalive_retries()?, 9);
+
+        configure_accepted_tcp(&stream, true, 29, 17);
+        assert!(!socket.keepalive()?);
+        Ok(())
+    }
 }

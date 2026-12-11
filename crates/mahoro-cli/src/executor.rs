@@ -376,6 +376,7 @@ fn listener_task(
     address: SocketAddr,
     live: watch::Receiver<Arc<Live>>,
 ) -> JoinHandle<()> {
+    let listener_config = live.borrow().running.raw.clone();
     tokio::spawn(async move {
         loop {
             let (stream, peer) = match listener.accept().await {
@@ -393,6 +394,14 @@ fn listener_task(
             let ip = peer.ip().to_canonical();
             if !live.accepts(ip) {
                 continue;
+            }
+            if matches!(kind, Inbound::Socks | Inbound::Mixed) {
+                mahoro_net::listener::configure_accepted_tcp(
+                    &stream,
+                    listener_config.disable_keep_alive,
+                    listener_config.keep_alive_idle,
+                    listener_config.keep_alive_interval,
+                );
             }
             tokio::spawn(async move {
                 let auth = live

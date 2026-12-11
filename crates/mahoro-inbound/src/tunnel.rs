@@ -8,7 +8,7 @@ use std::time::Duration;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_core::config::RawConfig;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_net::listener::{configure_transparent_tcp, original_tcp_destination};
+use mahoro_net::listener::{configure_accepted_tcp, original_tcp_destination};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -157,7 +157,7 @@ pub async fn serve_tcp(
         };
         let (tunnel, raw) = current();
         if !matches!(target.destination, Destination::Fixed(_)) {
-            configure_transparent_tcp(
+            configure_accepted_tcp(
                 &stream,
                 raw.disable_keep_alive,
                 raw.keep_alive_idle,

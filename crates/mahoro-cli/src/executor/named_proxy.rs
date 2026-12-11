@@ -724,6 +724,7 @@ async fn serve(
     tls: Option<tls::Acceptor>,
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
+    let listener_config = live.borrow().running.raw.clone();
     let managed = stop.is_some();
     let mut connections = JoinSet::new();
     loop {
@@ -737,6 +738,14 @@ async fn serve(
                 let current = live.borrow().clone();
                 if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
                     continue;
+                }
+                if matches!(config.protocol, NamedProxyProtocol::Socks { .. } | NamedProxyProtocol::Mixed { .. }) {
+                    mahoro_net::listener::configure_accepted_tcp(
+                        &stream,
+                        listener_config.disable_keep_alive,
+                        listener_config.keep_alive_idle,
+                        listener_config.keep_alive_interval,
+                    );
                 }
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let connection = async move {

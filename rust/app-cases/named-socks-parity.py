@@ -11,7 +11,9 @@ import socket
 import socketserver
 import ssl
 import struct
+import subprocess
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,8 +70,23 @@ def http_connect(stream, target_port, credentials=None):
     return status
 
 
-def exercise(binary, tcp, udp, identity, clients, env, kind):
-    ctl, mixed, first, second, inherited, open_port, tls = free_ports(7)
+def keepalive_timer(stream):
+    local = stream.getsockname()[1]
+    remote = stream.getpeername()[1]
+    for _ in range(50):
+        summary = subprocess.check_output(
+            ["ss", "-Hton", "state", "established", f"( sport = :{remote} and dport = :{local} )"],
+            text=True, timeout=3,
+        )
+        assert summary.count("\n") == 1, summary
+        if summary.split()[1] == "0":
+            return "timer:(keepalive," in summary
+        time.sleep(0.02)
+    raise AssertionError(f"data remained unacknowledged on the accepted socket: {summary}")
+
+
+def exercise(binary, tcp, udp, identity, clients, env, kind, tcp_options):
+    ctl, mixed, first, second, inherited, open_port, tls, global_port = free_ports(8)
     target_tcp, target_udp = tcp.server_address[1], udp.server_address[1]
     cert, key = identity
     ca, (client, client_key), _ = clients
@@ -77,6 +94,8 @@ def exercise(binary, tcp, udp, identity, clients, env, kind):
 mode: rule
 log-level: warning
 find-process-mode: off
+keep-alive-idle: 29
+keep-alive-interval: 17
 authentication: ["global:secret"]
 lan-disallowed-ips: ["127.0.0.2/32"]
 skip-auth-prefixes: ["127.0.0.3/32"]
@@ -105,7 +124,8 @@ sub-rules:
     ]
 
     def config(entries):
-        return base + "listeners: " + json.dumps(entries) + "\n"
+        global_listener = f"socks-port: {global_port}\n" if tcp_options else ""
+        return base + global_listener + "listeners: " + json.dumps(entries) + "\n"
 
     def connect(port, source=LOOPBACK):
         return socket.create_connection((LOOPBACK, port), timeout=3, source_address=(source, 0))
@@ -115,6 +135,11 @@ sub-rules:
         assert authenticate(existing, b"local", b"before") == b"\x01\x00"
         command(existing, target_tcp)
         tcp_echo(existing, b"T", b"named and authenticated")
+        if tcp_options:
+            assert keepalive_timer(existing)
+            with connect(global_port) as stream:
+                assert authenticate(stream, b"global", b"secret") == b"\x01\x00"
+                assert keepalive_timer(stream)
         expect_route(ctl, existing, "tcp", "Local", first, "Socks5", "local", "ByRule", "InUser", "selected")
 
         with connect(second, "127.0.0.3") as stream:
@@ -145,6 +170,12 @@ sub-rules:
             assert read(stream, 8)[:2] == b"\x00\x5a"
             tcp_echo(stream, b"T", b"SOCKS4 with explicit empty users")
             expect_route(ctl, stream, "tcp", "Open", open_port, "Socks4", "ident", "Forced", "", "deny", "Forced")
+
+        for unsupported in (2, 0x80):
+            with connect(open_port) as stream:
+                assert greeting(stream, 0) == b"\x05\x00"
+                stream.sendall(bytes((5, unsupported, 0)) + address(target_tcp))
+                assert stream.recv(1) == b""
 
         context = ssl.create_default_context(cafile=str(cert))
         context.load_cert_chain(client, client_key)
@@ -210,6 +241,17 @@ sub-rules:
             tcp_echo(stream, b"T", b"updated listener")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as no_udp:
             no_udp.bind((LOOPBACK, second))
+    if tcp_options:
+        disabled = config([listeners[2]]) + "disable-keep-alive: true\n"
+        with daemon(str(binary), disabled, ctl, mixed, env=env):
+            for port in (global_port, open_port):
+                with connect(port) as stream:
+                    # The top-level listener uses the global authentication store.
+                    if port == global_port:
+                        assert authenticate(stream, b"global", b"secret") == b"\x01\x00"
+                    else:
+                        assert greeting(stream, 0) == b"\x05\x00"
+                    assert not keepalive_timer(stream)
     print(f"{binary}: named {kind} TLS, TCP and UDP routes, authentication, and reload passed", flush=True)
 
 
@@ -219,6 +261,7 @@ def main():
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
     parser.add_argument("--front-door", type=Path)
     parser.add_argument("--kind", choices=("socks", "mixed"), default="socks")
+    parser.add_argument("--tcp-options", action="store_true", help="verify accepted keepalive timers with Linux ss")
     args = parser.parse_args()
     tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), tunnel["TcpEcho"])
     udp = socketserver.ThreadingUDPServer((LOOPBACK, 0), tunnel["UdpEcho"])
@@ -234,7 +277,7 @@ def main():
         for binary in binaries:
             fallback = root / "fallback.jsonl"
             env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
-            exercise(binary.resolve(), tcp, udp, identity, clients, env, args.kind)
+            exercise(binary.resolve(), tcp, udp, identity, clients, env, args.kind, args.tcp_options)
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
