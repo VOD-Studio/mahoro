@@ -1,4 +1,4 @@
-//! Rust Zstandard decoder shared by rule files and 7z archives.
+//! Rust Zstandard reader shared by rule files and archives.
 //!
 //! `Decoder::new` provides the read API used by sevenz-rust2 0.20.2.
 //! MRS files use the same frame reader with mihomo's validation timing.
@@ -9,6 +9,18 @@ use std::marker::PhantomData;
 
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+
+#[cfg(windows)]
+pub use zstd_stream::{DEFAULT_COMPRESSION_LEVEL, compression_level_range};
+
+/// Streaming API used by the ZIP build dependency on Windows.
+#[cfg(windows)]
+pub mod stream {
+    /// Streaming Zstandard encoder.
+    pub mod write {
+        pub use zstd_stream::stream::write::Encoder;
+    }
+}
 
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MIN_WINDOW: u64 = 1024;
@@ -37,6 +49,20 @@ impl<R: Read> Decoder<'static, BufReader<R>> {
     /// Reads the Zstandard stream used for a 7z codec.
     pub fn new(input: R) -> io::Result<Self> {
         Ok(Self::with_format(BufReader::new(input), Format::Archive))
+    }
+}
+
+impl<R: io::BufRead> Decoder<'static, R> {
+    /// Decodes an archive entry from its existing buffered reader.
+    pub fn with_buffer(input: R) -> io::Result<Self> {
+        Ok(Self::with_format(input, Format::Archive))
+    }
+}
+
+impl<R> Decoder<'_, R> {
+    /// Returns the reader, including any unread input it buffered.
+    pub fn finish(self) -> R {
+        self.input
     }
 }
 
@@ -249,6 +275,42 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "CRC check failed");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_decoder_returns_the_buffered_reader_at_the_next_entry() -> io::Result<()> {
+        let archive = [FRAME, b"next entry"].concat();
+        let mut decoder = Decoder::with_buffer(BufReader::new(archive.as_slice()))?;
+        let mut data = [0; b"archive data".len()];
+        decoder.read_exact(&mut data)?;
+        assert_eq!(&data, b"archive data");
+
+        let mut reader = decoder.finish();
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining)?;
+        assert_eq!(remaining, b"next entry");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zip_stream_encoder_round_trips_across_a_flush() -> io::Result<()> {
+        use io::Write;
+
+        let payload = b"zstd-compressed archive entry".repeat(1024);
+        let mut encoder = stream::write::Encoder::new(Vec::new(), DEFAULT_COMPRESSION_LEVEL)?;
+        encoder.write_all(&payload[..1024])?;
+        encoder.flush()?;
+        encoder.write_all(&payload[1024..])?;
+        let compressed = encoder.finish()?;
+        assert!(compressed.len() < payload.len());
+
+        let mut decoder = Decoder::with_buffer(compressed.as_slice())?;
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded)?;
+        assert_eq!(decoded, payload);
+        assert!(decoder.finish().is_empty());
         Ok(())
     }
 }

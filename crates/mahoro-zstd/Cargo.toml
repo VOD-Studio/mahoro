@@ -1,7 +1,7 @@
 [package]
 name = "zstd"
 version = "0.13.6"
-description = "Mahoro's Rust Zstandard frame reader and decoder adapter for sevenz-rust2."
+description = "Mahoro's Rust Zstandard adapter for rule files and archives."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,3 +14,7 @@ workspace = true
 
 [dependencies]
 ruzstd = "0.9.1"
+
+[target.'cfg(windows)'.dependencies]
+# EasyTier's Windows protoc bootstrap enables zip's Zstandard writer.
+zstd-stream = { package = "zstd", version = "=0.14.5", default-features = false, features = ["rust-backend"] }

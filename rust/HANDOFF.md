@@ -514,6 +514,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 - 文件保存或原子替换后自动刷新。HTTP 源支持自定义请求头、命名代理、ETag、本地缓存、大小限制和周期刷新。失败时继续使用最后一次成功加载的规则。Front Door 的 `-t` 校验 provider 配置，既有 Go 回退保留错误文案与标准输入。
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。
 - [BundleMRS 实机用例](app-cases/rule-bundle-parity.py) 核对文件和 HTTP provider 的 `path-in-bundle`。启动优先读取有效的本地文件，其次读取数据目录的 `BundleMRS.7z` 条目。条目解析成功后写入 provider 的缓存路径，启动时间戳来自归档条目。用例覆盖归档文件名大小写、嵌套 MRS 条目、无效本地内容、归档条目缺失或无效时的 HTTP 回退、新目录热更新和手动刷新。实机覆盖 LZMA2 和 Zstandard 两种归档。7z 的 Zstandard 解压与 MRS 共用 Rust 解码器，独立二进制和 Front Door 的依赖中均已移除 libzstd。
+- Windows 构建中，EasyTier 的 protoc 下载器会启用 ZIP 的 Zstandard 功能。本地 Zstandard 适配库提供缓冲读取、归还底层读取器与流式写入，写入使用 zstd 0.14 的 Rust 后端。启用默认 ZIP 功能的最小工程通过 Windows MSVC 和 GNU 目标编译检查，适配库的缓冲边界用例在 Linux 通过。
 - Domain 与 IPCIDR 的文本、YAML 规则均由 Rust 流式编码为 MRS，Front Door 的正常转换走同一实现。与 mihomo 逐字节对照通过单块转换和导出 **17/17**、完整帧及分块边界 **11/11**。另有 **211/211** 组压缩载荷通过，包括跨块匹配、历史窗口淘汰、FSE 表复用和 Huffman 表复用。MRS 解码改用纯 Rust 的 `ruzstd`。解码实机 **22/22**，涵盖历史文件、串接帧、可跳过帧、256 MiB 声明窗口、校验和、截断与未知字典。另有 50 组由不同压缩级别和分帧方式生成的 Domain 与 IPCIDR 文件通过导出对照。[MRS 转换实机对照](app-cases/mrs-wire-parity.py)
 - `convert-ruleset` CLI 对照 **28/28**，独立二进制与 Front Door 共用 Rust 入口，参数与文件路径保留原始 OS 值。用例校验退出码、首行诊断、规则警告、目标文件保留或截断、非 UTF-8 路径和流式输入。Front Door 在这些用例中零回退，仍可通过 `RUST_ANYTHING_UNIT_CONVERT_RULESET=original` 显式切换到参考程序。
 
