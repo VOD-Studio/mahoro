@@ -4,12 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, IpSubnets, Ipv4Subnets, Ipv6Subnets};
 
-pub(super) fn route_destinations(
-    family_address: IpNet,
-    include: &[IpNet],
-    exclude: &[IpNet],
-) -> Vec<IpNet> {
-    let ipv4 = family_address.addr().is_ipv4();
+pub(super) fn route_destinations(ipv4: bool, include: &[IpNet], exclude: &[IpNet]) -> Vec<IpNet> {
     let mut included: Vec<_> = include
         .iter()
         .copied()
@@ -88,8 +83,6 @@ mod tests {
 
     #[test]
     fn subtraction_keeps_only_available_addresses_at_family_boundaries() {
-        let ipv4 = "192.0.2.1/30".parse().unwrap();
-        let ipv6 = "2001:db8::1/126".parse().unwrap();
         let include = [
             "255.255.255.248/29".parse().unwrap(),
             "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/125"
@@ -104,7 +97,7 @@ mod tests {
                 .unwrap(),
         ];
         assert_eq!(
-            route_destinations(ipv4, &include, &exclude),
+            route_destinations(true, &include, &exclude),
             [
                 "255.255.255.248/31".parse().unwrap(),
                 "255.255.255.252/31".parse().unwrap(),
@@ -112,7 +105,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            route_destinations(ipv6, &include, &exclude),
+            route_destinations(false, &include, &exclude),
             [
                 "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff8/126"
                     .parse()
@@ -125,9 +118,9 @@ mod tests {
                     .unwrap(),
             ]
         );
-        assert!(route_destinations(ipv6, &[], &["::/0".parse().unwrap()]).is_empty());
+        assert!(route_destinations(false, &[], &["::/0".parse().unwrap()]).is_empty());
         assert_eq!(
-            route_destinations(ipv4, &[], &[]),
+            route_destinations(true, &[], &[]),
             ["0.0.0.0/0".parse().unwrap()]
         );
     }

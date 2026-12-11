@@ -960,7 +960,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Linux TUN 自动路由支持自定义 `iproute2-table-index` 和 `iproute2-rule-index`。0 分别使用 2022 和 9000。实机对照覆盖 IPv4/IPv6、低位与高位索引、重载换表、冲突回滚以及保留外部规则。路由表允许 1–252 和 256–4294967295，规则起始优先级允许 1–32755 和 32768–4294967285。超界值、Linux 保留表和与内建规则重叠的优先级会在启动或重载前被拒绝，Front Door 也会直接报告错误。固定版会截断越界整数，并可能改写主表或删除内建规则。[自定义路由索引对照](app-cases/tun-auto-route-indices-parity.py)
 - Linux TUN 自动路由支持 `route-address`、`route-exclude-address` 及旧版 IPv4、IPv6 别名。路由按 CIDR 的实际地址族归类，每个启用的地址族单独补全缺省路由或计算排除差集。私有网络命名空间对照覆盖双栈 TCP 和 UDP 透明代理与绕过、重载复用、错误配置保留活动设备、插入冲突回滚及退出清理。[静态路由和排除项对照](app-cases/tun-route-prefixes-parity.py)
 - Linux TUN 自动路由支持 `strict-route`。缺少 IPv6 接口地址时，会在指定优先级安装 IPv6 不可达规则。规则按内核优先顺序生效，排在其前的路由表仍可先处理流量。已配置 IPv6 接口但静态路由全部排除时，IPv6 流量仍按系统路由转发。私有网络命名空间对照覆盖默认及自定义规则优先级、双栈、原配置重载复用、失败回滚、PATCH 关闭和退出清理。[严格路由实机对照](app-cases/tun-strict-route-parity.py)
-- TUN 的提供者路由地址集合、接口、UID、端口和 MAC 筛选、`auto-redirect`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。关闭自动路由时，固定版会为已配置的 IPv6 安装按出口接口匹配的额外策略，这一路径也仍待迁移。
+- Linux TUN 在 `auto-route: false` 且配置 IPv6 地址时安装专用表的 IPv6 路由和按出口接口匹配的策略，并支持静态前缀和排除项。规则使用最小正 IPv6 优先级减一，没有正优先级时使用 0。实机对照覆盖绑定和未绑定流量、动态优先级、重载及回滚。Rust 只清理内核确认由本次安装的精确规则，并在变更前拒绝保留或溢出的表号。固定版可能按优先级清除已有系统规则，也可能将路由写入主表。手动 TUN 的显式系统 DNS 设置仍待迁移。[手动 IPv6 路由实机对照](app-cases/tun-manual-ipv6-parity.py)
+- TUN 的提供者路由地址集合、接口、UID、端口和 MAC 筛选、`auto-redirect`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)

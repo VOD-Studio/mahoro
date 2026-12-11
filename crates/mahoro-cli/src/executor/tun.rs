@@ -16,7 +16,7 @@ use mahoro_inbound::tun::{TunListener, TunOptions};
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
-    auto_route::{TunRouteIndices, TunRouteOptions, TunRoutes},
+    auto_route::{TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes},
 };
 #[cfg(target_os = "linux")]
 use resolved_dns::ResolvedDns;
@@ -89,48 +89,55 @@ impl TunSlot {
             Arc::new(move || active.borrow().running.tunnel.clone()),
         )?;
         #[cfg(target_os = "linux")]
-        if tun.auto_route || tun.auto_detect_interface {
-            let active = live.clone();
-            let notify = move |name: Option<&str>| {
-                let live = active.borrow();
-                let (level, message) = if let Some(name) = name {
-                    (
-                        LogLevel::Warning,
-                        format!("[TUN] default interface changed by monitor, => {name}"),
-                    )
-                } else {
-                    (
-                        LogLevel::Error,
-                        "[TUN] default interface lost by monitor".to_owned(),
-                    )
+        {
+            let monitor = if tun.auto_route || tun.auto_detect_interface {
+                let active = live.clone();
+                let notify = move |name: Option<&str>| {
+                    let live = active.borrow();
+                    let (level, message) = if let Some(name) = name {
+                        (
+                            LogLevel::Warning,
+                            format!("[TUN] default interface changed by monitor, => {name}"),
+                        )
+                    } else {
+                        (
+                            LogLevel::Error,
+                            "[TUN] default interface lost by monitor".to_owned(),
+                        )
+                    };
+                    log(&live.running.raw, level, &message);
+                    live.running.tunnel.resolver().reset_connections();
                 };
-                log(&live.running.raw, level, &message);
-                live.running.tunnel.resolver().reset_connections();
+                let monitor = match InterfaceMonitor::start(
+                    listener.name().to_owned(),
+                    tun.auto_detect_interface,
+                    notify,
+                )
+                .await
+                {
+                    Ok(monitor) => monitor,
+                    Err(error) => {
+                        listener.close().await;
+                        return Err(format!("start NetworkUpdateMonitor: {error}"));
+                    }
+                };
+                Some(monitor)
+            } else {
+                None
             };
-            let monitor = match InterfaceMonitor::start(
-                listener.name().to_owned(),
-                tun.auto_detect_interface,
-                notify,
-            )
-            .await
-            {
-                Ok(monitor) => monitor,
-                Err(error) => {
-                    listener.close().await;
-                    return Err(format!("start NetworkUpdateMonitor: {error}"));
-                }
-            };
-            if tun.auto_route {
+            if tun.auto_route || !options.inet6_address.is_empty() {
                 match TunRouting::start(&listener, &options, tun) {
                     Ok(routing) => self.routing = Some(routing),
                     Err(error) => {
-                        monitor.close().await;
+                        if let Some(monitor) = monitor {
+                            monitor.close().await;
+                        }
                         listener.close().await;
                         return Err(format!("configure tun interface: {error}"));
                     }
                 }
             }
-            self.interface_monitor = Some(monitor);
+            self.interface_monitor = monitor;
         }
         if !tun.auto_detect_interface {
             live.borrow().running.tunnel.resolver().reset_connections();
@@ -181,7 +188,16 @@ struct TunRouting {
 #[cfg(target_os = "linux")]
 impl TunRouting {
     fn start(listener: &TunListener, options: &TunOptions, tun: &RawTun) -> std::io::Result<Self> {
-        let indices = TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?;
+        let mode = if tun.auto_route {
+            TunRouteMode::Automatic {
+                indices: TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?,
+                strict: tun.strict_route,
+            }
+        } else {
+            TunRouteMode::ManualIpv6 {
+                table: TunRouteTable::new(tun.iproute2_table_index)?,
+            }
+        };
         let include = route_prefixes([
             &tun.route_address,
             &tun.inet4_route_address,
@@ -198,19 +214,22 @@ impl TunRouting {
             &options.inet4_address,
             &options.inet6_address,
             TunRouteOptions {
-                indices,
+                mode,
                 include: &include,
                 exclude: &exclude,
-                strict: tun.strict_route,
             },
         )?;
-        let dns = ResolvedDns::apply(
-            listener.name(),
-            &tun.dns_mode,
-            &options.inet4_address,
-            &options.inet6_address,
-        )
-        .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?;
+        let dns = if tun.auto_route {
+            ResolvedDns::apply(
+                listener.name(),
+                &tun.dns_mode,
+                &options.inet4_address,
+                &options.inet6_address,
+            )
+            .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?
+        } else {
+            None
+        };
         Ok(Self { dns, routes })
     }
 
@@ -294,9 +313,14 @@ fn log(raw: &RawConfig, level: LogLevel, message: &str) {
 /// Validates Linux policy indices before the daemon can install its TUN routes.
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
-    if tun.enable && tun.auto_route {
+    if !tun.enable {
+        return Ok(());
+    }
+    if tun.auto_route {
         TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)
             .map_err(|error| error.to_string())?;
+    } else if !tun.inet6_address.is_empty() {
+        TunRouteTable::new(tun.iproute2_table_index).map_err(|error| error.to_string())?;
     }
     Ok(())
 }

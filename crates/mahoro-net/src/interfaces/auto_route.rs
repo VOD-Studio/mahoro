@@ -7,7 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_ALIGNTO,
+    NetlinkMessage, NetlinkPayload,
 };
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -25,30 +26,38 @@ const BYPASS_OFFSET: u32 = 10;
 const MAIN_RULE_PRIORITY: u32 = 32766;
 const DEFAULT_RULE_PRIORITY: u32 = 32767;
 
-/// The private Linux routing table and the policy rule band for a TUN listener.
+/// A private Linux TUN routing table. Reserved tables are never written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TunRouteTable(u32);
+
+impl TunRouteTable {
+    pub fn new(table: i64) -> io::Result<Self> {
+        match table {
+            0 => Ok(Self(DEFAULT_TABLE)),
+            253..=255 => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("TUN iproute2-table-index {table} selects a reserved Linux routing table"),
+            )),
+            table => u32::try_from(table).map(Self).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("TUN iproute2-table-index {table} is outside the Linux unsigned 32-bit range"),
+                )
+            }),
+        }
+    }
+}
+
+/// The private Linux routing table and the automatic policy rule band for a TUN listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunRouteIndices {
-    table: u32,
+    table: TunRouteTable,
     first_rule: u32,
 }
 
 impl TunRouteIndices {
     pub fn new(table: i64, first_rule: i64) -> io::Result<Self> {
-        let table = match table {
-            0 => DEFAULT_TABLE,
-            253..=255 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("TUN iproute2-table-index {table} selects a reserved Linux routing table"),
-                ));
-            }
-            table => u32::try_from(table).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("TUN iproute2-table-index {table} is outside the Linux unsigned 32-bit range"),
-                )
-            })?,
-        };
+        let table = TunRouteTable::new(table)?;
         let first_rule = match first_rule {
             0 => DEFAULT_RULE_INDEX,
             priority => u32::try_from(priority)
@@ -73,12 +82,23 @@ impl TunRouteIndices {
     }
 }
 
+/// Linux TUN policy for automatic routing or sockets explicitly bound to a manual IPv6 TUN.
+#[derive(Clone, Copy)]
+pub enum TunRouteMode {
+    Automatic {
+        indices: TunRouteIndices,
+        strict: bool,
+    },
+    ManualIpv6 {
+        table: TunRouteTable,
+    },
+}
+
 /// Routing settings for a Linux TUN interface.
 pub struct TunRouteOptions<'a> {
-    pub indices: TunRouteIndices,
+    pub mode: TunRouteMode,
     pub include: &'a [IpNet],
     pub exclude: &'a [IpNet],
-    pub strict: bool,
 }
 
 /// A route and rule transaction for one Linux TUN interface.
@@ -97,11 +117,14 @@ impl TunRoutes {
         options: TunRouteOptions<'_>,
     ) -> io::Result<Self> {
         let TunRouteOptions {
-            indices,
+            mode,
             include,
             exclude,
-            strict,
         } = options;
+        let (table, inet4) = match mode {
+            TunRouteMode::Automatic { indices, .. } => (indices.table, inet4),
+            TunRouteMode::ManualIpv6 { table } => (table, &[][..]),
+        };
         let socket = Socket::new(NETLINK_ROUTE)?;
         socket.connect(&SocketAddr::new(0, 0))?;
         let mut policy = Self {
@@ -109,17 +132,17 @@ impl TunRoutes {
             sequence: 0,
             removals: Vec::new(),
         };
-        let destinations = inet4
-            .first()
+        let destinations = [(true, inet4.first()), (false, inet6.first())]
             .into_iter()
-            .chain(inet6.first())
-            .flat_map(|&address| {
-                prefixes::route_destinations(address, include, exclude)
+            .filter_map(|(ipv4, address)| address.map(|&address| (ipv4, address)))
+            .flat_map(|(ipv4, address)| {
+                let gateway = next_address_on_link(address);
+                prefixes::route_destinations(ipv4, include, exclude)
                     .into_iter()
-                    .map(move |destination| (destination, next_address_on_link(address)))
+                    .map(move |destination| (destination, gateway))
             });
         for (position, (destination, gateway)) in destinations.enumerate() {
-            route(destination, gateway, index, indices.table)
+            route(destination, gateway, index, table.0)
                 .and_then(|route| {
                     policy.insert(
                         RouteNetlinkMessage::NewRoute(route.clone()),
@@ -130,7 +153,21 @@ impl TunRoutes {
                     io::Error::new(error.kind(), format!("add route {position}: {error}"))
                 })?;
         }
-        let rules = rules(name, inet4, inet6, indices, strict);
+        let rules = match mode {
+            TunRouteMode::Automatic { indices, strict } => {
+                rules(name, inet4, inet6, indices, strict)
+            }
+            TunRouteMode::ManualIpv6 { .. } if !inet6.is_empty() => {
+                let priority = policy.manual_ipv6_priority()?;
+                vec![lookup(
+                    AddressFamily::Inet6,
+                    priority,
+                    table.0,
+                    vec![RuleAttribute::Oifname(name.to_owned())],
+                )]
+            }
+            TunRouteMode::ManualIpv6 { .. } => Vec::new(),
+        };
         let count = rules.len();
         for (position, rule) in rules.into_iter().enumerate() {
             let action = rule.header.action;
@@ -180,15 +217,20 @@ impl TunRoutes {
         first.map_or(Ok(()), Err)
     }
 
-    fn request(&mut self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
+    fn send(&mut self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
         self.sequence = self.sequence.wrapping_add(1);
         let mut request = NetlinkMessage::from(message);
-        request.header.flags = NLM_F_REQUEST | NLM_F_ACK | flags;
+        request.header.flags = NLM_F_REQUEST | flags;
         request.header.sequence_number = self.sequence;
         request.finalize();
         let mut wire = vec![0; request.buffer_len()];
         request.serialize(&mut wire);
         retry_interrupt(|| self.socket.send(&wire, 0))?;
+        Ok(())
+    }
+
+    fn request(&mut self, message: RouteNetlinkMessage, flags: u16) -> io::Result<()> {
+        self.send(message, flags | NLM_F_ACK)?;
         loop {
             let (wire, sender) = retry_interrupt(|| self.socket.recv_from_full())?;
             if sender.port_number() != 0 {
@@ -204,6 +246,58 @@ impl TunRoutes {
                 } else {
                     Err(status.to_io())
                 };
+            }
+        }
+    }
+
+    fn manual_ipv6_priority(&mut self) -> io::Result<u32> {
+        let mut rule = RuleMessage::default();
+        rule.header.family = AddressFamily::Inet6;
+        self.send(RouteNetlinkMessage::GetRule(rule), NLM_F_DUMP)?;
+        let mut minimum: Option<u32> = None;
+        loop {
+            let (wire, sender) = retry_interrupt(|| self.socket.recv_from_full())?;
+            if sender.port_number() != 0 {
+                continue;
+            }
+            let mut remaining = wire.as_slice();
+            while !remaining.is_empty() {
+                let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(remaining)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let aligned =
+                    (message.header.length as usize).next_multiple_of(NLMSG_ALIGNTO as usize);
+                remaining = remaining.get(aligned..).unwrap_or_default();
+                if message.header.sequence_number != self.sequence {
+                    continue;
+                }
+                if message.header.flags & NLM_F_DUMP_INTR != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "IPv6 rule dump interrupted",
+                    ));
+                }
+                match message.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRule(rule))
+                        if rule.header.family == AddressFamily::Inet6 =>
+                    {
+                        for attribute in rule.attributes {
+                            if let RuleAttribute::Priority(priority) = attribute
+                                && priority > 0
+                            {
+                                minimum =
+                                    Some(minimum.map_or(priority, |current| current.min(priority)));
+                            }
+                        }
+                    }
+                    NetlinkPayload::Done(done) if done.code != 0 => {
+                        return Err(io::Error::from_raw_os_error(done.code.saturating_abs()));
+                    }
+                    NetlinkPayload::Done(_) => return Ok(minimum.unwrap_or(0).saturating_sub(1)),
+                    NetlinkPayload::Error(error) if error.code.is_some() => {
+                        return Err(error.to_io());
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -296,7 +390,7 @@ fn rules(
     strict: bool,
 ) -> Vec<RuleMessage> {
     let start = indices.first_rule;
-    let table = indices.table;
+    let table = indices.table.0;
     let bypass = start + BYPASS_OFFSET;
     let mut rules = Vec::new();
     if strict {
@@ -462,14 +556,14 @@ mod tests {
         assert_eq!(
             TunRouteIndices::new(0, 0).unwrap(),
             TunRouteIndices {
-                table: 2022,
+                table: TunRouteTable(2022),
                 first_rule: 9000
             }
         );
         for table in [1, 252, 256, u32::MAX] {
             for priority in [1, 32755, 32768, u32::MAX - BYPASS_OFFSET] {
                 let indices = TunRouteIndices::new(i64::from(table), i64::from(priority)).unwrap();
-                assert_eq!(indices.table, table);
+                assert_eq!(indices.table, TunRouteTable(table));
                 assert_eq!(indices.first_rule, priority);
             }
         }
