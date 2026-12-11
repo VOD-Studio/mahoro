@@ -11,17 +11,32 @@ use std::net::Ipv6Addr;
 pub struct ConnectAuthority(BytesStr);
 
 impl ConnectAuthority {
-    /// Accepts an unbracketed IPv6 address followed by a decimal port.
+    /// Accepts an IPv6 address, optionally with brackets or a scope, and a decimal port.
     ///
-    /// The final colon separates the port from the IPv6 address. The original
-    /// spelling is kept when the request is encoded.
-    pub fn unbracketed_ipv6(authority: &str) -> Option<Self> {
-        let (address, port) = authority.rsplit_once(':')?;
+    /// The final colon separates the port text from the literal. The original
+    /// spelling is kept when the CONNECT request is encoded.
+    pub fn ipv6(authority: &str) -> Option<Self> {
+        let (literal, port) = authority.rsplit_once(':')?;
+        let literal = literal
+            .strip_prefix('[')
+            .and_then(|literal| literal.strip_suffix(']'))
+            .unwrap_or(literal);
+        let (address, zone) = literal
+            .split_once('%')
+            .map_or((literal, None), |(address, zone)| (address, Some(zone)));
         address.parse::<Ipv6Addr>().ok()?;
-        if !port.bytes().all(|digit| digit.is_ascii_digit()) {
+        if port.is_empty() || !port.bytes().all(|digit| digit.is_ascii_digit()) {
             return None;
         }
-        port.parse::<u16>().ok()?;
+        if let Some(zone) = zone {
+            if zone.is_empty()
+                || !zone.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || b"!$%&()*+,-.:;='[]_~".contains(&byte)
+                })
+            {
+                return None;
+            }
+        }
         Some(Self(BytesStr::from(authority)))
     }
 

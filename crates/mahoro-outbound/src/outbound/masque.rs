@@ -20,13 +20,13 @@ use mahoro_net::dialer::DialOptions;
 use mahoro_tls::masque::H2Client;
 use mahoro_transport::h2stream::Http2Stream;
 use mahoro_transport::masque::{
-    H3IpControl, H3IpDatagrams, connect_h2, connect_h3_ip, receive_packet, send_packet,
+    H3IpControl, H3IpDatagrams, connect_h2, connect_h3_ip, h2_connect_authority, receive_packet,
+    send_packet,
 };
 use mahoro_tun::ip_stack::{IpDatagram, IpStack, TcpCongestion, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use url::Url;
 
 use self::quic::MasqueQuic;
 use super::ip_stack_config::{local_addresses, tcp_congestion};
@@ -248,7 +248,7 @@ impl Masque {
         let link = tokio::time::timeout(timeout, async {
             match &self.transport {
                 IpTransport::H2(tls) => {
-                    let authority = connect_authority(&self.uri)?;
+                    let authority = h2_connect_authority(&self.uri)?;
                     let tcp = route.dial_tcp(context, &options).await?;
                     let stream = connect_h2(tls.connect(tcp).await?, &authority).await?;
                     Ok::<_, io::Error>(IpLink::H2(Box::new(stream)))
@@ -315,45 +315,6 @@ impl Masque {
         *active = Some(next.clone());
         Ok(next)
     }
-}
-
-fn connect_authority(uri: &str) -> io::Result<String> {
-    if uri.contains('{') {
-        return Err(io::Error::other(
-            "connect-ip: IP flow forwarding not supported",
-        ));
-    }
-    let url = Url::parse(uri).map_err(io::Error::other)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| io::Error::other("connect-ip: missing URI host"))?;
-    // Url normalizes default ports and host spelling. CONNECT uses the original authority.
-    if let Some((_, tail)) = uri.split_once("://") {
-        let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
-        let authority = authority.rsplit('@').next().unwrap_or_default();
-        let (original_host, port) = authority
-            .rsplit_once(':')
-            .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
-            .unwrap_or((authority, ""));
-        let host = if original_host.is_empty()
-            || !original_host.is_ascii()
-            || original_host.contains(['%', '\\'])
-        {
-            host
-        } else {
-            original_host
-        };
-        if port.is_empty() {
-            // Go uses URL.Hostname here, which strips IPv6 brackets.
-            let host = host
-                .strip_prefix('[')
-                .and_then(|literal| literal.strip_suffix(']'))
-                .unwrap_or(host);
-            return Ok(format!("{host}:443"));
-        }
-        return Ok(format!("{host}:{port}"));
-    }
-    Ok(format!("{host}:{}", url.port().unwrap_or(443)))
 }
 
 async fn addresses(

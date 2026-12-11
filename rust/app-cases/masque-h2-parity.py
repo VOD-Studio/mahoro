@@ -243,6 +243,11 @@ def exercise(binary, probe, client, server, foreign, fallback):
             ("https://[2001:db8::42]/path", "2001:db8::42:443"),
             ("https://[2001:0DB8:0000::0042]:/path", "2001:0DB8:0000::0042:443"),
             ("http://例子.test:80", "xn--fsqu00a.test:80"),
+            ("https://masque.example.test:65536", "masque.example.test:65536"),
+            ("https://[fe80::42%25eth0]:443", "[fe80::42%eth0]:443"),
+            ("https://[fe80::42%25eth0]/path", "fe80::42%eth0:443"),
+            ("https://[FE80:0::0042%25en%30]:00065536/path", "[FE80:0::0042%en0]:00065536"),
+            ("https://[fe80::42%25en%30]:/path", "fe80::42%en0:443"),
         ):
             control, mixed = free_ports(2)
             with relay(probe, server, client, fd, authority=authority) as (port, _):

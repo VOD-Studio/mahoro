@@ -912,7 +912,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - MASQUE 密钥交换实机对照覆盖 HTTP/2 TLS 1.2 的四种经典曲线，以及 HTTP/2 与 HTTP/3 TLS 1.3 的四种经典曲线和三种 ECDHE/ML-KEM 混合组。每次握手由对端强制指定组并核对实际选择，随后经隧道转发 TCP。固定版、独立版和 Front Door 各通过 **18/18**。[对照脚本](app-cases/masque-curves-parity.py) · [混合组规范](https://www.rfc-editor.org/rfc/rfc10024.html)
 - TLS 1.2 客户端证书请求只接受一种哈希时，固定版、独立版和 Front Door 均通过 P-256 搭配 SHA-384、SHA-512 和 P-384 搭配 SHA-256、SHA-512。OpenSSL 对端逐项核对 CertificateVerify 并完成握手。[对照脚本](app-cases/masque-client-signatures-parity.py)
 - HTTP/2 TLS 1.2 已接入固定版默认启用的四种 ECDHE AES-CBC 套件。实机对端分别强制 ECDHE-ECDSA 和 ECDHE-RSA 的 AES-128/256-CBC，核对协商套件后实际转发 TCP，固定版、独立版与 Front Door 各通过 **4/4**。[对照脚本](app-cases/masque-curves-parity.py)
-- HTTP/2 authority 待补三组已复现的 URI 输入。固定版接受带作用域的 IPv6（例如 `https://[fe80::42%25eth0]:443`，以及省略端口的形式），也能在权威字段中保留 `:65536` 这样的十进制端口文本。该字段与实际拨号端口独立，现有 Rust URI 解析器会拒绝这三组输入。
+- HTTP/2 authority 实机对照补齐了作用域 IPv6 和超出 65535 的端口文本。五组边界输入覆盖显式、空和省略端口，保留地址原始拼写和端口前导零，并解码接口名中的转义。此字段与实际拨号端口独立。HTTP/3 扩展 CONNECT 的 Unicode 路径、IDNA、作用域地址和 URI 用户信息仍有已复现的差异。[HTTP/2 实机对照](app-cases/masque-h2-parity.py)
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。

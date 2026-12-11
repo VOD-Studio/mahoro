@@ -6,18 +6,109 @@ mod h3_ip;
 pub use self::h3::{H3Client, H3Tunnel, quic_endpoint_config};
 pub use self::h3_ip::{H3IpControl, H3IpDatagrams, connect_h3_ip};
 
-use std::io;
+use std::{borrow::Cow, io};
 
 use h2::ext::ConnectAuthority;
 use http::{Method, Request, StatusCode, Uri, Version};
+use percent_encoding::percent_decode_str;
 use quinn_jls::VarInt;
 use quinn_proto_jls::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use url::{ParseError, Url};
 
 use crate::h2stream::{Http2Stream, connect_request};
 
 const DATAGRAM: VarInt = VarInt::from_u32(0);
 const MAX_IP_PACKET: u64 = u16::MAX as u64 + 40;
+
+/// Formats the logical CONNECT authority independently of the proxy's dial address.
+pub fn h2_connect_authority(uri: &str) -> io::Result<String> {
+    if uri.contains('{') {
+        return Err(io::Error::other(
+            "connect-ip: IP flow forwarding not supported",
+        ));
+    }
+    let url = Url::parse(uri);
+    let Some((scheme, tail)) = uri.split_once("://") else {
+        let url = url.map_err(io::Error::other)?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| io::Error::other("connect-ip: missing URI host"))?;
+        return Ok(format!("{host}:{}", url.port().unwrap_or(443)));
+    };
+    let (authority, suffix) = tail.split_at(tail.find(['/', '?', '#']).unwrap_or(tail.len()));
+    let (userinfo, authority) = authority
+        .rfind('@')
+        .map_or(("", authority), |index| authority.split_at(index + 1));
+    let (original_host, port) = authority
+        .rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .unwrap_or((authority, ""));
+    let scoped_host = original_host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .and_then(|host| host.split_once("%25"));
+    let url = url
+        .or_else(|error| {
+            if !matches!(
+                error,
+                ParseError::InvalidPort | ParseError::InvalidIpv6Address
+            ) {
+                return Err(error);
+            }
+            // Validate the URL with the scope and logical port omitted.
+            let host = scoped_host.map_or(Cow::Borrowed(original_host), |(address, _)| {
+                Cow::Owned(format!("[{address}]"))
+            });
+            Url::parse(&format!("{scheme}://{userinfo}{host}{suffix}"))
+        })
+        .map_err(io::Error::other)?;
+    let normalized_host = url
+        .host_str()
+        .ok_or_else(|| io::Error::other("connect-ip: missing URI host"))?;
+    let host = if let Some((address, zone)) = scoped_host {
+        Cow::Owned(format!("[{address}%{}]", decode_ipv6_zone(zone)?))
+    } else if original_host.is_empty()
+        || !original_host.is_ascii()
+        || original_host.contains(['%', '\\'])
+    {
+        Cow::Borrowed(normalized_host)
+    } else {
+        Cow::Borrowed(original_host)
+    };
+    if port.is_empty() {
+        // Go's URL.Hostname strips IPv6 brackets before adding the default port.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|literal| literal.strip_suffix(']'))
+            .unwrap_or(&host);
+        return Ok(format!("{host}:443"));
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn decode_ipv6_zone(zone: &str) -> io::Result<Cow<'_, str>> {
+    let invalid = || io::Error::other("connect-ip: invalid IPv6 zone");
+    if !zone.split('%').skip(1).all(|escape| {
+        escape
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return Err(invalid());
+    }
+    let zone = percent_decode_str(zone)
+        .decode_utf8()
+        .map_err(|_| invalid())?;
+    if zone.is_empty()
+        || !zone
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!$%&()*+,-.:;='[]_~".contains(&byte))
+    {
+        return Err(invalid());
+    }
+    Ok(zone)
+}
 
 pub async fn connect_h2(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -31,9 +122,8 @@ pub async fn connect_h2(
         .header("pq-enabled", "false");
     let request = match authority.parse::<Uri>() {
         Ok(uri) => request.uri(uri),
-        Err(error) => request.extension(
-            ConnectAuthority::unbracketed_ipv6(authority).ok_or_else(|| io::Error::other(error))?,
-        ),
+        Err(error) => request
+            .extension(ConnectAuthority::ipv6(authority).ok_or_else(|| io::Error::other(error))?),
     };
     let request = request.body(()).map_err(io::Error::other)?;
     let (status, stream) = connect_request(io, request).await?;
@@ -136,4 +226,22 @@ async fn read_varint(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<VarInt
     let mut encoded = [first; VarInt::MAX_SIZE];
     reader.read_exact(&mut encoded[1..length]).await?;
     Ok(VarInt::decode(&mut &encoded[..length]).expect("complete QUIC varint"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::h2_connect_authority;
+
+    #[test]
+    fn h2_connect_authority_rejects_malformed_scopes_and_ports() {
+        for uri in [
+            "https://[fe80::42%25]",
+            "https://[fe80::42%25eth%2z]",
+            "https://[fe80::42%25eth%0a]",
+            "https://[fe80::42%25eth0]:65536x",
+            "https://masque.example.test:65536x",
+        ] {
+            assert!(h2_connect_authority(uri).is_err(), "{uri}");
+        }
+    }
 }
