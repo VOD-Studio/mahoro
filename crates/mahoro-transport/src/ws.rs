@@ -648,8 +648,20 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept = base64(SHA-1(key || GUID))` (pure-Rust RFC 3174).
 pub fn compute_ws_accept(key: &str) -> String {
+    ws_accept(key.as_bytes())
+}
+
+/// Computes the accept value with Mihomo's fixed-width nonce field.
+pub fn compute_mihomo_ws_accept(key: &[u8]) -> String {
+    let mut nonce = [0; 24];
+    let count = key.len().min(nonce.len());
+    nonce[..count].copy_from_slice(&key[..count]);
+    ws_accept(&nonce)
+}
+
+fn ws_accept(key: &[u8]) -> String {
     let mut input = Vec::with_capacity(key.len() + WS_MAGIC_GUID.len());
-    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(key);
     input.extend_from_slice(WS_MAGIC_GUID.as_bytes());
     BASE64_STD.encode(sha1_rfc3174(&input))
 }

@@ -74,10 +74,12 @@ class WebSocket:
 
 
 def upgrade(stream, path, *, framed, prior=b"", early=b"", status=101, method="GET", host="localhost",
-            protocol="websocket"):
-    request = f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: upgrade\r\nUpgrade: {protocol}\r\n"
+            protocol="websocket", key=KEY):
+    request = f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n"
+    if protocol is not None:
+        request += f"Connection: upgrade\r\nUpgrade: {protocol}\r\n"
     if framed:
-        request += f"Sec-WebSocket-Key: {KEY}\r\nSec-WebSocket-Version: 13\r\n"
+        request += f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
     if early:
         request += "Sec-WebSocket-Protocol: " + base64.b64encode(early).decode() + "\r\n"
     stream.sendall((request + "\r\n").encode() + prior)
@@ -92,7 +94,13 @@ def upgrade(stream, path, *, framed, prior=b"", early=b"", status=101, method="G
     if status == 101:
         assert parsed["Upgrade"].lower() == "websocket"
         assert parsed["Connection"].lower() == "upgrade"
-        assert parsed.get("Sec-WebSocket-Accept") == ("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" if framed else None)
+        nonce = (key if framed else "").encode()
+        if nonce or protocol != "websocket":
+            nonce = nonce[:24].ljust(24, b"\0")
+            digest = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+            assert parsed.get("Sec-WebSocket-Accept") == base64.b64encode(digest).decode(), parsed
+        else:
+            assert parsed.get("Sec-WebSocket-Accept") is None, parsed
         assert parsed.get("Sec-WebSocket-Protocol") is None
     return parsed
 
@@ -211,6 +219,16 @@ listeners: {json.dumps(listeners)}
             with trojan["connect"](lone) as stream:
                 upgrade(stream, "/single/a%20b/", framed=True, prior=frame(tcp_header), protocol="WebSocket")
                 trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"host and method pattern")
+            for protocol_header in (None, "example", "WebSocket"):
+                with trojan["connect"](clear) as stream:
+                    split = len(tcp_header) // 2
+                    upgrade(stream, "/bridge/", framed=False, protocol=protocol_header,
+                            early=tcp_header[:split], prior=frame(tcp_header[split:]))
+                    trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"matched route takes framed data")
+            for key_header in ("short", KEY + "extra"):
+                with trojan["connect"](secure, context) as stream:
+                    upgrade(stream, "/secure", framed=True, key=key_header, prior=frame(tcp_header))
+                    trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"fixed width websocket nonce")
             with trojan["connect"](lone) as stream:
                 headers = upgrade(stream, "/single/name/", framed=True, method="POST", status=405)
                 assert headers["Allow"] == "GET, HEAD"

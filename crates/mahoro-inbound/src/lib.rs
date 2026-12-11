@@ -85,16 +85,16 @@ impl<'a> From<&'a str> for ProxyRoute<'a> {
 
 /// Prefixed async stream that replays already-peeked header bytes before reading from `inner`.
 pub struct PrefixedStream<IO> {
-    prefix: Vec<u8>,
+    prefix: bytes::Bytes,
     pos: usize,
     inner: IO,
 }
 
 impl<IO> PrefixedStream<IO> {
     /// Creates a [`PrefixedStream`] replaying `prefix` ahead of `inner`.
-    pub fn new(prefix: Vec<u8>, inner: IO) -> Self {
+    pub fn new(prefix: impl Into<bytes::Bytes>, inner: IO) -> Self {
         Self {
-            prefix,
+            prefix: prefix.into(),
             pos: 0,
             inner,
         }

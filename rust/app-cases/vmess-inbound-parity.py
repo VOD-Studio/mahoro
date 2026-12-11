@@ -268,6 +268,8 @@ def check_http_upgrade(websocket, plain, secure, web_only, cert):
         assert redirect["Location"] == "/bridge/child?test=1"
     with connect(plain) as wire:
         upgrade(wire, "/other", framed=False, status=404)
+    with connect(plain) as wire:
+        upgrade(wire, WS_CLEAR, framed=False, protocol=None)
     with connect(secure, context) as wire:
         assert wire.selected_alpn_protocol() == "http/1.1"
         upgrade(wire, "/other", framed=True, status=404)

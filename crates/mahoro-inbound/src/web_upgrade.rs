@@ -20,11 +20,11 @@ use hyper::header::{
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use mahoro_transport::grpc::H2_PREFACE;
-use mahoro_transport::ws::{WsStream, compute_ws_accept};
+use mahoro_transport::sing_mux::MuxStream;
+use mahoro_transport::ws::{WsStream, compute_mihomo_ws_accept};
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
@@ -41,9 +41,11 @@ pub(crate) enum ProxyHttp<IO> {
     Upgrade(ProxyUpgrade),
 }
 
+type UpgradedStream = PrefixedStream<Box<dyn MuxStream>>;
+
 pub(crate) enum ProxyUpgrade {
-    Raw(PrefixedStream<TokioIo<Upgraded>>),
-    Framed(PrefixedStream<WsStream<TokioIo<Upgraded>>>),
+    Raw(UpgradedStream),
+    Framed(PrefixedStream<WsStream<UpgradedStream>>),
 }
 
 impl ProxyUpgrade {
@@ -99,7 +101,7 @@ pub(crate) async fn accept<IO>(
     options: &ProxyHttpOptions<'_>,
 ) -> io::Result<Option<ProxyHttp<IO>>>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: MuxStream + 'static,
 {
     let (h2, prefix) = if options.websocket_path.is_empty() {
         (true, Vec::new())
@@ -134,39 +136,46 @@ async fn peek_protocol(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, V
     Ok((true, prefix.to_vec()))
 }
 
-async fn serve<IO>(io: IO, pattern: &str) -> io::Result<Option<ProxyUpgrade>>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option<ProxyUpgrade>> {
     let route = Pattern::parse(pattern)?;
     let upgrade = Mutex::new(None);
-    http1::Builder::new()
+    // Mihomo hijacks the connection on a matched route even without an Upgrade header.
+    let http1::Parts { io, read_buf, .. } = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
         .serve_connection(
             TokioIo::new(io),
             service_fn(|request| async { Ok::<_, Infallible>(handle(request, &route, &upgrade)) }),
         )
-        .with_upgrades()
+        .without_shutdown()
         .await
         .map_err(io::Error::other)?;
-    let Some((upgrade, framed, early_data)) = upgrade.into_inner().unwrap() else {
+    let mut io = io.into_inner();
+    let Some((framed, mut early_data)) = upgrade.into_inner().unwrap() else {
+        io.shutdown().await?;
         return Ok(None);
     };
-    let stream = TokioIo::new(upgrade.await.map_err(io::Error::other)?);
+    let io: Box<dyn MuxStream> = Box::new(io);
     let stream = if framed {
+        let stream = PrefixedStream::new(read_buf, io);
         let framed = WsStream::new(stream, false).with_close_on_shutdown();
         ProxyUpgrade::Framed(PrefixedStream::new(early_data, framed))
     } else {
-        ProxyUpgrade::Raw(PrefixedStream::new(early_data, stream))
+        let prefix = if early_data.is_empty() {
+            read_buf
+        } else {
+            early_data.extend_from_slice(&read_buf);
+            early_data.into()
+        };
+        ProxyUpgrade::Raw(PrefixedStream::new(prefix, io))
     };
     Ok(Some(stream))
 }
 
-type PendingUpgrade = (OnUpgrade, bool, Vec<u8>);
+type PendingUpgrade = (bool, Vec<u8>);
 
 fn handle(
-    mut request: Request<Incoming>,
+    request: Request<Incoming>,
     route: &Pattern,
     upgrade: &Mutex<Option<PendingUpgrade>>,
 ) -> Response<Full<Bytes>> {
@@ -211,18 +220,14 @@ fn handle(
         return response;
     }
     let headers = request.headers();
-    let Some(protocol) = headers
-        .get(UPGRADE)
-        .filter(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
-    else {
-        return response(StatusCode::BAD_REQUEST, "expected websocket upgrade\n");
-    };
     let key = headers
         .get(SEC_WEBSOCKET_KEY)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let raw = protocol == "websocket" && key.is_empty();
-    let accept = (!raw).then(|| compute_ws_accept(key));
+        .map_or(&[][..], HeaderValue::as_bytes);
+    let raw = headers
+        .get(UPGRADE)
+        .is_some_and(|value| value == "websocket")
+        && key.is_empty();
+    let accept = (!raw).then(|| compute_mihomo_ws_accept(key));
     let early_data = headers
         .get(SEC_WEBSOCKET_PROTOCOL)
         .and_then(|header| header.to_str().ok())
@@ -231,11 +236,7 @@ fn handle(
             EARLY_DATA.decode(value).unwrap_or_default()
         })
         .unwrap_or_default();
-    *upgrade.lock().unwrap() = Some((
-        hyper::upgrade::on(&mut request),
-        accept.is_some(),
-        early_data,
-    ));
+    *upgrade.lock().unwrap() = Some((accept.is_some(), early_data));
     let mut response = Response::new(Full::default());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();

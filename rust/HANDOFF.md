@@ -33,6 +33,7 @@
 - 资源 provider 的共享缓存、文件监听、归档回落和定时与手动刷新已结项。JLS 命名入站补齐 VLESS 和 Shadowsocks 对照，覆盖认证路由、回落与限速，JLS 监听单元已结项。[资源 provider 对照](app-cases/resource-provider-parity.py) · [Shadowsocks JLS 对照](app-cases/shadowsocks-jls-parity.py)
 - FreeBSD 15.1 的 TCP、UDP 进程归属由固定版、独立版和 Front Door 各通过 **30/30**。原生 RSS 采集在 Linux 控制面各通过 **5/5**，FreeBSD 进程探针 **3/3**，Windows 在 Wine 中返回有效采样。macOS 完成交叉 Clippy，原生运行待验。[BSD 对照](app-cases/process-routing-bsd-parity.py) · [RSS 对照](app-cases/controller-memory-parity.py)
 - SOCKS 的 TCP 保活、不受支持的命令、ECH/mTLS 和证书轮换实测通过。显式空凭据表允许只声明密码方法的客户端完成 SOCKS5 握手，并保留用户名。顶层和命名 SOCKS、Mixed 共四种 UDP 监听器已在 Linux 核对地址与端口复用。探针分别启用 `SO_REUSEADDR` 和 `SO_REUSEPORT` 均能共享端口，未启用复用的绑定仍会被拒绝。固定版、独立版和 Front Door 均通过，Front Door 回退日志为空。[SOCKS 对照](app-cases/named-socks-parity.py) · [UDP 复用对照](app-cases/socks-udp-reuse-parity.py)
+- VMess、VLESS 和 Trojan 命名入站的 WebSocket 路由匹配后，缺少 `Upgrade`、非 WebSocket 协议值及大小写变体仍可返回 `101` 并转接到 WebSocket 分帧。只有小写 `websocket` 搭配空密钥才进入原始 HTTPUpgrade 流。对照覆盖 24 字节密钥字段的填补与截断、头部早期数据和已读取帧的顺序，以及普通 WebSocket、HTTPUpgrade 和同端口 gRPC。[VMess 对照](app-cases/vmess-inbound-parity.py) · [Trojan 和 VLESS 对照](app-cases/trojan-websocket-inbound-parity.py)
 
 ## 60% 迁移里程碑
 
