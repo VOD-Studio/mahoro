@@ -915,6 +915,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - HTTP/2 authority 实机对照补齐了作用域 IPv6 和超出 65535 的端口文本。五组边界输入覆盖显式、空和省略端口，保留地址原始拼写和端口前导零，并解码接口名中的转义。此字段与实际拨号端口独立。[HTTP/2 实机对照](app-cases/masque-h2-parity.py)
 - HTTP/3 扩展 CONNECT 与固定版对照通过 **9/9** 组 URI 字段验证。覆盖 Unicode 路径、IDNA、作用域地址、端口文本、默认路径、点段、查询与百分号编码，以及发送 authority 时去掉 URI 用户信息。固定版、独立 Mahoro 和 Front Door 的 HTTP/2、HTTP/3 CONNECT-IP 与 HTTP/3 L4 主路径均已实机验证，MASQUE 整单元已完成。[HTTP/3 实机对照](app-cases/masque-h3-parity.py)
 - Sudoku 的共享种子派生已通过固定版 Go 的客户端和服务端向量。覆盖公开点、分片私钥、主私钥、原样使用的口令，以及同时可解释为点和标量时优先使用点的规则。现有密钥生成器测试也验证分片私钥可以恢复对应的公开点。ChaCha20-Poly1305 和 AES-128-GCM 记录跨 epoch 与固定版逐字节一致。流测试覆盖明文模式、拆帧、认证与序号检查、双向重设密钥以及半关闭，完整握手与代理运行时接入待验证。
+- Sudoku 的初始 PSK 密钥和 X25519/HKDF 会话密钥已与固定版对照。三组种子覆盖空字符串、Unicode 口令和从主私钥恢复的种子，客户端与服务端分别验证两个方向的密钥。低阶 X25519 对端会被拒绝。
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
