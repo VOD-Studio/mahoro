@@ -8,6 +8,7 @@ import runpy
 import socket
 import socketserver
 import tempfile
+import time
 
 
 def helpers(name):
@@ -115,6 +116,16 @@ rules:
             query = dns["question"](HOST)
             _, answers, _ = dns["decode"](dns["wait_for_dns"](dns_port, query), query)
             assert [socket.inet_ntoa(data) for kind, _, _, data in answers if kind == 1] == list(ADDRESSES), answers
+            # DNS can answer before the daemon starts routing inbound connections.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    assert tcp_destination(mixed, ctl, tcp_port) in ADDRESSES
+                    break
+                except (AssertionError, OSError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
             assert_rotation(lambda: tcp_destination(mixed, ctl, tcp_port))
             assert_rotation(lambda: udp_destination(mixed, udp_port))
         assert not fallback.exists() or not fallback.read_bytes(), fallback
