@@ -99,6 +99,8 @@ pub struct TunRouteOptions<'a> {
     pub mode: TunRouteMode,
     pub include: &'a [IpNet],
     pub exclude: &'a [IpNet],
+    pub include_interfaces: &'a [String],
+    pub exclude_interfaces: &'a [String],
 }
 
 /// A route and rule transaction for one Linux TUN interface.
@@ -120,6 +122,8 @@ impl TunRoutes {
             mode,
             include,
             exclude,
+            include_interfaces,
+            exclude_interfaces,
         } = options;
         let (table, inet4) = match mode {
             TunRouteMode::Automatic { indices, .. } => (indices.table, inet4),
@@ -154,9 +158,15 @@ impl TunRoutes {
                 })?;
         }
         let rules = match mode {
-            TunRouteMode::Automatic { indices, strict } => {
-                rules(name, inet4, inet6, indices, strict)
-            }
+            TunRouteMode::Automatic { indices, strict } => rules(
+                name,
+                inet4,
+                inet6,
+                indices,
+                strict,
+                include_interfaces,
+                exclude_interfaces,
+            ),
             TunRouteMode::ManualIpv6 { .. } if !inet6.is_empty() => {
                 let priority = policy.manual_ipv6_priority()?;
                 vec![lookup(
@@ -388,11 +398,28 @@ fn rules(
     inet6: &[IpNet],
     indices: TunRouteIndices,
     strict: bool,
+    include_interfaces: &[String],
+    exclude_interfaces: &[String],
 ) -> Vec<RuleMessage> {
-    let start = indices.first_rule;
+    let first_rule = indices.first_rule;
     let table = indices.table.0;
-    let bypass = start + BYPASS_OFFSET;
+    let bypass = first_rule + BYPASS_OFFSET;
     let mut rules = Vec::new();
+    let active_families: Vec<_> = [
+        (!inet4.is_empty()).then_some(AddressFamily::Inet),
+        (!inet6.is_empty()).then_some(AddressFamily::Inet6),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let start = interface_rules(
+        &mut rules,
+        &active_families,
+        first_rule,
+        bypass,
+        include_interfaces,
+        exclude_interfaces,
+    );
     if strict {
         let missing_family = match (inet4.is_empty(), inet6.is_empty()) {
             (true, false) => Some(AddressFamily::Inet),
@@ -400,7 +427,12 @@ fn rules(
             _ => None,
         };
         if let Some(family) = missing_family {
-            rules.push(rule(family, start, RuleAction::Unreachable, Vec::new()));
+            rules.push(rule(
+                family,
+                first_rule,
+                RuleAction::Unreachable,
+                Vec::new(),
+            ));
         }
     }
     if !inet4.is_empty() {
@@ -416,7 +448,7 @@ fn rules(
             rules.push(rule);
         }
         rules.push(main_lookup(family, start + 1));
-        rules.push(goto_bypass(
+        rules.push(goto_rule(
             family,
             start + 1,
             bypass,
@@ -446,7 +478,7 @@ fn rules(
             rule.header.src_len = address.prefix_len();
             rules.push(rule);
         }
-        rules.push(goto_bypass(
+        rules.push(goto_rule(
             family,
             start + 1,
             bypass,
@@ -454,7 +486,7 @@ fn rules(
         ));
         for source in [0, 1 << 127] {
             let prefix = IpNet::new(Ipv6Addr::from_bits(source).into(), 1).expect("valid IPv6 /1");
-            let mut rule = goto_bypass(family, start + 1, bypass, source_on_loopback(prefix));
+            let mut rule = goto_rule(family, start + 1, bypass, source_on_loopback(prefix));
             rule.header.src_len = prefix.prefix_len();
             rules.push(rule);
         }
@@ -462,6 +494,41 @@ fn rules(
         rules.push(rule(family, bypass, RuleAction::Nop, Vec::new()));
     }
     rules
+}
+
+fn interface_rules(
+    rules: &mut Vec<RuleMessage>,
+    families: &[AddressFamily],
+    start: u32,
+    bypass: u32,
+    include: &[String],
+    exclude: &[String],
+) -> u32 {
+    let (names, target) = if !include.is_empty() {
+        (include, start + 2)
+    } else if !exclude.is_empty() {
+        (exclude, bypass)
+    } else {
+        return start;
+    };
+    for name in names {
+        for &family in families {
+            let attributes = if name.is_empty() {
+                Vec::new()
+            } else {
+                vec![RuleAttribute::Iifname(name.clone())]
+            };
+            rules.push(goto_rule(family, start, target, attributes));
+        }
+    }
+    if include.is_empty() {
+        return start + 1;
+    }
+    for &family in families {
+        rules.push(goto_rule(family, start + 1, bypass, Vec::new()));
+        rules.push(rule(family, target, RuleAction::Nop, Vec::new()));
+    }
+    start + 3
 }
 
 fn source_on_loopback(address: IpNet) -> Vec<RuleAttribute> {
@@ -500,7 +567,7 @@ fn lookup(
     rule
 }
 
-fn goto_bypass(
+fn goto_rule(
     family: AddressFamily,
     priority: u32,
     target: u32,
@@ -537,18 +604,18 @@ mod tests {
             (&inet4[..], &[][..], AddressFamily::Inet6),
             (&[][..], &inet6[..], AddressFamily::Inet),
         ] {
-            let mut strict = rules("probe", v4, v6, indices, true);
+            let mut strict = rules("probe", v4, v6, indices, true, &[], &[]);
             assert_eq!(
                 strict.remove(0),
                 rule(missing, 4151, RuleAction::Unreachable, Vec::new())
             );
-            assert_eq!(strict, rules("probe", v4, v6, indices, false));
+            assert_eq!(strict, rules("probe", v4, v6, indices, false, &[], &[]));
         }
         assert_eq!(
-            rules("probe", &inet4, &inet6, indices, true),
-            rules("probe", &inet4, &inet6, indices, false)
+            rules("probe", &inet4, &inet6, indices, true, &[], &[]),
+            rules("probe", &inet4, &inet6, indices, false, &[], &[])
         );
-        assert!(rules("probe", &[], &[], indices, true).is_empty());
+        assert!(rules("probe", &[], &[], indices, true, &[], &[]).is_empty());
     }
 
     #[test]

@@ -236,6 +236,8 @@ impl TunRouting {
                 mode,
                 include: &include,
                 exclude: &exclude,
+                include_interfaces: &tun.include_interface,
+                exclude_interfaces: &tun.exclude_interface,
             },
         )
     }
@@ -376,8 +378,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
                 "route-exclude-address-set",
                 !tun.route_exclude_address_set.is_empty(),
             ),
-            ("include-interface", !tun.include_interface.is_empty()),
-            ("exclude-interface", !tun.exclude_interface.is_empty()),
             ("include-uid", !tun.include_uid.is_empty()),
             ("exclude-uid", !tun.exclude_uid.is_empty()),
             ("exclude-src-port", !tun.exclude_src_port.is_empty()),
@@ -412,10 +412,7 @@ mod tests {
                 exclude_interface: vec!["spare0".to_owned()],
                 ..strict
             };
-            assert_eq!(
-                ensure_supported(&exclude_interface).unwrap_err(),
-                "TUN exclude-interface is unavailable"
-            );
+            assert_eq!(ensure_supported(&exclude_interface), Ok(()));
             let plain = RawTun {
                 auto_route: false,
                 auto_detect_interface: false,

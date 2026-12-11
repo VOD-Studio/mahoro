@@ -101,7 +101,7 @@ def assert_bad_indices(binary, ctl, mixed, folder, env, fallback):
 
         # Even when an otherwise unsupported selector is present, a dangerous index
         # is rejected before the Front Door can run Mihomo with it.
-        config["tun"]["exclude-interface"] = ["spare0"]
+        config["tun"]["exclude-src-port"] = [65001]
         config["mixed-port"] = 0
         path.write_text(json.dumps(config))
         assert_runtime_error(binary, folder, path, env, key)
@@ -126,11 +126,11 @@ def assert_runtime_error(binary, folder, path, env, diagnostic):
 
 
 def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline):
-    config = configuration(0, table=1201, priority=3000, **{"exclude-interface": ["spare0"]})
+    config = configuration(0, table=1201, priority=3000, **{"exclude-src-port": [65001]})
     path = folder / "unsupported-selector.json"
     path.write_text(json.dumps(config))
     if kind == "native":
-        assert_runtime_error(binary, folder, path, env, "TUN exclude-interface is unavailable")
+        assert_runtime_error(binary, folder, path, env, "TUN exclude-src-port is unavailable")
     else:
         ctl, = controller["free_ports"](1)
         command = [binary, "-d", str(folder), "-f", str(path),
@@ -145,13 +145,13 @@ def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline
                 return False
 
         try:
-            tun["wait_for"](device, "fallback for unsupported exclude-interface")
+            tun["wait_for"](device, "fallback for unsupported exclude-src-port")
             assert fallback.read_bytes(), fallback
-            tun["wait_for"](controller_ready, "exclude-interface fallback controller")
+            tun["wait_for"](controller_ready, "exclude-src-port fallback controller")
             # The reference registers its shutdown signal handler after bringing up the TUN.
             response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
             assert response[0] == 204, response
-            tun["wait_for"](lambda: device() is None, "exclude-interface fallback cleanup")
+            tun["wait_for"](lambda: device() is None, "exclude-src-port fallback cleanup")
             state = kernel_state()
             assert state == baseline, (baseline, state)
         finally:
