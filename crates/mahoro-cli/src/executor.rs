@@ -1064,6 +1064,7 @@ impl Executor {
         ensure_supported_inbounds(&config)?;
         #[cfg(target_os = "linux")]
         Firewall::validate(&config.raw).map_err(firewall_error)?;
+        mahoro_net::interfaces::flush_interface_cache();
         Tunnel::prepare_geodata(&config, &self.home).await?;
         let tunnel = Tunnel::from_validated_config_at(
             &config,

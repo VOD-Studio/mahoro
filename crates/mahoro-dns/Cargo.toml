@@ -26,7 +26,6 @@ mahoro-common.workspace = true
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
 mahoro-tls.workspace = true
-network-interface = "2.0.5"
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.10"

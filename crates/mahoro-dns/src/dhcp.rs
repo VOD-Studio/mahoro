@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig, V4IfAddr};
+use ipnet::IpNet;
+use mahoro_net::interfaces::interfaces;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -46,7 +47,7 @@ struct DhcpClient(AsyncMutex<DhcpState>);
 struct DhcpState {
     checked_at: Option<Instant>,
     discovered_at: Option<Instant>,
-    address: Option<V4IfAddr>,
+    address: Option<IpNet>,
     result: Option<DiscoveryResult>,
     pending: Option<watch::Receiver<Option<DiscoveryResult>>>,
 }
@@ -119,49 +120,26 @@ impl DhcpClient {
 }
 
 struct Interface {
-    address: V4IfAddr,
+    address: IpNet,
     mac: Vec<u8>,
 }
 
 fn find_interface(name: &str) -> Result<Interface, DnsError> {
-    let interface = NetworkInterface::show()
-        .map_err(|error| DnsError::ResolveFailed(error.to_string()))?
-        .into_iter()
-        .find(|interface| interface.name == name)
-        .ok_or_else(|| DnsError::ResolveFailed(format!("DHCP interface {name} not found")))?;
-    let address = interface
-        .addr
-        .into_iter()
-        .find_map(|address| match address {
-            Addr::V4(address) if !address.ip.is_link_local() => Some(address),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            DnsError::ResolveFailed(format!("no usable IPv4 address on DHCP interface {name}"))
-        })?;
-    let mut mac = match interface.mac_addr.as_deref().filter(|mac| !mac.is_empty()) {
-        Some(mac) => mac
-            .split(':')
-            .take(16)
-            .map(|part| u8::from_str_radix(part, 16))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| DnsError::ResolveFailed(format!("invalid MAC on {name}: {error}")))?,
-        None => Vec::new(),
-    };
-    // Go's Linux interface table omits all-zero hardware addresses such as loopback's.
-    if cfg!(any(target_os = "linux", target_os = "android")) && mac.iter().all(|&byte| byte == 0) {
-        mac.clear();
-    }
-    Ok(Interface { address, mac })
+    let snapshot = interfaces()?;
+    let interface = snapshot.by_name(name)?;
+    Ok(Interface {
+        address: interface.pick_address(false, None)?,
+        mac: interface.hardware_addr.clone(),
+    })
 }
 
-fn listen(address: Ipv4Addr) -> io::Result<UdpSocket> {
+fn listen(address: IpAddr) -> io::Result<UdpSocket> {
     // Mihomo leaves non-global bind addresses to the OS on Linux and Apple targets.
     // Windows and the other fallback targets bind to the chosen interface address.
     let listen_ip = if cfg!(any(target_os = "linux", target_os = "android")) {
-        Ipv4Addr::BROADCAST
+        Ipv4Addr::BROADCAST.into()
     } else if cfg!(target_vendor = "apple") {
-        Ipv4Addr::UNSPECIFIED
+        Ipv4Addr::UNSPECIFIED.into()
     } else {
         address
     };
@@ -184,7 +162,7 @@ fn listen(address: Ipv4Addr) -> io::Result<UdpSocket> {
 }
 
 async fn discover(interface: Interface) -> Result<Servers, DnsError> {
-    let socket = listen(interface.address.ip)?;
+    let socket = listen(interface.address.addr())?;
     let mut xid = [0; 4];
     getrandom::fill(&mut xid).map_err(io::Error::other)?;
     let packet = discover_packet(xid, &interface.mac);
@@ -212,7 +190,8 @@ fn discover_packet(xid: [u8; 4], mac: &[u8]) -> [u8; 300] {
     packet[..3].copy_from_slice(&[1, 1, mac.len() as u8]);
     packet[4..8].copy_from_slice(&xid);
     packet[10] = 0x80;
-    packet[28..28 + mac.len()].copy_from_slice(mac);
+    let hardware = &mac[..mac.len().min(16)];
+    packet[28..28 + hardware.len()].copy_from_slice(hardware);
     packet[236..DHCP_OPTIONS].copy_from_slice(&DHCP_COOKIE);
     // DHCP message type Discover, parameter request list (netmask, router, domain, DNS), END.
     let options = [53, 1, 1, 55, 4, 1, 3, 15, 6, 255];

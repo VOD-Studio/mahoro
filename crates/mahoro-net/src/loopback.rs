@@ -18,8 +18,9 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tokio::sync::watch;
+
+use crate::interfaces::interfaces;
 
 #[derive(Debug)]
 struct ActiveSockets<K>(Arc<Mutex<HashMap<K, usize>>>);
@@ -188,11 +189,7 @@ fn is_local_ip(ip: IpAddr) -> io::Result<bool> {
     if ip.is_loopback() {
         return Ok(true);
     }
-    let interfaces = NetworkInterface::show().map_err(io::Error::other)?;
-    Ok(interfaces
-        .into_iter()
-        .flat_map(|interface| interface.addr)
-        .any(|address| address.ip().to_canonical() == ip))
+    Ok(interfaces()?.is_local_ip(ip))
 }
 
 fn canonical_addr(addr: SocketAddr) -> SocketAddr {
