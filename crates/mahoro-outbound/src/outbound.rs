@@ -3927,7 +3927,7 @@ fn parse_base_proxy(
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
     let port = if matches!(
         proxy_type.as_str(),
-        "anytls" | "ssr" | "hysteria" | "hysteria2"
+        "http" | "socks5" | "anytls" | "ssr" | "hysteria" | "hysteria2"
     ) {
         decoder
             .get_i64_opt("port")

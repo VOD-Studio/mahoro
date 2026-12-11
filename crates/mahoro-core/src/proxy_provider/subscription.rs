@@ -144,9 +144,13 @@ fn unique_name(names: &mut HashMap<String, usize>, name: String) -> String {
 }
 
 fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
-    let link = parse_uri(body)?;
-    let server = hostname(&link)?;
-    let port = link.port()?;
+    let (remote, suffix) = body.split_at(body.find(['/', '?', '#']).unwrap_or(body.len()));
+    let (authority, port) = remote.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let link = parse_uri(&format!("{authority}{suffix}"))?;
+    let server = hostname(&link).filter(|server| !server.is_empty())?;
     let remark = link.fragment().filter(|remark| !remark.is_empty());
     let name = unique_name(
         names,
@@ -173,8 +177,11 @@ fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> 
     } else {
         "http"
     };
-    let mut definition = proxy_definition(kind, name, server, port);
-    definition.extend([
+    let mut definition = Definition::from([
+        ("name".to_owned(), DynValue::String(name)),
+        ("type".to_owned(), text(kind)),
+        ("server".to_owned(), text(server)),
+        ("port".to_owned(), text(port)),
         ("username".to_owned(), text(username)),
         ("password".to_owned(), text(password)),
         ("skip-cert-verify".to_owned(), DynValue::Bool(true)),
