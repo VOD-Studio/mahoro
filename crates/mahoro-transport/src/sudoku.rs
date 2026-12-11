@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub mod kip;
 pub mod multiplex;
+pub mod obfs;
 pub mod session;
 pub mod session_keys;
 pub mod uot;
