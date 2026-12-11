@@ -287,13 +287,18 @@ impl ReplayHistory {
     }
 }
 
-pub fn validate_client_hello(hello: &ClientHello) -> io::Result<()> {
+pub(super) fn validate_client_time(hello: &ClientHello) -> io::Result<()> {
     if unix_seconds()?.abs_diff(hello.timestamp) > HANDSHAKE_WINDOW.as_secs() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "time skew/replay",
         ));
     }
+    Ok(())
+}
+
+pub fn validate_client_hello(hello: &ClientHello) -> io::Result<()> {
+    validate_client_time(hello)?;
     if !REPLAY_HISTORY.allow(hello, Instant::now()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "replay"));
     }

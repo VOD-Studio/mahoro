@@ -920,6 +920,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Sudoku 多路复用层已通过固定版帧字节、半关闭、PING/PONG、并发顺序和 4 MiB 慢流隔离测试。Go 和 Rust 互换角色的 **16/16** 个 TCP 回环会话每个包含六条并发逻辑流，覆盖建流元数据、请求和响应及半关闭。代理入口和 Front Door 对照待接入。
 - Sudoku 已能识别握手后的 TCP、多路复用和 UDP-over-TCP 会话请求。UDP 封包的七组固定版字节覆盖 IPv4、IPv6、IPv4 映射地址、区域名和域名。测试核对半途取消发送后的帧完整性、短缓冲区丢包、忽略域名来源、地址填充和 65535 字节上限。
 - Sudoku 混淆层与固定版核对了六组表、36 组纯模式与压缩模式字节向量，以及两组 65,537 字节记录。Rust 实测覆盖方向表提示切换、部分读写、半关闭，以及回落需转发的原始字节捕获。
+- Sudoku 的原始 TCP 承载已将表探测、KIP、会话换钥和目标请求串联起来。通过固定版 `ClientHandshake` 和 `ServerHandshake` 双向互通 **6/6**，覆盖三种加密、方向表轮换、压缩下行和非零填充。未通过握手的原始字节可完整重放。用上述 Go 夹具构建后，可通过 `cargo test -p mahoro-transport --lib interoperability_with_full_pinned_raw_sudoku_handshake -- --ignored` 复测，代理入口仍待接入。
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。

@@ -122,3 +122,101 @@ func mahoroKIPServer(rc *crypto.RecordConn, seed string) error {
 	}
 	return rc.Rekey(s2c, c2s)
 }
+
+func TestMahoroRawSudokuPeer(t *testing.T) {
+	side, addr, method := os.Getenv("MAHORO_KIP_SIDE"), os.Getenv("MAHORO_KIP_ADDR"), os.Getenv("MAHORO_KIP_METHOD")
+	if side == "" {
+		t.Skip("run using Mahoro's pinned raw Sudoku peer test")
+	}
+	cfg := DefaultConfig()
+	cfg.Key, cfg.AEADMethod, cfg.DisableHTTPMask = mahoroKIPKey, method, true
+	cfg.PaddingMin, cfg.PaddingMax = 3, 7
+	cfg.EnablePureDownlink = os.Getenv("MAHORO_SUDOKU_PACKED") == ""
+	mode := os.Getenv("MAHORO_SUDOKU_TABLE")
+	var custom []string
+	if os.Getenv("MAHORO_SUDOKU_ROTATE") != "" {
+		custom = []string{"xpxvvpvv", "vxpvxvvp"}
+	}
+	if side == "client" {
+		tables, err := NewClientTablesWithCustomPatterns(ClientAEADSeed(cfg.Key), mode, "", custom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Tables = tables
+		conn, err := net.DialTimeout("tcp4", addr, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		stream, err := ClientHandshake(conn, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := EncodeAddress("example.test:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteKIPMessage(stream, KIPTypeOpenTCP, target); err != nil {
+			t.Fatal(err)
+		}
+		mahoroRawPayload(t, stream, "request", "response")
+		return
+	}
+	if side != "server" {
+		t.Fatalf("bad side %q", side)
+	}
+	tables, err := NewServerTablesWithCustomPatterns(ServerAEADSeed(cfg.Key), mode, "", custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Tables = tables
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("LISTEN %s\n", listener.Addr())
+	conn, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	stream, meta, err := ServerHandshake(conn, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := ReadServerSession(stream, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Target != "example.test:443" || session.UserHash != KIPUserHashHexFromKey(mahoroKIPKey) {
+		t.Fatalf("wrong session: %+v", session)
+	}
+	req := make([]byte, 7)
+	if _, err := io.ReadFull(session.Conn, req); err != nil || string(req) != "request" {
+		t.Fatalf("request %q: %v", req, err)
+	}
+	if _, err := session.Conn.Write([]byte("response")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mahoroRawPayload(t *testing.T, stream net.Conn, request, response string) {
+	t.Helper()
+	if _, err := stream.Write([]byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, len(response))
+	if _, err := io.ReadFull(stream, reply); err != nil || string(reply) != response {
+		t.Fatalf("reply %q: %v", reply, err)
+	}
+}
