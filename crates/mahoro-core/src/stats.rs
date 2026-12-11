@@ -3,11 +3,11 @@
 //! Ported from `reference/mihomo/tunnel/statistic/{manager.go,tracker.go}`.
 //! Produces JSON payloads wire-compatible with `/connections`, `/traffic`, and `/memory`.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use mahoro_common::metadata::Metadata;
 use serde::Serialize;
 use uuid::Uuid;
@@ -187,7 +187,7 @@ impl ConnectionTracker {
 /// Global connection registry and traffic statistics manager (`tunnel/statistic.Manager`).
 #[derive(Default)]
 pub struct ConnectionManager {
-    connections: RwLock<HashMap<Uuid, Arc<ConnectionTracker>>>,
+    connections: DashMap<Uuid, Arc<ConnectionTracker>>,
     upload_temp: AtomicI64,
     download_temp: AtomicI64,
     upload_blip: AtomicI64,
@@ -243,26 +243,19 @@ impl ConnectionManager {
             on_close: RwLock::new(None),
             manager: Arc::clone(self),
         });
-        if let Ok(mut map) = self.connections.write() {
-            map.insert(id, Arc::clone(&tracker));
-        }
+        self.connections.insert(id, Arc::clone(&tracker));
         tracker
     }
 
     /// Removes a connection by ID from the active table.
     pub fn leave(&self, id: &Uuid) {
-        if let Ok(mut map) = self.connections.write() {
-            map.remove(id);
-        }
+        self.connections.remove(id);
     }
 
     /// Looks up an active connection by UUID.
     #[must_use]
     pub fn get(&self, id: &Uuid) -> Option<Arc<ConnectionTracker>> {
-        self.connections
-            .read()
-            .ok()
-            .and_then(|map| map.get(id).cloned())
+        self.connections.get(id).map(|entry| entry.value().clone())
     }
 
     /// Looks up an active connection by string UUID.
@@ -292,11 +285,11 @@ impl ConnectionManager {
     /// Closes all currently tracked connections (`DELETE /connections`).
     /// Returns the number of connections closed.
     pub fn close_all(&self) -> usize {
-        let trackers: Vec<Arc<ConnectionTracker>> = self
+        let trackers: Vec<_> = self
             .connections
-            .read()
-            .map(|map| map.values().cloned().collect())
-            .unwrap_or_default();
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
         let count = trackers.len();
         for tracker in trackers {
             tracker.close();
@@ -307,13 +300,13 @@ impl ConnectionManager {
     /// Returns the number of currently active tracked connections.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.connections.read().map(|m| m.len()).unwrap_or(0)
+        self.connections.len()
     }
 
     /// Returns `true` if no active connections are currently tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.connections.is_empty()
     }
 
     /// Adds uploaded bytes to both cumulative and per-second blip counters.
@@ -385,11 +378,7 @@ impl ConnectionManager {
     /// Builds a point-in-time [`Snapshot`] for `GET /connections` and `WS /connections`.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let connections = self
-            .connections
-            .read()
-            .map(|map| map.values().map(|t| t.info()).collect())
-            .unwrap_or_default();
+        let connections = self.connections.iter().map(|entry| entry.info()).collect();
         Snapshot {
             download_total: self.download_total.load(Ordering::Relaxed),
             upload_total: self.upload_total.load(Ordering::Relaxed),
@@ -407,6 +396,39 @@ mod tests {
     use mahoro_common::metadata::{InboundType, Metadata, Network};
 
     use super::{ConnectionManager, NewTrackerParams};
+
+    #[test]
+    fn closes_concurrent_registrations_without_holding_map_guards() {
+        let manager = ConnectionManager::new();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let tracker = manager.track(NewTrackerParams {
+                            metadata: Metadata::default(),
+                            chains: Vec::new(),
+                            provider_chains: Vec::new(),
+                            rule: String::new(),
+                            rule_payload: String::new(),
+                            initial_upload: 1,
+                            initial_download: 0,
+                            push_to_manager: true,
+                        });
+                        let manager = Arc::downgrade(&manager);
+                        let id = tracker.id();
+                        tracker.set_on_close(move || {
+                            assert!(manager.upgrade().unwrap().get(&id).is_none());
+                        });
+                    }
+                });
+            }
+        });
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.connections.len(), 200);
+        assert_eq!(snapshot.upload_total, 200);
+        assert_eq!(manager.close_all(), 200);
+        assert!(manager.is_empty());
+    }
 
     #[test]
     fn tracker_lifecycle_counters_tick_and_snapshot_json() {

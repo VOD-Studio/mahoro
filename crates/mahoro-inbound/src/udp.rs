@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dashmap::{DashMap, mapref::entry::Entry};
 use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
@@ -131,7 +132,7 @@ impl RoamingReplies {
 /// Reuses the chosen outbound across UDP listeners receiving the same ingress session.
 #[derive(Clone, Default)]
 pub struct UdpSessions {
-    senders: Arc<Mutex<HashMap<SessionKey, PacketSender>>>,
+    senders: Arc<DashMap<SessionKey, PacketSender>>,
     roaming: Arc<Mutex<RoamingReplies>>,
 }
 
@@ -255,9 +256,9 @@ impl UdpSessions {
             resolver: ingress.tunnel.resolver().clone(),
             reply,
         };
-        let mut senders = self.senders.lock().expect("UDP sessions");
-        let packet = if let Some(sender) = senders.get(&key) {
-            match sender.try_send(packet) {
+        let entry = self.senders.entry(key);
+        let packet = if let Entry::Occupied(existing) = &entry {
+            match existing.get().try_send(packet) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
                 Err(mpsc::error::TrySendError::Closed(packet)) => packet,
             }
@@ -293,8 +294,7 @@ impl UdpSessions {
             tunnel: ingress.tunnel.clone(),
             sockets: Mutex::new(TransparentSockets::default()),
         };
-        senders.insert(key, sender);
-        drop(senders);
+        drop(entry.insert(sender));
 
         let sessions = Arc::downgrade(&self.senders);
         tokio::spawn(async move {
@@ -325,10 +325,7 @@ impl UdpSessions {
                 )
                 .await;
             if let Some(sessions) = sessions.upgrade() {
-                let mut senders = sessions.lock().expect("UDP sessions");
-                if senders.get(&key).is_some_and(mpsc::Sender::is_closed) {
-                    senders.remove(&key);
-                }
+                sessions.remove_if(&key, |_, sender| sender.is_closed());
             }
         });
     }

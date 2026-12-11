@@ -19,6 +19,7 @@ android-cmfa = ["mahoro-tun/android-cmfa", "mahoro-net/android-cmfa"]
 
 [dependencies]
 base64 = "0.22"
+dashmap.workspace = true
 flate2 = "1"
 fancy-regex = "0.21"
 hex = "0.4"

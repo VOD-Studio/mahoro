@@ -39,6 +39,7 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+dashmap = "6.2"
 hickory-proto = "=0.26.4"
 lru = { version = "0.18.5", default-features = false }
 mahoro-common = { path = "crates/mahoro-common" }
