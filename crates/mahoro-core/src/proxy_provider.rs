@@ -13,6 +13,7 @@ use fancy_regex::Regex;
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
+use mahoro_common::singledo::Single;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_crypto::age;
 use mahoro_outbound::adapter::{
@@ -28,7 +29,6 @@ use mahoro_outbound::provider::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
@@ -47,7 +47,7 @@ pub struct ProxyProvider {
     health: HealthSettings,
     extra_health: RwLock<ExtraHealth>,
     activity: Arc<ProviderActivity>,
-    last_health_check: tokio::sync::Mutex<Option<Instant>>,
+    health_check: Single<()>,
     health_updates: watch::Sender<()>,
 }
 
@@ -222,7 +222,7 @@ impl ProxyProvider {
             health: HealthSettings::parse(decoder.get("health-check"))?,
             extra_health: RwLock::default(),
             activity: Arc::default(),
-            last_health_check: tokio::sync::Mutex::new(None),
+            health_check: Single::new(Duration::from_secs(1)),
             health_updates: watch::Sender::new(()),
         })
     }
@@ -247,7 +247,7 @@ impl ProxyProvider {
             },
             extra_health: RwLock::default(),
             activity: group.activity,
-            last_health_check: tokio::sync::Mutex::new(None),
+            health_check: Single::new(Duration::from_secs(1)),
             health_updates: watch::Sender::new(()),
         }
     }
@@ -498,10 +498,6 @@ impl ProxyProvider {
     }
 
     pub async fn health_check(&self, context: &DialContext) {
-        let mut last_check = self.last_health_check.lock().await;
-        if last_check.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
-            return;
-        }
         let members = self.proxies();
         if members.is_empty() {
             return;
@@ -524,6 +520,17 @@ impl ProxyProvider {
         if probes.is_empty() {
             return;
         }
+        self.health_check
+            .run(|| self.probe_health(context, members, probes))
+            .await;
+    }
+
+    async fn probe_health(
+        &self,
+        context: &DialContext,
+        members: ProxySnapshot,
+        probes: IndexMap<String, HealthProbe>,
+    ) {
         let mut pending = tokio::task::JoinSet::new();
         for (url, probe) in probes {
             for proxy in members.iter().filter(|proxy| probe.includes(proxy.name())) {
@@ -542,7 +549,6 @@ impl ProxyProvider {
             }
         }
         while pending.join_next().await.is_some() {}
-        *last_check = Some(Instant::now());
     }
 }
 
