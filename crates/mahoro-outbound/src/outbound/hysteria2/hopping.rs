@@ -78,18 +78,19 @@ impl Hopping {
         codec: Option<PacketCodec>,
     ) -> io::Result<(Endpoint, oneshot::Sender<Connection>)> {
         let initial = self.ports.choose(peer);
-        let socket: Box<dyn DatagramSocket> =
-            if let Some(socket) = context.dial_datagram_via_proxy(initial).await? {
-                socket
-            } else {
-                Box::new(DirectDatagram {
-                    socket: context
-                        .dialer
-                        .bind_udp(wildcard_addr(peer), Some(options))?,
-                    dual_stack: false,
-                    _registration: None,
-                })
-            };
+        let socket: Box<dyn DatagramSocket> = if let Some(socket) =
+            context.dial_datagram_via_proxy(initial).await?
+        {
+            socket
+        } else {
+            Box::new(DirectDatagram {
+                socket: context
+                    .dialer
+                    .bind_udp_for(wildcard_addr(peer), peer, Some(options))?,
+                dual_stack: false,
+                _registration: None,
+            })
+        };
         let hopping = self.clone();
         let (start, ready) = oneshot::channel::<Connection>();
         let queue = DatagramQueue::with_driver(peer, 64, move |mut packets, incoming| async move {

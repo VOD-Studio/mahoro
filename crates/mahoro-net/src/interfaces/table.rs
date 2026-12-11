@@ -17,7 +17,7 @@ type CachedTable = Result<Arc<InterfaceTable>, Arc<io::Error>>;
 static CACHE: Mutex<Option<(Instant, CachedTable)>> = Mutex::new(None);
 
 /// One host interface with its assigned addresses and kernel properties.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub index: u32,
     pub name: String,

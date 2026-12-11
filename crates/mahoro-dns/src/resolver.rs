@@ -32,7 +32,6 @@ use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
 use rand::seq::{IndexedRandom, IteratorRandom};
 use tokio::io::AsyncWriteExt;
-use tokio::net::UdpSocket;
 use url::{Host, Url};
 
 use crate::dhcp::DhcpPool;
@@ -705,6 +704,14 @@ impl DnsResolver {
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
         }
+    }
+
+    /// Releases pooled upstream connections after a network change. Cached answers remain valid.
+    pub fn reset_connections(&self) {
+        self.bootstrap.doq.reset();
+        self.bootstrap.dot.reset();
+        self.bootstrap.doh3.reset();
+        self.bootstrap.doh_tcp.reset();
     }
 
     /// Uses the process-wide system resolver when the configured DNS service is disabled.
@@ -1714,7 +1721,6 @@ struct UpstreamDial<'a> {
     host: &'a str,
     port: u16,
     dialer: &'a Dialer,
-    udp_options: Option<&'a DialOptions>,
     route: Option<(&'a dyn UpstreamRouter, &'a str)>,
 }
 
@@ -1836,7 +1842,6 @@ async fn exchange_upstream_at(
         host: &server.host,
         port: server.port,
         dialer: &options.dialer,
-        udp_options: None,
         route: options.router.as_deref().zip(server.tag.as_deref()),
     };
 
@@ -2052,7 +2057,6 @@ async fn exchange_udp_addresses(
         }
         _ => options.dialer.clone(),
     };
-    let bind_interface = interface.is_some() && route.is_none();
     let query: Arc<[u8]> = query.into();
     let mut pending = Picker::with_timeout(timeout);
     for &addr in servers {
@@ -2065,7 +2069,6 @@ async fn exchange_udp_addresses(
                 host: "",
                 port: addr.port(),
                 dialer: &dialer,
-                udp_options: bind_interface.then(|| dialer.default_options()),
                 route: route
                     .as_ref()
                     .map(|(router, name)| (router.as_ref(), name.as_str())),
@@ -2169,19 +2172,7 @@ async fn exchange_udp(
                 .exchange_datagram(name, upstream.host, addr, query)
                 .await?
         } else {
-            let bind_addr = SocketAddr::new(
-                if addr.is_ipv6() {
-                    std::net::Ipv6Addr::UNSPECIFIED.into()
-                } else {
-                    std::net::Ipv4Addr::UNSPECIFIED.into()
-                },
-                0,
-            );
-            let sock = match upstream.udp_options {
-                Some(options) => upstream.dialer.bind_udp(bind_addr, Some(options))?,
-                None => UdpSocket::bind(bind_addr).await?,
-            };
-            sock.connect(addr).await?;
+            let sock = upstream.dialer.connect_udp(addr, None).await?;
             sock.send(query).await?;
             let mut buf = vec![0u8; 4096];
             let n = sock.recv(&mut buf).await?;

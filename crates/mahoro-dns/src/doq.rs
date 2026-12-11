@@ -20,6 +20,11 @@ use crate::resolver::DnsError;
 pub(crate) struct DoqPool(Mutex<HashMap<TlsUpstream, Arc<DoqClient>>>);
 
 impl DoqPool {
+    pub(crate) fn reset(&self) {
+        let clients = std::mem::take(&mut *self.0.lock().expect("DoQ client pool lock"));
+        drop(clients);
+    }
+
     /// Opens a connection only on a cache miss, then multiplexes queries on distinct streams.
     pub async fn exchange<F>(
         &self,

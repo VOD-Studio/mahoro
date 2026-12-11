@@ -25,6 +25,11 @@ impl fmt::Debug for DotPool {
 }
 
 impl DotPool {
+    pub(crate) fn reset(&self) {
+        let clients = std::mem::take(&mut *self.0.lock().expect("DoT client pool mutex poisoned"));
+        drop(clients);
+    }
+
     pub async fn exchange<F>(
         &self,
         target: TlsUpstream,

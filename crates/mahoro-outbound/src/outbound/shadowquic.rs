@@ -214,7 +214,7 @@ impl ShadowQuic {
         } else {
             let socket = context
                 .dialer
-                .bind_udp(wildcard_addr(peer), Some(&options))?
+                .bind_udp_for(wildcard_addr(peer), peer, Some(&options))?
                 .into_std()?;
             Endpoint::new(endpoint_config, None, socket, runtime)?
         };

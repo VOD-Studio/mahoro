@@ -195,6 +195,11 @@ pub(crate) fn basic_authorization(url: &Url) -> Option<header::HeaderValue> {
 pub(crate) struct DohTcpPool(Mutex<HashMap<(TlsUpstream, bool), Arc<DohTcpClient>>>);
 
 impl DohTcpPool {
+    pub(crate) fn reset(&self) {
+        let clients = std::mem::take(&mut *self.0.lock().expect("DoH TCP client pool lock"));
+        drop(clients);
+    }
+
     pub async fn exchange<F>(
         &self,
         target: TlsUpstream,

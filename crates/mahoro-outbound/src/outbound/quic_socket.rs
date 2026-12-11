@@ -45,7 +45,7 @@ pub(super) async fn open_endpoint_config(
     }
     let socket = context
         .dialer
-        .bind_udp(wildcard_addr(peer), Some(options))?;
+        .bind_udp_for(wildcard_addr(peer), peer, Some(options))?;
     new_bound_endpoint(socket, codec, config)
 }
 

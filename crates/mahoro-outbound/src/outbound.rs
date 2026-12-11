@@ -821,7 +821,7 @@ impl DatagramRelay {
                     SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
                 };
                 Box::new(DirectDatagram {
-                    socket: ctx.dialer.bind_udp(local, None)?,
+                    socket: ctx.dialer.bind_udp_for(local, address, None)?,
                     dual_stack: false,
                     _registration: None,
                 })
@@ -977,14 +977,18 @@ impl ProxyAdapter for DirectAdapter {
             )
             .await?;
             let options = self.socket_options(ctx, target.ip().is_loopback());
-            let (socket, dual_stack) = match ctx
-                .dialer
-                .bind_udp((Ipv6Addr::UNSPECIFIED, 0).into(), options.as_ref())
-            {
+            let (socket, dual_stack) = match ctx.dialer.bind_udp_for(
+                (Ipv6Addr::UNSPECIFIED, 0).into(),
+                target,
+                options.as_ref(),
+            ) {
                 Ok(socket) => (socket, true),
                 Err(_) if target.is_ipv4() => (
-                    ctx.dialer
-                        .bind_udp((Ipv4Addr::UNSPECIFIED, 0).into(), options.as_ref())?,
+                    ctx.dialer.bind_udp_for(
+                        (Ipv4Addr::UNSPECIFIED, 0).into(),
+                        target,
+                        options.as_ref(),
+                    )?,
                     false,
                 ),
                 Err(err) => return Err(err),
@@ -2876,7 +2880,7 @@ async fn dial_mkcp(
                 SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
                 SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
             };
-            let socket = ctx.dialer.bind_udp(local, None)?;
+            let socket = ctx.dialer.bind_udp_for(local, address, None)?;
             socket.connect(address).await?;
             mkcp::Stream::connect(socket, config)
         }

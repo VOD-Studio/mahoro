@@ -10,6 +10,8 @@ use mahoro_core::config::{
     tun_inet4_address,
 };
 use mahoro_inbound::tun::{TunListener, TunOptions};
+#[cfg(target_os = "linux")]
+use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
 use tokio::sync::watch;
 
 use super::Live;
@@ -23,6 +25,8 @@ pub(super) struct TunSlot {
     /// `LastTunConf`: the sorted configuration and interface address, disabled after a failed start.
     last: Option<(RawTun, String)>,
     listener: Option<TunListener>,
+    #[cfg(target_os = "linux")]
+    interface_monitor: Option<InterfaceMonitor>,
 }
 
 impl TunSlot {
@@ -40,7 +44,7 @@ impl TunSlot {
         }
         self.close().await;
         if tun.enable {
-            match start(&tun, &inet4, live) {
+            match self.start(&tun, &inet4, live).await {
                 Ok((listener, address)) => {
                     log(
                         raw,
@@ -62,6 +66,44 @@ impl TunSlot {
         self.last = Some((tun, inet4));
     }
 
+    async fn start(
+        &mut self,
+        tun: &RawTun,
+        inet4: &str,
+        live: watch::Receiver<Arc<Live>>,
+    ) -> Result<(TunListener, String), String> {
+        let (listener, address) = start(tun, inet4, live.clone())?;
+        #[cfg(target_os = "linux")]
+        if tun.auto_detect_interface {
+            let notify = move |name: Option<&str>| {
+                let live = live.borrow();
+                let (level, message) = if let Some(name) = name {
+                    (
+                        LogLevel::Warning,
+                        format!("[TUN] default interface changed by monitor, => {name}"),
+                    )
+                } else {
+                    (
+                        LogLevel::Error,
+                        "[TUN] default interface lost by monitor".to_owned(),
+                    )
+                };
+                log(&live.running.raw, level, &message);
+                live.running.tunnel.resolver().reset_connections();
+            };
+            match InterfaceMonitor::start(listener.name().to_owned(), notify).await {
+                Ok(monitor) => self.interface_monitor = Some(monitor),
+                Err(error) => {
+                    listener.close().await;
+                    return Err(format!("start NetworkUpdateMonitor: {error}"));
+                }
+            }
+            return Ok((listener, address));
+        }
+        live.borrow().running.tunnel.resolver().reset_connections();
+        Ok((listener, address))
+    }
+
     /// The interface of the running listener.
     pub(super) fn device(&self) -> Option<String> {
         self.listener
@@ -71,6 +113,10 @@ impl TunSlot {
 
     /// Stops the listener and removes its interface.
     pub(super) async fn close(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(monitor) = self.interface_monitor.take() {
+            monitor.close().await;
+        }
         if let Some(listener) = self.listener.take() {
             listener.close().await;
         }
@@ -160,7 +206,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     let unsupported = [
         ("auto-route", tun.auto_route),
         ("auto-redirect", tun.auto_redirect),
-        ("auto-detect-interface", tun.auto_detect_interface),
         ("file-descriptor", tun.file_descriptor != 0),
         (
             "congestion-controller",
@@ -190,7 +235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_plain_tun_is_served() {
+    fn tun_without_automatic_routes_is_served() {
         let tun = RawTun {
             enable: true,
             ..RawTun::default()
@@ -206,6 +251,11 @@ mod tests {
                 ..tun.clone()
             };
             assert_eq!(ensure_supported(&plain), Ok(()));
+            let detect = RawTun {
+                auto_detect_interface: true,
+                ..plain
+            };
+            assert_eq!(ensure_supported(&detect), Ok(()));
         }
         assert_eq!(ensure_supported(&RawTun::default()), Ok(()));
     }

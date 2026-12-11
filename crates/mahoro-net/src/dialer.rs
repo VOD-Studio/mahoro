@@ -272,6 +272,51 @@ impl Dialer {
         local_addr: SocketAddr,
         opts: Option<&DialOptions>,
     ) -> io::Result<UdpSocket> {
+        self.bind_udp_socket(local_addr, None, opts)
+    }
+
+    /// Binds a UDP socket for a known peer, allowing TUN interface selection by destination.
+    pub fn bind_udp_for(
+        &self,
+        local_addr: SocketAddr,
+        peer: SocketAddr,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<UdpSocket> {
+        self.bind_udp_socket(local_addr, Some(peer), opts)
+    }
+
+    /// Opens a connected UDP socket with the same interface policy as a TCP dial.
+    pub async fn connect_udp(
+        &self,
+        peer: SocketAddr,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<UdpSocket> {
+        let local = crate::datagram_queue::wildcard_addr(peer);
+        let socket = self.udp_socket(local, opts, |socket, opts| {
+            apply_connect_socket_options(socket, opts, peer.ip())
+        })?;
+        socket.connect(peer).await?;
+        Ok(socket)
+    }
+
+    fn bind_udp_socket(
+        &self,
+        local: SocketAddr,
+        peer: Option<SocketAddr>,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<UdpSocket> {
+        self.udp_socket(local, opts, |socket, opts| {
+            let configured_local = (!local.ip().is_unspecified()).then_some(local);
+            apply_listener_socket_options(socket, opts, configured_local, peer)
+        })
+    }
+
+    fn udp_socket(
+        &self,
+        local_addr: SocketAddr,
+        opts: Option<&DialOptions>,
+        configure: impl FnOnce(&Socket, &DialOptions) -> io::Result<()>,
+    ) -> io::Result<UdpSocket> {
         let opts = opts.unwrap_or(&self.default_options);
         let domain = match local_addr {
             SocketAddr::V4(_) => Domain::IPV4,
@@ -285,7 +330,7 @@ impl Dialer {
         if opts.reuse_addr {
             sock.set_reuse_address(true)?;
         }
-        apply_platform_options(&sock, opts, None)?;
+        configure(&sock, opts)?;
         sock.bind(&local_addr.into())?;
         let std_udp: std::net::UdpSocket = sock.into();
         UdpSocket::from_std(std_udp)
@@ -352,7 +397,7 @@ impl Dialer {
             None => Socket::new(domain, Type::DGRAM, Some(protocol))?,
         };
         sock.set_nonblocking(true)?;
-        apply_platform_options(&sock, opts, Some(destination))?;
+        apply_connect_socket_options(&sock, opts, destination)?;
         sock.connect(&SocketAddr::new(destination, 0).into())?;
         let std_udp: std::net::UdpSocket = sock.into();
         Ok(IcmpSocket {
@@ -399,7 +444,7 @@ async fn connect_tcp(
             .with_interval(opts.keepalive_interval);
         let _ = sock.set_tcp_keepalive(&ka);
     }
-    apply_platform_options(&sock, opts, Some(addr.ip()))?;
+    apply_connect_socket_options(&sock, opts, addr.ip())?;
 
     let fast_open = opts.fast_open
         && cfg!(all(
@@ -420,10 +465,41 @@ async fn connect_tcp(
 }
 
 #[allow(unused_variables)]
+/// Applies outbound listener socket policy before binding a TCP or UDP socket.
+///
+/// Use `None` when the configuration omitted the local address.
+pub fn apply_listener_socket_options(
+    socket: &Socket,
+    options: &DialOptions,
+    local: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+) -> io::Result<()> {
+    let peer = peer.map(|address| address.ip().to_canonical());
+    let bind_interface = local
+        .is_none_or(|address| crate::interfaces::is_global_unicast(address.ip()))
+        && !peer.is_some_and(|ip| ip.is_loopback());
+    apply_platform_options(socket, options, peer, bind_interface)
+}
+
+/// Applies outbound dial socket policy before connecting to the destination.
+pub fn apply_connect_socket_options(
+    socket: &Socket,
+    options: &DialOptions,
+    peer: IpAddr,
+) -> io::Result<()> {
+    apply_platform_options(
+        socket,
+        options,
+        Some(peer),
+        crate::interfaces::is_global_unicast(peer),
+    )
+}
+
 fn apply_platform_options(
     sock: &Socket,
     opts: &DialOptions,
     peer: Option<IpAddr>,
+    bind_interface: bool,
 ) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
     {
@@ -432,13 +508,27 @@ fn apply_platform_options(
         {
             sock.set_mark(mark)?;
         }
-        if let Some(ref iface) = opts.interface_name
-            && !iface.is_empty()
-            && peer.is_none_or(crate::interfaces::is_global_unicast)
-        {
-            sock.bind_device(Some(iface.as_bytes()))?;
+        if bind_interface {
+            let configured = opts
+                .interface_name
+                .as_deref()
+                .filter(|name| !name.is_empty());
+            #[cfg(target_os = "linux")]
+            let automatic = configured
+                .is_none()
+                .then(|| crate::interfaces::auto_detect::find_interface(peer))
+                .flatten();
+            #[cfg(target_os = "linux")]
+            let configured = configured.or(automatic.as_deref());
+            if let Some(iface) = configured {
+                sock.bind_device(Some(iface.as_bytes()))?;
+            }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = peer;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
+    let _ = (sock, opts, bind_interface);
     Ok(())
 }
 
@@ -484,6 +574,24 @@ mod tests {
         assert_eq!(&resp, b"pong");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn listener_interface_policy_distinguishes_an_omitted_address_from_a_wildcard() {
+        use super::apply_listener_socket_options;
+        use socket2::{Domain, Socket, Type};
+
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let opts = DialOptions {
+            interface_name: Some("invalid-iface".to_owned()),
+            ..DialOptions::default()
+        };
+        for local in ["0.0.0.0:0", "127.0.0.1:0", "[::]:0", "[::1]:0"] {
+            apply_listener_socket_options(&socket, &opts, Some(local.parse().unwrap()), None)
+                .unwrap();
+        }
+        assert!(apply_listener_socket_options(&socket, &opts, None, None).is_err());
     }
 
     #[tokio::test]

@@ -31,7 +31,9 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use mahoro_common::constant::LogLevel;
 use mahoro_dns::resolver::IpFamily;
-use mahoro_net::dialer::DialOptions;
+use mahoro_net::dialer::{
+    DialOptions, apply_connect_socket_options, apply_listener_socket_options,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, UdpSocket};
@@ -97,7 +99,8 @@ impl VirtualTcpListenerFactory for Host {
         if options.bind.context.netns.is_some() {
             bail!("easytier: network namespaces are not supported");
         }
-        let proxied = self.proxied();
+        let context = self.context.context();
+        let proxied = context.has_upstream_proxy();
         if proxied
             && matches!(
                 options.purpose,
@@ -108,8 +111,14 @@ impl VirtualTcpListenerFactory for Host {
         }
         let reuse = options.bind.reuse_port || options.bind.reuse_addr == Some(true);
         let (address, only_v6) = tcp_listen_address(&options.bind);
-        let socket_options = (!proxied).then_some(&self.options);
-        let listener = listen_tcp(address, only_v6, reuse, socket_options)?;
+        let socket_options = if proxied {
+            context.dialer.default_options()
+        } else {
+            &self.options
+        };
+        let listener = listen_tcp(address, only_v6, reuse, |socket| {
+            apply_listener_socket_options(socket, socket_options, options.bind.local_addr, None)
+        })?;
         Ok(Arc::new(HostTcpListener { listener }))
     }
 }
@@ -126,7 +135,12 @@ impl VirtualUdpSocketFactory for Host {
                 address,
             )))));
         }
-        let socket = bind_udp(address, only_v6, &self.options)?;
+        let has_local = options.local_addr.is_some()
+            || options.only_v6
+            || matches!(options.context.ip_version, IpVersion::V4 | IpVersion::V6);
+        let socket = bind_udp(address, only_v6, |socket| {
+            apply_listener_socket_options(socket, &self.options, has_local.then_some(address), None)
+        })?;
         Ok(Arc::new(HostUdpSocket::Direct {
             dual_stack: address.is_ipv6() && !only_v6,
             socket,
@@ -152,7 +166,9 @@ impl ConnectorRuntime for Host {
         if self.proxied() {
             return Ok(local);
         }
-        let socket = bind_udp(local, remote_addr.is_ipv6(), &self.options)?;
+        let socket = bind_udp(local, remote_addr.is_ipv6(), |socket| {
+            apply_connect_socket_options(socket, &self.options, remote_addr.ip())
+        })?;
         socket.connect(remote_addr).await?;
         Ok(socket.local_addr()?)
     }
@@ -630,7 +646,7 @@ fn listen_tcp(
     address: SocketAddr,
     only_v6: bool,
     reuse: bool,
-    options: Option<&DialOptions>,
+    configure: impl FnOnce(&Socket) -> io::Result<()>,
 ) -> io::Result<TcpListener> {
     let socket = new_socket(address, only_v6, Type::STREAM, Protocol::TCP)?;
     // Go listeners always set SO_REUSEADDR on Unix; reuse adds SO_REUSEPORT.
@@ -642,17 +658,19 @@ fn listen_tcp(
         #[cfg(windows)]
         socket.set_reuse_address(true)?;
     }
-    if let Some(options) = options {
-        apply_socket_options(&socket, options, address)?;
-    }
+    configure(&socket)?;
     socket.bind(&address.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     TcpListener::from_std(socket.into())
 }
 
-fn bind_udp(address: SocketAddr, only_v6: bool, options: &DialOptions) -> io::Result<UdpSocket> {
+fn bind_udp(
+    address: SocketAddr,
+    only_v6: bool,
+    configure: impl FnOnce(&Socket) -> io::Result<()>,
+) -> io::Result<UdpSocket> {
     let socket = new_socket(address, only_v6, Type::DGRAM, Protocol::UDP)?;
-    apply_socket_options(&socket, options, address)?;
+    configure(&socket)?;
     socket.bind(&address.into())?;
     UdpSocket::from_std(socket.into())
 }
@@ -669,30 +687,6 @@ fn new_socket(
     }
     socket.set_nonblocking(true)?;
     Ok(socket)
-}
-
-/// Applies the proxy's interface and routing mark, as mihomo's listen config does.
-#[allow(unused_variables)]
-fn apply_socket_options(
-    socket: &Socket,
-    options: &DialOptions,
-    address: SocketAddr,
-) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        if let Some(mark) = options.routing_mark.filter(|mark| *mark != 0) {
-            socket.set_mark(mark)?;
-        }
-        if let Some(interface) = options
-            .interface_name
-            .as_deref()
-            .filter(|interface| !interface.is_empty())
-            && !address.ip().is_loopback()
-        {
-            socket.bind_device(Some(interface.as_bytes()))?;
-        }
-    }
-    Ok(())
 }
 
 fn unspecified(remote: SocketAddr) -> SocketAddr {

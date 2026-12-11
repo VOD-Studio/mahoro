@@ -76,7 +76,9 @@ impl TlsUpstream {
 }
 
 pub(crate) fn direct_endpoint(dialer: &Dialer, peer: SocketAddr) -> io::Result<Endpoint> {
-    let socket = dialer.bind_udp(wildcard_addr(peer), None)?.into_std()?;
+    let socket = dialer
+        .bind_udp_for(wildcard_addr(peer), peer, None)?
+        .into_std()?;
     Endpoint::new(
         EndpointConfig::default(),
         None,

@@ -31,6 +31,13 @@ libc = "0.2"
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arc-swap = "1"
+netlink-packet-core = "0.9"
+netlink-packet-route = "0.34"
+netlink-sys = { version = "0.9", features = ["tokio_socket"] }
+tracing = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

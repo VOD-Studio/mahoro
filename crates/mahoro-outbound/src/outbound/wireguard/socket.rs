@@ -189,14 +189,21 @@ impl Transport {
                         side.relays.push((peer, relay));
                     }
                 } else {
-                    let socket = context.dialer.bind_udp(local, Some(&self.state.options))?;
+                    let peer = (endpoints.len() == 1).then_some(peers[0]);
+                    let socket = match peer {
+                        Some(peer) => {
+                            context
+                                .dialer
+                                .bind_udp_for(local, peer, Some(&self.state.options))?
+                        }
+                        None => context.dialer.bind_udp(local, Some(&self.state.options))?,
+                    };
                     side.local = Some(socket.local_addr()?);
                     let socket = Arc::new(DirectDatagram {
                         socket,
                         dual_stack: false,
                         _registration: None,
                     });
-                    let peer = (endpoints.len() == 1).then_some(peers[0]);
                     workers.spawn(receive(
                         socket.clone(),
                         out.clone(),

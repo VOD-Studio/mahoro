@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+pub mod auto_detect;
+
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 

@@ -295,8 +295,11 @@ impl Hysteria {
                                 if let Some(socket) = ctx.dial_datagram_via_proxy(target).await? {
                                     Box::new(ConnectedProxy::new(socket, target, false))
                                 } else {
-                                    let socket =
-                                        ctx.dialer.bind_udp(wildcard_addr(target), Some(&opts))?;
+                                    let socket = ctx.dialer.bind_udp_for(
+                                        wildcard_addr(target),
+                                        target,
+                                        Some(&opts),
+                                    )?;
                                     Box::new(DirectPath { socket, target })
                                 };
                             Ok(path)

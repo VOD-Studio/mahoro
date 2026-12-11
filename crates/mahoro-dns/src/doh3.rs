@@ -32,6 +32,11 @@ impl fmt::Debug for Doh3Pool {
 }
 
 impl Doh3Pool {
+    pub(crate) fn reset(&self) {
+        let clients = std::mem::take(&mut *self.0.lock().expect("DoH3 client pool lock"));
+        drop(clients);
+    }
+
     pub fn client(
         &self,
         target: TlsUpstream,
