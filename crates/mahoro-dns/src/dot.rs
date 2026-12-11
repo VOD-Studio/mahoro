@@ -78,7 +78,7 @@ impl DotClient {
         Ok(Self {
             host: target.host.clone(),
             tls: TlsClient::from_rustls_config(config, tls.server_name),
-            idle: Mutex::default(),
+            idle: Mutex::new(VecDeque::with_capacity(MAX_IDLE_CONNECTIONS)),
         })
     }
 
@@ -124,10 +124,16 @@ impl DotClient {
 
     fn keep_idle(&self, stream: Box<dyn DnsStream>) {
         let mut idle = self.idle.lock().expect("DoT idle pool mutex poisoned");
-        if idle.len() == MAX_IDLE_CONNECTIONS {
-            idle.pop_front();
-        }
+        // Reuse the most recently active stream and evict the oldest outside
+        // of the pool lock so releasing a carrier cannot delay other queries.
+        let evicted = if idle.len() == MAX_IDLE_CONNECTIONS {
+            idle.pop_front()
+        } else {
+            None
+        };
         idle.push_back(stream);
+        drop(idle);
+        drop(evicted);
     }
 }
 

@@ -9,7 +9,7 @@ import runpy
 import socketserver
 import ssl
 import struct
-from threading import Barrier, Condition
+from threading import Barrier, Condition, Event
 
 
 tls = runpy.run_path(str(Path(__file__).with_name("dns-tls-parity.py")))
@@ -42,6 +42,8 @@ class DnsTls(socketserver.BaseRequestHandler):
                         return
                     if label.startswith("burst-"):
                         self.server.burst.wait()
+                        if not self.server.release[label].wait(5):
+                            raise TimeoutError(f"test did not release {label}")
                     answer = routing["response"](query, ANSWER)
                     if label == "wrong-id":
                         answer = bytes([answer[0] ^ 1]) + answer[1:]
@@ -131,7 +133,9 @@ def check_connections(binary, upstream, certificate):
     verification = f"#name-cert-verify={CERTIFICATE_NAME}"
     trusted = config(mixed, port, verification, certificate)
     upstream.seen.clear()
-    upstream.burst = Barrier(9, timeout=4)
+    labels = [f"burst-{i}" for i in range(9)]
+    upstream.burst = Barrier(len(labels), timeout=4)
+    upstream.release = {label: Event() for label in labels}
 
     def connections(label):
         return [connection for name, _, connection in upstream.seen if name == label]
@@ -148,23 +152,29 @@ def check_connections(binary, upstream, certificate):
         assert connections("after-retry") == [recovered], upstream.seen
         expect_error(ctl, "wrong-id.test")
 
-        with ThreadPoolExecutor(max_workers=9) as workers:
-            list(workers.map(lambda i: expect_answer(ctl, f"burst-{i}.test"), range(9)))
-        burst = {connection for label, _, connection in upstream.seen if label.startswith("burst-")}
-        assert len(burst) == 9, upstream.seen
+        with ThreadPoolExecutor(max_workers=len(labels)) as workers:
+            requests = [workers.submit(expect_answer, ctl, f"{label}.test") for label in labels]
+            for label, query in zip(labels, requests, strict=True):
+                upstream.release[label].set()
+                query.result()
+        idle_order = [connections(label)[0] for label in labels]
+        assert len(set(idle_order)) == len(labels), upstream.seen
+        oldest, newest = idle_order[0], idle_order[-1]
         with upstream.closed_condition:
-            assert upstream.closed_condition.wait_for(lambda: bool(burst & upstream.closed), 2), burst
-            assert len(burst - upstream.closed) == 8, (burst, upstream.closed)
+            assert upstream.closed_condition.wait_for(lambda: oldest in upstream.closed, 2), (
+                idle_order, upstream.closed
+            )
+            assert not (set(idle_order[1:]) & upstream.closed), (idle_order, upstream.closed)
         expect_answer(ctl, "after-burst.test")
-        assert connections("after-burst")[0] in burst, upstream.seen
+        assert connections("after-burst") == [newest], upstream.seen
 
         replace(ctl, config(mixed, port, verification + "&disable-reuse=true", certificate))
         expect_answer(ctl, "no-reuse-first.test")
         expect_answer(ctl, "no-reuse-second.test")
         assert connections("no-reuse-first") != connections("no-reuse-second"), upstream.seen
-        assert connections("no-reuse-first")[0] not in burst, upstream.seen
+        assert connections("no-reuse-first")[0] not in idle_order, upstream.seen
 
-    print(f"{binary}: DoT reuse, stale retry, DNS ID checks, idle limit and reload passed")
+    print(f"{binary}: DoT LIFO reuse, oldest eviction, stale retry, DNS ID checks and reload passed")
 
 
 def check_bootstrap_reuse(binary, upstream, bootstrap, certificate):
