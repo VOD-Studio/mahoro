@@ -4001,11 +4001,13 @@ fn parse_base_proxy(
         || (!cfg!(feature = "proto-easytier") && proxy_type == "easytier")
         || (proxy_type == "masque"
             && (!cfg!(feature = "proto-masque")
-                || decoder
-                    .get_string_opt("network")
-                    .map_err(|error| error.to_string())?
-                    .as_deref()
-                    != Some("h2")))
+                || !matches!(
+                    decoder
+                        .get_string_opt("network")
+                        .map_err(|error| error.to_string())?
+                        .as_deref(),
+                    Some("h2" | "h3-l4proxy")
+                )))
     {
         return Err(format!("{proxy_type} outbound is unavailable"));
     }
@@ -4067,7 +4069,7 @@ fn parse_base_proxy(
             name, server, port, &decoder, home,
         )?),
         #[cfg(feature = "proto-masque")]
-        "masque" => Arc::new(masque::Masque::from_config(name, server, port, &decoder)?),
+        "masque" => masque::from_config(name, server, port, &decoder)?,
         "snell" => Arc::new(snell::SnellAdapter::from_config(
             name, server, port, &decoder, home,
         )?),

@@ -8,13 +8,14 @@ use rcgen::{
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::ca::default_crypto_provider;
+use crate::quic::QuicVerifier;
 use crate::time::NtpTime;
 
 pub struct H2Client {
@@ -50,6 +51,48 @@ fn h2_client_config(
     peer_key: &[u8],
     skip_verify: bool,
 ) -> Result<Arc<ClientConfig>, String> {
+    let (certificate, key, verifier) = identity(private_key, peer_key, skip_verify)?;
+    let mut config =
+        ClientConfig::builder_with_details(verifier.provider.clone(), Arc::new(NtpTime))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_client_auth_cert(vec![certificate], key)
+            .map_err(|error| error.to_string())?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
+pub fn h3_client_config(
+    private_key: &[u8],
+    peer_key: &[u8],
+    skip_verify: bool,
+    provider: Arc<rustls_jls::crypto::CryptoProvider>,
+) -> Result<rustls_jls::ClientConfig, String> {
+    let (certificate, key, verifier) = identity(private_key, peer_key, skip_verify)?;
+    let mut config =
+        rustls_jls::ClientConfig::builder_with_details(provider.clone(), Arc::new(NtpTime))
+            .with_protocol_versions(&[&rustls_jls::version::TLS13])
+            .map_err(|error| error.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(QuicVerifier {
+                certificates: Arc::new(verifier),
+                provider,
+            }))
+            .with_client_auth_cert(vec![certificate], key)
+            .map_err(|error| error.to_string())?;
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    config.resumption = rustls_jls::client::Resumption::disabled();
+    Ok(config)
+}
+
+fn identity(
+    private_key: &[u8],
+    peer_key: &[u8],
+    skip_verify: bool,
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, PinnedPeer), String> {
     let (key, signing_algorithm) = if let Ok(key) = p256::SecretKey::from_sec1_der(private_key) {
         (key.to_pkcs8_der(), &PKCS_ECDSA_P256_SHA256)
     } else if let Ok(key) = p384::SecretKey::from_sec1_der(private_key) {
@@ -83,21 +126,11 @@ fn h2_client_config(
     let certificate = params
         .self_signed(&signer)
         .map_err(|error| error.to_string())?;
-    let provider = default_crypto_provider();
     let verifier = PinnedPeer {
         public_key: (!skip_verify).then(|| peer_key.as_bytes().to_vec()),
-        provider: provider.clone(),
+        provider: default_crypto_provider(),
     };
-    let mut config = ClientConfig::builder_with_details(provider, Arc::new(NtpTime))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_client_auth_cert(vec![certificate.der().clone()], key.into())
-        .map_err(|error| error.to_string())?;
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    config.resumption = rustls::client::Resumption::disabled();
-    Ok(Arc::new(config))
+    Ok((certificate.der().clone(), key.into(), verifier))
 }
 
 #[derive(Debug)]

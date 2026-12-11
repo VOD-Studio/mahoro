@@ -1048,6 +1048,18 @@ where
         Ok(())
     }
 
+    pub(crate) fn start_send_data(&mut self, buf: B) -> Result<(), StreamError> {
+        self.stream
+            .send_data(Frame::Data(buf))
+            .map_err(|e| self.handle_quic_stream_error(e))
+    }
+
+    pub(crate) fn poll_send_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        self.stream
+            .poll_ready(cx)
+            .map_err(|e| self.handle_quic_stream_error(e))
+    }
+
     /// Send a set of trailers to end the request.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), StreamError> {
@@ -1099,6 +1111,11 @@ where
     #[allow(missing_docs)]
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn finish(&mut self) -> Result<(), StreamError> {
+        future::poll_fn(|cx| self.poll_finish(cx)).await
+    }
+
+    pub(crate) fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        ready!(self.poll_send_ready(cx))?;
         if self.send_grease_frame {
             // send a grease frame once per Connection
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
@@ -1107,14 +1124,15 @@ where
             //# values of N are reserved to exercise the requirement that unknown
             //# types be ignored (Section 9).  These frames have no semantics, and
             //# they MAY be sent on any stream where frames are allowed to be sent.
-            stream::write(&mut self.stream, Frame::Grease)
-                .await
+            self.stream
+                .send_data(Frame::Grease)
                 .map_err(|e| self.handle_quic_stream_error(e))?;
             self.send_grease_frame = false;
+            ready!(self.poll_send_ready(cx))?;
         }
 
-        future::poll_fn(|cx| self.stream.poll_finish(cx))
-            .await
+        self.stream
+            .poll_finish(cx)
             .map_err(|e| self.handle_quic_stream_error(e))
     }
 }

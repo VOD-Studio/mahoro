@@ -21,20 +21,37 @@ pub(super) async fn open_endpoint(
     options: &DialOptions,
     codec: Option<PacketCodec>,
 ) -> io::Result<Endpoint> {
+    open_endpoint_config(context, peer, options, codec, EndpointConfig::default()).await
+}
+
+pub(super) async fn open_endpoint_config(
+    context: &DialContext,
+    peer: SocketAddr,
+    options: &DialOptions,
+    codec: Option<PacketCodec>,
+    config: EndpointConfig,
+) -> io::Result<Endpoint> {
     if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
-        return routed_endpoint(socket, peer, codec);
+        return new_routed_endpoint(socket, peer, codec, config);
     }
     let socket = context
         .dialer
         .bind_udp(wildcard_addr(peer), Some(options))?;
-    bound_endpoint(socket, codec)
+    new_bound_endpoint(socket, codec, config)
 }
 
 pub(super) fn bound_endpoint(
     socket: UdpSocket,
     codec: Option<PacketCodec>,
 ) -> io::Result<Endpoint> {
-    let config = EndpointConfig::default();
+    new_bound_endpoint(socket, codec, EndpointConfig::default())
+}
+
+fn new_bound_endpoint(
+    socket: UdpSocket,
+    codec: Option<PacketCodec>,
+    config: EndpointConfig,
+) -> io::Result<Endpoint> {
     let runtime = Arc::new(TokioRuntime);
     if let Some(codec) = codec {
         Endpoint::new_with_abstract_socket(
@@ -53,8 +70,17 @@ pub(super) fn routed_endpoint(
     peer: SocketAddr,
     codec: Option<PacketCodec>,
 ) -> io::Result<Endpoint> {
+    new_routed_endpoint(socket, peer, codec, EndpointConfig::default())
+}
+
+fn new_routed_endpoint(
+    socket: Box<dyn DatagramSocket>,
+    peer: SocketAddr,
+    codec: Option<PacketCodec>,
+    config: EndpointConfig,
+) -> io::Result<Endpoint> {
     Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
+        config,
         None,
         Box::new(RoutedSocket::with_codec(socket, peer, codec)),
         Arc::new(TokioRuntime),

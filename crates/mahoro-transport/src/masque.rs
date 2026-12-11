@@ -1,4 +1,8 @@
-//! Cloudflare's CONNECT-IP capsule transport over HTTP/2.
+//! MASQUE transports.
+
+mod h3;
+
+pub use self::h3::{H3Client, H3Tunnel, quic_endpoint_config};
 
 use std::io;
 
