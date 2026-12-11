@@ -2,11 +2,13 @@
 """Compare live nftables rule-provider redirection inside private namespaces."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import runpy
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -81,6 +83,35 @@ def snapshot(label):
     return [label, sorted(nft["table"](), key=identity)]
 
 
+def check_loopback(ctl, config):
+    loopback = nft["loopback"]
+    checks = []
+    with ExitStack() as servers:
+        port4 = servers.enter_context(controller["serving"](
+            socketserver.ThreadingTCPServer(("0.0.0.0", 0), loopback["Echo"])))
+        port6 = servers.enter_context(controller["serving"](
+            base["TcpServerV6"](("::", 0), loopback["Echo"])))
+        for selectors, label in [([V4], "marked-ipv4-loopback"), ([V4, V6], "marked-dual-stack-loopback")]:
+            old_index = device()["ifindex"]
+            config["tun"].update({"loopback-address": selectors, "mtu": 1420 - len(selectors)})
+            assert strict["update"](ctl, config)["enable"] and device()["ifindex"] != old_index
+            await_sets({OUT4: EXCLUDE_V4, OUT6: []})
+            for (family, target), port in zip(TARGETS, (port4, port6), strict=True):
+                if target in selectors:
+                    loopback["check_tcp"](target, None, port, device_name=base["VETH"])
+                else:
+                    check_flow(ctl, family, target, "tcp", "Redir")
+                check_flow(ctl, family, target, "udp", "Tun")
+            for chain in ("output_route", "prerouting_filter"):
+                raw = nft["nft"]("-j", "list", "chain", "inet", "mihomo", chain)
+                rules = [row["rule"]["expr"] for row in json.loads(raw.stdout)["nftables"] if "rule" in row]
+                assert len(rules) == len(selectors)
+                if chain == "output_route":
+                    assert all(expr[-1]["counter"]["packets"] > 0 for expr in rules)
+            checks.append(snapshot(label))
+    return checks
+
+
 def run(binary, parent):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-provider-") as directory:
@@ -134,6 +165,9 @@ def run(binary, parent):
             check_traffic(ctl, True, True)
             checks.append(snapshot("provider-update-after-config-reload"))
 
+            checks.extend(check_loopback(ctl, config))
+            index = device()["ifindex"]
+            config["tun"]["loopback-address"] = []
             config["tun"]["dns-mode"] = "hijack"
             assert strict["update"](ctl, config)["enable"] and device()["ifindex"] != index
             await_sets({OUT4: EXCLUDE_V4, OUT6: []})

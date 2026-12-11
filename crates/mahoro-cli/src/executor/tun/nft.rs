@@ -47,8 +47,7 @@ pub(super) fn supports(tun: &RawTun) -> bool {
 }
 
 pub(super) fn supports_marked(tun: &RawTun) -> bool {
-    tun.loopback_address.is_empty()
-        && tun.include_uid.is_empty()
+    tun.include_uid.is_empty()
         && tun.include_uid_range.is_empty()
         && tun.exclude_uid.is_empty()
         && tun.exclude_uid_range.is_empty()
@@ -150,7 +149,7 @@ fn add_rules(
             }}}));
         }
     }
-    let destinations = redirect_destinations(commands, tun, families);
+    let (destinations, loopback) = redirect_destinations(commands, tun, families);
     let redirect = |commands: &mut Vec<Value>, chain, prefix: &[Value]| {
         for destination in &destinations {
             let mut expressions = prefix.to_vec();
@@ -177,6 +176,17 @@ fn add_rules(
             destination_exclusions(commands, OUTPUT, tun, options, families, Some(providers))?;
             reject_missing(commands, OUTPUT, tun.strict_route, families);
             redirect(commands, OUTPUT, &[]);
+            if let Some(families) = loopback {
+                add_loopback_reroute(
+                    commands,
+                    "output_route",
+                    OUTPUT,
+                    "route",
+                    -150,
+                    families,
+                    marks.input.get(),
+                );
+            }
             commands.push(chain(OUTPUT_DATAGRAM, OUTPUT, "route", -150));
             commands.push(datagrams_only(OUTPUT_DATAGRAM));
             for mark in [meta("mark"), ct_mark()] {
@@ -214,6 +224,17 @@ fn add_rules(
     if let Some(providers) = providers {
         let marks = providers.marks;
         commands.push(rule(PRE, mark_new_flows(marks.input.get(), true)));
+        if let Some(families) = loopback {
+            add_loopback_reroute(
+                commands,
+                "prerouting_filter",
+                PRE,
+                "filter",
+                -99,
+                families,
+                marks.input.get(),
+            );
+        }
         commands.push(chain(PRE_DATAGRAM, PRE, "filter", -98));
         commands.push(datagrams_only(PRE_DATAGRAM));
         commands.push(return_matching(
@@ -268,6 +289,39 @@ fn mark_new_flows(mark: u32, return_after: bool) -> Vec<Value> {
         expressions.push(json!({"return":null}));
     }
     expressions
+}
+
+fn add_loopback_reroute(
+    commands: &mut Vec<Value>,
+    name: &str,
+    hook: &str,
+    kind: &str,
+    priority: i32,
+    families: [bool; 2],
+    input_mark: u32,
+) {
+    commands.push(chain(name, hook, kind, priority));
+    for (i, protocol) in ["ip", "ip6"]
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| families[*i])
+    {
+        let mut expressions = vec![
+            compare(meta("l4proto"), "==", json!("tcp")),
+            compare(meta("mark"), "!=", json!(input_mark)),
+            compare(
+                payload(protocol, "daddr"),
+                "==",
+                json!(format!("@{}", REDIRECT_SETS[i])),
+            ),
+        ];
+        if hook == OUTPUT {
+            expressions.extend(mark_new_flows(input_mark, false));
+        } else {
+            expressions.extend([mangle(meta("mark"), json!(input_mark)), counter()]);
+        }
+        commands.push(rule(name, expressions));
+    }
 }
 
 fn ingress_exclusions(commands: &mut Vec<Value>, chain: &str, tun: &RawTun, device: &str) {
@@ -453,7 +507,7 @@ fn redirect_destinations(
     commands: &mut Vec<Value>,
     tun: &RawTun,
     families: [bool; 2],
-) -> Vec<Option<Value>> {
+) -> (Vec<Option<Value>>, Option<[bool; 2]>) {
     let mut loopback = [Vec::new(), Vec::new()];
     for address in &tun.loopback_address {
         // nftables keys use the address bytes without the IPv6 scope.
@@ -466,12 +520,17 @@ fn redirect_destinations(
     }
     let match_family = |family| compare(meta("nfproto"), "==", json!(family));
     if loopback.iter().all(Vec::is_empty) {
-        return vec![match families {
+        let family = match families {
             [true, false] => Some(match_family("ipv4")),
             [false, true] => Some(match_family("ipv6")),
             _ => None,
-        }];
+        };
+        return (vec![family], None);
     }
+    let loopback_families = [
+        families[0] && !loopback[0].is_empty(),
+        families[1] && !loopback[1].is_empty(),
+    ];
     let mut destinations = Vec::new();
     for (i, addresses) in loopback
         .iter_mut()
@@ -494,7 +553,7 @@ fn redirect_destinations(
         };
         destinations.push(Some(destination));
     }
-    destinations
+    (destinations, Some(loopback_families))
 }
 
 fn chain(name: &str, hook: &str, kind: &str, priority: i32) -> Value {

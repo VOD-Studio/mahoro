@@ -31,11 +31,11 @@ class Echo(socketserver.StreamRequestHandler):
             self.wfile.write(json.dumps(peers).encode() + b"\n" + data)
 
 
-def check_tcp(target, local, port):
-    assert base["route"]("-6" if ":" in target else "-4", target, "tcp", port)["dev"] == base["TUN"]
+def check_tcp(target, local, port, *, device_name=base["TUN"]):
+    assert base["route"]("-6" if ":" in target else "-4", target, "tcp", port)["dev"] == device_name
     with socket.create_connection((target, port), timeout=5) as client, client.makefile("rb") as reader:
         client.sendall(PAYLOAD)
-        assert json.loads(reader.readline()) == [target, local]
+        assert json.loads(reader.readline()) == [target, local or client.getsockname()[0]]
         assert reader.read(len(PAYLOAD)) == PAYLOAD
 
 
