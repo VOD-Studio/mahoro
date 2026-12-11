@@ -16,7 +16,7 @@ use mahoro_inbound::tun::{TunListener, TunOptions};
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
-    auto_route::{TunRouteIndices, TunRoutes},
+    auto_route::{TunRouteIndices, TunRouteOptions, TunRoutes},
 };
 #[cfg(target_os = "linux")]
 use resolved_dns::ResolvedDns;
@@ -197,9 +197,12 @@ impl TunRouting {
             listener.name(),
             &options.inet4_address,
             &options.inet6_address,
-            indices,
-            &include,
-            &exclude,
+            TunRouteOptions {
+                indices,
+                include: &include,
+                exclude: &exclude,
+                strict: tun.strict_route,
+            },
         )?;
         let dns = ResolvedDns::apply(
             listener.name(),
@@ -335,7 +338,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if tun.auto_route {
         let custom_routes = [
-            ("strict-route", tun.strict_route),
             ("route-address-set", !tun.route_address_set.is_empty()),
             (
                 "route-exclude-address-set",
@@ -372,9 +374,14 @@ mod tests {
                 strict_route: true,
                 ..tun.clone()
             };
+            assert_eq!(ensure_supported(&strict), Ok(()));
+            let exclude_interface = RawTun {
+                exclude_interface: vec!["spare0".to_owned()],
+                ..strict
+            };
             assert_eq!(
-                ensure_supported(&strict).unwrap_err(),
-                "TUN strict-route is unavailable"
+                ensure_supported(&exclude_interface).unwrap_err(),
+                "TUN exclude-interface is unavailable"
             );
             let plain = RawTun {
                 auto_route: false,

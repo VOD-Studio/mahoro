@@ -396,7 +396,7 @@ def run(binary, kind):
 
 
 def check_unsupported(binary, kind, config, tools, env, fallback):
-    config["tun"] = {"enable": True, "device": TUN, "strict-route": True}
+    config["tun"] = {"enable": True, "device": TUN, "exclude-interface": ["spare0"]}
     config["ipv6"] = False
     body = json.dumps(config)
     path = tools / "unsupported.json"
@@ -404,17 +404,29 @@ def check_unsupported(binary, kind, config, tools, env, fallback):
     command = [binary, "-d", str(tools), "-f", str(path)]
     environment = os.environ | env
     if kind == "front-door":
+        ctl, = controller["free_ports"](1)
+        command.extend(["-ext-ctl", f"127.0.0.1:{ctl}", "-secret", controller["SECRET"]])
         process = subprocess.Popen(command, env=environment, start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def controller_ready():
+            try:
+                status, _, current = controller["request"](ctl, "GET", "/configs")
+                return status == 200 and current["tun"]["enable"] and device() is not None
+            except OSError:
+                return False
+
         try:
-            tun["wait_for"](device, "strict-route fallback TUN")
+            tun["wait_for"](controller_ready, "exclude-interface fallback controller")
             assert fallback.read_bytes(), fallback
+            response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
+            assert response[0] == 204, response
+            tun["wait_for"](lambda: device() is None, "exclude-interface fallback cleanup")
         finally:
             tun["stop"](process)
-        tun["wait_for"](lambda: device() is None, "strict-route fallback cleanup")
     else:
         result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=5)
-        assert result.returncode and "TUN strict-route is unavailable" in result.stdout + result.stderr, result
+        assert result.returncode and "TUN exclude-interface is unavailable" in result.stdout + result.stderr, result
         assert device() is None
 
 

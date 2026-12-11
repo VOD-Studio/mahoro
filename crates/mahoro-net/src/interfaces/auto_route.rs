@@ -73,6 +73,14 @@ impl TunRouteIndices {
     }
 }
 
+/// Routing settings for a Linux TUN interface.
+pub struct TunRouteOptions<'a> {
+    pub indices: TunRouteIndices,
+    pub include: &'a [IpNet],
+    pub exclude: &'a [IpNet],
+    pub strict: bool,
+}
+
 /// A route and rule transaction for one Linux TUN interface.
 pub struct TunRoutes {
     socket: Socket,
@@ -86,10 +94,14 @@ impl TunRoutes {
         name: &str,
         inet4: &[IpNet],
         inet6: &[IpNet],
-        indices: TunRouteIndices,
-        include: &[IpNet],
-        exclude: &[IpNet],
+        options: TunRouteOptions<'_>,
     ) -> io::Result<Self> {
+        let TunRouteOptions {
+            indices,
+            include,
+            exclude,
+            strict,
+        } = options;
         let socket = Socket::new(NETLINK_ROUTE)?;
         socket.connect(&SocketAddr::new(0, 0))?;
         let mut policy = Self {
@@ -118,20 +130,26 @@ impl TunRoutes {
                     io::Error::new(error.kind(), format!("add route {position}: {error}"))
                 })?;
         }
-        let rules = rules(name, inet4, inet6, indices);
+        let rules = rules(name, inet4, inet6, indices, strict);
         let count = rules.len();
         for (position, rule) in rules.into_iter().enumerate() {
-            policy
-                .insert(
-                    RouteNetlinkMessage::NewRule(rule.clone()),
-                    RouteNetlinkMessage::DelRule(rule),
-                )
-                .map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("add rule {position}/{count}: {error}"),
-                    )
-                })?;
+            let action = rule.header.action;
+            let family = rule.header.family;
+            if let Err(error) = policy.insert(
+                RouteNetlinkMessage::NewRule(rule.clone()),
+                RouteNetlinkMessage::DelRule(rule),
+            ) {
+                if action == RuleAction::Unreachable
+                    && error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+                    && socket_family_unavailable(family)
+                {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("add rule {position}/{count}: {error}"),
+                ));
+            }
         }
         Ok(policy)
     }
@@ -208,6 +226,17 @@ fn retry_interrupt<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Resul
     }
 }
 
+// A strict rule is unnecessary when the kernel cannot open sockets for that family.
+fn socket_family_unavailable(family: AddressFamily) -> bool {
+    let domain = match family {
+        AddressFamily::Inet => socket2::Domain::IPV4,
+        AddressFamily::Inet6 => socket2::Domain::IPV6,
+        _ => return false,
+    };
+    socket2::Socket::new(domain, socket2::Type::DGRAM, None)
+        .is_err_and(|error| error.raw_os_error() == Some(libc::EAFNOSUPPORT))
+}
+
 /// The gateway and DNS address used by sing-tun for the first prefix in each family.
 pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
     let next = match net.addr() {
@@ -264,11 +293,22 @@ fn rules(
     inet4: &[IpNet],
     inet6: &[IpNet],
     indices: TunRouteIndices,
+    strict: bool,
 ) -> Vec<RuleMessage> {
     let start = indices.first_rule;
     let table = indices.table;
     let bypass = start + BYPASS_OFFSET;
     let mut rules = Vec::new();
+    if strict {
+        let missing_family = match (inet4.is_empty(), inet6.is_empty()) {
+            (true, false) => Some(AddressFamily::Inet),
+            (false, true) => Some(AddressFamily::Inet6),
+            _ => None,
+        };
+        if let Some(family) = missing_family {
+            rules.push(rule(family, start, RuleAction::Unreachable, Vec::new()));
+        }
+    }
     if !inet4.is_empty() {
         let family = AddressFamily::Inet;
         for address in inet4 {
@@ -393,6 +433,29 @@ fn rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_policy_blocks_only_a_single_missing_address_family() {
+        let inet4 = ["198.18.0.1/30".parse().unwrap()];
+        let inet6 = ["fdfe:dcba:9876::1/126".parse().unwrap()];
+        let indices = TunRouteIndices::new(0, 4151).unwrap();
+        for (v4, v6, missing) in [
+            (&inet4[..], &[][..], AddressFamily::Inet6),
+            (&[][..], &inet6[..], AddressFamily::Inet),
+        ] {
+            let mut strict = rules("probe", v4, v6, indices, true);
+            assert_eq!(
+                strict.remove(0),
+                rule(missing, 4151, RuleAction::Unreachable, Vec::new())
+            );
+            assert_eq!(strict, rules("probe", v4, v6, indices, false));
+        }
+        assert_eq!(
+            rules("probe", &inet4, &inet6, indices, true),
+            rules("probe", &inet4, &inet6, indices, false)
+        );
+        assert!(rules("probe", &[], &[], indices, true).is_empty());
+    }
 
     #[test]
     fn tun_route_indices_preserve_kernel_tables_and_priorities() {
