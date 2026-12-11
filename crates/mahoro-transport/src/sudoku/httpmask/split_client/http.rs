@@ -26,6 +26,7 @@ use super::super::preconnect::PreparedSockets;
 use super::super::split_authorize::parse_response;
 use super::super::split_codec::SplitMode;
 use super::REQUEST_TIMEOUT;
+use super::request_written::{RequestWritten, response_timeout_is_transient};
 use crate::sudoku::raw::{random_cover_headers, validate_legacy_path_root};
 
 const CONTROL_BODY_LIMIT: usize = 4096;
@@ -266,15 +267,10 @@ impl Transport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let response = timeout(REQUEST_TIMEOUT, pool.request(req))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timeout awaiting HTTP response headers",
-                )
-            })?
-            .map_err(io::Error::other)?;
+        let written = RequestWritten::arm(&mut req);
+        let response = written
+            .wait_for_headers(pool.request(req), REQUEST_TIMEOUT)
+            .await?;
         let peer = capture
             .wait_for_connection_metadata()
             .await
@@ -374,6 +370,9 @@ impl std::fmt::Display for StatusError {
 impl std::error::Error for StatusError {}
 
 pub(super) fn is_transient(error: &io::Error, retry_dial: bool) -> bool {
+    if let Some(transient) = response_timeout_is_transient(error) {
+        return transient;
+    }
     let mut error: &(dyn std::error::Error + 'static) = error;
     loop {
         if let Some(status) = error.downcast_ref::<StatusError>() {

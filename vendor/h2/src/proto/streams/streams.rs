@@ -275,6 +275,9 @@ where
         let authority = request
             .extensions_mut()
             .remove::<crate::ext::ConnectAuthority>();
+        let on_request_flushed = request
+            .extensions_mut()
+            .remove::<crate::ext::OnRequestFlushed>();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -317,6 +320,7 @@ where
             me.actions.send.init_window_sz(),
             me.actions.recv.init_window_sz(),
         );
+        stream.on_request_flushed = on_request_flushed;
 
         if *request.method() == Method::HEAD {
             stream.content_length = ContentLength::Head;

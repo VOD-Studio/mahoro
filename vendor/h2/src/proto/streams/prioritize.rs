@@ -535,7 +535,7 @@ impl Prioritize {
             }
 
             match self.pop_frame(buffer, store, max_frame_len, counts) {
-                Some(frame) => {
+                Some((frame, on_request_flushed)) => {
                     tracing::trace!(?frame, "writing");
 
                     debug_assert_eq!(self.in_flight_data_frame, InFlightData::Nothing);
@@ -543,6 +543,9 @@ impl Prioritize {
                         self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
                     }
                     dst.buffer(frame).expect("invalid frame");
+                    if let Some(callback) = on_request_flushed {
+                        dst.notify_request_on_flush(callback);
+                    }
 
                     // Small DATA frames can be fully encoded by `buffer`,
                     // which records completion in a single codec slot. Reclaim
@@ -704,7 +707,7 @@ impl Prioritize {
         store: &mut Store,
         max_len: usize,
         counts: &mut Counts,
-    ) -> Option<Frame<Prioritized<B>>>
+    ) -> Option<(Frame<Prioritized<B>>, Option<crate::ext::OnRequestFlushed>)>
     where
         B: Buf,
     {
@@ -885,9 +888,21 @@ impl Prioritize {
                 self.pending_send.push(&mut stream);
             }
 
+            // Inspect the actual frame after flow-control fragmentation, not
+            // the originally queued DATA frame's END_STREAM bit.
+            let end_stream = match &frame {
+                Frame::Data(frame) => frame.is_end_stream(),
+                Frame::Headers(frame) => frame.is_end_stream(),
+                _ => false,
+            };
+            let on_request_flushed = if end_stream {
+                stream.on_request_flushed.take()
+            } else {
+                None
+            };
             counts.transition_after(stream);
 
-            return Some(frame);
+            return Some((frame, on_request_flushed));
         }
     }
 

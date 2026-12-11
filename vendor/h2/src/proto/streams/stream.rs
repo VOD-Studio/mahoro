@@ -54,6 +54,8 @@ pub(super) struct Stream {
     /// Frames pending for this stream being sent to the socket
     pub pending_send: buffer::Deque,
 
+    pub on_request_flushed: Option<crate::ext::OnRequestFlushed>,
+
     /// Next node in the linked list of streams waiting for additional
     /// connection level capacity.
     pub next_pending_send_capacity: Option<store::Key>,
@@ -178,6 +180,7 @@ impl Stream {
             buffered_send_data: 0,
             send_task: None,
             pending_send: buffer::Deque::new(),
+            on_request_flushed: None,
             is_pending_send_capacity: false,
             next_pending_send_capacity: None,
             send_capacity_inc: false,

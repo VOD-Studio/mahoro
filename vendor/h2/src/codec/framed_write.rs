@@ -24,6 +24,7 @@ pub struct FramedWrite<T, B> {
     /// Upstream `AsyncWrite`
     inner: T,
     final_flush_done: bool,
+    completed_requests: Vec<crate::ext::OnRequestFlushed>,
 
     encoder: Encoder<B>,
 }
@@ -91,6 +92,7 @@ where
         FramedWrite {
             inner,
             final_flush_done: false,
+            completed_requests: Vec::new(),
             encoder: Encoder {
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
@@ -134,6 +136,10 @@ where
         self.encoder.buffer(item)
     }
 
+    pub(crate) fn notify_request_on_flush(&mut self, callback: crate::ext::OnRequestFlushed) {
+        self.completed_requests.push(callback);
+    }
+
     /// Flush buffered data to the wire
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         let span = tracing::trace_span!("FramedWrite::flush");
@@ -172,6 +178,9 @@ where
         tracing::trace!("flushing buffer");
         // Flush the upstream
         ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        for callback in self.completed_requests.drain(..) {
+            callback.notify();
+        }
 
         Poll::Ready(Ok(()))
     }

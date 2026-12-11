@@ -152,6 +152,10 @@ where
         self.framed_write().buffer(item)
     }
 
+    pub(crate) fn notify_request_on_flush(&mut self, callback: crate::ext::OnRequestFlushed) {
+        self.framed_write().notify_request_on_flush(callback);
+    }
+
     /// Flush buffered data to the wire
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.framed_write().flush(cx)

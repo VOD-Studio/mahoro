@@ -6,6 +6,7 @@ exclude = [
     "vendor/h2",
     "vendor/h3",
     "vendor/hickory-proto",
+    "vendor/hyper",
     "vendor/quinn-proto-jls",
     "vendor/serde-saphyr",
     "vendor/shaped-rustls",
@@ -72,6 +73,8 @@ h2 = { path = "vendor/h2" }
 # Backport the upstream standard-CONNECT fix from hyperium/h3#322.
 h3 = { path = "vendor/h3" }
 hickory-proto = { path = "vendor/hickory-proto" }
+# Observe completed HTTP/1 request writes for response-header timeouts.
+hyper = { path = "vendor/hyper" }
 quinn-proto-jls = { path = "vendor/quinn-proto-jls" }
 # Scope literal, ordered YAML entries to the DNS policy maps.
 serde-saphyr = { path = "vendor/serde-saphyr" }

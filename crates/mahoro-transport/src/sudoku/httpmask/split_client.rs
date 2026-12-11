@@ -19,6 +19,7 @@ use super::split_codec::{PULL_CHUNK_BYTES, SplitMode, upload_url};
 
 mod body;
 mod http;
+mod request_written;
 
 pub use self::http::{SplitDial, SplitDialed};
 

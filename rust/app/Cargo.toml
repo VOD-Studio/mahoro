@@ -28,5 +28,6 @@ zstd = { path = "../../crates/mahoro-zstd" }
 h2 = { path = "../../vendor/h2" }
 h3 = { path = "../../vendor/h3" }
 hickory-proto = { path = "../../vendor/hickory-proto" }
+hyper = { path = "../../vendor/hyper" }
 quinn-proto-jls = { path = "../../vendor/quinn-proto-jls" }
 serde-saphyr = { path = "../../vendor/serde-saphyr" }
