@@ -1,10 +1,10 @@
-//! TCP listener binding and the socket options applied at creation.
+//! Listener binding and socket options.
 
 use std::io;
 use std::net::SocketAddr;
 
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 #[cfg(any(
     target_os = "linux",
@@ -15,6 +15,24 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::sockopt::set_tcp_option;
 
 const LISTEN_BACKLOG: i32 = 1024;
+
+/// Lets compatible peers share an already-bound UDP listener address.
+pub fn configure_udp_listener_reuse(socket: &UdpSocket) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    let reuse = socket.set_reuse_address(true);
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx",
+            target_os = "wasi"
+        ))
+    ))]
+    let reuse = reuse.and(socket.set_reuse_port(true));
+    reuse
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpListenOptions {

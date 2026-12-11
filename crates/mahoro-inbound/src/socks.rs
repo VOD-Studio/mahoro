@@ -9,6 +9,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
+use mahoro_net::listener::configure_udp_listener_reuse;
 use mahoro_transport::socks4;
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -148,6 +149,9 @@ impl SocksUdpSessions {
         rule: &str,
         proxy: &str,
     ) -> io::Result<()> {
+        if let Err(error) = configure_udp_listener_reuse(&socket) {
+            eprintln!("Failed to Reuse UDP Address: {error}");
+        }
         self.serve_datagrams(socket, UdpReplyFormat::Socks5, |peer, data| {
             let (name, tunnel) = inbound(peer)?;
             let (target, payload) = socks5::decode_udp_packet(data).ok()?;
