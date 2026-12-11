@@ -2,9 +2,11 @@
 //!
 //! Ported from `reference/mihomo/adapter/adapter.go` and `constant/adapters.go`.
 
+mod history;
+
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use hickory_proto::op::Message;
+use history::HistoryQueue;
 use indexmap::IndexMap;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
@@ -287,15 +290,15 @@ pub struct DelayHistory {
 #[derive(Debug)]
 pub struct DelayStore {
     id: uuid::Uuid,
-    history: RwLock<VecDeque<DelayHistory>>,
-    urls: RwLock<BTreeMap<String, VecDeque<DelayHistory>>>,
+    history: HistoryQueue<DelayHistory>,
+    urls: RwLock<BTreeMap<String, HistoryQueue<DelayHistory>>>,
 }
 
 impl Default for DelayStore {
     fn default() -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
-            history: RwLock::default(),
+            history: HistoryQueue::new(MAX_DELAY_HISTORY),
             urls: RwLock::default(),
         }
     }
@@ -316,24 +319,32 @@ impl DelayStore {
 
     /// Appends a delay measurement (`0` means unreachable / failed).
     pub fn push(&self, delay_ms: u16) {
-        if let Ok(mut history) = self.history.write() {
-            push_sample(&mut history, delay_ms);
-        }
+        self.history.push(|| DelayHistory {
+            time: Utc::now(),
+            delay: delay_ms,
+        });
     }
 
     fn push_url(&self, url: &str, delay: u16) {
+        let sample = || DelayHistory {
+            time: Utc::now(),
+            delay,
+        };
+        if let Ok(urls) = self.urls.read()
+            && let Some(history) = urls.get(url)
+        {
+            history.push(sample);
+            return;
+        }
         if let Ok(mut urls) = self.urls.write() {
-            push_sample(urls.entry(url.to_owned()).or_default(), delay);
+            urls.entry(url.to_owned())
+                .or_insert_with(|| HistoryQueue::new(MAX_DELAY_HISTORY))
+                .push(sample);
         }
     }
 
     pub(crate) fn last_delay_for_url(&self, url: &str) -> Option<u16> {
-        self.urls
-            .read()
-            .ok()?
-            .get(url)?
-            .back()
-            .map(|sample| sample.delay)
+        self.urls.read().ok()?.get(url)?.last(|sample| sample.delay)
     }
 
     pub fn url_history(&self) -> BTreeMap<String, UrlHistory> {
@@ -342,11 +353,12 @@ impl DelayStore {
             .map(|urls| {
                 urls.iter()
                     .map(|(url, history)| {
+                        let history = history.snapshot();
                         (
                             url.clone(),
                             UrlHistory {
-                                alive: history.back().is_none_or(|sample| sample.delay > 0),
-                                history: history.iter().cloned().collect(),
+                                alive: history.last().is_none_or(|sample| sample.delay > 0),
+                                history,
                             },
                         )
                     })
@@ -358,41 +370,20 @@ impl DelayStore {
     /// Returns a snapshot of the recorded history.
     #[must_use]
     pub fn history(&self) -> Vec<DelayHistory> {
-        self.history
-            .read()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default()
+        self.history.snapshot()
     }
 
     /// Returns the most recent measured delay in milliseconds (`0` if never tested or last failed).
     #[must_use]
     pub fn last_delay(&self) -> u16 {
-        self.history
-            .read()
-            .ok()
-            .and_then(|g| g.back().map(|h| h.delay))
-            .unwrap_or(0)
+        self.history.last(|sample| sample.delay).unwrap_or(0)
     }
 
     /// Returns `true` if the proxy has never failed or its last check succeeded (`delay > 0`).
     #[must_use]
     pub fn alive(&self) -> bool {
-        self.history
-            .read()
-            .ok()
-            .and_then(|g| g.back().map(|h| h.delay > 0))
-            .unwrap_or(true)
+        self.history.last(|sample| sample.delay > 0).unwrap_or(true)
     }
-}
-
-fn push_sample(history: &mut VecDeque<DelayHistory>, delay: u16) {
-    if history.len() >= MAX_DELAY_HISTORY {
-        history.pop_front();
-    }
-    history.push_back(DelayHistory {
-        time: Utc::now(),
-        delay,
-    });
 }
 
 /// JSON payload returned for each entry in `GET /proxies` and `GET /proxies/:name`.
