@@ -85,6 +85,7 @@ impl H2Pool {
         &self,
         request: Request<()>,
         dial: Dial,
+        prefer_first: bool,
     ) -> io::Result<PendingStream>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -96,10 +97,15 @@ impl H2Pool {
             Ok((io, peer, None))
         };
         let setup = |_, ()| complete(Ok(()));
-        let lease = self.reserve(&dial, &setup, true).await?;
+        let lease = self.reserve(&dial, &setup, prefer_first).await?;
         match lease.open(request.clone()).await {
             Ok(stream) => Ok(stream),
-            Err(_) => self.reserve(&dial, &setup, true).await?.open(request).await,
+            Err(_) => {
+                self.reserve(&dial, &setup, prefer_first)
+                    .await?
+                    .open(request)
+                    .await
+            }
         }
     }
 

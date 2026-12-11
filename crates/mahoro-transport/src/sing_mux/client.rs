@@ -168,7 +168,8 @@ impl MuxClient {
                             async move {
                                 timeout(TCP_TIMEOUT, async {
                                     let stream = lease.open(request).await?;
-                                    let stream = Http2Stream::from_pending(stream, TCP_TIMEOUT);
+                                    let stream =
+                                        Http2Stream::from_pending(stream, Some(TCP_TIMEOUT));
                                     negotiate_brutal(stream, rates, socket).await
                                 })
                                 .await?
@@ -178,7 +179,7 @@ impl MuxClient {
                     .await?;
                 let peer = stream.lease.peer();
                 Ok((
-                    Box::new(Http2Stream::from_pending(stream, TCP_TIMEOUT)),
+                    Box::new(Http2Stream::from_pending(stream, Some(TCP_TIMEOUT))),
                     peer,
                 ))
             }

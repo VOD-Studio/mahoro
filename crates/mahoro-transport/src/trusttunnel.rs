@@ -1,0 +1,88 @@
+//! TrustTunnel CONNECT streams over TLS and HTTP/2.
+
+use std::future::Future;
+use std::io;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http::header::{PROXY_AUTHORIZATION, USER_AGENT};
+use http::uri::Authority;
+use http::{HeaderValue, Method, Request, Uri, Version};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::h2stream::{Http2Stream, pool::H2Pool};
+use crate::socks5::SocksAddr;
+use crate::stream_limits::StreamLimits;
+
+pub struct Client {
+    authorization: HeaderValue,
+    pool: H2Pool,
+}
+
+impl Client {
+    pub fn new(
+        username: &[u8],
+        password: &[u8],
+        max_connections: i64,
+        min_streams: i64,
+        max_streams: i64,
+    ) -> Self {
+        let credentials = [username, b":", password].concat();
+        let mut authorization =
+            HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(credentials)))
+                .expect("Base64 credentials form a valid header");
+        authorization.set_sensitive(true);
+        let limits = if (max_connections, min_streams, max_streams) == (0, 0, 0) {
+            StreamLimits {
+                max_connections: 8,
+                min_streams: 5,
+                max_streams: 0,
+            }
+        } else {
+            StreamLimits {
+                max_connections,
+                min_streams,
+                max_streams,
+            }
+        };
+        Self {
+            authorization,
+            pool: H2Pool::new(limits, Duration::ZERO, h2::client::Builder::new(), false),
+        }
+    }
+
+    pub async fn dial<IO, Dial, Connect>(
+        &self,
+        destination: &SocksAddr,
+        dial: Dial,
+    ) -> io::Result<(Http2Stream, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let authority = destination
+            .to_string()
+            .parse::<Authority>()
+            .map_err(io::Error::other)?;
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_2)
+            .uri(Uri::from(authority))
+            .header(PROXY_AUTHORIZATION, self.authorization.clone())
+            .header(
+                USER_AGENT,
+                format!(
+                    "{} mihomo/{}",
+                    std::env::consts::OS,
+                    env!("CARGO_PKG_VERSION")
+                ),
+            )
+            .body(())
+            .map_err(io::Error::other)?;
+        let stream = self.pool.open(request, dial, false).await?;
+        let peer = stream.lease.peer();
+        Ok((Http2Stream::from_pending(stream, None), peer))
+    }
+}

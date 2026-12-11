@@ -111,7 +111,7 @@ pub struct Http2Stream {
 enum ResponseBody {
     Waiting {
         response: ResponseFuture,
-        deadline: Pin<Box<Sleep>>,
+        deadline: Option<Pin<Box<Sleep>>>,
     },
     Reading(ReceiveBody),
     Ended,
@@ -128,12 +128,12 @@ impl Http2Stream {
         }
     }
 
-    pub(crate) fn from_pending(stream: PendingStream, timeout: Duration) -> Self {
+    pub(crate) fn from_pending(stream: PendingStream, timeout: Option<Duration>) -> Self {
         Self {
             send: stream.send,
             read: ResponseBody::Waiting {
                 response: stream.response,
-                deadline: Box::pin(sleep(timeout)),
+                deadline: timeout.map(|timeout| Box::pin(sleep(timeout))),
             },
             shutdown: false,
             _driver: None,
@@ -228,7 +228,11 @@ impl AsyncRead for Http2Stream {
         if let ResponseBody::Waiting { response, deadline } = &mut self.read {
             let result = match Pin::new(response).poll(cx) {
                 Poll::Ready(response) => response.map_err(io::Error::other),
-                Poll::Pending if deadline.as_mut().poll(cx).is_ready() => {
+                Poll::Pending
+                    if deadline
+                        .as_mut()
+                        .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready()) =>
+                {
                     self.send.send_reset(h2::Reason::CANCEL);
                     Err(io::ErrorKind::TimedOut.into())
                 }

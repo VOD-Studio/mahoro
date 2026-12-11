@@ -253,6 +253,7 @@ pub enum ProxyType {
     Vmess,
     Vless,
     Trojan,
+    TrustTunnel,
     AnyTls,
     Hysteria,
     Hysteria2,
@@ -291,6 +292,7 @@ impl ProxyType {
             Self::Vmess => "Vmess",
             Self::Vless => "Vless",
             Self::Trojan => "Trojan",
+            Self::TrustTunnel => "TrustTunnel",
             Self::AnyTls => "AnyTLS",
             Self::Hysteria => "Hysteria",
             Self::Hysteria2 => "Hysteria2",
@@ -911,6 +913,10 @@ pub trait ProxyAdapter: Send + Sync {
         false
     }
 
+    fn support_uot(&self) -> bool {
+        false
+    }
+
     /// Reports whether this route needs the DNS caller to resolve a destination to an IP.
     fn is_l3_protocol(&self, _metadata: &Metadata) -> bool {
         false
@@ -1064,7 +1070,7 @@ pub trait ProxyAdapter: Send + Sync {
             mptcp: false,
             xudp: false,
             smux: self.support_smux(),
-            uot: false,
+            uot: self.support_uot(),
             alive: self.alive(),
             history: self.delay_history(),
             now: self.now(),

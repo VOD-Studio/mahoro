@@ -102,6 +102,7 @@ mod sing_mux;
 mod snell;
 mod sudoku;
 mod tlsmirror;
+mod trusttunnel;
 mod tuic;
 mod websocket;
 #[cfg(feature = "proto-wireguard")]
@@ -3982,14 +3983,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Parses a proxy whose relative file references use the configuration home.
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
-const UNPORTED_PROXY_TYPES: &[&str] = &[
-    "mieru",
-    "openvpn",
-    "ssh",
-    "tailscale",
-    "trusttunnel",
-    "zerotier",
-];
+const UNPORTED_PROXY_TYPES: &[&str] = &["mieru", "openvpn", "ssh", "tailscale", "zerotier"];
 
 /// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
 /// later, when the configuration home is known.
@@ -4001,6 +3995,11 @@ pub fn validate_easytier(name: &str, decoder: &StructureDecoder<'_>) -> Result<(
         let _ = (name, decoder);
         Ok(())
     }
+}
+
+/// Validates TrustTunnel's required ALPN for the selected HTTP version.
+pub fn validate_trusttunnel(decoder: &StructureDecoder<'_>) -> Result<(), String> {
+    trusttunnel::parse_alpn(decoder).map(drop)
 }
 
 pub fn parse_proxy_at(
@@ -4148,7 +4147,7 @@ fn parse_base_proxy(
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
     let port = if matches!(
         proxy_type.as_str(),
-        "http" | "socks5" | "anytls" | "ssr" | "hysteria" | "hysteria2"
+        "http" | "socks5" | "anytls" | "ssr" | "hysteria" | "hysteria2" | "trusttunnel"
     ) {
         decoder
             .get_i64_opt("port")
@@ -4174,6 +4173,9 @@ fn parse_base_proxy(
             name, server, port, &decoder, home,
         )?),
         "hysteria2" => Arc::new(hysteria2::Hysteria2::from_config(
+            name, server, port, &decoder, home,
+        )?),
+        "trusttunnel" => Arc::new(trusttunnel::TrustTunnel::from_config(
             name, server, port, &decoder, home,
         )?),
         #[cfg(feature = "proto-masque")]

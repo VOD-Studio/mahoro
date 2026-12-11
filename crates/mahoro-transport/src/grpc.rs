@@ -124,7 +124,7 @@ impl GrpcClient {
             lease,
             response,
             send,
-        } = transport.pool.open(request, dial).await?;
+        } = transport.pool.open(request, dial, true).await?;
         let peer = lease.peer();
         let lease = GrpcLease {
             _carrier: lease,

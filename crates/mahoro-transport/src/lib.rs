@@ -33,6 +33,7 @@ mod stream_limits;
 pub mod sudoku;
 pub mod tlsmirror;
 pub mod trojan;
+pub mod trusttunnel;
 pub mod tuic;
 pub mod uot;
 pub mod uuid;
