@@ -25,6 +25,8 @@ SOL_MPTCP = 284
 MPTCP_INFO = 1
 MPTCP_INFO_FLAG_FALLBACK = 1
 TCPI_OPT_SYN_DATA = 32
+CONTROLLER_MARK = 0x3A17
+NAMED_TUNNEL_MARK = 0x3A18
 
 
 def listener_options(pid, ports):
@@ -55,6 +57,7 @@ def listener_options(pid, ports):
                     states[port] = (
                         sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_FASTOPEN),
                         sock.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL),
+                        sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK),
                     )
     finally:
         os.close(pidfd)
@@ -107,6 +110,7 @@ socks-port: {socks}
 mixed-port: {mixed}
 external-controller: {LOOPBACK}:{controller}
 external-controller-tls: {LOOPBACK}:{secure}
+external-controller-routing-mark: 1
 inbound-tfo: {str(enabled and fast_open).lower()}
 inbound-mptcp: {str(enabled and multipath).lower()}
 log-level: warning
@@ -125,6 +129,7 @@ listeners:
     network: [tcp]
     target: {target}
     proxy: DIRECT
+    routing-mark: {NAMED_TUNNEL_MARK}
 """
 
     old_controller = (control, tls)
@@ -135,16 +140,22 @@ listeners:
         home = Path(directory)
         path = home / "config.yaml"
         path.write_text(config(False, old_controller, old_data))
-        with sighup["daemon"](binary, home, ["-f", str(path)]) as (process, _):
+        args = ["-f", str(path), "-ext-ctl-routing-mark", str(CONTROLLER_MARK)]
+        with sighup["daemon"](binary, home, args) as (process, _):
             def current(port):
                 status, _, body = ctl["request"](port, "GET", "/configs", auth=None)
                 assert status == 200, (status, body)
                 return body
 
             def wait_options(off, on=()):
+                def mark(port):
+                    if port in (*old_controller, *new_controller):
+                        return CONTROLLER_MARK
+                    return NAMED_TUNNEL_MARK if port in (named, fresh_named) else 0
+
                 expected = {
-                    **dict.fromkeys(off, (0, socket.IPPROTO_TCP)),
-                    **dict.fromkeys(on, (backlog if fast_open else 0, protocol)),
+                    **{port: (0, socket.IPPROTO_TCP, mark(port)) for port in off},
+                    **{port: (backlog if fast_open else 0, protocol, mark(port)) for port in on},
                 }
                 for _ in range(200):
                     actual = listener_options(process.pid, expected)
@@ -191,7 +202,7 @@ listeners:
         result = "MPTCP unavailable, verified plain TCP fallback"
     if syn_data:
         result += ", kernel acknowledged SYN data"
-    print(f"{binary}: TFO={fast_open}, MPTCP={multipath}, {result}, listener rebind passed")
+    print(f"{binary}: TFO={fast_open}, MPTCP={multipath}, {result}, socket marks and rebind passed")
 
 
 def main():
