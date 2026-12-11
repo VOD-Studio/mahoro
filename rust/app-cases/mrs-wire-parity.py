@@ -26,6 +26,7 @@ CASES = (
     ("domain", "yaml", "payload: []\n", "empty rule"),
     ("domain", "yaml", "unknown: one.test", "file must have a `payload` field"),
     ("domain", "yaml", "payload:\n  - invalid/domain\n", "empty rule"),
+    ("domain", "text", "İ.Example.test\n+.ΟΣ.Example.test\n测试.Example.test\n\U0001df40.test\n", True),
     ("ipcidr", "text", "10.0.0.0/25\n10.0.0.128/25\ninvalid\n2001:db8::/32\n", True),
     ("ipcidr", "yaml", "rules:\n - 192.0.2.0/24\n - 'bad\n - '2001:db8::/32'\n", True),
 )

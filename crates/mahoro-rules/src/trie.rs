@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 
+mod lowercase;
+
 const WILDCARD: &str = "*";
 const DOT_WILDCARD: &str = "";
 const COMPLEX_WILDCARD: &str = "+";
@@ -73,13 +75,12 @@ fn invalid_domain(domain: &str, reason: impl Into<String>) -> DomainError {
     }
 }
 
-/// Lowercases each Unicode scalar value individually (matching Go's `strings.ToLower`,
-/// avoiding context-sensitive final-sigma rules).
+/// Applies the pinned reference's simple lowercase mapping.
 fn go_to_lower(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
-    s.chars().flat_map(char::to_lowercase).collect()
+    s.chars().map(lowercase::to_lowercase).collect()
 }
 
 /// Reverses a string by Unicode scalar values (`[]rune`), matching `common/utils.Reverse`.
@@ -770,6 +771,23 @@ mod tests {
             valid_and_split_domain(".example.com").unwrap(),
             vec!["", "example", "com"]
         );
+    }
+
+    #[test]
+    fn domain_matching_uses_pinned_simple_lowercase() {
+        let mut trie = DomainTrie::new();
+        trie.insert("+.İ.example", ()).unwrap();
+        trie.insert("\u{1DF40}.example", ()).unwrap();
+        let set = trie.to_domain_set().unwrap();
+
+        for matching in ["i.example", "sub.İ.example", "\u{1DF40}.example"] {
+            assert_eq!(trie.search(matching), Some(&()), "{matching}");
+            assert!(set.has(matching), "{matching}");
+        }
+        for unmatched in ["i\u{0307}.example", "\u{1DF41}.example"] {
+            assert_eq!(trie.search(unmatched), None, "{unmatched}");
+            assert!(!set.has(unmatched), "{unmatched}");
+        }
     }
 
     #[test]

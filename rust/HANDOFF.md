@@ -534,6 +534,7 @@ python3 rust/app-cases/dialer-proxy-parity.py
 
 ## 规则 provider
 
+- 域名 trie 使用固定版 Go 的 Unicode 17.0 逐码位小写映射。对照覆盖 1,112,064 个 Unicode 标量值，其中 1,488 个发生变化。MRS 编译和导出逐字节匹配，DNS 策略验证了含 `İ` 的配置匹配对应 ASCII 域名及其子域。[MRS 线格式对照](app-cases/mrs-wire-parity.py) · [DNS 策略对照](app-cases/dns-policy-parity.py)
 - `rule-providers` 支持 Domain、IPCIDR 和 Classical 规则，文件及 HTTP 源可读取 YAML、文本和 MRS。转发路径支持 `RULE-SET`、`src` 和 `no-resolve`，控制面支持 `GET /providers/rules` 和 `PUT /providers/rules/{name}`。
 - 文件保存或原子替换后自动刷新。HTTP 源支持自定义请求头、命名代理、ETag、本地缓存、大小限制和周期刷新。失败时继续使用最后一次成功加载的规则。Front Door 的 `-t` 校验 provider 配置，既有 Go 回退保留错误文案与标准输入。
 - [规则 provider 实机用例](app-cases/rule-provider-parity.py) 共 **33/33**，包括 inline 12/12、文件 10/10、HTTP 11/11。独立二进制和 Front Door 均通过，Front Door 实机回退日志为空。另实测了 HTTPS 自定义 CA 与三个 `-t` provider 用例。

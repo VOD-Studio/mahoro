@@ -77,6 +77,7 @@ dns:
     'alpha.test,beta.test': [rcode://format_error]
     '+.group.test': rcode://format_error
     'exact.group.test': rcode://not_implemented
+    '+.İ.lowercase.test': rcode://server_failure
     'GeoSite:cn@policy,other': rcode://server_failure
     'Rule-Set:Dynamic,Classic': rcode://refused
     'after.group.test,overlap.test,rule-first.test': rcode://name_error
@@ -91,6 +92,8 @@ dns:
             "beta.test": 1,
             "nested.group.test": 1,
             "exact.group.test": 4,
+            "i.lowercase.test": 2,
+            "child.i.lowercase.test": 2,
             "after.group.test": 1,
             "overlap.test": 2,
             "other.test": 2,
