@@ -29,7 +29,15 @@ class RedirectRelay(proxy["RelayHandler"]):
         self.server.events.append((method, path, fields))
         if self.server.role == "target":
             assert fields[b"host"] == self.server.authority.encode(), fields
-            assert fields[b"referer"].startswith(f"http://{self.server.cover}/".encode()), fields
+            if path == "/":
+                assert fields[b"referer"].startswith(f"http://{self.server.cover}/".encode())
+                assert query == "u=雪" or query.endswith("&u=雪"), query
+                self.redirect("302 Found", ROOT + "/session?" + query, stream)
+                return
+            if path == ROOT + "/session":
+                assert fields[b"referer"] == f"http://{self.server.authority}?{query}".encode()
+            else:
+                assert fields[b"referer"].startswith(f"http://{self.server.cover}/".encode())
             lines = [b" ".join((method, target, version))]
             lines.extend(name + b": " + value for name, value in headers)
             self.forward(stream, b"\r\n".join(lines) + b"\r\n\r\n" + remainder)
@@ -42,7 +50,8 @@ class RedirectRelay(proxy["RelayHandler"]):
         elif path == ROOT + "/%2e/bootstrap":
             status = "302 Found"
             assert fields[b"referer"].startswith(f"http://{self.server.cover}{ROOT}/session".encode())
-            next_path = f"http://{authority}{ROOT}/session"
+            next_path = f"http://{authority}"
+            query = f"{query}&u=雪" if query else "u=雪"
         elif path == ROOT + "/api/v1/upload":
             status = "307 Temporary Redirect"
             next_path = f"http://{authority}{path}"
@@ -52,6 +61,10 @@ class RedirectRelay(proxy["RelayHandler"]):
             next_path = f"http://{authority}{path}"
         if query:
             next_path += "?" + query
+        self.redirect(status, next_path, stream)
+
+    @staticmethod
+    def redirect(status, next_path, stream):
         stream.sendall((
             f"HTTP/1.1 {status}\r\nLocation: {next_path}\r\n"
             "Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -110,6 +123,7 @@ def check(binary, backend, tcp_port, udp_ports, mode):
             assert forward_proxy.events, "expected the original requests to use the proxy"
         assert not fallback.exists() or not fallback.read_bytes()
         visited = {(method, path) for method, path, _ in target.events}
+        assert (b"GET", "/") in visited, visited
         assert (b"GET", ROOT + "/session") in visited, visited
         assert (b"GET", ROOT + "/stream") in visited, visited
         assert (b"POST", ROOT + "/api/v1/upload") in visited, visited
