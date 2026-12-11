@@ -396,7 +396,7 @@ def run(binary, kind):
 
 
 def check_unsupported(binary, kind, config, tools, env, fallback):
-    config["tun"] = {"enable": True, "device": TUN, "loopback-address": ["192.0.2.77"]}
+    config["tun"] = {"enable": True, "device": TUN, "auto-redirect": True, "dns-mode": "disabled"}
     config["ipv6"] = False
     body = json.dumps(config)
     path = tools / "unsupported.json"
@@ -417,16 +417,16 @@ def check_unsupported(binary, kind, config, tools, env, fallback):
                 return False
 
         try:
-            tun["wait_for"](controller_ready, "loopback-address fallback controller")
+            tun["wait_for"](controller_ready, "auto-redirect fallback controller")
             assert fallback.read_bytes(), fallback
             response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
             assert response[0] == 204, response
-            tun["wait_for"](lambda: device() is None, "loopback-address fallback cleanup")
+            tun["wait_for"](lambda: device() is None, "auto-redirect fallback cleanup")
         finally:
             tun["stop"](process)
     else:
         result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=5)
-        assert result.returncode and "TUN loopback-address is unavailable" in result.stdout + result.stderr, result
+        assert result.returncode and "TUN auto-redirect is unavailable" in result.stdout + result.stderr, result
         assert device() is None
 
 

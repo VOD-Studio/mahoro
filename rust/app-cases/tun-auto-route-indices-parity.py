@@ -101,7 +101,7 @@ def assert_bad_indices(binary, ctl, mixed, folder, env, fallback):
 
         # Even when an otherwise unsupported selector is present, a dangerous index
         # is rejected before the Front Door can run Mihomo with it.
-        config["tun"]["loopback-address"] = ["02:00:00:00:00:01"]
+        config["tun"]["auto-redirect"] = True
         config["mixed-port"] = 0
         path.write_text(json.dumps(config))
         assert_runtime_error(binary, folder, path, env, key)
@@ -126,11 +126,11 @@ def assert_runtime_error(binary, folder, path, env, diagnostic):
 
 
 def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline):
-    config = configuration(0, table=1201, priority=3000, **{"loopback-address": ["192.0.2.77"]})
+    config = configuration(0, table=1201, priority=3000, **{"auto-redirect": True})
     path = folder / "unsupported-selector.json"
     path.write_text(json.dumps(config))
     if kind == "native":
-        assert_runtime_error(binary, folder, path, env, "TUN loopback-address is unavailable")
+        assert_runtime_error(binary, folder, path, env, "TUN auto-redirect is unavailable")
     else:
         ctl, = controller["free_ports"](1)
         command = [binary, "-d", str(folder), "-f", str(path),
@@ -140,18 +140,18 @@ def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline
 
         def controller_ready():
             try:
-                return controller["request"](ctl, "GET", "/configs")[0] == 200
+                status, _, current = controller["request"](ctl, "GET", "/configs")
+                return status == 200 and current["tun"]["enable"] and device() is not None
             except OSError:
                 return False
 
         try:
-            tun["wait_for"](device, "fallback for unsupported loopback-address")
+            tun["wait_for"](controller_ready, "auto-redirect fallback controller")
             assert fallback.read_bytes(), fallback
-            tun["wait_for"](controller_ready, "loopback-address fallback controller")
             # The reference registers its shutdown signal handler after bringing up the TUN.
             response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
             assert response[0] == 204, response
-            tun["wait_for"](lambda: device() is None, "loopback-address fallback cleanup")
+            tun["wait_for"](lambda: device() is None, "auto-redirect fallback cleanup")
             state = kernel_state()
             assert state == baseline, (baseline, state)
         finally:

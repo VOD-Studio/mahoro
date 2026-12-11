@@ -4,6 +4,7 @@
 mod resolved_dns;
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::ops::RangeInclusive;
 #[cfg(target_os = "linux")]
@@ -455,20 +456,21 @@ impl TunRouting {
     }
 }
 
-/// The pinned reload comparison omits the four port exclusions. The running listener keeps
-/// its installed policy until a compared setting changes.
+/// The pinned reload comparison omits loopback addresses and port exclusions. The running
+/// listener keeps those settings until a compared setting changes.
 fn same_listener(last: &RawTun, requested: &RawTun) -> bool {
     if last == requested {
         return true;
     }
-    let without_ports = |tun: &RawTun| RawTun {
+    let compared = |tun: &RawTun| RawTun {
+        loopback_address: Vec::new(),
         exclude_src_port: Vec::new(),
         exclude_src_port_range: Vec::new(),
         exclude_dst_port: Vec::new(),
         exclude_dst_port_range: Vec::new(),
         ..tun.clone()
     };
-    without_ports(last) == without_ports(requested)
+    compared(last) == compared(requested)
 }
 
 #[cfg(target_os = "linux")]
@@ -578,12 +580,32 @@ fn listener_options(
         .ok()
         .filter(|seconds| *seconds != 0)
         .map_or(ICMP_TIMEOUT, Duration::from_secs);
+    let mut loopback_addresses = Vec::with_capacity(tun.loopback_address.len());
+    for address in tun
+        .loopback_address
+        .iter()
+        .filter(|address| !address.is_empty())
+    {
+        if let Some((ip, zone)) = address.split_once('%')
+            && !zone.is_empty()
+            && ip.parse::<Ipv6Addr>().is_ok()
+        {
+            // Packets carry address bytes and no zone, so zoned selectors cannot match them.
+            continue;
+        }
+        loopback_addresses.push(
+            address
+                .parse::<IpAddr>()
+                .map_err(|_| format!("netip.ParseAddr({address:?}): invalid loopback address"))?,
+        );
+    }
     Ok(TunOptions {
         device,
         mtu,
         gso: tun.gso,
         inet4_address: parse_addresses(inet4)?,
         inet6_address: parse_addresses(&tun.inet6_address)?,
+        loopback_addresses,
         dns_hijack,
         disable_icmp_forwarding: tun.disable_icmp_forwarding,
         icmp_timeout,
@@ -651,11 +673,7 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     if tun.auto_redirect {
         return Err("TUN auto-redirect is unavailable".to_owned());
     }
-    // Provider address sets are consumed by auto-redirect, which was checked above.
-    #[cfg(target_os = "linux")]
-    if tun.auto_route && !tun.loopback_address.is_empty() {
-        return Err("TUN loopback-address is unavailable".to_owned());
-    }
+    // Provider address sets are consumed by auto-redirect.
     Ok(())
 }
 

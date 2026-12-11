@@ -5,9 +5,10 @@
 //! to, its datagrams with their original destination, and its echo requests as pings to answer.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use tcpip::{Clock, Interface, ListenOptions, Local, Prefix, Route, TcpOptions, UdpOptions};
@@ -15,6 +16,8 @@ use tokio::task::JoinSet;
 
 pub use bytes::Bytes;
 pub use tcpip::{Datagram, Ping, Pings, TcpListener, TcpStream, UdpSocket};
+
+mod loopback;
 
 /// How a TUN interface is created.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub struct DeviceConfig {
     pub addresses: Vec<IpNet>,
     /// Whether the interface hands over TCP and UDP segments larger than the MTU whole.
     pub offload: bool,
+    /// Destinations whose TCP traffic is returned to the host with the IP addresses swapped.
+    pub loopback_addresses: Vec<IpAddr>,
 }
 
 /// The congestion controller of the connections the stack accepts.
@@ -58,17 +63,22 @@ impl TunDevice {
             builder = builder.address(*address);
         }
         let (device, queues) = builder.build()?;
-        Self::start_stack(device, queues, config.mtu)
+        Self::start_stack(device, queues, config.mtu, &config.loopback_addresses)
     }
 
     /// Starts the stack on a queue whose interface was configured by its owner.
     #[cfg(target_os = "linux")]
-    pub fn from_fd(fd: OwnedFd, mtu: u32) -> io::Result<Self> {
+    pub fn from_fd(fd: OwnedFd, mtu: u32, loopback_addresses: &[IpAddr]) -> io::Result<Self> {
         let (device, queue) = xtun::Device::from_fd(fd)?;
-        Self::start_stack(device, vec![queue], mtu)
+        Self::start_stack(device, vec![queue], mtu, loopback_addresses)
     }
 
-    fn start_stack(device: xtun::Device, queues: Vec<xtun::Queue>, mtu: u32) -> io::Result<Self> {
+    fn start_stack(
+        device: xtun::Device,
+        queues: Vec<xtun::Queue>,
+        mtu: u32,
+        loopback_addresses: &[IpAddr],
+    ) -> io::Result<Self> {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|error| io::Error::other(error.to_string()))?;
         let clock = Clock::real();
@@ -88,9 +98,16 @@ impl TunDevice {
             stack.add_route(prefix, Route::through(&interface))?;
         }
         let mut drivers = JoinSet::new();
+        let loopback =
+            (!loopback_addresses.is_empty()).then(|| Arc::<[IpAddr]>::from(loopback_addresses));
         for (index, queue) in queues.into_iter().enumerate() {
             let (reader, writer) = queue.split()?;
-            drivers.spawn(tcpip::drive(interface.port(index), reader, writer));
+            let port = interface.port(index);
+            if let Some(addresses) = &loopback {
+                drivers.spawn(loopback::drive(port, reader, writer, addresses.clone()));
+            } else {
+                drivers.spawn(tcpip::drive(port, reader, writer));
+            }
         }
         Ok(Self {
             device,

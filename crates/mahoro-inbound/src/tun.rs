@@ -49,6 +49,7 @@ pub struct TunOptions {
     pub gso: bool,
     pub inet4_address: Vec<IpNet>,
     pub inet6_address: Vec<IpNet>,
+    pub loopback_addresses: Vec<IpAddr>,
     /// The parsed `dns-hijack` entries. The address after each interface address is added.
     pub dns_hijack: Vec<SocketAddr>,
     pub disable_icmp_forwarding: bool,
@@ -78,6 +79,7 @@ impl TunListener {
                 .copied()
                 .collect(),
             offload: options.gso,
+            loopback_addresses: options.loopback_addresses.clone(),
         });
         Self::serve(options, tunnel, device)
     }
@@ -89,7 +91,11 @@ impl TunListener {
         tunnel: CurrentTunnel,
         fd: OwnedFd,
     ) -> Result<Self, String> {
-        Self::serve(options, tunnel, TunDevice::from_fd(fd, options.mtu))
+        Self::serve(
+            options,
+            tunnel,
+            TunDevice::from_fd(fd, options.mtu, &options.loopback_addresses),
+        )
     }
 
     fn serve(

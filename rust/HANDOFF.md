@@ -974,7 +974,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 关闭 `auto-redirect` 时，`route-address-set` 和 `route-exclude-address-set` 保留在配置中，静态路由照常生效。三套实现通过 27 项静态路由和排除项对照，新增用例同时覆盖已定义和未定义的规则 Provider，并验证双栈 TCP/UDP。[路由集合实机对照](app-cases/tun-route-prefixes-parity.py)
 - Linux TUN 支持接管调用方预先配置的 `file-descriptor`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过三组双栈 TCP/UDP，覆盖启动、相同配置重载、PATCH 启停、接口名和路由状态。Rust 仅持有描述符的副本，原描述符继续由调用方管理，因此关闭后可以用同一描述符再次启动。无效描述符会让监听保持关闭。[继承 TUN 描述符实机对照](app-cases/tun-inherited-fd-parity.py)
 - 关闭 `auto-redirect` 时，Linux TUN 校验 `include-mac-address` 和 `exclude-mac-address` 并按常规策略选路。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 27 项 PATCH 对照，包括多种合法地址格式、非法值的诊断与恢复。[MAC 字段与控制面对照](app-cases/tun-controller-patch-parity.py)
-- TUN 的 `auto-redirect` 及其动态 Provider 地址集合和 MAC 过滤、回环地址选路，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
+- Linux TUN 对 `loopback-address` 中的目的地址交换 TCP 包源和目的地址后交回内核。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过十组对照，覆盖四种栈、GSO 开关、双栈大块 TCP 数据、普通 UDP，以及只更新回环地址时复用接口、修改 MTU 后应用新设置。[TUN 回环地址实机对照](app-cases/tun-loopback-parity.py)
+- TUN 的 `auto-redirect` 及其动态 Provider 地址集合和 MAC 过滤，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)

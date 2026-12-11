@@ -356,17 +356,17 @@ def unavailable(binary, front_door):
     hand the configuration to mihomo."""
     with tempfile.TemporaryDirectory(prefix="mahoro-tun-unavailable-") as home:
         config_path = Path(home, "config.yaml")
-        config_path.write_text(config(**{"congestion-controller": "cubic"}))
+        config_path.write_text(config(**{"auto-redirect": True, "auto-route": True, "dns-mode": "disabled"}))
         result = subprocess.run([binary, "-d", home, "-f", str(config_path)], capture_output=True,
                                 text=True, timeout=30)
-        assert result.returncode != 0 and "TUN congestion-controller is unavailable" in result.stdout + result.stderr, result
+        assert result.returncode != 0 and "TUN auto-redirect is unavailable" in result.stdout + result.stderr, result
         if front_door:
             fallback = Path(home, "fallback.log")
             env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
             daemon = subprocess.Popen([front_door, "-d", home, "-f", str(config_path)], stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, env=env, start_new_session=True)
             try:
-                wait_for(link, "TUN interface from mihomo")
+                wait_for(link, "Mihomo TUN interface after automatic redirect fallback")
                 assert fallback.exists() and fallback.read_text(), "Front Door did not fall back"
             finally:
                 stop(daemon)
