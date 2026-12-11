@@ -2267,6 +2267,20 @@ impl VlessAdapter {
             }
             None => None,
         };
+        let network = if tls_options.is_none()
+            && let StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) = &self.network
+            && ws.host.is_empty()
+        {
+            let mut ws = ws.clone();
+            ws.set_random_host();
+            Cow::Owned(if matches!(self.network, StreamNetwork::HttpUpgrade(_)) {
+                StreamNetwork::HttpUpgrade(ws)
+            } else {
+                StreamNetwork::Ws(ws)
+            })
+        } else {
+            Cow::Borrowed(&self.network)
+        };
         dial_server_stream(
             &self.server,
             self.port,
@@ -2274,7 +2288,7 @@ impl VlessAdapter {
                 options,
                 layer: &self.tls_layer,
             }),
-            &self.network,
+            &network,
             ctx,
         )
         .await
@@ -3489,7 +3503,9 @@ fn parse_stream_network(
                 for (k, v) in hdrs {
                     if let DynValue::String(val) = v {
                         if k.eq_ignore_ascii_case("host") {
-                            opts.host = val.clone();
+                            if !val.is_empty() {
+                                opts.host.clone_from(val);
+                            }
                         } else {
                             opts.headers.push((k.clone(), val.clone()));
                         }
@@ -3528,6 +3544,7 @@ fn parse_v2ray_stream_network(
     map: &IndexMap<String, DynValue>,
     server: &str,
     port: u16,
+    default_ws_host: &str,
 ) -> Result<StreamNetwork, String> {
     match get_str(map, "network")
         .unwrap_or_default()
@@ -3549,7 +3566,7 @@ fn parse_v2ray_stream_network(
                 });
             return parse_grpc_network(map, authority);
         }
-        _ => return parse_stream_network(map, server),
+        _ => return parse_stream_network(map, default_ws_host),
     }
     let options = match map.get("h2-opts") {
         Some(DynValue::Map(fields)) => {
@@ -4076,7 +4093,10 @@ fn parse_base_proxy(
                 };
                 parse_grpc_network(map, authority)?
             } else {
-                parse_stream_network(map, &server)?
+                let host = get_str(map, "sni")
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| server.clone());
+                parse_stream_network(map, &host)?
             };
             if !map.contains_key("alpn") {
                 let alpn = match network {
@@ -4143,7 +4163,13 @@ fn parse_base_proxy(
         "vless" => {
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vless proxy `{name}` missing `uuid`"))?;
-            let network = parse_v2ray_stream_network(map, &server, port)?;
+            // An unspecified plaintext VLESS WebSocket Host is generated for each dial.
+            let ws_host = if get_bool(map, "tls", false) {
+                &server
+            } else {
+                ""
+            };
+            let network = parse_v2ray_stream_network(map, &server, port, ws_host)?;
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
@@ -4241,7 +4267,7 @@ fn parse_base_proxy(
             let uuid = get_str(map, "uuid")
                 .ok_or_else(|| format!("vmess proxy `{name}` missing `uuid`"))?;
             let cipher = get_str(map, "cipher").unwrap_or_else(|| "auto".to_string());
-            let network = parse_v2ray_stream_network(map, &server, port)?;
+            let network = parse_v2ray_stream_network(map, &server, port, &server)?;
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let mut adapter =
                 VmessAdapter::new(name, server, port, &uuid, &cipher, tls, network, udp)?;

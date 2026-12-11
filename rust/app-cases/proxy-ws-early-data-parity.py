@@ -9,6 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 from queue import Queue
+import re
 import runpy
 import socketserver
 import ssl
@@ -299,11 +300,103 @@ rules: ["MATCH,Choose"]
     print(f"{binary}: {checks} WebSocket early data and HTTPUpgrade checks passed{diagnostic}", flush=True)
 
 
+def verify_cover_headers(binary, relays, ports, tcp_port):
+    reference = CASES.parents[1] / "reference/mihomo/common/convert/util.go"
+    source = reference.read_text()
+
+    def go_list(name):
+        block = re.search(rf"var {name} = \[\]string\{{(.*?)\n\}}", source, re.S)[1]
+        return re.findall(r'"([^"]*)"', block)
+
+    user_agents = set(go_list("userAgents"))
+    suffixes = "|".join(map(re.escape, go_list("hostsSuffix")))
+    random_host = re.compile(rf"[a-z0-9]{{3}}---[a-z0-9]{{2}}-[a-z0-9]{{8}}(?:{suffixes})$")
+    ctl, mixed = vmess["free_ports"](2)
+    client = f"mixed-port: {mixed}\nmode: rule\nlog-level: warning\nproxies:"
+    configured = [
+        ("plain", False, "", None, None),
+        ("plain-custom-ua", False, "headers: {uSeR-aGeNt: fixture-agent}, ", None, "fixture-agent"),
+        ("explicit-host", False, "headers: {Host: explicit.test, User-Agent: fixture-agent}, ",
+         "explicit.test", "fixture-agent"),
+        ("tls", True, "", LOOPBACK, None),
+    ]
+    for name, secure, headers, _, _ in configured:
+        transport = "    network: ws\n"
+        if secure:
+            transport += "    tls: true\n    skip-cert-verify: true\n    servername: tunnel-sni.test\n"
+        transport += f"    ws-opts: {{{headers}path: /headers}}\n"
+        client += vless["node"](name, ports["vless", secure], transport)
+    subscriptions_cases = [
+        ("vless-ws", "vless", False, True, None),
+        ("vless-upgrade", "vless", False, False, None),
+        ("vmess-ws", "vmess", False, True, "explicit.test"),
+        ("trojan-ws", "trojan", True, True, "tunnel-sni.test"),
+    ]
+    feed = []
+    for name, proto, secure, framed, host in subscriptions_cases:
+        auth = vless["UUID"] if proto == "vless" else vmess["UUID"] if proto == "vmess" else "loopback-udp"
+        address = f"{LOOPBACK}:{ports[proto, secure]}"
+        carrier = "ws" if framed else "httpupgrade"
+        query = f"type={carrier}&path=%2Fheaders"
+        if proto == "vmess":
+            query += "&host=explicit.test&encryption=aes-128-gcm"
+        if proto == "trojan":
+            query += "&allowInsecure=true&sni=tunnel-sni.test&alpn=http%2F1.1"
+        feed.append(f"{proto}://{auth}@{address}?{query}#{name}")
+    client += f"""
+proxy-providers:
+  headers: {{type: file, path: headers.txt}}
+proxy-groups:
+  - {{name: Choose, type: select, proxies: [{", ".join(name for name, *_ in configured)}], use: [headers]}}
+rules: ["MATCH,Choose"]
+"""
+
+    def expect_requests(name, proto, secure, framed, host, agent, uri):
+        assert vmess["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+        observations = []
+        for _ in range(2):
+            framing["tcp_roundtrip"](mixed, tcp_port)
+            method, path, version, headers, actual_framed, *_ = relays[proto, secure].requests.get(timeout=5)
+            assert (method, path.path, version, actual_framed) == ("GET", "/headers", "HTTP/1.1", framed)
+            actual_host = headers["host"]
+            actual_agent = headers.get("user-agent", "")
+            if host is None:
+                assert random_host.fullmatch(actual_host), (name, headers)
+            elif host == LOOPBACK:
+                assert actual_host in (LOOPBACK, f"{LOOPBACK}:{ports[proto, secure]}"), (name, headers)
+            else:
+                assert actual_host == host, (name, headers)
+            if agent is not None:
+                assert actual_agent == agent, (name, headers)
+            elif uri or host is None:
+                assert actual_agent in user_agents, (name, headers)
+            else:
+                assert actual_agent not in user_agents, (name, headers)
+            observations.append((actual_host, actual_agent))
+        if host is None:
+            assert observations[0][0] != observations[1][0], (name, observations)
+        if uri:
+            assert observations[0][1] == observations[1][1], (name, observations)
+
+    with tempfile.TemporaryDirectory(prefix="mahoro-ws-cover-") as directory:
+        fallback = Path(directory, "fallback.log")
+        with daemon(binary, client, ctl, mixed, {"headers.txt": ("\n".join(feed) + "\n").encode()},
+                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            subscriptions["provider_state"](ctl, "headers", [name for name, *_ in subscriptions_cases])
+            for name, secure, _, host, agent in configured:
+                expect_requests(name, "vless", secure, True, host, agent, False)
+            for name, proto, secure, framed, host in subscriptions_cases:
+                expect_requests(name, proto, secure, framed, host, None, True)
+        assert not fallback.exists() or not fallback.read_bytes(), binary
+    print(f"{binary}: 16 WebSocket cover header checks passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
+    parser.add_argument("--cover-headers", action="store_true", help="verify V2Ray and Trojan WebSocket cover headers")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -331,7 +424,10 @@ def main():
                         ("trojan", True): Relay(tr_port, tls, backend_tls),
                     }
                     ports = {key: probes.enter_context(serving(relay)) for key, relay in relays.items()}
-                    verify(str(Path(binary).resolve()), relays, ports, tcp_port, udp_port)
+                    if args.cover_headers:
+                        verify_cover_headers(str(Path(binary).resolve()), relays, ports, tcp_port)
+                    else:
+                        verify(str(Path(binary).resolve()), relays, ports, tcp_port, udp_port)
 
 
 if __name__ == "__main__":

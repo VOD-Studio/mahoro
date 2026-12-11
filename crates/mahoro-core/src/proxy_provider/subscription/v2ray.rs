@@ -9,6 +9,7 @@ use super::{
 };
 use base64::Engine;
 use mahoro_common::structure::DynValue;
+use mahoro_transport::ws::random_user_agent;
 use serde::Deserialize;
 use url::form_urlencoded;
 
@@ -83,7 +84,7 @@ fn v2rayn(data: &[u8], names: &mut HashMap<String, usize>) -> Option<Definition>
         }
         "ws" | "httpupgrade" => {
             let path = nonempty(path, "/");
-            let mut options = websocket_options(&mut definition, network, path, host);
+            let mut options = websocket_options(&mut definition, network, path, host, "");
             apply_vmess_early_data(&mut options, network, path);
             definition.insert("ws-opts".to_owned(), DynValue::Map(options));
         }
@@ -221,7 +222,13 @@ fn apply_network(query: &QueryValues<'_>, definition: &mut Definition) -> Option
             definition.insert("h2-opts".to_owned(), h2_options(get("path"), get("host")));
         }
         "ws" | "httpupgrade" => {
-            let mut options = websocket_options(definition, network, get("path"), get("host"));
+            let mut options = websocket_options(
+                definition,
+                network,
+                get("path"),
+                get("host"),
+                random_user_agent(),
+            );
             if !get("ed").is_empty() {
                 set_early_data(&mut options, network, get("ed").parse().ok()?);
             }

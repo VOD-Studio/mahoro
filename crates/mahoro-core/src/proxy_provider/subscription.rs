@@ -11,6 +11,7 @@ use base64::alphabet;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use mahoro_common::structure::DynValue;
+use mahoro_transport::ws::random_user_agent;
 use percent_encoding::{
     AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode, utf8_percent_encode,
 };
@@ -365,7 +366,13 @@ fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> 
     insert_text(&mut definition, "network", &network);
     match network.as_str() {
         "ws" | "httpupgrade" => {
-            let options = websocket_options(&mut definition, &network, get("path"), "");
+            let options = websocket_options(
+                &mut definition,
+                &network,
+                get("path"),
+                "",
+                random_user_agent(),
+            );
             definition.insert("ws-opts".to_owned(), DynValue::Map(options));
         }
         "grpc" => {
@@ -693,9 +700,11 @@ fn websocket_options(
     network: &str,
     path: &str,
     host: &str,
+    user_agent: &str,
 ) -> Definition {
     let mut headers = Definition::new();
     insert_text(&mut headers, "Host", host);
+    insert_text(&mut headers, "User-Agent", user_agent);
     let mut options = Definition::from([
         ("path".to_owned(), text(path)),
         ("headers".to_owned(), DynValue::Map(headers)),

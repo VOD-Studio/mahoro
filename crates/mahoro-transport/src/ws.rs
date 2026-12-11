@@ -16,8 +16,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::http_path::escape_path;
 
+mod cover_headers;
 mod httpupgrade;
 
+pub use cover_headers::random_user_agent;
 pub use httpupgrade::{HttpUpgradeStream, connect_httpupgrade, connect_httpupgrade_fast};
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -60,6 +62,22 @@ impl Default for WsOptions {
 }
 
 impl WsOptions {
+    /// Applies the default plaintext VLESS cover headers while preserving an explicit user agent.
+    pub fn set_random_host(&mut self) {
+        self.host = cover_headers::random_host();
+        let user_agent = |name: &str| name.eq_ignore_ascii_case("User-Agent");
+        if self
+            .headers
+            .iter()
+            .find(|(name, _)| user_agent(name))
+            .is_none_or(|(_, value)| value.is_empty())
+        {
+            self.headers.retain(|(name, _)| !user_agent(name));
+            self.headers
+                .push(("User-Agent".to_owned(), random_user_agent().to_owned()));
+        }
+    }
+
     /// The legacy `ed` query parameter takes precedence over explicit early-data options.
     pub fn apply_early_data_query(&mut self) {
         let (path, query) = split_request_target(&self.path);
