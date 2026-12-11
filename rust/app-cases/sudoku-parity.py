@@ -605,6 +605,8 @@ def check_websocket_tls(binary, listener_binary, tcp_port):
             }}],
         }
         stack.enter_context(daemon(binary, json.dumps(client), ctl, mixed, env=env))
+        response = request(ctl, "PUT", "/configs", {"payload": json.dumps(client)})
+        assert response[0] == 204, (binary, response)
         connect_tcp(mixed, tcp_port, half_close=False)
         sni, wire = relay.requests.get(timeout=3)
         line, *headers = wire.decode().split("\r\n")

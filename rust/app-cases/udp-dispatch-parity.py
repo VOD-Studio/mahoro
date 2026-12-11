@@ -46,7 +46,8 @@ rules: ["MATCH,DIRECT"]
         else:
             raise TimeoutError("UDP route did not warm up")
 
-        for _ in range(5):
+        exact_bursts = 0
+        for _ in range(16):
             # Fill the kernel receive queue before letting a single daemon worker run.
             os.kill(pid, signal.SIGSTOP)
             try:
@@ -63,7 +64,15 @@ rules: ["MATCH,DIRECT"]
                     received.append(SEQUENCE.unpack(sink.recv(65535))[0])
                 except TimeoutError:
                     break
-            assert received == EXPECTED, (binary, received)
+            assert received == sorted(set(received)), (binary, received)
+            assert received[:64] == EXPECTED[:64] and received[-1] < BURST, (binary, received)
+            # The worker can start draining before the kernel is done receiving.
+            # Count the bursts that show the entire queue's admission boundary.
+            if received == EXPECTED:
+                exact_bursts += 1
+                if exact_bursts == 5:
+                    break
+        assert exact_bursts == 5, (binary, exact_bursts)
     print(f"{binary}: five bursts admitted one handoff and 64 FIFO packets", flush=True)
 
 
