@@ -413,8 +413,9 @@ async fn wrap_server_tls(
             });
         }
         if let TlsLayer::ShadowTls(shadow_tls) = tls.layer {
+            // Mihomo's ShadowTLS cover handshakes use the global pool on every carrier.
             let roots = ctx.custom_trust_certificates();
-            let options = if require_h2_alpn && !roots.is_empty() {
+            let options = if !roots.is_empty() {
                 let mut options = tls.options.clone();
                 options.custom_ca_pems.extend_from_slice(roots);
                 Cow::Owned(options)
@@ -2688,7 +2689,7 @@ impl VmessAdapter {
         let mirror = tlsmirror::Client::decode(fields)?;
         let host = v2ray_tls_host(&self.network, &self.server);
         let gun = matches!(self.network, StreamNetwork::Grpc { .. });
-        let (mut layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields, gun)? {
+        let (mut layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields)? {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
         } else if let Some(restls) = parse_restls(fields, gun)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
@@ -3018,10 +3019,7 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
     }
 }
 
-fn parse_shadow_tls(
-    fields: &StructureDecoder<'_>,
-    allow_client_fingerprint: bool,
-) -> Result<Option<ShadowTlsClient>, String> {
+fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsClient>, String> {
     let options = match fields.get("shadow-tls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
@@ -3039,9 +3037,6 @@ fn parse_shadow_tls(
         return Ok(None);
     }
     let client = ShadowTlsClient::new(if version == 0 { 2 } else { version }, password)?;
-    if !allow_client_fingerprint {
-        validate_shadow_tls_fingerprint(&client, fields)?;
-    }
     reject_conflicting_tls_options(
         fields,
         "shadow-tls-opts",
@@ -3232,7 +3227,6 @@ fn parse_shadow_tls_plugin(
         .map_err(|error| error.to_string())?
         .unwrap_or(2);
     let client = ShadowTlsClient::new(version, text("password")?.unwrap_or_default())?;
-    validate_shadow_tls_fingerprint(&client, fields)?;
     let alpn = parse_alpn(options)?.unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
     let mut tls = TlsClientOptions {
         server_name: text("host")?,
@@ -3243,6 +3237,9 @@ fn parse_shadow_tls_plugin(
             .map_err(|error| error.to_string())?
             .unwrap_or_default(),
         fingerprint: text("fingerprint")?,
+        client_fingerprint: fields
+            .get_string_opt("client-fingerprint")
+            .map_err(|error| error.to_string())?,
         ..TlsClientOptions::default()
     };
     let key_files = ClientKeyFiles::configure(
@@ -3400,18 +3397,6 @@ fn validate_restls_fingerprint(fields: &StructureDecoder<'_>) -> Result<(), Stri
     Ok(())
 }
 
-fn validate_shadow_tls_fingerprint(
-    client: &ShadowTlsClient,
-    fields: &StructureDecoder<'_>,
-) -> Result<(), String> {
-    if matches!(client, ShadowTlsClient::V2(_) | ShadowTlsClient::V3(_))
-        && configured_browser_fingerprint(fields)?
-    {
-        return Err("requested ShadowTLS client fingerprint is unavailable".to_owned());
-    }
-    Ok(())
-}
-
 fn configured_browser_fingerprint(fields: &StructureDecoder<'_>) -> Result<bool, String> {
     let fingerprint = fields
         .get_string_opt("client-fingerprint")
@@ -3469,6 +3454,34 @@ fn parse_v2ray_tls_opts(
     }
     tls.ech = ech;
     Ok(Some(tls))
+}
+
+/// Matches the cover handshake Mihomo's `StreamTLSConn` builds for VLESS ShadowTLS.
+fn configure_vless_shadow_tls(
+    fields: &StructureDecoder<'_>,
+    home: &Path,
+    tls: &mut TlsClientOptions,
+    host: String,
+) -> Result<Option<ClientKeyFiles>, String> {
+    let text = |key| {
+        fields
+            .get_string_opt(key)
+            .map(|value| value.filter(|text| !text.is_empty()))
+            .map_err(|error| error.to_string())
+    };
+    tls.server_name = text("servername")?.or(Some(host));
+    tls.certificate_name = text("name-cert-verify")?;
+    tls.alpn = fields
+        .get_string_slice_opt("alpn")
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| vec!["h2".to_owned(), "http/1.1".to_owned()]);
+    ClientKeyFiles::configure(
+        tls,
+        home,
+        text("certificate")?,
+        text("private-key")?,
+        "ShadowTLS",
+    )
 }
 
 fn configure_gun_tls(
@@ -4128,7 +4141,7 @@ fn parse_base_proxy(
             let gun = matches!(network, StreamNetwork::Grpc { .. });
             let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            if let Some(shadow_tls) = parse_shadow_tls(&fields, gun)? {
+            if let Some(shadow_tls) = parse_shadow_tls(&fields)? {
                 adapter.tls_layer = TlsLayer::ShadowTls(shadow_tls);
                 let text = |key| {
                     fields
@@ -4189,7 +4202,10 @@ fn parse_base_proxy(
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
+            let shadow_tls_host = host.to_owned();
             let gun = matches!(network, StreamNetwork::Grpc { .. });
+            // The XHTTP network is attached after the TLS layer is configured.
+            let xhttp = get_str(map, "network").as_deref() == Some("xhttp");
             let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
             let reality = parse_reality(&fields)?;
             let flow = get_str(map, "flow");
@@ -4241,16 +4257,24 @@ fn parse_base_proxy(
                 adapter.tls_layer = Arc::new(jls);
             } else if let Some(reality) = reality {
                 adapter.tls_layer = Arc::new(TlsLayer::Reality(reality));
-            } else if gun && let Some(shadow) = parse_shadow_tls(&fields, true)? {
+            } else if !xhttp && let Some(shadow) = parse_shadow_tls(&fields)? {
                 let tls = adapter.tls.as_mut().ok_or("ShadowTLS requires TLS")?;
                 tls.ech = None;
-                adapter.client_key_files = configure_gun_tls(&fields, home, tls)?;
+                adapter.client_key_files = if gun {
+                    configure_gun_tls(&fields, home, tls)?
+                } else {
+                    configure_vless_shadow_tls(&fields, home, tls, shadow_tls_host)?
+                };
                 adapter.tls_layer = Arc::new(TlsLayer::ShadowTls(shadow));
             } else if gun && let Some(restls) = parse_restls(&fields, true)? {
                 let tls = adapter.tls.as_mut().ok_or("Restls requires TLS")?;
                 tls.certificate_name =
                     get_str(map, "name-cert-verify").filter(|name| !name.is_empty());
                 adapter.tls_layer = Arc::new(TlsLayer::Restls(restls_for_gun(restls, tls)?));
+            } else if xhttp && parse_shadow_tls(&fields)?.is_some() {
+                return Err("VLESS ShadowTLS over XHTTP is unavailable".to_owned());
+            } else if parse_restls(&fields, false)?.is_some() {
+                return Err("VLESS Restls outside gRPC is unavailable".to_owned());
             } else if let Some(tls) = &mut adapter.tls {
                 let text = |key| {
                     fields
@@ -4401,6 +4425,72 @@ mod tests {
                 .err()
                 .expect("unported type");
             assert_eq!(error, format!("{kind} outbound is unavailable"));
+        }
+    }
+
+    #[test]
+    fn vless_security_layers_without_a_native_carrier_are_unavailable() {
+        let map = |extra: &[(&str, DynValue)]| -> IndexMap<String, DynValue> {
+            let text = |value: &str| DynValue::String(value.to_owned());
+            let mut map: IndexMap<String, DynValue> = [
+                ("name", text("vless")),
+                ("type", text("vless")),
+                ("server", text("127.0.0.1")),
+                ("port", DynValue::Int(443)),
+                ("uuid", text("b831381d-6324-4d53-ad4f-8cda48b30811")),
+                ("tls", DynValue::Bool(true)),
+                ("servername", text("example.com")),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+            map.extend(
+                extra
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone())),
+            );
+            map
+        };
+        let options = |pairs: &[(&str, DynValue)]| {
+            DynValue::Map(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+            )
+        };
+        let shadow_tls = options(&[
+            ("password", DynValue::String("secret".to_owned())),
+            ("version", DynValue::Int(3)),
+        ]);
+        let restls = options(&[
+            ("password", DynValue::String("secret".to_owned())),
+            ("version-hint", DynValue::String("tls13".to_owned())),
+        ]);
+        let xhttp = DynValue::String("xhttp".to_owned());
+        let websocket = DynValue::String("ws".to_owned());
+        for (config, expected) in [
+            (
+                map(&[("network", xhttp.clone()), ("shadow-tls-opts", shadow_tls)]),
+                "VLESS ShadowTLS over XHTTP is unavailable",
+            ),
+            (
+                map(&[("restls-opts", restls.clone())]),
+                "VLESS Restls outside gRPC is unavailable",
+            ),
+            (
+                map(&[("network", websocket), ("restls-opts", restls.clone())]),
+                "VLESS Restls outside gRPC is unavailable",
+            ),
+            (
+                map(&[("network", xhttp), ("restls-opts", restls)]),
+                "VLESS Restls outside gRPC is unavailable",
+            ),
+        ] {
+            let error = parse_proxy_at(&config, std::path::Path::new("."))
+                .err()
+                .expect("Go fallback");
+            assert_eq!(error, expected);
         }
     }
 

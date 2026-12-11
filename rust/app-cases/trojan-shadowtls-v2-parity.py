@@ -200,8 +200,8 @@ rules: ["MATCH,Route"]
         verify_handoff(wire, script, tcp, previous=True)
         verify_fallback(wire, script)
         verify_tls_fallback(transparent, default.identity)
-        assert bool(fallback.exists() and fallback.read_bytes()) == bool(fingerprint), (client, server)
-    profile = f" ({fingerprint} via reference fallback)" if fingerprint else ""
+        assert not fallback.exists() or not fallback.read_bytes(), (client, server, fallback.read_text())
+    profile = f" ({fingerprint})" if fingerprint else ""
     print(f"{client} -> {server}{profile}: ShadowTLS v2 TLS 1.2 and 1.3, TCP/UDP, SNI, tag handoff and fallback passed",
           flush=True)
 
@@ -238,7 +238,6 @@ def main():
                 if binary != original:
                     run(binary, original, (default, mapped), script, tls_echo, tcp, udp)
                     run(binary, binary, (default, mapped), script, tls_echo, tcp, udp)
-                if args.front_door and binary == str(Path(args.front_door).resolve()):
                     run(binary, original, (default, mapped), script, tls_echo, tcp, udp, fingerprint="chrome")
 
 

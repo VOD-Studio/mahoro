@@ -92,7 +92,7 @@ impl AnyTlsAdapter {
         tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
         tls.client_fingerprint = text("client-fingerprint")?;
         let ech = ech::parse(map.get("ech-opts"))?;
-        let tls_layer = if let Some(layer) = parse_shadow_tls(&fields, true)? {
+        let tls_layer = if let Some(layer) = parse_shadow_tls(&fields)? {
             if !map.contains_key("alpn") {
                 tls.alpn = ["h2", "http/1.1"].map(str::to_owned).to_vec();
             }

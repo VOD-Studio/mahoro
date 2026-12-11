@@ -239,8 +239,8 @@ rules: ["MATCH,Route"]
         assert wildcard.destinations.get(timeout=5) == "wild.test:443"
         verify_fallback(public, wildcard, authenticated=False, name="public.test")
         assert wildcard.destinations.get(timeout=5) == "public.test:443"
-        assert bool(fallback.exists() and fallback.read_bytes()) == bool(fingerprint), (client, binary)
-    profile = f" ({fingerprint} via reference fallback)" if fingerprint else ""
+        assert not fallback.exists() or not fallback.read_bytes(), (client, binary, fallback.read_text())
+    profile = f" ({fingerprint})" if fingerprint else ""
     print(f"{client} -> {binary}{profile}: ShadowTLS v3 TCP/UDP, four carriers, TLS retry, mTLS, frame MAC, alert and fallback passed",
           flush=True)
 
@@ -295,7 +295,6 @@ def main():
                 if binary != original:
                     run(binary, original, cover, retry, mutual, client_identity, *scripts, tcp, udp)
                     run(binary, binary, cover, retry, mutual, client_identity, *scripts, tcp, udp)
-                if args.front_door and binary == str(Path(args.front_door).resolve()):
                     run(binary, original, cover, retry, mutual, client_identity, *scripts, tcp, udp, fingerprint="chrome")
 
 

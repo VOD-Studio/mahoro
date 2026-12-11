@@ -1,10 +1,12 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **131 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **132 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## 70% 迁移里程碑
 
-已核实 **131/187（70.1%）**，达到 70% 里程碑。[迁移地图](MAP.md)
+已核实 **132/187（70.6%）**，达到 70% 里程碑。[迁移地图](MAP.md)
+
+- `transport/shadowtls/` 已结项。v2 和 v3 的浏览器 `client-fingerprint` 在 Trojan、VMess、VLESS 的 TCP 和 WebSocket 承载及 Shadowsocks、Snell 插件上与固定版 ClientHello 一致，独立 Mahoro 和 Front Door 各 **96/96**，gRPC 另由 gRPC 指纹对照覆盖，回退日志为空。VLESS ShadowTLS 已支持 gRPC 以外的承载。VLESS 的 XHTTP ShadowTLS 和 gRPC 以外的 Restls 返回 `is unavailable`，由 Front Door 交给参考实现。[ShadowTLS 指纹对照](app-cases/shadowtls-fingerprint-parity.py)
 
 - CLI 启动入口已结项。固定版、独立版与 Front Door 的根参数、Base64 原始字节偏移、空文件和路径错误、起始配置生成、age 密钥校验顺序以及标准输入和 SIGHUP 对照通过。损坏的 Bech32 age 密钥仍有底层错误措辞差异。[CLI 对照](app-cases/cli-flags-parity.py) · [版本契约](app-cases/version-contract.py)
 
@@ -133,7 +135,7 @@
 - VMess 出站通过 `jls-opts` 启用 JLS，命名入站通过 `jls-config` 接入。双向互通和纯 Rust 两端共通过 **36/36**，覆盖 TCP、WebSocket、HTTPUpgrade 和 gRPC 上的 TCP/UDP、AEAD 与旧版握手、早期数据和 HTTPUpgrade 首包预发送。实测内外层凭据独立，普通 TLS 回落限速生效。配置校验覆盖 TLS 要求、缺少凭据字段和互斥安全选项。原生用例的 Front Door 回退日志为空。参考版的 gRPC 客户端使用 `chrome120` 获取 ALPN，Rust 根据实际协商结果校验 `h2`。[VMess JLS 双向实机对照](app-cases/trojan-jls-parity.py)
 - VMess JLS 出站原生支持浏览器 `client-fingerprint`。启用指纹的 TCP、WebSocket、HTTPUpgrade 和 gRPC 双向实机对照通过 **36/36**。HTTP/1.1 和 HTTP/2 另通过 **6/6** 组 TCP/UDP 用例，分别覆盖显式 `http/1.1` 与强制 `h2`，并用真实 HTTP 请求及归一化 ClientHello 与固定版 mihomo 核对。Front Door 回退日志为空。[VMess JLS 浏览器指纹实机对照](app-cases/trojan-jls-parity.py)
 - VMess 出站接入 `restls-opts`，命名入站通过 `res-tls` 接入。双向互通和纯 Rust 两端的 **42/42** 实机覆盖 TLS 1.2 和 TLS 1.3、TCP、WebSocket、HTTPUpgrade、gRPC、独立的证书验证名和证书固定。命名入站验证了 Go 客户端的 TLS 1.2 票据恢复、普通 TLS 与非 TLS 回落，并拒绝无证书的客户端证书认证配置。原生 TLS 1.2 出站使用完整握手。连接参考版入站时，Restls 与 HTTPUpgrade Fast Open 的组合偶发断流。互通矩阵使用 Go 的常规升级和 Rust 的 Fast Open，Rust 到 Go 方向偶发连接重置后重跑通过。显式 Chrome 指纹通过 Front Door 的参考配置检查。原生用例的 Front Door 回退日志为空。[VMess Restls 实机对照](app-cases/trojan-restls-parity.py)
-- VMess 的 `shadow-tls-opts` 与命名入站的 `shadow-tls` 已通过 v1、v2、v3 实机互通。参考 mihomo、独立 Mahoro 和 Front Door 双向及纯 Rust 两端共 **102/102**，覆盖四种载体上的 TCP/UDP、AEAD 与旧版握手、TLS 1.2/1.3、ALPN、早期数据、证书固定及文件和内联 PEM 客户端证书。v3 验证了精确 SNI、独立内外层认证和普通 TLS 回落。原生用例的 Front Door 回退日志为空，浏览器指纹仿真仍待迁移。[VMess ShadowTLS 实机对照](app-cases/vmess-shadowtls-parity.py)
+- VMess 的 `shadow-tls-opts` 与命名入站的 `shadow-tls` 已通过 v1、v2、v3 实机互通。参考 mihomo、独立 Mahoro 和 Front Door 双向及纯 Rust 两端共 **102/102**，覆盖四种载体上的 TCP/UDP、AEAD 与旧版握手、TLS 1.2/1.3、ALPN、早期数据、证书固定及文件和内联 PEM 客户端证书。v3 验证了精确 SNI、独立内外层认证和普通 TLS 回落。原生用例的 Front Door 回退日志为空。[VMess ShadowTLS 实机对照](app-cases/vmess-shadowtls-parity.py)
 - mKCP 数据报编解码通过 **17/17** Go 线格式对照，覆盖数据、ACK、控制段、组合段、截断、五种可选前缀、无种子的 FNV-1a 校验及带种子的 AES-GCM。Rust 逐字节匹配参考数据报，并拒绝错误种子和篡改后的数据报。[Go 向量生成器](app-cases/fixtures/mkcp-wire-probe.go) · [参考向量](app-cases/fixtures/mkcp-wire-vectors.txt)
 - mKCP 可靠流和 UDP 监听通过 **14/14** Go 双向互通，每个方向同时发送和接收 128 KiB。对照包含所有前缀、带种子的 AES-GCM 和丢包乱序。原生测试验证了有限读写缓冲、并发会话、监听关闭和 EOF 前交付剩余数据。Rust 拒绝超出 UDP 数据报上限的 MTU 与超过 1 秒的 TTI。[Go 互通对端](app-cases/fixtures/mkcp-stream-probe.go)
 - VMess 出站通过 `network: mkcp` 或 `network: kcp` 使用 `mkcp-opts`，命名入站通过 `mkcp-config` 启用 UDP 监听。参考 mihomo、独立 Mahoro 和 Front Door 的默认与 Linux `controller-ech` 构建各通过 **136/136** 项实机对照，覆盖明文、TLS 和 ECH、AEAD 和旧版 `alterId`、TCP 和三种 UDP 模式、独立 SOCKS5 `dialer-proxy`、拒绝未知 UUID 以及同端口改凭据后关闭旧会话。Front Door 回退日志为空。[VMess mKCP 实机对照](app-cases/vmess-inbound-parity.py)
@@ -222,7 +224,7 @@
 - Trojan 的 ShadowTLS v2 入站支持 TLS 1.2 和 1.3、按 SNI 选择握手上游，以及认证成功后切换为 Trojan。实机对照覆盖 TCP、WebSocket、HTTPUpgrade、gRPC、TCP/UDP 转发、当前及上一次握手校验值，以及三条记录未匹配后透传普通 TLS。[ShadowTLS v2 实机对照](app-cases/trojan-shadowtls-v2-parity.py)
 - Trojan 出站支持 ShadowTLS v2。实机对照覆盖省略版本时默认使用 v2、TLS 1.2 和 1.3、TCP/UDP 转发和 TLS 1.3 会话票据。显式选择浏览器 `client-fingerprint` 时，Front Door 调用参考 mihomo。[ShadowTLS v2 双向实机对照](app-cases/trojan-shadowtls-v2-parity.py)
 - Trojan 的 ShadowTLS v3 入站用参考 mihomo 客户端验证了 TCP、WebSocket、HTTPUpgrade 和 gRPC 上的 TCP/UDP 转发。对照覆盖外层握手认证、内层 Trojan 用户、SNI 精确和通配路由、连续记录校验、校验失败告警，以及外层认证失败或严格模式下游仅支持 TLS 1.2 时的普通 TLS 回落。[ShadowTLS v3 实机对照](app-cases/trojan-shadowtls-v3-parity.py)
-- Trojan 出站支持 ShadowTLS v3，使用固定版本的 `shaped-rustls` 完成带认证 Session ID 的 TLS 握手。双向实机对照覆盖四种承载方式、TLS 1.2 双向认证、TLS 1.3 HelloRetryRequest 前后相同的 Session ID，以及纯 Rust 进程间的 TCP/UDP 转发。显式配置浏览器 `client-fingerprint` 的出站仍由 Front Door 调用参考 mihomo。[ShadowTLS v3 双向实机对照](app-cases/trojan-shadowtls-v3-parity.py) · [TLS 依赖与握手状态](research/shadowtls.md)
+- Trojan 出站支持 ShadowTLS v3，使用固定版本的 `shaped-rustls` 完成带认证 Session ID 的 TLS 握手。双向实机对照覆盖四种承载方式、TLS 1.2 双向认证、TLS 1.3 HelloRetryRequest 前后相同的 Session ID，以及纯 Rust 进程间的 TCP/UDP 转发。浏览器 `client-fingerprint` 已原生支持，Chrome 用例在独立 Mahoro 和 Front Door 上均通过。[ShadowTLS v3 双向实机对照](app-cases/trojan-shadowtls-v3-parity.py) · [TLS 依赖与握手状态](research/shadowtls.md)
 - 命名 Trojan 入站支持 `res-tls`。参考 mihomo 客户端对照独立 Mahoro 和 Front Door 各通过 **7/7**，覆盖 TLS 1.2 票据恢复、TLS 1.3、TCP/WebSocket/HTTPUpgrade/gRPC 上的 TCP 和 UDP、内层用户路由、普通 TLS 与非 TLS 回落，以及证书配置冲突。Front Door 回退日志为空。[Trojan Restls 入站实机对照](app-cases/trojan-restls-parity.py)
 - Trojan 出站支持 `restls-opts`。独立 Mahoro 和 Front Door 与参考 mihomo 双向实机覆盖 TLS 1.2 和 1.3、TCP/WebSocket/HTTPUpgrade/gRPC 上的 TCP 和 UDP、证书指纹及内外层错误凭据，纯 Rust 两端也通过。原生用例的 Front Door 回退日志为空。Rust 客户端使用完整 TLS 1.2 握手，浏览器指纹配置由 Front Door 交给参考 mihomo，Chrome 配置已通过 `-t` 回退校验。[Trojan Restls 双向实机对照](app-cases/trojan-restls-parity.py)
 - 命名 Trojan 入站支持 `jls-config`。参考 mihomo 对照独立 Mahoro 和 Front Door 各通过 **6/6**，覆盖 TCP、WebSocket、HTTPUpgrade 和 gRPC 的 TCP 与 UDP，按内层 Trojan 用户选路、内外层错误密码、证书配置冲突，以及普通 TLS 回落限速。固定版本 mihomo 的 gRPC 客户端使用 `chrome120` 取得 ALPN，Front Door 回退日志为空。[Trojan JLS 入站实机对照](app-cases/trojan-jls-parity.py)
@@ -402,7 +404,7 @@
 
 - Snell 命名入站接入 ShadowTLS v1/v2/v3。独立 Mahoro 和 Front Door 使用参考 mihomo 客户端各通过 **5/5**，每项均检查 TCP 和 UDP。用例覆盖 TLS 1.2/1.3、Snell v3–v6、精确 SNI、两名 v3 用户的独立路由和普通 TLS 回落。Snell 提供客户端 ID 时优先采用该 ID。Front Door 回退日志为空。[ShadowTLS 入站对照](app-cases/snell-shadowtls-parity.py)
 
-- Snell 出站支持 `obfs-opts.mode: shadow-tls`，省略外层版本时使用 v2。独立 Mahoro 和 Front Door 与参考 mihomo 的出站和入站对照均通过 **5/5**，纯 Rust 两端也通过 **5/5**。新增对照覆盖嵌套客户端证书文件、证书指纹、与 SNI 独立的证书名称、显式 ALPN，以及 ShadowTLS 上的 Snell 承载复用。上述实机用例无 Go 回退。ShadowTLS v2/v3 的浏览器指纹配置仍由 Front Door 交给参考 mihomo。ShadowTLS v2 与 Snell v6 的入站回归遇到一次首包 EOF，同一组随后通过，原因待确认。[ShadowTLS 双向对照](app-cases/snell-shadowtls-parity.py)
+- Snell 出站支持 `obfs-opts.mode: shadow-tls`，省略外层版本时使用 v2。独立 Mahoro 和 Front Door 与参考 mihomo 的出站和入站对照均通过 **5/5**，纯 Rust 两端也通过 **5/5**。新增对照覆盖嵌套客户端证书文件、证书指纹、与 SNI 独立的证书名称、显式 ALPN，以及 ShadowTLS 上的 Snell 承载复用。上述实机用例无 Go 回退。ShadowTLS v2/v3 的浏览器指纹已原生支持。ShadowTLS v2 与 Snell v6 的入站回归遇到一次首包 EOF，同一组随后通过，原因待确认。[ShadowTLS 双向对照](app-cases/snell-shadowtls-parity.py)
 
 - Snell 命名入站支持 `jls-config`。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **3/3**，包括 Snell v3 与 v6 的 TCP/UDP 用户路由、v6 连接复用，以及普通 TLS 转发和限速。v6 用例使用参考客户端的 Chrome 120 指纹。握手使用固定版本的 `rustls-jls`，回落连接由 Mahoro 隧道路由处理。Front Door 回退日志为空。[JLS 入站对照](app-cases/snell-jls-parity.py) · [Rust JLS 库](https://github.com/spongebob888/rustls-jls)
 
@@ -688,6 +690,8 @@ python3 rust/app-cases/vmess-global-parity.py --front-door rust/app/target/debug
 python3 rust/app-cases/trojan-jls-parity.py --protocol vmess --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-restls-parity.py --protocol vmess --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-shadowtls-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/trojan-restls-parity.py --protocol vless --inbound-only --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/shadowtls-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mkcp-go-peer ../../rust/app-cases/fixtures/mkcp-stream-probe.go)
 MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchanges_with_the_pinned_go_transport -- --ignored --nocapture
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mekya-go-peer ../../rust/app-cases/fixtures/mekya-client-probe.go)
