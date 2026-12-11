@@ -951,6 +951,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)
 - TUIC v4 的错误 token 回放先确认守护进程已能路由真实 TCP 请求，再对照拒绝和握手次数。三端各两轮严格对照均通过。隧道在选路和拨号期间最多预读 200 毫秒。固定版与独立 Mahoro 在无负载或立即发送负载时均返回 EOF，延后 650 毫秒发送时均返回 TCP reset。回放同时核对负载没有出现在对端。[TUIC 出站实机对照](app-cases/tuic-outbound-parity.py)
+- TUIC v5 错误密码的完整回放仍有握手计数波动。控制时序后，固定版在认证关闭先于打开连接流时会重拨一次。先打开连接流时，两端各九次对照均只握手一次，均以 `0xfffffff1` 拒绝认证，服务端未收到应用负载。
 - 每次 Delay 探测在总体历史和该 URL 的历史中使用同一时间戳。期望状态码不匹配时，总体仍记录实测延迟，该 URL 记录为 0。固定版和独立 Mahoro 各通过十个用例。[探测实机对照](app-cases/unified-delay-parity.py)
 - UDP 入站按来源或协议关联分片，共用 64 槽分派队列。空闲分派任务直接接收首包，满队列丢弃新到的数据包，后续每关联队列仍为 128 槽。固定版、独立 Mahoro 与 Front Door 各通过五轮饱和突发对照，从 100 包中按序转发前 65 包。已复验 SOCKS、TUN、TProxy、命名隧道、TUIC、Snell、Trojan、Shadowsocks 2022 与 XUDP。[UDP 突发实机对照](app-cases/udp-dispatch-parity.py)
 - 共用的套接字测试通过实际 TCP 探测确认监听就绪，并保留系统分配端口上的 TCP 和 UDP 套接字。固定版、独立 Mahoro 与 Front Door 在 DIRECT、Shadowsocks、Trojan、VMess 和 Snell 上共通过 15 项，验证 TCP 大流量的字节完整性、UDP 双向报文和 16 KiB 块传输。[套接字流量对照](app-cases/test-socket-workloads-parity.py)
