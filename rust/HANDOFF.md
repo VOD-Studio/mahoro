@@ -933,7 +933,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 分流的直连共享客户端在授权前预连接，单池最多三条，进程最多 64 条，套接字租期四秒。对照覆盖按完成顺序取连接、取消授权、回收空闲连接及传输失败后淘汰缓存。重复使用和环境代理的实机矩阵均已通过。[固定版预连接夹具](app-cases/fixtures/sudoku-preconnect-peer_test.go)
 - HTTPMask 响应头的 20 秒计时从完整请求写出时开始。固定版与 Rust 测试覆盖阻塞写入、HTTP/2 并发流、100 与 103 中间响应、响应体读取以及 HTTP/1.1 和 HTTP/2 各自的重试行为。[固定版超时夹具](app-cases/fixtures/sudoku-header-timeout-peer_test.go)
 - HTTPMask 分流实现重定向后的拨号和代理选择。stream 与 poll 实机验证 302 改用 GET、307 与 308 保留上传、空 URL 路径、UTF-8 查询、Referer、路径转义、代理凭据边界，以及 TCP 与 UDP 转发。[重定向实机对照](app-cases/sudoku-redirect-parity.py)
-- HTTPMask 分开处理 DNS 查询用的 IDNA、HTTP 线上 Host 及 TLS 证书校验。八个实机配置覆盖国际化域名、带区域名的 IPv6 及 HTTP/1.1、HTTP/2、WSS 的 authority。证书拒绝前发送原始非 ASCII SNI 的线格式仍待对齐。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
+- HTTPMask 分开处理 DNS 查询用的 IDNA、HTTP 线上 Host 及 TLS 证书校验。八个实机配置覆盖国际化域名、带区域名的 IPv6 及 HTTP/1.1、HTTP/2、WSS 的 authority。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
+- stream、poll 与 WSS 在 TLS 1.2 和 1.3 的六个实机用例中发送原始非 ASCII SNI，并与固定版一样对 Punycode SAN 返回 `bad_certificate`。[原始 SNI 实机对照](app-cases/sudoku-raw-sni-parity.py)
 - 端口、DSCP、UID 规则和代理提供者的探测状态共用无符号区间解析。固定版、独立 Mahoro 与 Front Door 通过 19 个配置用例和九个实机路由用例，覆盖并集、反向区间、截断规则及配置错误。代理组探测通过四个回归场景。[区间规则实机对照](app-cases/integer-range-rules-parity.py)
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。

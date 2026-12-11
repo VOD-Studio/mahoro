@@ -228,6 +228,14 @@ impl TlsClient {
         Ok(config)
     }
 
+    /// Sends a raw non-ASCII ClientHello SNI for HTTPMask and rejects the certificate name.
+    pub async fn reject_non_ascii_sni<IO>(&self, stream: IO, raw_name: &str) -> io::Error
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        crate::raw_dns_sni::reject(stream, raw_name, &self.connector.config().alpn_protocols).await
+    }
+
     /// Performs an async TLS handshake over `stream` using `server_name` (or the configured default SNI).
     pub async fn connect<IO>(
         &self,

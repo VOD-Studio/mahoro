@@ -545,11 +545,11 @@ impl Endpoint {
         let stream: BoxedStream = if tls {
             let tls =
                 TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
-            Box::new(
-                tls.connect(stream, tls_host(target.server_name))
-                    .await
-                    .map_err(io::Error::other)?,
-            )
+            let name = tls_host(target.server_name);
+            if !name.is_ascii() {
+                return Err(tls.reject_non_ascii_sni(stream, name).await);
+            }
+            Box::new(tls.connect(stream, name).await.map_err(io::Error::other)?)
         } else {
             stream
         };
@@ -766,6 +766,13 @@ async fn split_connect_tls(
     stream: BoxedStream,
     name: &str,
 ) -> io::Result<(BoxedStream, bool)> {
+    if !name.is_ascii() {
+        return Err(tokio::time::timeout(
+            Duration::from_secs(10),
+            connector.reject_non_ascii_sni(stream, name),
+        )
+        .await?);
+    }
     let stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(stream, name))
         .await?
         .map_err(io::Error::other)?;
