@@ -358,8 +358,8 @@ impl ConnectionManager {
 
     /// Refreshes and returns current process RSS memory in bytes (`Manager.Memory()`).
     pub fn memory(&self) -> u64 {
-        if let Some(rss) = read_process_rss_bytes() {
-            self.memory.store(rss, Ordering::Relaxed);
+        if let Ok(memory) = mahoro_net::memory::process_memory(std::process::id()) {
+            self.memory.store(memory.rss, Ordering::Relaxed);
         }
         self.memory.load(Ordering::Relaxed)
     }
@@ -396,22 +396,6 @@ impl ConnectionManager {
             connections,
             memory: self.memory.load(Ordering::Relaxed),
         }
-    }
-}
-
-/// Safe pure-Rust RSS reader on Linux via `/proc/self/statm`; returns `None` elsewhere
-/// until cross-platform `component/memory` is ported in Phase 3.
-fn read_process_rss_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let content = std::fs::read_to_string("/proc/self/statm").ok()?;
-        let rss_pages: u64 = content.split_whitespace().nth(1)?.parse().ok()?;
-        // Standard Linux page size fallback (4096); exact `sysconf` comes in Phase 3.
-        Some(rss_pages.saturating_mul(4096))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
     }
 }
 

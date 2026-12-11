@@ -6,6 +6,7 @@ pub mod dialer;
 pub mod interfaces;
 pub mod listener;
 pub mod loopback;
+pub mod memory;
 pub mod nat;
 pub mod process;
 pub mod sniffer;
