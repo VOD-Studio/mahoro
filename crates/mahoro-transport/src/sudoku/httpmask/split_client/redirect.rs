@@ -244,7 +244,11 @@ impl<'a> Reference<'a> {
         let mut path = if empty_path { "/".to_owned() } else { path };
         let query = self.query.or_else(|| {
             (!new_origin && self.path.is_empty())
-                .then(|| base.query().map(str::as_bytes))
+                .then(|| {
+                    base.query()
+                        .filter(|query| !query.is_empty())
+                        .map(str::as_bytes)
+                })
                 .flatten()
         });
         if let Some(query) = query {
@@ -334,32 +338,45 @@ fn authority_header(authority: &str) -> io::Result<HeaderValue> {
 }
 
 fn resolve_path(base: &str, reference: &str) -> String {
-    let path = if reference.is_empty() {
-        base.to_owned()
+    let full = if reference.is_empty() {
+        Cow::Borrowed(base)
     } else if reference.starts_with('/') {
-        reference.to_owned()
+        Cow::Borrowed(reference)
     } else {
-        let directory = base.rsplit_once('/').map_or("", |(before, _)| before);
-        format!("{directory}/{reference}")
+        let directory = base.rfind('/').map_or("", |index| &base[..=index]);
+        Cow::Owned(format!("{directory}{reference}"))
     };
-    if path.is_empty() {
-        return path;
+    if full.is_empty() {
+        return String::new();
     }
-    let mut segments = Vec::new();
-    let path = path.strip_prefix('/').unwrap_or(&path);
-    for segment in path.split('/') {
+
+    let mut resolved = String::with_capacity(full.len() + 1);
+    resolved.push('/');
+    let mut first = true;
+    for segment in full.split('/') {
         match segment {
-            "." => {}
+            "." => first = false,
             ".." => {
-                segments.pop();
+                let end = resolved[1..].rfind('/').map_or(1, |offset| offset + 1);
+                resolved.truncate(end);
+                first = resolved.len() == 1;
             }
-            _ => segments.push(segment),
+            _ => {
+                if !first {
+                    resolved.push('/');
+                }
+                resolved.push_str(segment);
+                first = false;
+            }
         }
     }
-    if matches!(path.rsplit('/').next(), Some("." | "..")) {
-        segments.push("");
+    if matches!(full.rsplit('/').next(), Some("." | "..")) {
+        resolved.push('/');
     }
-    format!("/{}", segments.join("/"))
+    if resolved.starts_with("//") {
+        resolved.remove(0);
+    }
+    resolved
 }
 
 fn invalid_location() -> io::Error {
@@ -452,6 +469,29 @@ mod tests {
             "http://other.test?q=雪".as_bytes()
         );
         assert!(redirect.fragment.is_none());
+    }
+
+    #[test]
+    fn does_not_inherit_an_empty_query_marker_on_a_fragment_redirect() {
+        let mut redirect = Redirect::new(
+            "http://cover.test:80/mask/session".parse().unwrap(),
+            Method::GET,
+            "cover.test:80",
+            HeaderValue::from_static("cover.test"),
+        )
+        .unwrap();
+        for location in ["/step?", "#fragment"] {
+            assert!(
+                redirect
+                    .follow(StatusCode::FOUND, Some(&HeaderValue::from_static(location)))
+                    .unwrap()
+            );
+        }
+        assert_eq!(redirect.uri.path(), "/step");
+        assert_eq!(redirect.uri.query(), None);
+        let mut headers = HeaderMap::new();
+        redirect.set_headers(&mut headers).unwrap();
+        assert_eq!(headers[REFERER], "http://cover.test:80/step?");
     }
 
     #[test]

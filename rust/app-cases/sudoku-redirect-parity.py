@@ -23,11 +23,17 @@ class RedirectRelay(proxy["RelayHandler"]):
         method, target, version, headers, remainder = proxy["http_head"](stream)
         assert version == b"HTTP/1.1"
         fields = {name.lower(): value for name, value in headers}
+        if self.server.role == "forward":
+            prefix = f"http://{self.server.authority}".encode()
+            assert target.startswith(prefix + b"/"), target
+            assert fields.pop(b"proxy-authorization") == proxy["BASIC_AUTH"]
+            headers = [(key, value) for key, value in headers if key.lower() != b"proxy-authorization"]
+            target = target[len(prefix):]
         path, _, query = target.decode().partition("?")
         assert fields[b"x-sudoku-tunnel"] == self.server.mode.encode()
         assert b"proxy-authorization" not in fields
         self.server.events.append((method, path, fields))
-        if self.server.role == "target":
+        if self.server.role in ("target", "forward"):
             assert fields[b"host"] == self.server.authority.encode(), fields
             if path == "/":
                 assert fields[b"referer"].startswith(f"http://{self.server.cover}/".encode())
@@ -46,7 +52,8 @@ class RedirectRelay(proxy["RelayHandler"]):
         authority = self.server.authority
         if path == ROOT + "/session":
             status = "302 Found"
-            next_path = "./staging/../%2e/bootstrap"
+            # Resolving above root must leave exactly one leading slash.
+            next_path = f"/staging/..//{ROOT.lstrip('/')}/%2e/bootstrap"
         elif path == ROOT + "/%2e/bootstrap":
             status = "302 Found"
             assert fields[b"referer"].startswith(f"http://{self.server.cover}{ROOT}/session".encode())
@@ -78,16 +85,17 @@ class Relay(proxy["Relay"]):
         self.mode = mode
 
 
-def check(binary, backend, tcp_port, udp_ports, mode):
+def check(binary, backend, tcp_port, udp_ports, mode, through_proxy=False):
     serving = sudoku["serving"]
     with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-redirect-") as state, ExitStack() as stack:
         fallback = Path(state) / "fallback.log"
-        target = Relay("target", mode, (LOOPBACK, backend))
+        target = Relay("forward" if through_proxy else "target", mode, (LOOPBACK, backend))
         target_port = stack.enter_context(serving(target))
         redirect = Relay("redirect", mode)
         redirect_port = stack.enter_context(serving(redirect))
         redirect.cover = target.cover = f"{proxy['HOST']}:{redirect_port}"
-        redirect.authority = target.authority = f"{LOOPBACK}:{target_port}"
+        target_authority = "redirect.fixture.test:65536" if through_proxy else f"{LOOPBACK}:{target_port}"
+        redirect.authority = target.authority = target_authority
         ctl, mixed = sudoku["free_ports"](2)
         client = {
             "mixed-port": mixed, "mode": "rule", "find-process-mode": "off", "log-level": "warning",
@@ -104,7 +112,12 @@ def check(binary, backend, tcp_port, udp_ports, mode):
         # The cover host uses the environment proxy. The redirected loopback
         # authority must bypass it and must never receive proxy credentials.
         forward_proxy = None
-        if mode == "poll":
+        if through_proxy:
+            username = quote(proxy["USER"])
+            password = quote(proxy["PASSWORD"])
+            env["HTTP_PROXY"] = f"http://{username}:{password}@{LOOPBACK}:{target_port}"
+            env["NO_PROXY"] = proxy["HOST"]
+        elif mode == "poll":
             forward_proxy = proxy["Relay"]((LOOPBACK, redirect_port), "http")
             proxy_port = stack.enter_context(serving(forward_proxy))
             username = quote(proxy["USER"])
@@ -131,7 +144,8 @@ def check(binary, backend, tcp_port, udp_ports, mode):
             path == ROOT + "/api/v1/upload" and int(fields.get(b"content-length", b"0")) > 0
             for _, path, fields in target.events
         ), "the 307 redirect discarded the upload"
-        print(f"{binary}: {mode} relative 302, cross-origin 302/307/308, TCP and UDP passed", flush=True)
+        route = " via HTTP proxy with port 65536" if through_proxy else ""
+        print(f"{binary}: {mode} relative 302, cross-origin 302/307/308, TCP and UDP{route} passed", flush=True)
 
 
 def main():
@@ -161,8 +175,10 @@ def main():
         sudoku["wait_for_listener"](backend)
         builds = [original] if args.reference_only else [original, args.build, args.front_door]
         for binary in filter(None, builds):
+            binary = str(Path(binary).resolve())
             for mode in ("stream", "poll"):
-                check(str(Path(binary).resolve()), backend, tcp_port, udp_ports, mode)
+                check(binary, backend, tcp_port, udp_ports, mode)
+            check(binary, backend, tcp_port, udp_ports, "stream", through_proxy=True)
 
 
 if __name__ == "__main__":

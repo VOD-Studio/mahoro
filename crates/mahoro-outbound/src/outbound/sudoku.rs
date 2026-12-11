@@ -452,7 +452,7 @@ impl Endpoint {
             endpoint: self.clone(),
             context: context.clone(),
             dial_host: target.split_dial_host.to_string(),
-            port: target.port,
+            port: Some(target.port),
             logical_host: target.logical_host.to_string(),
             server_name: httpmask::authority::tls_host(target.server_name).into_owned(),
             authority: target.canonical_authority.clone(),
@@ -586,7 +586,7 @@ struct SplitRoute {
     endpoint: Arc<Endpoint>,
     context: PooledDialContext,
     dial_host: String,
-    port: u16,
+    port: Option<u16>,
     logical_host: String,
     server_name: String,
     authority: String,
@@ -638,7 +638,6 @@ impl SplitRoute {
             .map(|(_, port)| port)
             .filter(|port| !port.is_empty())
             .unwrap_or(if tls { "443" } else { "80" });
-        let port = port_text.parse::<u16>().map_err(io::Error::other)?;
         let authority = format!("{}:{port_text}", authority_host(&host));
         let dial_host = if authority == self.authority {
             self.dial_host.clone()
@@ -669,7 +668,7 @@ impl SplitRoute {
             endpoint: self.endpoint.clone(),
             context: self.context.clone(),
             dial_host,
-            port,
+            port: port_text.parse().ok(),
             logical_host: host,
             server_name,
             authority,
@@ -680,12 +679,15 @@ impl SplitRoute {
     }
 
     async fn dial(&self) -> io::Result<SplitDialed> {
-        let (host, port) = self
-            .proxy
-            .as_ref()
-            .map_or((self.dial_host.as_str(), self.port), |proxy| {
-                (proxy.endpoint.host.as_str(), proxy.port)
-            });
+        let (host, port) = match &self.proxy {
+            Some(proxy) => (proxy.endpoint.host.as_str(), proxy.port),
+            None => (
+                self.dial_host.as_str(),
+                self.port.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTPMask target port")
+                })?,
+            ),
+        };
         let context = self.context.context();
         let mut stream = self.endpoint.dial_address(host, port, &context).await?;
         let peer = stream.as_ref().remote_ip();
@@ -695,8 +697,13 @@ impl SplitRoute {
             }
             stream = match proxy.endpoint.kind() {
                 ProxyKind::Socks5 => {
-                    connect_socks5(stream, &self.logical_host, self.port, proxy.credentials())
-                        .await?
+                    let port = self.port.filter(|&port| port != 0).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid HTTPMask SOCKS5 target port",
+                        )
+                    })?;
+                    connect_socks5(stream, &self.logical_host, port, proxy.credentials()).await?
                 }
                 _ if self.origin_tls.is_some() => {
                     connect_http(stream, &self.authority, proxy.credentials()).await?

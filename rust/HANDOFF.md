@@ -932,7 +932,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 分流出站按固定版处理 `HTTP_PROXY`、`HTTPS_PROXY` 与 `NO_PROXY`。五组实机对照涵盖带认证的 HTTP 转发、HTTPS CONNECT、SOCKS5h 远端域名、排除规则和嵌套 TLS SNI，并核对代理凭据仅出现在代理连接。[环境代理实机对照](app-cases/sudoku-env-proxy-parity.py)
 - 分流的直连共享客户端在授权前预连接，单池最多三条，进程最多 64 条，套接字租期四秒。对照覆盖按完成顺序取连接、取消授权、回收空闲连接及传输失败后淘汰缓存。重复使用和环境代理的实机矩阵均已通过。[固定版预连接夹具](app-cases/fixtures/sudoku-preconnect-peer_test.go)
 - HTTPMask 响应头的 20 秒计时从完整请求写出时开始。固定版与 Rust 测试覆盖阻塞写入、HTTP/2 并发流、100 与 103 中间响应、响应体读取以及 HTTP/1.1 和 HTTP/2 各自的重试行为。[固定版超时夹具](app-cases/fixtures/sudoku-header-timeout-peer_test.go)
-- HTTPMask 分流实现重定向后的拨号和代理选择。stream 与 poll 实机验证 302 改用 GET、307 与 308 保留上传、空 URL 路径、UTF-8 查询、Referer、路径转义、代理凭据边界，以及 TCP 与 UDP 转发。[重定向实机对照](app-cases/sudoku-redirect-parity.py)
+- HTTPMask 分流实现重定向后的拨号和代理选择。stream 与 poll 实机验证 302 改用 GET、307 与 308 保留上传、空 URL 路径、UTF-8 查询、Referer、路径转义及代理凭据边界。三组实机覆盖斜杠和点段解析、转发代理保留重定向目标端口 65536，以及 TCP 与 UDP 转发。[重定向实机对照](app-cases/sudoku-redirect-parity.py)
 - HTTPMask 分开处理 DNS 查询用的 IDNA、HTTP 线上 Host 及 TLS 证书校验。八个实机配置覆盖国际化域名、带区域名的 IPv6 及 HTTP/1.1、HTTP/2、WSS 的 authority。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
 - stream、poll 与 WSS 在 TLS 1.2 和 1.3 的六个实机用例中发送原始非 ASCII SNI，并与固定版一样对 Punycode SAN 返回 `bad_certificate`。[原始 SNI 实机对照](app-cases/sudoku-raw-sni-parity.py)
 - IPv4 映射 IPv6 地址按 IPv4 SAN 校验证书。固定版、独立 Mahoro 与 Front Door 通过 stream、poll、WSS 和 HTTPS 环境代理的四个新增实机用例，HTTP 线上仍保留原有地址写法。HTTP/2 对端验证请求只使用 `:authority`，HTTP/1.1 则发送对应的 `Host`。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
