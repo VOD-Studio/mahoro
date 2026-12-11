@@ -9,14 +9,15 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_tls::client::TlsClientOptions;
-use mahoro_transport::trusttunnel::Client;
+use mahoro_transport::trusttunnel::{Client, Datagrams};
 
 use super::{
     ClientKeyFiles, StreamTls, ech, metadata_to_socks_addr, resolve_target_addrs, wrap_server_tls,
 };
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
+    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    with_remote_ip,
 };
 
 pub(super) struct TrustTunnel {
@@ -28,6 +29,7 @@ pub(super) struct TrustTunnel {
     interface: Option<String>,
     routing_mark: Option<u32>,
     preference: DirectIpPreference,
+    udp: bool,
     client: Client,
     delays: DelayStore,
 }
@@ -76,7 +78,7 @@ impl TrustTunnel {
                 .map_err(|error| error.to_string())
         };
         let (quic, alpn) = parse_alpn(fields)?;
-        if quic || flag("udp")? || flag("health-check")? {
+        if quic || flag("health-check")? {
             return Err("trusttunnel outbound is unavailable".to_owned());
         }
         let mut tls = TlsClientOptions {
@@ -117,6 +119,7 @@ impl TrustTunnel {
             interface: text("interface-name")?.filter(|name| !name.is_empty()),
             routing_mark: (routing_mark != 0).then_some(routing_mark),
             preference: DirectIpPreference::from_config(&text("ip-version")?.unwrap_or_default()),
+            udp: flag("udp")?,
             client,
             delays: DelayStore::default(),
         })
@@ -177,7 +180,7 @@ impl ProxyAdapter for TrustTunnel {
     }
 
     fn support_udp(&self) -> bool {
-        false
+        self.udp
     }
 
     fn support_uot(&self) -> bool {
@@ -196,6 +199,25 @@ impl ProxyAdapter for TrustTunnel {
         })
     }
 
+    fn dial_datagram<'a>(
+        &'a self,
+        metadata: &'a Metadata,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+        Box::pin(async move {
+            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let (socket, peer) = self.client.listen_packets(|| self.dial_server(ctx)).await?;
+            Ok(TrackedDatagram {
+                socket: Box::new(socket),
+                destination,
+                direct_ip_preference: None,
+                chain: vec![self.name.clone()],
+                provider_chain: vec![self.provider_name().to_owned()],
+                remote_destination: peer.map_or_else(|| self.server.clone(), |ip| ip.to_string()),
+            })
+        })
+    }
+
     fn record_delay(&self, delay_ms: u16) {
         self.delays.push(delay_ms);
     }
@@ -206,5 +228,22 @@ impl ProxyAdapter for TrustTunnel {
 
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+impl DatagramSocket for Datagrams {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(Datagrams::send_to(self, payload, target))
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        output: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(Datagrams::recv_from(self, output))
     }
 }

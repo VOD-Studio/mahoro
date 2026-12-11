@@ -126,7 +126,7 @@ def check_profiles(binary, backend_port, implementation):
     profiles = [
         ("h2", {"alpn": ["h2", "http/1.1"]}, False),
         ("missing-h2", {"alpn": ["http/1.1"]}, False),
-        ("udp", {"udp": True}, True),
+        ("udp", {"udp": True}, False),
         ("quic", {"quic": True}, True),
         ("missing-h3", {"quic": True, "alpn": ["h2"]}, False),
         ("health-check", {"health-check": True}, True),

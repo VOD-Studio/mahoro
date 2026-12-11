@@ -1,5 +1,7 @@
 //! TrustTunnel CONNECT streams over TLS and HTTP/2.
 
+mod datagrams;
+
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -14,6 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::h2stream::{Http2Stream, pool::H2Pool};
 use crate::socks5::SocksAddr;
 use crate::stream_limits::StreamLimits;
+
+pub use datagrams::Datagrams;
 
 pub struct Client {
     authorization: HeaderValue,
@@ -67,19 +71,46 @@ impl Client {
             .to_string()
             .parse::<Authority>()
             .map_err(io::Error::other)?;
+        let user_agent = format!(
+            "{} mihomo/{}",
+            std::env::consts::OS,
+            env!("CARGO_PKG_VERSION")
+        );
+        self.open(authority, &user_agent, dial).await
+    }
+
+    pub async fn listen_packets<IO, Dial, Connect>(
+        &self,
+        dial: Dial,
+    ) -> io::Result<(Datagrams, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let authority = Authority::from_static("_udp2");
+        let user_agent = format!("{} _udp2", std::env::consts::OS);
+        let (stream, peer) = self.open(authority, &user_agent, dial).await?;
+        Ok((Datagrams::new(stream), peer))
+    }
+
+    async fn open<IO, Dial, Connect>(
+        &self,
+        authority: Authority,
+        user_agent: &str,
+        dial: Dial,
+    ) -> io::Result<(Http2Stream, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
         let request = Request::builder()
             .method(Method::CONNECT)
             .version(Version::HTTP_2)
             .uri(Uri::from(authority))
             .header(PROXY_AUTHORIZATION, self.authorization.clone())
-            .header(
-                USER_AGENT,
-                format!(
-                    "{} mihomo/{}",
-                    std::env::consts::OS,
-                    env!("CARGO_PKG_VERSION")
-                ),
-            )
+            .header(USER_AGENT, user_agent)
             .body(())
             .map_err(io::Error::other)?;
         let stream = self.pool.open(request, dial, false).await?;
