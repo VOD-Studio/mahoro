@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
+import socketserver
 import ssl
 import subprocess
 import tempfile
@@ -68,6 +70,23 @@ def wait_until(predicate, seconds=5):
             return False
         time.sleep(0.05)
     return True
+
+
+class ReadyReply(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"ready")
+
+
+def wait_for_routed_tcp(mixed, ready_port):
+    def routed():
+        try:
+            with controller["proxy_client"](mixed, ready_port, "socks5") as stream:
+                stream.settimeout(0.2)
+                return stream.recv(5, socket.MSG_WAITALL) == b"ready"
+        except (AssertionError, OSError):
+            return False
+
+    assert wait_until(routed), "the daemon did not route the readiness connection"
 
 
 def summary(events):
@@ -131,9 +150,14 @@ def exercise(binary, original, peer_binary, address, security, expected):
     if security == "wrong-auth":
         outbound.update({"password": "wrong fixture password", "sni": "localhost"})
 
+    readiness = (
+        controller["serving"](socketserver.TCPServer((LOOPBACK, 0), ReadyReply))
+        if security == "v4-wrong-token" else nullcontext()
+    )
     with (
         tempfile.TemporaryDirectory(prefix="mahoro-tuic-case-") as directory,
         peer(peer_binary, address, alpn) as (port, cert, events),
+        readiness as ready_port,
     ):
         outbound.update({"server": address, "port": port})
         if security == "pin":
@@ -148,6 +172,8 @@ def exercise(binary, original, peer_binary, address, security, expected):
             "tls": {"custom-certifactes": [ca]},
             "rules": ["MATCH,Tu"], "proxies": [outbound],
         }
+        if ready_port is not None:
+            config["rules"].insert(0, f"DST-PORT,{ready_port},DIRECT")
         environment = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
         if binary == original:
             # The pinned outbound snapshots its root pool before the daemon installs inline CAs.
@@ -169,6 +195,9 @@ def exercise(binary, original, peer_binary, address, security, expected):
         with hop, daemon(binary, json.dumps(config), ctl, mixed, env=environment):
             status, _, info = request(ctl, "GET", "/proxies/Tu")
             assert (status, info["type"], info["udp"], info["tfo"]) == (200, "Tuic", True, fast_open), info
+            if ready_port is not None:
+                # SOCKS can acknowledge a request before the Go tunnel handles external traffic.
+                wait_for_routed_tcp(mixed, ready_port)
             if accepted:
                 with (
                     tcp(mixed, "echo.example") as first, tcp(mixed, "echo.example") as second,
@@ -180,8 +209,10 @@ def exercise(binary, original, peer_binary, address, security, expected):
                     udp_echo(datagrams, mixed, address, large)
                 assert wait_until(lambda: summary(events)["tcp-eof"].count("echo.example:8080") == 2)
             else:
+                # Allow the five-second tunnel budget to expire before the observer times out.
+                timeout = 8 if ready_port is not None else 5
                 for _ in range(2):
-                    with tcp(mixed, "echo.example", accepted=False):
+                    with tcp(mixed, "echo.example", accepted=False, timeout=timeout):
                         pass
                     time.sleep(0.5)
             # Keep the connection open long enough for late events to arrive.

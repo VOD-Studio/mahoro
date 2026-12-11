@@ -49,8 +49,8 @@ def peer(binary, address, mode, extra):
 
 
 @contextmanager
-def tcp(port, host, *, accepted=True):
-    with socket.create_connection((LOOPBACK, port), timeout=5) as client:
+def tcp(port, host, *, accepted=True, timeout=5):
+    with socket.create_connection((LOOPBACK, port), timeout=timeout) as client:
         client.sendall(b"\x05\x01\x00")
         assert read(client, 2) == b"\x05\x00"
         client.sendall(b"\x05\x01\x00" + target(host, 8080))
