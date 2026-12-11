@@ -857,7 +857,17 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
     }
     yaml::from_slice::<Option<RawConfig>>(&decrypted)
         .map(Option::unwrap_or_default)
-        .map_err(ConfigError::Yaml)
+        .map_err(|error| match &error {
+            yaml::ReadError::Other(message)
+                if message
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.ends_with(": invalid log-level")) =>
+            {
+                ConfigError::ReferenceDiagnostic("invalid log-level".to_owned())
+            }
+            _ => ConfigError::Yaml(error),
+        })
 }
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).

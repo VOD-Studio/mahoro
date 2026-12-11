@@ -1174,9 +1174,6 @@ impl Executor {
     pub(crate) async fn run_ntp(&self, controller: &Controller) {
         let mut configs = self.live.subscribe();
         let log = |level: LogLevel, message: String| {
-            if level as u8 >= self.live.borrow().running.raw.log_level as u8 {
-                crate::log_line(level.as_str(), &message);
-            }
             controller.log(level, message);
         };
         loop {
@@ -1371,7 +1368,6 @@ fn firewall_error(error: String) -> String {
 }
 
 fn log_geo_updater_error(controller: &Controller, message: String) {
-    eprintln!("{message}");
     controller.log(LogLevel::Error, message);
 }
 

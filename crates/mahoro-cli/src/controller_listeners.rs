@@ -150,7 +150,6 @@ impl ControllerListeners {
 }
 
 fn log_error(controller: &Controller, message: String) {
-    eprintln!("{message}");
     controller.log(LogLevel::Error, message);
 }
 

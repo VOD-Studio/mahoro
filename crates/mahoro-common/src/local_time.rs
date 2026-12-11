@@ -22,7 +22,7 @@ pub fn log_now() -> String {
     }
     #[cfg(not(target_os = "android"))]
     {
-        rfc3339_now_seconds()
+        Local::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
     }
 }
 

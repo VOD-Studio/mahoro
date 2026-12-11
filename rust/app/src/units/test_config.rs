@@ -9,7 +9,6 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use clap::ArgMatches;
-use mahoro_common::local_time;
 use mahoro_core::config::parse_and_validate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
@@ -207,7 +206,6 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
         return None;
     };
 
-    let now = local_time::log_now();
     let elapsed_ms = start.elapsed().as_millis();
     let loader = if validated.raw.geodata_loader.is_empty() {
         "memconservative"
@@ -219,11 +217,15 @@ pub fn run(matches: &ArgMatches) -> Option<ExitCode> {
     } else {
         validated.raw.geosite_matcher.as_str()
     };
-    println!("time=\"{now}\" level=info msg=\"Start initial configuration in progress\"");
-    println!("time=\"{now}\" level=info msg=\"Geodata Loader mode: {loader}\"");
-    println!("time=\"{now}\" level=info msg=\"Geosite Matcher implementation: {matcher}\"");
-    println!(
-        "time=\"{now}\" level=info msg=\"Initial configuration complete, total time: {elapsed_ms}ms\""
+    mahoro_cli::log_line("info", "Start initial configuration in progress");
+    mahoro_cli::log_line("info", &format!("Geodata Loader mode: {loader}"));
+    mahoro_cli::log_line(
+        "info",
+        &format!("Geosite Matcher implementation: {matcher}"),
+    );
+    mahoro_cli::log_line(
+        "info",
+        &format!("Initial configuration complete, total time: {elapsed_ms}ms"),
     );
     println!("configuration file {display_path} test is successful");
     Some(ExitCode::SUCCESS)

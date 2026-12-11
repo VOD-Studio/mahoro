@@ -189,10 +189,10 @@ impl LogLevel {
         match s.to_ascii_lowercase().as_str() {
             "debug" => Ok(Self::Debug),
             "info" => Ok(Self::Info),
-            "warning" | "warn" => Ok(Self::Warning),
+            "warning" => Ok(Self::Warning),
             "error" => Ok(Self::Error),
             "silent" => Ok(Self::Silent),
-            _ => Err(format!("invalid log-level: {s}")),
+            _ => Err("invalid log-level".to_owned()),
         }
     }
 

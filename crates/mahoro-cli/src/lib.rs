@@ -39,6 +39,7 @@ use tokio::task::JoinSet;
 use crate::controller_listeners::ControllerListeners;
 use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 use crate::flags::Flags;
+pub use mahoro_api::print_log as log_line;
 
 pub fn run(args: &[String]) -> ExitCode {
     mahoro_common::local_time::initialize();
@@ -189,12 +190,6 @@ pub fn validate_config_at(config: &ValidatedConfig, home: &Path) -> Result<(), S
 
 fn info(message: &str) {
     log_line("info", message);
-}
-
-fn log_line(level: &str, message: &str) {
-    let now = mahoro_common::local_time::log_now();
-    let message = mahoro_core::config::quote_diagnostic(message);
-    println!("time=\"{now}\" level={level} msg={message}");
 }
 
 /// Prints the error log for a failed configuration test.
@@ -512,13 +507,9 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         .await;
 
     let mut background_tasks = JoinSet::new();
-    let log_executor = executor.clone();
     let log_controller = controller.clone();
     background_tasks.spawn(async move {
         while let Some((level, message)) = outbound_events.recv().await {
-            if level as u8 >= log_executor.current().raw.log_level as u8 {
-                log_line(level.as_str(), &message);
-            }
             log_controller.log(level, message);
         }
     });
@@ -558,8 +549,7 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
                         controller.log(LogLevel::Info, "Configuration reloaded");
                     }
                     Err(error) => {
-                        eprintln!("Parse config error: {error}");
-                        controller.log(LogLevel::Error, error);
+                        controller.log(LogLevel::Error, format!("Parse config error: {error}"));
                     }
                 },
             },

@@ -3,6 +3,7 @@
 mod configs;
 mod dns;
 mod doh;
+mod logging;
 mod observable;
 mod proxies;
 mod proxy_providers;
@@ -34,6 +35,7 @@ use tokio::sync::{Mutex, mpsc};
 use tower_http::services::ServeDir;
 
 pub use configs::{ConfigChange, ConfigPatch, TuicServerPatch};
+pub use logging::print_log;
 use observable::Observable;
 
 /// The config and tunnel currently serving new inbound connections.
@@ -133,10 +135,11 @@ impl Controller {
     }
 
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
-        self.logs.publish(LogEvent {
-            level,
-            message: message.into(),
-        });
+        let message = message.into();
+        if level != LogLevel::Silent && level as u8 >= self.runtime.current().raw.log_level as u8 {
+            print_log(level.as_str(), &message);
+        }
+        self.logs.publish(LogEvent { level, message });
     }
 
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
