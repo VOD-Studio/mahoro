@@ -36,6 +36,13 @@ impl fmt::Debug for OnRequestFlushed {
     }
 }
 
+/// Use the URI as the sole authority on an HTTP/2 request.
+///
+/// Insert this in a request's extensions when its Host header is only intended
+/// for an HTTP/1 connection selected by ALPN.
+#[derive(Clone, Copy, Debug)]
+pub struct OmitHost;
+
 /// A compatibility override for the `:authority` pseudo-header of a plain CONNECT.
 #[derive(Clone, Debug)]
 pub struct ConnectAuthority(BytesStr);

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,9 +18,13 @@ use mahoro_transport::sudoku::{
     httpmask,
     httpmask::{
         TunnelMode,
+        authority::{lookup_host, punycode_host, split_host_port, tls_host, url_authority},
         env_proxy::{ProxyEndpoint, ProxyKind, proxy_for},
         proxy_tunnel::{basic_authorization, connect_http, connect_socks5},
-        split_client::{SplitClient, SplitDial, SplitDialed, SplitReady},
+        split_client::{
+            SplitClient, SplitDial, SplitDialed, SplitForwardProxy, SplitHttpRoute, SplitReady,
+            SplitRouteFactory,
+        },
         split_codec::SplitMode,
     },
     multiplex,
@@ -297,7 +301,19 @@ impl Endpoint {
             return Ok(upstream);
         }
         let resolver = context.resolver.proxy_server();
-        let targets = if let Some(family) = self.ip_preference.only() {
+        let targets = if let Some(address) = scoped_socket_address(host, port) {
+            if self
+                .ip_preference
+                .only()
+                .is_some_and(|family| (family == IpFamily::V4) != address.is_ipv4())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "scoped address does not match configured IP family",
+                ));
+            }
+            vec![address]
+        } else if let Some(family) = self.ip_preference.only() {
             resolver
                 .resolve_real_ip_family(host, family)
                 .await
@@ -339,8 +355,8 @@ impl Endpoint {
             host,
         } = &self.mask
         {
-            let target = HttpMaskTarget::new(&self.host, self.port, *tls, host)?;
             if *mode != TunnelMode::WebSocket {
+                let target = HttpMaskTarget::new_split(&self.host, self.port, *tls, host)?;
                 let client = self.split_client(context, pool, &target, *tls)?;
                 let mut early = if pool.is_some() {
                     None
@@ -366,6 +382,7 @@ impl Endpoint {
                 }
                 return result;
             }
+            let target = HttpMaskTarget::new(&self.host, self.port, *tls, host)?;
             let stream = self.dial_tcp(target.port, context).await?;
             let peer = stream.as_ref().remote_ip();
             let stream = self
@@ -423,44 +440,36 @@ impl Endpoint {
         };
         let context = PooledDialContext::new(context);
         let proxy = env_proxy
-            .map(|proxy| SplitProxy::new(proxy, origin_tls.as_ref(), target.server_name))
-            .transpose()?;
-        let forward_proxy = proxy
-            .as_ref()
-            .filter(|proxy| !tls && proxy.endpoint.kind() != ProxyKind::Socks5);
-        let authorization = forward_proxy
-            .and_then(SplitProxy::credentials)
-            .map(|(username, password)| {
-                http::HeaderValue::from_str(&basic_authorization(username, password))
+            .map(|proxy| {
+                SplitProxy::new(
+                    proxy,
+                    origin_tls.as_ref(),
+                    httpmask::authority::tls_host(target.server_name),
+                )
             })
-            .transpose()
-            .map_err(io::Error::other)?;
-        let forward = forward_proxy.is_some();
+            .transpose()?;
         let route = Arc::new(SplitRoute {
             endpoint: self.clone(),
             context: context.clone(),
+            dial_host: target.split_dial_host.to_string(),
             port: target.port,
-            server_name: target.server_name.to_owned(),
-            authority: target.authority.clone(),
+            logical_host: target.logical_host.to_string(),
+            server_name: httpmask::authority::tls_host(target.server_name).to_owned(),
+            authority: target.canonical_authority.clone(),
             origin_tls,
             proxy,
         });
-        let dial: SplitDial = Arc::new(move || {
-            let route = route.clone();
-            Box::pin(async move { route.dial().await })
-        });
-        let client = if forward {
-            SplitClient::new_forward_proxy(
-                &target.authority,
-                &target.host_header,
-                authorization,
-                dial,
-            )?
-        } else if pool.is_some() && env_proxy.is_none() {
-            SplitClient::new_reused(&target.host_header, tls, dial)?
-        } else {
-            SplitClient::new(&target.host_header, tls, dial)?
-        };
+        let initial = route.http_route()?;
+        let redirects: SplitRouteFactory = Arc::new(move |uri| route.redirect(uri));
+        let client = SplitClient::new_routed(
+            &target.uri_authority,
+            &target.authority,
+            &target.host_header,
+            tls,
+            initial,
+            redirects,
+            pool.is_some() && env_proxy.is_none(),
+        )?;
         if let Some(cached) = &mut cached {
             **cached = Some(CachedSplitClient {
                 context,
@@ -537,7 +546,7 @@ impl Endpoint {
             let tls =
                 TlsClient::new_with_trust_roots(system_trust_roots()).map_err(io::Error::other)?;
             Box::new(
-                tls.connect(stream, target.server_name)
+                tls.connect(stream, tls_host(target.server_name))
                     .await
                     .map_err(io::Error::other)?,
             )
@@ -576,7 +585,9 @@ struct CachedSplitClient {
 struct SplitRoute {
     endpoint: Arc<Endpoint>,
     context: PooledDialContext,
+    dial_host: String,
     port: u16,
+    logical_host: String,
     server_name: String,
     authority: String,
     origin_tls: Option<Arc<TlsClient>>,
@@ -584,11 +595,95 @@ struct SplitRoute {
 }
 
 impl SplitRoute {
+    fn http_route(self: &Arc<Self>) -> io::Result<SplitHttpRoute> {
+        let forward_proxy = self
+            .proxy
+            .as_ref()
+            .filter(|proxy| self.origin_tls.is_none() && proxy.endpoint.kind() != ProxyKind::Socks5)
+            .map(|proxy| {
+                let authorization = proxy
+                    .credentials()
+                    .map(|(username, password)| {
+                        http::HeaderValue::from_str(&basic_authorization(username, password))
+                    })
+                    .transpose()
+                    .map_err(io::Error::other)?;
+                Ok::<_, io::Error>(SplitForwardProxy { authorization })
+            })
+            .transpose()?;
+        let route = self.clone();
+        let dial: SplitDial = Arc::new(move || {
+            let route = route.clone();
+            Box::pin(async move { route.dial().await })
+        });
+        Ok(SplitHttpRoute {
+            dial,
+            forward_proxy,
+        })
+    }
+
+    fn redirect(&self, uri: &http::Uri) -> io::Result<SplitHttpRoute> {
+        let tls = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let host = uri
+            .host()
+            .ok_or_else(|| io::Error::other("missing HTTPMask redirect host"))?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        let host = host.replace("%25", "%");
+        let port_text = uri
+            .authority()
+            .and_then(|authority| split_host_port(authority.as_str()))
+            .map(|(_, port)| port)
+            .filter(|port| !port.is_empty())
+            .unwrap_or(if tls { "443" } else { "80" });
+        let port = port_text.parse::<u16>().map_err(io::Error::other)?;
+        let authority = format!("{}:{port_text}", authority_host(&host));
+        let dial_host = if authority == self.authority {
+            self.dial_host.clone()
+        } else {
+            host.clone()
+        };
+        let origin_tls = if tls {
+            Some(if let Some(connector) = &self.origin_tls {
+                connector.clone()
+            } else {
+                Arc::new(
+                    TlsClient::new_with_trust_roots(system_trust_roots())
+                        .map_err(io::Error::other)?,
+                )
+            })
+        } else {
+            None
+        };
+        let proxy = proxy_for(tls, &host, Some(port_text))?
+            .map(|proxy| SplitProxy::new(proxy, self.origin_tls.as_ref(), &self.server_name))
+            .transpose()?;
+        let server_name = if self.origin_tls.is_some() {
+            self.server_name.clone()
+        } else {
+            httpmask::authority::tls_host(&host).to_owned()
+        };
+        Arc::new(Self {
+            endpoint: self.endpoint.clone(),
+            context: self.context.clone(),
+            dial_host,
+            port,
+            logical_host: host,
+            server_name,
+            authority,
+            origin_tls,
+            proxy,
+        })
+        .http_route()
+    }
+
     async fn dial(&self) -> io::Result<SplitDialed> {
         let (host, port) = self
             .proxy
             .as_ref()
-            .map_or((self.endpoint.host.as_str(), self.port), |proxy| {
+            .map_or((self.dial_host.as_str(), self.port), |proxy| {
                 (proxy.endpoint.host.as_str(), proxy.port)
             });
         let context = self.context.context();
@@ -600,7 +695,7 @@ impl SplitRoute {
             }
             stream = match proxy.endpoint.kind() {
                 ProxyKind::Socks5 => {
-                    connect_socks5(stream, &self.server_name, self.port, proxy.credentials())
+                    connect_socks5(stream, &self.logical_host, self.port, proxy.credentials())
                         .await?
                 }
                 _ if self.origin_tls.is_some() => {
@@ -683,6 +778,10 @@ struct HttpMaskTarget<'a> {
     server_name: &'a str,
     host_header: String,
     authority: String,
+    uri_authority: String,
+    canonical_authority: String,
+    logical_host: Cow<'a, str>,
+    split_dial_host: Cow<'a, str>,
 }
 
 impl<'a> HttpMaskTarget<'a> {
@@ -707,25 +806,60 @@ impl<'a> HttpMaskTarget<'a> {
         } else {
             (host_override, original_port.as_str())
         };
+        let authority = url_authority(host, port)?;
         let socket_port = port.parse::<u16>().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid Sudoku HTTPMask port: {port}"),
             )
         })?;
-        let authority_host = authority_host(host);
-        let authority = format!("{authority_host}:{port}");
+        let header_host = authority_host(host);
+        let canonical_authority = format!("{header_host}:{port}");
         let host_header = if port == if tls { "443" } else { "80" } {
-            authority_host.into_owned()
+            header_host.into_owned()
         } else {
-            authority.clone()
+            canonical_authority.clone()
         };
         Ok(Self {
             port: socket_port,
             server_name: host,
             host_header,
+            uri_authority: authority.clone(),
             authority,
+            canonical_authority,
+            logical_host: Cow::Borrowed(host),
+            split_dial_host: Cow::Borrowed(server),
         })
+    }
+
+    fn new_split(
+        server: &'a str,
+        server_port: u16,
+        tls: bool,
+        host_override: &'a str,
+    ) -> io::Result<Self> {
+        let mut target = Self::new(server, server_port, tls, host_override)?;
+        let host = lookup_host(target.server_name);
+        let port = target
+            .port_text()
+            .expect("HTTPMask authority has an explicit port");
+        let uri_host = if host.contains(':') {
+            Cow::Borrowed(host.as_ref())
+        } else {
+            punycode_host(&host)?
+        };
+        let uri_authority = url_authority(&uri_host, port)?;
+        let canonical_authority = format!("{}:{port}", authority_host(&host));
+        target.uri_authority = uri_authority;
+        target.canonical_authority = canonical_authority;
+        target.host_header = punycode_host(&target.host_header)?.into_owned();
+        if host != target.server_name {
+            // Go's custom dialer remaps the original URL authority only if it
+            // matches the canonical address used by the HTTP transport.
+            target.split_dial_host = host.clone();
+        }
+        target.logical_host = host;
+        Ok(target)
     }
 
     fn port_text(&self) -> Option<&str> {
@@ -741,13 +875,111 @@ fn authority_host(host: &str) -> Cow<'_, str> {
     }
 }
 
-fn split_host_port(authority: &str) -> Option<(&str, &str)> {
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, port) = bracketed.split_once("]:")?;
-        (!port.contains(':')).then_some((host, port))
-    } else {
-        let (host, port) = authority.rsplit_once(':')?;
-        (!host.contains(':')).then_some((host, port))
+fn scoped_socket_address(host: &str, port: u16) -> Option<SocketAddr> {
+    let (address, zone) = host.split_once('%')?;
+    if zone.is_empty() {
+        return None;
+    }
+    let address = address.parse::<Ipv6Addr>().ok()?;
+    if let Some(ipv4) = address.to_ipv4_mapped() {
+        return Some(SocketAddr::new(ipv4.into(), port));
+    }
+    let scope = mahoro_net::interfaces::interfaces()
+        .and_then(|table| table.by_name(zone).map(|interface| interface.index))
+        .unwrap_or_else(|_| {
+            let digits = zone.bytes().take_while(u8::is_ascii_digit).count();
+            zone[..digits].parse().unwrap_or(0)
+        });
+    Some(SocketAddrV6::new(address, port, 0, scope).into())
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[test]
+    fn split_idna_lookup_and_wire_host_use_distinct_profiles() {
+        let physical = "127.0.0.2";
+        let raw = "Bücher.Fixture.test:80";
+        let split = HttpMaskTarget::new_split(physical, 18443, false, raw).unwrap();
+        assert_eq!(split.authority, "B%C3%BCcher.Fixture.test:80");
+        assert_eq!(split.uri_authority, "xn--bcher-kva.fixture.test:80");
+        assert_eq!(split.canonical_authority, "xn--bcher-kva.fixture.test:80");
+        assert_eq!(split.host_header, "xn--Bcher-kva.Fixture.test");
+        assert_eq!(split.logical_host, "xn--bcher-kva.fixture.test");
+        assert_eq!(split.split_dial_host, "xn--bcher-kva.fixture.test");
+        assert_eq!(split.port, 80);
+        assert_eq!(split.server_name, "Bücher.Fixture.test");
+
+        let ws = HttpMaskTarget::new(physical, 18443, false, raw).unwrap();
+        assert_eq!(ws.host_header, "Bücher.Fixture.test");
+        assert_eq!(ws.server_name, "Bücher.Fixture.test");
+
+        let ascii =
+            HttpMaskTarget::new_split(physical, 18443, true, "xn--bcher-kva.fixture.test:443")
+                .unwrap();
+        assert_eq!(ascii.split_dial_host, physical);
+        assert_eq!(ascii.server_name, "xn--bcher-kva.fixture.test");
+        assert_eq!(ascii.host_header, "xn--bcher-kva.fixture.test");
+    }
+
+    #[test]
+    fn scoped_ip_and_effective_port_match_the_pinned_wire() {
+        let physical = "127.0.0.2";
+        let scoped = "[fe80::1%fixture]:0443";
+        let split = HttpMaskTarget::new_split(physical, 18443, true, scoped).unwrap();
+        assert_eq!(split.port, 443);
+        assert_eq!(split.port_text(), Some("0443"));
+        assert_eq!(split.uri_authority, "[fe80::1%25fixture]:0443");
+        assert_eq!(split.canonical_authority, "[fe80::1%fixture]:0443");
+        assert_eq!(split.host_header, scoped);
+        assert_eq!(split.split_dial_host, physical);
+        assert_eq!(split.server_name, "fe80::1%fixture");
+
+        let ws = HttpMaskTarget::new(physical, 18443, true, scoped).unwrap();
+        assert_eq!(ws.host_header, scoped);
+        let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "2001:db8::5").unwrap();
+        assert_eq!(ipv6.host_header, "[2001:db8::5]:18443");
+        let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "[2001:db8::5]:80").unwrap();
+        assert_eq!(ipv6.host_header, "[2001:db8::5]");
+    }
+
+    #[test]
+    fn malformed_logical_authorities_fail_before_dial_in_both_modes() {
+        for host in [
+            "[2001:db8::5]",
+            "cover.fixture.test:+80",
+            ":80",
+            "foo bar:80",
+            "foo\nbar:80",
+        ] {
+            assert!(
+                HttpMaskTarget::new("127.0.0.2", 18443, false, host).is_err(),
+                "{host:?}"
+            );
+            assert!(
+                HttpMaskTarget::new_split("127.0.0.2", 18443, false, host).is_err(),
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_resolves_scoped_literals_without_dns() {
+        let address = scoped_socket_address("fe80::1%42", 7440).unwrap();
+        let SocketAddr::V6(address) = address else {
+            panic!("expected IPv6 scope")
+        };
+        assert_eq!(address.ip().to_string(), "fe80::1");
+        assert_eq!(address.port(), 7440);
+        assert_eq!(address.scope_id(), 42);
+        assert_eq!(
+            scoped_socket_address("::ffff:127.0.0.1%42", 7440)
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:7440"
+        );
+        assert!(scoped_socket_address("example.com%42", 7440).is_none());
     }
 }
 

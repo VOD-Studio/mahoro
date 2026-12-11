@@ -18,6 +18,7 @@ use crate::ws::{WsStream, compute_mihomo_ws_accept, compute_ws_accept};
 use super::raw::{PrefixedIo, random_cover_headers, validate_legacy_path_root};
 
 mod auth;
+pub mod authority;
 pub mod env_proxy;
 mod http;
 mod preconnect;

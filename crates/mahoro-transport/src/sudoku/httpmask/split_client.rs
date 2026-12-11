@@ -19,9 +19,12 @@ use super::split_codec::{PULL_CHUNK_BYTES, SplitMode, upload_url};
 
 mod body;
 mod http;
+mod redirect;
 mod request_written;
 
-pub use self::http::{SplitDial, SplitDialed};
+pub use self::http::{
+    SplitDial, SplitDialed, SplitForwardProxy, SplitHttpRoute, SplitRouteFactory,
+};
 
 use self::body::PullBody;
 use self::http::{SessionPaths, Transport, check_status, is_transient};
@@ -38,6 +41,26 @@ const UPLOAD_READY: u8 = 2;
 pub struct SplitClient(Arc<Transport>);
 
 impl SplitClient {
+    pub fn new_routed(
+        authority: &str,
+        url_authority: &str,
+        host: &str,
+        tls: bool,
+        initial: SplitHttpRoute,
+        routes: SplitRouteFactory,
+        preconnect: bool,
+    ) -> io::Result<Self> {
+        Ok(Self(Arc::new(Transport::new_routed(
+            authority,
+            url_authority,
+            host,
+            tls,
+            initial,
+            routes,
+            preconnect,
+        )?)))
+    }
+
     pub fn new(authority: &str, tls: bool, dial: SplitDial) -> io::Result<Self> {
         Ok(Self(Arc::new(Transport::new(authority, tls, dial)?)))
     }

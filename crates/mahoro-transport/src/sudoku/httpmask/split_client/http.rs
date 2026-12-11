@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -7,9 +8,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION};
+use http::header::{
+    ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, PROXY_AUTHORIZATION,
+};
 use http::uri::{Authority, Scheme};
-use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
@@ -26,11 +29,13 @@ use super::super::preconnect::PreparedSockets;
 use super::super::split_authorize::parse_response;
 use super::super::split_codec::SplitMode;
 use super::REQUEST_TIMEOUT;
+use super::redirect::Redirect;
 use super::request_written::{RequestWritten, response_timeout_is_transient};
 use crate::sudoku::raw::{random_cover_headers, validate_legacy_path_root};
 
 const CONTROL_BODY_LIMIT: usize = 4096;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REDIRECT_ORIGINS: usize = 32;
 
 pub struct SplitDialed {
     pub stream: Box<dyn MuxStream>,
@@ -40,6 +45,18 @@ pub struct SplitDialed {
 
 pub type SplitDial =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<SplitDialed>> + Send>> + Send + Sync>;
+
+pub struct SplitHttpRoute {
+    pub dial: SplitDial,
+    pub forward_proxy: Option<SplitForwardProxy>,
+}
+
+pub struct SplitForwardProxy {
+    pub authorization: Option<HeaderValue>,
+}
+
+/// Resolves the logical URL of a redirect to a fresh dial route.
+pub type SplitRouteFactory = Arc<dyn Fn(&Uri) -> io::Result<SplitHttpRoute> + Send + Sync>;
 
 #[derive(Clone)]
 struct Connector {
@@ -79,17 +96,20 @@ impl Service<Uri> for Connector {
 }
 
 pub(super) struct Transport {
-    pool: Mutex<Client<Connector, Full<Bytes>>>,
-    connector: Connector,
-    authority: Authority,
+    initial: Arc<Route>,
+    redirects: Mutex<VecDeque<(Uri, Arc<Route>)>>,
+    factory: Option<SplitRouteFactory>,
+    origin: Uri,
+    url_authority: String,
     host: HeaderValue,
-    scheme: Scheme,
-    forward_proxy: Option<ForwardProxy>,
     closed: CancellationToken,
 }
 
-struct ForwardProxy {
-    authorization: Option<HeaderValue>,
+struct Route {
+    pool: Mutex<Client<Connector, Full<Bytes>>>,
+    connector: Connector,
+    forward_proxy: Option<SplitForwardProxy>,
+    closed: CancellationToken,
 }
 
 impl Transport {
@@ -107,16 +127,12 @@ impl Transport {
         authorization: Option<HeaderValue>,
         dial: SplitDial,
     ) -> io::Result<Self> {
-        let authorization = authorization.map(|mut value| {
-            value.set_sensitive(true);
-            value
-        });
         Self::with_host(
             authority,
             host,
             false,
             dial,
-            Some(ForwardProxy { authorization }),
+            Some(SplitForwardProxy { authorization }),
             false,
         )
     }
@@ -126,38 +142,107 @@ impl Transport {
         host: &str,
         tls: bool,
         dial: SplitDial,
-        forward_proxy: Option<ForwardProxy>,
+        forward_proxy: Option<SplitForwardProxy>,
+        preconnect: bool,
+    ) -> io::Result<Self> {
+        Self::build(
+            (authority, authority),
+            host,
+            tls,
+            SplitHttpRoute {
+                dial,
+                forward_proxy,
+            },
+            None,
+            preconnect,
+        )
+    }
+
+    pub(super) fn new_routed(
+        authority: &str,
+        url_authority: &str,
+        host: &str,
+        tls: bool,
+        initial: SplitHttpRoute,
+        routes: SplitRouteFactory,
+        preconnect: bool,
+    ) -> io::Result<Self> {
+        Self::build(
+            (authority, url_authority),
+            host,
+            tls,
+            initial,
+            Some(routes),
+            preconnect,
+        )
+    }
+
+    fn build(
+        (authority, url_authority): (&str, &str),
+        host: &str,
+        tls: bool,
+        initial: SplitHttpRoute,
+        factory: Option<SplitRouteFactory>,
         preconnect: bool,
     ) -> io::Result<Self> {
         let host = HeaderValue::from_str(host).map_err(invalid_input)?;
-        let authority = authority.parse().map_err(invalid_input)?;
+        let origin = Uri::builder()
+            .scheme(if tls { Scheme::HTTPS } else { Scheme::HTTP })
+            .authority(authority)
+            .path_and_query("/")
+            .build()
+            .map_err(invalid_input)?;
         let closed = CancellationToken::new();
-        let connector = Connector {
-            dial,
-            forward_proxy: forward_proxy.is_some(),
-            prepared: preconnect.then(|| Arc::new(PreparedSockets::new())),
-        };
-        let pool = Mutex::new(new_pool(connector.clone(), closed.clone()));
         Ok(Self {
-            pool,
-            connector,
-            authority,
+            initial: Arc::new(Route::new(initial, preconnect, closed.clone())),
+            redirects: Mutex::new(VecDeque::new()),
+            factory,
+            origin,
+            url_authority: url_authority.to_owned(),
             host,
-            scheme: if tls { Scheme::HTTPS } else { Scheme::HTTP },
-            forward_proxy,
             closed,
         })
     }
 
     pub(super) fn clear_idle(&self) {
-        if let Some(prepared) = &self.connector.prepared {
-            prepared.clear_idle();
+        self.initial.clear_idle();
+        for (_, route) in self
+            .redirects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            route.clear_idle();
         }
-        let mut pool = self
-            .pool
+    }
+
+    fn route(&self, uri: &Uri) -> io::Result<Arc<Route>> {
+        if same_origin(uri, &self.origin) {
+            return Ok(self.initial.clone());
+        }
+        let factory = self
+            .factory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("HTTPMask redirect requires a different dial route"))?;
+        let mut routes = self
+            .redirects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *pool = new_pool(self.connector.clone(), self.closed.clone());
+        if let Some(index) = routes
+            .iter()
+            .position(|(origin, _)| same_origin(origin, uri))
+            && let Some(entry) = routes.remove(index)
+        {
+            let route = entry.1.clone();
+            routes.push_back(entry);
+            return Ok(route);
+        }
+        let route = Arc::new(Route::new(factory(uri)?, false, self.closed.clone()));
+        if routes.len() == MAX_REDIRECT_ORIGINS {
+            routes.pop_front();
+        }
+        routes.push_back((uri.clone(), route.clone()));
+        Ok(route)
     }
 
     pub(super) async fn authorize(
@@ -180,8 +265,8 @@ impl Transport {
             path.push_str("?ed=");
             URL_SAFE_NO_PAD.encode_string(early, &mut path);
         }
-        let _preparation = self.connector.prepared.as_ref().map(|prepared| {
-            let dial = self.connector.dial.clone();
+        let _preparation = self.initial.connector.prepared.as_ref().map(|prepared| {
+            let dial = self.initial.connector.dial.clone();
             prepared.start(None, move || dial())
         });
         let mut retry_delay = Duration::from_millis(50);
@@ -225,26 +310,11 @@ impl Transport {
         payload: Bytes,
     ) -> io::Result<(Response<Incoming>, Option<IpAddr>)> {
         let upload = method == Method::POST && !payload.is_empty();
-        let uri = Uri::builder()
-            .scheme(self.scheme.clone())
-            .authority(self.authority.clone())
-            .path_and_query(path)
-            .build()
-            .map_err(invalid_input)?;
-        let mut req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Full::new(payload))
-            .map_err(invalid_input)?;
-        let headers = req.headers_mut();
-        headers.insert(HOST, self.host.clone());
-        if let Some(authorization) = self
-            .forward_proxy
-            .as_ref()
-            .and_then(|proxy| proxy.authorization.as_ref())
-        {
-            headers.insert(PROXY_AUTHORIZATION, authorization.clone());
-        }
+        let mut parts = self.origin.clone().into_parts();
+        parts.path_and_query = Some(path.parse().map_err(invalid_input)?);
+        let uri = Uri::from_parts(parts).map_err(invalid_input)?;
+        let mut redirect = Redirect::new(uri, method, &self.url_authority, self.host.clone())?;
+        let mut headers = HeaderMap::new();
         for (name, value) in random_cover_headers() {
             let name = HeaderName::from_bytes(name.as_bytes()).expect("static HTTP cover header");
             if name != ACCEPT_ENCODING {
@@ -261,22 +331,56 @@ impl Transport {
                 HeaderValue::from_static(mode.upload_content_type()),
             );
         }
-        let mut capture = capture_connection(&mut req);
-        let pool = self
-            .pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let written = RequestWritten::arm(&mut req);
-        let response = written
-            .wait_for_headers(pool.request(req), REQUEST_TIMEOUT)
-            .await?;
-        let peer = capture
-            .wait_for_connection_metadata()
-            .await
-            .as_ref()
-            .and_then(captured_peer);
-        Ok((response, peer))
+        loop {
+            let route = self.route(&redirect.uri)?;
+            let mut request_headers = headers.clone();
+            let http2_authority = redirect.set_headers(&mut request_headers)?;
+            if let Some(authorization) = route
+                .forward_proxy
+                .as_ref()
+                .and_then(|proxy| proxy.authorization.as_ref())
+            {
+                request_headers.insert(PROXY_AUTHORIZATION, authorization.clone());
+            }
+            // HTTP/1 absolute-form uses its Host, while HTTP/2 keeps IPv6 zones in :authority.
+            let wire_authority = if route.forward_proxy.is_some() {
+                &request_headers[HOST]
+            } else {
+                &http2_authority
+            };
+            let mut parts = redirect.uri.clone().into_parts();
+            parts.authority =
+                Some(Authority::try_from(wire_authority.as_bytes()).map_err(invalid_input)?);
+            let wire_uri = Uri::from_parts(parts).map_err(invalid_input)?;
+            let request_body = if redirect.include_body {
+                payload.clone()
+            } else {
+                request_headers.remove(CONTENT_TYPE);
+                Bytes::new()
+            };
+            let mut req = Request::builder()
+                .method(redirect.method.clone())
+                .uri(wire_uri)
+                .body(Full::new(request_body))
+                .map_err(invalid_input)?;
+            *req.headers_mut() = request_headers;
+            req.extensions_mut().insert(h2::ext::OmitHost);
+            let mut capture = capture_connection(&mut req);
+            let written = RequestWritten::arm(&mut req);
+            let response = written
+                .wait_for_headers(route.client().request(req), REQUEST_TIMEOUT)
+                .await?;
+            if redirect.follow(response.status(), response.headers().get(LOCATION))? {
+                drain_redirect(response).await;
+                continue;
+            }
+            let peer = capture
+                .wait_for_connection_metadata()
+                .await
+                .as_ref()
+                .and_then(captured_peer);
+            return Ok((response, peer));
+        }
     }
 
     pub(super) async fn control(&self, mode: SplitMode, path: &str) -> io::Result<()> {
@@ -310,10 +414,77 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        if let Some(prepared) = &self.connector.prepared {
+        if let Some(prepared) = &self.initial.connector.prepared {
             prepared.close();
         }
         self.closed.cancel();
+    }
+}
+
+impl Route {
+    fn new(route: SplitHttpRoute, preconnect: bool, closed: CancellationToken) -> Self {
+        let mut forward_proxy = route.forward_proxy;
+        if let Some(authorization) = forward_proxy
+            .as_mut()
+            .and_then(|p| p.authorization.as_mut())
+        {
+            authorization.set_sensitive(true);
+        }
+        let connector = Connector {
+            dial: route.dial,
+            forward_proxy: forward_proxy.is_some(),
+            prepared: preconnect.then(|| Arc::new(PreparedSockets::new())),
+        };
+        let pool = Mutex::new(new_pool(connector.clone(), closed.clone()));
+        Self {
+            pool,
+            connector,
+            forward_proxy,
+            closed,
+        }
+    }
+
+    fn client(&self) -> Client<Connector, Full<Bytes>> {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn clear_idle(&self) {
+        if let Some(prepared) = &self.connector.prepared {
+            prepared.clear_idle();
+        }
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pool = new_pool(self.connector.clone(), self.closed.clone());
+    }
+}
+
+fn same_origin(a: &Uri, b: &Uri) -> bool {
+    a.scheme() == b.scheme()
+        && a.authority().map(Authority::as_str) == b.authority().map(Authority::as_str)
+}
+
+async fn drain_redirect(response: Response<Incoming>) {
+    let limit = 2 * 1024;
+    if response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|length| length > limit)
+    {
+        return;
+    }
+    let mut body = response.into_body();
+    let mut received = 0;
+    while received < limit {
+        let Some(Ok(frame)) = body.frame().await else {
+            break;
+        };
+        received += frame.data_ref().map_or(0, Bytes::len);
     }
 }
 
@@ -543,10 +714,7 @@ mod tests {
                 let mut server = BufReader::new(server);
                 let mut line = String::new();
                 server.read_line(&mut line).await.unwrap();
-                assert_eq!(
-                    line,
-                    "GET http://disguise.test:80/cover/session HTTP/1.1\r\n"
-                );
+                assert_eq!(line, "GET http://disguise.test/cover/session HTTP/1.1\r\n");
                 let mut headers = Vec::new();
                 loop {
                     line.clear();
