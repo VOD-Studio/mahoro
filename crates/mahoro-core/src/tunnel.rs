@@ -747,12 +747,12 @@ impl Tunnel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spawn(async move {
+                let (mut delay, mut stale_cache) = initial;
                 loop {
                     tokio::time::sleep(delay).await;
                     let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
                     else {
                         break;
-                let (mut delay, mut stale_cache) = initial;
                     };
                     let force = std::mem::take(&mut stale_cache);
                     if force {
