@@ -19,10 +19,11 @@ use crate::msgs::base::{Payload, PayloadU16};
 use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, HpkeKem};
 use crate::msgs::handshake::{
-    ClientExtensions, ClientHelloPayload, EchConfigContents, EchConfigPayload, Encoding,
-    EncryptedClientHello, EncryptedClientHelloOuter, HandshakeMessagePayload, HandshakePayload,
-    HelloRetryRequest, HpkeKeyConfig, HpkeSymmetricCipherSuite, KeyShareEntry, PresharedKeyBinder,
-    PresharedKeyOffer, Random, ServerHelloPayload, ServerNamePayload,
+    ClientExtensions, ClientExtensionsInput, ClientHelloPayload, EchConfigContents,
+    EchConfigPayload, Encoding, EncryptedClientHello, EncryptedClientHelloOuter,
+    HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, HpkeKeyConfig,
+    HpkeSymmetricCipherSuite, KeyShareEntry, PresharedKeyBinder, PresharedKeyOffer, ProtocolName,
+    Random, ServerHelloPayload, ServerNamePayload,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -162,7 +163,7 @@ impl EchConfig {
         Err(EncryptedClientHelloError::NoCompatibleConfig.into())
     }
 
-    /// Use uTLS's TLS 1.3 cipher filtering and name padding for ClientHelloInner.
+    /// Use uTLS's TLS 1.3 cipher filtering, uncompressed ALPN, and name padding for ClientHelloInner.
     pub fn with_utls_inner_hello(mut self) -> Self {
         self.utls_inner_hello = true;
         self
@@ -173,7 +174,7 @@ impl EchConfig {
         server_name: ServerName<'static>,
         config: &ClientConfig,
     ) -> Result<EchState, Error> {
-        EchState::new(
+        let mut state = EchState::new(
             self,
             server_name.clone(),
             config
@@ -181,7 +182,12 @@ impl EchConfig {
                 .has_certs(),
             config.provider.secure_random,
             config.enable_sni,
-        )
+        )?;
+        if self.utls_inner_hello {
+            state.utls_inner_alpn =
+                ClientExtensionsInput::from_alpn(config.alpn_protocols.clone()).protocols;
+        }
+        Ok(state)
     }
 
     /// Compute the HPKE `SetupBaseS` `info` parameter for this ECH configuration.
@@ -328,6 +334,7 @@ pub(crate) struct EchState {
     // for padding calculations.
     maximum_name_length: u8,
     utls_inner_hello: bool,
+    utls_inner_alpn: Option<Vec<ProtocolName>>,
     // A supported symmetric cipher suite from the ECH configuration we've chosen - this is
     // included in the outer ECH extension.
     cipher_suite: HpkeSymmetricCipherSuite,
@@ -380,6 +387,7 @@ impl EchState {
             outer_name: config_contents.public_name.clone(),
             maximum_name_length: config_contents.maximum_name_length,
             utls_inner_hello: config.utls_inner_hello,
+            utls_inner_alpn: None,
             cipher_suite: config.suite.suite().sym,
             enc,
             inner_hello_random: Random::new(secure_random)?,
@@ -667,6 +675,9 @@ impl EchState {
                             | crate::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
                     )
                 });
+            // The preset applies to the public ClientHello. uTLS writes the application's
+            // configured ALPN list directly into the encrypted hello.
+            inner_hello.protocols = self.utls_inner_alpn.clone();
         }
         inner_hello.order_seed = outer_hello.order_seed;
 
@@ -702,7 +713,12 @@ impl EchState {
                 continue;
             }
 
-            if self.utls_inner_hello && ext == ExtensionType::RenegotiationInfo {
+            if self.utls_inner_hello
+                && matches!(
+                    ext,
+                    ExtensionType::RenegotiationInfo | ExtensionType::ALProtocolNegotiation
+                )
+            {
                 continue;
             }
 
