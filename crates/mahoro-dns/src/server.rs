@@ -9,6 +9,7 @@ use hickory_proto::rr::Name;
 use hickory_proto::serialize::binary::{
     BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError,
 };
+use mahoro_common::buffer_pool::PooledBuffer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
@@ -26,7 +27,7 @@ pub async fn serve_udp(
     socket: UdpSocket,
     resolver: impl Fn() -> Arc<DnsResolver>,
 ) -> io::Result<()> {
-    let mut buffer = vec![0; u16::MAX as usize];
+    let mut buffer = PooledBuffer::new(u16::MAX as usize);
     let mut queries = JoinSet::new();
     loop {
         tokio::select! {
@@ -71,7 +72,7 @@ async fn tcp_client(
     loop {
         let wire = timeout(TCP_IDLE, async {
             let size = stream.read_u16().await?;
-            let mut wire = vec![0; usize::from(size)];
+            let mut wire = PooledBuffer::new(usize::from(size));
             stream.read_exact(&mut wire).await?;
             Ok::<_, io::Error>(wire)
         })
@@ -79,6 +80,7 @@ async fn tcp_client(
         let Some(response) = answer(&resolver(), &wire, false).await else {
             return Ok(());
         };
+        drop(wire);
         let size = u16::try_from(response.len()).map_err(io::Error::other)?;
         timeout(DEFAULT_DNS_TIMEOUT, async {
             stream.write_u16(size).await?;

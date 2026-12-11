@@ -115,6 +115,14 @@ tunnels:
             forced = connection(ctl, stream, "tcp")
             assert (forced["rule"], forced["chains"]) == ("", ["DIRECT", "Pick"]), forced
             assert forced["metadata"]["inboundPort"] == str(forward), forced
+            with socket.create_connection((LOOPBACK, forward), timeout=3) as large:
+                # The server prefixes each read with A, regardless of TCP segmentation.
+                payload = b"b\x00c\xff" * 33000
+                large.sendall(payload)
+                large.shutdown(socket.SHUT_WR)
+                with large.makefile("rb") as response:
+                    received = response.read()
+                assert received.startswith(b"A") and received.replace(b"A", b"") == payload
 
             client = clients.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             client.settimeout(3)
@@ -122,6 +130,9 @@ tunnels:
             other.settimeout(3)
             source = udp_echo(client, forward, b"A", b"one")
             assert udp_echo(client, forward, b"A", b"two") == source
+            for size in (63, 65, 1025, 4097, 8190):
+                payload = (bytes(range(256)) * 32)[:size]
+                assert udp_echo(client, forward, b"A", payload) == source
             other_source = udp_echo(other, forward, b"A", b"another client")
             assert other_source != source
             stats = connection(ctl, client, "udp")
