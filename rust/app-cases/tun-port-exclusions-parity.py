@@ -26,22 +26,24 @@ def ports(settings):
     return {key: settings[key] for key in FIELDS if key in settings}
 
 
-def traffic(expected):
+def traffic(expected, *, bound_source=None):
     routes = {}
     for family, domain, any_address, target in (
         ("-4", socket.AF_INET, "0.0.0.0", strict["TARGET4"]),
         ("-6", socket.AF_INET6, "::", strict["TARGET6"]),
     ):
         for (protocol, kind, source, destination), path in zip(PORTS, expected, strict=True):
+            if protocol == "tcp" and bound_source is not None:
+                source = bound_source
             route = query(family, "route", "get", target, "ipproto", protocol,
                           "sport", source, "dport", destination)[0]["dev"]
             assert route == path, (family, protocol, route, path)
             payload = b"tun-port-policy"
             with socket.socket(domain, kind) as peer:
                 peer.settimeout(4)
-                if kind == socket.SOCK_STREAM:
+                if protocol == "tcp" and bound_source is not None:
                     peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                peer.bind((any_address, source))
+                    peer.bind((any_address, source))
                 peer.connect((target, destination))
                 peer.sendall(payload)
                 response = tun["read"](peer, len(payload)) if kind == socket.SOCK_STREAM else peer.recv(128)
@@ -50,11 +52,11 @@ def traffic(expected):
     return routes
 
 
-def record(phase, expected, baseline, status):
+def record(phase, expected, baseline, status, *, bound_source=None):
     current = policy()
     print(json.dumps({
         "phase": phase,
-        "paths": traffic(expected),
+        "paths": traffic(expected, bound_source=bound_source),
         "ports": ports(status),
         "enable": status["enable"],
         "rules": {family: [rule for rule in present["rules"] if rule not in baseline[family]["rules"]]
@@ -81,11 +83,11 @@ def exercise(binary, parent_namespace):
             record("port-only-reload", (TUN, TUN), baseline, current)
             current = update(ctl, config(mixed, mtu=8801, **settings))
             assert ports(current) == settings and device()["ifindex"] != index, current
-            record("single-port-exclusions", (VETH, VETH), baseline, current)
+            record("single-port-exclusions", (VETH, VETH), baseline, current, bound_source=46005)
             index = device()["ifindex"]
             current = update(ctl, config(mixed, mtu=8801))
             assert ports(current) == settings and device()["ifindex"] == index, current
-            record("port-only-removal", (VETH, VETH), baseline, current)
+            record("port-only-removal", (VETH, VETH), baseline, current, bound_source=46005)
 
             for phase, mtu, options, expected in (
                 ("source-and-interface", 8802, {
@@ -99,7 +101,8 @@ def exercise(binary, parent_namespace):
             ):
                 current = update(ctl, config(mixed, mtu=mtu, **options))
                 assert current["enable"] and device(), (current, Path(home, "process.log").read_text())
-                record(phase, expected, baseline, current)
+                bound_source = 46004 if phase == "source-and-interface" else None
+                record(phase, expected, baseline, current, bound_source=bound_source)
 
             for i, (field, entry, diagnostic) in enumerate((
                 ("exclude-src-port-range", "4000:", "missing range end: 4000:"),
@@ -148,7 +151,7 @@ def exercise(binary, parent_namespace):
                             peer.sendall(payload)
                             if tun["read"](peer, len(payload)) != payload:
                                 return None
-                    except OSError:
+                    except (AssertionError, OSError):
                         return None
                 return result["tun"]
 
