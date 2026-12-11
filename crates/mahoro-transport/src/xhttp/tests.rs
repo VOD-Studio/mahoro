@@ -265,6 +265,76 @@ async fn every_mode_echoes_over_http1_and_http2() {
 }
 
 #[tokio::test]
+async fn dial_waits_for_current_request_and_cancels_a_pending_connection() {
+    let config = Config {
+        path: "/cancel".to_owned(),
+        host: "localhost".to_owned(),
+        mode: "stream-one".to_owned(),
+        ..Config::default()
+    };
+    let (address, _server) = echo_server(config.clone()).await;
+    let dial = tcp_dial(address);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let (pending_started, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (pending_dropped, mut dropped) = tokio::sync::mpsc::channel(1);
+    let transport = Transport::new(
+        HttpVersion::Http1,
+        0,
+        Arc::new(move || {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                return dial();
+            }
+            let pending_started = pending_started.clone();
+            let pending_dropped = pending_dropped.clone();
+            Box::pin(async move {
+                struct NotifyDrop(tokio::sync::mpsc::Sender<()>);
+
+                impl Drop for NotifyDrop {
+                    fn drop(&mut self) {
+                        let _ = self.0.try_send(());
+                    }
+                }
+
+                let _pending = NotifyDrop(pending_dropped);
+                pending_started.send(()).unwrap();
+                std::future::pending().await
+            })
+        }),
+    );
+    let client = Client::new(config, false).unwrap();
+    let reuse = client.reuse_set();
+    let make = || transport.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut first = client.dial(&reuse, &make, None).await.unwrap();
+        assert_eq!(first.peer(), Some(address.ip()));
+        first.write_all(b"before").await.unwrap();
+        let mut echo = [0; 6];
+        first.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"before");
+
+        {
+            let mut second = std::pin::pin!(client.dial(&reuse, &make, None));
+            tokio::select! {
+                () = async { assert_eq!(started.recv().await, Some(())); } => {}
+                _ = &mut second => panic!("new request returned before its connection"),
+            }
+            std::future::poll_fn(|cx| {
+                use std::future::Future as _;
+                assert!(second.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        assert_eq!(dropped.recv().await, Some(()));
+        first.write_all(b"after!").await.unwrap();
+        first.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"after!");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn reused_transports_share_connections() {
     let (address, _server) = echo_server(Config {
         path: "/r".to_owned(),
