@@ -10,7 +10,6 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
 use mahoro_common::constant::LogLevel;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{ApiError, Controller, is_websocket};
@@ -104,26 +103,24 @@ pub async fn logs(
     };
     let structured = param(&query, "format") == Some("structured");
     let stream = stream::unfold(state.logs.subscribe(), move |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(event) if event.level as u8 >= level as u8 => {
-                    let text = if structured {
-                        let level = if event.level == LogLevel::Warning {
-                            "warn"
-                        } else {
-                            event.level.as_str()
-                        };
-                        json!({"time": mahoro_common::local_time::clock_now(), "level": level,
-                            "message": event.message, "fields": []})
-                    } else {
-                        json!({"type": event.level, "payload": event.message})
-                    };
-                    return Some((text, rx));
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
-                _ => {}
+        while let Some(event) = rx.recv().await {
+            if (event.level as u8) < level as u8 {
+                continue;
             }
+            let text = if structured {
+                let level = if event.level == LogLevel::Warning {
+                    "warn"
+                } else {
+                    event.level.as_str()
+                };
+                json!({"time": mahoro_common::local_time::clock_now(), "level": level,
+                    "message": event.message, "fields": []})
+            } else {
+                json!({"type": event.level, "payload": event.message})
+            };
+            return Some((text, rx));
         }
+        None
     });
     Ok(stream_response(websocket_upgrade(&request, ws), stream))
 }

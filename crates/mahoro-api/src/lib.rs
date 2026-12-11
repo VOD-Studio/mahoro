@@ -3,6 +3,7 @@
 mod configs;
 mod dns;
 mod doh;
+mod observable;
 mod proxies;
 mod proxy_providers;
 mod rule_providers;
@@ -29,10 +30,11 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tower_http::services::ServeDir;
 
 pub use configs::{ConfigChange, ConfigPatch, TuicServerPatch};
+use observable::Observable;
 
 /// The config and tunnel currently serving new inbound connections.
 #[derive(Clone)]
@@ -77,7 +79,7 @@ pub trait ConfigRuntime: Send + Sync {
 #[derive(Clone)]
 pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
-    logs: broadcast::Sender<LogEvent>,
+    logs: Arc<Observable<LogEvent>>,
     local_socket: bool,
     embed_mode: bool,
     restart: Option<Arc<Restart>>,
@@ -98,7 +100,6 @@ impl Restart {
     }
 }
 
-#[derive(Clone)]
 struct LogEvent {
     level: LogLevel,
     message: String,
@@ -109,7 +110,7 @@ impl Controller {
         mahoro_common::local_time::initialize();
         Self {
             runtime,
-            logs: broadcast::channel(1024).0,
+            logs: Arc::new(Observable::new(1024)),
             local_socket: false,
             embed_mode: cfg!(all(target_os = "android", feature = "android-cmfa")),
             restart: None,
@@ -132,7 +133,7 @@ impl Controller {
     }
 
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
-        let _ = self.logs.send(LogEvent {
+        self.logs.publish(LogEvent {
             level,
             message: message.into(),
         });
