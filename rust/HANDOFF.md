@@ -976,7 +976,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 关闭 `auto-redirect` 时，Linux TUN 校验 `include-mac-address` 和 `exclude-mac-address` 并按常规策略选路。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 27 项 PATCH 对照，包括多种合法地址格式、非法值的诊断与恢复。[MAC 字段与控制面对照](app-cases/tun-controller-patch-parity.py)
 - Linux TUN 对 `loopback-address` 中的目的地址交换 TCP 包源和目的地址后交回内核。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过十组对照，覆盖四种栈、GSO 开关、双栈大块 TCP 数据、普通 UDP，以及只更新回环地址时复用接口、修改 MTU 后应用新设置。[TUN 回环地址实机对照](app-cases/tun-loopback-parity.py)
 - Linux TUN 在 `DISABLE_NFTABLES=true` 时支持 iptables 自动重定向。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过六组实机对照，覆盖双栈规则、TCP 转发和原始目的地址、普通 UDP、DNS DNAT 规则、重载与退出清理。Rust 在已有同名链时回滚本次创建的规则并保留原链。[iptables 自动重定向对照](app-cases/tun-auto-redirect-iptables-parity.py)
-- Linux TUN 默认通过 nftables 安装静态自动重定向规则，运行时需要能从 `PATH` 调用 `nft`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过九组隔离网络对照，涵盖双栈 TCP 重定向和原始目的地址、普通 UDP、入接口和静态前缀、DNS DNAT、控制面停用与退出。本地网段集合随 TUN 重建刷新，和固定版一致。Rust 事务式安装规则，并在同名表冲突时保留已有表。[nftables 自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
+- Linux TUN 默认通过 nftables 安装静态自动重定向规则，运行时可使用 `PATH` 中的 `nft` 或系统 `libnftables.so.1`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过九组隔离网络对照，涵盖双栈 TCP 重定向和原始目的地址、普通 UDP、入接口和静态前缀、DNS DNAT、控制面停用与退出。本地网段集合随 TUN 重建刷新，和固定版一致。Rust 事务式安装规则，并在同名表冲突时保留已有表。[nftables 自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 自动重定向在入接口规则之后处理以太网源 MAC。三套实现的五组新增对照验证了单地址、多地址集合、不同写法、筛选优先级，以及独立入站网络中的实际重定向和直通流量。八字节和二十字节地址的 nftables 表达仍由参考后端处理。[MAC 流量对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 单栈配置按已启用的地址族重定向 TCP，`strict-route` 为缺失的地址族添加 prerouting 拒绝规则。三套实现新增五项实机对照，验证 IPv4 单栈宽松与严格模式、IPv6 入站探针命中拒绝计数器、双栈严格模式，以及 IPv6 单栈命名监听重载清理。[单栈与严格路由对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 自动重定向按地址族排除 `loopback-address`，让匹配的 TCP 继续由 TUN 反射。三套实现的四组新增对照覆盖单族筛选、双栈反射、含 zone 的 IPv6 集合元素、普通 UDP、仅修改 loopback 的 PATCH，以及下次重建时清除旧集合。[loopback 与自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
@@ -986,6 +986,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Provider 标记模式支持 `loopback-address`。两组新增对照覆盖仅 IPv4 配置和双栈配置，核对 output 与 prerouting 路由规则，用内核计数器确认真实 TCP 流量进入反射路径，并验证 UDP 继续按 Provider 规则选路。[Provider 与 loopback 对照](app-cases/tun-provider-redirect-parity.py)
 - Provider 标记模式支持 UID 包含和排除筛选。三套实现各通过五组新增用例，覆盖单 UID、范围、固定版的区间字节序、重叠范围启动失败后恢复，以及真实双栈 TCP/UDP 的转发和绕过。[Provider 与 UID 对照](app-cases/tun-provider-redirect-parity.py)
 - OpenWrt firewall4 集成会写入自有 TUN include 并重载规则。三套实现各通过七组对照，以隔离网络和挂载命名空间、模拟 fw4 命令及真实 nftables 规则验证双栈流量、重建、重载失败回滚、停用和退出。Rust 在同名 include 已存在时保留原文件。验证环境使用模拟 fw4，尚未覆盖实体 OpenWrt 路由器。[firewall4 对照](app-cases/tun-fw4-parity.py)
+- 移除进程 `PATH` 中的 `nft` 后，Mahoro 和 Front Door 通过系统 libnftables 执行同一组 JSON 事务。三套实现各通过 14 项 Provider 和 7 项 firewall4 实机对照，普通 TUN 回归还验证了两个依赖均不可用时的 Front Door 回退。[Provider 对照](app-cases/tun-provider-redirect-parity.py) · [firewall4 对照](app-cases/tun-fw4-parity.py)
 - TUN 的 nftables 自动重定向、动态 Provider 地址集合和 MAC 过滤，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

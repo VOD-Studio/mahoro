@@ -1,13 +1,14 @@
 //! Linux TUN redirection through an owned nftables table.
 
 mod fw4;
+mod library;
 mod providers;
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +21,7 @@ use mahoro_net::interfaces::{flush_interface_cache, interfaces};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use self::library::NftLibrary;
 use self::providers::{ProviderPlan, ProviderUpdates};
 use super::{RouteFilters, mac_address_digits, route_prefixes};
 use crate::executor::Live;
@@ -40,7 +42,7 @@ pub(super) fn supports(tun: &RawTun) -> bool {
         .iter()
         .chain(&tun.exclude_mac_address)
         .all(|address| mac_address_digits(address).is_none_or(|digits| digits == 12))
-        && find_program("nft").is_some()
+        && Backend::select().is_some()
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {
@@ -54,9 +56,36 @@ fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 pub(super) struct Table {
-    active: Arc<Mutex<bool>>,
+    kernel: Arc<KernelTable>,
     updates: Option<ProviderUpdates>,
     _fw4: Option<fw4::IncludeFile>,
+}
+
+struct KernelTable {
+    backend: Backend,
+    active: Mutex<bool>,
+}
+
+enum Backend {
+    Program(PathBuf),
+    Library(NftLibrary),
+}
+
+impl Backend {
+    fn select() -> Option<Self> {
+        find_program("nft")
+            .map(Self::Program)
+            .or_else(|| NftLibrary::open().ok().map(Self::Library))
+    }
+
+    fn apply(&self, commands: &[Value]) -> Result<(), String> {
+        let input =
+            serde_json::to_vec(&json!({"nftables":commands})).map_err(|error| error.to_string())?;
+        match self {
+            Self::Program(path) => apply_command(path, &input),
+            Self::Library(library) => library.apply(input),
+        }
+    }
 }
 
 impl Table {
@@ -69,6 +98,7 @@ impl Table {
         marks: Option<TunRedirectMarks>,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
+        let backend = Backend::select().ok_or("nftables backend is unavailable")?;
         let families = [
             !options.inet4_address.is_empty(),
             !options.inet6_address.is_empty(),
@@ -97,19 +127,22 @@ impl Table {
         )?;
         let device = device.to_owned();
         let mut table = tokio::task::spawn_blocking(move || {
-            apply(&commands)?;
+            backend.apply(&commands)?;
             let mut table = Self {
-                active: Arc::new(Mutex::new(true)),
+                kernel: Arc::new(KernelTable {
+                    backend,
+                    active: Mutex::new(true),
+                }),
                 updates: None,
                 _fw4: None,
             };
-            table._fw4 = fw4::IncludeFile::install(&device)?;
+            table._fw4 = fw4::IncludeFile::install(&device, &table.kernel.backend)?;
             Ok::<_, String>(table)
         })
         .await
         .map_err(|error| error.to_string())??;
         if let Some((plan, updates, snapshot)) = providers {
-            table.updates = Some(plan.watch(live, updates, snapshot, table.active.clone()));
+            table.updates = Some(plan.watch(live, updates, snapshot, table.kernel.clone()));
         }
         Ok(table)
     }
@@ -125,12 +158,13 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         let mut active = self
+            .kernel
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *active = false;
         let delete = json!({"delete":{"table":{"family":"inet","name":TABLE}}});
-        if let Err(error) = apply(&[delete]) {
+        if let Err(error) = self.kernel.backend.apply(&[delete]) {
             warn("clean up TUN nftables table", &error);
         }
     }
@@ -703,10 +737,8 @@ fn local_prefixes() -> Result<[Vec<IpNet>; 2], String> {
     Ok(prefixes.map(|prefixes| IpNet::aggregate(&prefixes)))
 }
 
-fn apply(commands: &[Value]) -> Result<(), String> {
-    let input =
-        serde_json::to_vec(&json!({"nftables":commands})).map_err(|error| error.to_string())?;
-    let mut child = Command::new("nft")
+fn apply_command(path: &Path, input: &[u8]) -> Result<(), String> {
+    let mut child = Command::new(path)
         .args(["-j", "-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -717,7 +749,7 @@ fn apply(commands: &[Value]) -> Result<(), String> {
         .stdin
         .take()
         .expect("piped nft stdin")
-        .write_all(&input);
+        .write_all(input);
     let result = child
         .wait_with_output()
         .map_err(|error| format!("nft: {error}"))?;

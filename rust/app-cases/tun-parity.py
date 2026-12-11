@@ -357,7 +357,9 @@ def unavailable(binary, front_door):
     with tempfile.TemporaryDirectory(prefix="mahoro-tun-unavailable-") as home:
         config_path = Path(home, "config.yaml")
         config_path.write_text(config(**{"auto-redirect": True, "auto-route": True, "dns-mode": "disabled"}))
-        env = os.environ | {"DISABLE_NFTABLES": "false", "PATH": home}
+        # Isolate both nftables loaders while the embedded reference uses netlink directly.
+        Path(home, "libnftables.so.1").touch()
+        env = os.environ | {"DISABLE_NFTABLES": "false", "PATH": home, "LD_LIBRARY_PATH": home}
         result = subprocess.run([binary, "-d", home, "-f", str(config_path)], capture_output=True,
                                 env=env, text=True, timeout=30)
         assert result.returncode != 0 and "TUN auto-redirect is unavailable" in result.stdout + result.stderr, result

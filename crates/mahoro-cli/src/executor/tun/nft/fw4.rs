@@ -4,9 +4,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use super::{find_program, warn};
+use serde_json::json;
+
+use super::{Backend, find_program, warn};
 
 const RULE_PATH: &str = "/etc/nftables.d/0-mihomo-auto-redirect.nft";
 
@@ -16,17 +18,12 @@ pub(super) struct IncludeFile {
 }
 
 impl IncludeFile {
-    pub(super) fn install(device: &str) -> Result<Option<Self>, String> {
+    pub(super) fn install(device: &str, backend: &Backend) -> Result<Option<Self>, String> {
         let Some(executable) = find_program("fw4") else {
             return Ok(None);
         };
-        let present = Command::new("nft")
-            .args(["list", "table", "inet", "fw4"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !present {
+        let list = json!({"list":{"table":{"family":"inet","name":"fw4"}}});
+        if backend.apply(&[list]).is_err() {
             return Ok(None);
         }
 

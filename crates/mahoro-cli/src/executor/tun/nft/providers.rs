@@ -1,6 +1,6 @@
 //! Live rule-provider address sets for nftables marked routing.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use mahoro_core::{config::RawTun, tunnel::Tunnel};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use super::{TABLE, UidExclusion, apply, elements, warn};
+use super::{KernelTable, TABLE, UidExclusion, elements, warn};
 use crate::executor::Live;
 
 const SETS: [&str; 4] = [
@@ -119,10 +119,10 @@ impl ProviderPlan {
         live: watch::Receiver<Arc<Live>>,
         updates: watch::Receiver<()>,
         snapshot: Snapshot,
-        active: Arc<Mutex<bool>>,
+        kernel: Arc<KernelTable>,
     ) -> ProviderUpdates {
         let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(self.run(live, updates, snapshot, active, done));
+        let task = tokio::spawn(self.run(live, updates, snapshot, kernel, done));
         ProviderUpdates { stop, task }
     }
 
@@ -131,7 +131,7 @@ impl ProviderPlan {
         mut live: watch::Receiver<Arc<Live>>,
         mut updates: watch::Receiver<()>,
         mut snapshot: Snapshot,
-        active: Arc<Mutex<bool>>,
+        kernel: Arc<KernelTable>,
         mut stop: oneshot::Receiver<()>,
     ) {
         loop {
@@ -162,13 +162,14 @@ impl ProviderPlan {
             if commands.is_empty() {
                 continue;
             }
-            let active = active.clone();
+            let kernel = kernel.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let active = active
+                let active = kernel
+                    .active
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *active {
-                    apply(&commands)?;
+                    kernel.backend.apply(&commands)?;
                 }
                 Ok::<_, String>(())
             })

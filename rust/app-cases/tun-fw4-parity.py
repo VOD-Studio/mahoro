@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -20,8 +21,8 @@ FW4 = """#!/bin/sh
 set -eu
 test "$1" = reload
 printf 'reload\n' >> "$FW4_TEST_LOG"
-if test -f "$FW4_TEST_LOG.fail"; then
-  rm "$FW4_TEST_LOG.fail"
+if test -s "$FW4_TEST_LOG.fail"; then
+  : > "$FW4_TEST_LOG.fail"
   echo 'test reload failure' >&2
   exit 23
 fi
@@ -29,7 +30,7 @@ include=""
 if test -f /etc/nftables.d/0-mihomo-auto-redirect.nft; then
   include='include "/etc/nftables.d/0-mihomo-auto-redirect.nft"'
 fi
-nft -f - <<EOF
+"$FW4_TEST_NFT" -f - <<EOF
 flush table inet fw4
 table inet fw4 {
   $include
@@ -53,7 +54,7 @@ def installed_rules():
             if "rule" in row and row["rule"].get("comment", "").startswith("!mihomo:")]
 
 
-def run(binary, parent_net, parent_mount, native):
+def run(binary, parent_net, parent_mount, native, without_nft_command):
     assert str(Path("/proc/self/ns/net").readlink()) != parent_net
     assert str(Path("/proc/self/ns/mnt").readlink()) != parent_mount
     os.umask(0o022)
@@ -68,13 +69,13 @@ def run(binary, parent_net, parent_mount, native):
         subprocess.run(["mount", "--bind", private_etc, "/etc"], check=True)
         try:
             assert RULE_PATH.parent.stat().st_ino == includes.stat().st_ino
-            checks = exercise(binary, directory, native)
+            checks = exercise(binary, directory, native, without_nft_command)
         finally:
             subprocess.run(["umount", "/etc"], check=True)
     print(json.dumps(checks), flush=True)
 
 
-def exercise(binary, directory, native):
+def exercise(binary, directory, native, without_nft_command):
     fallback, trace = directory / "fallback.log", directory / "fw4.log"
     fw4 = directory / "fw4"
     fw4.write_text(FW4)
@@ -82,7 +83,8 @@ def exercise(binary, directory, native):
     resolver = directory / "resolvectl"
     resolver.write_text("#!/bin/sh\nexit 0\n")
     resolver.chmod(0o755)
-    env = {"DISABLE_NFTABLES": "false", "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+    path = str(directory) if without_nft_command else str(directory) + os.pathsep + os.environ["PATH"]
+    env = {"DISABLE_NFTABLES": "false", "PATH": path, "FW4_TEST_NFT": shutil.which("nft"),
            "RUST_ANYTHING_FALLBACK_LOG": str(fallback), "FW4_TEST_LOG": str(trace)}
     nft["nft"]("add", "table", "inet", "fw4")
     subprocess.run([fw4, "reload"], check=True, env=os.environ | env)
@@ -127,7 +129,7 @@ def exercise(binary, directory, native):
         assert not RULE_PATH.exists() and not installed_rules()
         checks.append(["disable", len(trace.read_text().splitlines())])
 
-        trace.with_suffix(".log.fail").touch()
+        trace.with_suffix(".log.fail").write_text("fail\n")
         assert strict["update"](ctl, config).get("enable") is False
         assert "test reload failure" in Path(home, "process.log").read_text()
         assert device() is None and strict["policy"]() == baseline and not nft["table"]()
@@ -159,6 +161,7 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
     parser.add_argument("--front-door")
+    parser.add_argument("--without-nft-command", action="store_true")
     args = parser.parse_args()
     parent = [str(Path(f"/proc/self/ns/{kind}").readlink()) for kind in ("net", "mnt")]
     expected = None
@@ -166,7 +169,8 @@ def main():
         if binary is None:
             continue
         command = ["unshare", "--user", "--map-root-user", "--net", "--mount", "--propagation",
-                   "private", sys.executable, __file__, "--isolated", str(Path(binary).resolve()), *parent, kind]
+                   "private", sys.executable, __file__, "--isolated", str(Path(binary).resolve()), *parent, kind,
+                   "library" if args.without_nft_command else "path"]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode:
             print(result.stdout)
@@ -183,7 +187,7 @@ def main():
 
 if __name__ == "__main__":
     match sys.argv[1:]:
-        case ["--isolated", binary, parent_net, parent_mount, kind]:
-            run(binary, parent_net, parent_mount, kind != "reference")
+        case ["--isolated", binary, parent_net, parent_mount, kind, backend]:
+            run(binary, parent_net, parent_mount, kind != "reference", backend == "library")
         case _:
             main()
