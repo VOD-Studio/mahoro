@@ -67,6 +67,18 @@ impl Drop for DoqSession {
     }
 }
 
+struct CancelExchange<'a>(Option<&'a Connection>);
+
+impl Drop for CancelExchange<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0 {
+            // Mihomo expires the active stream and closes its cached carrier when
+            // cancellation interrupts the exchange. The pool will redial next time.
+            connection.close(1u8.into(), b"");
+        }
+    }
+}
+
 impl DoqClient {
     fn new(target: &TlsUpstream, tls: &TlsClientOptions) -> Result<Self, DnsError> {
         let mut transport = quinn::TransportConfig::default();
@@ -97,7 +109,13 @@ impl DoqClient {
         let (mut connection, reused) = self.connection(open).await?;
         let mut retries = if reused { 2 } else { 0 };
         loop {
-            let mut response = match exchange_stream(&connection, &frame).await {
+            let result = {
+                let mut cancel = CancelExchange(Some(&connection));
+                let result = exchange_stream(&connection, &frame).await;
+                cancel.0 = None;
+                result
+            };
+            let mut response = match result {
                 Ok(response) => response,
                 Err(error) => {
                     let reason = connection.close_reason();

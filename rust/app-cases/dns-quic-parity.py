@@ -67,8 +67,8 @@ dns:
 """ + (tls["tls_config"](certificate) if certificate else "")
 
 
-def expect_error(ctl, name):
-    status, _, data = request(ctl, "GET", f"/dns/query?name={name}&type=A")
+def expect_error(ctl, name, *, timeout=5):
+    status, _, data = request(ctl, "GET", f"/dns/query?name={name}&type=A", timeout=timeout)
     assert status == 500 and "Answer" not in data, (name, status, data)
 
 
@@ -123,6 +123,24 @@ def exercise(binary, port, events, certificate):
     print(f"{binary}: DoQ certificate checks, bootstrap, stream reuse, retry and framing passed")
 
 
+def check_timeout(binary, port, events, certificate):
+    ctl, mixed = free_ports(2)
+    upstream = f"quic://{LOOPBACK}:{port}"
+    payload = config(mixed, upstream, upstream, certificate)
+    with daemon(binary, payload, ctl, mixed):
+        replace(ctl, payload)
+        expect_answer(ctl, "before-timeout.test", ANSWER)
+        expect_error(ctl, "stall.test", timeout=10)
+        expect_answer(ctl, "after-timeout.test", ANSWER)
+    queries = {}
+    for event in events:
+        if event["event"] == "query":
+            queries.setdefault(event["label"], event["connection"])
+    assert queries["stall"] == queries["before-timeout"], events
+    assert queries["after-timeout"] != queries["stall"], events
+    print(f"{binary}: DoQ timeout retires the carrier and the next query reconnects")
+
+
 def check_ipv6(binary, port, certificate):
     ctl, mixed = free_ports(2)
     endpoint = f"quic://[::1]:{port}#name-cert-verify=peer.test"
@@ -137,6 +155,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--timeout-only", action="store_true", help="check retirement after a timed-out query")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-doq-") as tmp:
         executable = go_server(tmp)
@@ -144,10 +163,14 @@ def main():
             for binary in (args.original, args.build):
                 if binary:
                     binary = str(Path(binary).resolve())
+                    if not args.timeout_only:
+                        with server(executable, cert, key) as (port, events):
+                            exercise(binary, port, events, cert.read_text())
                     with server(executable, cert, key) as (port, events):
-                        exercise(binary, port, events, cert.read_text())
-                    with server(executable, cert, key, "[::1]:0") as (port, _):
-                        check_ipv6(binary, port, cert.read_text())
+                        check_timeout(binary, port, events, cert.read_text())
+                    if not args.timeout_only:
+                        with server(executable, cert, key, "[::1]:0") as (port, _):
+                            check_ipv6(binary, port, cert.read_text())
 
 
 if __name__ == "__main__":

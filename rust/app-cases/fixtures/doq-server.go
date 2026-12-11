@@ -26,6 +26,7 @@ var (
 	log         = json.NewEncoder(os.Stdout)
 	logMu       sync.Mutex
 	reconnected atomic.Bool
+	stalled     atomic.Bool
 )
 
 func emit(event map[string]any) {
@@ -62,6 +63,10 @@ func answer(conn *quic.Conn, stream *quic.Stream, connection int) error {
 	emit(map[string]any{"event": "query", "connection": connection, "label": label, "type": question.Qtype})
 	if label == "reconnect" && reconnected.CompareAndSwap(false, true) {
 		return conn.CloseWithError(0, "renew")
+	}
+	if label == "stall" && stalled.CompareAndSwap(false, true) {
+		<-conn.Context().Done()
+		return nil
 	}
 	reply := dnsReply(&req, label)
 	wire, err := reply.Pack()

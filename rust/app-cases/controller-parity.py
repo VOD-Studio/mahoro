@@ -183,13 +183,13 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
                         process.wait()
 
 
-def request(port, method, path, body=None, auth=BEARER, headers=None, *, http10=False):
+def request(port, method, path, body=None, auth=BEARER, headers=None, *, http10=False, timeout=5):
     fields = {} if headers is None else dict(headers)
     if auth is not None:
         fields["Authorization"] = auth
     if isinstance(body, dict):
         body = json.dumps(body)
-    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=5)
+    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=timeout)
     if http10:
         connection._http_vsn, connection._http_vsn_str = 10, "HTTP/1.0"
     try:
