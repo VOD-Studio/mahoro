@@ -112,7 +112,7 @@ impl GeoRuntime {
         {
             let _file = kind.lock(&self.home).await;
             match kind
-                .ensure_available(&self.settings, &self.home, tunnel.as_deref())
+                .ensure_available(&self.settings, &self.home, tunnel.as_ref())
                 .await
             {
                 Ok(true) => self.invalidate(kind),

@@ -13,6 +13,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mahoro_common::metadata::Metadata;
+use mahoro_core::inner;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::ca::default_crypto_provider;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -31,7 +32,7 @@ pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata) -> ForwardClient {
         .pool_max_idle_per_host(2)
         .build(TunnelConnector {
             tunnel,
-            inbound,
+            inbound: Some(inbound),
             upstream: None,
         })
 }
@@ -39,20 +40,15 @@ pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata) -> ForwardClient {
 #[derive(Clone)]
 pub(crate) struct TunnelConnector {
     tunnel: Arc<Tunnel>,
-    inbound: Metadata,
+    inbound: Option<Metadata>,
     upstream: Option<(Uri, TlsConnector)>,
 }
 
 impl TunnelConnector {
-    pub(crate) fn fixed(
-        tunnel: Arc<Tunnel>,
-        inbound: Metadata,
-        target: Uri,
-        tls: TlsConnector,
-    ) -> Self {
+    pub(crate) fn fixed(tunnel: Arc<Tunnel>, target: Uri, tls: TlsConnector) -> Self {
         Self {
             tunnel,
-            inbound,
+            inbound: None,
             upstream: Some((target, tls)),
         }
     }
@@ -68,7 +64,7 @@ impl Service<Uri> for TunnelConnector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let mut metadata = self.inbound.clone();
+        let inbound = self.inbound.clone();
         let tunnel = self.tunnel.clone();
         let (uri, upstream_tls) = self.upstream.as_ref().map_or((uri, None), |(target, tls)| {
             (target.clone(), Some(tls.clone()))
@@ -81,15 +77,13 @@ impl Service<Uri> for TunnelConnector {
                     io::Error::new(io::ErrorKind::InvalidInput, "missing upstream host")
                 })?
                 .trim_matches(['[', ']']);
-            set_destination(
-                &mut metadata,
-                host,
-                uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
-            );
-            let (client, server) = tokio::io::duplex(32 * 1024);
-            tokio::spawn(async move {
-                let _ = tunnel.handle_tcp(server, metadata).await;
-            });
+            let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+            let client = if let Some(mut metadata) = inbound {
+                set_destination(&mut metadata, host, port);
+                inner::relay_tcp(&tunnel, metadata)
+            } else {
+                inner::connect_tcp(&tunnel, host, port, "")
+            };
             let (stream, h2): (Box<dyn Transport>, bool) = if secure {
                 let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
                 let connector = match upstream_tls.as_ref() {

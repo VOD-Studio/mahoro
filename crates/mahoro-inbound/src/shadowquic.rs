@@ -2,9 +2,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_common::metadata::{InboundType, Network};
+use mahoro_core::inner;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::shadowquic::{
     Association, FALLBACK_IDLE_TIMEOUT, FallbackFlow, FallbackReply, Request,
 };
@@ -81,47 +82,30 @@ pub async fn forward_fallback(
     proxy: &str,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
-    let mut metadata = Metadata {
-        inbound_type: InboundType::Inner,
-        network: Network::Udp,
-        dst_port: target.port(),
-        special_proxy: proxy.to_owned(),
-        process: "mihomo".to_owned(),
-        ..Default::default()
-    };
-    if let Some(address) = target.to_socket_addr() {
-        metadata.dst_ip = Some(address.ip().to_canonical());
-    } else if let SocksAddr::Domain(host, _) = &target {
-        metadata.host.clone_from(host);
-    }
-    let packet = |(payload, reply)| UdpPacket {
-        target: target.clone(),
-        payload,
-        reply,
-        resolver: tunnel.resolver().clone(),
-    };
-    let Some(first) = flow.recv().await else {
-        return Ok(());
-    };
     let expected_upstream = target.to_socket_addr().map(crate::canonical_socket_addr);
-    let (send, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
+    let (outgoing, mut replies) = inner::connect_udp(
+        &tunnel,
+        proxy,
+        FALLBACK_IDLE_TIMEOUT,
+        FallbackReply::uploaded,
+    );
     let upload = async {
-        while let Some(payload) = flow.recv().await {
-            send.send(packet(payload)).await.map_err(io::Error::other)?;
+        while let Some((payload, reply)) = flow.recv().await {
+            outgoing.send(&target, payload, reply)?;
+        }
+        Ok(())
+    };
+    let download = async {
+        while let Some((reply, from, payload)) = replies.recv().await {
+            if expected_upstream.is_none_or(|address| address == crate::canonical_socket_addr(from))
+            {
+                reply.send(payload).await?;
+            }
         }
         Ok(())
     };
     tokio::select! {
         result = upload => result,
-        result = tunnel.handle_udp(
-            metadata, packet(first), packets, UdpSessionLifetime::IngressWithIdleTimeout(FALLBACK_IDLE_TIMEOUT),
-            FallbackReply::uploaded,
-            move |reply, from, payload| async move {
-                if expected_upstream.is_none_or(|address| address == crate::canonical_socket_addr(from)) {
-                    reply.send(payload).await?;
-                }
-                Ok(())
-            },
-        ) => result,
+        result = download => result,
     }
 }

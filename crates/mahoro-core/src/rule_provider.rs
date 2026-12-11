@@ -212,7 +212,7 @@ impl RuleProvider {
 
     pub(crate) async fn update(
         &self,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
     ) -> Result<(), String> {
         match &self.source {
@@ -236,7 +236,7 @@ impl RuleProvider {
 
     pub(crate) async fn initialize(
         &self,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
     ) -> Result<(), String> {
         let _update = self.update_lock.lock().await;
@@ -282,7 +282,7 @@ impl RuleProvider {
     async fn fetch(
         &self,
         http: &HttpResource,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
     ) -> Result<(), String> {
         let hash = self

@@ -311,7 +311,7 @@ impl ProxyProvider {
 
     pub(crate) async fn refresh(
         &self,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
     ) -> Result<(), String> {
         if let Source::Http { resource, parser } = &self.source {
@@ -343,7 +343,7 @@ impl ProxyProvider {
 
     pub(crate) async fn initialize_http(
         &self,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
     ) -> Result<(), String> {
         let Source::Http { resource, parser } = &self.source else {
@@ -383,7 +383,7 @@ impl ProxyProvider {
         &self,
         resource: &HttpResource,
         parser: &Arc<ProxyParser>,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
     ) -> Result<(), String> {
         let name = self.name.clone();

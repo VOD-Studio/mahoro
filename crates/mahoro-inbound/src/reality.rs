@@ -4,13 +4,12 @@ use std::io;
 use std::sync::Arc;
 
 use mahoro_core::config::{RealityFallbackLimit, RealityListener};
+use mahoro_core::inner::connect_tcp_address;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::reality::{
     RealityLimitFallback, RealityServer, RealityServerConfig, RealityServerStream,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-
-use crate::tunnel::dial_internal_tcp;
 
 pub struct RealityService {
     server: RealityServer,
@@ -45,7 +44,7 @@ impl RealityService {
         stream: IO,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<Option<RealityServerStream<IO>>> {
-        let dest = dial_internal_tcp(&self.destination, &self.proxy, tunnel)?;
+        let dest = connect_tcp_address(&tunnel, &self.destination, &self.proxy)?;
         self.server.accept(stream, dest).await
     }
 }

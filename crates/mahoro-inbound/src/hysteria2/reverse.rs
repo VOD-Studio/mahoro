@@ -6,7 +6,6 @@ use http::{HeaderValue, Request, Response, StatusCode, Uri, Version, header};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_transport::hysteria2::{MasqueradeBody, MasqueradeHandler};
@@ -64,19 +63,12 @@ impl ReverseProxy {
         {
             return client.clone();
         }
-        let metadata = Metadata {
-            network: Network::Tcp,
-            inbound_type: InboundType::Inner,
-            process: "mihomo".to_owned(),
-            ..Default::default()
-        };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(2)
             .build(TunnelConnector::fixed(
                 tunnel.clone(),
-                metadata,
                 self.target.clone(),
                 self.tls.clone(),
             ));

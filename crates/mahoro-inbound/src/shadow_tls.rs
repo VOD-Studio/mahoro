@@ -4,11 +4,10 @@ use std::io;
 use std::sync::Arc;
 
 use mahoro_core::config::{ShadowTlsHandshake, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard};
+use mahoro_core::inner::connect_tcp_address;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::shadow_tls;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
-
-use crate::tunnel::dial_internal_tcp;
 
 pub async fn relay_shadow_tls_v1(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -76,6 +75,6 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn dial_handshake(handshake: &ShadowTlsHandshake, tunnel: Arc<Tunnel>) -> io::Result<DuplexStream> {
-    dial_internal_tcp(&handshake.destination, &handshake.proxy, tunnel)
+    connect_tcp_address(&tunnel, &handshake.destination, &handshake.proxy)
         .map_err(|error| io::Error::new(error.kind(), "invalid ShadowTLS destination"))
 }

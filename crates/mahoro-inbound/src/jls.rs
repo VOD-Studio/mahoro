@@ -4,12 +4,13 @@ use std::io;
 use std::sync::Arc;
 
 use mahoro_core::config::{JlsListener, split_tunnel_address};
+use mahoro_core::inner::connect_tcp_address;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::jls::{Accepted, JlsServer, TlsStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::PrefixedStream;
-use crate::tunnel::{dial_internal_tcp, relay_fallback};
+use crate::tunnel::relay_fallback;
 
 pub struct JlsService {
     tls: JlsServer,
@@ -60,7 +61,7 @@ impl JlsService {
             Accepted::Authenticated { stream, user } => Ok(Some((stream, user))),
             Accepted::Fallback { stream, prefix } => {
                 let inbound = PrefixedStream::new(prefix, stream);
-                let upstream = dial_internal_tcp(&self.destination, &self.proxy, tunnel)?;
+                let upstream = connect_tcp_address(&tunnel, &self.destination, &self.proxy)?;
                 relay_fallback(inbound, upstream, self.rate_limit).await?;
                 Ok(None)
             }

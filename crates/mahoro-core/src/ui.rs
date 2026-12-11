@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::read::MultiGzDecoder;
 use tempfile::TempDir;
@@ -14,7 +15,7 @@ use crate::tunnel::Tunnel;
 /// Updates the configured dashboard. On startup or reload, fills an empty directory.
 pub async fn update(
     raw: &RawConfig,
-    tunnel: &Tunnel,
+    tunnel: &Arc<Tunnel>,
     home: &Path,
     automatic: bool,
 ) -> Result<(), String> {

@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
@@ -51,7 +52,7 @@ impl CoreUpdate<'_> {
     pub async fn install(
         self,
         executable: PathBuf,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         agent: &str,
     ) -> Result<(), String> {
         let permissions = tokio::fs::metadata(&executable)

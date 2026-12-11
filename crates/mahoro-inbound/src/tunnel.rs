@@ -1,54 +1,21 @@
 //! Fixed-target, REDIR and TPROXY forwarding.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahoro_common::constant::MAHORO_NAME;
 use mahoro_common::metadata::{InboundType, Metadata};
-use mahoro_core::config::{RawConfig, split_tunnel_address};
+use mahoro_core::config::RawConfig;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::listener::{configure_transparent_tcp, original_tcp_destination};
 use mahoro_transport::socks5::SocksAddr;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{Instant, sleep_until};
 
 use crate::socks::socks_addr_to_metadata;
 use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
-
-pub(crate) fn dial_internal_tcp(
-    destination: &str,
-    proxy: &str,
-    tunnel: Arc<Tunnel>,
-) -> io::Result<DuplexStream> {
-    let (host, port) = split_tunnel_address(destination).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid internal TCP destination",
-        )
-    })?;
-    let dst_ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-    let metadata = Metadata {
-        inbound_type: InboundType::Inner,
-        dst_ip,
-        host: if dst_ip.is_none() {
-            host.to_owned()
-        } else {
-            String::new()
-        },
-        dst_port: port.parse().unwrap_or_default(),
-        process: MAHORO_NAME.to_owned(),
-        special_proxy: proxy.to_owned(),
-        ..Default::default()
-    };
-    let (upstream, server) = tokio::io::duplex(32 * 1024);
-    tokio::spawn(async move {
-        let _ = tunnel.handle_tcp(server, metadata).await;
-    });
-    Ok(upstream)
-}
 
 pub(crate) async fn relay_fallback(
     mut inbound: impl AsyncRead + AsyncWrite + Unpin,

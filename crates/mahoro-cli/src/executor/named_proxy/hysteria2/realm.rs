@@ -1,11 +1,11 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::config::Hysteria2RealmOptions;
+use mahoro_core::inner;
 use mahoro_dns::resolver::IpFamily;
 use mahoro_transport::hysteria2::realm::{
     ControlClient, PeerOffer, RealmSocket, StatusError, resolve_stun_servers,
@@ -44,26 +44,8 @@ pub(super) fn control(
         tls,
         move |host, port| {
             let tunnel = live.borrow().running.tunnel.clone();
-            let mut metadata = Metadata {
-                network: Network::Tcp,
-                inbound_type: InboundType::Inner,
-                process: "mihomo".to_owned(),
-                special_proxy: proxy.clone(),
-                dst_port: port,
-                ..Default::default()
-            };
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                metadata.dst_ip = Some(ip.to_canonical());
-            } else {
-                metadata.host = host.trim_end_matches('.').to_owned();
-            }
-            async move {
-                let (client, server) = tokio::io::duplex(32 * 1024);
-                tokio::spawn(async move {
-                    let _ = tunnel.handle_tcp(server, metadata).await;
-                });
-                Ok(client)
-            }
+            let stream = inner::connect_tcp(&tunnel, &host, port, &proxy);
+            std::future::ready(Ok(stream))
         },
     );
     Ok((control, reload))

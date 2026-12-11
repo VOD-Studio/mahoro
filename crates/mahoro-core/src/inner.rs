@@ -1,0 +1,209 @@
+//! Routes daemon-owned streams and datagrams through the active tunnel.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_dns::resolver::DnsResolver;
+use mahoro_transport::socks5::SocksAddr;
+use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::config::split_tunnel_address;
+use crate::tunnel::Tunnel;
+use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+
+fn metadata(network: Network, host: &str, port: u16, proxy: &str) -> Metadata {
+    let dst_ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    Metadata {
+        network,
+        inbound_type: InboundType::Inner,
+        dst_ip,
+        host: dst_ip.map_or_else(|| host.trim_end_matches('.').to_owned(), |_| String::new()),
+        dst_port: port,
+        process: "mihomo".to_owned(),
+        special_proxy: proxy.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// Opens an in-memory stream backed by an ordinary routed TCP connection.
+pub fn connect_tcp(tunnel: &Arc<Tunnel>, host: &str, port: u16, proxy: &str) -> DuplexStream {
+    relay_tcp(tunnel, metadata(Network::Tcp, host, port, proxy))
+}
+
+/// Opens an in-memory stream for a daemon-owned `host:port` destination.
+pub fn connect_tcp_address(
+    tunnel: &Arc<Tunnel>,
+    address: &str,
+    proxy: &str,
+) -> io::Result<DuplexStream> {
+    let (host, port) = split_tunnel_address(address).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid internal TCP destination",
+        )
+    })?;
+    Ok(connect_tcp(
+        tunnel,
+        host,
+        port.parse().unwrap_or_default(),
+        proxy,
+    ))
+}
+
+/// Routes one end of a pipe with metadata supplied by the caller.
+pub fn relay_tcp(tunnel: &Arc<Tunnel>, metadata: Metadata) -> DuplexStream {
+    let tunnel = tunnel.clone();
+    let (client, inbound) = tokio::io::duplex(32 * 1024);
+    tokio::spawn(async move {
+        let _ = tunnel.handle_tcp(inbound, metadata).await;
+    });
+    client
+}
+
+pub struct DatagramSender<R> {
+    packets: mpsc::Sender<UdpPacket<R>>,
+    resolver: Arc<DnsResolver>,
+}
+
+impl<R> DatagramSender<R> {
+    /// Enqueues an outbound datagram. A full queue drops the datagram, like a UDP socket.
+    pub fn send(&self, target: &SocksAddr, payload: Vec<u8>, reply: R) -> io::Result<()> {
+        if matches!(target, SocksAddr::Domain(domain, _) if domain.len() > u8::MAX as usize) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid UDP target address",
+            ));
+        }
+        match self.packets.try_send(UdpPacket {
+            target: target.clone(),
+            payload,
+            reply,
+            resolver: self.resolver.clone(),
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+pub struct DatagramReceiver<R> {
+    replies: mpsc::Receiver<(R, SocketAddr, Vec<u8>)>,
+    worker: JoinHandle<()>,
+}
+
+impl<R> DatagramReceiver<R> {
+    pub async fn recv(&mut self) -> Option<(R, SocketAddr, Vec<u8>)> {
+        self.replies.recv().await
+    }
+}
+
+impl<R> Drop for DatagramReceiver<R> {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+/// Opens an internal UDP association routed from its first packet.
+pub fn connect_udp<R: Clone + Send + 'static>(
+    tunnel: &Arc<Tunnel>,
+    proxy: &str,
+    idle_timeout: Duration,
+    on_upload: fn(&R),
+) -> (DatagramSender<R>, DatagramReceiver<R>) {
+    let (packets, mut inbound) = mpsc::channel::<UdpPacket<R>>(UDP_QUEUE_CAPACITY);
+    let (write_back, replies) = mpsc::channel(UDP_QUEUE_CAPACITY);
+    let resolver = tunnel.resolver().clone();
+    let tunnel = tunnel.clone();
+    let proxy = proxy.to_owned();
+    let worker = tokio::spawn(async move {
+        let Some(first) = inbound.recv().await else {
+            return;
+        };
+        let metadata = match &first.target {
+            SocksAddr::Domain(host, port) => metadata(Network::Udp, host, *port, &proxy),
+            address => {
+                let address = address.to_socket_addr().expect("IP UDP target");
+                Metadata {
+                    dst_ip: Some(address.ip().to_canonical()),
+                    ..metadata(Network::Udp, "", address.port(), &proxy)
+                }
+            }
+        };
+        let _ = tunnel
+            .handle_udp(
+                metadata,
+                first,
+                inbound,
+                UdpSessionLifetime::IngressWithIdleTimeout(idle_timeout),
+                on_upload,
+                |reply, source, data| {
+                    let result = match write_back.try_send((reply, source, data)) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(io::ErrorKind::BrokenPipe.into())
+                        }
+                    };
+                    std::future::ready(result)
+                },
+            )
+            .await;
+    });
+    (
+        DatagramSender { packets, resolver },
+        DatagramReceiver { replies, worker },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::config::RawConfig;
+
+    #[tokio::test]
+    async fn datagrams_share_a_route_and_return_their_reply_address() {
+        let config = RawConfig {
+            rules: vec!["PROCESS-NAME,mihomo,DIRECT".into(), "MATCH,REJECT".into()],
+            ..Default::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&config, None).expect("direct rules");
+        let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let second = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (send, mut receive) = connect_udp(&tunnel, "", Duration::from_secs(2), |_: &u8| {});
+        let mut association = None;
+        for (index, origin) in [(1, first), (2, second)] {
+            let local = origin.local_addr().unwrap();
+            send.send(&SocksAddr::from_socket_addr(local), vec![index], index)
+                .unwrap();
+            let mut buffer = [0; 1];
+            let (len, peer) = timeout(Duration::from_secs(2), origin.recv_from(&mut buffer))
+                .await
+                .expect("tunnel forwarded the packet")
+                .unwrap();
+            if let Some(previous) = association.replace(peer) {
+                assert_eq!(peer, previous);
+            }
+            assert_eq!((len, buffer), (1, [index]));
+            origin.send_to(&[index + 16], peer).await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), receive.recv())
+                    .await
+                    .unwrap(),
+                Some((index, local, vec![index + 16])),
+            );
+        }
+        drop(receive);
+        timeout(Duration::from_secs(2), send.packets.closed())
+            .await
+            .expect("closing the read side shuts down the UDP worker");
+    }
+}

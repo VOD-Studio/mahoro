@@ -4,12 +4,13 @@ use std::io;
 use std::sync::Arc;
 
 use mahoro_core::config::{RestlsListener, split_tunnel_address};
+use mahoro_core::inner::connect_tcp_address;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::restls::{Accepted, RestlsServer};
 use mahoro_transport::sing_mux::MuxStream;
 use tokio::io::DuplexStream;
 
-use crate::tunnel::{dial_internal_tcp, relay_fallback};
+use crate::tunnel::relay_fallback;
 
 pub struct RestlsService {
     transport: Result<RestlsServer, String>,
@@ -45,7 +46,7 @@ impl RestlsService {
         inbound: impl MuxStream + 'static,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<Option<DuplexStream>> {
-        let upstream = dial_internal_tcp(&self.destination, &self.proxy, tunnel)?;
+        let upstream = connect_tcp_address(&tunnel, &self.destination, &self.proxy)?;
         let transport = self
             .transport
             .as_ref()

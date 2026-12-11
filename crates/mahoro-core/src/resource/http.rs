@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -17,7 +17,6 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mahoro_common::backoff::Backoff;
-use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_outbound::adapter::BoxedStream;
 use mahoro_tls::ca::{build_root_store, global_trust_roots};
@@ -30,6 +29,7 @@ use url::{Origin, Url};
 use super::ResourceFile;
 use crate::cache::EtagWithHash;
 use crate::config::RawConfig;
+use crate::inner;
 use crate::tunnel::Tunnel;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -222,7 +222,7 @@ impl HttpResource {
 
     pub(crate) async fn refresh<T: Send + 'static>(
         &self,
-        tunnel: Option<&Tunnel>,
+        tunnel: Option<&Arc<Tunnel>>,
         settings: &HttpSettings,
         hash: Option<[u8; 32]>,
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
@@ -245,7 +245,7 @@ impl HttpResource {
 
     pub(crate) async fn update_geodata(
         &self,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
         label: &str,
         validate: impl FnOnce(&[u8]) -> Result<(), String> + Send + 'static,
@@ -272,13 +272,15 @@ impl HttpResource {
 
     async fn refresh_file<T: Send + 'static>(
         &self,
-        tunnel: Option<&Tunnel>,
+        tunnel: Option<&Arc<Tunnel>>,
         settings: &HttpSettings,
         hash: Option<[u8; 32]>,
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
     ) -> Result<Option<(T, [u8; 32])>, RefreshError> {
-        let cache = tunnel.and_then(Tunnel::cache).filter(|_| settings.use_etag);
+        let cache = tunnel
+            .and_then(|tunnel| tunnel.cache())
+            .filter(|_| settings.use_etag);
         let stored =
             cache.and_then(|cache| cache.get_etag_with_hash(&self.source_url).ok().flatten());
         let etag = stored
@@ -350,7 +352,7 @@ impl HttpResource {
 pub(crate) async fn download_for_updater(
     source_url: &str,
     settings: &HttpSettings,
-    tunnel: &Tunnel,
+    tunnel: &Arc<Tunnel>,
 ) -> Result<Vec<u8>, String> {
     let url = Url::parse(source_url).map_err(|error| match error {
         url::ParseError::RelativeUrlWithoutBase => {
@@ -391,7 +393,7 @@ pub(crate) async fn download_for_updater(
 
 pub(crate) async fn download_core_release_file(
     url: Url,
-    tunnel: &Tunnel,
+    tunnel: &Arc<Tunnel>,
     agent: &str,
     timeout: Duration,
     limit: u64,
@@ -421,7 +423,7 @@ pub(crate) async fn download_core_release_file(
 impl HttpRequest {
     async fn fetch(
         &self,
-        tunnel: Option<&Tunnel>,
+        tunnel: Option<&Arc<Tunnel>>,
         agent: &str,
         certificates: &[String],
         etag: Option<&str>,
@@ -579,7 +581,7 @@ impl HttpRequest {
         &self,
         url: &Url,
         mut request: Request<Empty<Bytes>>,
-        tunnel: Option<&Tunnel>,
+        tunnel: Option<&Arc<Tunnel>>,
         certificates: &[String],
         tls_client: &mut Option<TlsClient>,
         idle: &mut HashMap<Origin, HttpConnection>,
@@ -617,7 +619,7 @@ impl HttpRequest {
     async fn connect(
         &self,
         url: &Url,
-        tunnel: Option<&Tunnel>,
+        tunnel: Option<&Arc<Tunnel>>,
         certificates: &[String],
         tls_client: &mut Option<TlsClient>,
     ) -> Result<BoxedStream, String> {
@@ -628,39 +630,13 @@ impl HttpRequest {
         let port = url
             .port_or_known_default()
             .ok_or("provider URL has no port")?;
-        let direct = || async {
-            tokio::net::TcpStream::connect((host, port))
-                .await
-                .map(|stream| Box::new(stream) as BoxedStream)
-                .map_err(|error| error.to_string())
-        };
-        let outbound = if let Some(tunnel) = tunnel {
-            let dst_ip = host.parse::<IpAddr>().ok();
-            let mut metadata = Metadata {
-                inbound_type: InboundType::Inner,
-                dst_ip,
-                dst_port: port,
-                host: if dst_ip.is_none() {
-                    host.to_owned()
-                } else {
-                    String::new()
-                },
-                ..Default::default()
-            };
-            let adapter = if self.proxy.is_empty() {
-                tunnel.match_proxy(&mut metadata).await.adapter
-            } else {
-                tunnel
-                    .get_proxy(&self.proxy)
-                    .ok_or_else(|| format!("proxy [{}] not found", self.proxy))?
-            };
-            match adapter.dial_tcp(&metadata, &tunnel.dial_context()).await {
-                Ok(stream) => stream,
-                Err(_) if self.kind != RequestKind::Resource => direct().await?,
-                Err(error) => return Err(error.to_string()),
-            }
+        let outbound: BoxedStream = if let Some(tunnel) = tunnel {
+            Box::new(inner::connect_tcp(tunnel, host, port, &self.proxy))
         } else {
-            direct().await?
+            let stream = tokio::net::TcpStream::connect((host, port))
+                .await
+                .map_err(|error| error.to_string())?;
+            Box::new(stream)
         };
         if url.scheme() == "https" {
             let client = match tls_client {

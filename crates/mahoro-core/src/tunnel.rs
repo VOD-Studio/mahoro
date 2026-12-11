@@ -561,7 +561,10 @@ impl Tunnel {
         &self.proxy_providers
     }
 
-    pub async fn refresh_proxy_provider(&self, provider: &ProxyProvider) -> Result<(), String> {
+    pub async fn refresh_proxy_provider(
+        self: &Arc<Self>,
+        provider: &ProxyProvider,
+    ) -> Result<(), String> {
         provider.refresh(self, &self.provider_http).await
     }
 
@@ -638,7 +641,10 @@ impl Tunnel {
         &self.rule_providers
     }
 
-    pub async fn refresh_rule_provider(&self, provider: &RuleProvider) -> Result<(), String> {
+    pub async fn refresh_rule_provider(
+        self: &Arc<Self>,
+        provider: &RuleProvider,
+    ) -> Result<(), String> {
         provider.update(self, &self.provider_http).await
     }
 
@@ -728,7 +734,9 @@ impl Tunnel {
         mut delay: Duration,
         label: String,
         next_refresh_delay: fn(&P) -> Option<Duration>,
-        update: impl for<'a> Fn(&'a Tunnel, &'a P) -> BoxFuture<'a, Result<(), String>> + Send + 'static,
+        update: impl for<'a> Fn(&'a Arc<Tunnel>, &'a P) -> BoxFuture<'a, Result<(), String>>
+        + Send
+        + 'static,
     ) {
         let tunnel = Arc::downgrade(self);
         let provider = Arc::downgrade(provider);

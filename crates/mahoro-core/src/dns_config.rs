@@ -151,7 +151,7 @@ impl Geodata {
         self,
         settings: &GeodataSettings,
         home: &Path,
-        tunnel: &Tunnel,
+        tunnel: &Arc<Tunnel>,
     ) -> Result<bool, String> {
         let label = match self {
             Self::GeoIp => "GeoIP",
@@ -179,7 +179,7 @@ impl Geodata {
         self,
         settings: &GeodataSettings,
         home: &Path,
-        tunnel: Option<&Tunnel>,
+        tunnel: Option<&Arc<Tunnel>>,
     ) -> Result<bool, String> {
         let path = self.path(home);
         let existing = path.clone();
