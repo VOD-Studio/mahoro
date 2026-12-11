@@ -1745,11 +1745,7 @@ async fn exchange_upstream_at(
         }
         NameServerProtocol::Dhcp => {
             let discover_and_query = async {
-                let servers = options
-                    .bootstrap
-                    .dhcp
-                    .servers(&server.host, options.dialer.default_options())
-                    .await?;
+                let servers = options.bootstrap.dhcp.servers(&server.host).await?;
                 exchange_udp_addresses(&servers, query, timeout, options, Some(&server.host)).await
             };
             return tokio::time::timeout(timeout, discover_and_query)

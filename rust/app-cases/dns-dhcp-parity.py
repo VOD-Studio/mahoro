@@ -19,13 +19,16 @@ import time
 
 doq = runpy.run_path(str(Path(__file__).with_name("dns-quic-parity.py")))
 routing = doq["tls"]["retry"]["routing"]
-daemon, free_ports, replace, expect_answer, expect_error = (
-    doq[name] for name in ("daemon", "free_ports", "replace", "expect_answer", "expect_error")
+daemon, free_ports, request, replace, expect_answer, expect_error = (
+    doq[name] for name in ("daemon", "free_ports", "request", "replace", "expect_answer", "expect_error")
 )
 CLIENT_IFACE, SERVER_IFACE = "dhcp-client", "dhcp-server"
+ALT_IFACE, ALT_PEER = "dhcp-alt", "dhcp-alt-peer"
 CLIENT_MAC = bytes.fromhex("020000000002")
 CLIENT, SERVER, BAD_DNS = "198.51.100.2", "198.51.100.1", "198.51.100.3"
 CLIENT_REFRESHED = "198.51.100.4"
+ALT_CLIENT, ALT_SERVER = "203.0.113.2", "203.0.113.1"
+LIMITED_BROADCAST = "255.255.255.255"
 ANSWER = "192.0.2.129"
 MAGIC = bytes.fromhex("63825363")
 
@@ -42,38 +45,28 @@ def namespace():
     return str(Path("/proc/self/ns/net").readlink())
 
 
-def options(data):
-    results = {}
-    i = 0
-    while i < len(data):
-        code = data[i]
-        i += 1
-        if code == 0:
-            continue
-        if code == 255:
-            return results
-        size = data[i]
-        i += 1
-        results[code] = results.get(code, b"") + data[i:i + size]
-        i += size
-    raise AssertionError("missing DHCP END option")
+def broadcast_route(interface):
+    ip("route", "replace", "broadcast", f"{LIMITED_BROADCAST}/32", "dev", interface)
 
 
 class Dhcp(socketserver.BaseRequestHandler):
     def handle(self):
         packet, sock = self.request
         assert self.client_address[1] == 68, self.client_address
-        assert packet[0:3] == b"\x01\x01\x06" and packet[28:34] == CLIENT_MAC, packet[:44].hex()
-        assert packet[10] & 0x80 and packet[236:240] == MAGIC, packet[:240].hex()
-        values = options(packet[240:])
-        assert values[53] == b"\x01" and 6 in values[55], values
+        # The transaction ID is the only variable part of the pinned Discover.
+        mac = b"" if self.server.mode == "no-mac" else CLIENT_MAC
+        expected = bytearray(300)
+        expected[:12] = bytes((1, 1, len(mac), 0)) + packet[4:8] + b"\x00\x00\x80\x00"
+        expected[28:28 + len(mac)] = mac
+        expected[236:250] = MAGIC + b"\x35\x01\x01\x37\x04\x01\x03\x0f\x06\xff"
+        assert packet == expected, packet.hex()
         event("discover", address=self.client_address[0])
         response = bytearray(300)
-        response[0:3] = b"\x02\x01\x06"
+        response[0:3] = bytes((2, 1, len(mac)))
         response[4:8] = packet[4:8]
         response[10:12] = b"\x80\x00"
         response[16:20] = socket.inet_aton(CLIENT)
-        response[28:34] = CLIENT_MAC
+        response[28:28 + len(mac)] = mac
         response[236:240] = MAGIC
         fields = b"\x35\x01\x02\x36\x04" + socket.inet_aton(SERVER)
         response[240:240 + len(fields) + 1] = fields + b"\xff"
@@ -81,13 +74,22 @@ class Dhcp(socketserver.BaseRequestHandler):
         wrong_xid[4] ^= 0x80
         wrong_type = bytearray(response)
         wrong_type[242] = 5
-        sockaddr = ("255.255.255.255", 68)
+        sockaddr = (LIMITED_BROADCAST, 68)
         sock.sendto(wrong_xid, sockaddr)
         sock.sendto(wrong_type, sockaddr)
-        if self.server.send_dns:
+        # These otherwise matching Offers omit usable DNS. Accepting either
+        # would fail discovery before the well-formed Offer arrives.
+        bad_cookie = bytearray(response)
+        bad_cookie[236] ^= 1
+        sock.sendto(bad_cookie, sockaddr)
+        sock.sendto(response[:240] + fields, sockaddr)  # missing END
+        sock.sendto(response[:240] + fields + b"\x06\x04\x00", sockaddr)
+        if self.server.mode == "invalid-dns":
+            fields += b"\x06\x05" + socket.inet_aton(SERVER) + b"\x00"
+        elif self.server.mode not in ("omit", "no-mac"):
             # The DNS option can be concatenated across multiple option fields.
-            fields += b"\x06\x04" + socket.inet_aton(BAD_DNS)
-            fields += b"\x06\x04" + socket.inet_aton(SERVER)
+            servers = socket.inet_aton(BAD_DNS) + socket.inet_aton(SERVER)
+            fields += b"\x06\x03" + servers[:3] + b"\x06\x05" + servers[3:]
         fields += b"\xff"
         response[240:240 + len(fields)] = fields
         sock.sendto(response, sockaddr)
@@ -125,11 +127,13 @@ def mock_server(parent):
     ip("link", "set", SERVER_IFACE, "up")
     for address in (SERVER, BAD_DNS):
         ip("addr", "add", f"{address}/24", "dev", SERVER_IFACE)
-    ip("route", "add", "broadcast", "255.255.255.255/32", "dev", SERVER_IFACE)
+    ip("link", "set", ALT_PEER, "up")
+    ip("addr", "add", f"{ALT_SERVER}/24", "dev", ALT_PEER)
+    broadcast_route(SERVER_IFACE)
     with ExitStack() as stack:
         discovery = socketserver.UDPServer(("", 67), Dhcp)
         discovery.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        discovery.send_dns = True
+        discovery.mode = "serve"
         for server in (
             discovery,
             socketserver.UDPServer((SERVER, 53), Dns),
@@ -140,7 +144,9 @@ def mock_server(parent):
         event("ready")
         for line in sys.stdin:
             command = line.strip()
-            discovery.send_dns = command != "omit"
+            discovery.mode = command
+            if command in ("alternate", "serve"):
+                broadcast_route(ALT_PEER if command == "alternate" else SERVER_IFACE)
             event(command)
 
 
@@ -152,7 +158,10 @@ def start_server():
     ip("link", "set", CLIENT_IFACE, "address", "02:00:00:00:00:02")
     ip("addr", "add", f"{CLIENT}/24", "dev", CLIENT_IFACE)
     ip("link", "set", CLIENT_IFACE, "up")
-    ip("route", "add", "broadcast", "255.255.255.255/32", "dev", CLIENT_IFACE)
+    ip("link", "add", ALT_IFACE, "type", "veth", "peer", "name", ALT_PEER)
+    ip("addr", "add", f"{ALT_CLIENT}/24", "dev", ALT_IFACE)
+    ip("link", "set", ALT_IFACE, "up")
+    broadcast_route(CLIENT_IFACE)
     with subprocess.Popen(
         ["unshare", "--net", sys.executable, __file__, "--server", kind],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -164,6 +173,7 @@ def start_server():
 
             expect_startup("namespace")
             ip("link", "set", SERVER_IFACE, "netns", str(process.pid))
+            ip("link", "set", ALT_PEER, "netns", str(process.pid))
             process.stdin.write("start\n")
             process.stdin.flush()
             expect_startup("ready")
@@ -202,7 +212,11 @@ def exercise(binary, events, set_mode, wait_for_event):
     config = doq["config"](mixed, f"dhcp://{CLIENT_IFACE}", "127.0.0.1")
     set_mode("serve")
     since = len(events)
-    with daemon(binary, config, ctl, mixed):
+    with ExitStack() as stack:
+        shared_port = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        shared_port.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        shared_port.bind((LIMITED_BROADCAST, 68))
+        stack.enter_context(daemon(binary, config, ctl, mixed))
         with ThreadPoolExecutor(max_workers=3) as workers:
             jobs = [workers.submit(expect_answer, ctl, f"parallel-{i}.test", ANSWER) for i in range(3)]
             for job in jobs:
@@ -225,15 +239,31 @@ def exercise(binary, events, set_mode, wait_for_event):
             ip("addr", "add", f"{CLIENT}/24", "dev", CLIENT_IFACE)
             ip("addr", "del", f"{CLIENT_REFRESHED}/24", "dev", CLIENT_IFACE)
 
-        set_mode("omit")
-        since = len(events)
-        replace(ctl, config)
-        expect_error(ctl, "no-option.test")
-        assert len([e for e in events[since:] if e["event"] == "discover"]) == 1, events[since:]
+        # The configured interface supplies the hardware address. The kernel
+        # chooses the outgoing interface for a limited broadcast on Linux.
+        broadcast_route(ALT_IFACE)
+        set_mode("alternate")
+        try:
+            since = len(events)
+            replace(ctl, config)
+            expect_answer(ctl, "alternate-route.test", ANSWER)
+            wait_for_event(since, event="discover", address=ALT_CLIENT)
+        finally:
+            broadcast_route(CLIENT_IFACE)
+            set_mode("serve")
+
+        for mode in ("omit", "invalid-dns", "no-mac"):
+            set_mode(mode)
+            since = len(events)
+            replace(ctl, config.replace(CLIENT_IFACE, "lo") if mode == "no-mac" else config)
+            status, _, body = request(ctl, "GET", f"/dns/query?name={mode}.test&type=A")
+            assert status == 500 and "DNS option not found" in body["message"], (mode, status, body)
+            assert len([e for e in events[since:] if e["event"] == "discover"]) == 1, events[since:]
 
         replace(ctl, config.replace(CLIENT_IFACE, "absent-dhcp"))
         expect_error(ctl, "interface-absent.test")
-    print(f"{binary}: DHCP offer matching, racing, TCP retry, interface refresh and reload passed")
+    print(f"{binary}: DHCP wire, offer filtering, port reuse, racing, TCP retry, interface refresh,")
+    print("  alternate broadcast route, missing and malformed DNS options, no-MAC interface, and reload passed")
 
 
 def main():

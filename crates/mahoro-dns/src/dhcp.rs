@@ -6,8 +6,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mahoro_net::dialer::{DialOptions, Dialer};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig, V4IfAddr};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::{Instant, timeout};
 
@@ -26,11 +27,7 @@ type DiscoveryResult = Result<Servers, Arc<DnsError>>;
 pub(crate) struct DhcpPool(Mutex<HashMap<String, Arc<DhcpClient>>>);
 
 impl DhcpPool {
-    pub(crate) async fn servers(
-        &self,
-        name: &str,
-        dial_options: &DialOptions,
-    ) -> Result<Servers, DnsError> {
+    pub(crate) async fn servers(&self, name: &str) -> Result<Servers, DnsError> {
         let client = self
             .0
             .lock()
@@ -38,7 +35,7 @@ impl DhcpPool {
             .entry(name.to_owned())
             .or_default()
             .clone();
-        client.servers(name, dial_options).await
+        client.servers(name).await
     }
 }
 
@@ -55,11 +52,7 @@ struct DhcpState {
 }
 
 impl DhcpClient {
-    async fn servers(
-        self: &Arc<Self>,
-        name: &str,
-        dial_options: &DialOptions,
-    ) -> Result<Servers, DnsError> {
+    async fn servers(self: &Arc<Self>, name: &str) -> Result<Servers, DnsError> {
         let mut state = self.0.lock().await;
         if state
             .checked_at
@@ -88,11 +81,8 @@ impl DhcpClient {
                     let (publish, pending) = watch::channel(None);
                     state.pending = Some(pending.clone());
                     let client = self.clone();
-                    let mut options = dial_options.clone();
-                    options.interface_name = Some(interface.name.clone());
-                    options.reuse_addr = true;
                     tokio::spawn(async move {
-                        let result = discover(interface, options).await.map_err(Arc::new);
+                        let result = discover(interface).await.map_err(Arc::new);
                         let mut state = client.0.lock().await;
                         if state
                             .pending
@@ -129,11 +119,8 @@ impl DhcpClient {
 }
 
 struct Interface {
-    name: String,
     address: V4IfAddr,
     mac: Vec<u8>,
-    #[cfg(target_vendor = "apple")]
-    index: u32,
 }
 
 fn find_interface(name: &str) -> Result<Interface, DnsError> {
@@ -152,7 +139,7 @@ fn find_interface(name: &str) -> Result<Interface, DnsError> {
         .ok_or_else(|| {
             DnsError::ResolveFailed(format!("no usable IPv4 address on DHCP interface {name}"))
         })?;
-    let mac = match interface.mac_addr.as_deref().filter(|mac| !mac.is_empty()) {
+    let mut mac = match interface.mac_addr.as_deref().filter(|mac| !mac.is_empty()) {
         Some(mac) => mac
             .split(':')
             .take(16)
@@ -161,29 +148,43 @@ fn find_interface(name: &str) -> Result<Interface, DnsError> {
             .map_err(|error| DnsError::ResolveFailed(format!("invalid MAC on {name}: {error}")))?,
         None => Vec::new(),
     };
-    Ok(Interface {
-        name: interface.name,
-        address,
-        mac,
-        #[cfg(target_vendor = "apple")]
-        index: interface.index,
-    })
+    // Go's Linux interface table omits all-zero hardware addresses such as loopback's.
+    if cfg!(any(target_os = "linux", target_os = "android")) && mac.iter().all(|&byte| byte == 0) {
+        mac.clear();
+    }
+    Ok(Interface { address, mac })
 }
 
-async fn discover(interface: Interface, dial_options: DialOptions) -> Result<Servers, DnsError> {
+fn listen(address: Ipv4Addr) -> io::Result<UdpSocket> {
+    // Mihomo leaves non-global bind addresses to the OS on Linux and Apple targets.
+    // Windows and the other fallback targets bind to the chosen interface address.
     let listen_ip = if cfg!(any(target_os = "linux", target_os = "android")) {
         Ipv4Addr::BROADCAST
     } else if cfg!(target_vendor = "apple") {
         Ipv4Addr::UNSPECIFIED
     } else {
-        interface.address.ip
+        address
     };
-    let socket = Dialer::new(dial_options).bind_udp((listen_ip, 68).into(), None)?;
-    #[cfg(target_vendor = "apple")]
-    socket2::SockRef::from(&socket)
-        .bind_device_by_index_v4(std::num::NonZeroU32::new(interface.index))?;
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    socket.set_reuse_port(true)?;
     socket.set_broadcast(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from((listen_ip, 68)).into())?;
+    UdpSocket::from_std(socket.into())
+}
 
+async fn discover(interface: Interface) -> Result<Servers, DnsError> {
+    let socket = listen(interface.address.ip)?;
     let mut xid = [0; 4];
     getrandom::fill(&mut xid).map_err(io::Error::other)?;
     let packet = discover_packet(xid, &interface.mac);
@@ -192,7 +193,10 @@ async fn discover(interface: Interface, dial_options: DialOptions) -> Result<Ser
     let receive = async {
         let mut reply = [0; 576];
         loop {
-            let size = socket.recv(&mut reply).await?;
+            let size = socket
+                .recv(&mut reply)
+                .await
+                .map_err(|_| dns_option_not_found())?;
             if let Some(servers) = offer_dns(&reply[..size], xid) {
                 return servers;
             }
@@ -244,7 +248,7 @@ fn offer_dns(packet: &[u8], xid: [u8; 4]) -> Option<Result<Servers, DnsError>> {
         return None;
     }
     if dns.is_empty() || dns.len() % 4 != 0 {
-        return Some(Err(DnsError::ResolveFailed("DNS option not found".into())));
+        return Some(Err(dns_option_not_found()));
     }
     Some(Ok(dns
         .as_chunks::<4>()
@@ -252,4 +256,8 @@ fn offer_dns(packet: &[u8], xid: [u8; 4]) -> Option<Result<Servers, DnsError>> {
         .iter()
         .map(|bytes| (Ipv4Addr::from(*bytes), 53).into())
         .collect()))
+}
+
+fn dns_option_not_found() -> DnsError {
+    DnsError::ResolveFailed("DNS option not found".into())
 }
