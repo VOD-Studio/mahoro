@@ -311,6 +311,7 @@
 
 - Hysteria 2 命名入站在重载时等待 QUIC 驱动释放 UDP 句柄。固定版 Mihomo、独立 Mahoro 和 Front Door 分别通过普通和 Salamander 监听器各 **7/7** 项同端口重载，含原配置复用及变更后重新绑定。释放单测覆盖普通、Salamander 与 Realm 套接字，固定版客户端的 TCP、UDP 和 Realm 互通也通过。
 - Hysteria 2 命名入站按 Go 整数规则读取 `max-idle-time` 并用于判断监听器是否需要重建。QUIC 空闲超时沿用参考实现的传输层默认值。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **33/33** 项文件、标准输入和 Base64 校验，以及 **7/7** 次重载检查。
+- Hysteria 2 命名入站在配置检查时校验混淆字段类型，在启动监听器时校验密码和混淆方式。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **42/42** 项文件、标准输入和 Base64 用例，另验证 6 种启动错误、重载后恢复及普通、Salamander、Gecko 的真实 TCP/UDP 流量。Front Door 回退日志为空。
 - Hysteria 2 入站传输层已支持 Realm 与 QUIC 共用 UDP 套接字。固定版 Go 对端在 IPv4、IPv6 Salamander 和双栈监听各通过一组测试。每组在同一端口上并行运行 STUN 发现及重传、两个独立 nonce 的 UDP 打洞和 Hysteria 2 TCP/UDP 转发，核对实际报文源端口。Realm 报文先于 QUIC 混淆解码分流。[固定版 Go 对照测试](../crates/mahoro-transport/src/hysteria2/server.rs)
 
 - Hysteria 2 命名入站支持 `realm-opts`。固定版 Mihomo 客户端对固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **6/6** 组，覆盖 IPv4、IPv6 Salamander、双栈 STUN、控制请求经 SOCKS5 上游、307 重定向和 HTTPS 双向 TLS。独立 Mahoro 与 Front Door 各通过一组 Rust 双端实机，共 **20/20** 组。每组均转发 128 KiB TCP 和真实 UDP，并核对 STUN 使用监听端口。配置校验 **9/9**，覆盖缺少控制服务器 URL、Realm ID 或 STUN 服务器时拒绝启动该监听器。三套二进制均通过注册、心跳、会话失效后重新注册、切换 SSE 和重载后停止心跳。两套 Rust 构建在移除监听器时向 rendezvous 注销会话，固定版 Mihomo 在同一用例中未发送注销请求。Front Door 回退日志为空。[Realm 入站实机对照](app-cases/hysteria2-realm-parity.py)

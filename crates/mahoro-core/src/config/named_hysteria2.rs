@@ -12,7 +12,10 @@ pub struct NamedHysteria2 {
     pub alpn: Vec<String>,
     /// Retained for listener comparisons. Mihomo uses the transport's default idle timeout.
     pub max_idle_time: i64,
-    pub obfuscation: Option<Obfuscation>,
+    obfs: String,
+    obfs_password: Vec<u8>,
+    obfs_min_packet_size: i64,
+    obfs_max_packet_size: i64,
     pub send_bps: u64,
     pub receive_bps: u64,
     pub ignore_client_bandwidth: bool,
@@ -106,32 +109,12 @@ impl NamedHysteria2 {
             Ok(value)
         };
         let obfs = text("obfs")?;
-        let obfuscation = if obfs.is_empty() {
-            None
-        } else {
-            let key = match fields.get("obfs-password") {
-                Some(DynValue::ByteString(key)) => key.clone(),
-                _ => text("obfs-password")?.into_bytes(),
-            };
-            if key.is_empty() {
-                return Err("missing obfs password".to_owned());
-            }
-            let packet_size = |key| {
-                fields
-                    .get_i64_opt(key)
-                    .map(Option::unwrap_or_default)
-                    .map_err(|error| error.to_string())
-            };
-            Some(match obfs.as_str() {
-                "salamander" => Obfuscation::Salamander(key),
-                "gecko" => Obfuscation::Gecko {
-                    password: key,
-                    min_packet_size: packet_size("obfs-min-packet-size")?,
-                    max_packet_size: packet_size("obfs-max-packet-size")?,
-                },
-                _ => return Err(format!("unknown obfs type: {obfs}")),
-            })
+        let obfs_password = match fields.get("obfs-password") {
+            Some(DynValue::ByteString(key)) => key.clone(),
+            _ => text("obfs-password")?.into_bytes(),
         };
+        let obfs_min_packet_size = decode_int(fields, "obfs-min-packet-size")?;
+        let obfs_max_packet_size = decode_int(fields, "obfs-max-packet-size")?;
         let masquerade = text("masquerade")?;
         let masquerade = if masquerade.is_empty() {
             None
@@ -161,7 +144,10 @@ impl NamedHysteria2 {
         Ok(Self {
             alpn,
             max_idle_time,
-            obfuscation,
+            obfs,
+            obfs_password,
+            obfs_min_packet_size,
+            obfs_max_packet_size,
             send_bps: parse_bandwidth(&text("up")?),
             receive_bps: parse_bandwidth(&text("down")?),
             ignore_client_bandwidth: decode_flag(fields, "ignore-client-bandwidth", false)?,
@@ -182,6 +168,25 @@ impl NamedHysteria2 {
             masquerade,
             realm: Hysteria2RealmOptions::decode(fields.get("realm-opts"))?,
         })
+    }
+
+    /// Resolves the configured obfuscation when the listener starts.
+    pub fn obfuscation(&self) -> Result<Option<Obfuscation>, String> {
+        if self.obfs.is_empty() {
+            return Ok(None);
+        }
+        if self.obfs_password.is_empty() {
+            return Err("missing obfs password".to_owned());
+        }
+        Ok(Some(match self.obfs.as_str() {
+            "salamander" => Obfuscation::Salamander(self.obfs_password.clone()),
+            "gecko" => Obfuscation::Gecko {
+                password: self.obfs_password.clone(),
+                min_packet_size: self.obfs_min_packet_size,
+                max_packet_size: self.obfs_max_packet_size,
+            },
+            kind => return Err(format!("unknown obfs type: {kind}")),
+        }))
     }
 }
 
@@ -207,6 +212,33 @@ pub(super) fn users(value: Option<&DynValue>) -> Result<Option<Vec<(String, Stri
 mod tests {
     use super::*;
     use indexmap::IndexMap;
+
+    #[test]
+    fn obfuscation_selection_runs_when_starting_the_listener() {
+        let mut options = IndexMap::from([(
+            "obfs".to_owned(),
+            DynValue::String("unrecognized".to_owned()),
+        )]);
+        let decoded =
+            NamedHysteria2::decode(&StructureDecoder::new_proxy_or_inbound(&options)).unwrap();
+        assert_eq!(
+            decoded.obfuscation().err().as_deref(),
+            Some("missing obfs password")
+        );
+        options.insert("obfs-password".to_owned(), DynValue::ByteString(vec![255]));
+        let decoded =
+            NamedHysteria2::decode(&StructureDecoder::new_proxy_or_inbound(&options)).unwrap();
+        assert_eq!(
+            decoded.obfuscation().err().as_deref(),
+            Some("unknown obfs type: unrecognized")
+        );
+        options.insert("obfs".to_owned(), DynValue::String("salamander".to_owned()));
+        let decoded =
+            NamedHysteria2::decode(&StructureDecoder::new_proxy_or_inbound(&options)).unwrap();
+        assert!(
+            matches!(decoded.obfuscation(), Ok(Some(Obfuscation::Salamander(key))) if key == [255])
+        );
+    }
 
     #[test]
     fn named_max_idle_time_is_checked_and_participates_in_reload_comparison() {

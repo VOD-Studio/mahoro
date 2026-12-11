@@ -28,6 +28,7 @@ pub(super) fn spawn(
         .expect("Hysteria 2 listener options");
     let (tls, reload) =
         tls::load_quic(home, &config.tls, &options.alpn, false).map_err(io::Error::other)?;
+    let obfuscation = options.obfuscation().map_err(io::Error::other)?;
     let local = socket.local_addr()?;
     let varint = |value| VarInt::try_from(value).map_err(io::Error::other);
     let mut transport = TransportConfig::default();
@@ -62,7 +63,7 @@ pub(super) fn spawn(
     };
     let server_options = ServerOptions {
         transport,
-        obfuscation: options.obfuscation.clone(),
+        obfuscation,
         send_bps: options.send_bps,
         receive_bps: options.receive_bps,
         ignore_client_bandwidth: options.ignore_client_bandwidth,
