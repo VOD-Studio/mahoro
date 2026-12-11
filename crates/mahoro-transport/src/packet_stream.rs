@@ -13,6 +13,7 @@ pub(crate) enum PacketFrame<'a, Address = SocketAddr> {
         frame_len: usize,
     },
     Skip(usize),
+    Discard(usize, io::Error),
 }
 
 /// Buffers partial packets across cancelled receive futures on a byte stream.
@@ -57,6 +58,10 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
                 Some(PacketFrame::Skip(frame_len)) => {
                     self.buffer.drain(..frame_len);
                     continue;
+                }
+                Some(PacketFrame::Discard(frame_len, error)) => {
+                    self.buffer.drain(..frame_len);
+                    return Err(error);
                 }
                 None => {}
             }

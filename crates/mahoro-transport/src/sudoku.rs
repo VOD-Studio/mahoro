@@ -15,7 +15,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub mod kip;
 pub mod multiplex;
+pub mod session;
 pub mod session_keys;
+pub mod uot;
 
 const HEADER_LEN: usize = 12;
 const TAG_LEN: usize = 16;
