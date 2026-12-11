@@ -967,6 +967,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Linux 自动路由支持 `include-interface` 和 `exclude-interface`，同时配置时优先使用包含列表。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 18 项私有命名空间对照，覆盖 IPv4/IPv6 本机 TCP 和 UDP、不同入接口的内核转发查询、严格路由、同配置重载、失败回滚、PATCH 和退出。原生实现遇到冲突时保留已有的外部规则。[TUN 入接口对照](app-cases/tun-interface-selectors-parity.py)
 - Linux 自动路由支持排除源端口和目的端口，以及包含两端的端口范围。仅修改端口排除项时保留已安装的规则，控制面继续显示生效配置。修改其他参与重建的设置后，新端口规则才会应用。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 18 项隔离对照，覆盖双栈 TCP/UDP、接口筛选优先级、范围解析、失败清理和恢复。[TUN 端口排除对照](app-cases/tun-port-exclusions-parity.py)
 - Linux 自动路由支持 UID 和 UID 范围的包含、排除及合并。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 18 项对照，使用有 subordinate UID/GID 映射的私有命名空间验证不同 UID 的 IPv4/IPv6 TCP、UDP、规则顺序、重载与回滚。Rust 的区间运算在一段排除范围跨多个包含区间时逐段推进。[TUN UID 对照](app-cases/tun-uid-selectors-parity.py)
+- Linux MIPS TUN 的 `congestion-controller` 支持 Reno、CUBIC、BBR v1 和 BBR v3。gVisor、Mixed 和 System 沿用固定版忽略该字段的行为。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 15 项隔离对照，覆盖双栈 TCP/UDP、大小写、热重载、失败恢复和启动。[TUN 拥塞控制对照](app-cases/tun-mips-congestion-parity.py)
 - TUN 的提供者路由地址集合、接口、UID、端口和 MAC 筛选、`auto-redirect`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

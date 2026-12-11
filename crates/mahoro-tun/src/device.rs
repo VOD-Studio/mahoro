@@ -8,7 +8,6 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use tcpip::tcp::congestion::Algorithm;
 use tcpip::{Clock, Interface, ListenOptions, Local, Prefix, Route, TcpOptions, UdpOptions};
 use tokio::task::JoinSet;
 
@@ -33,7 +32,10 @@ pub struct DeviceConfig {
 pub enum Congestion {
     Reno,
     Cubic,
+    /// BBR v3.
     Bbr,
+    /// BBR v1.
+    BbrV1,
 }
 
 /// An open TUN interface and the stack that answers for every address behind it.
@@ -99,11 +101,15 @@ impl TunDevice {
     pub fn listen_tcp(&self, congestion: Option<Congestion>) -> io::Result<TcpListener> {
         let mut connection = TcpOptions::default();
         if let Some(congestion) = congestion {
-            connection.congestion = match congestion {
-                Congestion::Reno => Algorithm::Reno,
-                Congestion::Cubic => Algorithm::Cubic,
-                Congestion::Bbr => Algorithm::Bbr,
+            use crate::ip_stack::TcpCongestion;
+
+            let controller = match congestion {
+                Congestion::Reno => TcpCongestion::Reno,
+                Congestion::Cubic => TcpCongestion::Cubic,
+                Congestion::Bbr => TcpCongestion::Bbr3,
+                Congestion::BbrV1 => TcpCongestion::Bbr,
             };
+            connection.congestion = controller.algorithm();
         }
         Ok(self.stack.tcp_listen(
             Local::Any,

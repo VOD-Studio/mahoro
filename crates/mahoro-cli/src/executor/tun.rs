@@ -19,7 +19,7 @@ use mahoro_core::config::{
     DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, RawConfig, RawTun, check_dns_mode, parse_dns_hijack,
     tun_inet4_address,
 };
-use mahoro_inbound::tun::{TunListener, TunOptions};
+use mahoro_inbound::tun::{Congestion, TunListener, TunOptions};
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
@@ -91,9 +91,10 @@ impl TunSlot {
         inet4: &str,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<(TunListener, String), String> {
-        let options = listener_options(tun, inet4)?;
+        let mut options = listener_options(tun, inet4)?;
         #[cfg(target_os = "linux")]
         let filters = RouteFilters::parse(tun)?;
+        options.congestion = mipstack_congestion(tun)?;
         let active = live.clone();
         let listener = TunListener::start(
             &options,
@@ -419,6 +420,24 @@ fn listener_options(tun: &RawTun, inet4: &str) -> Result<TunOptions, String> {
     })
 }
 
+fn mipstack_congestion(tun: &RawTun) -> Result<Option<Congestion>, String> {
+    if tun.stack_name() != "Mips" || tun.congestion_controller.is_empty() {
+        return Ok(None);
+    }
+    let name: String = tun
+        .congestion_controller
+        .chars()
+        .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+        .collect();
+    match name.as_str() {
+        "reno" => Ok(Some(Congestion::Reno)),
+        "cubic" => Ok(Some(Congestion::Cubic)),
+        "bbr" => Ok(Some(Congestion::BbrV1)),
+        "bbr3" => Ok(Some(Congestion::Bbr)),
+        _ => Err(format!("invalid TCP congestion control: {name}")),
+    }
+}
+
 /// Formats prefixes as Go's `%s` formats a slice: in brackets, separated by spaces.
 fn go_list(prefixes: &[IpNet]) -> String {
     let items: Vec<_> = prefixes.iter().map(ToString::to_string).collect();
@@ -460,10 +479,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     let unsupported = [
         ("auto-redirect", tun.auto_redirect),
         ("file-descriptor", tun.file_descriptor != 0),
-        (
-            "congestion-controller",
-            !tun.congestion_controller.is_empty(),
-        ),
         ("include-mac-address", !tun.include_mac_address.is_empty()),
         ("exclude-mac-address", !tun.exclude_mac_address.is_empty()),
     ];
@@ -490,6 +505,26 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mipstack_keeps_distinct_bbr_versions_and_other_stacks_ignore_the_option() {
+        let mut tun = RawTun {
+            congestion_controller: "BBR".to_owned(),
+            ..RawTun::default()
+        };
+        assert_eq!(mipstack_congestion(&tun), Ok(Some(Congestion::BbrV1)));
+        tun.congestion_controller = "BbR3".to_owned();
+        assert_eq!(mipstack_congestion(&tun), Ok(Some(Congestion::Bbr)));
+        tun.congestion_controller = "İ".to_owned();
+        assert_eq!(
+            mipstack_congestion(&tun),
+            Err("invalid TCP congestion control: i".to_owned())
+        );
+        for stack in ["system", "mixed", "gvisor"] {
+            tun.stack = stack.to_owned();
+            assert_eq!(mipstack_congestion(&tun), Ok(None));
+        }
+    }
 
     #[test]
     fn default_route_policy_and_manual_tun_are_served() {

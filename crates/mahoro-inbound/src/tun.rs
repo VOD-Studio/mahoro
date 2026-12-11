@@ -16,8 +16,9 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_dns::{SystemDnsBlacklist, server::relay_dns_message};
 use mahoro_net::dialer::IcmpSocket;
 use mahoro_transport::socks5::SocksAddr;
+pub use mahoro_tun::device::Congestion;
 use mahoro_tun::device::{
-    Congestion, Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
+    Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;

@@ -31,6 +31,19 @@ pub enum TcpCongestion {
     Bbr3,
 }
 
+impl TcpCongestion {
+    pub(crate) fn algorithm(self) -> tcpip::tcp::congestion::Algorithm {
+        use tcpip::tcp::congestion::Algorithm;
+
+        match self {
+            Self::Reno => Algorithm::Reno,
+            Self::Cubic => Algorithm::Cubic,
+            Self::Bbr => bbr_v1::algorithm(),
+            Self::Bbr3 => Algorithm::Bbr,
+        }
+    }
+}
+
 pub trait IpStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> IpStream for T {}
 pub type TcpStream = Box<dyn IpStream>;

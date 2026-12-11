@@ -9,7 +9,6 @@ use std::time::Duration;
 use ipnet::IpNet;
 use tcpip::drive::{Read, Write};
 use tcpip::tcp::Keepalive;
-use tcpip::tcp::congestion::Algorithm;
 use tcpip::{Clock, Interface, Local, Port, Prefix, Received, Route, TcpOptions, Transmit};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -75,12 +74,7 @@ impl Stack {
             },
         ));
         let tcp = TcpOptions {
-            congestion: match controller {
-                TcpCongestion::Reno => Algorithm::Reno,
-                TcpCongestion::Cubic => Algorithm::Cubic,
-                TcpCongestion::Bbr => super::bbr_v1::algorithm(),
-                TcpCongestion::Bbr3 => Algorithm::Bbr,
-            },
+            congestion: controller.algorithm(),
             keepalive: Some(Keepalive {
                 idle: Duration::from_secs(15),
                 interval: Duration::from_secs(15),
