@@ -985,6 +985,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - nftables 后端将规则 Provider 的 IP CIDR 写入双栈地址集合，刷新时以事务更新已有集合，保留 TUN 接口和策略路由。三套实现各通过七组隔离网络对照，验证双栈 TCP/UDP、包含与排除规则更新、单地址族为空时的默认行为、配置重载后的继续更新、DNS DNAT 规则和停用清理。[nftables Provider 对照](app-cases/tun-provider-redirect-parity.py)
 - Provider 标记模式支持 `loopback-address`。两组新增对照覆盖仅 IPv4 配置和双栈配置，核对 output 与 prerouting 路由规则，用内核计数器确认真实 TCP 流量进入反射路径，并验证 UDP 继续按 Provider 规则选路。[Provider 与 loopback 对照](app-cases/tun-provider-redirect-parity.py)
 - Provider 标记模式支持 UID 包含和排除筛选。三套实现各通过五组新增用例，覆盖单 UID、范围、固定版的区间字节序、重叠范围启动失败后恢复，以及真实双栈 TCP/UDP 的转发和绕过。[Provider 与 UID 对照](app-cases/tun-provider-redirect-parity.py)
+- OpenWrt firewall4 集成会写入自有 TUN include 并重载规则。三套实现各通过七组对照，以隔离网络和挂载命名空间、模拟 fw4 命令及真实 nftables 规则验证双栈流量、重建、重载失败回滚、停用和退出。Rust 在同名 include 已存在时保留原文件。验证环境使用模拟 fw4，尚未覆盖实体 OpenWrt 路由器。[firewall4 对照](app-cases/tun-fw4-parity.py)
 - TUN 的 nftables 自动重定向、动态 Provider 地址集合和 MAC 过滤，以及 macOS、Windows、FreeBSD 和 Android 设备仍在迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

@@ -1,11 +1,13 @@
 //! Linux TUN redirection through an owned nftables table.
 
+mod fw4;
 mod providers;
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -38,18 +40,23 @@ pub(super) fn supports(tun: &RawTun) -> bool {
         .iter()
         .chain(&tun.exclude_mac_address)
         .all(|address| mac_address_digits(address).is_none_or(|digits| digits == 12))
-        && std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|path| {
-                path.join("nft")
-                    .metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
+        && find_program("nft").is_some()
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|path| path.join(name))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         })
 }
 
 pub(super) struct Table {
     active: Arc<Mutex<bool>>,
     updates: Option<ProviderUpdates>,
+    _fw4: Option<fw4::IncludeFile>,
 }
 
 impl Table {
@@ -88,11 +95,16 @@ impl Table {
             port,
             providers.as_ref().map(|(plan, _, _)| plan),
         )?;
+        let device = device.to_owned();
         let mut table = tokio::task::spawn_blocking(move || {
-            apply(&commands).map(|()| Self {
+            apply(&commands)?;
+            let mut table = Self {
                 active: Arc::new(Mutex::new(true)),
                 updates: None,
-            })
+                _fw4: None,
+            };
+            table._fw4 = fw4::IncludeFile::install(&device)?;
+            Ok::<_, String>(table)
         })
         .await
         .map_err(|error| error.to_string())??;
