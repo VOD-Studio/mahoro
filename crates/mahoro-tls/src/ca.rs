@@ -156,6 +156,32 @@ pub fn build_root_store(
     Ok(store)
 }
 
+/// Includes the runtime's enabled system and embedded roots, plus configured certificates.
+pub fn global_trust_roots(certificates: &[String]) -> RootCertStore {
+    static ROOTS: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
+    let mut roots = ROOTS
+        .get_or_init(|| {
+            let disabled = |name| {
+                std::env::var(name).is_ok_and(|value| {
+                    matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
+                })
+            };
+            let mut roots = RootCertStore::empty();
+            if !disabled("DISABLE_SYSTEM_CA") {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            }
+            if !disabled("DISABLE_EMBED_CA") {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
+            roots
+        })
+        .clone();
+    for certificate in certificates {
+        let _ = add_certificates_to_store(&mut roots, certificate.as_bytes());
+    }
+    roots
+}
+
 /// Appends one or more PEM certificates (or a single raw DER certificate) into `store`.
 pub fn add_certificates_to_store(store: &mut RootCertStore, data: &[u8]) -> Result<(), CaError> {
     if data.is_empty() {

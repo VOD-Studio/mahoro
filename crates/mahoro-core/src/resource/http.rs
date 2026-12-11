@@ -1,5 +1,6 @@
 //! HTTP retrieval for providers and geodata files.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -9,19 +10,22 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
+use hyper::body::{Body, Bytes};
+use hyper::client::conn::http1;
+use hyper::ext::ReasonPhrase;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
-use hyper::{Request, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mahoro_common::backoff::Backoff;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_outbound::adapter::BoxedStream;
-use mahoro_tls::client::{TlsClient, TlsClientOptions};
+use mahoro_tls::ca::{build_root_store, global_trust_roots};
+use mahoro_tls::client::TlsClient;
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use sha2::Sha256;
-use url::Url;
+use url::{Origin, Url};
 
 use super::ResourceFile;
 use crate::cache::EtagWithHash;
@@ -30,12 +34,14 @@ use crate::tunnel::Tunnel;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const GEODATA_TIMEOUT: Duration = Duration::from_secs(90);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECT_BODY: usize = 2 * 1024;
 
 #[derive(Default)]
 pub(crate) struct HttpSettings {
     pub(crate) use_etag: bool,
     pub(crate) agent: String,
-    pub(crate) tls: TlsClientOptions,
+    tls_certificates: Vec<String>,
 }
 
 impl From<&RawConfig> for HttpSettings {
@@ -43,10 +49,7 @@ impl From<&RawConfig> for HttpSettings {
         Self {
             use_etag: config.etag_support,
             agent: config.global_ua.clone(),
-            tls: TlsClientOptions {
-                custom_ca_pems: config.tls.custom_certificates.clone(),
-                ..Default::default()
-            },
+            tls_certificates: config.tls.custom_certificates.clone(),
         }
     }
 }
@@ -290,8 +293,13 @@ impl HttpResource {
         };
         let output = tokio::time::timeout(
             timeout,
-            self.request
-                .fetch(tunnel, &settings.agent, &settings.tls, etag, &on_response),
+            self.request.fetch(
+                tunnel,
+                &settings.agent,
+                &settings.tls_certificates,
+                etag,
+                &on_response,
+            ),
         )
         .await
         .map_err(|_| RefreshError::Download("context deadline exceeded".to_owned()))?
@@ -365,7 +373,13 @@ pub(crate) async fn download_for_updater(
     };
     let result = tokio::time::timeout(
         GEODATA_TIMEOUT,
-        request.fetch(Some(tunnel), &settings.agent, &settings.tls, None, &|_| {}),
+        request.fetch(
+            Some(tunnel),
+            &settings.agent,
+            &settings.tls_certificates,
+            None,
+            &|_| {},
+        ),
     )
     .await
     .map_err(|_| "context deadline exceeded".to_owned())??;
@@ -394,13 +408,7 @@ pub(crate) async fn download_core_release_file(
     };
     let result = tokio::time::timeout(
         timeout,
-        request.fetch(
-            Some(tunnel),
-            agent,
-            &TlsClientOptions::default(),
-            None,
-            &|_| {},
-        ),
+        request.fetch(Some(tunnel), agent, &[], None, &|_| {}),
     )
     .await
     .map_err(|_| "context deadline exceeded".to_owned())??;
@@ -415,29 +423,40 @@ impl HttpRequest {
         &self,
         tunnel: Option<&Tunnel>,
         agent: &str,
-        tls: &TlsClientOptions,
+        certificates: &[String],
         etag: Option<&str>,
         on_response: &(impl Fn(&HeaderMap) + Sync),
     ) -> Result<Fetch, String> {
         let mut url = self.url.clone();
         let mut headers = self.headers.clone();
-        if !headers.contains_key(header::USER_AGENT) && !agent.is_empty() {
+        let user_agent = headers.remove(header::USER_AGENT);
+        if let Some(agent) = user_agent.filter(|value| !value.is_empty()) {
+            headers.insert(header::USER_AGENT, agent);
+        } else if !agent.is_empty() {
             headers.insert(
                 header::USER_AGENT,
                 HeaderValue::from_str(agent).map_err(|error| error.to_string())?,
             );
         }
+        if let Some(credentials) = basic_auth(&url)? {
+            headers.insert(header::AUTHORIZATION, credentials);
+        }
         let conditional = etag.and_then(|value| HeaderValue::from_str(value).ok());
         if let Some(value) = &conditional {
             headers.insert(header::IF_NONE_MATCH, value.clone());
         }
-        let decompress =
-            !headers.contains_key(header::ACCEPT_ENCODING) && !headers.contains_key(header::RANGE);
+        let decompress = header_empty(&headers, header::ACCEPT_ENCODING)
+            && header_empty(&headers, header::RANGE);
         if decompress {
-            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+            headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         }
-        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-        for _ in 0..10 {
+        if cfg!(target_os = "android") && header_empty(&headers, header::CONNECTION) {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        let mut idle = HashMap::new();
+        let mut referer = None;
+        let mut client = None;
+        for hop in 1..=10 {
             let mut request =
                 Request::get(&url[url::Position::BeforePath..url::Position::AfterQuery])
                     .body(Empty::<Bytes>::new())
@@ -448,30 +467,23 @@ impl HttpRequest {
                 header::HOST,
                 HeaderValue::from_str(authority).map_err(|error| error.to_string())?,
             );
-            if !url.username().is_empty() || url.password().is_some() {
-                let user = percent_decode_str(url.username()).decode_utf8_lossy();
-                let password =
-                    percent_decode_str(url.password().unwrap_or_default()).decode_utf8_lossy();
-                let credentials = STANDARD.encode(format!("{user}:{password}"));
-                request.headers_mut().insert(
-                    header::AUTHORIZATION,
-                    HeaderValue::from_str(&format!("Basic {credentials}"))
-                        .map_err(|error| error.to_string())?,
-                );
+            if header_empty(request.headers(), header::AUTHORIZATION)
+                && let Some(credentials) = basic_auth(&url)?
+            {
+                request
+                    .headers_mut()
+                    .insert(header::AUTHORIZATION, credentials);
             }
-            let stream = self.connect(&url, tunnel, tls).await?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|error| error.to_string())?;
-            let task = ConnectionTask(tokio::spawn(connection));
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| error.to_string())?;
+            if let Some(value) = referer.take() {
+                request.headers_mut().insert(header::REFERER, value);
+            }
+            let (response, connection) = self
+                .send(&url, request, tunnel, certificates, &mut client, &mut idle)
+                .await?;
             let status = response.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = response.headers().get(header::LOCATION)
+                && !location.is_empty()
             {
                 let location = location.to_str().map_err(|error| error.to_string())?;
                 let next = url.join(location).map_err(|error| error.to_string())?;
@@ -484,10 +496,27 @@ impl HttpRequest {
                 {
                     return Err("core update redirect must use HTTPS".to_owned());
                 }
-                if next.origin() != url.origin() {
-                    headers.remove(header::AUTHORIZATION);
-                    headers.remove(header::COOKIE);
-                    headers.remove("proxy-authorization");
+                if !redirect_can_forward_credentials(&self.url, &next) {
+                    for name in [
+                        header::AUTHORIZATION,
+                        header::WWW_AUTHENTICATE,
+                        header::COOKIE,
+                        HeaderName::from_static("cookie2"),
+                        header::PROXY_AUTHORIZATION,
+                        header::PROXY_AUTHENTICATE,
+                    ] {
+                        headers.remove(name);
+                    }
+                }
+                if hop == 10 {
+                    return Err(format!("Get {location:?}: stopped after 10 redirects"));
+                }
+                referer = redirect_referer(&url, &next, &headers)?;
+                if !cfg!(target_os = "android")
+                    && drain_redirect(response.into_body()).await
+                    && !connection.sender.is_closed()
+                {
+                    idle.insert(url.origin(), connection);
                 }
                 url = next;
                 continue;
@@ -497,11 +526,11 @@ impl HttpRequest {
                 return Ok(Fetch::Unchanged);
             }
             if self.kind != RequestKind::Archive && !status.is_success() {
-                return Err(format!(
-                    "{} {}",
-                    status.as_u16(),
-                    status.canonical_reason().unwrap_or("")
-                ));
+                let reason = response.extensions().get::<ReasonPhrase>().map_or_else(
+                    || status.canonical_reason().unwrap_or_default().into(),
+                    |reason| String::from_utf8_lossy(reason.as_bytes()),
+                );
+                return Err(format!("{} {}", status.as_u16(), reason));
             }
             let etag = response
                 .headers()
@@ -521,7 +550,7 @@ impl HttpRequest {
                 self.limit
             };
             let mut bytes = read_body(response.into_body(), wire_limit).await?;
-            drop(task);
+            drop(connection);
             if core_update {
                 ensure_download_limit(&bytes, self.limit)?;
             }
@@ -546,11 +575,51 @@ impl HttpRequest {
         Err("stopped after 10 redirects".to_owned())
     }
 
+    async fn send(
+        &self,
+        url: &Url,
+        mut request: Request<Empty<Bytes>>,
+        tunnel: Option<&Tunnel>,
+        certificates: &[String],
+        tls_client: &mut Option<TlsClient>,
+        idle: &mut HashMap<Origin, HttpConnection>,
+    ) -> Result<(Response<hyper::body::Incoming>, HttpConnection), String> {
+        if let Some(mut connection) = idle.remove(&url.origin())
+            && connection.sender.ready().await.is_ok()
+        {
+            match connection.sender.try_send_request(request).await {
+                Ok(response) => return Ok((response, connection)),
+                Err(mut error) => {
+                    request = error
+                        .take_message()
+                        .ok_or_else(|| error.into_error().to_string())?;
+                }
+            }
+        }
+        let stream = self.connect(url, tunnel, certificates, tls_client).await?;
+        let (sender, connection) = http1::Builder::new()
+            .title_case_headers(true)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut connection = HttpConnection {
+            sender,
+            driver: tokio::spawn(connection),
+        };
+        let response = connection
+            .sender
+            .send_request(request)
+            .await
+            .map_err(|error| error.to_string());
+        Ok((response?, connection))
+    }
+
     async fn connect(
         &self,
         url: &Url,
         tunnel: Option<&Tunnel>,
-        tls: &TlsClientOptions,
+        certificates: &[String],
+        tls_client: &mut Option<TlsClient>,
     ) -> Result<BoxedStream, String> {
         let host = url
             .host_str()
@@ -594,16 +663,100 @@ impl HttpRequest {
             direct().await?
         };
         if url.scheme() == "https" {
-            let client = TlsClient::new(tls).map_err(|error| error.to_string())?;
-            let stream = client
-                .connect(outbound, host)
-                .await
-                .map_err(|error| error.to_string())?;
+            let client = match tls_client {
+                Some(client) => client,
+                None => {
+                    let roots = if self.kind == RequestKind::CoreUpdate {
+                        build_root_store(true, &[]).map_err(|error| error.to_string())?
+                    } else {
+                        global_trust_roots(certificates)
+                    };
+                    let client = TlsClient::new_with_trust_roots(roots)
+                        .map_err(|error| error.to_string())?;
+                    tls_client.insert(client)
+                }
+            };
+            let stream =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, client.connect(outbound, host))
+                    .await
+                    .map_err(|_| {
+                        let mut display_url = url.clone();
+                        if display_url.password().is_some() {
+                            let _ = display_url.set_password(Some("***"));
+                        }
+                        format!(
+                            "Get {:?}: net/http: TLS handshake timeout",
+                            display_url.as_str()
+                        )
+                    })?
+                    .map_err(|error| error.to_string())?;
             Ok(Box::new(stream))
         } else {
             Ok(outbound)
         }
     }
+}
+
+fn header_empty(headers: &HeaderMap, name: HeaderName) -> bool {
+    headers.get(name).is_none_or(HeaderValue::is_empty)
+}
+
+fn basic_auth(url: &Url) -> Result<Option<HeaderValue>, String> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(None);
+    }
+    let mut credentials = Vec::new();
+    credentials.extend(percent_decode_str(url.username()));
+    credentials.push(b':');
+    credentials.extend(percent_decode_str(url.password().unwrap_or_default()));
+    HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(credentials)))
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn redirect_can_forward_credentials(initial: &Url, next: &Url) -> bool {
+    let (Some(initial), Some(next)) = (initial.host_str(), next.host_str()) else {
+        return false;
+    };
+    next == initial
+        || (!next.contains([':', '%'])
+            && next
+                .strip_suffix(initial)
+                .is_some_and(|prefix| prefix.ends_with('.')))
+}
+
+fn redirect_referer(
+    url: &Url,
+    next: &Url,
+    headers: &HeaderMap,
+) -> Result<Option<HeaderValue>, String> {
+    if url.scheme() == "https" && next.scheme() == "http" || !header_empty(headers, header::REFERER)
+    {
+        return Ok(None);
+    }
+    let mut referer = url.clone();
+    let _ = referer.set_password(None);
+    let _ = referer.set_username("");
+    HeaderValue::from_str(referer.as_str())
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+async fn drain_redirect(mut body: hyper::body::Incoming) -> bool {
+    if body.size_hint().lower() > MAX_REDIRECT_BODY as u64 {
+        return false;
+    }
+    let mut remaining = MAX_REDIRECT_BODY;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { return false };
+        if let Some(data) = frame.data_ref() {
+            let Some(new_remaining) = remaining.checked_sub(data.len()) else {
+                return false;
+            };
+            remaining = new_remaining;
+        }
+    }
+    true
 }
 
 fn ensure_download_limit(bytes: &[u8], limit: Option<u64>) -> Result<(), String> {
@@ -636,10 +789,13 @@ async fn read_body(mut body: hyper::body::Incoming, limit: Option<u64>) -> Resul
     Ok(bytes)
 }
 
-struct ConnectionTask(tokio::task::JoinHandle<Result<(), hyper::Error>>);
+struct HttpConnection {
+    sender: http1::SendRequest<Empty<Bytes>>,
+    driver: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+}
 
-impl Drop for ConnectionTask {
+impl Drop for HttpConnection {
     fn drop(&mut self) {
-        self.0.abort();
+        self.driver.abort();
     }
 }

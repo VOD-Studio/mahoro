@@ -111,6 +111,19 @@ impl TlsClient {
         Ok(Self::from_rustls_config(config, opts.server_name.clone()))
     }
 
+    /// Builds a default TLS client using caller-selected trust anchors.
+    pub fn new_with_trust_roots(roots: rustls::RootCertStore) -> Result<Self, TlsClientError> {
+        let config = ClientConfig::builder_with_details(
+            default_crypto_provider(),
+            Arc::new(crate::time::NtpTime),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|error| CaError::Tls(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(Self::from_rustls_config(config, None))
+    }
+
     /// Builds a connector restricted to TLS 1.2.
     pub fn new_tls12(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
         let config = Self::rustls_config_for_version(
