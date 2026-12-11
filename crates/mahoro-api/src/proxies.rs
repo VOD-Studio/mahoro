@@ -71,6 +71,7 @@ pub(crate) fn proxy_json(config: &RawConfig, proxy: &dyn ProxyAdapter) -> Result
         || matches!(
             info.proxy_type,
             ProxyType::Snell
+                | ProxyType::Sudoku
                 | ProxyType::Trojan
                 | ProxyType::Vless
                 | ProxyType::Vmess

@@ -97,6 +97,7 @@ mod shadowquic;
 mod shadowsocks_plugin;
 mod sing_mux;
 mod snell;
+mod sudoku;
 mod tlsmirror;
 mod tuic;
 mod websocket;
@@ -3879,7 +3880,6 @@ const UNPORTED_PROXY_TYPES: &[&str] = &[
     "mieru",
     "openvpn",
     "ssh",
-    "sudoku",
     "tailscale",
     "trusttunnel",
     "zerotier",
@@ -3966,6 +3966,16 @@ fn parse_base_proxy(
     }
     if proxy_type == "gost-relay" {
         let adapter = gost::GostRelay::from_config(name, &decoder, home)?;
+        let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
+    }
+    if proxy_type == "sudoku" {
+        let adapter = sudoku::SudokuAdapter::from_config(name, &decoder)?;
         let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
         return Ok(ConfiguredProxy::wrap(
             Arc::new(adapter),

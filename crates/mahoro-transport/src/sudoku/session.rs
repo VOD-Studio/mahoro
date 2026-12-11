@@ -47,7 +47,7 @@ impl SessionRequest {
     }
 }
 
-pub(crate) fn encode_address(address: &SocksAddr, output: &mut Vec<u8>) -> io::Result<()> {
+pub fn encode_address(address: &SocksAddr, output: &mut Vec<u8>) -> io::Result<()> {
     match address {
         SocksAddr::Ipv6(ip, port) => encode_ipv6(*ip, *port, output),
         SocksAddr::Domain(host, port) => {
@@ -70,7 +70,7 @@ fn encode_ipv6(ip: Ipv6Addr, port: u16, output: &mut Vec<u8>) -> io::Result<()> 
     }
 }
 
-pub(crate) fn decode_address(bytes: &[u8]) -> io::Result<SocksAddr> {
+pub fn decode_address(bytes: &[u8]) -> io::Result<SocksAddr> {
     if bytes.is_empty() {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
