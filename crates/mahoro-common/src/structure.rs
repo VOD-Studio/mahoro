@@ -181,7 +181,16 @@ impl<'a> StructureDecoder<'a> {
         if matches!(val, DynValue::Null) {
             return Ok(None);
         }
-        decode_string(key, val, self.weak).map(Some)
+        self.decode_string_value(key, val).map(Some)
+    }
+
+    /// Decodes an already selected value using the same string coercion as a named field.
+    pub fn decode_string_value(
+        &self,
+        field: &str,
+        value: &DynValue,
+    ) -> Result<String, StructureError> {
+        decode_string(field, value, self.weak)
     }
 
     /// Decodes a required `String`.

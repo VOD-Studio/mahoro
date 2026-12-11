@@ -553,7 +553,7 @@ where
     Ok(prefixes)
 }
 
-fn invalid_route_prefix(value: &str) -> String {
+pub(super) fn invalid_route_prefix(value: &str) -> String {
     let reason = match value.rsplit_once('/') {
         None => "no '/'".to_owned(),
         Some((address, _))

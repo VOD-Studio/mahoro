@@ -33,6 +33,7 @@ mod named_realm;
 mod named_shadowquic;
 mod named_sudoku;
 mod named_tuic;
+mod named_tun;
 mod named_tunnel;
 mod tun;
 
@@ -50,6 +51,7 @@ pub use named_realm::NamedRealm;
 pub use named_shadowquic::NamedShadowQuic;
 pub use named_sudoku::{NamedSudoku, SudokuServerTransport};
 pub use named_tuic::{NamedTuic, build_server_options as tuic_server_options};
+pub use named_tun::NamedTunConfig;
 pub use named_tunnel::{
     NamedListenerConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
 };
@@ -887,6 +889,8 @@ pub struct ValidatedConfig {
     pub tunnels: Vec<TunnelConfig>,
     /// Named fixed-target listeners.
     pub named_tunnels: Vec<NamedTunnelConfig>,
+    /// Named TUN interfaces.
+    pub named_tun: Vec<NamedTunConfig>,
     /// Named REDIR and TPROXY listeners.
     pub named_transparent: Vec<NamedTransparentConfig>,
     /// Named HTTP, SOCKS and Mixed proxy listeners.
@@ -938,6 +942,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         .map(RawTunnel::parse)
         .collect::<Result<Vec<_>, _>>()?;
     let mut named_tunnels = Vec::new();
+    let mut named_tun = Vec::new();
     let mut named_transparent = Vec::new();
     let mut named_proxy = Vec::new();
     let mut listener_names = HashSet::new();
@@ -946,6 +951,10 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
             Some(DynValue::String(kind)) if kind == "tunnel" => {
                 named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
                 &named_tunnels.last().expect("appended named tunnel").name
+            }
+            Some(DynValue::String(kind)) if kind == "tun" => {
+                named_tun.push(NamedTunConfig::parse(index, map)?);
+                &named_tun.last().expect("appended named TUN").listener.name
             }
             Some(DynValue::String(kind)) if matches!(kind.as_str(), "redir" | "tproxy") => {
                 named_transparent.push(NamedTransparentConfig::parse(index, map, kind)?);
@@ -981,9 +990,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     .listener
                     .name
             }
-            Some(DynValue::String(kind))
-                if matches!(kind.as_str(), "tun" | "mieru" | "trusttunnel") =>
-            {
+            Some(DynValue::String(kind)) if matches!(kind.as_str(), "mieru" | "trusttunnel") => {
                 continue;
             }
             Some(DynValue::String(kind)) => {
@@ -1175,6 +1182,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         sub_rules,
         tunnels,
         named_tunnels,
+        named_tun,
         named_transparent,
         named_proxy,
     })
