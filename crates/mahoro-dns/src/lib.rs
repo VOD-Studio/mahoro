@@ -14,5 +14,7 @@ mod quic_socket;
 pub mod resolver;
 pub mod server;
 mod system;
+
+pub use system::SystemDnsBlacklist;
 pub mod upstream;
 mod wire_cache;

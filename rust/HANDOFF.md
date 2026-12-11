@@ -945,7 +945,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - `unified-delay` 在连接可复用时发送第二个 HEAD，使用该次请求的耗时和状态。固定版、独立 Mahoro 和 Front Door 各通过十个实机用例，覆盖 HTTP、HTTPS、代理组、提供者、连接关闭、无效状态行及超时。两套 Rust 入口均通过 134 项控制面和 12 项提供者回归。[统一延迟实机对照](app-cases/unified-delay-parity.py)
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
-- TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
+- Linux TUN 会把从接口地址推导出的 IPv4 和 IPv6 DNS 端点排除在系统 DNS 的新发现流程之外。固定版和独立 Mahoro 在隔离网络内验证了重载、停止、失败启动、已知系统 DNS 复用及显式劫持地址仍可作为上游。[TUN 系统 DNS 实机对照](app-cases/tun-system-dns-parity.py)
+- TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。
 - 随机种子哈希的活跃用途已使用原生集合验证。VLESS XUDP 抓包对照覆盖首个数据帧携带八字节来源 ID、同源重连保留 ID、不同来源区分及进程重启后重新生成。代理组通过一致性、黏性和轮询回归。[XUDP 实机对照](app-cases/xudp-global-id-parity.py)

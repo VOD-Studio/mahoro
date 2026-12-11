@@ -1,15 +1,53 @@
 //! Platform DNS server discovery for the `system` upstream.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DNS_PORT: u16 = 53;
+const SYSTEM_DNS_DELETE_TIMES: u8 = 12;
+
+static BLACKLIST: LazyLock<RwLock<HashMap<SocketAddr, usize>>> = LazyLock::new(RwLock::default);
+
+/// Excludes an active TUN interface's DNS addresses from new system DNS discovery.
+///
+/// Dropping the registration restores discovery once the last owner releases it.
+pub struct SystemDnsBlacklist(Box<[SocketAddr]>);
+
+impl SystemDnsBlacklist {
+    pub fn register(addresses: &[SocketAddr]) -> Self {
+        let mut blacklist = BLACKLIST
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &address in addresses {
+            *blacklist.entry(address).or_default() += 1;
+        }
+        Self(addresses.into())
+    }
+}
+
+impl Drop for SystemDnsBlacklist {
+    fn drop(&mut self) {
+        let mut blacklist = BLACKLIST
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &address in &self.0 {
+            if let Entry::Occupied(mut entry) = blacklist.entry(address) {
+                if *entry.get() == 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct SystemDns {
@@ -21,6 +59,37 @@ pub(crate) struct SystemDns {
 struct Servers {
     addresses: Arc<[SocketAddr]>,
     refreshed_at: Option<Instant>,
+    known: HashMap<SocketAddr, u8>,
+}
+
+impl Servers {
+    fn refresh(&mut self, addresses: Vec<SocketAddr>, blacklist: &HashMap<SocketAddr, usize>) {
+        let mut seen = HashSet::new();
+        let mut available = Vec::new();
+        for address in addresses {
+            if !seen.insert(address) {
+                continue;
+            }
+            // Mihomo applies the blacklist when it creates a system DNS client.
+            // A known client can be re-enabled while its address is blacklisted.
+            if !blacklist.contains_key(&address) || self.known.contains_key(&address) {
+                self.known.insert(address, 0);
+                available.push(address);
+            }
+        }
+        self.known.retain(|address, missed| {
+            if seen.contains(address) {
+                return true;
+            }
+            if *missed > SYSTEM_DNS_DELETE_TIMES {
+                return false;
+            }
+            *missed += 1;
+            true
+        });
+        self.refreshed_at = (!available.is_empty()).then(Instant::now);
+        self.addresses = available.into();
+    }
 }
 
 impl SystemDns {
@@ -47,11 +116,11 @@ impl SystemDns {
             .await
             .map_err(io::Error::other)?
         {
-            Ok(mut addresses) => {
-                let mut seen = HashSet::new();
-                addresses.retain(|addr| seen.insert(*addr));
-                state.refreshed_at = (!addresses.is_empty()).then(Instant::now);
-                state.addresses = addresses.into();
+            Ok(addresses) => {
+                let blacklist = BLACKLIST
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.refresh(addresses, &blacklist);
             }
             Err(error) if state.addresses.is_empty() && self.defaults.is_empty() => {
                 return Err(error);
@@ -115,4 +184,62 @@ fn read_system_dns() -> io::Result<Vec<SocketAddr>> {
         }
     }
     Ok(servers)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddrV6;
+
+    use super::*;
+
+    #[test]
+    fn registration_preserves_other_owners_and_scoped_addresses() {
+        let addr: SocketAddr = "[fd34:2674:7fc0::2]:53".parse().unwrap();
+        let SocketAddr::V6(v6) = addr else {
+            unreachable!();
+        };
+        let scoped = SocketAddr::from(SocketAddrV6::new(*v6.ip(), v6.port(), 0, 7));
+        let first = SystemDnsBlacklist::register(&[addr]);
+        let second = SystemDnsBlacklist::register(&[addr]);
+        drop(first);
+
+        let mut state = Servers::default();
+        {
+            let blacklist = BLACKLIST.read().unwrap();
+            state.refresh(vec![addr, scoped, scoped], &blacklist);
+            assert_eq!(&*state.addresses, &[scoped]);
+        }
+        drop(second);
+        let blacklist = BLACKLIST.read().unwrap();
+        state.refresh(vec![addr, scoped], &blacklist);
+        assert_eq!(&*state.addresses, &[addr, scoped]);
+    }
+
+    #[test]
+    fn a_blacklisted_system_server_remains_known_until_it_ages_out() {
+        let peer: SocketAddr = "198.18.0.2:53".parse().unwrap();
+        let other: SocketAddr = "127.0.0.3:53".parse().unwrap();
+        let blacklist = HashMap::from([(peer, 1)]);
+        let mut fresh = Servers::default();
+        fresh.refresh(vec![peer], &blacklist);
+        assert!(fresh.addresses.is_empty());
+        assert!(fresh.refreshed_at.is_none());
+
+        let mut known = Servers::default();
+        known.refresh(vec![peer], &HashMap::new());
+        known.refresh(vec![peer], &blacklist);
+        assert_eq!(&*known.addresses, &[peer]);
+        known.refresh(vec![other], &blacklist);
+        assert_eq!(&*known.addresses, &[other]);
+        known.refresh(vec![peer, other], &blacklist);
+        assert_eq!(&*known.addresses, &[peer, other]);
+        for _ in 0..=SYSTEM_DNS_DELETE_TIMES {
+            known.refresh(vec![other], &blacklist);
+        }
+        assert!(known.known.contains_key(&peer));
+        known.refresh(vec![other], &blacklist);
+        assert!(!known.known.contains_key(&peer));
+        known.refresh(vec![peer, other], &blacklist);
+        assert_eq!(&*known.addresses, &[other]);
+    }
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 use ipnet::IpNet;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_dns::server::relay_dns_message;
+use mahoro_dns::{SystemDnsBlacklist, server::relay_dns_message};
 use mahoro_net::dialer::IcmpSocket;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_tun::device::{
@@ -54,6 +54,7 @@ pub struct TunOptions {
 
 /// A TUN interface and the tasks that route what arrives on it.
 pub struct TunListener {
+    system_dns_blacklist: SystemDnsBlacklist,
     device: TunDevice,
     tasks: JoinSet<()>,
     name: String,
@@ -79,6 +80,8 @@ impl TunListener {
             offload: options.gso,
         })
         .map_err(|error| format!("configure tun interface: {error}"))?;
+        // The derived interface addresses follow the explicit DNS hijack entries.
+        let system_dns_blacklist = SystemDnsBlacklist::register(&dns[options.dns_hijack.len()..]);
         let opened = (|| {
             Ok::<_, io::Error>((
                 device.listen_tcp(options.congestion)?,
@@ -100,6 +103,7 @@ impl TunListener {
         tasks.spawn(serve_udp(udp, handler.clone()));
         tasks.spawn(serve_pings(pings, handler));
         Ok(Self {
+            system_dns_blacklist,
             device,
             tasks,
             name,
@@ -113,6 +117,7 @@ impl TunListener {
 
     /// Stops routing, ends the connections it accepted and removes the interface.
     pub async fn close(mut self) {
+        drop(self.system_dns_blacklist);
         self.tasks.shutdown().await;
         self.device.close().await;
     }
