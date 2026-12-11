@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::metadata::Metadata;
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_outbound::adapter::{
@@ -202,7 +203,7 @@ impl Tunnel {
             _ => IDLE_TIMEOUT,
         };
         let download = async {
-            let mut buffer = vec![0; u16::MAX as usize];
+            let mut buffer = PooledBuffer::new(u16::MAX as usize);
             loop {
                 let received = timeout(idle_timeout, async {
                     tokio::select! {

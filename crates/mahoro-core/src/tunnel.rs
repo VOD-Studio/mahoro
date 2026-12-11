@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
+use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
@@ -46,8 +47,8 @@ use crate::geo_runtime::GeoRuntime;
 use crate::process::find_process;
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::http::HttpSettings;
-use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::resource::{ProviderFileWatcher, report_update};
+use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 use crate::udp::UdpPacket;
@@ -58,7 +59,11 @@ fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
         .with_timezone(&chrono::Local)
 }
 
-const RELAY_BUF_SIZE: usize = 32 * 1024;
+const RELAY_BUF_SIZE: usize = if cfg!(feature = "low-memory") {
+    16 * 1024
+} else {
+    32 * 1024
+};
 const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(200);
 
 struct CloseTrackerOnDrop<'a>(&'a ConnectionTracker);
@@ -1364,7 +1369,7 @@ impl Tunnel {
             tokio::join!(
                 async {
                     if sniffed_prefix.is_empty() {
-                        let mut buffer = vec![0; RELAY_BUF_SIZE];
+                        let mut buffer = PooledBuffer::new(RELAY_BUF_SIZE);
                         let _ = reader.read(&mut buffer).await;
                     }
                     tracker.close();
@@ -1579,7 +1584,7 @@ where
     let (mut b_rd, mut b_wr) = tokio::io::split(b);
 
     let up_fut = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        let mut buf = PooledBuffer::new(RELAY_BUF_SIZE);
         loop {
             let n = a_rd.read(&mut buf).await?;
             if n == 0 {
@@ -1593,7 +1598,7 @@ where
     };
 
     let down_fut = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+        let mut buf = PooledBuffer::new(RELAY_BUF_SIZE);
         loop {
             let n = b_rd.read(&mut buf).await?;
             if n == 0 {
