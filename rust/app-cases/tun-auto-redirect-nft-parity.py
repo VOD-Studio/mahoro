@@ -2,12 +2,14 @@
 """Compare Linux TUN automatic redirection via nftables in private namespaces."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import runpy
 import select
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ import time
 
 
 iptables = runpy.run_path(str(Path(__file__).with_name("tun-auto-redirect-iptables-parity.py")))
+loopback = runpy.run_path(str(Path(__file__).with_name("tun-loopback-parity.py")))
 strict, base, tun, TARGETS = (iptables[key] for key in ("strict", "base", "tun", "TARGETS"))
 controller, device, ip = (base[key] for key in ("controller", "device", "ip"))
 verify_tcp, verify_udp = (iptables[key] for key in ("verify_tcp", "verify_udp"))
@@ -220,6 +223,58 @@ def verify_strict(binary, peer_pid, ctl, mixed, env):
     return checks
 
 
+def verify_loopback(binary, ctl, mixed, env):
+    baseline = strict["policy"]()
+    config = strict["config"](mixed, enabled=False, **{
+        "auto-redirect": True,
+        "route-address": [TARGETS[0] + "/32", TARGETS[1] + "/128"],
+    })
+    config["interface-name"] = base["VETH"]
+    checks = []
+    with ExitStack() as servers:
+        port4 = servers.enter_context(controller["serving"](
+            socketserver.ThreadingTCPServer(("0.0.0.0", 0), loopback["Echo"])))
+        port6 = servers.enter_context(controller["serving"](
+            base["TcpServerV6"](("::", 0), loopback["Echo"])))
+        with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env):
+            config["tun"].update({"enable": True, "loopback-address": [TARGETS[0]]})
+            assert strict["update"](ctl, config)["enable"]
+            loopback["check_tcp"](TARGETS[0], loopback["LOCAL"][0], port4)
+            verify_tcp(ctl, TARGETS[1], "::1")
+            checks.append(["ipv4-loopback", table()])
+
+            config["tun"]["loopback-address"] = [*TARGETS, "fdfe:dcba:9876::50%lo"]
+            # Top-level loopback changes take effect with a listener recreation.
+            config["tun"]["mtu"] = 1420
+            assert strict["update"](ctl, config)["enable"]
+            for target, local, port in zip(TARGETS, loopback["LOCAL"], (port4, port6), strict=True):
+                loopback["check_tcp"](target, local, port)
+            for family, target in zip((socket.AF_INET, socket.AF_INET6), TARGETS, strict=True):
+                loopback["check_udp"](ctl, family, target)
+            active = table()
+            assert own_networks()["inet6_local_redirect_address_set"] == [TARGETS[1], "fdfe:dcba:9876::50"]
+            checks.append(["dual-stack-loopback-and-udp", active])
+
+            index = device()["ifindex"]
+            response = controller["request"](
+                ctl, "PATCH", "/configs", {"tun": {"enable": True, "loopback-address": []}},
+            )
+            assert response[0] == 204 and device()["ifindex"] == index and table() == active
+            loopback["check_tcp"](TARGETS[1], loopback["LOCAL"][1], port6)
+            checks.append(["retain-loopback-on-patch", table()])
+
+            response = controller["request"](
+                ctl, "PATCH", "/configs", {"tun": {"enable": True, "mtu": 1410}},
+            )
+            assert response[0] == 204 and device()["ifindex"] != index
+            verify_tcp(ctl, TARGETS[0], "127.0.0.1")
+            verify_tcp(ctl, TARGETS[1], "::1")
+            assert all("redirect" not in name for name in own_networks())
+            checks.append(["clear-loopback-on-recreate", table()])
+    assert not table() and device() is None and strict["policy"]() == baseline
+    return checks
+
+
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"]() as peer_pid, tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
@@ -312,6 +367,7 @@ def run(binary, parent, native):
         assert device() is None and not table() and strict["policy"]() == before
         checks.append(["shutdown", table()])
         checks.extend(verify_strict(binary, peer_pid, ctl, mixed, env))
+        checks.extend(verify_loopback(binary, ctl, mixed, env))
         checks.extend(verify_mac(binary, peer_pid, ctl, mixed, env))
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)

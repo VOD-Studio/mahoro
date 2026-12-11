@@ -17,13 +17,16 @@ use super::{mac_address_digits, route_prefixes};
 
 const TABLE: &str = "mihomo";
 const LOCAL_SETS: [&str; 2] = ["inet4_local_address_set", "inet6_local_address_set"];
+const REDIRECT_SETS: [&str; 2] = [
+    "inet4_local_redirect_address_set",
+    "inet6_local_redirect_address_set",
+];
 
 pub(super) fn supports(tun: &RawTun) -> bool {
     tun.include_mac_address
         .iter()
         .chain(&tun.exclude_mac_address)
         .all(|address| mac_address_digits(address).is_none_or(|digits| digits == 12))
-        && tun.loopback_address.is_empty()
         && std::env::var_os("PATH").is_some_and(|paths| {
             std::env::split_paths(&paths).any(|path| {
                 path.join("nft")
@@ -85,31 +88,29 @@ fn commands(
             }}}));
         }
     }
-    let redirect_family = match families {
-        [true, false] => Some("ipv4"),
-        [false, true] => Some("ipv6"),
-        _ => None,
-    };
-    let redirect = |chain, mut expressions: Vec<Value>| {
-        if let Some(family) = redirect_family {
-            expressions.push(compare(meta("nfproto"), "==", json!(family)));
+    let destinations = redirect_destinations(&mut commands, tun, families);
+    let redirect = |commands: &mut Vec<Value>, chain, prefix: &[Value]| {
+        for destination in &destinations {
+            let mut expressions = prefix.to_vec();
+            expressions.extend(destination.iter().cloned());
+            expressions.extend([
+                compare(meta("l4proto"), "==", json!("tcp")),
+                counter(),
+                json!({"redirect":{"port":port}}),
+            ]);
+            commands.push(rule(chain, expressions));
         }
-        expressions.extend([
-            compare(meta("l4proto"), "==", json!("tcp")),
-            counter(),
-            json!({"redirect":{"port":port}}),
-        ]);
-        rule(chain, expressions)
     };
     let skip_output = (!tun.include_interface.is_empty()
         && !tun.include_interface.iter().any(|name| name == "lo"))
         || tun.exclude_interface.iter().any(|name| name == "lo");
     if !skip_output {
         commands.push(chain("output", -150));
-        commands.push(redirect(
+        redirect(
+            &mut commands,
             "output",
-            vec![compare(meta("oifname"), "==", json!(device))],
-        ));
+            &[compare(meta("oifname"), "==", json!(device))],
+        );
     }
     const PRE: &str = "prerouting";
     commands.push(chain(PRE, -99));
@@ -258,8 +259,56 @@ fn commands(
             ));
         }
     }
-    commands.push(redirect(PRE, Vec::new()));
+    redirect(&mut commands, PRE, &[]);
     Ok(commands)
+}
+
+fn redirect_destinations(
+    commands: &mut Vec<Value>,
+    tun: &RawTun,
+    families: [bool; 2],
+) -> Vec<Option<Value>> {
+    let mut loopback = [Vec::new(), Vec::new()];
+    for address in &tun.loopback_address {
+        // nftables keys use the address bytes without the IPv6 scope.
+        let ip = address
+            .split_once('%')
+            .map_or(address.as_str(), |(ip, _)| ip);
+        if let Ok(ip) = ip.parse::<IpAddr>() {
+            loopback[usize::from(ip.is_ipv6())].push(ip);
+        }
+    }
+    let match_family = |family| compare(meta("nfproto"), "==", json!(family));
+    if loopback.iter().all(Vec::is_empty) {
+        return vec![match families {
+            [true, false] => Some(match_family("ipv4")),
+            [false, true] => Some(match_family("ipv6")),
+            _ => None,
+        }];
+    }
+    let mut destinations = Vec::new();
+    for (i, addresses) in loopback
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| families[*i])
+    {
+        let (family, protocol, kind) =
+            [("ipv4", "ip", "ipv4_addr"), ("ipv6", "ip6", "ipv6_addr")][i];
+        let destination = if addresses.is_empty() {
+            match_family(family)
+        } else {
+            addresses.sort_unstable();
+            addresses.dedup();
+            let name = REDIRECT_SETS[i];
+            commands.push(json!({"add":{"set":{
+                "family":"inet","table":TABLE,"name":name,"type":kind,
+                "flags":["constant"],"elem":addresses
+            }}}));
+            compare(payload(protocol, "daddr"), "!=", json!(format!("@{name}")))
+        };
+        destinations.push(Some(destination));
+    }
+    destinations
 }
 
 fn chain(hook: &str, priority: i32) -> Value {
