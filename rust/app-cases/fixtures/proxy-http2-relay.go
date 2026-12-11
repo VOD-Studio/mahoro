@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -161,6 +162,13 @@ func serve(upstream *net.TCPAddr, secure, grpc, encryptedUpstream bool) {
 		Protocols: protocols,
 		Handler:   relay(upstream, grpc, encryptedUpstream),
 		ErrorLog:  log.New(io.Discard, "", 0),
+	}
+	if value := os.Getenv("MAHORO_PARITY_H2_STREAM_LIMIT"); value != "" {
+		limit, err := strconv.Atoi(value)
+		if err != nil || limit < 1 {
+			log.Fatalf("invalid peer stream limit %q", value)
+		}
+		server.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: limit}
 	}
 	if secure {
 		server.TLSConfig = &tls.Config{

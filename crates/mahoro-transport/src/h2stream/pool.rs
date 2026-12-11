@@ -96,10 +96,10 @@ impl H2Pool {
             Ok((io, peer, None))
         };
         let setup = |_, ()| complete(Ok(()));
-        let lease = self.reserve(&dial, &setup).await?;
+        let lease = self.reserve(&dial, &setup, true).await?;
         match lease.open(request.clone()).await {
             Ok(stream) => Ok(stream),
-            Err(_) => self.reserve(&dial, &setup).await?.open(request).await,
+            Err(_) => self.reserve(&dial, &setup, true).await?.open(request).await,
         }
     }
 
@@ -115,13 +115,17 @@ impl H2Pool {
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>, Option<State>)>>,
         Initialized: Future<Output = io::Result<()>>,
     {
-        self.reserve(&dial, &setup).await?.open(request).await
+        self.reserve(&dial, &setup, false)
+            .await?
+            .open(request)
+            .await
     }
 
     async fn reserve<IO, State, Connect, Initialized>(
         &self,
         dial: &impl Fn() -> Connect,
         setup: &impl Fn(Lease, State) -> Initialized,
+        prefer_first: bool,
     ) -> io::Result<Lease>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -130,15 +134,17 @@ impl H2Pool {
     {
         let mut connections = self.connections.lock().await;
         connections.retain(|connection| !connection.closed.load(Relaxed));
-        let existing = connections
-            .iter()
-            .filter_map(|connection| {
-                let active = connection.active.load(Relaxed);
-                (!self.respect_peer_capacity
-                    || active < connection.client.current_max_send_streams())
+        let mut available = connections.iter().filter_map(|connection| {
+            let active = connection.active.load(Relaxed);
+            (!self.respect_peer_capacity || active < connection.client.current_max_send_streams())
                 .then_some((active, connection))
-            })
-            .min_by_key(|(active, _)| *active);
+        });
+        let existing = if prefer_first {
+            // Go's HTTP client reuses the first physical connection with capacity.
+            available.next()
+        } else {
+            available.min_by_key(|(active, _)| *active)
+        };
         let reuse = existing.filter(|&(active, _)| self.limits.reuse(active, connections.len()));
         let connection = if let Some((_, connection)) = reuse {
             Arc::clone(connection)

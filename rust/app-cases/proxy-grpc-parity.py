@@ -23,12 +23,14 @@ daemon, serving, socks = h2["daemon"], h2["serving"], h2["socks"]
 
 
 @contextmanager
-def relay(executable, port, secure, encrypted_backend, ping_log):
+def relay(executable, port, secure, encrypted_backend, ping_log, stream_limit=None):
     arguments = [executable, f"{LOOPBACK}:{port}", "tls" if secure else "clear", "grpc"]
     if encrypted_backend:
         arguments.append("tls-backend")
     with ExitStack() as cleanup:
         env = os.environ.copy()
+        if stream_limit is not None:
+            env["MAHORO_PARITY_H2_STREAM_LIMIT"] = str(stream_limit)
         stderr = None
         if ping_log is not None:
             stderr = cleanup.enter_context(ping_log.open("wb"))
@@ -86,6 +88,8 @@ def verify(binary, relays, hop, tcp, udp, ping_log):
         ("trojan", "trojan", "    sni: tunnel-sni.test\n    grpc-opts: {grpc-service-name: Trojan}\n"),
         ("pool", "vmess", "    grpc-opts: {max-connections: '2', min-streams: 2, max-streams: 1}\n"),
         ("streams", "vmess", "    grpc-opts: {max-streams: 2}\n"),
+        ("peer-limit", "vmess", "    grpc-opts: {max-connections: 1}\n"),
+        ("peer-groups", "vmess", "    grpc-opts: {max-connections: 2, min-streams: 3}\n"),
         ("ping", "vmess", "    grpc-opts: {ping-interval: 1}\n"),
         ("rejected", "vmess", "    grpc-opts: {grpc-service-name: /non-ok}\n"),
         ("grpc-error", "vmess", "    grpc-opts: {grpc-service-name: /grpc-error}\n"),
@@ -111,6 +115,8 @@ rules: ["MATCH,Choose"]
         "trojan": ("tunnel-sni.test", "/Trojan/Tun", "tunnel-sni.test"),
         "pool": (f"{LOOPBACK}:{relays['pool'][1]}", "/GunService/Tun"),
         "streams": (f"{LOOPBACK}:{relays['streams'][1]}", "/GunService/Tun"),
+        "peer-limit": (f"{LOOPBACK}:{relays['peer-limit'][1]}", "/GunService/Tun"),
+        "peer-groups": (f"{LOOPBACK}:{relays['peer-groups'][1]}", "/GunService/Tun"),
         "ping": (f"{LOOPBACK}:{relays['ping'][1]}", "/GunService/Tun"),
         "rejected": (f"{LOOPBACK}:{relays['rejected'][1]}", "/non-ok"),
         "grpc-error": (f"{LOOPBACK}:{relays['grpc-error'][1]}", "/grpc-error"),
@@ -129,16 +135,23 @@ rules: ["MATCH,Choose"]
                 h2["shared"]["udp_roundtrip"](ctl, mixed, udp)
                 assert request(processes[name], *authorities[name]) == first
 
-            for name, order in (("pool", [0, 0, 1, 1, 0]), ("streams", [0, 0, 1, 1, 2])):
+            for name, order in (("pool", [0, 0, 1, 1, 0]), ("streams", [0, 0, 1, 1, 2]),
+                                ("peer-limit", [0, 1]), ("peer-groups", [0, 0, 1, 2, 2, 3, 1])):
                 select(name)
                 with ExitStack() as clients:
                     numbers = {}
                     connections = []
+                    handles = []
                     for sequence in range(len(order)):
-                        clients.enter_context(tunnel(mixed, tcp, bytes([sequence]) * 100))
+                        try:
+                            handles.append(clients.enter_context(tunnel(mixed, tcp, bytes([sequence]) * 100)))
+                        except (AssertionError, OSError) as error:
+                            raise AssertionError(f"{binary}: {name} stream {sequence + 1} failed") from error
                         connection = request(processes[name], *authorities[name])
                         connections.append(numbers.setdefault(connection, len(numbers)))
-                    assert connections == order, connections
+                    assert connections == order, (name, connections)
+                    handles[0].sendall(b"first carrier remains active")
+                    assert socks["read"](handles[0], 28) == b"first carrier remains active"
 
             select("ping")
             with tunnel(mixed, tcp, b"before idle") as client:
@@ -158,7 +171,7 @@ rules: ["MATCH,Choose"]
                 h2["expect_rejected"](mixed, tcp)
                 request(processes[name], *authorities[name])
         assert not fallback.exists() or not fallback.read_bytes(), binary
-    print(f"{binary}: outbound gRPC TCP, UDP, multiplexing, PING and rejection passed", flush=True)
+    print(f"{binary}: outbound gRPC TCP, UDP, multiplexing, peer stream limits, PING and rejection passed", flush=True)
 
 
 def main():
@@ -186,10 +199,13 @@ def main():
                 with ExitStack() as probes:
                     ping_log = directory / "ping.log"
                     relays = {
-                        name: probes.enter_context(relay(executable, port, secure, name == "trojan",
-                                                       ping_log if name == "ping" else None))
+                        name: probes.enter_context(relay(
+                            executable, port, secure, name == "trojan", ping_log if name == "ping" else None,
+                            stream_limit={"peer-limit": 1, "peer-groups": 2}.get(name),
+                        ))
                         for name, port, secure in (("vmess", vm, False), ("vless", vl, True), ("trojan", tr, True),
                                                    ("pool", vm, False), ("streams", vm, False), ("ping", vm, False),
+                                                   ("peer-limit", vm, False), ("peer-groups", vm, False),
                                                    ("rejected", vm, False), ("grpc-error", vm, False))
                     }
                     verify(str(Path(binary).resolve()), relays, mixed, tcp, udp, ping_log)

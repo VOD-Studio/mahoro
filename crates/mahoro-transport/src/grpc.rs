@@ -4,6 +4,8 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -37,7 +39,51 @@ pub struct GrpcOptions {
 #[derive(Debug)]
 pub struct GrpcClient {
     options: GrpcOptions,
+    limits: StreamLimits,
+    transports: Mutex<Vec<Arc<GrpcTransport>>>,
+}
+
+/// One configured transport can use another physical connection when its peer limits streams.
+#[derive(Debug)]
+struct GrpcTransport {
     pool: H2Pool,
+    streams: Arc<AtomicUsize>,
+}
+
+impl GrpcTransport {
+    fn new(ping_interval: Duration) -> Self {
+        Self {
+            pool: H2Pool::new(
+                StreamLimits {
+                    max_connections: 1,
+                    ..Default::default()
+                },
+                ping_interval,
+                h2::client::Builder::new(),
+                true,
+            ),
+            streams: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Drop for GrpcTransport {
+    fn drop(&mut self) {
+        self.pool.close();
+    }
+}
+
+struct ActiveStream(Arc<AtomicUsize>);
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+struct GrpcLease {
+    _carrier: Lease,
+    _active: ActiveStream,
 }
 
 impl GrpcClient {
@@ -50,13 +96,11 @@ impl GrpcClient {
             min_streams: options.min_streams,
             max_streams: options.max_streams,
         };
-        let pool = H2Pool::new(
+        Self {
+            options,
             limits,
-            options.ping_interval,
-            h2::client::Builder::new(),
-            false,
-        );
-        Self { options, pool }
+            transports: Mutex::new(Vec::new()),
+        }
     }
 
     /// Uses the same gRPC settings with a separate connection pool.
@@ -74,16 +118,44 @@ impl GrpcClient {
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
+        let request = self.request(authority)?;
+        let (transport, active) = self.reserve_transport();
         let PendingStream {
             lease,
             response,
             send,
-        } = self.pool.open(self.request(authority)?, dial).await?;
+        } = transport.pool.open(request, dial).await?;
         let peer = lease.peer();
+        let lease = GrpcLease {
+            _carrier: lease,
+            _active: active,
+        };
         Ok((
             GrpcStream::new(send, Response::Waiting(response), Some(lease)),
             peer,
         ))
+    }
+
+    fn reserve_transport(&self) -> (Arc<GrpcTransport>, ActiveStream) {
+        let mut transports = self
+            .transports
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let selected = transports
+            .iter()
+            .map(|transport| (transport.streams.load(Relaxed), transport))
+            .min_by_key(|&(active, _)| active)
+            .filter(|&(active, _)| self.limits.reuse(active, transports.len()));
+        let transport = if let Some((_, transport)) = selected {
+            transport.clone()
+        } else {
+            let transport = Arc::new(GrpcTransport::new(self.options.ping_interval));
+            transports.push(transport.clone());
+            transport
+        };
+        transport.streams.fetch_add(1, Relaxed);
+        let active = ActiveStream(transport.streams.clone());
+        (transport, active)
     }
 
     fn request(&self, authority: &str) -> io::Result<Request<()>> {
@@ -111,12 +183,6 @@ impl GrpcClient {
             .header(USER_AGENT, agent)
             .body(())
             .map_err(io::Error::other)
-    }
-}
-
-impl Drop for GrpcClient {
-    fn drop(&mut self) {
-        self.pool.close();
     }
 }
 
@@ -303,12 +369,12 @@ pub struct GrpcStream {
     header: MessageHeader,
     remaining: usize,
     shutdown: bool,
-    lease: Option<Lease>,
+    lease: Option<GrpcLease>,
     _client: Option<Box<GrpcClient>>,
 }
 
 impl GrpcStream {
-    fn new(send: SendStream<Bytes>, receive: Response, lease: Option<Lease>) -> Self {
+    fn new(send: SendStream<Bytes>, receive: Response, lease: Option<GrpcLease>) -> Self {
         Self {
             send,
             receive,
@@ -451,6 +517,62 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_saturated_gun_transport_opens_another_carrier_and_reuses_the_first_available() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let Ok(mut connection) = server::Builder::new()
+                        .max_concurrent_streams(2)
+                        .handshake::<_, Bytes>(socket)
+                        .await
+                    else {
+                        return;
+                    };
+                    let mut uploads = Vec::new();
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        let _ = respond.send_response(HttpResponse::new(()), true);
+                        uploads.push(request.into_body());
+                    }
+                });
+            }
+        });
+        let client = GrpcClient::new(GrpcOptions::default());
+        let dials = AtomicUsize::new(0);
+        let dial = || async {
+            let socket = TcpStream::connect(address).await?;
+            let port_id = 1 + dials.fetch_add(1, Relaxed) as u8;
+            Ok((socket, Some(IpAddr::from([127, 0, 0, port_id]))))
+        };
+        let open = || async {
+            let (mut stream, peer) = client.open("localhost", dial).await.unwrap();
+            // Receiving the response guarantees the initial peer SETTINGS were applied.
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+            (stream, peer)
+        };
+        timeout(Duration::from_secs(5), async {
+            let (first, primary) = open().await;
+            let (second, peer) = open().await;
+            assert_eq!(peer, primary);
+            let (third, overflow) = open().await;
+            assert_ne!(overflow, primary);
+            let (fourth, peer) = open().await;
+            assert_eq!(peer, overflow);
+            drop((second, third, fourth));
+
+            let (_, peer) = open().await;
+            assert_eq!(peer, primary);
+            assert_eq!(dials.load(Relaxed), 2);
+            drop(first);
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
 
     #[tokio::test]
     async fn closing_a_gun_client_retires_its_active_carrier() {
