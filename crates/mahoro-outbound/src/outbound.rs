@@ -168,6 +168,8 @@ pub enum StreamNetwork {
 struct StreamTls<'a> {
     options: &'a TlsClientOptions,
     layer: &'a TlsLayer,
+    /// The carrier is a WebSocket or HTTPUpgrade handshake.
+    websocket: bool,
 }
 
 #[derive(Debug)]
@@ -214,6 +216,7 @@ impl<'a> From<&'a TlsClientOptions> for StreamTls<'a> {
         Self {
             options,
             layer: &TlsLayer::Standard,
+            websocket: false,
         }
     }
 }
@@ -452,8 +455,15 @@ async fn wrap_server_tls(
                 tls_h2: None,
             });
         }
-        let (stream, h2) =
-            connect_standard_tls(tcp, tls.options, server, require_h2_alpn, ctx).await?;
+        let (stream, h2) = connect_standard_tls(
+            tcp,
+            tls.options,
+            server,
+            require_h2_alpn,
+            tls.websocket,
+            ctx,
+        )
+        .await?;
         (stream, Some(h2))
     } else {
         (tcp, None)
@@ -511,6 +521,7 @@ async fn connect_standard_tls(
     options: &TlsClientOptions,
     server: &str,
     require_h2_alpn: bool,
+    websocket: bool,
     ctx: &DialContext,
 ) -> io::Result<(BoxedStream, bool)> {
     let mut options = ech::resolve(options, server, ctx).await?.into_owned();
@@ -527,16 +538,19 @@ async fn connect_standard_tls(
         }
         Ok(h2)
     };
-    if require_h2_alpn
-        && options
-            .client_fingerprint
-            .as_deref()
-            .is_some_and(fingerprint::supported)
+    if options
+        .client_fingerprint
+        .as_deref()
+        .is_some_and(fingerprint::supported)
     {
-        // The selected preset controls ClientHello ALPN. Gun checks the peer's selection.
-        let stream = fingerprint::connect(stream, &options, server, false)
-            .await
-            .map_err(|(error, _)| io::Error::other(error))?;
+        // As in Mihomo's uTLS client, the preset controls ClientHello ALPN.
+        // WebSocket carriers offer only HTTP/1.1. Gun checks the peer's selection.
+        let stream = if websocket {
+            fingerprint::connect_websocket(stream, &options, server).await
+        } else {
+            fingerprint::connect(stream, &options, server, false).await
+        }
+        .map_err(|(error, _)| io::Error::other(error))?;
         let h2 = negotiated_h2(stream.alpn_protocol())?;
         return Ok((Box::new(stream), h2));
     }
@@ -589,6 +603,10 @@ async fn dial_server_stream(
     });
     let tls = tls.map(|tls| StreamTls {
         options: override_options.as_ref().unwrap_or(tls.options),
+        websocket: matches!(
+            network,
+            StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_)
+        ),
         ..tls
     });
     if let StreamNetwork::Grpc { client, authority } = network {
@@ -1439,6 +1457,7 @@ impl TlsPlugin {
         let tls = StreamTls {
             options: &options,
             layer: &self.layer,
+            websocket: false,
         };
         dial_server_transport(server, port, Some(tls), false, ctx).await
     }
@@ -2097,6 +2116,7 @@ impl TrojanAdapter {
         let tls = StreamTls {
             options: &options,
             layer: &self.tls_layer,
+            websocket: false,
         };
         let stream =
             dial_server_stream(&self.server, self.port, Some(tls), &self.network, ctx).await?;
@@ -2297,6 +2317,7 @@ impl VlessAdapter {
             tls_options.as_deref().map(|options| StreamTls {
                 options,
                 layer: &self.tls_layer,
+                websocket: false,
             }),
             &network,
             ctx,
@@ -2797,7 +2818,8 @@ impl VmessAdapter {
                         return Ok::<BoxedStream, io::Error>(Box::new(s));
                     }
                     let (stream, _) =
-                        connect_standard_tls(stream, options, &self.server, false, ctx).await?;
+                        connect_standard_tls(stream, options, &self.server, false, false, ctx)
+                            .await?;
                     Ok::<_, io::Error>(stream)
                 })
                 .await??;
@@ -2810,6 +2832,7 @@ impl VmessAdapter {
             options.as_deref().map(|options| StreamTls {
                 options,
                 layer: &self.tls_layer,
+                websocket: false,
             }),
             &self.network,
             ctx,
@@ -3016,6 +3039,14 @@ fn parse_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
         fingerprint: get_str(map, "fingerprint"),
         client_fingerprint: get_str(map, "client-fingerprint"),
         ..Default::default()
+    }
+}
+
+/// HTTP and SOCKS5 use Mihomo's standard TLS client, which has no browser presets.
+fn plain_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOptions {
+    TlsClientOptions {
+        client_fingerprint: None,
+        ..parse_tls_opts(map, server)
     }
 }
 
@@ -3998,7 +4029,7 @@ fn parse_base_proxy(
             name, server, port, &decoder, home,
         )?),
         "http" => {
-            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
+            let tls = get_bool(map, "tls", false).then(|| plain_tls_opts(map, &server));
             Arc::new(HttpAdapter::new(
                 name,
                 server,
@@ -4016,7 +4047,7 @@ fn parse_base_proxy(
                     username,
                     password: get_str(map, "password").unwrap_or_default(),
                 });
-            let tls = get_bool(map, "tls", false).then(|| parse_tls_opts(map, &server));
+            let tls = get_bool(map, "tls", false).then(|| plain_tls_opts(map, &server));
             Arc::new(Socks5Adapter::new(name, server, port, user, tls, udp))
         }
         "ssr" => Arc::new(ShadowsocksAdapter::new_ssr(name, server, port, &decoder)?),

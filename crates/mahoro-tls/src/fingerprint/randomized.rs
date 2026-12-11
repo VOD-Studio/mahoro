@@ -92,6 +92,12 @@ impl Randomized {
         }
     }
 
+    pub(super) fn configure_websocket(&mut self) {
+        if !self.extensions.contains(&ALPN) {
+            self.extensions.push(ALPN);
+        }
+    }
+
     pub(super) fn configure_jls_alpn(&mut self, alpn: &[String]) {
         if !alpn.iter().any(|protocol| protocol == "h2") {
             self.extensions.retain(|extension| *extension != ALPS);

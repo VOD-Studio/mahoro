@@ -713,10 +713,20 @@ impl EchState {
                 continue;
             }
 
+            // uTLS builds ClientHelloInner from Go's standard hello fields rather than
+            // the preset. Only these outer extensions reach it. ALPN uses the configured
+            // list and SCT is always offered, both below.
             if self.utls_inner_hello
-                && matches!(
+                && !matches!(
                     ext,
-                    ExtensionType::RenegotiationInfo | ExtensionType::ALProtocolNegotiation
+                    ExtensionType::ServerName
+                        | ExtensionType::StatusRequest
+                        | ExtensionType::EllipticCurves
+                        | ExtensionType::SignatureAlgorithms
+                        | ExtensionType::SignatureAlgorithmsCert
+                        | ExtensionType::SupportedVersions
+                        | ExtensionType::Cookie
+                        | ExtensionType::KeyShare
                 )
             {
                 continue;
@@ -731,9 +741,12 @@ impl EchState {
                 continue;
             }
 
-            if ext == ExtensionType::SupportedVersions && outer_hello.has_exact_extension(ext) {
+            if ext == ExtensionType::SupportedVersions
+                && (self.utls_inner_hello || outer_hello.has_exact_extension(ext))
+            {
                 // An advertised version override belongs to ClientHelloOuter alone.
                 // Keep the ECH connection's TLS 1.3 version list in ClientHelloInner.
+                // uTLS writes it in full instead of compressing it.
                 inner_hello.clone_one(outer_hello, ext);
                 continue;
             }
@@ -756,6 +769,9 @@ impl EchState {
             }
 
             inner_hello.clone_one(outer_hello, ext);
+        }
+        if self.utls_inner_hello {
+            inner_hello.signed_certificate_timestamp = Some(());
         }
 
         // We've added all the uncompressed extensions. Now we need to add the contiguous

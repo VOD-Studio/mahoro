@@ -1,10 +1,12 @@
 # Mahoro Phase 2 资源 provider 交接
 
-整单元进度 **132 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **133 / 187**。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
 ## 70% 迁移里程碑
 
-已核实 **132/187（70.6%）**，达到 70% 里程碑。[迁移地图](MAP.md)
+已核实 **133/187（71.1%）**，达到 70% 里程碑。[迁移地图](MAP.md)
+
+- `transport/vmess/` 已结项。VMess、VLESS 和 Trojan 的普通 TLS 承载原生支持浏览器 `client-fingerprint`，TCP、WebSocket、HTTPUpgrade、gRPC 和 ECH 均按 uTLS 预设发送 ClientHello。WebSocket 和 HTTPUpgrade 只通告 HTTP/1.1，ECH 内层只携带 uTLS 标准 Go 握手的字段。VMess 和 VLESS 的 HTTP/2 与 HTTP/1.1 承载另核对 ClientHello。固定版 Mihomo、独立 Mahoro 和 Front Door 各 **286** 组用例，其中 **171** 组完成 TCP 和 UDP 转发，Front Door 回退日志为空。HTTP 和 SOCKS5 出站与参考版一致，使用不带指纹的标准 TLS。[普通 TLS 指纹对照](app-cases/tls-fingerprint-parity.py) · [gRPC 指纹对照](app-cases/gun-fingerprint-parity.py)
 
 - `transport/shadowtls/` 已结项。v2 和 v3 的浏览器 `client-fingerprint` 在 Trojan、VMess、VLESS 的 TCP 和 WebSocket 承载及 Shadowsocks、Snell 插件上与固定版 ClientHello 一致，独立 Mahoro 和 Front Door 各 **96/96**，gRPC 另由 gRPC 指纹对照覆盖，回退日志为空。VLESS ShadowTLS 已支持 gRPC 以外的承载。VLESS 的 XHTTP ShadowTLS 和 gRPC 以外的 Restls 返回 `is unavailable`，由 Front Door 交给参考实现。[ShadowTLS 指纹对照](app-cases/shadowtls-fingerprint-parity.py)
 
@@ -691,6 +693,8 @@ python3 rust/app-cases/trojan-jls-parity.py --protocol vmess --front-door rust/a
 python3 rust/app-cases/trojan-restls-parity.py --protocol vmess --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/vmess-shadowtls-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/trojan-restls-parity.py --protocol vless --inbound-only --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/tls-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
+python3 rust/app-cases/gun-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
 python3 rust/app-cases/shadowtls-fingerprint-parity.py --front-door rust/app/target/debug/mihomo
 (cd reference/mihomo && go build -mod=readonly -o /tmp/mahoro-mkcp-go-peer ../../rust/app-cases/fixtures/mkcp-stream-probe.go)
 MAHORO_MKCP_PEER=/tmp/mahoro-mkcp-go-peer cargo test -p mahoro-transport exchanges_with_the_pinned_go_transport -- --ignored --nocapture

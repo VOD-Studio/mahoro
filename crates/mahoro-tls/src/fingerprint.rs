@@ -81,6 +81,22 @@ where
     .await
 }
 
+/// Connects over a WebSocket or HTTPUpgrade carrier with the selected browser
+/// preset. Like uTLS `BuildWebsocketHandshakeState`, the preset offers only
+/// HTTP/1.1 and gains an ALPN extension when it has none.
+pub async fn connect_websocket<IO>(
+    carrier: IO,
+    options: &TlsClientOptions,
+    host: &str,
+) -> Result<ShapedStream<IO>, (TlsClientError, IO)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut options = options.clone();
+    options.alpn = vec!["http/1.1".to_owned()];
+    connect_with_encoding(carrier, &options, host, false, HelloEncoding::Websocket).await
+}
+
 /// Connects to a ShadowTLS v2 handshake peer with the selected browser preset.
 pub async fn connect_shadow_tls_v2<IO>(
     carrier: IO,
@@ -211,6 +227,9 @@ fn configure_client(
         if encoding == HelloEncoding::Standard {
             Arc::make_mut(&mut randomized).configure_shadow_tls_v3(options.alpn == ["http/1.1"]);
         }
+        if encoding == HelloEncoding::Websocket {
+            Arc::make_mut(&mut randomized).configure_websocket();
+        }
         if let HelloEncoding::Jls {
             explicit_alpn: true,
         } = encoding
@@ -300,11 +319,17 @@ const SUPPORTED_VERSIONS: u16 = 43;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelloEncoding {
     Preset,
+    /// The preset with an HTTP/1.1-only ALPN extension for WebSocket carriers.
+    Websocket,
     ShadowTlsV2,
     Standard,
     Restls,
-    Jls { explicit_alpn: bool },
-    Reality { support_x25519mlkem768: bool },
+    Jls {
+        explicit_alpn: bool,
+    },
+    Reality {
+        support_x25519mlkem768: bool,
+    },
 }
 
 impl HelloEncoding {
@@ -651,7 +676,7 @@ impl ClientHelloCustomizer for Fingerprint {
         let standard = self.encoding == HelloEncoding::Standard || restls_ticket;
         let http1_only = matches!(
             self.encoding,
-            HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard
+            HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard | HelloEncoding::Websocket
         ) && context.alpn_protocols == [b"http/1.1"];
         let mut order = wire.extension_order.to_vec();
         if jls_without_h2 {

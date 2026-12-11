@@ -272,6 +272,7 @@ impl Service<Uri> for Connector {
                 .map(|(tls, options)| StreamTls {
                     options,
                     layer: &tls.layer,
+                    websocket: false,
                 });
             let transport = tokio::time::timeout(
                 DEFAULT_TCP_TIMEOUT,

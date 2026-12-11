@@ -184,6 +184,7 @@ impl AnyTlsAdapter {
         let tls = StreamTls {
             options: &options,
             layer: &self.tls_layer,
+            websocket: false,
         };
         let transport = wrap_server_tls(tcp, &self.server, Some(tls), false, ctx).await?;
         Ok((transport.stream, transport.peer))

@@ -271,6 +271,7 @@ fn transport(route: &Arc<Route>, context: &PooledDialContext) -> Transport {
                 .map(|(tls, options)| StreamTls {
                     options,
                     layer: &tls.layer,
+                    websocket: false,
                 });
             let ctx = context.context();
             let transport = tokio::time::timeout(
