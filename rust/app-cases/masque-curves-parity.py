@@ -51,7 +51,18 @@ def exercise_p224(binary, cases, relays, directory):
     fallback = directory / "fallback.log"
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
     with tcp_peer(h2) as (fd, far, target):
-        exchange_tls12(binary, h2, relays["h2"], legacy_client, legacy_server, fd, far, target, fallback)
+        for signature in ("sha256", "sha384", "sha512"):
+            exchange_tls12(
+                binary, h2, relays["h2"], legacy_client, legacy_server, fd, far, target, fallback,
+                signature=signature,
+            )
+
+        for mode, case in cases.items():
+            ctl, mixed = h2["free_ports"](2)
+            with case["relay"](relays[mode], modern_server, legacy_client, fd, empty_client_cert=True) as (port, _):
+                config = case["config"](mixed, port, legacy_client, modern_server)
+                with h2["daemon"](binary, config, ctl, mixed, env=env):
+                    h2["exchange_tcp"](mixed, far, target)
 
         ctl, mixed = h2["free_ports"](2)
         with h3["relay"](relays["h3"], modern_server, legacy_client, fd) as (port, _):
@@ -59,14 +70,18 @@ def exercise_p224(binary, cases, relays, directory):
             with h2["daemon"](binary, config, ctl, mixed, env=env):
                 h2["exchange_tcp"](mixed, far, target, accepted=False)
 
-        ctl, mixed = h2["free_ports"](2)
-        with h3["relay"](relays["h3"], modern_server, modern_client, fd) as (port, _):
-            config = h3["config"](mixed, port, modern_client, legacy_server, **{"skip-cert-verify": True})
-            with h2["daemon"](binary, config, ctl, mixed, env=env):
-                h2["exchange_tcp"](mixed, far, target)
+        for skip in (False, True):
+            ctl, mixed = h2["free_ports"](2)
+            with h3["relay"](relays["h3"], modern_server, modern_client, fd) as (port, _):
+                config = h3["config"](mixed, port, modern_client, legacy_server, **{"skip-cert-verify": skip})
+                with h2["daemon"](binary, config, ctl, mixed, env=env):
+                    h2["exchange_tcp"](mixed, far, target, accepted=skip)
 
     assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: P-224 TLS 1.2 mTLS, TLS 1.3 client authentication rejection, and skipped pin passed", flush=True)
+    print(
+        f"{binary}: P-224 TLS 1.2 mTLS, TLS 1.3 optional and required client authentication, "
+        "and enforced and skipped peer pins passed", flush=True,
+    )
 
 
 def main():

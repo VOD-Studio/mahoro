@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use p521::ecdsa::signature::hazmat::PrehashVerifier;
+use p224::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use p224::pkcs8::EncodePublicKey;
 use rustls::pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm,
     SubjectPublicKeyInfoDer, alg_id,
@@ -15,10 +16,23 @@ use yasna::{DERWriter, Tag, construct_der};
 
 use crate::legacy_tls::P521ClientKey;
 
-pub(super) const P521_SHA256: &[&dyn SignatureVerificationAlgorithm] =
-    &[&P521Verification(Hash::Sha256)];
-pub(super) const P521_SHA384: &[&dyn SignatureVerificationAlgorithm] =
-    &[&P521Verification(Hash::Sha384)];
+// AlgorithmIdentifier contents for id-ecPublicKey with secp224r1 parameters.
+const ECDSA_P224: AlgorithmIdentifier = AlgorithmIdentifier::from_slice(&[
+    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x21,
+]);
+
+pub(super) const TLS12_SHA256: &[&dyn SignatureVerificationAlgorithm] = &[
+    &Verification::P521(Hash::Sha256),
+    &Verification::P224(Hash::Sha256),
+];
+pub(super) const TLS12_SHA384: &[&dyn SignatureVerificationAlgorithm] = &[
+    &Verification::P521(Hash::Sha384),
+    &Verification::P224(Hash::Sha384),
+];
+pub(super) const TLS12_SHA512: &[&dyn SignatureVerificationAlgorithm] = {
+    let [p521, p256, p384] = crate::ecdsa_sha512::ALGORITHMS;
+    &[p521, p256, p384, &Verification::P224(Hash::Sha512)]
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Hash {
@@ -37,15 +51,21 @@ impl Hash {
         }
     }
 
+    fn with_digest<T>(self, message: &[u8], use_value: impl FnOnce(&[u8]) -> T) -> T {
+        match self {
+            Self::Sha256 => use_value(&Sha256::digest(message)),
+            Self::Sha384 => use_value(&Sha384::digest(message)),
+            Self::Sha512 => use_value(&Sha512::digest(message)),
+        }
+    }
+
     fn digest_p521(self, message: &[u8]) -> [u8; 64] {
         // Left-padding short hashes preserves the ECDSA integer and meets RustCrypto's size limit.
-        let mut digest = [0u8; 64];
-        match self {
-            Self::Sha256 => digest[32..].copy_from_slice(&Sha256::digest(message)),
-            Self::Sha384 => digest[16..].copy_from_slice(&Sha384::digest(message)),
-            Self::Sha512 => digest.copy_from_slice(&Sha512::digest(message)),
-        }
-        digest
+        self.with_digest(message, |value| {
+            let mut digest = [0u8; 64];
+            digest[64 - value.len()..].copy_from_slice(value);
+            digest
+        })
     }
 
     fn signature_alg_id(self) -> AlgorithmIdentifier {
@@ -58,28 +78,47 @@ impl Hash {
 }
 
 #[derive(Debug)]
-struct P521Verification(Hash);
+enum Verification {
+    P224(Hash),
+    P521(Hash),
+}
 
-impl SignatureVerificationAlgorithm for P521Verification {
+impl SignatureVerificationAlgorithm for Verification {
     fn verify_signature(
         &self,
         key: &[u8],
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
-        let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(key).map_err(|_| InvalidSignature)?;
-        let signature =
-            p521::ecdsa::Signature::from_der(signature).map_err(|_| InvalidSignature)?;
-        key.verify_prehash(&self.0.digest_p521(message), &signature)
-            .map_err(|_| InvalidSignature)
+        match self {
+            Self::P224(hash) => {
+                let key = p224::ecdsa::VerifyingKey::from_sec1_bytes(key);
+                let signature = p224::ecdsa::Signature::from_der(signature);
+                key.and_then(|key| {
+                    let signature = signature?;
+                    hash.with_digest(message, |digest| key.verify_prehash(digest, &signature))
+                })
+            }
+            Self::P521(hash) => {
+                let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(key);
+                let signature = p521::ecdsa::Signature::from_der(signature);
+                key.and_then(|key| key.verify_prehash(&hash.digest_p521(message), &signature?))
+            }
+        }
+        .map_err(|_| InvalidSignature)
     }
 
     fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::ECDSA_P521
+        match self {
+            Self::P224(_) => ECDSA_P224,
+            Self::P521(_) => alg_id::ECDSA_P521,
+        }
     }
 
     fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        self.0.signature_alg_id()
+        match self {
+            Self::P224(hash) | Self::P521(hash) => hash.signature_alg_id(),
+        }
     }
 }
 
@@ -112,15 +151,59 @@ impl ResolvesClientCert for VersionedIdentity {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct P521Tls12Key(pub(super) P521ClientKey);
+#[derive(Clone, Debug)]
+pub(super) enum Tls12Key {
+    P224 {
+        key: Arc<p224::ecdsa::SigningKey>,
+        spki: Arc<[u8]>,
+    },
+    P521(P521ClientKey),
+}
 
-impl SigningKey for P521Tls12Key {
+impl Tls12Key {
+    pub(super) fn p224(secret: p224::SecretKey) -> Result<(CertificateDer<'static>, Self), String> {
+        let spki = secret
+            .public_key()
+            .to_public_key_der()
+            .map_err(|error| error.to_string())?;
+        let key = Self::P224 {
+            key: Arc::new(secret.into()),
+            spki: Arc::from(spki.as_bytes()),
+        };
+        let certificate =
+            self_signed_certificate(key.public_key_der(), alg_id::ECDSA_SHA256, |message| {
+                key.sign(Hash::Sha256, message)
+                    .map_err(|error| error.to_string())
+            })?;
+        Ok((certificate, key))
+    }
+
+    fn public_key_der(&self) -> &[u8] {
+        match self {
+            Self::P224 { spki, .. } => spki,
+            Self::P521(key) => key.public_key_der(),
+        }
+    }
+
+    fn sign(&self, hash: Hash, message: &[u8]) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::P224 { key, .. } => {
+                let signature: p224::ecdsa::Signature = hash
+                    .with_digest(message, |digest| key.sign_prehash(digest))
+                    .map_err(|error| Error::General(error.to_string()))?;
+                Ok(signature.to_der().as_bytes().to_vec())
+            }
+            Self::P521(key) => key.sign_digest(&hash.digest_p521(message)),
+        }
+    }
+}
+
+impl SigningKey for Tls12Key {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
         offered.iter().find_map(|&scheme| {
             let hash = Hash::from_scheme(scheme)?;
-            Some(Box::new(P521Tls12Signer {
-                key: self.0.clone(),
+            Some(Box::new(Tls12Signer {
+                key: self.clone(),
                 scheme,
                 hash,
             }) as Box<dyn Signer>)
@@ -128,7 +211,7 @@ impl SigningKey for P521Tls12Key {
     }
 
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
-        Some(self.0.public_key_der().into())
+        Some(self.public_key_der().into())
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
@@ -137,15 +220,15 @@ impl SigningKey for P521Tls12Key {
 }
 
 #[derive(Debug)]
-struct P521Tls12Signer {
-    key: P521ClientKey,
+struct Tls12Signer {
+    key: Tls12Key,
     scheme: SignatureScheme,
     hash: Hash,
 }
 
-impl Signer for P521Tls12Signer {
+impl Signer for Tls12Signer {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
-        self.key.sign_digest(&self.hash.digest_p521(message))
+        self.key.sign(self.hash, message)
     }
 
     fn scheme(&self) -> SignatureScheme {

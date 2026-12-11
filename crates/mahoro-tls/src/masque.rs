@@ -13,7 +13,7 @@ use rustls::server::ParsedCertificate;
 use rustls_shaped as shaped;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use self::ecdsa::{P521Tls12Key, VersionedIdentity, p521_certificate};
+use self::ecdsa::{Tls12Key, VersionedIdentity, p521_certificate};
 use crate::legacy_tls::P521ClientKey;
 use crate::shaped_stream::ShapedStream;
 use crate::time::NtpTime;
@@ -72,7 +72,7 @@ fn h2_client_config(
         Identity::P521(certificate, key) => {
             let legacy = shaped::sign::CertifiedKey::new(
                 vec![certificate.clone()],
-                Arc::new(P521Tls12Key(key.clone())),
+                Arc::new(Tls12Key::P521(key.clone())),
             );
             let modern = key
                 .certified(vec![certificate])
@@ -80,6 +80,13 @@ fn h2_client_config(
             builder.with_client_cert_resolver(Arc::new(VersionedIdentity {
                 tls12: Arc::new(legacy),
                 tls13: Some(Arc::new(modern)),
+            }))
+        }
+        Identity::P224(certificate, key) => {
+            let legacy = shaped::sign::CertifiedKey::new(vec![certificate], Arc::new(key));
+            builder.with_client_cert_resolver(Arc::new(VersionedIdentity {
+                tls12: Arc::new(legacy),
+                tls13: None,
             }))
         }
     };
@@ -115,6 +122,8 @@ pub fn h3_client_config(
                 certified,
             )))
         }
+        // TLS 1.3 has no certificate signature scheme for this curve.
+        Identity::P224(..) => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"h3".to_vec()];
     config.resumption = rustls_jls::client::Resumption::disabled();
@@ -124,6 +133,7 @@ pub fn h3_client_config(
 enum Identity {
     Ring(CertificateDer<'static>, PrivateKeyDer<'static>),
     P521(CertificateDer<'static>, P521ClientKey),
+    P224(CertificateDer<'static>, Tls12Key),
 }
 
 fn identity(key: &[u8]) -> Result<Identity, String> {
@@ -134,6 +144,9 @@ fn identity(key: &[u8]) -> Result<Identity, String> {
     } else if let Some(key) = P521ClientKey::from_der(&PrivateKeyDer::Sec1(key.into())) {
         let certificate = p521_certificate(&key)?;
         return Ok(Identity::P521(certificate, key));
+    } else if let Ok(key) = p224::SecretKey::from_sec1_der(key) {
+        let (certificate, key) = Tls12Key::p224(key)?;
+        return Ok(Identity::P224(certificate, key));
     } else {
         return Err("failed to parse private key: x509: failed to parse EC private key".to_owned());
     };
@@ -159,6 +172,8 @@ fn peer_pin(peer_key: &[u8], skip_verify: bool) -> Result<Option<Vec<u8>>, Strin
     } else if let Ok(peer) = p384::PublicKey::from_public_key_der(peer_key) {
         peer.to_public_key_der()
     } else if let Ok(peer) = p521::PublicKey::from_public_key_der(peer_key) {
+        peer.to_public_key_der()
+    } else if let Ok(peer) = p224::PublicKey::from_public_key_der(peer_key) {
         peer.to_public_key_der()
     } else {
         return Err("failed to assert public key as ECDSA".to_owned());
@@ -228,9 +243,9 @@ macro_rules! impl_pinned_peer {
                 let extra = WebPkiSupportedAlgorithms {
                     all: &[],
                     mapping: &[
-                        (ECDSA_NISTP256_SHA256, ecdsa::P521_SHA256),
-                        (ECDSA_NISTP384_SHA384, ecdsa::P521_SHA384),
-                        (ECDSA_NISTP521_SHA512, crate::ecdsa_sha512::ALGORITHMS),
+                        (ECDSA_NISTP256_SHA256, ecdsa::TLS12_SHA256),
+                        (ECDSA_NISTP384_SHA384, ecdsa::TLS12_SHA384),
+                        (ECDSA_NISTP521_SHA512, ecdsa::TLS12_SHA512),
                     ],
                 };
                 if extra
@@ -255,7 +270,7 @@ macro_rules! impl_pinned_peer {
                 if signature.scheme == ECDSA_NISTP521_SHA512 {
                     let p521 = WebPkiSupportedAlgorithms {
                         all: &[],
-                        mapping: &[(ECDSA_NISTP521_SHA512, crate::ecdsa_sha512::ALGORITHMS)],
+                        mapping: &[(ECDSA_NISTP521_SHA512, &crate::ecdsa_sha512::ALGORITHMS)],
                     };
                     verify_tls13_signature(message, certificate, signature, &p521)
                 } else {

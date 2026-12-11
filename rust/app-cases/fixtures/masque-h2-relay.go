@@ -26,6 +26,7 @@ func main() {
 	status := flag.Int("status", 200, "response status")
 	tls12 := flag.Bool("tls12", false, "only negotiate TLS 1.2")
 	tls12Signature := flag.String("tls12-signature", "", "force the TLS 1.2 ECDSA server signature (sha256, sha384 or sha512)")
+	emptyClientCert := flag.Bool("empty-client-cert", false, "request a client certificate in TLS 1.3 and expect none")
 	sni := flag.String("sni", "consumer-masque.cloudflareclient.com", "expected TLS server name")
 	authority := flag.String("authority", "masque.example.test:443", "expected CONNECT authority")
 	flag.Parse()
@@ -53,6 +54,9 @@ func main() {
 		TLSConfig: &tls.Config{
 			ClientAuth: tls.RequireAnyClientCert,
 			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if *emptyClientCert && len(raw) == 0 {
+					return nil
+				}
 				if len(raw) != 1 {
 					return errors.New("expected one client certificate")
 				}
@@ -67,6 +71,10 @@ func main() {
 			},
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if *emptyClientCert && (r.TLS.Version != tls.VersionTLS13 || len(r.TLS.PeerCertificates) != 0) {
+				http.Error(w, "expected TLS 1.3 with no client certificate", http.StatusBadRequest)
+				return
+			}
 			if r.Method != http.MethodConnect || r.ProtoMajor != 2 || r.Host != *authority ||
 				r.TLS.ServerName != *sni || r.Header.Get("Cf-Connect-Proto") != "cf-connect-ip" ||
 				r.Header.Get("Pq-Enabled") != "false" || r.Header.Get("User-Agent") != "" {
@@ -104,6 +112,10 @@ func main() {
 				}
 			}
 		}),
+	}
+	if *emptyClientCert {
+		server.TLSConfig.MinVersion = tls.VersionTLS13
+		server.TLSConfig.ClientAuth = tls.RequestClientCert
 	}
 	if *tls12 || *tls12Signature != "" {
 		server.TLSConfig.MinVersion = tls.VersionTLS12

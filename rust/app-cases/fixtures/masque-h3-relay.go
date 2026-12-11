@@ -27,6 +27,7 @@ func main() {
 	port := flag.Int("port", 0, "listen port")
 	status := flag.Int("status", 200, "response status")
 	datagrams := flag.Bool("datagrams", true, "enable HTTP/3 datagrams")
+	emptyClientCert := flag.Bool("empty-client-cert", false, "request a client certificate and expect none")
 	flag.Parse()
 	identity, err := tls.LoadX509KeyPair(*cert, *key)
 	if err != nil {
@@ -49,12 +50,19 @@ func main() {
 			packets <- buf[:n]
 		}
 	}()
+	clientAuth := tls.RequireAnyClientCert
+	if *emptyClientCert {
+		clientAuth = tls.RequestClientCert
+	}
 	server := &http3.Server{
 		EnableDatagrams: *datagrams,
 		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{
 			Certificates: []tls.Certificate{identity},
-			ClientAuth:   tls.RequireAnyClientCert,
+			ClientAuth:   clientAuth,
 			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if *emptyClientCert && len(raw) == 0 {
+					return nil
+				}
 				if len(raw) != 1 {
 					return errors.New("expected one client certificate")
 				}
@@ -69,6 +77,10 @@ func main() {
 			},
 		}),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if *emptyClientCert && len(r.TLS.PeerCertificates) != 0 {
+				http.Error(w, "expected no client certificate", http.StatusBadRequest)
+				return
+			}
 			if !*datagrams || r.Method != http.MethodConnect || r.Proto != "cf-connect-ip" ||
 				r.Host != "masque.example.test" || r.URL.Scheme != "https" || r.URL.Path != "/some/path" ||
 				r.URL.RawQuery != "query=1" || r.TLS.ServerName != "consumer-masque.cloudflareclient.com" ||

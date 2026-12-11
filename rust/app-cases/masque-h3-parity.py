@@ -33,11 +33,13 @@ class Tcp6(h2["TcpV6"]):
 
 
 @contextmanager
-def relay(probe, server, client, fd, *, port=0, status=200, datagrams=True):
+def relay(probe, server, client, fd, *, port=0, status=200, datagrams=True, empty_client_cert=False):
     with tempfile.TemporaryFile() as logs:
         args = [probe, "-cert", server[0], "-key", server[1], "-client-spki", client[2],
                 "-tun-fd", str(fd), "-port", str(port), "-status", str(status),
                 f"-datagrams={str(datagrams).lower()}"]
+        if empty_client_cert:
+            args.append("-empty-client-cert")
         with subprocess.Popen(args, pass_fds=(fd,), stdout=subprocess.PIPE, stderr=logs) as process:
             try:
                 ready = process.stdout.readline()
