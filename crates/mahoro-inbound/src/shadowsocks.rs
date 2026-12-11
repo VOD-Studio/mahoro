@@ -211,7 +211,7 @@ impl ShadowsocksService {
         current_tunnel: impl Fn() -> Arc<Tunnel>,
     ) -> io::Result<()> {
         sessions
-            .serve_decoded_datagrams(socket, u16::MAX as usize, |_, packet| {
+            .serve_decoded_datagrams(socket, |_, packet| {
                 let (target, payload, user, format) = match &self.protocol {
                     Protocol::Aead { cipher, keys } => {
                         let (index, target, payload) =

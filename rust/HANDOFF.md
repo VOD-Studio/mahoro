@@ -495,6 +495,7 @@
 - Linux SOCKS5、Mixed 和固定目标 UDP 隧道按固定版接收缓冲区处理数据报，标准构建为 16 KiB，低内存构建为 8 KiB。两种构建的三个入口各通过 80 项对照，覆盖双栈目标、零长度载荷、入站与 DIRECT 回包的读满和超出边界，以及截断后继续接收。Windows 接收语义尚待实测。[UDP 接收边界对照](app-cases/udp-receive-window-parity.py)
 - `common/buf` 的转发封装由 Rust 切片、`Vec`、`Bytes` 和 RAII 覆盖。已核对固定版调用点，并通过缓冲池、预读数据转发、回调顺序、Vision 七组互通、VMess 28 组帧对照、WebSocket 16 组覆盖头和 gRPC 流量检查。Vision 回放先通过真实探测确认启动完成，避免固定版控制面先就绪导致的偶发 EOF。TrustTunnel 帧格式和传输错误计数继续在各自单元跟踪。[Vision 实机对照](app-cases/vless-vision-parity.py)
 - Linux 透明 UDP 在监听套接字和已连接回包套接字上都使用固定版接收上限。标准和低内存构建各验证了命名 TProxy、顶层 TProxy 和顶层 Redir 的双栈首包与后续包，覆盖边界和超长报文、回包源地址、会话复用和热重载。[透明 UDP 实机对照](app-cases/named-tproxy-parity.py)
+- Shadowsocks UDP 入站在解码前应用同一接收上限。标准和低内存构建的三个入口各通过 35 项专门对照，涵盖命名与内嵌明文监听器的双栈边界、经典 AEAD 和 Shadowsocks 2022 的超长帧丢弃及后续合法报文恢复。通用 UDP 对照也在两种构建的三个入口各通过 80 项。[Shadowsocks UDP 实机对照](app-cases/shadowsocks-udp-receive-window-parity.py)
 
 ## 代理 provider
 

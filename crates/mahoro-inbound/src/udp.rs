@@ -149,7 +149,7 @@ impl UdpSessions {
         format: UdpReplyFormat,
         inbound: impl for<'a> Fn(SocketAddr, &'a [u8]) -> Option<UdpIngress<'a>>,
     ) -> io::Result<()> {
-        self.serve_decoded_datagrams(socket, UDP_RECEIVE_BUFFER_SIZE, |peer, data| {
+        self.serve_decoded_datagrams(socket, |peer, data| {
             Some((inbound(peer, data)?, format.clone()))
         })
         .await
@@ -158,7 +158,6 @@ impl UdpSessions {
     pub(crate) async fn serve_decoded_datagrams(
         self,
         socket: UdpSocket,
-        receive_limit: usize,
         inbound: impl for<'a> Fn(SocketAddr, &'a mut [u8]) -> Option<(UdpIngress<'a>, UdpReplyFormat)>,
     ) -> io::Result<()> {
         let local = socket.local_addr()?;
@@ -166,7 +165,7 @@ impl UdpSessions {
         let socket_capacity = if cfg!(windows) {
             u16::MAX as usize
         } else {
-            receive_limit
+            UDP_RECEIVE_BUFFER_SIZE
         };
         let mut buffer = PooledBuffer::new(socket_capacity);
         let (replies, mut outgoing) = mpsc::channel::<UdpResponse>(128);
@@ -179,7 +178,7 @@ impl UdpSessions {
                     continue;
                 }
             };
-            if size > receive_limit {
+            if size > UDP_RECEIVE_BUFFER_SIZE {
                 continue;
             }
             if let Some((ingress, format)) = inbound(peer, &mut buffer[..size]) {
