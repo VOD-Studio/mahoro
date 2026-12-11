@@ -1,0 +1,753 @@
+//! Sudoku streams share a carrier while retaining their own receive queues and half-closes.
+
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use bytes::{Buf, Bytes};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio_util::sync::{CancellationToken, PollSemaphore};
+
+const OPEN: u8 = 0x01;
+const DATA: u8 = 0x02;
+const CLOSE: u8 = 0x03;
+const RESET: u8 = 0x04;
+const PING: u8 = 0x05;
+const PONG: u8 = 0x06;
+const HEADER_LEN: usize = 9;
+const RECEIVE_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_FRAME: usize = 256 * 1024;
+const MAX_DATA: usize = 128 * 1024;
+const KEEPALIVE: Duration = Duration::from_secs(15);
+const COALESCE_MAX_PAYLOAD: usize = 4 * 1024;
+const COALESCE_MAX_PENDING: usize = 64 * 1024;
+const WRITE_QUEUE_SIZE: usize = MAX_FRAME + HEADER_LEN + COALESCE_MAX_PENDING;
+const QUEUE_FULL: &str = "mux receive queue full";
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone)]
+enum End {
+    Eof,
+    Error(io::ErrorKind, Arc<str>),
+}
+
+impl From<io::Error> for End {
+    fn from(error: io::Error) -> Self {
+        Self::Error(error.kind(), error.to_string().into())
+    }
+}
+
+impl End {
+    fn error(&self) -> io::Error {
+        match self {
+            Self::Eof => io::ErrorKind::BrokenPipe.into(),
+            Self::Error(kind, message) => io::Error::new(*kind, message.to_string()),
+        }
+    }
+
+    fn read(&self) -> io::Result<()> {
+        match self {
+            Self::Eof => Ok(()),
+            Self::Error(..) => Err(self.error()),
+        }
+    }
+}
+
+struct Frame {
+    command: u8,
+    id: u32,
+    payload: Bytes,
+}
+
+enum Outgoing {
+    Frame(Frame, Option<OwnedSemaphorePermit>),
+    Reset(u32, &'static str),
+    Pong,
+    Flush(oneshot::Sender<()>),
+}
+
+impl Frame {
+    fn outgoing(
+        command: u8,
+        id: u32,
+        payload: Bytes,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Outgoing {
+        Outgoing::Frame(
+            Self {
+                command,
+                id,
+                payload,
+            },
+            permit,
+        )
+    }
+
+    async fn read(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Self>> {
+        let mut header = [0; HEADER_LEN];
+        let count = reader.read(&mut header).await?;
+        if count == 0 {
+            return Ok(None);
+        }
+        reader.read_exact(&mut header[count..]).await?;
+        let [command, a, b, c, d, e, f, g, h] = header;
+        let id = u32::from_be_bytes([a, b, c, d]);
+        let length = u32::from_be_bytes([e, f, g, h]) as usize;
+        if length > MAX_FRAME {
+            return Err(invalid(format!("invalid mux frame length: {length}")));
+        }
+        let mut payload = vec![0; length];
+        reader.read_exact(&mut payload).await?;
+        Ok(Some(Self {
+            command,
+            id,
+            payload: payload.into(),
+        }))
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn append_header(wire: &mut Vec<u8>, command: u8, id: u32, length: usize) {
+    wire.push(command);
+    wire.extend_from_slice(&id.to_be_bytes());
+    wire.extend_from_slice(&(length as u32).to_be_bytes());
+}
+
+#[derive(Default)]
+struct SessionState {
+    streams: HashMap<u32, Peer>,
+    next_id: u32,
+    end: Option<End>,
+}
+
+struct Shared {
+    state: Mutex<SessionState>,
+    closed: CancellationToken,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
+    write_space: Arc<Semaphore>,
+    wrote_since_tick: AtomicBool,
+    pong_pending: AtomicBool,
+}
+
+type Peer = Arc<Mutex<StreamState>>;
+type Accepted = (Stream, Bytes);
+
+// The driver owns Shared. A separate handle lets the last user of a session stop it.
+struct Handle(Arc<Shared>);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0
+            .finish(io::Error::from(io::ErrorKind::BrokenPipe).into());
+    }
+}
+
+/// A Sudoku multiplex carrier with independent logical streams.
+#[derive(Clone)]
+pub struct Session {
+    handle: Arc<Handle>,
+    accepted: Option<Arc<AsyncMutex<mpsc::UnboundedReceiver<Accepted>>>>,
+}
+
+impl Session {
+    pub fn client(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        Self::start(io, false)
+    }
+
+    pub fn server(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        Self::start(io, true)
+    }
+
+    fn start(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, server: bool) -> Self {
+        let (outgoing, receiver) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            state: Mutex::default(),
+            closed: CancellationToken::new(),
+            outgoing,
+            write_space: Arc::new(Semaphore::new(WRITE_QUEUE_SIZE)),
+            wrote_since_tick: AtomicBool::new(false),
+            pong_pending: AtomicBool::new(false),
+        });
+        let handle = Arc::new(Handle(shared.clone()));
+        let (sender, accepted) = if server {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            (Some(sender), Some(Arc::new(AsyncMutex::new(receiver))))
+        } else {
+            (None, None)
+        };
+        let weak = Arc::downgrade(&handle);
+        tokio::spawn(async move {
+            let (read, write) = tokio::io::split(io);
+            let end = tokio::select! {
+                () = shared.closed.cancelled() => return,
+                read_result = read_frames(read, &shared, &weak, sender) => match read_result {
+                    Ok(()) => End::Eof,
+                    Err(error) => error.into(),
+                },
+                write_result = write_frames(write, receiver, &shared) => match write_result {
+                    Ok(()) => End::Eof,
+                    Err(error) => error.into(),
+                },
+                () = shared.keepalive() => End::Eof,
+            };
+            shared.finish(end);
+        });
+        Self { handle, accepted }
+    }
+
+    /// Starts a stream carrying the caller's OPEN payload, usually a SOCKS address.
+    pub async fn open(&self, payload: Bytes) -> io::Result<Stream> {
+        if payload.len() > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mux payload too large: {}", payload.len()),
+            ));
+        }
+        let shared = &self.handle.0;
+        let permit = shared
+            .write_space
+            .clone()
+            .acquire_many_owned((HEADER_LEN + payload.len()) as u32)
+            .await
+            .map_err(|_| shared.closed_error())?;
+        let (id, state) = {
+            let mut session = shared.state.lock().unwrap();
+            if let Some(end) = &session.end {
+                return Err(end.error());
+            }
+            let id = loop {
+                session.next_id = session.next_id.wrapping_add(1).max(1);
+                if !session.streams.contains_key(&session.next_id) {
+                    break session.next_id;
+                }
+            };
+            let state = Peer::default();
+            session.streams.insert(id, state.clone());
+            (id, state)
+        };
+        let mut stream = Stream::new(self.handle.clone(), id, state);
+        shared.send(Frame::outgoing(OPEN, id, payload, Some(permit)))?;
+        stream.dirty = true;
+        stream.flush().await?;
+        Ok(stream)
+    }
+
+    /// Accepts the next logical stream and its complete OPEN payload.
+    pub async fn accept(&self) -> io::Result<(Stream, Bytes)> {
+        let shared = &self.handle.0;
+        let accepted = self.accepted.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "accept is not supported on client sessions",
+            )
+        })?;
+        tokio::select! {
+            biased;
+            () = shared.closed.cancelled() => Err(shared.closed_error()),
+            event = async { accepted.lock().await.recv().await } => event.ok_or_else(|| shared.closed_error()),
+        }
+    }
+
+    pub fn close(&self) {
+        self.handle
+            .0
+            .finish(io::Error::from(io::ErrorKind::BrokenPipe).into());
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.handle.0.closed.is_cancelled()
+    }
+
+    pub async fn closed(&self) {
+        self.handle.0.closed.cancelled().await;
+    }
+}
+
+impl Shared {
+    fn peer(&self, id: u32) -> Option<Peer> {
+        self.state.lock().unwrap().streams.get(&id).cloned()
+    }
+
+    fn remove(&self, id: u32, peer: &Peer) {
+        let mut state = self.state.lock().unwrap();
+        if let Entry::Occupied(entry) = state.streams.entry(id)
+            && Arc::ptr_eq(entry.get(), peer)
+        {
+            entry.remove();
+        }
+    }
+
+    fn closed_error(&self) -> io::Error {
+        self.state
+            .lock()
+            .unwrap()
+            .end
+            .as_ref()
+            .map_or_else(|| io::ErrorKind::BrokenPipe.into(), End::error)
+    }
+
+    fn finish(&self, end: End) {
+        let peers = {
+            let mut session = self.state.lock().unwrap();
+            if session.end.is_some() {
+                return;
+            }
+            session.end = Some(end.clone());
+            std::mem::take(&mut session.streams)
+        };
+        self.write_space.close();
+        for peer in peers.into_values() {
+            finish_stream(&peer, end.clone());
+        }
+        self.closed.cancel();
+    }
+
+    fn send(&self, item: Outgoing) -> io::Result<()> {
+        self.outgoing.send(item).map_err(|_| self.closed_error())?;
+        if !self.wrote_since_tick.load(Relaxed) {
+            self.wrote_since_tick.store(true, Relaxed);
+        }
+        Ok(())
+    }
+
+    async fn keepalive(&self) {
+        let mut tick = interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            // DATA on reserved stream zero keeps compatibility with v0.4.7 peers.
+            if !self.wrote_since_tick.swap(false, Relaxed)
+                && self
+                    .outgoing
+                    .send(Frame::outgoing(DATA, 0, Bytes::new(), None))
+                    .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+async fn read_frames(
+    mut reader: impl AsyncRead + Unpin,
+    shared: &Shared,
+    handle: &Weak<Handle>,
+    accepted: Option<mpsc::UnboundedSender<Accepted>>,
+) -> io::Result<()> {
+    while let Some(Frame {
+        command,
+        id,
+        payload,
+    }) = Frame::read(&mut reader).await?
+    {
+        match command {
+            PING | PONG => {
+                if id != 0 || !payload.is_empty() {
+                    return Err(invalid(if command == PING {
+                        "invalid mux ping frame"
+                    } else {
+                        "invalid mux pong frame"
+                    }));
+                }
+                if command == PING && !shared.pong_pending.swap(true, Relaxed) {
+                    shared.send(Outgoing::Pong)?;
+                }
+            }
+            OPEN => {
+                let Some(accepted) = &accepted else {
+                    shared.send(Outgoing::Reset(id, "unexpected open"))?;
+                    continue;
+                };
+                if id == 0 {
+                    shared.send(Outgoing::Reset(id, "invalid stream id"))?;
+                    continue;
+                }
+                let Some(handle) = handle.upgrade() else {
+                    return Ok(());
+                };
+                let state = {
+                    let mut session = shared.state.lock().unwrap();
+                    if session.end.is_some() {
+                        return Ok(());
+                    }
+                    if let Entry::Vacant(slot) = session.streams.entry(id) {
+                        Some(slot.insert(Peer::default()).clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(state) = state {
+                    let _ = accepted.send((Stream::new(handle, id, state), payload));
+                } else {
+                    shared.send(Outgoing::Reset(id, "stream already exists"))?;
+                }
+            }
+            DATA if !payload.is_empty() => {
+                if let Some(peer) = shared.peer(id)
+                    && !enqueue(&peer, payload)
+                {
+                    finish_stream(
+                        &peer,
+                        End::Error(io::ErrorKind::ConnectionReset, QUEUE_FULL.into()),
+                    );
+                    shared.remove(id, &peer);
+                    shared.send(Outgoing::Reset(id, QUEUE_FULL))?;
+                }
+            }
+            DATA => {}
+            CLOSE => {
+                if let Some(peer) = shared.peer(id) {
+                    let (waker, remove) = {
+                        let mut state = peer.lock().unwrap();
+                        state.remote_write_closed = true;
+                        (state.reader.take(), state.local_write_closed)
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                    if remove {
+                        shared.remove(id, &peer);
+                    }
+                }
+            }
+            RESET => {
+                if let Some(peer) = shared.peer(id) {
+                    let message = String::from_utf8_lossy(&payload);
+                    let message = message.trim_matches([' ', '\n', '\r', '\t']);
+                    let message = if message.is_empty() { "reset" } else { message };
+                    finish_stream(
+                        &peer,
+                        End::Error(io::ErrorKind::ConnectionReset, message.into()),
+                    );
+                    shared.remove(id, &peer);
+                }
+            }
+            _ => return Err(invalid(format!("unknown mux frame type: {command}"))),
+        }
+    }
+    Ok(())
+}
+
+async fn write_frames(
+    mut writer: impl AsyncWrite + Unpin,
+    mut frames: mpsc::UnboundedReceiver<Outgoing>,
+    shared: &Shared,
+) -> io::Result<()> {
+    let mut batch = Vec::new();
+    'batch: while let Some(mut outgoing) = frames.recv().await {
+        loop {
+            match outgoing {
+                Outgoing::Frame(frame, _permit) => {
+                    append_header(&mut batch, frame.command, frame.id, frame.payload.len());
+                    if frame.payload.len() > COALESCE_MAX_PAYLOAD {
+                        writer.write_all(&batch).await?;
+                        batch.clear();
+                        writer.write_all(&frame.payload).await?;
+                        writer.flush().await?;
+                        continue 'batch;
+                    }
+                    batch.extend_from_slice(&frame.payload);
+                }
+                Outgoing::Reset(id, message) => {
+                    append_header(&mut batch, RESET, id, message.len());
+                    batch.extend_from_slice(message.as_bytes());
+                    append_header(&mut batch, CLOSE, id, 0);
+                }
+                Outgoing::Pong => {
+                    shared.pong_pending.store(false, Relaxed);
+                    append_header(&mut batch, PONG, 0, 0);
+                }
+                Outgoing::Flush(ack) => {
+                    writer.write_all(&batch).await?;
+                    batch.clear();
+                    writer.flush().await?;
+                    let _ = ack.send(());
+                    continue 'batch;
+                }
+            }
+            if batch.len() >= COALESCE_MAX_PENDING {
+                break;
+            }
+            match frames.try_recv() {
+                Ok(next) => outgoing = next,
+                Err(_) => break,
+            }
+        }
+        writer.write_all(&batch).await?;
+        batch.clear();
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct StreamState {
+    queue: VecDeque<Bytes>,
+    queued_bytes: usize,
+    end: Option<End>,
+    local_read_closed: bool,
+    local_write_closed: bool,
+    remote_write_closed: bool,
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+}
+
+fn finish_stream(peer: &Peer, end: End) {
+    let (reader, writer) = {
+        let mut state = peer.lock().unwrap();
+        if state.end.is_none() {
+            state.end = Some(end);
+        }
+        (state.reader.take(), state.writer.take())
+    };
+    for waker in [reader, writer].into_iter().flatten() {
+        waker.wake();
+    }
+}
+
+fn enqueue(peer: &Peer, data: Bytes) -> bool {
+    let waker = {
+        let mut state = peer.lock().unwrap();
+        if state.end.is_some() || state.local_read_closed || state.remote_write_closed {
+            return true;
+        }
+        if state.queued_bytes + data.len() > RECEIVE_LIMIT {
+            return false;
+        }
+        state.queued_bytes += data.len();
+        state.queue.push_back(data);
+        state.reader.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+    true
+}
+
+/// One bidirectional logical stream. Shutdown sends CLOSE for the write half only.
+pub struct Stream {
+    handle: Arc<Handle>,
+    id: u32,
+    state: Peer,
+    write_space: PollSemaphore,
+    flush: Option<oneshot::Receiver<()>>,
+    dirty: bool,
+}
+
+impl Stream {
+    fn new(handle: Arc<Handle>, id: u32, state: Peer) -> Self {
+        let write_space = PollSemaphore::new(handle.0.write_space.clone());
+        Self {
+            handle,
+            id,
+            state,
+            write_space,
+            flush: None,
+            dirty: false,
+        }
+    }
+
+    fn wait_for_write(&self, cx: &mut Context<'_>, flushing: bool) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(end) = &state.end {
+            return Err(end.error());
+        }
+        if !flushing && state.local_write_closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match &mut state.writer {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => state.writer = Some(cx.waker().clone()),
+        }
+        Ok(())
+    }
+
+    /// Discards unread bytes and stops receiving without closing the write half.
+    pub fn close_read(&self) {
+        let (waker, remove) = {
+            let mut state = self.state.lock().unwrap();
+            if state.end.is_some() || state.local_read_closed {
+                return;
+            }
+            state.local_read_closed = true;
+            state.queue.clear();
+            state.queued_bytes = 0;
+            (state.reader.take(), state.local_write_closed)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if remove {
+            self.handle.0.remove(self.id, &self.state);
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let send_close = {
+            let mut state = self.state.lock().unwrap();
+            let send_close = !state.local_write_closed && state.end.is_none();
+            state.local_read_closed = true;
+            state.local_write_closed = true;
+            state.queue.clear();
+            state.queued_bytes = 0;
+            state.reader = None;
+            state.writer = None;
+            send_close
+        };
+        let shared = &self.handle.0;
+        if send_close {
+            let _ = shared.send(Frame::outgoing(CLOSE, self.id, Bytes::new(), None));
+        }
+        shared.remove(self.id, &self.state);
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(bytes) = state.queue.front_mut() {
+            let count = bytes.len().min(output.remaining());
+            output.put_slice(&bytes[..count]);
+            bytes.advance(count);
+            if bytes.is_empty() {
+                state.queue.pop_front();
+            }
+            state.queued_bytes -= count;
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(end) = &state.end {
+            return Poll::Ready(end.read());
+        }
+        if state.local_read_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if state.remote_write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        match &mut state.reader {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => state.reader = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.as_mut().get_mut();
+        let shared = &this.handle.0;
+        let count = input.len().min(MAX_DATA);
+        let permit = match this
+            .write_space
+            .poll_acquire_many(cx, (HEADER_LEN + count) as u32)
+        {
+            Poll::Ready(permit) => permit.ok_or_else(|| shared.closed_error())?,
+            Poll::Pending => {
+                if let Err(error) = this.wait_for_write(cx, false) {
+                    this.write_space = PollSemaphore::new(shared.write_space.clone());
+                    return Poll::Ready(Err(error));
+                }
+                return Poll::Pending;
+            }
+        };
+        {
+            let mut state = this.state.lock().unwrap();
+            state.writer = None;
+            if let Some(end) = &state.end {
+                return Poll::Ready(Err(end.error()));
+            }
+            if state.local_write_closed {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let data = Bytes::copy_from_slice(&input[..count]);
+            shared.send(Frame::outgoing(DATA, this.id, data, Some(permit)))?;
+        }
+        this.dirty = true;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flush.is_none() {
+            self.write_space = PollSemaphore::new(self.handle.0.write_space.clone());
+        }
+        loop {
+            if let Some(ack) = &mut self.flush {
+                let result = match Pin::new(ack).poll(cx) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => {
+                        if let Err(error) = self.wait_for_write(cx, true) {
+                            self.flush = None;
+                            return Poll::Ready(Err(error));
+                        }
+                        return Poll::Pending;
+                    }
+                };
+                self.flush = None;
+                self.state.lock().unwrap().writer = None;
+                result.map_err(|_| self.handle.0.closed_error())?;
+            }
+            if !self.dirty {
+                return Poll::Ready(Ok(()));
+            }
+            let (send, ack) = oneshot::channel();
+            self.handle
+                .0
+                .outgoing
+                .send(Outgoing::Flush(send))
+                .map_err(|_| self.handle.0.closed_error())?;
+            self.flush = Some(ack);
+            self.dirty = false;
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let (send_close, remove) = {
+            let mut state = self.state.lock().unwrap();
+            let send_close = !state.local_write_closed && state.end.is_none();
+            state.local_write_closed = true;
+            (
+                send_close,
+                state.remote_write_closed || state.local_read_closed,
+            )
+        };
+        if remove {
+            self.handle.0.remove(self.id, &self.state);
+        }
+        if send_close {
+            self.handle
+                .0
+                .send(Frame::outgoing(CLOSE, self.id, Bytes::new(), None))?;
+            self.dirty = true;
+        }
+        self.poll_flush(cx)
+    }
+}

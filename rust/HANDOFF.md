@@ -917,6 +917,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Sudoku 的共享种子派生已通过固定版 Go 的客户端和服务端向量。覆盖公开点、分片私钥、主私钥、原样使用的口令，以及同时可解释为点和标量时优先使用点的规则。现有密钥生成器测试也验证分片私钥可以恢复对应的公开点。ChaCha20-Poly1305 和 AES-128-GCM 记录跨 epoch 与固定版逐字节一致。流测试覆盖明文模式、拆帧、认证与序号检查、双向重设密钥以及半关闭，完整握手与代理运行时接入待验证。
 - Sudoku 的初始 PSK 密钥和 X25519/HKDF 会话密钥已与固定版对照。三组种子覆盖空字符串、Unicode 口令和从主私钥恢复的种子，客户端与服务端分别验证两个方向的密钥。低阶 X25519 对端会被拒绝。
 - Sudoku KIP 的握手帧、原始密钥用户哈希、能力协商与表提示已通过固定版字节对照。明文、AES-128-GCM 和 ChaCha20-Poly1305 各通过 Rust 客户端对 Go 服务端及 Go 客户端对 Rust 服务端的记录层握手，统一验证重设密钥后继续传输。互通可用 [Go 对端夹具](app-cases/fixtures/sudoku-kip-peer_test.go) 覆盖固定版 `transport/sudoku/mahoro_kip_peer_test.go`，编译 `go test -c ./transport/sudoku`，再将测试二进制路径通过 `MAHORO_KIP_GO_PEER` 传给 `cargo test -p mahoro-transport --lib connects_to_pinned_go_kip_peer_in_both_directions -- --ignored`。
+- Sudoku 多路复用层已通过固定版帧字节、半关闭、PING/PONG、并发顺序和 4 MiB 慢流隔离测试。Go 和 Rust 互换角色的 **16/16** 个 TCP 回环会话每个包含六条并发逻辑流，覆盖建流元数据、请求和响应及半关闭。代理入口和 Front Door 对照待接入。
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)
 - 尚未迁移的出站类型 `mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。

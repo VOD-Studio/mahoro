@@ -14,6 +14,7 @@ use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub mod kip;
+pub mod multiplex;
 pub mod session_keys;
 
 const HEADER_LEN: usize = 12;
