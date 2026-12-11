@@ -100,7 +100,7 @@
 | 0 | `component/iface/anet/` | 475 | 19 | 12 (1) | cgo-eligible | done (native Android address and ioctl enumeration with FORCE_ANET; pinned differential 33/33 each on API 37 default and forced, plus Linux matrix) |
 | 0 | `component/mptcp/` | 30 | 86 | 8 (0) | native-rust + app-replay | done (Linux listener and outbound dialer negotiation, plain-peer and disabled-kernel fallback, provider overrides and named upstream transport verified) |
 | 0 | `component/pool/` | 91 | 66 | 4 (0) | native-rust + app-replay | done (FIFO, idle-age eviction and capacity verified in the Rust implementation used by Snell) |
-| 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | done (HostsTable trie + /etc/hosts mtime cache in mahoro-dns::hosts) |
+| 0 | `component/resolver/hosts/` | 256 | 49 | 2 (2) | cgo-eligible | done (HostsTable trie and /etc/hosts mtime cache. DISABLE_SYSTEM_HOSTS overrides use-system-hosts for DNS answers and outbound resolution without disabling configured hosts.) |
 | 0 | `component/slowdown/` | 114 | 61 | 2 (0) | native-rust + app-replay | done (Jittered TCP and UDP tunnel retries, HTTP provider backoff, and WireGuard association recovery after sustained failures verified.) |
 | 0 | `ntp/` | 19 | 84 | 3 (0) | native-rust + app-replay | done (Shared adjustable wall clock wired into TLS, VMess, Shadowsocks 2022 and outbound Simple Obfs. TLS and Simple Obfs clock changes and offset reset verified with the pinned reference.) |
 | 0 | `transport/tuic/congestion/` | 1364 | 0 | 21 (2) | cgo-eligible | done (CUBIC, NewReno and BBR v1 senders with their pacer live in vendor/quinn-proto-jls and match 108 and 48 pinned Go trace points. ShadowQUIC and TUIC select them.) |

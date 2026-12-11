@@ -14,7 +14,9 @@ pub(crate) fn parse_hosts(
     raw: &RawConfig,
     mut warn: impl FnMut(String),
 ) -> Result<HostsTable, String> {
-    let mut table = HostsTable::new(raw.dns.use_system_hosts);
+    let disable_system_hosts = std::env::var("DISABLE_SYSTEM_HOSTS")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"));
+    let mut table = HostsTable::new(raw.dns.use_system_hosts && !disable_system_hosts);
     table
         .insert_pattern("localhost", vec![HostValue::Ip(Ipv4Addr::LOCALHOST.into())])
         .map_err(|error| error.to_string())?;

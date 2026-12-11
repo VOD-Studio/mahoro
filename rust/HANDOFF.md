@@ -73,6 +73,7 @@
 - `dns.listen` 同时提供 UDP 和带长度帧的 TCP DNS。重载支持原地址换解析器、换端口和停用监听。
 - [实机对照](app-cases/dns-listener-parity.py) 覆盖 Hosts 本地地址及域名别名、NXDOMAIN、UDP 截断、EDNS、同一 TCP 连接的连续查询、IPv4/IPv6 FakeIP 和自定义 TTL。
 - [Hosts 选址实机对照](app-cases/hosts-routing-parity.py) 验证配置的域名别名在规则匹配前生效，TCP 和 UDP 会从多地址条目随机选择目标。DNS A 应答保留完整地址列表及其顺序，TCP 控制面记录实际选中的地址及 `hosts` 模式。
+- `DISABLE_SYSTEM_HOSTS` 为真时，DNS 应答和出站解析跳过系统 hosts，配置中的 Hosts 仍可用。三套实现各通过 13 组私有网络和挂载命名空间对照，核对 Go 布尔值拼写、配置重载、实际 DNS 包和 SOCKS 拨号地址。[系统 Hosts 对照](app-cases/system-hosts-override-parity.py)
 - `dns.listen`、`/dns/query` 和内部域名解析共享完整的上游应答缓存。[实机对照](app-cases/dns-cache-parity.py) 验证 `cache-max-size`、LRU 淘汰、TTL 递减、NXDOMAIN、ACME TXT 绕过缓存、并发查询合并、过期应答后台刷新和控制面清空。缓存命中时按本次请求生成 EDNS 应答。
 - `cache-algorithm: arc` 按近期访问与重复访问动态调整缓存分配。实机对照核对了 41 步访问序列、清空缓存和过期应答后台刷新。
 - [反查选路实机对照](app-cases/redir-host-parity.py) 验证 DNS 答复中的 IPv4/IPv6 地址参与后续 TCP/UDP 域名规则匹配。控制面查询与上游返回的回环地址保持参考行为。配置重载和清空应答缓存时保留反查映射，Hosts 覆盖可将报文送到实际目标并恢复原始 UDP 回包地址。
