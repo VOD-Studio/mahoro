@@ -494,25 +494,43 @@ def verify_dual_listener(probe, binary, target):
     print(f"{binary}: v1 and v2 accepted by the same listening endpoint", flush=True)
 
 
-def verify_early_data(probe, binary, version, target, scenario):
+def verify_early_data(probe, binary, version, target, scenario, *, zero_rtt):
     ctl, mixed, inbound = free_ports(3)
     versions = ["v1", "v2"] if scenario == "cross-version" else [version]
     listener = {"name": "Early", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
-                "quic-versions": versions, "zero-rtt": scenario != "disabled",
+                "quic-versions": versions,
                 "users": [{"username": USER, "password": PASSWORD}],
                 "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}
+    if zero_rtt is not None:
+        listener["zero-rtt"] = zero_rtt
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"], "listeners": [listener]}
-    command = [probe, "early-client", version, f"{LOOPBACK}:{inbound}", str(target), scenario]
+    peer = f"{LOOPBACK}:{inbound}"
+    command = [probe, "early-client", version, peer, str(target)]
     with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-early-") as directory:
         log = Path(directory, "fallback.log")
         with daemon(binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+            # Controller readiness can precede routing. The standalone client probe
+            # has its own ticket cache, leaving the resumed connection under test cold.
+            deadline = time.monotonic() + 5
+            while True:
+                ready = subprocess.run([probe, "client", version, peer, str(target), PASSWORD],
+                                       capture_output=True, text=True, timeout=5)
+                if ready.returncode == 0:
+                    break
+                assert time.monotonic() < deadline, ready.stderr
+                time.sleep(0.025)
+
             if scenario == "reload":
-                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+                with subprocess.Popen([*command, scenario], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as process:
                     try:
                         assert select.select([process.stdout], [], [], 5)[0], "ticket was not received"
                         assert process.stdout.readline().strip() == "ticket ready"
-                        listener["max-idle-time"] = 15000
+                        if zero_rtt is None:
+                            listener["zero-rtt"] = False
+                        else:
+                            listener["max-idle-time"] = 15000
                         result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
                         assert result[0] == 204, result
                         process.communicate(input="continue\n", timeout=6)
@@ -521,10 +539,17 @@ def verify_early_data(probe, binary, version, target, scenario):
                         if process.poll() is None:
                             process.kill()
                             process.wait(timeout=5)
+                if zero_rtt is None:
+                    subprocess.run([*command, "disabled"], check=True, timeout=6)
+                    del listener["zero-rtt"]
+                    result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
+                    assert result[0] == 204, result
+                    subprocess.run([*command, "resume"], check=True, timeout=6)
             else:
-                subprocess.run(command, check=True, timeout=6)
+                subprocess.run([*command, scenario], check=True, timeout=6)
         assert not log.exists() or not log.read_bytes(), log
-    print(f"{binary}: {version} 0-RTT {scenario} passed", flush=True)
+    option = "omitted" if zero_rtt is None else str(zero_rtt).lower()
+    print(f"{binary}: {version} 0-RTT {scenario} (zero-rtt {option}) passed", flush=True)
 
 
 def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
@@ -671,11 +696,12 @@ def main():
                     if binary != original and not args.dialer_proxy:
                         verify_unverified_ticket(probe, binary, version)
                 elif args.early_data:
-                    scenarios = ["resume", "disabled", "reload"]
+                    scenarios = [("resume", None), ("resume", True), ("disabled", False),
+                                 ("reload", True), ("reload", None)]
                     if binary != original:
-                        scenarios.append("cross-version")
-                    for scenario in scenarios:
-                        verify_early_data(probe, binary, version, tcp, scenario)
+                        scenarios.extend([("cross-version", True), ("cross-version", None)])
+                    for scenario, zero_rtt in scenarios:
+                        verify_early_data(probe, binary, version, tcp, scenario, zero_rtt=zero_rtt)
                 elif args.negotiate:
                     for client in binaries:
                         for behavior in ("configured preference", "negotiated retry"):

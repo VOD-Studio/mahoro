@@ -74,7 +74,7 @@ impl NamedShadowQuic {
             server: ServerOptions {
                 alpn,
                 versions,
-                zero_rtt: decode_flag(fields, "zero-rtt", false)?,
+                zero_rtt: decode_flag(fields, "zero-rtt", true)?,
                 max_idle_time: Duration::from_millis(unsigned("max-idle-time", 30_000)?),
                 stream_window: unsigned("recv-window-conn", 0)?,
                 connection_window: unsigned("recv-window", 0)?,
