@@ -1,18 +1,15 @@
 //! Front door glue for root CLI `-t` configuration test (`mahoro_core::config`).
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use mahoro_cli::Flags;
 use mahoro_core::config::parse_and_validate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_crypto::age;
 
 const KILL_SWITCH: &str = "RUST_ANYTHING_UNIT_CONFIG";
 
@@ -20,28 +17,22 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
     if std::env::var_os(KILL_SWITCH).is_some_and(|v| v == "original") {
         return None;
     }
-    let config_string = flags.value("config");
+    let config_string = flags.value_os("config");
     let config_file = flags.value_os("f");
-    let age_secret_key = flags.value("age-secret-key");
+    let age_secret_key = flags.value_os("age-secret-key");
     let home_dir = flags.value_os("d");
     if !flags.enabled("t") {
         return None;
     }
 
-    if !age_secret_key.is_empty() {
-        if age::verify_secret_keys(&[age_secret_key]).is_err() {
-            return None;
-        }
-        age::set_global_secret_keys([age_secret_key]);
-    }
-
     let (config_bytes, display_path) = if !config_string.is_empty() {
-        let Ok(bytes) = BASE64_STD.decode(config_string) else {
+        let Ok(bytes) = mahoro_cli::decode_config_string(config_string) else {
             return Some(mahoro_cli::run(args));
         };
         if bytes.is_empty() {
             return Some(mahoro_cli::run(args));
         }
+        mahoro_cli::configure_age_secret_key(age_secret_key);
         (bytes, PathBuf::from("config.yaml"))
     } else if config_file == "-" {
         let mut buf = Vec::new();
@@ -51,22 +42,24 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
         if buf.is_empty() {
             return Some(mahoro_cli::run(args));
         }
+        mahoro_cli::configure_age_secret_key(age_secret_key);
         (buf, PathBuf::from("config.yaml"))
     } else {
         let cwd = std::env::current_dir().ok()?;
+        mahoro_cli::configure_age_secret_key(age_secret_key);
         let home_dir = mahoro_cli::configuration_home(&cwd, home_dir);
         let cfg_path = if config_file.is_empty() {
             home_dir.join("config.yaml")
         } else {
             mahoro_cli::resolve_config_path(&cwd, Path::new(config_file))
         };
-        mahoro_cli::initialize_config_file(&home_dir, &cfg_path).ok()?;
+        if let Err(error) = mahoro_cli::initialize_config_file(&home_dir, &cfg_path) {
+            mahoro_cli::report_config_init_error(&error);
+            return Some(ExitCode::FAILURE);
+        }
         let bytes = match mahoro_cli::read_config_file(&cfg_path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
-                return Some(report_failure(&error.to_string(), Some(&cfg_path)));
-            }
-            Err(_) => return None,
+            Err(error) => return Some(report_failure(&error.to_string(), Some(&cfg_path))),
         };
         (bytes, cfg_path)
     };

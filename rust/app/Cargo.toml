@@ -14,7 +14,6 @@ android-cmfa = ["mahoro-cli/android-cmfa"]
 controller-ech = ["mahoro-cli/controller-ech"]
 
 [dependencies]
-base64 = "0.23"
 clap = "4"
 mahoro-cli = { path = "../../crates/mahoro-cli" }
 mahoro-common = { path = "../../crates/mahoro-common" }

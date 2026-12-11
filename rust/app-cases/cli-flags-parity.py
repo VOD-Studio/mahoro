@@ -2,6 +2,7 @@
 """Compare root flag parsing, help, and diagnostics with the pinned binary."""
 
 import argparse
+import base64
 import os
 from pathlib import Path
 import re
@@ -44,11 +45,41 @@ def invocation(binary, arguments, home, env, data="mode: rule\n"):
         text=True,
         capture_output=True,
         timeout=5,
+        umask=0o022 if os.name == "posix" else -1,
     )
     stderr = re.sub(r"(?m)^Usage of .*:$", "Usage of <binary>:", result.stderr)
     stdout = re.sub(r'time="[^"]+"', 'time="<timestamp>"', result.stdout)
     stdout = re.sub(r"total time: [0-9]+ms", "total time: <elapsed>", stdout)
     return result.returncode, stdout, stderr
+
+
+def config_files(binary, home, env):
+    cases = (
+        (["-t", "-f", "missing/deep.yaml"], "Initial configuration directory error"),
+        (["-t", "-f", "."], f"read {home}: is a directory"),
+        (["-t", "-f", "empty.yaml"], "is empty"),
+        (["-t", "-age-secret-key", "# comment\nnot-an-identity", "-f", "-"], "error at line 2"),
+        (["-age-secret-key", "# comment only", "-config", "AA="], "no identities found"),
+    )
+    observed = []
+    for flags, message in cases:
+        result = invocation(binary, flags, home, env)
+        assert message in result[1], result
+        observed.append(result)
+
+    config = home / "generated.yaml"
+    alias = home / "alias.yaml"
+    alias.symlink_to(config.name)
+    try:
+        result = invocation(binary, ["-t", "-f", str(alias)], home, env)
+        assert result[0] == 0 and "create a initial config file" in result[1], result
+        assert config.read_bytes() == b"mixed-port: 7890"
+        assert config.stat().st_mode & 0o777 == 0o644
+        observed.append(result)
+    finally:
+        alias.unlink()
+        config.unlink(missing_ok=True)
+    return observed
 
 
 def daemon_from_stdin(binary, home, env):
@@ -94,6 +125,28 @@ def daemon_from_stdin(binary, home, env):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+def config_string_cases():
+    encoded = base64.b64encode(b"mode: direct\n").decode("ascii")
+    return [
+        ([*prefix, "-config", content], code)
+        for prefix in ([], ["-t"])
+        for content, code in (
+            ("A", 1),
+            ("AA=", 1),
+            ("AA=\r\n", 1),
+            ("AA=\rA", 1),
+            ("AAA==", 1),
+            ("AQ==\n!", 1),
+            ("QUJD\nRA\n", 1),
+            ("\r\nA=AA", 1),
+            ("AA\N{LATIN SMALL LETTER E WITH ACUTE}=", 1),
+            (encoded, 0),
+            (encoded[:5] + "\r\n" + encoded[5:], 0),
+        )
+        if code != 0 or prefix
+    ]
 
 
 def non_utf8_paths(binary, home, env):
@@ -142,23 +195,28 @@ def main():
             TZ="UTC",
         )
         (home / "config.yaml").write_text("mode: rule\n")
+        (home / "empty.yaml").touch()
+        reference = options.original.resolve()
+        cases = CASES + config_string_cases()
         expected = [
-            invocation(options.original.resolve(), arguments, home, env) for arguments, _ in CASES
+            invocation(reference, arguments, home, env) for arguments, _ in cases
         ]
-        assert [result[0] for result in expected] == [code for _, code in CASES], expected
-        empty = invocation(options.original.resolve(), ["-t", "-f", "-"], home, env, data="")
+        assert [result[0] for result in expected] == [code for _, code in cases], expected
+        empty = invocation(reference, ["-t", "-f", "-"], home, env, data="")
         assert empty[0] == 0 and "configuration file config.yaml test is successful" in empty[1]
         if os.name == "posix":
-            daemon_from_stdin(options.original.resolve(), home, env)
-            non_utf8_paths(options.original.resolve(), home, env)
+            file_cases = config_files(reference, home, env)
+            daemon_from_stdin(reference, home, env)
+            non_utf8_paths(reference, home, env)
         for binary in (options.build, options.front_door):
             if binary is None:
                 continue
-            for (arguments, _), result in zip(CASES, expected, strict=True):
+            for (arguments, _), result in zip(cases, expected, strict=True):
                 actual = invocation(binary.resolve(), arguments, home, env)
                 assert actual == result, (binary, arguments, result, actual)
             assert invocation(binary.resolve(), ["-t", "-f", "-"], home, env, data="") == empty
             if os.name == "posix":
+                assert config_files(binary.resolve(), home, env) == file_cases, binary
                 daemon_from_stdin(binary.resolve(), home, env)
                 non_utf8_paths(binary.resolve(), home, env)
             print(f"{binary}: root flags, stdin, and native path checks passed")

@@ -21,7 +21,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::DecodeError;
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, PAD};
@@ -144,6 +143,10 @@ fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
         Ok(bytes)
     })
     .map_err(|error| (1, error))?;
+    if let Err(error) = settings.initialize() {
+        report_config_init_error(&error);
+        return Err((1, String::new()));
+    }
     if !test {
         let config = settings
             .load()
@@ -302,7 +305,14 @@ pub fn resolve_config_path(cwd: &Path, path: &Path) -> PathBuf {
 
 /// Reads a configured YAML file, reporting its path when it contains no bytes.
 pub fn read_config_file(path: &Path) -> io::Result<Vec<u8>> {
-    let bytes = std::fs::read(path)?;
+    let bytes = std::fs::read(path).map_err(|error| {
+        let operation = match error.kind() {
+            io::ErrorKind::NotFound => "stat",
+            io::ErrorKind::IsADirectory => "read",
+            _ => "open",
+        };
+        config_path_error(operation, path, &error)
+    })?;
     if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -314,19 +324,80 @@ pub fn read_config_file(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Creates the data directory and the reference starter config if the file is absent.
 pub fn initialize_config_file(home: &Path, path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(home)?;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    if home
+        .metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
-        Ok(mut file) => {
-            info("Can't find config, create a initial config file");
-            file.write_all(b"mixed-port: 7890")
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+        std::fs::create_dir_all(home).map_err(|error| {
+            let detail = config_path_error("mkdir", home, &error);
+            io::Error::new(
+                error.kind(),
+                format!("can't create config directory {}: {detail}", home.display()),
+            )
+        })?;
     }
+    if !path
+        .metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    info("Can't find config, create a initial config file");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    let file = match options.open(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A dangling symlink has a directory entry but its target may still need creating.
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_symlink())
+                || path.exists()
+            {
+                return Ok(());
+            }
+            options.create_new(false).create(true).open(path)
+        }
+        result => result,
+    };
+    let mut file = file.map_err(|error| {
+        let detail = config_path_error("open", path, &error);
+        io::Error::new(
+            error.kind(),
+            format!("can't create file {}: {detail}", path.display()),
+        )
+    })?;
+    file.write_all(b"mixed-port: 7890")
+}
+
+fn config_path_error(operation: &str, path: &Path, error: &io::Error) -> io::Error {
+    let rendered = error.to_string();
+    let mut description = rendered
+        .split(" (os error ")
+        .next()
+        .unwrap_or(&rendered)
+        .to_owned();
+    if cfg!(unix)
+        && let Some(initial) = description.get_mut(..1)
+    {
+        initial.make_ascii_lowercase();
+    }
+    io::Error::new(
+        error.kind(),
+        format!("{operation} {}: {description}", path.display()),
+    )
+}
+
+/// Emits the startup diagnostic for a config file or directory that could not be initialized.
+pub fn report_config_init_error(error: &io::Error) {
+    log_line(
+        "fatal",
+        &format!("Initial configuration directory error: {error}"),
+    );
 }
 
 struct Settings {
@@ -340,8 +411,9 @@ impl Settings {
     fn new(flags: Flags, read_stdin: impl FnOnce() -> io::Result<Vec<u8>>) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let home = configuration_home(&cwd, flags.value_os("d"));
-        let (source, initialize_file) = if !flags.value("config").is_empty() {
-            let bytes = decode_config_string(flags.value("config")).map_err(|offset| {
+        configure_age_secret_key(flags.value_os("age-secret-key"));
+        let (source, initialize_file) = if !flags.value_os("config").is_empty() {
+            let bytes = decode_config_string(flags.value_os("config")).map_err(|offset| {
                 log_line(
                     "fatal",
                     &format!(
@@ -373,13 +445,6 @@ impl Settings {
             }
             source => source,
         };
-        if !flags.value("age-secret-key").is_empty() {
-            let key = flags.value("age-secret-key");
-            if let Err(error) = age::verify_secret_keys(&[key]) {
-                eprintln!("Parse age-secret-key error: {error}");
-            }
-            age::set_global_secret_keys([key]);
-        }
         Ok(Self {
             flags,
             home,
@@ -388,12 +453,16 @@ impl Settings {
         })
     }
 
-    fn load(&self) -> Result<ValidatedConfig, String> {
+    fn initialize(&self) -> io::Result<()> {
         if self.initialize_file
             && let ConfigSource::File(path) = &self.source
         {
-            initialize_config_file(&self.home, path).map_err(|error| error.to_string())?;
+            initialize_config_file(&self.home, path)?;
         }
+        Ok(())
+    }
+
+    fn load(&self) -> Result<ValidatedConfig, String> {
         let bytes = self.source.read().map_err(|error| error.to_string())?;
         let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
         self.flags.overrides(&mut config.raw);
@@ -401,27 +470,92 @@ impl Settings {
     }
 }
 
-fn decode_config_string(value: &str) -> Result<Vec<u8>, usize> {
+/// Installs the global CLI age key, reporting invalid input before configuration loading.
+pub fn configure_age_secret_key(key: &OsStr) {
+    if key.is_empty() {
+        return;
+    }
+    let key = key.to_string_lossy();
+    let mut identities = key
+        .lines()
+        .enumerate()
+        .filter(|&(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .peekable();
+    let detail = if identities.peek().is_none() {
+        Some("no identities found".to_owned())
+    } else {
+        age::verify_secret_keys(&[&key]).err().map(|error| {
+            identities
+                .find(|&(_, line)| age::verify_secret_keys(&[line]).is_err())
+                .filter(|&(_, line)| {
+                    !line.starts_with("AGE-SECRET-KEY-1")
+                        && !line.starts_with("AGE-SECRET-KEY-PQ-1")
+                })
+                .map_or_else(
+                    || error.to_string(),
+                    |(index, line)| {
+                        let identity = mahoro_core::config::quote_diagnostic(line);
+                        format!(
+                            "error at line {}: unknown identity type: {identity}",
+                            index + 1
+                        )
+                    },
+                )
+        })
+    };
+    if let Some(detail) = detail {
+        log_line("error", &format!("Parse age-secret-key error: {detail}"));
+    }
+    age::set_global_secret_keys([key]);
+}
+
+/// Decodes the root configuration flag and reports the reference's byte offset on failure.
+pub fn decode_config_string(value: &OsStr) -> Result<Vec<u8>, usize> {
     let engine = GeneralPurpose::new(
         &alphabet::STANDARD,
         PAD.with_decode_allow_trailing_bits(true),
     );
-    let text = value.replace(['\r', '\n'], "");
-    engine.decode(&text).map_err(|error| {
-        let offset = match error {
-            DecodeError::InvalidByte(offset, _) | DecodeError::InvalidLastSymbol(offset, _) => {
-                offset
+    let input = value.as_encoded_bytes();
+    let mut text = std::borrow::Cow::Borrowed(input);
+    if input.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        text = std::borrow::Cow::Owned(
+            input
+                .iter()
+                .copied()
+                .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+                .collect(),
+        );
+    }
+    engine
+        .decode(text)
+        .map_err(|_| invalid_base64_offset(input))
+}
+
+fn invalid_base64_offset(input: &[u8]) -> usize {
+    let mut digits = 0;
+    let mut bytes = input
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, byte)| !matches!(byte, b'\r' | b'\n'));
+    while let Some((offset, byte)) = bytes.next() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => digits = (digits + 1) % 4,
+            b'=' if digits >= 2 => {
+                if digits == 2 {
+                    match bytes.next() {
+                        Some((_, b'=')) => {}
+                        Some((offset, _)) => return offset - 1,
+                        None => return input.len(),
+                    }
+                }
+                return bytes.next().map_or(input.len(), |(offset, _)| offset);
             }
-            DecodeError::InvalidLength(_) => text.len() / 4 * 4,
-            DecodeError::InvalidPadding => text.find('=').unwrap_or(text.len() / 4 * 4),
-        };
-        value
-            .bytes()
-            .enumerate()
-            .filter(|(_, byte)| !matches!(byte, b'\r' | b'\n'))
-            .nth(offset)
-            .map_or(value.len(), |(original, _)| original)
-    })
+            _ => return offset,
+        }
+    }
+    // A short final group counts backwards from the original input, including newlines.
+    input.len() - digits
 }
 
 /// Runs supported daemon invocations from the migration front door.
@@ -443,12 +577,18 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
     {
         return None;
     }
-    if !flags.value("config").is_empty() {
-        decode_config_string(flags.value("config")).ok()?;
+    if !flags.value_os("config").is_empty() {
+        if decode_config_string(flags.value_os("config")).is_err() {
+            return Some(run(args));
+        }
     } else if flags.value_os("f") == "-" && stdin.is_none() {
         return None;
     }
     let settings = Settings::new(flags, || Ok(stdin.unwrap_or_default().to_vec())).ok()?;
+    if let Err(error) = settings.initialize() {
+        report_config_init_error(&error);
+        return Some(ExitCode::FAILURE);
+    }
     let config = settings.load().ok()?;
     ensure_supported_inbounds(&config).ok()?;
     check_controller(&config.raw).ok()?;
