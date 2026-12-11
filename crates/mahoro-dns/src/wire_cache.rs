@@ -169,6 +169,15 @@ impl WireCache {
                 Some((answer, false)) => return Ok((answer, true)),
                 stale => stale.map(|(answer, _)| answer),
             };
+            // A dropped upstream task closes its channel without publishing a result.
+            // A later request must start a new one, even when refreshing a stale answer.
+            if state
+                .pending
+                .get(query)
+                .is_some_and(|pending| pending.has_changed().is_err())
+            {
+                state.pending.remove(query);
+            }
             let pending = state.pending.entry(query.clone()).or_insert_with(|| {
                 let (result, pending) = watch::channel(None);
                 let cache = self.clone();
@@ -211,5 +220,66 @@ impl WireCache {
                 state.entries.put(key, answer);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hickory_proto::rr::Name;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn clearing_the_cache_starts_a_new_generation_without_stranding_waiters() {
+        let cache = Arc::new(WireCache::new(2, CacheAlgorithm::Lru));
+        let key = Query::query(Name::from_ascii("shared.test.").unwrap(), RecordType::A);
+        let (started, wait_started) = oneshot::channel();
+        let (release, wait_release) = oneshot::channel();
+        let first = {
+            let cache = cache.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                cache
+                    .exchange(&key, || async move {
+                        started.send(()).unwrap();
+                        wait_release.await.unwrap();
+                        let mut answer = Message::query();
+                        answer.metadata.id = 1;
+                        Ok(answer)
+                    })
+                    .await
+                    .unwrap()
+                    .0
+                    .metadata
+                    .id
+            })
+        };
+        wait_started.await.unwrap();
+        cache.clear();
+        let mut answer = Message::query();
+        answer.metadata.id = 2;
+        let (answer, _) = cache.exchange(&key, || async { Ok(answer) }).await.unwrap();
+        assert_eq!(answer.metadata.id, 2);
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_producer_does_not_leave_a_closed_pending_entry() {
+        let cache = Arc::new(WireCache::new(2, CacheAlgorithm::Lru));
+        let key = Query::query(Name::from_ascii("failed.test.").unwrap(), RecordType::A);
+        assert!(
+            cache
+                .exchange(&key, || async { panic!("producer unwound") })
+                .await
+                .is_err()
+        );
+        assert!(
+            cache
+                .exchange(&key, || async { Ok(Message::query()) })
+                .await
+                .is_ok()
+        );
     }
 }

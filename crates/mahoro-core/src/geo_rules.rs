@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;
@@ -15,7 +15,8 @@ use mahoro_rules::rule::{Rule, RuleRef};
 use crate::config::RawConfig;
 use crate::dns_config::Geodata;
 
-type Matchers<T> = RwLock<HashMap<String, Arc<T>>>;
+type MatcherLoad<T> = Arc<OnceLock<Result<Arc<T>, String>>>;
+type Matchers<T> = RwLock<HashMap<String, MatcherLoad<T>>>;
 type Reader<T> = RwLock<Option<Arc<T>>>;
 
 pub(crate) struct GeoSiteRules {
@@ -305,22 +306,75 @@ fn get_matcher<T: ?Sized>(
     key: &str,
     load: impl FnOnce() -> Result<Box<T>, String>,
 ) -> Result<Arc<T>, String> {
-    if let Some(matcher) = matchers
+    let existing = matchers
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(key)
-    {
-        return Ok(matcher.clone());
+        .cloned();
+    let entry = existing.unwrap_or_else(|| {
+        matchers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
+    });
+    entry.get_or_init(|| load().map(Arc::from)).clone()
+}
+
+#[cfg(test)]
+mod matcher_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn matcher_loads_share_a_key_and_allow_other_keys_to_finish() {
+        let matchers = Matchers::<u8>::default();
+        let (started, starting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (other, receive) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let active = scope.spawn(|| {
+                get_matcher(&matchers, "first", move || {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(Box::new(1))
+                })
+            });
+            starting.recv().unwrap();
+            let follower =
+                scope.spawn(|| get_matcher(&matchers, "first", || panic!("duplicate load")));
+            scope.spawn(|| {
+                other
+                    .send(get_matcher(&matchers, "other", || Ok(Box::new(2))))
+                    .unwrap()
+            });
+            let separate = receive.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            assert_eq!(*separate.unwrap().unwrap(), 2);
+            assert!(Arc::ptr_eq(
+                &active.join().unwrap().unwrap(),
+                &follower.join().unwrap().unwrap()
+            ));
+        });
     }
-    let mut cache = matchers
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(matcher) = cache.get(key) {
-        return Ok(matcher.clone());
+
+    #[test]
+    fn matcher_errors_are_shared_until_the_database_is_invalidated() {
+        let matchers = Matchers::<u8>::default();
+        let bad = get_matcher(&matchers, "country", || Err("unavailable".to_owned()));
+        assert_eq!(bad.unwrap_err(), "unavailable");
+        assert_eq!(
+            get_matcher(&matchers, "country", || panic!("duplicate load")).unwrap_err(),
+            "unavailable"
+        );
+        matchers.write().unwrap().clear();
+        assert_eq!(
+            *get_matcher(&matchers, "country", || Ok(Box::new(7))).unwrap(),
+            7
+        );
     }
-    let matcher = Arc::from(load()?);
-    cache.insert(key.to_owned(), Arc::clone(&matcher));
-    Ok(matcher)
 }
 
 #[derive(Default)]
