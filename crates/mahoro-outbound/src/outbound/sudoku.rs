@@ -893,96 +893,6 @@ fn scoped_socket_address(host: &str, port: u16) -> Option<SocketAddr> {
     Some(SocketAddrV6::new(address, port, 0, scope).into())
 }
 
-#[cfg(test)]
-mod authority_tests {
-    use super::*;
-
-    #[test]
-    fn split_idna_lookup_and_wire_host_use_distinct_profiles() {
-        let physical = "127.0.0.2";
-        let raw = "Bücher.Fixture.test:80";
-        let split = HttpMaskTarget::new_split(physical, 18443, false, raw).unwrap();
-        assert_eq!(split.authority, "B%C3%BCcher.Fixture.test:80");
-        assert_eq!(split.uri_authority, "xn--bcher-kva.fixture.test:80");
-        assert_eq!(split.canonical_authority, "xn--bcher-kva.fixture.test:80");
-        assert_eq!(split.host_header, "xn--Bcher-kva.Fixture.test");
-        assert_eq!(split.logical_host, "xn--bcher-kva.fixture.test");
-        assert_eq!(split.split_dial_host, "xn--bcher-kva.fixture.test");
-        assert_eq!(split.port, 80);
-        assert_eq!(split.server_name, "Bücher.Fixture.test");
-
-        let ws = HttpMaskTarget::new(physical, 18443, false, raw).unwrap();
-        assert_eq!(ws.host_header, "Bücher.Fixture.test");
-        assert_eq!(ws.server_name, "Bücher.Fixture.test");
-
-        let ascii =
-            HttpMaskTarget::new_split(physical, 18443, true, "xn--bcher-kva.fixture.test:443")
-                .unwrap();
-        assert_eq!(ascii.split_dial_host, physical);
-        assert_eq!(ascii.server_name, "xn--bcher-kva.fixture.test");
-        assert_eq!(ascii.host_header, "xn--bcher-kva.fixture.test");
-    }
-
-    #[test]
-    fn scoped_ip_and_effective_port_match_the_pinned_wire() {
-        let physical = "127.0.0.2";
-        let scoped = "[fe80::1%fixture]:0443";
-        let split = HttpMaskTarget::new_split(physical, 18443, true, scoped).unwrap();
-        assert_eq!(split.port, 443);
-        assert_eq!(split.port_text(), Some("0443"));
-        assert_eq!(split.uri_authority, "[fe80::1%25fixture]:0443");
-        assert_eq!(split.canonical_authority, "[fe80::1%fixture]:0443");
-        assert_eq!(split.host_header, scoped);
-        assert_eq!(split.split_dial_host, physical);
-        assert_eq!(split.server_name, "fe80::1%fixture");
-
-        let ws = HttpMaskTarget::new(physical, 18443, true, scoped).unwrap();
-        assert_eq!(ws.host_header, scoped);
-        let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "2001:db8::5").unwrap();
-        assert_eq!(ipv6.host_header, "[2001:db8::5]:18443");
-        let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "[2001:db8::5]:80").unwrap();
-        assert_eq!(ipv6.host_header, "[2001:db8::5]");
-    }
-
-    #[test]
-    fn malformed_logical_authorities_fail_before_dial_in_both_modes() {
-        for host in [
-            "[2001:db8::5]",
-            "cover.fixture.test:+80",
-            ":80",
-            "foo bar:80",
-            "foo\nbar:80",
-        ] {
-            assert!(
-                HttpMaskTarget::new("127.0.0.2", 18443, false, host).is_err(),
-                "{host:?}"
-            );
-            assert!(
-                HttpMaskTarget::new_split("127.0.0.2", 18443, false, host).is_err(),
-                "{host:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn tcp_resolves_scoped_literals_without_dns() {
-        let address = scoped_socket_address("fe80::1%42", 7440).unwrap();
-        let SocketAddr::V6(address) = address else {
-            panic!("expected IPv6 scope")
-        };
-        assert_eq!(address.ip().to_string(), "fe80::1");
-        assert_eq!(address.port(), 7440);
-        assert_eq!(address.scope_id(), 42);
-        assert_eq!(
-            scoped_socket_address("::ffff:127.0.0.1%42", 7440)
-                .unwrap()
-                .to_string(),
-            "127.0.0.1:7440"
-        );
-        assert!(scoped_socket_address("example.com%42", 7440).is_none());
-    }
-}
-
 struct CachedRoute {
     route: Arc<MuxRoute>,
     maintain: Option<JoinHandle<()>>,
@@ -1141,5 +1051,95 @@ impl DatagramSocket for uot::Client<ClientStream<BoxedStream>> {
         buffer: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(uot::Client::recv_from(self, buffer))
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[test]
+    fn split_idna_lookup_and_wire_host_use_distinct_profiles() {
+        let physical = "127.0.0.2";
+        let raw = "Bücher.Fixture.test:80";
+        let split = HttpMaskTarget::new_split(physical, 18443, false, raw).unwrap();
+        assert_eq!(split.authority, "B%C3%BCcher.Fixture.test:80");
+        assert_eq!(split.uri_authority, "xn--bcher-kva.fixture.test:80");
+        assert_eq!(split.canonical_authority, "xn--bcher-kva.fixture.test:80");
+        assert_eq!(split.host_header, "xn--Bcher-kva.Fixture.test");
+        assert_eq!(split.logical_host, "xn--bcher-kva.fixture.test");
+        assert_eq!(split.split_dial_host, "xn--bcher-kva.fixture.test");
+        assert_eq!(split.port, 80);
+        assert_eq!(split.server_name, "Bücher.Fixture.test");
+
+        let ws = HttpMaskTarget::new(physical, 18443, false, raw).unwrap();
+        assert_eq!(ws.host_header, "Bücher.Fixture.test");
+        assert_eq!(ws.server_name, "Bücher.Fixture.test");
+
+        let ascii =
+            HttpMaskTarget::new_split(physical, 18443, true, "xn--bcher-kva.fixture.test:443")
+                .unwrap();
+        assert_eq!(ascii.split_dial_host, physical);
+        assert_eq!(ascii.server_name, "xn--bcher-kva.fixture.test");
+        assert_eq!(ascii.host_header, "xn--bcher-kva.fixture.test");
+    }
+
+    #[test]
+    fn scoped_ip_and_effective_port_match_the_pinned_wire() {
+        let physical = "127.0.0.2";
+        let scoped = "[fe80::1%fixture]:0443";
+        let split = HttpMaskTarget::new_split(physical, 18443, true, scoped).unwrap();
+        assert_eq!(split.port, 443);
+        assert_eq!(split.port_text(), Some("0443"));
+        assert_eq!(split.uri_authority, "[fe80::1%25fixture]:0443");
+        assert_eq!(split.canonical_authority, "[fe80::1%fixture]:0443");
+        assert_eq!(split.host_header, scoped);
+        assert_eq!(split.split_dial_host, physical);
+        assert_eq!(split.server_name, "fe80::1%fixture");
+
+        let ws = HttpMaskTarget::new(physical, 18443, true, scoped).unwrap();
+        assert_eq!(ws.host_header, scoped);
+        let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "2001:db8::5").unwrap();
+        assert_eq!(ipv6.host_header, "[2001:db8::5]:18443");
+        let ipv6 = HttpMaskTarget::new_split(physical, 18443, false, "[2001:db8::5]:80").unwrap();
+        assert_eq!(ipv6.host_header, "[2001:db8::5]");
+    }
+
+    #[test]
+    fn malformed_logical_authorities_fail_before_dial_in_both_modes() {
+        for host in [
+            "[2001:db8::5]",
+            "cover.fixture.test:+80",
+            ":80",
+            "foo bar:80",
+            "foo\nbar:80",
+        ] {
+            assert!(
+                HttpMaskTarget::new("127.0.0.2", 18443, false, host).is_err(),
+                "{host:?}"
+            );
+            assert!(
+                HttpMaskTarget::new_split("127.0.0.2", 18443, false, host).is_err(),
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_resolves_scoped_literals_without_dns() {
+        let address = scoped_socket_address("fe80::1%42", 7440).unwrap();
+        let SocketAddr::V6(address) = address else {
+            panic!("expected IPv6 scope")
+        };
+        assert_eq!(address.ip().to_string(), "fe80::1");
+        assert_eq!(address.port(), 7440);
+        assert_eq!(address.scope_id(), 42);
+        assert_eq!(
+            scoped_socket_address("::ffff:127.0.0.1%42", 7440)
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:7440"
+        );
+        assert!(scoped_socket_address("example.com%42", 7440).is_none());
     }
 }
