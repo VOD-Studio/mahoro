@@ -23,7 +23,7 @@ ARCH = {
     "i386": "386", "i686": "386", "x86": "386", "powerpc64": "ppc64",
     "powerpc64le": "ppc64le", "loongarch64": "loong64",
 }.get(MACHINE, MACHINE)
-TAGS = ["with_gvisor", "no_easytier", "no_tailscale", "no_zerotier"]
+TAGS = ["with_gvisor", "no_tailscale", "no_zerotier"]
 
 
 def invoke(binary, args):
