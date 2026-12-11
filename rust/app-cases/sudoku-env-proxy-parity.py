@@ -78,7 +78,7 @@ class Relay(socketserver.ThreadingTCPServer):
 
     def __init__(self, backend, role, context=None, authority=None):
         self.backend = backend
-        self.authority = authority if authority is not None else f"{HOST}:{backend[1]}"
+        self.authority = authority
         self.role = role
         self.context = context
         self.events = []
@@ -89,7 +89,8 @@ class Relay(socketserver.ThreadingTCPServer):
 
     @property
     def destination(self):
-        return self.authority.encode()
+        authority = self.authority if self.authority is not None else f"{HOST}:{self.backend[1]}"
+        return authority.encode()
 
     def get_request(self):
         connection = super().get_request()
