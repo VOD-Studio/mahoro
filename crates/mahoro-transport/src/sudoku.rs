@@ -13,6 +13,7 @@ use mahoro_common::buffer_pool::PooledBuffer;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+pub mod kip;
 pub mod session_keys;
 
 const HEADER_LEN: usize = 12;
@@ -296,6 +297,14 @@ pub struct RecordStream<IO> {
 }
 
 impl<IO> RecordStream<IO> {
+    pub fn get_mut(&mut self) -> &mut IO {
+        &mut self.inner
+    }
+
+    pub fn into_inner(self) -> IO {
+        self.inner
+    }
+
     pub fn new(inner: IO, method: &str, send_key: &[u8], recv_key: &[u8]) -> io::Result<Self> {
         let method = match method {
             "none" => {
