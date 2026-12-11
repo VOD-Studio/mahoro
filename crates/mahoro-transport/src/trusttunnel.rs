@@ -48,7 +48,8 @@ impl Client {
         };
         Self {
             authorization,
-            pool: H2Pool::new(limits, Duration::ZERO, h2::client::Builder::new(), false),
+            pool: H2Pool::new(limits, Duration::ZERO, h2::client::Builder::new(), false)
+                .with_idle_timeout(Duration::from_secs(30)),
         }
     }
 

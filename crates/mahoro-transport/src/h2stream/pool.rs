@@ -1,11 +1,11 @@
 //! Pool for HTTP/2 transports that open one request per proxied stream.
 
-use std::future::{Future, ready as complete};
+use std::future::{Future, pending, ready as complete};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use h2::client::{ResponseFuture, SendRequest};
 use h2::{Ping, PingPong, SendStream};
 use http::Request;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -24,6 +24,7 @@ use crate::stream_limits::StreamLimits;
 pub(crate) struct H2Pool {
     limits: StreamLimits,
     ping_interval: Duration,
+    idle_timeout: Option<Duration>,
     builder: h2::client::Builder,
     respect_peer_capacity: bool,
     connections: Mutex<Vec<Arc<Connection>>>,
@@ -36,6 +37,14 @@ struct Connection {
     closed: Arc<AtomicBool>,
     peer: Option<IpAddr>,
     driver: AbortHandle,
+    idle: Option<Arc<IdleConnection>>,
+}
+
+#[derive(Debug)]
+struct IdleConnection {
+    timeout: Duration,
+    deadline: StdMutex<Option<Instant>>,
+    changed: Notify,
 }
 
 pub(crate) struct Lease(Arc<Connection>);
@@ -48,7 +57,14 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Relaxed);
+        let idle = self.0.idle.as_ref();
+        let mut deadline = idle.map(|state| state.deadline.lock().unwrap());
+        if self.0.active.fetch_sub(1, Relaxed) == 1
+            && let (Some(idle), Some(deadline)) = (idle, deadline.as_mut())
+        {
+            **deadline = Some(Instant::now() + idle.timeout);
+            idle.changed.notify_one();
+        }
     }
 }
 
@@ -68,10 +84,16 @@ impl H2Pool {
         Self {
             limits,
             ping_interval,
+            idle_timeout: None,
             builder,
             respect_peer_capacity,
             connections: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
+        self
     }
 
     /// Retires the HTTP/2 carriers, even when active requests still hold leases.
@@ -152,19 +174,28 @@ impl H2Pool {
             available.min_by_key(|(active, _)| *active)
         };
         let reuse = existing.filter(|&(active, _)| self.limits.reuse(active, connections.len()));
-        let connection = if let Some((_, connection)) = reuse {
-            Arc::clone(connection)
-        } else {
-            let (io, peer, state) = dial().await?;
-            let connection =
-                Arc::new(Connection::new(io, peer, self.ping_interval, &self.builder).await?);
-            if let Some(state) = state {
-                setup(connection.reserve(), state).await?;
-            }
-            connections.push(Arc::clone(&connection));
-            connection
-        };
-        Ok(connection.reserve())
+        if let Some(lease) = reuse.and_then(|(_, connection)| connection.reserve()) {
+            return Ok(lease);
+        }
+
+        let (io, peer, state) = dial().await?;
+        let connection = Arc::new(
+            Connection::new(
+                io,
+                peer,
+                self.ping_interval,
+                self.idle_timeout,
+                &self.builder,
+            )
+            .await?,
+        );
+        let lease = connection.reserve().ok_or(io::ErrorKind::BrokenPipe)?;
+        if let Some(state) = state {
+            let setup_lease = connection.reserve().ok_or(io::ErrorKind::BrokenPipe)?;
+            setup(setup_lease, state).await?;
+        }
+        connections.push(connection);
+        Ok(lease)
     }
 }
 
@@ -186,15 +217,26 @@ impl Lease {
 }
 
 impl Connection {
-    fn reserve(self: &Arc<Self>) -> Lease {
+    fn reserve(self: &Arc<Self>) -> Option<Lease> {
+        let idle = self.idle.as_ref();
+        let mut deadline = idle.map(|state| state.deadline.lock().unwrap());
+        if self.closed.load(Relaxed) {
+            return None;
+        }
         self.active.fetch_add(1, Relaxed);
-        Lease(self.clone())
+        if let (Some(idle), Some(deadline)) = (idle, deadline.as_mut())
+            && deadline.take().is_some()
+        {
+            idle.changed.notify_one();
+        }
+        Some(Lease(self.clone()))
     }
 
     async fn new(
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         peer: Option<IpAddr>,
         ping_interval: Duration,
+        idle_timeout: Option<Duration>,
         builder: &h2::client::Builder,
     ) -> io::Result<Self> {
         let activity =
@@ -208,14 +250,35 @@ impl Connection {
             .map_err(io::Error::other)?;
         let closed = Arc::new(AtomicBool::new(false));
         let is_closed = Arc::clone(&closed);
+        let idle = idle_timeout.map(|timeout| {
+            Arc::new(IdleConnection {
+                timeout,
+                deadline: StdMutex::new(None),
+                changed: Notify::new(),
+            })
+        });
+        let driver_idle = idle.clone();
         let driver = tokio::spawn(async move {
-            if let Some((ping, activity)) = connection.ping_pong().zip(activity) {
-                tokio::select! {
-                    _ = connection => {}
-                    () = keepalive(ping, &activity, ping_interval) => {}
+            let wire = async move {
+                if let Some((ping, activity)) = connection.ping_pong().zip(activity) {
+                    tokio::select! {
+                        _ = connection => {}
+                        () = keepalive(ping, &activity, ping_interval) => {}
+                    }
+                } else {
+                    let _ = connection.await;
                 }
-            } else {
-                let _ = connection.await;
+            };
+            let expiry = async {
+                if let Some(idle) = driver_idle {
+                    idle.wait_until_expired(&is_closed).await;
+                } else {
+                    pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = wire => {}
+                () = expiry => {}
             }
             is_closed.store(true, Relaxed);
         });
@@ -225,7 +288,31 @@ impl Connection {
             closed,
             peer,
             driver: driver.abort_handle(),
+            idle,
         })
+    }
+}
+
+impl IdleConnection {
+    async fn wait_until_expired(&self, closed: &AtomicBool) {
+        loop {
+            let deadline = *self.deadline.lock().unwrap();
+            let Some(deadline) = deadline else {
+                self.changed.notified().await;
+                continue;
+            };
+            tokio::select! {
+                () = self.changed.notified() => {}
+                () = sleep_until(deadline) => {
+                    let deadline = self.deadline.lock().unwrap();
+                    if deadline.is_some_and(|value| value <= Instant::now()) {
+                        // Serialize retirement with leasing this carrier.
+                        closed.store(true, Relaxed);
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
