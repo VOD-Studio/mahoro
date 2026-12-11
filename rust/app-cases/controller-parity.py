@@ -453,7 +453,8 @@ rules:
                         assert active and len(active) == 1, snapshot
                         tracked = active[0]
                         assert tracked["upload"] >= 2 and tracked["download"] >= 4, tracked
-                        tracked["id"] = str(uuid.UUID(tracked["id"]))
+                        identity = uuid.UUID(tracked["id"])
+                        assert identity.version == 4 and str(identity) == tracked["id"], tracked
                         alternate_id = tracked["id"].replace("-", "")
                         ignored = request(port, "DELETE", f"/connections/{alternate_id}")
                         assert ignored[0] == 204, ignored
@@ -487,6 +488,15 @@ rules:
                     assert upstream.recv(4, socket.MSG_WAITALL) == b"both"
                 active = request(port, "GET", "/connections")[2]["connections"]
                 assert len(active) == 2, active
+                by_source = {item["metadata"]["sourcePort"]: item["id"] for item in active}
+                first, second = (by_source[str(client.getsockname()[1])] for client in clients)
+                assert first != second
+                assert request(port, "DELETE", f"/connections/{first}")[0] == 204
+                assert clients[0].recv(1) == b""
+                remaining = request(port, "GET", "/connections")[2]["connections"]
+                assert len(remaining) == 1 and remaining[0]["id"] == second, remaining
+                clients[1].sendall(b"survives")
+                assert upstream.recv(8, socket.MSG_WAITALL) == b"survives"
                 result = request(port, "DELETE", "/connections")
                 assert result[0] == 204, result
                 assert all(client.recv(1) == b"" for client in clients)

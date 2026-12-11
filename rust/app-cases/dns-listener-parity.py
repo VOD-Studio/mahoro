@@ -179,12 +179,27 @@ dns:
             assert flags == 0x8580 and len(answers) == 1 and answers[0][:3] == (1, 1, 47)
             fake_ip = ipaddress.IPv4Address(answers[0][-1])
             assert fake_ip in ipaddress.ip_network("198.18.0.0/16"), fake_ip
+            fake_v4 = answers
             assert decode(udp_query(listen, a), a)[1] == answers
             flags, answers, _ = decode(udp_query(listen, aaaa), aaaa)
             assert flags == 0x8580 and len(answers) == 1 and answers[0][:3] == (28, 1, 47)
             assert ipaddress.IPv6Address(answers[0][-1]) in ipaddress.ip_network("fd00:198:18::/96")
             https = question("upstream.test", 65)
             assert decode(udp_query(listen, https), https)[:2] == (0x8580, [])
+
+            requests = [
+                (question("local.test", identifier=41), [(1, 1, 10, socket.inet_aton("192.0.2.14"))]),
+                (question("upstream.test", identifier=42), fake_v4),
+                (question("upstream.test", 16, identifier=43), None),
+            ]
+            client.sendall(b"".join(len(wire).to_bytes(2, "big") + wire for wire, _ in requests))
+            for wire, expected in requests:
+                size = int.from_bytes(read(client, 2), "big")
+                _, answers, _ = decode(read(client, size), wire)
+                if expected is None:
+                    assert len(answers) == 6 and all(row[0] == 16 for row in answers), answers
+                else:
+                    assert answers == expected, answers
 
         moved = config.replace(f"listen: {LOOPBACK}:{listen}", f"listen: :{replacement}")
         assert request(ctl, "PUT", "/configs", {"payload": moved})[0] == 204
