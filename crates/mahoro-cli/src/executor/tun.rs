@@ -485,19 +485,10 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
     if let Some((key, _)) = unsupported.iter().find(|(_, set)| *set) {
         return Err(format!("TUN {key} is unavailable"));
     }
+    // Provider address sets are consumed by auto-redirect, which was checked above.
     #[cfg(target_os = "linux")]
-    if tun.auto_route {
-        let custom_routes = [
-            ("route-address-set", !tun.route_address_set.is_empty()),
-            (
-                "route-exclude-address-set",
-                !tun.route_exclude_address_set.is_empty(),
-            ),
-            ("loopback-address", !tun.loopback_address.is_empty()),
-        ];
-        if let Some((key, _)) = custom_routes.iter().find(|(_, set)| *set) {
-            return Err(format!("TUN {key} is unavailable"));
-        }
+    if tun.auto_route && !tun.loopback_address.is_empty() {
+        return Err("TUN loopback-address is unavailable".to_owned());
     }
     Ok(())
 }

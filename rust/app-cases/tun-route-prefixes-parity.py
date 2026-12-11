@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import runpy
 import socket
@@ -34,9 +33,15 @@ SCENARIOS = (
         "inet4-route-exclude-address": ["2001:db8:99::c/126"],
         "inet6-route-exclude-address": ["203.0.113.128/25"],
     }, 204, True),
+    ("provider-sets-without-auto-redirect", True, {
+        "auto-redirect": False,
+        "route-address": ["203.0.113.0/24", "2001:db8:99::/48"],
+        "route-address-set": ["not-defined", "other-addresses"],
+        "route-exclude-address-set": ["target-addresses", "not-defined-either"],
+    }, 204, True),
     ("bypass-both", True, {
         "route-address": ["203.0.113.0/24", "2001:db8:99::/48"],
-        "route-exclude-address": ["203.0.113.10/32", "2001:db8:99::10/128"],
+        "route-exclude-address": ["203.0.113.0/24", "2001:db8:99::/48"],
     }, 204, True),
     ("erase-family", True, {"route-exclude-address": ["0.0.0.0/0"]}, 204, True),
     ("erase-all", True, {"route-exclude-address": ["0.0.0.0/0", "::/0"]}, 204, True),
@@ -85,6 +90,13 @@ def config(mixed, *, enabled=True, ipv6=True, reject=False, options=None):
     return {
         "mode": "rule", "mixed-port": mixed, "log-level": "info", "ipv6": ipv6,
         "rules": ["MATCH,REJECT" if reject else "MATCH,DIRECT"],
+        "rule-providers": {
+            name: {"type": "inline", "behavior": "ipcidr", "payload": payload}
+            for name, payload in {
+                "other-addresses": ["192.0.2.0/24"],
+                "target-addresses": ["203.0.113.0/24", "2001:db8:99::/48"],
+            }.items()
+        },
         "tun": {"device": TUN, "dns-mode": "disabled", "iproute2-table-index": int(TABLE),
                 "enable": enabled, **(options or {})},
     }
@@ -119,38 +131,7 @@ def bypass_traffic():
             assert udp.recvfrom(64)[0] == b"excluded UDP"
 
 
-def check_provider_selector(binary, kind, temp, env, fallback):
-    path = temp / "unsupported.json"
-    value = config(0, options={"route-address": ["203.0.113.0/24"], "route-address-set": ["provider"]})
-    path.write_text(json.dumps(value))
-    port, = controller["free_ports"](1)
-    command = [binary, "-d", str(temp), "-f", str(path), "-ext-ctl",
-               f"127.0.0.1:{port}", "-secret", controller["SECRET"]]
-    process = subprocess.Popen(command, env=os.environ | env, start_new_session=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    try:
-        if kind == "native":
-            log, _ = process.communicate(timeout=5)
-            assert process.returncode == 1 and "TUN route-address-set is unavailable" in log, log
-        else:
-            def controller_ready():
-                try:
-                    status, _, current = controller["request"](port, "GET", "/configs")
-                    return status == 200 and current["tun"]["enable"] and device() is not None
-                except OSError:
-                    return False
-
-            tun["wait_for"](controller_ready, "route address set fallback controller")
-            assert fallback.read_bytes(), fallback
-            assert controller["request"](port, "PATCH", "/configs", {"tun": {"enable": False}})[0] == 204
-            tun["wait_for"](lambda: device() is None, "route address set fallback PATCH cleanup")
-    finally:
-        if process.poll() is None:
-            tun["stop"](process)
-    tun["wait_for"](lambda: device() is None, "route address set fallback cleanup")
-
-
-def exercise(binary, kind):
+def exercise(binary):
     snapshots = []
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-route-prefixes-") as temp:
         temp = Path(temp)
@@ -187,7 +168,7 @@ def exercise(binary, kind):
                 snapshots.append({
                     "case": label, "response": response, "routes": routes(), "errors": messages,
                     "configured": {key: val for key, val in actual.items()
-                                   if key.endswith(("route-address", "route-exclude-address"))},
+                                   if key.endswith(("route-address", "route-exclude-address", "address-set"))},
                 })
                 if label == "wrong-family-aliases":
                     base["traffic"](ctl)
@@ -196,6 +177,11 @@ def exercise(binary, kind):
                     reordered["route-address"] = ["2001:DB8:99::/126", "203.0.113.0/25"]
                     update(ctl, config(mixed, options=reordered))
                     assert device()["ifindex"] == new["ifindex"] and routes() == snapshots[-1]["routes"]
+                if label == "provider-sets-without-auto-redirect":
+                    assert actual["route-address-set"] == ["not-defined", "other-addresses"]
+                    assert actual["route-exclude-address-set"] == ["not-defined-either", "target-addresses"]
+                    base["traffic"](ctl)
+                    base["traffic"](ctl, socket.AF_INET6)
                 if label == "bypass-both":
                     bypass_traffic()
 
@@ -214,8 +200,6 @@ def exercise(binary, kind):
 
         assert device() is None and not any(routes().values()) and rules() == baseline
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-        if kind != "reference":
-            check_provider_selector(binary, kind, temp, env, fallback)
     print(json.dumps(snapshots), flush=True)
 
 
@@ -226,13 +210,12 @@ def main():
     parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for binary in (args.original, args.build, args.front_door):
         if not binary:
             continue
         binary = str(Path(binary).resolve())
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,
-                                 __file__, "--isolated", kind, binary],
+                                 __file__, "--isolated", binary],
                                 capture_output=True, text=True)
         if result.returncode:
             print(result.stdout)
@@ -250,7 +233,7 @@ def main():
 
 if __name__ == "__main__":
     match sys.argv[1:]:
-        case ["--isolated", kind, binary]:
-            exercise(binary, kind)
+        case ["--isolated", binary]:
+            exercise(binary)
         case _:
             main()
