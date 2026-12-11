@@ -380,6 +380,10 @@
 - 旧版 `wt` 模板的重传等待从握手发出后计算。将第一次握手延迟 6.6 秒并在回环中丢弃后，三端在 `persistent-keepalive: 60` 下均于发出约 5 秒后重传，在 `persistent-keepalive: 1` 下均于发出约 1 秒后再次握手。两组均恢复了 TCP 和 UDP 转发。Rust 按 100 毫秒轮询对端定时器。[定时实机对照](app-cases/wireguard-parity.py)
 - 关闭保活并在 `wt` 等待期间发出第二个 UDP 包时，固定版 Mihomo 在第一次握手发出后立即再次握手，独立 Mahoro 和 Front Door 分别在 51 毫秒和 47 毫秒后再次握手。抓包确认了 I/J 模板次序，三端均恢复 TCP 和 UDP。数据触发后重置连续重试预算、以及等待跨越旧会话密钥过期的时序仍需对照。[定时实机对照](app-cases/wireguard-parity.py)
 
+## EasyTier 出站
+
+- `type: easytier` 复用上游原生 Rust `easytier-core`（与固定版 Mihomo 内嵌的提交一致），由 Mahoro 拨号器实现 TCP/UDP 套接字、监听、DNS 和 STUN 解析接口，首次拨号时启动实例，失败后按 1–30 秒退避重启。`instance_id` 保存在 `state-dir` 中，权限 `0600`。配置校验文案与参考实现一致，含 `proxy N: ` 前缀。固定版 Mihomo、独立 Mahoro 和 Front Door 在 user/net 命名空间中两两互为服务端和客户端，经子网代理核对 TCP、UDP、控制面列表与 `instance_id` 持久化，另验证经 SOCKS5 `dialer-proxy` 承载的对端会话。Front Door 回退日志为空。构建需要 `protoc`，工作区 `rust-version` 随之升至 1.95。Mahoro 尚无出站运行日志通道，EasyTier 的启动、重启和对端事件日志暂不输出。[EasyTier 实机对照](app-cases/easytier-parity.py)
+
 ## AnyTLS
 
 - Rust 已实现 AnyTLS 认证首包、填充方案与 MD5 摘要、会话记录分包及 `cmdWaste`。固定版 Mihomo 两次录制与 Rust **26/26** 逐字节匹配，覆盖缺省方案、重复键、无效条目、结束计数、分包边界、纯填充及 `c` 检查标记。另验证了随机区间上界、分片读取和长度字段边界。[对照脚本](app-cases/anytls-padding-parity.py) · [Go 录制](app-cases/fixtures/anytls-padding-vectors.txt)
@@ -821,7 +825,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - DNS 仍需接入 Tailscale 和 EasyTier 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 Mieru。VLESS XHTTP 还缺 JLS/ShadowTLS/Restls 承载，以及与 WebSocket、gRPC 同端口共存。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误，以及存储错误。
-- 尚未迁移的出站类型 `dns`、`easytier`、`gost-relay`、`masque`、`mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
+- 尚未迁移的出站类型 `dns`、`gost-relay`、`masque`、`mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

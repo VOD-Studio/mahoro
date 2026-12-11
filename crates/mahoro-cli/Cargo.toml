@@ -16,7 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["tun-userspace", "proto-faketcp", "proto-wireguard"]
+default = ["tun-userspace", "proto-faketcp", "proto-wireguard", "proto-easytier"]
 tun-userspace = ["mahoro-core/tun-userspace"]
 low-memory = ["mahoro-core/low-memory"]
 android-cmfa = ["mahoro-api/android-cmfa", "mahoro-core/android-cmfa"]

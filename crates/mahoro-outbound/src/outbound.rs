@@ -79,6 +79,8 @@ use crate::adapter::{
 };
 
 mod anytls;
+#[cfg(feature = "proto-easytier")]
+mod easytier;
 mod ech;
 mod hysteria;
 mod hysteria2;
@@ -3723,7 +3725,6 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
 const UNPORTED_PROXY_TYPES: &[&str] = &[
     "dns",
-    "easytier",
     "gost-relay",
     "masque",
     "mieru",
@@ -3734,6 +3735,18 @@ const UNPORTED_PROXY_TYPES: &[&str] = &[
     "trusttunnel",
     "zerotier",
 ];
+
+/// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
+/// later, when the configuration home is known.
+pub fn validate_easytier(name: &str, decoder: &StructureDecoder<'_>) -> Result<(), String> {
+    #[cfg(feature = "proto-easytier")]
+    return easytier::EasyTier::validate(name, decoder);
+    #[cfg(not(feature = "proto-easytier"))]
+    {
+        let _ = (name, decoder);
+        Ok(())
+    }
+}
 
 pub fn parse_proxy_at(
     map: &IndexMap<String, DynValue>,
@@ -3793,8 +3806,20 @@ fn parse_base_proxy(
             fast_open,
         ));
     }
+    #[cfg(feature = "proto-easytier")]
+    if proxy_type == "easytier" {
+        let adapter = easytier::EasyTier::from_config(name, &decoder, home)?;
+        let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
+    }
     if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
         || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
+        || (!cfg!(feature = "proto-easytier") && proxy_type == "easytier")
     {
         return Err(format!("{proxy_type} outbound is unavailable"));
     }

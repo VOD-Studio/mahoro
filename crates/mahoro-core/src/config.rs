@@ -15,7 +15,7 @@ use mahoro_crypto::age;
 use mahoro_net::interfaces::has_global_ipv6_address;
 use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
-use mahoro_outbound::outbound::parse_proxy_at;
+use mahoro_outbound::outbound::{parse_proxy_at, validate_easytier};
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{RuleError, RuleRef};
@@ -948,6 +948,8 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                 let decoder = StructureDecoder::new_proxy_or_inbound(proxy);
                 if kind.eq_ignore_ascii_case("rematch") {
                     RematchTarget::from_config(name, &decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("easytier") {
+                    validate_easytier(name, &decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("hysteria2")
                     && matches!(proxy.get("realm-opts"), Some(DynValue::Map(_)))
                 {

@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
-proto-easytier = []
+proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:hickory-proto", "dep:socket2", "dep:tracing", "dep:url"]
 proto-openvpn = []
 proto-tailscale = []
 proto-zerotier = []
@@ -22,16 +22,22 @@ proto-mieru = []
 proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
+anyhow = { version = "1", optional = true }
+async-trait = { version = "0.1", optional = true }
 base64 = "0.22"
 blake2 = { version = "0.10", optional = true }
 boringtun-awg = { package = "boringtun", git = "https://github.com/Wiresock-Foundation/wiresock-boringtun", rev = "93ee37da7f4a25a6813aace9d46c287b77cfce43", default-features = false, optional = true }
 bytes = "1"
 chacha20 = { version = "0.9", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
+# EasyTier is not published on crates.io; this is the commit the pinned Mihomo embeds.
+easytier-core = { git = "https://github.com/easytier/easytier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["aes-gcm", "extended-services", "proxy-smoltcp-stack", "tcp-hole-punch"], optional = true }
+easytier-proto = { git = "https://github.com/easytier/easytier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, optional = true }
 fancy-regex = "0.21"
 futures-util = "0.3"
 gotatun = { version = "=0.7.0", default-features = false, features = ["device", "ring"], optional = true }
 hex = { version = "0.4", optional = true }
+hickory-proto = { workspace = true, optional = true }
 http = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
@@ -48,8 +54,10 @@ publicsuffix = { version = "2.3.0", default-features = false, features = ["std"]
 quinn-jls.workspace = true
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = "0.7"
 tower-service = "0.3"
 tracing = { version = "0.1", optional = true }
+url = { version = "2", optional = true }
 uuid = { version = "1.29", features = ["v4"] }
