@@ -3,11 +3,18 @@
 #[cfg(target_os = "linux")]
 mod resolved_dns;
 
+#[cfg(target_os = "linux")]
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
+use mahoro_api::RunningTunConfig;
 use mahoro_common::constant::LogLevel;
+#[cfg(target_os = "linux")]
+use mahoro_common::structure::parse_go_uint32;
+#[cfg(target_os = "linux")]
+use mahoro_core::config::quote_diagnostic;
 use mahoro_core::config::{
     DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, RawConfig, RawTun, check_dns_mode, parse_dns_hijack,
     tun_inet4_address,
@@ -16,7 +23,9 @@ use mahoro_inbound::tun::{TunListener, TunOptions};
 #[cfg(target_os = "linux")]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
-    auto_route::{TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes},
+    auto_route::{
+        TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes, TunRuleSelectors,
+    },
 };
 #[cfg(target_os = "linux")]
 use resolved_dns::ResolvedDns;
@@ -48,7 +57,7 @@ impl TunSlot {
         if self
             .last
             .as_ref()
-            .is_some_and(|(last, address)| *last == tun && *address == inet4)
+            .is_some_and(|(last, address)| *address == inet4 && same_listener(last, &tun))
         {
             return;
         }
@@ -83,6 +92,8 @@ impl TunSlot {
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<(TunListener, String), String> {
         let options = listener_options(tun, inet4)?;
+        #[cfg(target_os = "linux")]
+        let excluded_ports = PortExclusions::parse(tun)?;
         let active = live.clone();
         let listener = TunListener::start(
             &options,
@@ -125,7 +136,7 @@ impl TunSlot {
             } else {
                 None
             };
-            match TunRouting::start(&listener, &options, tun) {
+            match TunRouting::start(&listener, &options, tun, &excluded_ports) {
                 Ok(routing) => self.routing = Some(routing),
                 Err(error) => {
                     if let Some(monitor) = monitor {
@@ -161,6 +172,15 @@ impl TunSlot {
             .map(|listener| listener.name().to_owned())
     }
 
+    pub(super) fn controller_config(&self) -> Option<RunningTunConfig> {
+        let (config, inet4) = self.last.as_ref()?;
+        Some(RunningTunConfig {
+            device: self.device()?,
+            raw: config.clone(),
+            inet4_address: inet4.clone(),
+        })
+    }
+
     /// Stops the listener and removes its interface.
     pub(super) async fn close(&mut self) {
         #[cfg(target_os = "linux")]
@@ -185,9 +205,14 @@ struct TunRouting {
 
 #[cfg(target_os = "linux")]
 impl TunRouting {
-    fn start(listener: &TunListener, options: &TunOptions, tun: &RawTun) -> std::io::Result<Self> {
+    fn start(
+        listener: &TunListener,
+        options: &TunOptions,
+        tun: &RawTun,
+        ports: &PortExclusions,
+    ) -> std::io::Result<Self> {
         let routes = if tun.auto_route || !options.inet6_address.is_empty() {
-            Some(Self::install_routes(listener, options, tun)?)
+            Some(Self::install_routes(listener, options, tun, ports)?)
         } else {
             None
         };
@@ -206,6 +231,7 @@ impl TunRouting {
         listener: &TunListener,
         options: &TunOptions,
         tun: &RawTun,
+        ports: &PortExclusions,
     ) -> std::io::Result<TunRoutes> {
         let mode = if tun.auto_route {
             TunRouteMode::Automatic {
@@ -236,8 +262,12 @@ impl TunRouting {
                 mode,
                 include: &include,
                 exclude: &exclude,
-                include_interfaces: &tun.include_interface,
-                exclude_interfaces: &tun.exclude_interface,
+                selectors: TunRuleSelectors {
+                    include_interfaces: &tun.include_interface,
+                    exclude_interfaces: &tun.exclude_interface,
+                    exclude_source_ports: &ports.source,
+                    exclude_destination_ports: &ports.destination,
+                },
             },
         )
     }
@@ -253,6 +283,68 @@ impl TunRouting {
             );
         }
     }
+}
+
+/// The pinned reload comparison omits the four port exclusions. The running listener keeps
+/// its installed policy until a compared setting changes.
+fn same_listener(last: &RawTun, requested: &RawTun) -> bool {
+    if last == requested {
+        return true;
+    }
+    let without_ports = |tun: &RawTun| RawTun {
+        exclude_src_port: Vec::new(),
+        exclude_src_port_range: Vec::new(),
+        exclude_dst_port: Vec::new(),
+        exclude_dst_port_range: Vec::new(),
+        ..tun.clone()
+    };
+    without_ports(last) == without_ports(requested)
+}
+
+#[cfg(target_os = "linux")]
+struct PortExclusions {
+    source: Vec<RangeInclusive<u16>>,
+    destination: Vec<RangeInclusive<u16>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PortExclusions {
+    fn parse(tun: &RawTun) -> Result<Self, String> {
+        Ok(Self {
+            source: port_ranges(&tun.exclude_src_port, &tun.exclude_src_port_range)
+                .map_err(|error| format!("parse exclude_src_port_range: {error}"))?,
+            destination: port_ranges(&tun.exclude_dst_port, &tun.exclude_dst_port_range)
+                .map_err(|error| format!("parse exclude_dst_port_range: {error}"))?,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn port_ranges(ports: &[u16], ranges: &[String]) -> Result<Vec<RangeInclusive<u16>>, String> {
+    let mut result: Vec<_> = ports.iter().map(|&port| port..=port).collect();
+    let parse_bound = |value: &str, bound| {
+        parse_go_uint32(value)
+            .map(|number| number as u16)
+            .map_err(|error| {
+                format!(
+                    "parse range {bound}: strconv.ParseUint: parsing {}: {error}",
+                    quote_diagnostic(value),
+                )
+            })
+    };
+    for range in ranges {
+        let (start, end) = range
+            .split_once(':')
+            .ok_or_else(|| format!("missing ':' in range: {range}"))?;
+        if start.is_empty() {
+            return Err(format!("missing range start: {range}"));
+        }
+        if end.is_empty() {
+            return Err(format!("missing range end: {range}"));
+        }
+        result.push(parse_bound(start, "start")?..=parse_bound(end, "end")?);
+    }
+    Ok(result)
 }
 
 #[cfg(target_os = "linux")]
@@ -356,14 +448,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
         ),
         ("include-uid-range", !tun.include_uid_range.is_empty()),
         ("exclude-uid-range", !tun.exclude_uid_range.is_empty()),
-        (
-            "exclude-src-port-range",
-            !tun.exclude_src_port_range.is_empty(),
-        ),
-        (
-            "exclude-dst-port-range",
-            !tun.exclude_dst_port_range.is_empty(),
-        ),
         ("include-mac-address", !tun.include_mac_address.is_empty()),
         ("exclude-mac-address", !tun.exclude_mac_address.is_empty()),
     ];
@@ -380,8 +464,6 @@ pub(crate) fn ensure_supported(tun: &RawTun) -> Result<(), String> {
             ),
             ("include-uid", !tun.include_uid.is_empty()),
             ("exclude-uid", !tun.exclude_uid.is_empty()),
-            ("exclude-src-port", !tun.exclude_src_port.is_empty()),
-            ("exclude-dst-port", !tun.exclude_dst_port.is_empty()),
             ("loopback-address", !tun.loopback_address.is_empty()),
         ];
         if let Some((key, _)) = custom_routes.iter().find(|(_, set)| *set) {

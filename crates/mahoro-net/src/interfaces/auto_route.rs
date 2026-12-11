@@ -4,6 +4,7 @@ mod prefixes;
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::RangeInclusive;
 
 use ipnet::IpNet;
 use netlink_packet_core::{
@@ -99,8 +100,16 @@ pub struct TunRouteOptions<'a> {
     pub mode: TunRouteMode,
     pub include: &'a [IpNet],
     pub exclude: &'a [IpNet],
+    pub selectors: TunRuleSelectors<'a>,
+}
+
+/// Selectors applied ahead of the automatic route lookups.
+#[derive(Default)]
+pub struct TunRuleSelectors<'a> {
     pub include_interfaces: &'a [String],
     pub exclude_interfaces: &'a [String],
+    pub exclude_source_ports: &'a [RangeInclusive<u16>],
+    pub exclude_destination_ports: &'a [RangeInclusive<u16>],
 }
 
 /// A route and rule transaction for one Linux TUN interface.
@@ -122,8 +131,7 @@ impl TunRoutes {
             mode,
             include,
             exclude,
-            include_interfaces,
-            exclude_interfaces,
+            selectors,
         } = options;
         let (table, inet4) = match mode {
             TunRouteMode::Automatic { indices, .. } => (indices.table, inet4),
@@ -158,15 +166,9 @@ impl TunRoutes {
                 })?;
         }
         let rules = match mode {
-            TunRouteMode::Automatic { indices, strict } => rules(
-                name,
-                inet4,
-                inet6,
-                indices,
-                strict,
-                include_interfaces,
-                exclude_interfaces,
-            ),
+            TunRouteMode::Automatic { indices, strict } => {
+                rules(name, inet4, inet6, indices, strict, &selectors)
+            }
             TunRouteMode::ManualIpv6 { .. } if !inet6.is_empty() => {
                 let priority = policy.manual_ipv6_priority()?;
                 vec![lookup(
@@ -398,8 +400,7 @@ fn rules(
     inet6: &[IpNet],
     indices: TunRouteIndices,
     strict: bool,
-    include_interfaces: &[String],
-    exclude_interfaces: &[String],
+    selectors: &TunRuleSelectors<'_>,
 ) -> Vec<RuleMessage> {
     let first_rule = indices.first_rule;
     let table = indices.table.0;
@@ -412,13 +413,14 @@ fn rules(
     .into_iter()
     .flatten()
     .collect();
+    let start = port_rules(&mut rules, &active_families, first_rule, bypass, selectors);
     let start = interface_rules(
         &mut rules,
         &active_families,
-        first_rule,
+        start,
         bypass,
-        include_interfaces,
-        exclude_interfaces,
+        selectors.include_interfaces,
+        selectors.exclude_interfaces,
     );
     if strict {
         let missing_family = match (inet4.is_empty(), inet6.is_empty()) {
@@ -494,6 +496,39 @@ fn rules(
         rules.push(rule(family, bypass, RuleAction::Nop, Vec::new()));
     }
     rules
+}
+
+fn port_rules(
+    rules: &mut Vec<RuleMessage>,
+    families: &[AddressFamily],
+    start: u32,
+    bypass: u32,
+    selectors: &TunRuleSelectors<'_>,
+) -> u32 {
+    for (source, ranges) in [
+        (true, selectors.exclude_source_ports),
+        (false, selectors.exclude_destination_ports),
+    ] {
+        for range in ranges {
+            let ports = RulePortRange {
+                start: *range.start(),
+                end: *range.end(),
+            };
+            let selector = if source {
+                RuleAttribute::SourcePortRange(ports)
+            } else {
+                RuleAttribute::DestinationPortRange(ports)
+            };
+            for &family in families {
+                rules.push(goto_rule(family, start, bypass, vec![selector.clone()]));
+            }
+        }
+    }
+    start
+        + u32::from(
+            !selectors.exclude_source_ports.is_empty()
+                || !selectors.exclude_destination_ports.is_empty(),
+        )
 }
 
 fn interface_rules(
@@ -600,22 +635,23 @@ mod tests {
         let inet4 = ["198.18.0.1/30".parse().unwrap()];
         let inet6 = ["fdfe:dcba:9876::1/126".parse().unwrap()];
         let indices = TunRouteIndices::new(0, 4151).unwrap();
+        let selectors = TunRuleSelectors::default();
         for (v4, v6, missing) in [
             (&inet4[..], &[][..], AddressFamily::Inet6),
             (&[][..], &inet6[..], AddressFamily::Inet),
         ] {
-            let mut strict = rules("probe", v4, v6, indices, true, &[], &[]);
+            let mut strict = rules("probe", v4, v6, indices, true, &selectors);
             assert_eq!(
                 strict.remove(0),
                 rule(missing, 4151, RuleAction::Unreachable, Vec::new())
             );
-            assert_eq!(strict, rules("probe", v4, v6, indices, false, &[], &[]));
+            assert_eq!(strict, rules("probe", v4, v6, indices, false, &selectors));
         }
         assert_eq!(
-            rules("probe", &inet4, &inet6, indices, true, &[], &[]),
-            rules("probe", &inet4, &inet6, indices, false, &[], &[])
+            rules("probe", &inet4, &inet6, indices, true, &selectors),
+            rules("probe", &inet4, &inet6, indices, false, &selectors)
         );
-        assert!(rules("probe", &[], &[], indices, true, &[], &[]).is_empty());
+        assert!(rules("probe", &[], &[], indices, true, &selectors).is_empty());
     }
 
     #[test]

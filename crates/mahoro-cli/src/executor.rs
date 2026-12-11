@@ -1422,6 +1422,10 @@ impl ConfigRuntime for Executor {
         Box::pin(async { self.tun.lock().await.device() })
     }
 
+    fn tun_listener_config(&self) -> BoxFuture<'_, Option<mahoro_api::RunningTunConfig>> {
+        Box::pin(async { self.tun.lock().await.controller_config() })
+    }
+
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {

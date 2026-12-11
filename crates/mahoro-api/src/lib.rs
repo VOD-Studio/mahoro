@@ -24,7 +24,7 @@ use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
-use mahoro_core::config::{RawConfig, RawCors, RawTuicServer};
+use mahoro_core::config::{RawConfig, RawCors, RawTuicServer, RawTun, tun_inet4_address};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_outbound::adapter::BoxFuture;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -45,6 +45,20 @@ pub struct RunningConfig {
     pub tunnel: Arc<Tunnel>,
 }
 
+/// The configuration and addresses installed for the running TUN listener.
+pub struct RunningTunConfig {
+    pub raw: RawTun,
+    pub device: String,
+    pub inet4_address: String,
+}
+
+impl RunningTunConfig {
+    fn controller_json(&self) -> Value {
+        self.raw
+            .controller_json(&self.inet4_address, Some(&self.device))
+    }
+}
+
 /// Applies controller configuration changes to the running daemon.
 pub trait ConfigRuntime: Send + Sync {
     fn current(&self) -> RunningConfig;
@@ -61,6 +75,18 @@ pub trait ConfigRuntime: Send + Sync {
     /// The interface of the running TUN listener, if one runs.
     fn tun_device(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
+    }
+    /// The controller view of the configuration installed on the running TUN interface.
+    fn tun_listener_config(&self) -> BoxFuture<'_, Option<RunningTunConfig>> {
+        Box::pin(async {
+            let device = self.tun_device().await?;
+            let cfg = self.current().raw;
+            Some(RunningTunConfig {
+                raw: cfg.tun.clone(),
+                device,
+                inet4_address: tun_inet4_address(&cfg.dns.fake_ip_range),
+            })
+        })
     }
     fn update_ui(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("External UI updating is unavailable".to_owned()) })

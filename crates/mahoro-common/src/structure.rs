@@ -398,6 +398,15 @@ pub fn parse_go_int(s: &str) -> Result<i64, GoIntError> {
 
 /// Parses unsigned integer in Go `strconv.ParseUint(s, 0, 64)` base-0 format.
 pub fn parse_go_uint(s: &str) -> Result<u64, GoIntError> {
+    parse_go_uint_with_limit(s, u64::MAX)
+}
+
+/// Parses an unsigned integer as Go `strconv.ParseUint(s, 0, 32)`.
+pub fn parse_go_uint32(s: &str) -> Result<u32, GoIntError> {
+    parse_go_uint_with_limit(s, u64::from(u32::MAX)).map(|value| value as u32)
+}
+
+fn parse_go_uint_with_limit(s: &str, limit: u64) -> Result<u64, GoIntError> {
     let (base, digits, prefix) = match s.as_bytes() {
         [] => return Err(GoIntError::Syntax),
         [b'0', b'x' | b'X', _, ..] => (16, &s[2..], true),
@@ -418,6 +427,7 @@ pub fn parse_go_uint(s: &str) -> Result<u64, GoIntError> {
             value = value
                 .checked_mul(u64::from(base))
                 .and_then(|value| value.checked_add(u64::from(digit)))
+                .filter(|value| *value <= limit)
                 .ok_or(GoIntError::Range)?;
             follows_digit = true;
         }

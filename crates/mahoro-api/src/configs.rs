@@ -147,7 +147,6 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         .map_or_else(RawTuicServer::disabled_controller_json, |config| {
             config.controller_json()
         });
-    let tun = &cfg.tun;
     let mut users: Vec<_> = cfg
         .authentication
         .iter()
@@ -155,10 +154,12 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         .collect();
     users.sort_unstable();
     users.dedup();
-    let tun_device = state.runtime.tun_device().await;
-    let tun_config = tun.controller_json(
-        &tun_inet4_address(&cfg.dns.fake_ip_range),
-        tun_device.as_deref(),
+    let tun_config = state.runtime.tun_listener_config().await.map_or_else(
+        || {
+            cfg.tun
+                .controller_json(&tun_inet4_address(&cfg.dns.fake_ip_range), None)
+        },
+        |active| active.controller_json(),
     );
     Json(json!({
         "port": cfg.port, "socks-port": cfg.socks_port, "mixed-port": cfg.mixed_port,
