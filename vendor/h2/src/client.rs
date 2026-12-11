@@ -1656,9 +1656,8 @@ impl Peer {
             Parts {
                 method,
                 uri,
-                mut headers,
+                headers,
                 version,
-                extensions,
                 ..
             },
             _,
@@ -1672,9 +1671,6 @@ impl Peer {
         let mut pseudo = Pseudo::request(method, uri, protocol);
         if let Some(authority) = authority.filter(|_| plain_connect) {
             pseudo.set_authority(authority.into_inner());
-        }
-        if pseudo.authority.is_some() && extensions.get::<crate::ext::OmitHost>().is_some() {
-            headers.remove(http::header::HOST);
         }
 
         if pseudo.scheme.is_none() {

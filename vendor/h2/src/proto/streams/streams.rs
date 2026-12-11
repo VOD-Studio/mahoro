@@ -278,6 +278,14 @@ where
         let on_request_flushed = request
             .extensions_mut()
             .remove::<crate::ext::OnRequestFlushed>();
+        if request
+            .extensions_mut()
+            .remove::<crate::ext::OmitHost>()
+            .is_some()
+            && request.uri().authority().is_some()
+        {
+            request.headers_mut().remove(http::header::HOST);
+        }
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();

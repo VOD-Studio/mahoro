@@ -935,7 +935,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - HTTPMask 分流实现重定向后的拨号和代理选择。stream 与 poll 实机验证 302 改用 GET、307 与 308 保留上传、空 URL 路径、UTF-8 查询、Referer、路径转义、代理凭据边界，以及 TCP 与 UDP 转发。[重定向实机对照](app-cases/sudoku-redirect-parity.py)
 - HTTPMask 分开处理 DNS 查询用的 IDNA、HTTP 线上 Host 及 TLS 证书校验。八个实机配置覆盖国际化域名、带区域名的 IPv6 及 HTTP/1.1、HTTP/2、WSS 的 authority。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
 - stream、poll 与 WSS 在 TLS 1.2 和 1.3 的六个实机用例中发送原始非 ASCII SNI，并与固定版一样对 Punycode SAN 返回 `bad_certificate`。[原始 SNI 实机对照](app-cases/sudoku-raw-sni-parity.py)
-- IPv4 映射 IPv6 地址按 IPv4 SAN 校验证书。固定版与独立 Mahoro 通过 stream、poll、WSS 和 HTTPS 环境代理的四个新增实机用例，HTTP 线上仍保留原有地址写法。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
+- IPv4 映射 IPv6 地址按 IPv4 SAN 校验证书。固定版、独立 Mahoro 与 Front Door 通过 stream、poll、WSS 和 HTTPS 环境代理的四个新增实机用例，HTTP 线上仍保留原有地址写法。HTTP/2 对端验证请求只使用 `:authority`，HTTP/1.1 则发送对应的 `Host`。[Authority 实机对照](app-cases/sudoku-authority-parity.py)
 - 端口、DSCP、UID 规则和代理提供者的探测状态共用无符号区间解析。固定版、独立 Mahoro 与 Front Door 通过 19 个配置用例和九个实机路由用例，覆盖并集、反向区间、截断规则及配置错误。代理组探测通过四个回归场景。[区间规则实机对照](app-cases/integer-range-rules-parity.py)
 - `unified-delay` 在连接可复用时发送第二个 HEAD，使用该次请求的耗时和状态。固定版、独立 Mahoro 和 Front Door 各通过十个实机用例，覆盖 HTTP、HTTPS、代理组、提供者、连接关闭、无效状态行及超时。两套 Rust 入口均通过 134 项控制面和 12 项提供者回归。[统一延迟实机对照](app-cases/unified-delay-parity.py)
 - 两个 Rust 入口都使用本地的 `h3 0.0.8`，已合入普通 HTTP/3 CONNECT 的上游修复。QUIC 回环测试用严格的 HTTP/3 服务端验证只使用 `:method` 和 `:authority` 建立隧道，并验证双向数据传输。[上游修复](https://github.com/hyperium/h3/pull/322)

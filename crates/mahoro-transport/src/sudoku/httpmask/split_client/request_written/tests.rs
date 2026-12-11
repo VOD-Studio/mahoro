@@ -215,6 +215,31 @@ fn h2_request(path: &str, payload: Bytes) -> Request<Full<Bytes>> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn h2_omits_the_http1_host_when_the_wire_authority_is_scoped() {
+    let (client, server) = duplex(16384);
+    let mut peer = h2_peer(server);
+    let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut request = Request::builder()
+        .uri("https://[::1%lo]:18443/cover")
+        .header("host", "[::1]:18443")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    request.extensions_mut().insert(h2::ext::OmitHost);
+    let response = tokio::spawn(async move { sender.send_request(request).await.unwrap() });
+    let (request, mut reply) = peer.recv().await.unwrap();
+    assert_eq!(
+        request.uri().authority().unwrap().as_str(),
+        "[::1%lo]:18443"
+    );
+    assert!(!request.headers().contains_key("host"));
+    reply.send_response(Response::new(()), true).unwrap();
+    assert_eq!(response.await.unwrap().status(), http::StatusCode::OK);
+}
+
 #[tokio::test(start_paused = true)]
 async fn h2_header_only_request_waits_for_underlying_flush() {
     let (client, server) = duplex(16384);
