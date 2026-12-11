@@ -67,7 +67,8 @@ def verify(client, server, covers, raw_cover, tcp_port, udp_port, *, reference_c
     )
     listeners, proxies = [], []
     vmess = protocol == "vmess"
-    fields = {"uuid": VMESS_UUID} if vmess else {"password": INNER}
+    v2ray = protocol in ("vmess", "vless")
+    fields = {"uuid": VMESS_UUID} if v2ray else {"password": INNER}
     base = {"type": protocol, "listen": LOOPBACK, "users": [{"username": "inside", **fields}]}
     if vmess:
         base["users"][0]["alterId"] = 1
@@ -80,13 +81,17 @@ def verify(client, server, covers, raw_cover, tcp_port, udp_port, *, reference_c
         proxy = {"name": name, "type": protocol, "server": LOOPBACK, "port": port,
                  "udp": True, **fields, "fingerprint": pin,
                  "restls-opts": {"password": OUTER, "version-hint": hint, "restls-script": SCRIPT}}
+        if v2ray:
+            proxy.update({"tls": True, "servername": "localhost"})
+        else:
+            proxy["sni"] = "localhost"
         if vmess:
-            proxy.update({"tls": True, "cipher": "aes-128-gcm", "servername": "localhost",
+            proxy.update({"cipher": "aes-128-gcm",
                           "alterId": int(network == "httpupgrade" or hint == "tls12")})
             if name == "TLS13":
                 proxy.update({"servername": "restls.test", "name-cert-verify": "localhost"})
-        else:
-            proxy["sni"] = "localhost"
+        if protocol == "vless":
+            proxy["packet-encoding"] = "packetaddr" if network == "ws" else "xudp"
         if network in ("ws", "httpupgrade"):
             listener["ws-path"] = "/" + protocol
             proxy["network"] = "ws"
@@ -114,7 +119,7 @@ def verify(client, server, covers, raw_cover, tcp_port, udp_port, *, reference_c
         base | {"name": "MissingClientAuthCertificate", "port": needs_cert, "res-tls": tls13,
                 "client-auth-type": "require-any"},
     ])
-    wrong_inner = {"uuid": "654b2ec0-9de5-4969-a188-b68df2f90878"} if vmess else {"password": "wrong-password"}
+    wrong_inner = {"uuid": "654b2ec0-9de5-4969-a188-b68df2f90878"} if v2ray else {"password": "wrong-password"}
     proxies.append(proxies[1] | {"name": "WrongInnerPassword"} | wrong_inner)
     rejected = ["WrongInnerPassword"]
     if not reference_client:
@@ -155,10 +160,10 @@ rules: ['MATCH,Choose']
                 assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 with ExitStack() as flows:
                     stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
-                    if vmess:
+                    if v2ray:
                         stream.sendall(PAYLOAD)
                     assert read(stream, len(GREETING)) == GREETING
-                    if not vmess:
+                    if not v2ray:
                         stream.sendall(PAYLOAD)
                     assert read(stream, len(PAYLOAD)) == PAYLOAD
                     sock = udp["start_client"](flows, seconds=5)
@@ -206,7 +211,8 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
-    parser.add_argument("--protocol", choices=("trojan", "vmess"), default="trojan")
+    parser.add_argument("--protocol", choices=("trojan", "vmess", "vless"), default="trojan")
+    parser.add_argument("--inbound-only", action="store_true", help="use only the pinned outbound")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     if args.protocol == "vmess":
@@ -231,8 +237,9 @@ def main():
             if binary:
                 binary = str(Path(binary).resolve())
                 verify(original, binary, covers, raw, tcp, datagram, reference_client=True, protocol=args.protocol)
-                verify(binary, original, covers, raw, tcp, datagram, reference_client=False, protocol=args.protocol)
-        if args.build:
+                if not args.inbound_only:
+                    verify(binary, original, covers, raw, tcp, datagram, reference_client=False, protocol=args.protocol)
+        if args.build and not args.inbound_only:
             build = str(Path(args.build).resolve())
             verify(build, build, covers, raw, tcp, datagram, reference_client=False, protocol=args.protocol)
 
