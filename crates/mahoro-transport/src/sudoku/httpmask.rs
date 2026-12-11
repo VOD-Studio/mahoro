@@ -20,6 +20,7 @@ use super::raw::{PrefixedIo, random_cover_headers, validate_legacy_path_root};
 mod auth;
 pub mod env_proxy;
 mod http;
+pub mod proxy_tunnel;
 mod split_authorize;
 pub mod split_client;
 pub mod split_codec;
