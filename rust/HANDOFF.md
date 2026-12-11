@@ -36,7 +36,7 @@
 - VMess、VLESS 和 Trojan 命名入站的 WebSocket 路由匹配后，缺少 `Upgrade`、非 WebSocket 协议值及大小写变体仍可返回 `101` 并转接到 WebSocket 分帧。只有小写 `websocket` 搭配空密钥才进入原始 HTTPUpgrade 流。对照覆盖 24 字节密钥字段的填补与截断、头部早期数据和已读取帧的顺序，以及普通 WebSocket、HTTPUpgrade 和同端口 gRPC。[VMess 对照](app-cases/vmess-inbound-parity.py) · [Trojan 和 VLESS 对照](app-cases/trojan-websocket-inbound-parity.py)
 - VMess、VLESS 和 Trojan 的 gRPC 连接也会按 WebSocket 路由处理普通 HTTP/2 请求。实测覆盖匹配请求的 `200`、握手响应头和错误正文、HEAD 的空正文、带 `Allow` 的 `405`、未知路径的 `404`、补末尾斜杠和规范化路径的 `307`，包含查询串的 HTML 转义。[同端口对照](app-cases/trojan-websocket-inbound-parity.py)
 - 命名 VMess 只配置 `client-auth-cert` 时会自动要求并验证客户端证书。TLS 1.2 和 1.3 各测试了受信证书、未受信证书和未提供证书，固定版、独立版和 Front Door 各通过 **6/6**。[VMess 对照](app-cases/vmess-inbound-parity.py)
-- `component/power` 已接入 Rust 的 Windows 电源事件订阅，释放订阅时注销 Win32 注册。参考版在 Wine 中把成功注册报告为 `Success.` 错误，Rust 按 Win32 返回码判断成功。Linux 返回参考版的“不支持”诊断。Windows MSVC 严格 Clippy 通过，GNU 构建在 Wine 中验证了注册、三个模拟回调和注销后通知丢弃。参考版的守护进程没有使用这个组件，原生 Windows 注册和真实睡眠唤醒待验。
+- `component/power` 已接入 Rust 的 Windows 电源事件订阅，释放订阅时注销 Win32 注册。参考版在 Wine 中把成功注册报告为 `Success.` 错误，Rust 按 Win32 返回码判断成功。Linux 返回参考版的“不支持”诊断。Windows MSVC 严格 Clippy 通过，GNU 构建在 Wine 中验证了注册、三个模拟回调和注销后通知丢弃。Windows 原生 CI 已验证注册、模拟回调和注销，真实睡眠唤醒待验。[Windows CI](https://github.com/VOD-Studio/mahoro/actions/runs/48771591064/job/149936822486)
 - `common/batch` 已完成 Rust 迁移，保留可选并发上限、首个错误、键控结果、父级取消和排队任务完成。固定版 Go 的三组测试与 Rust 的三组场景均通过，Rust 另外核对了重复键与结果快照。
 
 ## 60% 迁移里程碑
