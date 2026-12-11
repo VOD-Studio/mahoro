@@ -286,7 +286,7 @@ impl Tunnel {
         let geo = Arc::new(GeoRuntime::new(raw, home, &geo_rules)?);
         let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
 
-        let hosts = crate::hosts_config::parse_hosts(raw)?;
+        let hosts = crate::hosts_config::parse_hosts(raw, |message| eprintln!("{message}"))?;
 
         let direct_nameservers = crate::dns_config::parse_nameservers(
             raw.dns.direct_nameserver.iter().map(String::as_str),

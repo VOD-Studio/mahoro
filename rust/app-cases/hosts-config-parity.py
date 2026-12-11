@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 import ipaddress
+import os
 from pathlib import Path
 import runpy
 import socket
@@ -50,15 +51,25 @@ def validation(binary, *, pinned):
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-hosts-config-test-") as work:
         config = Path(work, "config.yaml")
-        for body, status, diagnostic in cases:
-            config.write_text(f"hosts: {body}\n")
+        fallback = Path(work, "fallback.jsonl")
+        env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        configs = [(f"hosts: {body}\n", status, diagnostic)
+                   for body, status, diagnostic in cases]
+        transport = "proxies: [{name: extra, type: direct}]\n"
+        configs.extend([
+            (transport + "hosts: {valid.test: 127.0.0.1}\n", 0, ""),
+            (transport + "hosts: {valid.test: 123}\n", 1, BAD_TYPE),
+        ])
+        for body, status, diagnostic in configs:
+            config.write_text(body)
             result = subprocess.run(
                 [binary, "-t", "-f", str(config), "-d", work],
-                text=True, capture_output=True, timeout=6,
+                text=True, capture_output=True, timeout=6, env=env,
             )
             output = result.stdout + result.stderr
             assert result.returncode == status and diagnostic in output, (body, output)
-    print(f"{binary}: {len(cases)} configured-hosts grammar and diagnostic cases passed", flush=True)
+        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    print(f"{binary}: {len(configs)} configured-hosts grammar and diagnostic cases passed", flush=True)
 
 
 def records(port, host, kind):

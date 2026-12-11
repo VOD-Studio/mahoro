@@ -10,7 +10,10 @@ use mahoro_dns::hosts::{HostValue, HostsTable};
 
 use crate::config::RawConfig;
 
-pub(crate) fn parse_hosts(raw: &RawConfig) -> Result<HostsTable, String> {
+pub(crate) fn parse_hosts(
+    raw: &RawConfig,
+    mut warn: impl FnMut(String),
+) -> Result<HostsTable, String> {
     let mut table = HostsTable::new(raw.dns.use_system_hosts);
     table
         .insert_pattern("localhost", vec![HostValue::Ip(Ipv4Addr::LOCALHOST.into())])
@@ -30,7 +33,7 @@ pub(crate) fn parse_hosts(raw: &RawConfig) -> Result<HostsTable, String> {
             let addresses = lan.get_or_insert_with(|| match interface_addresses() {
                 Ok(addresses) => addresses,
                 Err(error) => {
-                    eprintln!("insert lan to host error: {error}");
+                    warn(format!("insert lan to host error: {error}"));
                     Vec::new()
                 }
             });
@@ -50,7 +53,7 @@ pub(crate) fn parse_hosts(raw: &RawConfig) -> Result<HostsTable, String> {
             return Err(format!("{domain}, there is a cycle in domain name mapping"));
         }
         if let Err(error) = table.insert_pattern(domain, hosts) {
-            eprintln!("skip invalid hosts entry: {error}");
+            warn(format!("skip invalid hosts entry: {error}"));
         }
     }
     Ok(table)

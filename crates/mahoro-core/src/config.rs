@@ -263,6 +263,14 @@ impl Default for RawConfig {
 }
 
 impl RawConfig {
+    /// Validates configured hosts without constructing proxy adapters or opening listeners.
+    pub fn validate_hosts(&self, warn: impl FnMut(String)) -> Result<(), String> {
+        if self.hosts.is_empty() {
+            return Ok(());
+        }
+        crate::hosts_config::parse_hosts(self, warn).map(|_| ())
+    }
+
     /// Outbound sockets bypass automatic TPROXY interception using the same mark as its OUTPUT rule.
     pub fn effective_routing_mark(&self) -> i32 {
         if cfg!(target_os = "linux")

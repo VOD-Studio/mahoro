@@ -88,24 +88,35 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
             || config.raw.dns.respect_rules
             || config.raw.dns.uses_fake_ip()
     });
+    let validate_providers = validated.as_ref().is_some_and(|config| {
+        !(config.raw.rule_providers.is_empty()
+            && config.raw.proxy_providers.is_empty()
+            && config.raw.proxies.is_empty())
+    });
     if let Some(config) = &validated {
-        let dns_result = if validate_dns {
+        let result = if validate_dns {
             let cwd = std::env::current_dir().ok()?;
             let home = mahoro_cli::configuration_home(&cwd, home_dir);
             mahoro_cli::validate_config_at(config, &home)
         } else {
             config.raw.dns.validate_nameservers()
         };
-        if let Err(error) = dns_result {
+        if let Err(error) = result {
+            return Some(report_failure(&error, failure_path));
+        }
+        if !validate_dns
+            && !validate_providers
+            && let Err(error) = config.raw.validate_hosts(|message| {
+                mahoro_cli::log_line("warning", &message);
+            })
+        {
             return Some(report_failure(&error, failure_path));
         }
     }
     // Proxy constructors validate transport options that raw YAML parsing leaves dynamic.
     if let Some(config) = &validated
         && !validate_dns
-        && !(config.raw.rule_providers.is_empty()
-            && config.raw.proxy_providers.is_empty()
-            && config.raw.proxies.is_empty())
+        && validate_providers
     {
         let cwd = std::env::current_dir().ok()?;
         let home = mahoro_cli::configuration_home(&cwd, home_dir);
@@ -113,6 +124,9 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
             Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home)
         {
             if is_provider_type_diagnostic(&error) {
+                return Some(report_failure(&error, failure_path));
+            }
+            if let Err(error) = config.raw.validate_hosts(|_| {}) {
                 return Some(report_failure(&error, failure_path));
             }
             validated = None;
