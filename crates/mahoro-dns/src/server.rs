@@ -21,7 +21,8 @@ const MAX_UDP_QUERIES: usize = 256;
 const MAX_TCP_CLIENTS: usize = 256;
 const TCP_IDLE: Duration = Duration::from_secs(8);
 const DEFAULT_EDNS_SIZE: u16 = 1232;
-const SAFE_RELAY_SIZE: u16 = 2048;
+/// Maximum datagram size for relayed DNS messages.
+pub const SAFE_RELAY_SIZE: u16 = 2048;
 
 pub async fn serve_udp(
     socket: UdpSocket,
@@ -127,14 +128,21 @@ pub async fn relay_dns_message(
     datagram: bool,
 ) -> Result<Vec<u8>, String> {
     let query = decode_relay(wire)?;
-    let result = timeout(DEFAULT_DNS_TIMEOUT, resolver.exchange(&query)).await;
+    let result = if resolver.has_dns_service() {
+        timeout(DEFAULT_DNS_TIMEOUT, resolver.exchange(&query))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
     let (mut response, limit) = match result {
-        Ok(Ok(mut response)) => {
+        Some(mut response) => {
             add_edns(&query, &mut response);
             let limit = datagram.then(|| query.max_payload().min(SAFE_RELAY_SIZE));
             (response, limit)
         }
-        _ => (error_response(&query, ResponseCode::ServFail), None),
+        None => (error_response(&query, ResponseCode::ServFail), None),
     };
     response.metadata.id = query.id;
     response.metadata.message_type = MessageType::Response;

@@ -613,6 +613,7 @@ impl ResolverConfig {
 #[derive(Debug)]
 pub struct DnsResolver {
     config: ResolverConfig,
+    implicit_system: bool,
     ipv6: AtomicBool,
     follow_global_ipv6: bool,
     tcp_concurrent: AtomicBool,
@@ -653,6 +654,7 @@ impl DnsResolver {
 
     fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
         Self {
+            implicit_system: false,
             ipv6: AtomicBool::new(config.ipv6),
             follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
@@ -678,6 +680,7 @@ impl DnsResolver {
         config.fallback = Arc::default();
         config.policy = Arc::default();
         let mut resolver = Self::new(config);
+        resolver.implicit_system = true;
         resolver.system_dns = IMPLICIT_SYSTEM_DNS
             .get_or_init(|| Arc::new(SystemDns::with_defaults()))
             .clone();
@@ -685,6 +688,11 @@ impl DnsResolver {
             .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
             .clone();
         resolver
+    }
+
+    /// Reports whether this resolver backs the configured DNS service.
+    pub(crate) fn has_dns_service(&self) -> bool {
+        !self.implicit_system
     }
 
     /// Adds a dedicated upstream and response cache for direct outbound lookups.

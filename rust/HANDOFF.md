@@ -884,12 +884,16 @@ python3 rust/app-cases/vless-encryption-parity.py --ech --original reference/mih
 python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mahoro target/debug/mahoro --front-door rust/app/target/debug/mihomo
 ```
 
+## DNS 出站
+
+- `type: dns` 通过当前 DNS 服务处理 TCP 长度帧和 UDP 数据报，支持直接配置与 provider 节点。固定版 Mihomo、独立 Mahoro 和 Front Door 对照覆盖 Hosts、上游应答、NXDOMAIN、EDNS 截断、请求大小边界、域名目的地址的 UDP 回包，以及重载和 DNS 停用时的存量会话。DNS 停用时返回 SERVFAIL。Front Door 回退日志为空。[DNS 出站对照](app-cases/dns-outbound-parity.py)
+
 ## 后续兼容范围
 
 - DNS 仍需接入 Tailscale 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。订阅解析还缺 Mieru。VLESS XHTTP 还缺 JLS/ShadowTLS/Restls 承载，以及与 WebSocket、gRPC 同端口共存。
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误、存储错误和 EasyTier 运行事件。
-- 尚未迁移的出站类型 `dns`、`gost-relay`、`masque`、`mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
+- 尚未迁移的出站类型 `gost-relay`、`masque`、`mieru`、`openvpn`、`ssh`、`sudoku`、`tailscale`、`trusttunnel`、`zerotier`，以及关闭 `proto-wireguard` 时的 `wireguard` 和关闭 `proto-easytier` 时的 `easytier`，在独立 Mahoro 中返回 `<类型> outbound is unavailable`，Front Door 的 `-t` 和守护进程启动交给参考实现。
 - TUN 的 `auto-route`、`auto-redirect`、`auto-detect-interface`、`file-descriptor`、`congestion-controller`、开启 TUN 的 PATCH、TUN DNS 地址的系统 DNS 黑名单，以及 macOS、Windows、FreeBSD 和 Android 设备仍待迁移。
 - 默认 `rustls` 构建的服务端 ECH 仍待支持。Unix socket 使用 `0600`，仅供进程所属用户访问。
 - Windows GNU 构建通过严格 Clippy。独立二进制和 Front Door 在 Wine 11.23 通过管道 REST、WebSocket、ACL、CLI 覆盖及冲突对照，Front Door 回退日志为空。Wine 中的参考构建启用了 NT 命名空间的大小写无关查找与参考实现原有的首管道连接兼容分支。原生 Windows 对照仍待验证。

@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_outbound::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer,
+    BoxFuture, BoxedStream, DatagramSocket, DialContext, DnsService, ProxyAdapter, ProxyDialer,
     TrackedDatagram, TrackedStream, with_pending_handshake, with_remote_ip,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -27,6 +27,7 @@ pub(crate) struct RuntimeProxyDialer {
     pub(crate) providers: OnceLock<Arc<ProxyProviders>>,
     pub(crate) stats: Arc<ConnectionManager>,
     pub(crate) custom_trust_certificates: OnceLock<Vec<String>>,
+    pub(crate) dns_service: OnceLock<DnsService>,
     pub(crate) logs: OnceLock<mpsc::Sender<(LogLevel, String)>>,
 }
 
@@ -65,6 +66,10 @@ pub(crate) fn validate_upstreams(
 }
 
 impl ProxyDialer for RuntimeProxyDialer {
+    fn dns_service(&self) -> Option<&DnsService> {
+        self.dns_service.get()
+    }
+
     fn log(&self, level: LogLevel, message: String) {
         if let Some(logs) = self.logs.get() {
             let _ = logs.try_send((level, message));
@@ -371,6 +376,7 @@ mod tests {
             providers: OnceLock::new(),
             stats: ConnectionManager::new(),
             custom_trust_certificates: OnceLock::new(),
+            dns_service: OnceLock::new(),
             logs: OnceLock::new(),
         };
         let mut stream = runtime.track(

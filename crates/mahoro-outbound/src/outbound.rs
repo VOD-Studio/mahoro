@@ -80,6 +80,7 @@ use crate::adapter::{
 };
 
 mod anytls;
+mod dns;
 #[cfg(feature = "proto-easytier")]
 mod easytier;
 mod ech;
@@ -3869,7 +3870,6 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
 const UNPORTED_PROXY_TYPES: &[&str] = &[
-    "dns",
     "gost-relay",
     "masque",
     "mieru",
@@ -3939,6 +3939,26 @@ fn parse_base_proxy(
     if proxy_type == "rematch" {
         let target = RematchTarget::from_config(&name, &decoder)?;
         return Ok(Arc::new(rematch::RematchAdapter::new(name, target)));
+    }
+    if proxy_type == "dns" {
+        decoder
+            .get_string_opt("interface-name")
+            .map_err(|error| error.to_string())?;
+        decoder
+            .get_i64_opt("routing-mark")
+            .map_err(|error| error.to_string())?;
+        decoder
+            .get_string_opt("ip-version")
+            .map_err(|error| error.to_string())?;
+        decoder
+            .get_string_opt("dialer-proxy")
+            .map_err(|error| error.to_string())?;
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(dns::DnsAdapter::new(name)),
+            None,
+            multipath,
+            fast_open,
+        ));
     }
     #[cfg(feature = "proto-wireguard")]
     if proxy_type == "wireguard" {

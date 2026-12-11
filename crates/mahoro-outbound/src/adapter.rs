@@ -228,6 +228,9 @@ pub type BoxedStream = Box<dyn AsyncStream>;
 /// Boxed `Send` future alias used by dyn-compatible [`ProxyAdapter`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Looks up the active DNS service at the beginning of a relayed request.
+pub type DnsService = Arc<dyn Fn() -> Option<Arc<DnsResolver>> + Send + Sync>;
+
 /// Proxy adapter type enum matching mihomo's `/proxies` JSON `"type"` strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyType {
@@ -512,6 +515,10 @@ impl PooledDialContext {
 pub trait ProxyDialer: Send + Sync {
     fn log(&self, _level: LogLevel, _message: String) {}
 
+    fn dns_service(&self) -> Option<&DnsService> {
+        None
+    }
+
     fn track_tcp(&self, dial: TrackedStream, _metadata: Metadata) -> BoxedStream {
         dial.stream
     }
@@ -568,6 +575,23 @@ impl DialContext {
         self.proxy_dialer
             .as_deref()
             .map_or(&[], ProxyDialer::custom_trust_certificates)
+    }
+
+    pub(crate) fn dns_service(&self) -> DnsService {
+        self.proxy_dialer
+            .as_deref()
+            .and_then(ProxyDialer::dns_service)
+            .cloned()
+            .unwrap_or_else(|| {
+                let resolver = self.resolver.clone();
+                Arc::new(move || Some(resolver.clone()))
+            })
+    }
+
+    pub(crate) fn log(&self, level: LogLevel, message: impl FnOnce() -> String) {
+        if let Some(runtime) = &self.proxy_dialer {
+            runtime.log(level, message());
+        }
     }
 
     pub(crate) fn via_proxy(&self, name: &Arc<str>) -> Self {

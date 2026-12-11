@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 default = ["proto-wireguard", "proto-faketcp"]
+low-memory = []
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:socket2", "dep:url"]
 proto-openvpn = []

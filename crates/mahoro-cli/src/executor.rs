@@ -824,7 +824,7 @@ async fn dns_listen_address(address: &str) -> io::Result<Option<SocketAddr>> {
 
 #[derive(Clone)]
 pub struct Executor {
-    live: watch::Sender<Arc<Live>>,
+    live: Arc<watch::Sender<Arc<Live>>>,
     listeners: Arc<Mutex<ListenerTasks>>,
     udp_sessions: SocksUdpSessions,
     dns: Arc<Mutex<DnsListeners>>,
@@ -892,6 +892,8 @@ impl Executor {
             firewall
         };
         let (sender, rx) = watch::channel(Arc::new(live));
+        let sender = Arc::new(sender);
+        Self::bind_dns_service(&sender.borrow().running.tunnel, &sender);
         cache.set_fakeip_ranges(
             sender
                 .borrow()
@@ -1084,6 +1086,7 @@ impl Executor {
         tunnel.set_outbound_logger(self.outbound_logs.clone());
         tunnel.inherit_geodata_usage(&old.tunnel);
         tunnel.initialize_providers().await;
+        Self::bind_dns_service(&tunnel, &self.live);
         let live = Live::new(config.raw, tunnel).await?;
         self.replace_listeners(listeners, live, true).await?;
         self.dns.lock().await.update(self.live.subscribe()).await;
@@ -1116,6 +1119,14 @@ impl Executor {
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
         Ok(self.current().raw)
+    }
+
+    fn bind_dns_service(tunnel: &Tunnel, live: &Arc<watch::Sender<Arc<Live>>>) {
+        // The published configuration already owns the tunnel.
+        let live = Arc::downgrade(live);
+        tunnel.set_dns_service(move || {
+            Some(live.upgrade()?.borrow().running.tunnel.resolver().clone())
+        });
     }
 
     async fn update_global_proxies(&self) {

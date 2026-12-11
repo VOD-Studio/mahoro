@@ -186,6 +186,7 @@ impl Tunnel {
                 providers: Default::default(),
                 stats,
                 custom_trust_certificates: Default::default(),
+                dns_service: Default::default(),
                 logs: Default::default(),
             }),
             resolver,
@@ -963,6 +964,14 @@ impl Tunnel {
     /// Attaches the daemon's log channel before the runtime starts outbounds.
     pub fn set_outbound_logger(&self, logs: mpsc::Sender<(LogLevel, String)>) {
         let _ = self.proxy_dialer.logs.set(logs);
+    }
+
+    /// Supplies the current DNS service to outbound sessions that can outlive a reload.
+    pub fn set_dns_service(
+        &self,
+        service: impl Fn() -> Option<Arc<DnsResolver>> + Send + Sync + 'static,
+    ) {
+        let _ = self.proxy_dialer.dns_service.set(Arc::new(service));
     }
 
     /// Returns the shared [`ConnectionManager`].
