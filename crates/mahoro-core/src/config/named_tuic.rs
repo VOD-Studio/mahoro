@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use mahoro_common::structure::StructureDecoder;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::shadowquic::CongestionOptions;
 use mahoro_transport::tuic::server::{ServerOptions, datagram_limits};
 use mahoro_transport::tuic::v4;
@@ -47,10 +47,14 @@ impl NamedTuic {
         if alpn.is_empty() {
             alpn.push("h3".to_owned());
         }
+        let congestion_controller = match fields.get("congestion-controller") {
+            None | Some(DynValue::Null) => "bbr".to_owned(),
+            Some(_) => text("congestion-controller")?,
+        };
         Ok(Self {
             tokens,
             alpn,
-            congestion_controller: text("congestion-controller")?,
+            congestion_controller,
             max_idle_time: integer("max-idle-time")?,
             authentication_timeout: integer("authentication-timeout")?,
             max_udp_relay_packet_size: integer("max-udp-relay-packet-size")?,
@@ -126,4 +130,38 @@ pub fn build_server_options<'a>(
 #[must_use]
 pub fn parse_uuid_or_nil(value: &str) -> [u8; 16] {
     mahoro_transport::uuid::parse_uuid(value.as_bytes()).map_or([0; 16], uuid::Uuid::into_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indexmap::IndexMap;
+
+    #[test]
+    fn named_congestion_controller_defaults_only_when_unset() {
+        let cases = [
+            (None, "bbr"),
+            (Some(DynValue::Null), "bbr"),
+            (Some(DynValue::String(String::new())), ""),
+            (
+                Some(DynValue::String("bbr_meta_v2".to_owned())),
+                "bbr_meta_v2",
+            ),
+            (Some(DynValue::String("cubic".to_owned())), "cubic"),
+            (Some(DynValue::String("unknown".to_owned())), "unknown"),
+        ];
+        for (configured, expected) in cases {
+            let mut options = IndexMap::new();
+            if let Some(configured) = configured {
+                options.insert("congestion-controller".to_owned(), configured);
+            }
+            let named =
+                NamedTuic::decode(&StructureDecoder::new_proxy_or_inbound(&options)).unwrap();
+            assert_eq!(named.congestion_controller, expected);
+            assert_eq!(
+                named.server_options(None).congestion,
+                CongestionOptions::from_config(expected, 32, ""),
+            );
+        }
+    }
 }
