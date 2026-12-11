@@ -366,6 +366,27 @@ mod matcher_tests {
     use std::time::Duration;
 
     #[test]
+    fn database_reader_opens_once_until_invalidation() {
+        let reader = Reader::<u8>::default();
+        let path = Path::new("Country.mmdb");
+        let old = std::thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for _ in 0..4 {
+                readers.push(scope.spawn(|| open_reader(path, &reader, |_| Ok::<_, String>(1))));
+            }
+            let original = readers.pop().unwrap().join().unwrap().unwrap();
+            for loading in readers {
+                assert!(Arc::ptr_eq(&original, &loading.join().unwrap().unwrap()));
+            }
+            original
+        });
+
+        let _ = reader.write().unwrap().take();
+        let updated = open_reader(path, &reader, |_| Ok::<_, String>(2)).unwrap();
+        assert_eq!((*old, *updated), (1, 2));
+    }
+
+    #[test]
     fn matcher_loads_share_a_key_and_allow_other_keys_to_finish() {
         let matchers = Matchers::<u8>::default();
         let (started, starting) = mpsc::channel();
