@@ -1,5 +1,6 @@
 //! Mahoro command-line interface and daemon startup.
 
+mod command;
 mod controller_listeners;
 #[cfg(windows)]
 mod controller_pipe;
@@ -32,7 +33,6 @@ use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::{age, generator};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -409,7 +409,9 @@ pub fn try_run_daemon(args: &[String]) -> Option<ExitCode> {
     Some(match run_daemon(runtime, settings, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            if !error.is_empty() {
+                eprintln!("{error}");
+            }
             ExitCode::from(daemon_error_code(&error))
         }
     })
@@ -538,7 +540,10 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
     let ntp_executor = executor.clone();
     let ntp_controller = controller.clone();
     background_tasks.spawn(async move { ntp_executor.run_ntp(&ntp_controller).await });
-    run_script(settings.flags.value("post-up")).await?;
+    if let Err(error) = run_script(settings.flags.value("post-up")).await {
+        log_line("fatal", &format!("post-up script error: {error}"));
+        return Err(String::new());
+    }
 
     let restart = loop {
         tokio::select! {
@@ -571,8 +576,10 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
     executor.stop_tun().await;
     #[cfg(target_os = "linux")]
     executor.stop_firewall().await?;
-    if restart.is_none() {
-        run_script(settings.flags.value("post-down")).await?;
+    if restart.is_none()
+        && let Err(error) = run_script(settings.flags.value("post-down")).await
+    {
+        log_line("error", &format!("post-down script error: {error}"));
     }
     Ok(restart)
 }
@@ -581,27 +588,10 @@ async fn run_script(script: &str) -> Result<(), String> {
     if script.is_empty() {
         return Ok(());
     }
-    #[cfg(windows)]
-    let mut shell = {
-        let mut shell = Command::new("cmd");
-        shell.arg("/C");
-        shell
-    };
-    #[cfg(not(windows))]
-    let mut shell = {
-        let mut shell = Command::new("sh");
-        shell.arg("-c");
-        shell
-    };
-    let status = shell
-        .arg(script)
-        .status()
+    let script = script.to_owned();
+    tokio::task::spawn_blocking(move || command::exec_shell(&script).map(|_| ()))
         .await
-        .map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(format!("script exited with {status}"));
-    }
-    Ok(())
+        .map_err(|error| error.to_string())?
 }
 
 enum DaemonSignal {

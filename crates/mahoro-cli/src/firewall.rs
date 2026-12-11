@@ -1,7 +1,6 @@
 //! Linux policy routing and iptables rules installed by the daemon's TPROXY configuration.
 
 use std::net::SocketAddr;
-use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mahoro_core::config::RawConfig;
@@ -159,19 +158,8 @@ impl Invocation {
     }
 
     fn run(&self) -> Result<Vec<u8>, String> {
-        let command = || format!("{} {}", self.program, self.args.join(" "));
-        let output = Command::new(self.program)
-            .args(&self.args)
-            .output()
-            .map_err(|error| format!("{}: {error}", command()))?;
-        if output.status.success() {
-            return Ok(output.stdout);
-        }
-        Err(format!(
-            "{}: {}",
-            command(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        crate::command::exec(self.program, &self.args)
+            .map_err(|error| format!("{} {}: {error}", self.program, self.args.join(" ")))
     }
 }
 
@@ -237,7 +225,7 @@ impl Installed {
     }
 
     fn install(&mut self, plan: &Plan) -> Result<(), String> {
-        Invocation::new("iptables", &["-V"]).run().map_err(|_| {
+        crate::command::exec_cmd("iptables -V").map_err(|_| {
             "current operations system [linux] are not support iptables or command iptables does not exist".to_owned()
         })?;
         if !Invocation::new(
