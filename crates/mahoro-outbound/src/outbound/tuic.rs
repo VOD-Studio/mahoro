@@ -218,7 +218,7 @@ impl Tuic {
             max_open_streams.max(1)
         };
         let uuid = text("uuid")?
-            .and_then(|uuid| uuid::Uuid::parse_str(&uuid).ok())
+            .and_then(|uuid| mahoro_transport::uuid::parse_uuid(uuid.as_bytes()))
             .unwrap_or_default();
         let password = text("password")?.unwrap_or_default();
         let udp_relay_mode = if text("udp-relay-mode")?.as_deref() == Some("quic") {

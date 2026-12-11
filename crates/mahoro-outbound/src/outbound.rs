@@ -2688,8 +2688,7 @@ impl VmessAdapter {
         network: StreamNetwork,
         udp: bool,
     ) -> Result<Self, String> {
-        let uuid = Uuid::parse_str(uuid_str.trim())
-            .map_err(|e| format!("invalid VMess uuid `{uuid_str}`: {e}"))?;
+        let uuid = mahoro_transport::uuid::map_uuid(uuid_str);
         let security = VmessSecurity::parse(cipher).map_err(|e| e.to_string())?;
         Ok(Self {
             name,

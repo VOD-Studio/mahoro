@@ -7,11 +7,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
 use crate::socks5::SocksAddr;
+pub use crate::uuid::{map_uuid, map_uuid_bytes};
 
 pub mod encryption;
 pub mod vision;
@@ -30,29 +30,6 @@ pub const CMD_MUX: u8 = 3;
 pub const ATYP_IPV4: u8 = 1;
 pub const ATYP_DOMAIN: u8 = 2;
 pub const ATYP_IPV6: u8 = 3;
-
-/// Maps a VLESS credential to a UUID as mihomo does with UUIDMap.
-pub fn map_uuid(value: &str) -> Uuid {
-    map_uuid_bytes(value.as_bytes())
-}
-
-/// Maps URL credentials after percent decoding, including non-UTF-8 input.
-pub fn map_uuid_bytes(value: &[u8]) -> Uuid {
-    std::str::from_utf8(value)
-        .ok()
-        .and_then(|text| Uuid::parse_str(text).ok())
-        .unwrap_or_else(|| {
-            let mut digest = Sha1::new();
-            digest.update(Uuid::nil().as_bytes());
-            digest.update(value);
-            let hash = digest.finalize();
-            let mut bytes = [0; 16];
-            bytes.copy_from_slice(&hash[..16]);
-            bytes[6] = (bytes[6] & 0x0f) | 0x50;
-            bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            Uuid::from_bytes(bytes)
-        })
-}
 
 /// Optional VLESS protobuf Addons header (`message Addons { string Flow = 1; bytes Seed = 2; }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

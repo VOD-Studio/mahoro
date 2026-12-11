@@ -125,5 +125,5 @@ pub fn build_server_options<'a>(
 /// Matches Go's `uuid.FromStringOrNil` used in `listener/tuic/server.go`.
 #[must_use]
 pub fn parse_uuid_or_nil(value: &str) -> [u8; 16] {
-    uuid::Uuid::parse_str(value).map_or([0; 16], uuid::Uuid::into_bytes)
+    mahoro_transport::uuid::parse_uuid(value.as_bytes()).map_or([0; 16], uuid::Uuid::into_bytes)
 }
