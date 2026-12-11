@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Verify first successful upstream, cancellation and first-error DNS diagnostics."""
+
+import argparse
+from contextlib import ExitStack
+import errno
+from pathlib import Path
+import runpy
+import socketserver
+import struct
+import time
+
+
+CASES = Path(__file__).resolve().parent
+ROOT = CASES.parents[1]
+dns = runpy.run_path(str(CASES / "dns-routing-parity.py"))
+daemon, free_ports, request, serving, LOOPBACK = (
+    dns[name] for name in ("daemon", "free_ports", "request", "serving", "LOOPBACK")
+)
+FAST_A, SLOW_A = "192.0.2.31", "192.0.2.32"
+
+
+class Upstream(socketserver.BaseRequestHandler):
+    def handle(self):
+        wire, reply = self.request
+        name = wire[13:13 + wire[12]].decode()
+        fast = self.server.fast
+        if name == "first-answer":
+            delay, code = (0.03, 0) if fast else (1.25, 0)
+        elif name == "recover":
+            delay, code = (0.03, 2) if fast else (0.2, 0)
+        elif name == "first-refused":
+            delay, code = (0.03, 5) if fast else (0.2, 2)
+        elif name == "first-servfail":
+            delay, code = (0.2, 5) if fast else (0.03, 2)
+        elif name == "negative-answer":
+            delay, code = (0.03, 3) if fast else (1.25, 0)
+        else:
+            return
+        time.sleep(delay)
+        if code == 0:
+            answer = dns["response"](wire, FAST_A if fast else SLOW_A)
+        else:
+            question_end = wire.index(b"\0", 12) + 5
+            answer = wire[:2] + struct.pack("!5H", 0x8180 | code, 1, 0, 0, 0) + wire[12:question_end]
+        try:
+            reply.sendto(answer, self.client_address)
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
+
+
+def exercise(binary, endpoints):
+    ctl, mixed = free_ports(2)
+    first, second = (server.server_address[1] for server in endpoints)
+    config = f"""
+mixed-port: {mixed}
+mode: direct
+dns:
+  enable: true
+  nameserver: [{LOOPBACK}:{first}, {LOOPBACK}:{second}]
+  default-nameserver: [{LOOPBACK}:{first}]
+  nameserver-policy:
+    '+.local-rcode.test': rcode://refused
+"""
+    with daemon(binary, config, ctl, mixed):
+        for name, answer in (("first-answer", FAST_A), ("recover", SLOW_A)):
+            start = time.monotonic()
+            status, _, body = request(ctl, "GET", f"/dns/query?name={name}.test&type=A")
+            assert status == 200 and [record["data"] for record in body["Answer"]] == [answer], body
+            assert time.monotonic() - start < 1.0, (binary, name, "waited for slower upstream")
+        for name, code in (("first-refused", "REFUSED"), ("first-servfail", "SERVFAIL")):
+            status, _, body = request(ctl, "GET", f"/dns/query?name={name}.test&type=A")
+            assert (status, body) == (500, {"message": f"all DNS requests failed, first error: server failure: {code}"}), (status, body)
+        for name, code in (("negative-answer.test", 3), ("local-rcode.test", 5)):
+            status, _, body = request(ctl, "GET", f"/dns/query?name={name}&type=A")
+            assert status == 200 and body["Status"] == code, (status, body)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ref", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
+    parser.add_argument("--mahoro", type=Path, default=ROOT / "target/debug/mahoro")
+    parser.add_argument("--front-door", type=Path)
+    args = parser.parse_args()
+    with ExitStack() as stack:
+        endpoints = []
+        for fast in (True, False):
+            server = socketserver.ThreadingUDPServer((LOOPBACK, 0), Upstream)
+            server.fast = fast
+            stack.enter_context(serving(server))
+            endpoints.append(server)
+        for name, binary in (("mihomo", args.ref), ("mahoro", args.mahoro),
+                             ("front door", args.front_door)):
+            if binary is not None:
+                exercise(str(binary.resolve()), endpoints)
+                print(f"{name} DNS upstream selection: 6/6")
+
+
+if __name__ == "__main__":
+    main()

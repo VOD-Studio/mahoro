@@ -31,7 +31,6 @@ use percent_encoding::percent_decode_str;
 use rand::seq::{IndexedRandom, IteratorRandom};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
-use tokio::task::JoinSet;
 use url::{Host, Url};
 
 use crate::dhcp::DhcpPool;
@@ -42,6 +41,7 @@ use crate::dot::DotPool;
 use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
+use crate::picker::Picker;
 use crate::policy::DnsPolicy;
 use crate::quic_socket::{QuicSecurity, TlsUpstream, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
@@ -75,6 +75,10 @@ pub enum DnsError {
     NoNameServers,
     /// All upstream queries failed or timed out.
     ResolveFailed(String),
+    /// Every upstream in a query race failed.
+    AllUpstreamsFailed(Option<Box<Self>>),
+    /// A DNS server returned a transient failure that did not win the race.
+    UpstreamFailure(&'static str),
     /// A proxy-side DNS client returned an error.
     ProxyDnsFailed(String),
     /// The requested IPv4 or IPv6 family does not match the literal address.
@@ -101,6 +105,11 @@ impl fmt::Display for DnsError {
             Self::InvalidDomain(s) => write!(f, "invalid domain name: {s}"),
             Self::NoNameServers => f.write_str("no upstream nameservers configured"),
             Self::ResolveFailed(s) | Self::NoAddresses(s) => write!(f, "dns resolve failed: {s}"),
+            Self::AllUpstreamsFailed(Some(error)) => {
+                write!(f, "all DNS requests failed, first error: {error}")
+            }
+            Self::AllUpstreamsFailed(None) => f.write_str("all DNS requests failed"),
+            Self::UpstreamFailure(code) => write!(f, "server failure: {code}"),
             Self::ProxyDnsFailed(s) => write!(f, "all DNS requests failed, first error: {s}"),
             Self::IpVersionMismatch => f.write_str("dns resolve failed: IP version mismatch"),
             Self::Ipv6Disabled => f.write_str("dns resolve failed: IPv6 disabled"),
@@ -1336,16 +1345,17 @@ impl DnsResolver {
                 return Ok(response);
             }
             let query_bytes = query_bytes?;
-            let mut set = JoinSet::new();
+            let mut set = Picker::with_timeout(options.timeout);
             for server in servers {
                 let bytes = query_bytes.clone();
                 let options = options.clone();
                 set.spawn(async move {
                     let (server, options) = (&server, &options);
-                    exchange_with_options(server, bytes, |wire| async move {
+                    let message = exchange_with_options(server, bytes, |wire| async move {
                         exchange_upstream(server, &wire, options).await
                     })
-                    .await
+                    .await?;
+                    acceptable_upstream_answer(message)
                 });
             }
             first_upstream_answer(set).await
@@ -1367,24 +1377,24 @@ impl DnsResolver {
     }
 }
 
-async fn first_upstream_answer(
-    mut set: JoinSet<Result<Message, DnsError>>,
-) -> Result<Message, DnsError> {
-    let mut last_err = DnsError::NoNameServers;
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(msg)) => {
-                let code = msg.metadata.response_code;
-                if !matches!(code, ResponseCode::ServFail | ResponseCode::Refused) {
-                    return Ok(msg);
-                }
-                last_err = DnsError::ResolveFailed(format!("upstream returned rcode {code:?}"));
-            }
-            Ok(Err(err)) => last_err = err,
-            Err(join_err) => last_err = DnsError::ResolveFailed(join_err.to_string()),
-        }
+fn acceptable_upstream_answer(message: Message) -> Result<Message, DnsError> {
+    match message.metadata.response_code {
+        ResponseCode::ServFail => Err(DnsError::UpstreamFailure("SERVFAIL")),
+        ResponseCode::Refused => Err(DnsError::UpstreamFailure("REFUSED")),
+        _ => Ok(message),
     }
-    Err(last_err)
+}
+
+async fn first_upstream_answer(set: Picker<Message, DnsError>) -> Result<Message, DnsError> {
+    set.wait(
+        |error| DnsError::ResolveFailed(error.to_string()),
+        || DnsError::ResolveFailed("context deadline exceeded".into()),
+    )
+    .await
+    .map_err(|error| match error {
+        Some(error @ DnsError::ProxyDnsFailed(_)) => error,
+        error => DnsError::AllUpstreamsFailed(error.map(Box::new)),
+    })
 }
 
 async fn choose_fallback(
@@ -1591,7 +1601,7 @@ async fn bootstrap_lookup(
             let mut options = options.clone();
             options.bootstrap_query = true;
             async move {
-                let mut set = JoinSet::new();
+                let mut set = Picker::with_timeout(options.timeout);
                 for server in &options.bootstrap.servers {
                     let addr = server.socket_addr();
                     if addr.is_none() && server.protocol != NameServerProtocol::System {
@@ -1602,10 +1612,11 @@ async fn bootstrap_lookup(
                     let options = options.clone();
                     set.spawn(async move {
                         let (server, options) = (&server, &options);
-                        exchange_with_options(server, wire, |wire| async move {
+                        let message = exchange_with_options(server, wire, |wire| async move {
                             exchange_upstream_at(server, &wire, options, addr.as_slice()).await
                         })
-                        .await
+                        .await?;
+                        acceptable_upstream_answer(message)
                     });
                 }
                 first_upstream_answer(set).await
@@ -1991,7 +2002,7 @@ async fn exchange_udp_addresses(
     };
     let bind_interface = interface.is_some() && route.is_none();
     let query: Arc<[u8]> = query.into();
-    let mut pending = JoinSet::new();
+    let mut pending = Picker::with_timeout(timeout);
     for &addr in servers {
         let query = query.clone();
         let dialer = dialer.clone();
@@ -2007,7 +2018,7 @@ async fn exchange_udp_addresses(
                     .as_ref()
                     .map(|(router, name)| (router.as_ref(), name.as_str())),
             };
-            exchange_udp(&upstream, &query, timeout).await
+            acceptable_upstream_answer(exchange_udp(&upstream, &query, timeout).await?)
         });
     }
     first_upstream_answer(pending).await

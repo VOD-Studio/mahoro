@@ -8,6 +8,7 @@ mod dot;
 pub mod fakeip;
 pub mod fallback;
 pub mod hosts;
+mod picker;
 pub mod policy;
 mod quic_socket;
 pub mod resolver;
