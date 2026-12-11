@@ -9,12 +9,13 @@ import runpy
 import socket
 import socketserver
 import tempfile
+import time
 
 
 socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
-daemon, free_ports, request, serving, target, exchange, connection, start_client = (
+daemon, free_ports, request, serving, target, exchange, connection, start_client, no_reply = (
     socks[name] for name in ("daemon", "free_ports", "request", "serving", "target", "exchange",
-                             "connection", "start_client")
+                             "connection", "start_client", "no_reply")
 )
 LOOPBACK = socks["LOOPBACK"]
 
@@ -27,9 +28,25 @@ class UdpEndpointV6(UdpEndpoint):
     address_family = socket.AF_INET6
 
 
+def wait_for_route(mixed, destination, name):
+    deadline = time.monotonic() + 5
+    while True:
+        # The controller can answer before the UDP route is ready. Keep the
+        # probe on its own source socket so it does not affect traffic counters.
+        with ExitStack() as probes:
+            probe = start_client(probes, seconds=0.2)
+            try:
+                exchange(probe, mixed, destination, b"ready")
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Snell route {name} did not relay a readiness datagram") from None
+            else:
+                return
+
+
 def verify(binary, original, primary, alternate, ipv6, version, inbound):
     client_binary, relay_binary = (original, binary) if inbound else (binary, original)
-    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, *ports = free_ports(9)
+    ctl, mixed, relay_ctl, relay_mixed, hop_ctl, hop_mixed, disabled_port, *ports = free_ports(10)
     listeners = []
     nodes = []
     modes = ("default", "unshaped", "unsafe-raw") if version == 6 else ("plain", "http", "tls")
@@ -41,9 +58,15 @@ def verify(binary, original, primary, alternate, ipv6, version, inbound):
         elif mode != "plain":
             options["obfs-opts"] = {"mode": mode, "host": "fixture.test"}
         nodes.append(options | {"server": LOOPBACK})
-        listeners.append(options | {"listen": LOOPBACK, "proxy": "Relay"})
+        listener = options | {"listen": LOOPBACK, "proxy": "Relay"}
+        if port == ports[0]:
+            del listener["udp"]
+        listeners.append(listener)
+    disabled = {"name": "disabled", "port": disabled_port}
+    listeners.append(listeners[0] | disabled | {"udp": False})
     nodes.append(nodes[0] | {"name": "chained", "dialer-proxy": "hop"})
     names = [node["name"] for node in nodes]
+    nodes.append(nodes[0] | disabled)
     nodes.append({"type": "socks5", "name": "hop", "server": LOOPBACK, "port": hop_mixed})
     relay = f"""mixed-port: {relay_mixed}
 mode: rule
@@ -57,7 +80,7 @@ mode: rule
 log-level: warning
 hosts: {{udp-target.test: {LOOPBACK}}}
 proxies: {json.dumps(nodes)}
-proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
+proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([*names, "disabled"])}}}]
 rules: ['MATCH,Choose']
 """
     hop = f"mixed-port: {hop_mixed}\nmode: direct\nlog-level: warning\n"
@@ -74,6 +97,7 @@ rules: ['MATCH,Choose']
             status, _, info = request(ctl, "GET", f"/proxies/{name}")
             assert status == 200 and info["udp"] and info["uot"], info
             assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            wait_for_route(mixed, first, name)
             with ExitStack() as clients:
                 client = start_client(clients)
                 source = exchange(client, mixed, first, largest)
@@ -98,7 +122,15 @@ rules: ['MATCH,Choose']
                 connection(ctl, client, wanted=False)
                 exchange(client, mixed, first, b"reopen")
                 assert connection(ctl, client)["id"] != tracked["id"]
-            print(f"{binary}: {name} Snell v{version} UDP passed", flush=True)
+            detail = " (listener default)" if name in {modes[0], "chained"} else ""
+            print(f"{binary}: {name} Snell v{version} UDP passed{detail}", flush=True)
+        with socket.create_connection((LOOPBACK, disabled_port), timeout=2):
+            pass  # The listener is bound with UDP explicitly disabled.
+        assert request(ctl, "PUT", "/proxies/Choose", {"name": "disabled"})[0] == 204
+        with ExitStack() as clients:
+            client = start_client(clients, seconds=0.3)
+            no_reply(client, mixed, b"\0\0\0" + first + b"UDP explicitly disabled")
+        print(f"{binary}: Snell v{version} explicit UDP disable passed", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 

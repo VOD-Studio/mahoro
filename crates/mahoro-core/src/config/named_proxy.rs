@@ -648,7 +648,7 @@ impl NamedProxyConfig {
                 version => version,
             };
             let mode = collect_error(&mut errors, decode_text(&fields, "mode", "mode"));
-            let udp = collect_error(&mut errors, decode_flag(&fields, "udp", false));
+            let udp = collect_error(&mut errors, decode_udp(&fields));
             let obfs_mode = collect_error(&mut errors, decode_snell_obfs(fields.get("obfs-opts")));
             snell = Some(NamedSnell {
                 psk,
