@@ -14,7 +14,6 @@ VALID_UPSTREAM = '    jls-upstream: {addr: "127.0.0.1:9"}\n'
 LISTENER = "listeners:\n  - name: fixture\n    type: shadowquic\n"
 MISSING_ADDR = "'jls-upstream' has unset fields: addr"
 REQUIRED_UPSTREAM = "'' has unset fields: jls-upstream"
-INVALID_VERSION = 'unsupported QUIC version "v3" (supported: v1, v2)'
 
 
 def wrong_type(field, expected, actual):
@@ -78,25 +77,18 @@ CASES = (
     ("numeric version and aliases", VALID_UPSTREAM + "    quic-versions: [1, v2, ' RFC_9369 ']\n", None),
     ("null version list", VALID_UPSTREAM + "    quic-versions: null\n", None),
     ("empty version list", VALID_UPSTREAM + "    quic-versions: []\n", None),
+    ("unknown version label", VALID_UPSTREAM + "    quic-versions: [v3]\n", None),
+    ("null version entry", VALID_UPSTREAM + "    quic-versions: [null]\n", None),
 )
 
 
-def verify(binary, is_original):
+def verify(binary):
     with tempfile.TemporaryDirectory(prefix="shadowquic-listener-config-") as directory:
         home = Path(directory)
         config = home / "config.yaml"
         fallback = home / "fallback.log"
         env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        cases = (*CASES, (
-            "semantic version with valid address",
-            VALID_UPSTREAM + "    quic-versions: [v3]\n",
-            None if is_original else INVALID_VERSION,
-        ), (
-            "null version entry",
-            VALID_UPSTREAM + "    quic-versions: [null]\n",
-            None if is_original else 'unsupported QUIC version "" (supported: v1, v2)',
-        ))
-        for name, payload, diagnostic in cases:
+        for name, payload, diagnostic in CASES:
             contents = (LISTENER + payload).encode()
             config.write_bytes(contents)
             for source, options, stdin in (
@@ -116,7 +108,7 @@ def verify(binary, is_original):
                                 for line in output.splitlines() if " msg=\"listener 0:" in line]
                     assert messages == [f"listener 0: {diagnostic}"], context
                 assert not fallback.exists() or not fallback.read_bytes(), context
-    print(f"{binary}: {len(cases)} listener cases passed through file, stdin and Base64", flush=True)
+    print(f"{binary}: {len(CASES)} listener cases passed through file, stdin and Base64", flush=True)
 
 
 def main():
@@ -125,10 +117,10 @@ def main():
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
-    verify(args.original.resolve(), is_original=True)
+    verify(args.original.resolve())
     for binary in (args.build, args.front_door):
         if binary is not None:
-            verify(binary.resolve(), is_original=False)
+            verify(binary.resolve())
 
 
 if __name__ == "__main__":

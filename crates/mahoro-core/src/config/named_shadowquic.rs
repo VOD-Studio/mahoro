@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder, parse_go_uint};
 use mahoro_transport::shadowquic::{
-    CongestionOptions, ServerBandwidth, ServerOptions, parse_versions,
+    CongestionOptions, ServerBandwidth, ServerOptions, parse_version_labels,
 };
 
 use super::diagnostic;
@@ -12,7 +12,8 @@ use super::split_tunnel_address;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedShadowQuic {
-    pub server: ServerOptions,
+    server: ServerOptions,
+    version_labels: Option<Vec<String>>,
     pub upstream: String,
     pub proxy: String,
 }
@@ -52,8 +53,7 @@ impl NamedShadowQuic {
         {
             upstream_errors.push("'jls-upstream' has unset fields: addr".to_owned());
         }
-        let invalid_upstream = !upstream_errors.is_empty();
-        if invalid_upstream {
+        if !upstream_errors.is_empty() {
             errors.push(
                 diagnostic::format_without_arguments(&upstream_errors.join(",")).into_owned(),
             );
@@ -70,12 +70,6 @@ impl NamedShadowQuic {
             alpn.push("h3".to_owned());
         }
         let version_labels = decode_string_list(fields, "quic-versions")?;
-        // Continue checking option types after nested decode errors.
-        let versions = if invalid_upstream {
-            Vec::new()
-        } else {
-            parse_versions(&version_labels)?
-        };
         let congestion = match fields.get("congestion-controller") {
             None | Some(DynValue::Null) => "bbr".to_owned(),
             Some(_) => text("congestion-controller")?,
@@ -105,7 +99,7 @@ impl NamedShadowQuic {
         Ok(Self {
             server: ServerOptions {
                 alpn,
-                versions,
+                versions: Vec::new(),
                 zero_rtt: decode_flag(fields, "zero-rtt", true)?,
                 max_idle_time: Duration::from_millis(unsigned("max-idle-time", 30_000)?),
                 stream_window: unsigned("recv-window-conn", 0)?,
@@ -117,9 +111,27 @@ impl NamedShadowQuic {
                 upstream_sni,
                 rate_limit,
             },
+            version_labels,
             upstream,
             proxy,
         })
+    }
+
+    /// Resolves the listener's QUIC versions when the daemon starts it.
+    pub fn server_options(&self) -> Result<ServerOptions, String> {
+        if self.upstream.trim().is_empty() {
+            return Err("shadowquic: jls-upstream.addr is required".to_owned());
+        }
+        let versions = parse_version_labels(self.version_labels.as_deref().unwrap_or_default())
+            .map_err(|label| {
+                format!(
+                    "unsupported QUIC version {} (supported: v1, v2)",
+                    diagnostic::quote(label)
+                )
+            })?;
+        let mut server = self.server.clone();
+        server.versions = versions;
+        Ok(server)
     }
 }
 

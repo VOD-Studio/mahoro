@@ -916,7 +916,13 @@ impl Executor {
         dns.update(rx.clone()).await;
         let mut named_proxy = named_proxy::ProxyListeners::default();
         named_proxy
-            .update(config.named_proxy, rx.clone(), &home, &udp_sessions)
+            .update(
+                config.named_proxy,
+                rx.clone(),
+                &home,
+                &udp_sessions,
+                &outbound_logs,
+            )
             .await;
         let mut global_shadowsocks = named_proxy::GlobalShadowsocks::default();
         let raw = sender.borrow().running.raw.clone();
@@ -1101,6 +1107,7 @@ impl Executor {
                 self.live.subscribe(),
                 &self.home,
                 &self.udp_sessions,
+                &self.outbound_logs,
             )
             .await;
         if reload_global_proxies {

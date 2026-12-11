@@ -91,9 +91,15 @@ impl CongestionOptions {
 }
 
 pub fn parse_versions(values: &[String]) -> Result<Vec<u32>, String> {
+    parse_version_labels(values)
+        .map_err(|value| format!("unsupported QUIC version {value:?} (supported: v1, v2)"))
+}
+
+/// Parses versions in order and returns the first unsupported label unchanged.
+pub fn parse_version_labels(values: &[String]) -> Result<Vec<u32>, &str> {
     let mut versions = Vec::new();
     for label in values {
-        let version = parse_version(label)?;
+        let version = parse_version(label).ok_or(label.as_str())?;
         if !versions.contains(&version) {
             versions.push(version);
         }
@@ -104,13 +110,11 @@ pub fn parse_versions(values: &[String]) -> Result<Vec<u32>, String> {
     Ok(versions)
 }
 
-fn parse_version(value: &str) -> Result<u32, String> {
+fn parse_version(value: &str) -> Option<u32> {
     match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "v1" | "1" | "rfc9000" | "rfc-9000" => Ok(1),
-        "v2" | "2" | "rfc9369" | "rfc-9369" => Ok(quinn_proto_jls::QUIC_VERSION_2),
-        _ => Err(format!(
-            "unsupported QUIC version {value:?} (supported: v1, v2)"
-        )),
+        "v1" | "1" | "rfc9000" | "rfc-9000" => Some(1),
+        "v2" | "2" | "rfc9369" | "rfc-9369" => Some(quinn_proto_jls::QUIC_VERSION_2),
+        _ => None,
     }
 }
 

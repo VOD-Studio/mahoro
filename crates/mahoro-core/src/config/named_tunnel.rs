@@ -71,7 +71,8 @@ impl NamedTunnelConfig {
         let mut errors = Vec::new();
 
         // The reference decoder visits TunnelOption before its embedded BaseOption.
-        let network = collect_error(&mut errors, decode_string_list(&fields, "network"));
+        let network =
+            collect_error(&mut errors, decode_string_list(&fields, "network")).unwrap_or_default();
         let target = collect_error(&mut errors, decode_text(&fields, "target", "target"));
         let NamedListenerConfig {
             name,
@@ -195,9 +196,9 @@ pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {
 pub(super) fn decode_string_list(
     fields: &StructureDecoder<'_>,
     key: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Option<Vec<String>>, String> {
     let entries = match fields.get(key) {
-        None | Some(DynValue::Null) => return Ok(Vec::new()),
+        None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Seq(entries)) => entries,
         _ => return Err(format!("'{key}' is not a slice")),
     };
@@ -215,7 +216,6 @@ pub(super) fn decode_string_list(
     }
     fields
         .get_string_slice_opt(key)
-        .map(Option::unwrap_or_default)
         .map_err(|error| error.to_string())
 }
 

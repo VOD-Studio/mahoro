@@ -15,8 +15,10 @@ use std::time::Duration;
 
 #[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
+use mahoro_common::constant::LogLevel;
 use mahoro_core::config::{
-    GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol, ShadowTls,
+    GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol,
+    NamedShadowQuic, ShadowTls,
 };
 use mahoro_inbound::anytls::AnyTlsService;
 use mahoro_inbound::http::handle_http_route;
@@ -35,10 +37,11 @@ use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
+use mahoro_transport::shadowquic::ServerOptions as ShadowQuicOptions;
 use mahoro_transport::{mekya, mkcp};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{BoundListener, ListenerTransport, Live, bind_endpoint, named_endpoint};
@@ -46,6 +49,8 @@ use super::{BoundListener, ListenerTransport, Live, bind_endpoint, named_endpoin
 #[derive(Default)]
 pub(super) struct ProxyListeners {
     entries: HashMap<String, ActiveProxyListener>,
+    // Mihomo retains a closed listener's config when its replacement cannot start.
+    closed_configs: HashMap<String, Arc<NamedProxyConfig>>,
 }
 
 struct ActiveProxyListener {
@@ -54,6 +59,7 @@ struct ActiveProxyListener {
     tls: Option<tls::ProxyTls>,
     auth: Authentication,
     realm: Option<realm::Service>,
+    shadowquic: Option<ShadowQuicOptions>,
 }
 
 struct ListenerTask {
@@ -278,11 +284,15 @@ impl ProxyListeners {
         live: watch::Receiver<Arc<Live>>,
         home: &Path,
         udp_sessions: &SocksUdpSessions,
+        logs: &mpsc::Sender<(LogLevel, String)>,
     ) {
         let desired: HashMap<_, _> = listeners
             .iter()
             .map(|config| (&config.listener.name, config))
             .collect();
+        self.closed_configs
+            .retain(|name, _| desired.contains_key(name));
+        let mut replaced_configs = HashMap::new();
         let mut retired: Vec<_> = self
             .entries
             .extract_if(|name, active| {
@@ -290,7 +300,16 @@ impl ProxyListeners {
                     .get(name)
                     .is_none_or(|config| *config != active.config.as_ref())
             })
-            .flat_map(|(_, active)| active.tasks.into_values())
+            .flat_map(|(name, active)| {
+                if !active.tasks.is_empty()
+                    && desired
+                        .get(&name)
+                        .is_some_and(|config| config.shadowquic.is_some())
+                {
+                    replaced_configs.insert(name, active.config);
+                }
+                active.tasks.into_values()
+            })
             .collect();
         for listener in &mut retired {
             if let Some(stop) = listener.stop.take() {
@@ -305,9 +324,37 @@ impl ProxyListeners {
 
         let options = live.borrow().running.raw.tcp_listen_options();
         for config in listeners {
-            let active = match self.entries.entry(config.listener.name.clone()) {
+            let name = &config.listener.name;
+            if self
+                .closed_configs
+                .get(name)
+                .is_some_and(|old| old.as_ref() == &config)
+            {
+                continue;
+            }
+            let active = match self.entries.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
+                    let shadowquic = match config
+                        .shadowquic
+                        .as_ref()
+                        .map(NamedShadowQuic::server_options)
+                        .transpose()
+                    {
+                        Ok(server) => server,
+                        Err(error) => {
+                            if let Some(previous) = replaced_configs.remove(name) {
+                                self.closed_configs.insert(name.clone(), previous);
+                            }
+                            let message = format!("Listener {name} listen err: {error}");
+                            if let Err(error) = logs.try_send((LogLevel::Error, message))
+                                && live.borrow().running.raw.log_level != LogLevel::Silent
+                            {
+                                crate::log_line("error", &error.into_inner().1);
+                            }
+                            continue;
+                        }
+                    };
                     let auth = match Authentication::from_config(&config, udp_sessions) {
                         Ok(auth) => auth,
                         Err(error) => {
@@ -329,12 +376,14 @@ impl ProxyListeners {
                             continue;
                         }
                     };
+                    self.closed_configs.remove(name);
                     entry.insert(ActiveProxyListener {
                         config: Arc::new(config),
                         tasks: HashMap::new(),
                         tls,
                         auth,
                         realm,
+                        shadowquic,
                     })
                 }
             };
@@ -463,8 +512,10 @@ impl ProxyListeners {
                             closing,
                         ))
                     }
-                    (BoundListener::Udp(socket), None, _) if active.config.shadowquic.is_some() => {
-                        match shadowquic::spawn(socket, active.config.clone(), live.clone()) {
+                    (BoundListener::Udp(socket), None, _) if active.shadowquic.is_some() => {
+                        let server = active.shadowquic.as_ref().expect("ShadowQUIC options");
+                        match shadowquic::spawn(socket, server, active.config.clone(), live.clone())
+                        {
                             Ok((task, close)) => {
                                 stop = Some(close);
                                 task

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mahoro_core::config::{NamedProxyConfig, split_tunnel_address};
 use mahoro_inbound::{ProxyConnection, shadowquic};
-use mahoro_transport::shadowquic::{FallbackFlow, Server};
+use mahoro_transport::shadowquic::{FallbackFlow, Server, ServerOptions};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -14,22 +14,14 @@ use super::{Live, route};
 
 pub(super) fn spawn(
     socket: UdpSocket,
+    options: &ServerOptions,
     config: Arc<NamedProxyConfig>,
     live: watch::Receiver<Arc<Live>>,
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
-    let options = config
-        .shadowquic
-        .as_ref()
-        .expect("ShadowQUIC listener options");
-    if options.upstream.trim().is_empty() {
-        return Err(io::Error::other(
-            "shadowquic: jls-upstream.addr is required",
-        ));
-    }
     let local = socket.local_addr()?;
     let (server, fallback) = Server::bind(
         socket.into_std()?,
-        &options.server,
+        options,
         config.users.as_deref().unwrap_or_default(),
     )?;
     let (stop, closing) = oneshot::channel();
