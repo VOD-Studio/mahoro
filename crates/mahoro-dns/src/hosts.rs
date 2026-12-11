@@ -72,8 +72,16 @@ impl HostsTable {
 
     /// Inserts a custom host mapping pattern (exact, `*.`, `.`, `+.`) into the trie.
     pub fn insert(&mut self, pattern: &str, values: Vec<HostValue>) -> Result<(), DomainError> {
-        let normalized = pattern.trim_end_matches('.');
-        self.trie.insert(normalized, values)
+        self.insert_pattern(pattern.trim_end_matches('.'), values)
+    }
+
+    /// Inserts a configured pattern with the domain trie's original validation.
+    pub fn insert_pattern(
+        &mut self,
+        pattern: &str,
+        values: Vec<HostValue>,
+    ) -> Result<(), DomainError> {
+        self.trie.insert(pattern, values)
     }
 
     /// Inserts a single IP or domain alias for `pattern`.
@@ -101,6 +109,14 @@ impl HostsTable {
 
     pub(crate) fn lookup_configured(&self, host: &str) -> Option<Vec<HostValue>> {
         self.trie.search(host).cloned()
+    }
+
+    /// Returns the immediate alias in the configured hosts table, if present.
+    pub fn configured_alias(&self, host: &str) -> Option<&str> {
+        match self.trie.search(host)?.as_slice() {
+            [HostValue::Domain(alias)] => Some(alias),
+            _ => None,
+        }
     }
 
     /// Reverse-looks up hostnames associated with `ip` in the system hosts file.

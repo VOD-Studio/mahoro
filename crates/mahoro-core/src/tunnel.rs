@@ -19,7 +19,7 @@ use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
-use mahoro_dns::hosts::{HostValue, HostsTable};
+use mahoro_dns::hosts::HostValue;
 use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
@@ -38,7 +38,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
 use crate::cache::CacheStore;
-use crate::config::{NamedProxyConfig, RawConfig, StringOrVec, ValidatedConfig};
+use crate::config::{NamedProxyConfig, RawConfig, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
 use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
@@ -286,30 +286,7 @@ impl Tunnel {
         let geo = Arc::new(GeoRuntime::new(raw, home, &geo_rules)?);
         let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
 
-        // Build DNS resolver from RawConfig
-        let mut hosts = HostsTable::new(raw.dns.use_system_hosts);
-        let _ = hosts.insert_str("localhost", "127.0.0.1");
-        for (domain, val) in &raw.hosts {
-            match val {
-                StringOrVec::Single(s) => {
-                    let _ = hosts.insert_str(domain, s);
-                }
-                StringOrVec::List(items) => {
-                    let parsed: Vec<mahoro_dns::hosts::HostValue> = items
-                        .iter()
-                        .filter_map(|v| match v {
-                            mahoro_common::structure::DynValue::String(s) => {
-                                Some(mahoro_dns::hosts::HostValue::parse(s))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if !parsed.is_empty() {
-                        let _ = hosts.insert(domain, parsed);
-                    }
-                }
-            }
-        }
+        let hosts = crate::hosts_config::parse_hosts(raw)?;
 
         let direct_nameservers = crate::dns_config::parse_nameservers(
             raw.dns.direct_nameserver.iter().map(String::as_str),

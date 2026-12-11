@@ -1053,8 +1053,16 @@ impl DnsResolver {
                 HostValue::Domain(target) => Some(target),
                 _ => None,
             }) {
-                let target = Name::from_utf8(format!("{}.", target.trim_end_matches('.')))
-                    .map_err(|error| DnsError::InvalidDomain(error.to_string()))?;
+                let target = target.trim_end_matches('.');
+                let target = if !target.contains('\\') {
+                    // Configured host aliases preserve their DNS label bytes.
+                    Name::from_labels(target.split('.').map(str::as_bytes))
+                } else if target.is_ascii() {
+                    Name::from_ascii(format!("{target}."))
+                } else {
+                    Name::from_utf8(format!("{target}."))
+                }
+                .map_err(|error| DnsError::InvalidDomain(error.to_string()))?;
                 let mut response = if qtype == RecordType::CNAME {
                     build_ip_response(req, question, &[], 0)
                 } else {
@@ -1319,10 +1327,7 @@ impl DnsResolver {
     /// Looks up the configured alias before the destination is matched against domain rules.
     #[must_use]
     pub fn host_alias(&self, host: &str) -> Option<String> {
-        match self.config.hosts.lookup_configured(host)?.as_slice() {
-            [HostValue::Domain(alias)] => Some(alias.clone()),
-            _ => None,
-        }
+        self.config.hosts.configured_alias(host).map(str::to_owned)
     }
 
     /// Returns the active persistent allocation range for IPv4 and IPv6, respectively.

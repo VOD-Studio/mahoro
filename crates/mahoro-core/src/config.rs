@@ -105,7 +105,7 @@ impl ConfigError {
     }
 }
 
-/// Polymorphic string or list-of-strings YAML field (`hosts`, `nameserver-policy`).
+/// Polymorphic string or sequence YAML field used in DNS policy.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum StringOrVec {
@@ -174,7 +174,8 @@ pub struct RawConfig {
     pub rules: Vec<String>,
     pub sub_rules: IndexMap<String, Vec<String>>,
     pub listeners: Vec<IndexMap<String, DynValue>>,
-    pub hosts: IndexMap<String, StringOrVec>,
+    #[serde(deserialize_with = "deserialize_hosts")]
+    pub hosts: IndexMap<String, DynValue>,
     pub dns: RawDns,
     pub ntp: RawNtp,
     pub tun: RawTun,
@@ -402,6 +403,13 @@ pub struct RawDns {
     pub proxy_server_nameserver_policy: IndexMap<String, StringOrVec>,
     pub direct_nameserver: Vec<String>,
     pub direct_nameserver_follow_policy: bool,
+}
+
+fn deserialize_hosts<'de, D>(deserializer: D) -> Result<IndexMap<String, DynValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 fn deserialize_dns_policy<'de, D>(
