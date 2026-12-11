@@ -347,9 +347,24 @@ impl Endpoint {
                 } else {
                     Some(self.config.prepare_early_client().await?)
                 };
-                return self
+                let result = self
                     .connect_split_mode(&client, *mode, path_root, &mut early)
                     .await;
+                if result.is_err()
+                    && let Some(pool) = pool
+                {
+                    let mut cached = pool
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cached
+                        .as_ref()
+                        .is_some_and(|cached| cached.client.shares_transport(&client))
+                    {
+                        cached.take();
+                        client.clear_idle();
+                    }
+                }
+                return result;
             }
             let stream = self.dial_tcp(target.port, context).await?;
             let peer = stream.as_ref().remote_ip();
@@ -441,6 +456,8 @@ impl Endpoint {
                 authorization,
                 dial,
             )?
+        } else if pool.is_some() && env_proxy.is_none() {
+            SplitClient::new_reused(&target.host_header, tls, dial)?
         } else {
             SplitClient::new(&target.host_header, tls, dial)?
         };

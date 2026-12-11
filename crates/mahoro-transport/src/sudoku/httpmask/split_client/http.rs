@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use tower_service::Service;
 use crate::http_connection::{HttpConnection, HttpExecutor, captured_peer};
 use crate::sing_mux::MuxStream;
 
+use super::super::preconnect::PreparedSockets;
 use super::super::split_authorize::parse_response;
 use super::super::split_codec::SplitMode;
 use super::REQUEST_TIMEOUT;
@@ -43,6 +44,7 @@ pub type SplitDial =
 struct Connector {
     dial: SplitDial,
     forward_proxy: bool,
+    prepared: Option<Arc<PreparedSockets<SplitDialed>>>,
 }
 
 impl Service<Uri> for Connector {
@@ -55,21 +57,29 @@ impl Service<Uri> for Connector {
     }
 
     fn call(&mut self, _url: Uri) -> Self::Future {
-        let dial = (self.dial)();
-        let forward_proxy = self.forward_proxy;
+        let connector = self.clone();
         Box::pin(async move {
-            let dialed = dial.await?;
+            let prepared = if let Some(pool) = &connector.prepared {
+                pool.take().await
+            } else {
+                None
+            };
+            let dialed = match prepared {
+                Some(dialed) => dialed,
+                None => (connector.dial)().await?,
+            };
             Ok(TokioIo::new(
                 HttpConnection::new(dialed.stream, dialed.http2)
                     .with_peer(dialed.peer)
-                    .with_forward_proxy(forward_proxy),
+                    .with_forward_proxy(connector.forward_proxy),
             ))
         })
     }
 }
 
 pub(super) struct Transport {
-    pool: Client<Connector, Full<Bytes>>,
+    pool: Mutex<Client<Connector, Full<Bytes>>>,
+    connector: Connector,
     authority: Authority,
     host: HeaderValue,
     scheme: Scheme,
@@ -83,7 +93,11 @@ struct ForwardProxy {
 
 impl Transport {
     pub(super) fn new(authority: &str, tls: bool, dial: SplitDial) -> io::Result<Self> {
-        Self::with_host(authority, authority, tls, dial, None)
+        Self::with_host(authority, authority, tls, dial, None, false)
+    }
+
+    pub(super) fn new_reused(authority: &str, tls: bool, dial: SplitDial) -> io::Result<Self> {
+        Self::with_host(authority, authority, tls, dial, None, true)
     }
 
     pub(super) fn new_forward_proxy(
@@ -102,6 +116,7 @@ impl Transport {
             false,
             dial,
             Some(ForwardProxy { authorization }),
+            false,
         )
     }
 
@@ -111,26 +126,37 @@ impl Transport {
         tls: bool,
         dial: SplitDial,
         forward_proxy: Option<ForwardProxy>,
+        preconnect: bool,
     ) -> io::Result<Self> {
         let host = HeaderValue::from_str(host).map_err(invalid_input)?;
         let authority = authority.parse().map_err(invalid_input)?;
         let closed = CancellationToken::new();
-        let pool = Client::builder(HttpExecutor(closed.clone()))
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
-            .build(Connector {
-                dial,
-                forward_proxy: forward_proxy.is_some(),
-            });
+        let connector = Connector {
+            dial,
+            forward_proxy: forward_proxy.is_some(),
+            prepared: preconnect.then(|| Arc::new(PreparedSockets::new())),
+        };
+        let pool = Mutex::new(new_pool(connector.clone(), closed.clone()));
         Ok(Self {
             pool,
+            connector,
             authority,
             host,
             scheme: if tls { Scheme::HTTPS } else { Scheme::HTTP },
             forward_proxy,
             closed,
         })
+    }
+
+    pub(super) fn clear_idle(&self) {
+        if let Some(prepared) = &self.connector.prepared {
+            prepared.clear_idle();
+        }
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pool = new_pool(self.connector.clone(), self.closed.clone());
     }
 
     pub(super) async fn authorize(
@@ -153,12 +179,17 @@ impl Transport {
             path.push_str("?ed=");
             URL_SAFE_NO_PAD.encode_string(early, &mut path);
         }
+        let _preparation = self.connector.prepared.as_ref().map(|prepared| {
+            let dial = self.connector.dial.clone();
+            prepared.start(None, move || dial())
+        });
         let mut retry_delay = Duration::from_millis(50);
         let mut retries = 2;
         let (response, peer) = loop {
             match self.request(mode, Method::GET, &path, Bytes::new()).await {
                 Ok(result) => break result,
                 Err(error) if retries != 0 && is_transient(&error, false) => {
+                    self.clear_idle();
                     sleep(retry_delay).await;
                     retry_delay *= 2;
                     retries -= 1;
@@ -230,7 +261,12 @@ impl Transport {
             );
         }
         let mut capture = capture_connection(&mut req);
-        let response = timeout(REQUEST_TIMEOUT, self.pool.request(req))
+        let pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let response = timeout(REQUEST_TIMEOUT, pool.request(req))
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -278,8 +314,19 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
+        if let Some(prepared) = &self.connector.prepared {
+            prepared.close();
+        }
         self.closed.cancel();
     }
+}
+
+fn new_pool(connector: Connector, closed: CancellationToken) -> Client<Connector, Full<Bytes>> {
+    Client::builder(HttpExecutor(closed))
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(32)
+        .build(connector)
 }
 
 pub(super) struct Authorized {
@@ -398,6 +445,7 @@ mod tests {
 
     use http::{HeaderValue, StatusCode};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Barrier;
     use tokio::time::timeout;
 
     use super::{SplitDial, SplitDialed, SplitMode, Transport, check_status, is_transient};
@@ -542,6 +590,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authorized.paths.pull, "/cover/stream?token=key_1");
+    }
+
+    #[tokio::test]
+    async fn reused_authorization_prepares_three_carriers_before_the_first_response() {
+        let dials = Arc::new(Barrier::new(3));
+        let dial: SplitDial = Arc::new(move || {
+            let dials = dials.clone();
+            Box::pin(async move {
+                dials.wait().await;
+                let (client, server) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut server = BufReader::new(server);
+                    let mut line = String::new();
+                    if server.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    assert_eq!(line, "GET /session HTTP/1.1\r\n");
+                    loop {
+                        line.clear();
+                        assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let body = "token=ready\ncap=upload-seq";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    server.write_all(response.as_bytes()).await.unwrap();
+                });
+                Ok(SplitDialed {
+                    stream: Box::new(client),
+                    peer: None,
+                    http2: false,
+                })
+            })
+        });
+        let transport = Transport::new_reused("disguise.test", false, dial).unwrap();
+        let authorized = timeout(
+            Duration::from_secs(1),
+            transport.authorize(SplitMode::Stream, "", &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(authorized.paths.pull, "/stream?token=ready");
     }
 
     #[test]

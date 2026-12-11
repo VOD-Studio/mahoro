@@ -41,6 +41,19 @@ impl SplitClient {
         Ok(Self(Arc::new(Transport::new(authority, tls, dial)?)))
     }
 
+    /// Prepares sockets for a direct HTTP client reused by multiple sessions.
+    pub fn new_reused(authority: &str, tls: bool, dial: SplitDial) -> io::Result<Self> {
+        Ok(Self(Arc::new(Transport::new_reused(authority, tls, dial)?)))
+    }
+
+    pub fn shares_transport(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn clear_idle(&self) {
+        self.0.clear_idle();
+    }
+
     /// Sends plaintext HTTP requests through a forward proxy on the dialed carrier.
     pub fn new_forward_proxy(
         authority: &str,
@@ -263,6 +276,7 @@ impl Session {
                     }
                 }
                 Err(error) if is_transient(&error, true) => {
+                    self.http.clear_idle();
                     sleep(delay).await;
                     delay = (delay * 2).min(MAX_BACKOFF);
                 }
@@ -396,9 +410,17 @@ impl<'a> Upload<'a> {
             .session
             .http
             .request(self.session.mode, Method::POST, path, payload)
-            .await?;
+            .await
+            .inspect_err(|_| self.session.http.clear_idle())?;
         let status = response.status();
         let _ = http::read_control_body(response.into_body()).await;
-        check_status(status)
+        let result = check_status(status);
+        if result
+            .as_ref()
+            .is_err_and(|error| is_transient(error, false))
+        {
+            self.session.http.clear_idle();
+        }
+        result
     }
 }
