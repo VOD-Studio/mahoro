@@ -413,9 +413,17 @@ async fn wrap_server_tls(
             });
         }
         if let TlsLayer::ShadowTls(shadow_tls) = tls.layer {
+            let roots = ctx.custom_trust_certificates();
+            let options = if require_h2_alpn && !roots.is_empty() {
+                let mut options = tls.options.clone();
+                options.custom_ca_pems.extend_from_slice(roots);
+                Cow::Owned(options)
+            } else {
+                Cow::Borrowed(tls.options)
+            };
             let stream: BoxedStream = match shadow_tls {
                 ShadowTlsClient::V1 => {
-                    let client = TlsClient::new_tls12(tls.options).map_err(io::Error::other)?;
+                    let client = TlsClient::new_tls12(&options).map_err(io::Error::other)?;
                     let stream = client
                         .connect(V1ClientStream::new(tcp), server)
                         .await
@@ -423,13 +431,13 @@ async fn wrap_server_tls(
                     stream.into_inner().0.into_inner()
                 }
                 ShadowTlsClient::V2(password) => {
-                    connect_shadow_tls_v2(tcp, tls.options, server, password.as_bytes()).await?
+                    connect_shadow_tls_v2(tcp, &options, server, password.as_bytes()).await?
                 }
                 ShadowTlsClient::V3(password) => {
                     let carrier = V3ClientHandshake::new(tcp, password.as_bytes());
                     let password = password.clone();
                     let stream =
-                        connect_with_finalized_hello(carrier, tls.options, server, move |hello| {
+                        connect_with_finalized_hello(carrier, &options, server, move |hello| {
                             finalize_client_hello(hello, password.as_bytes())
                         })
                         .await
@@ -508,15 +516,35 @@ async fn connect_standard_tls(
     options
         .custom_ca_pems
         .extend_from_slice(ctx.custom_trust_certificates());
+    let negotiated_h2 = |alpn: Option<&[u8]>| {
+        let h2 = alpn == Some(b"h2");
+        if require_h2_alpn && !h2 {
+            let protocol = String::from_utf8_lossy(alpn.unwrap_or_default());
+            return Err(io::Error::other(format!(
+                "http2: unexpected ALPN protocol {protocol}, want h2"
+            )));
+        }
+        Ok(h2)
+    };
+    if require_h2_alpn
+        && options
+            .client_fingerprint
+            .as_deref()
+            .is_some_and(fingerprint::supported)
+    {
+        // The selected preset controls ClientHello ALPN. Gun checks the peer's selection.
+        let stream = fingerprint::connect(stream, &options, server, false)
+            .await
+            .map_err(|(error, _)| io::Error::other(error))?;
+        let h2 = negotiated_h2(stream.alpn_protocol())?;
+        return Ok((Box::new(stream), h2));
+    }
     let stream = TlsClient::new(&options)
         .map_err(io::Error::other)?
         .connect(stream, server)
         .await
         .map_err(io::Error::other)?;
-    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-    if require_h2_alpn && !h2 {
-        return Err(io::Error::other("gRPC proxy did not negotiate h2 ALPN"));
-    }
+    let h2 = negotiated_h2(stream.get_ref().1.alpn_protocol())?;
     Ok((Box::new(stream), h2))
 }
 
@@ -2636,9 +2664,10 @@ impl VmessAdapter {
     ) -> Result<(), String> {
         let mirror = tlsmirror::Client::decode(fields)?;
         let host = v2ray_tls_host(&self.network, &self.server);
-        let (layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields, false)? {
+        let gun = matches!(self.network, StreamNetwork::Grpc { .. });
+        let (mut layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields, gun)? {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
-        } else if let Some(restls) = parse_restls(fields, false)? {
+        } else if let Some(restls) = parse_restls(fields, gun)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
         } else if let Some(jls) = parse_v2ray_jls(fields, host, &self.network, ProxyType::Vmess)? {
             (jls, "JLS", "jls-opts")
@@ -2698,6 +2727,9 @@ impl VmessAdapter {
                 text("private-key")?,
                 name,
             )?;
+        }
+        if gun && let TlsLayer::Restls(restls) = layer {
+            layer = TlsLayer::Restls(restls_for_gun(restls, tls)?);
         }
         self.tls_layer = Arc::new(layer);
         Ok(())
@@ -3105,6 +3137,12 @@ fn parse_restls(
     RestlsClient::new(&password, &script, &hint, false).map(Some)
 }
 
+fn restls_for_gun(client: RestlsClient, tls: &TlsClientOptions) -> Result<RestlsClient, String> {
+    let mut options = tls.clone();
+    options.alpn = vec!["h2".to_owned()];
+    client.with_browser_profile(&options)
+}
+
 fn parse_restls_plugin(
     options: &StructureDecoder<'_>,
     fields: &StructureDecoder<'_>,
@@ -3408,6 +3446,26 @@ fn parse_v2ray_tls_opts(
     }
     tls.ech = ech;
     Ok(Some(tls))
+}
+
+fn configure_gun_tls(
+    fields: &StructureDecoder<'_>,
+    home: &Path,
+    tls: &mut TlsClientOptions,
+) -> Result<Option<ClientKeyFiles>, String> {
+    let text = |key| {
+        fields
+            .get_string_opt(key)
+            .map_err(|error| error.to_string())
+    };
+    tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
+    ClientKeyFiles::configure(
+        tls,
+        home,
+        text("certificate")?,
+        text("private-key")?,
+        "gRPC",
+    )
 }
 
 fn parse_stream_network(
@@ -4031,9 +4089,10 @@ fn parse_base_proxy(
                 };
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
             }
+            let gun = matches!(network, StreamNetwork::Grpc { .. });
             let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
             let fields = StructureDecoder::new_proxy_or_inbound(map);
-            if let Some(shadow_tls) = parse_shadow_tls(&fields, false)? {
+            if let Some(shadow_tls) = parse_shadow_tls(&fields, gun)? {
                 adapter.tls_layer = TlsLayer::ShadowTls(shadow_tls);
                 let text = |key| {
                     fields
@@ -4050,8 +4109,7 @@ fn parse_base_proxy(
                     text("private-key")?,
                     "ShadowTLS",
                 )?;
-            } else if let Some(restls) = parse_restls(&fields, false)? {
-                adapter.tls_layer = TlsLayer::Restls(restls);
+            } else if let Some(restls) = parse_restls(&fields, gun)? {
                 adapter.tls.server_name = fields
                     .get_string_opt("sni")
                     .map_err(|error| error.to_string())?;
@@ -4059,6 +4117,12 @@ fn parse_base_proxy(
                     .get_string_opt("name-cert-verify")
                     .map_err(|error| error.to_string())?
                     .filter(|name| !name.is_empty());
+                let restls = if gun {
+                    restls_for_gun(restls, &adapter.tls)?
+                } else {
+                    restls
+                };
+                adapter.tls_layer = TlsLayer::Restls(restls);
             } else if let Some(jls) = parse_proxy_jls(
                 &fields,
                 &adapter.server,
@@ -4068,6 +4132,8 @@ fn parse_base_proxy(
                 adapter.tls_layer = jls;
             } else if let Some(reality) = parse_reality(&fields)? {
                 adapter.tls_layer = TlsLayer::Reality(reality);
+            } else if gun {
+                adapter.client_key_files = configure_gun_tls(&fields, home, &mut adapter.tls)?;
             }
             if let Some(ss) = TrojanSsOptions::parse(fields.get("ss-opts"), "ss-opts")? {
                 adapter.ss_cipher = Some(trojan::TrojanCipher::new(&ss.method, &ss.password)?);
@@ -4081,6 +4147,7 @@ fn parse_base_proxy(
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
+            let gun = matches!(network, StreamNetwork::Grpc { .. });
             let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
             let reality = parse_reality(&fields)?;
             let flow = get_str(map, "flow");
@@ -4132,6 +4199,16 @@ fn parse_base_proxy(
                 adapter.tls_layer = Arc::new(jls);
             } else if let Some(reality) = reality {
                 adapter.tls_layer = Arc::new(TlsLayer::Reality(reality));
+            } else if gun && let Some(shadow) = parse_shadow_tls(&fields, true)? {
+                let tls = adapter.tls.as_mut().ok_or("ShadowTLS requires TLS")?;
+                tls.ech = None;
+                adapter.client_key_files = configure_gun_tls(&fields, home, tls)?;
+                adapter.tls_layer = Arc::new(TlsLayer::ShadowTls(shadow));
+            } else if gun && let Some(restls) = parse_restls(&fields, true)? {
+                let tls = adapter.tls.as_mut().ok_or("Restls requires TLS")?;
+                tls.certificate_name =
+                    get_str(map, "name-cert-verify").filter(|name| !name.is_empty());
+                adapter.tls_layer = Arc::new(TlsLayer::Restls(restls_for_gun(restls, tls)?));
             } else if let Some(tls) = &mut adapter.tls {
                 let text = |key| {
                     fields
@@ -4182,6 +4259,12 @@ fn parse_base_proxy(
                 adapter.mkcp = Some(mkcp);
             }
             adapter.configure_tls_layer(&fields, home)?;
+            if matches!(adapter.network, StreamNetwork::Grpc { .. })
+                && matches!(adapter.tls_layer.as_ref(), TlsLayer::Standard)
+                && let Some(tls) = &mut adapter.tls
+            {
+                adapter.client_key_files = configure_gun_tls(&fields, home, tls)?;
+            }
             if get_str(map, "network").as_deref() == Some("mekya") {
                 adapter.mekya = Some(mekya::Client::decode(&fields, &adapter.server, port)?);
                 if let Some(tls) = &mut adapter.tls {

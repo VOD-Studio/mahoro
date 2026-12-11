@@ -218,7 +218,7 @@ class Capture(socketserver.BaseRequestHandler):
 
 
 def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_factory=fixture["cover"],
-             client_identity=None, reject_client=False, certificate_options=None):
+             client_identity=None, reject_client=False, certificate_options=None, gun=False):
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-fingerprint-") as home, ExitStack() as stack:
         address, pin = cover_factory(stack, peer, profile)
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
@@ -260,6 +260,9 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         listener = {"type": "vmess", "name": "Mirror", "listen": LOOPBACK, "port": port,
                     "users": [{"username": "inside", "uuid": UUID}],
                     "tlsmirror-config": options | {"dest": f"{LOOPBACK}:{capture_port}", "proxy": "DIRECT"}}
+        if gun:
+            node.update({"network": "grpc", "grpc-opts": {"grpc-service-name": "Mirror"}})
+            listener["grpc-service-name"] = "Mirror"
         fallback = Path(home, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         stack.enter_context(daemon(server, config(remote_mixed, listeners=[listener],
@@ -312,12 +315,15 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             sock = udp["start_client"](association, seconds=5)
             udp["exchange"](sock, mixed, udp["target"](LOOPBACK, target), b"TLSMirror UDP")
             inspect(remote_ctl, "udp", "Mirror", "inside", target)
-            udp_hello, udp_order = capture.hellos.get(timeout=5)
-            assert tcp_hello == udp_hello, (tcp_hello, udp_hello)
-            if fingerprint in CHROME_FINGERPRINTS:
-                # With 16 independently shuffled extensions, repeating an entire
-                # order is vanishingly unlikely across two fresh TLS connections.
-                assert tcp_order != udp_order, tcp_order
+            if gun and fingerprint not in ("random", "randomized"):
+                assert capture.hellos.empty(), "Gun did not reuse the TLSMirror carrier"
+            else:
+                udp_hello, udp_order = capture.hellos.get(timeout=5)
+                assert tcp_hello == udp_hello, (tcp_hello, udp_hello)
+                if fingerprint in CHROME_FINGERPRINTS:
+                    # With 16 independently shuffled extensions, repeating an entire
+                    # order is vanishingly unlikely across two fresh TLS connections.
+                    assert tcp_order != udp_order, tcp_order
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         return tcp_hello
 
@@ -427,6 +433,7 @@ def main():
     covers.add_argument("--rc4", action="store_true", help="compare the 360 fingerprint on RC4/HMAC-SHA1 covers")
     covers.add_argument("--3des", dest="triple_des", action="store_true", help="compare 3DES-CBC/HMAC-SHA1 carriers")
     covers.add_argument("--certificate-alerts", action="store_true", help="compare certificate verification alerts")
+    covers.add_argument("--grpc", action="store_true", help="compare the fingerprint on the Gun transport")
     args = parser.parse_args()
     if args.tls12_cbc and args.client_fingerprint == "random":
         parser.error("--tls12-cbc requires a fixed fingerprint")
@@ -449,6 +456,15 @@ def main():
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
+        if args.grpc:
+            for fingerprint in (args.client_fingerprint,) if args.client_fingerprint else ("chrome", "firefox"):
+                expected = exercise(original, original, peer, tcp, target, "x25519", fingerprint, gun=True)
+                print(f"{original}: {fingerprint} TLSMirror Gun TCP/UDP passed", flush=True)
+                for binary in binaries:
+                    actual = exercise(binary, original, peer, tcp, target, "x25519", fingerprint, gun=True)
+                    assert actual == expected, (fingerprint, actual, expected)
+                    print(f"{binary}: {fingerprint} TLSMirror Gun ClientHello and TCP/UDP passed", flush=True)
+            return
         if args.certificate_alerts:
             verify_certificate_alerts(original, binaries, peer, tcp, target)
             return
