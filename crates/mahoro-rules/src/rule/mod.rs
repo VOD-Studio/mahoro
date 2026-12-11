@@ -25,6 +25,8 @@ pub enum RuleError {
     UnsupportedType(String),
     /// Invalid rule payload format or value.
     InvalidPayload(String),
+    /// Invalid DSCP, port or UID range payload.
+    InvalidRange(String),
     /// Empty entry in a REMATCH-NAME rule.
     EmptyRematchName,
     /// UID rules are unavailable for the target platform.
@@ -36,7 +38,7 @@ impl fmt::Display for RuleError {
         match self {
             Self::MissingPayload(tp) => write!(f, "missing subsequent parameters: {tp}"),
             Self::UnsupportedType(tp) => write!(f, "unsupported rule type: {tp}"),
-            Self::InvalidPayload(msg) => f.write_str(msg),
+            Self::InvalidPayload(msg) | Self::InvalidRange(msg) => f.write_str(msg),
             Self::EmptyRematchName => f.write_str("rematch name couldn't be empty"),
             Self::UidUnsupported => f.write_str("uid rule not support this platform"),
         }

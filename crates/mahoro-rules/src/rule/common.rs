@@ -8,6 +8,7 @@ use std::ops::RangeInclusive;
 
 use fancy_regex::Regex as FancyRegex;
 use mahoro_common::constant::RuleType;
+use mahoro_common::integer_ranges::parse_unsigned_ranges;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 
 use crate::cidr::{IpPrefix, IpRange, is_lan};
@@ -26,45 +27,16 @@ pub fn parse_params(params: &[String]) -> (bool, bool) {
     (is_src, no_resolve)
 }
 
-/// Parses a Clash-style unsigned integer range list (`80/443/8000-8080`).
-pub fn parse_u64_ranges(raw: &str, max_val: u64) -> Result<Vec<RangeInclusive<u64>>, RuleError> {
-    if raw.is_empty() {
-        return Err(RuleError::InvalidPayload("empty range list".to_owned()));
+fn parse_nonempty_rule_ranges<T: Ord>(
+    raw: &str,
+    narrow: impl Fn(u64) -> T,
+) -> Result<Vec<RangeInclusive<T>>, RuleError> {
+    let ranges = parse_unsigned_ranges(raw, narrow)
+        .map_err(|err| RuleError::InvalidRange(format!("payloadRule error, {err}")))?;
+    if ranges.is_empty() {
+        return Err(RuleError::InvalidRange("payloadRule error".to_owned()));
     }
-    let mut out = Vec::new();
-    for segment in raw.split('/') {
-        let seg = segment.trim();
-        if seg.is_empty() {
-            return Err(RuleError::InvalidPayload(format!("invalid range: {raw}")));
-        }
-        if let Some((lo_s, hi_s)) = seg.split_once('-') {
-            let lo: u64 = lo_s
-                .trim()
-                .parse()
-                .map_err(|_| RuleError::InvalidPayload(format!("invalid range start: {raw}")))?;
-            let hi: u64 = hi_s
-                .trim()
-                .parse()
-                .map_err(|_| RuleError::InvalidPayload(format!("invalid range end: {raw}")))?;
-            if lo > hi || hi > max_val {
-                return Err(RuleError::InvalidPayload(format!(
-                    "range out of bounds: {raw}"
-                )));
-            }
-            out.push(lo..=hi);
-        } else {
-            let v: u64 = seg
-                .parse()
-                .map_err(|_| RuleError::InvalidPayload(format!("invalid value: {raw}")))?;
-            if v > max_val {
-                return Err(RuleError::InvalidPayload(format!(
-                    "value out of bounds: {raw}"
-                )));
-            }
-            out.push(v..=v);
-        }
-    }
-    Ok(out)
+    Ok(ranges)
 }
 
 /// `DOMAIN,<domain>,<adapter>`
@@ -633,14 +605,14 @@ impl Rule for IpAsnRule {
 #[derive(Debug)]
 pub struct PortRule {
     raw: String,
-    ranges: Vec<RangeInclusive<u64>>,
+    ranges: Vec<RangeInclusive<u16>>,
     rule_type: RuleType,
     adapter: String,
 }
 
 impl PortRule {
     pub fn new(payload: &str, adapter: &str, rule_type: RuleType) -> Result<Self, RuleError> {
-        let ranges = parse_u64_ranges(payload, u64::from(u16::MAX))?;
+        let ranges = parse_nonempty_rule_ranges(payload, |port| port as u16)?;
         Ok(Self {
             raw: payload.to_owned(),
             ranges,
@@ -665,8 +637,7 @@ impl Rule for PortRule {
             RuleType::SrcPort => metadata.src_port,
             _ => metadata.dst_port,
         };
-        let p = u64::from(port);
-        let matched = self.ranges.iter().any(|r| r.contains(&p));
+        let matched = self.ranges.iter().any(|range| range.contains(&port));
         (matched, self.adapter.clone())
     }
 
@@ -679,27 +650,26 @@ impl Rule for PortRule {
     }
 }
 
-/// `DSCP,<0..63>,<adapter>`
+/// `DSCP,<range list>,<adapter>`
 #[derive(Debug)]
 pub struct DscpRule {
     raw: String,
-    dscp: u8,
+    ranges: Vec<RangeInclusive<u8>>,
     adapter: String,
 }
 
 impl DscpRule {
     pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
-        let dscp: u8 = payload
-            .parse()
-            .map_err(|_| RuleError::InvalidPayload(format!("invalid DSCP: {payload}")))?;
-        if dscp > 63 {
-            return Err(RuleError::InvalidPayload(format!(
-                "DSCP out of range (0..=63): {payload}"
-            )));
+        let ranges = parse_unsigned_ranges(payload, |code| code as u8)
+            .map_err(|err| RuleError::InvalidRange(format!("parse DSCP rule fail: {err}")))?;
+        if ranges.iter().any(|range| *range.end() > 63) {
+            return Err(RuleError::InvalidRange(
+                "DSCP couldn't be negative or exceed 63".to_owned(),
+            ));
         }
         Ok(Self {
             raw: payload.to_owned(),
-            dscp,
+            ranges,
             adapter: adapter.to_owned(),
         })
     }
@@ -715,7 +685,12 @@ impl Rule for DscpRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        (metadata.dscp == self.dscp, self.adapter.clone())
+        let matched = self.ranges.is_empty()
+            || self
+                .ranges
+                .iter()
+                .any(|range| range.contains(&metadata.dscp));
+        (matched, self.adapter.clone())
     }
 
     fn adapter(&self) -> &str {
@@ -985,7 +960,7 @@ impl Rule for NetworkTypeRule {
 #[derive(Debug)]
 pub struct UidRule {
     raw: String,
-    ranges: Vec<RangeInclusive<u64>>,
+    ranges: Vec<RangeInclusive<u32>>,
     adapter: String,
 }
 
@@ -994,7 +969,7 @@ impl UidRule {
         if !cfg!(any(target_os = "linux", target_os = "android")) {
             return Err(RuleError::UidUnsupported);
         }
-        let ranges = parse_u64_ranges(payload, u64::from(u32::MAX))?;
+        let ranges = parse_nonempty_rule_ranges(payload, |uid| uid as u32)?;
         Ok(Self {
             raw: payload.to_owned(),
             ranges,
@@ -1012,9 +987,16 @@ impl Rule for UidRule {
         if let Some(find_proc) = helper.find_process.as_deref_mut() {
             find_proc(metadata);
         }
-        let u = u64::from(metadata.uid);
-        let matched = u != 0 && self.ranges.iter().any(|r| r.contains(&u));
-        (matched, self.adapter.clone())
+        if metadata.uid != 0
+            && self
+                .ranges
+                .iter()
+                .any(|range| range.contains(&metadata.uid))
+        {
+            (true, self.adapter.clone())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {

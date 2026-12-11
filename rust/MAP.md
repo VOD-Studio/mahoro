@@ -58,7 +58,7 @@
 | 0 | `common/singledo/` | 57 | 74 | 1 (0) | native-rust + app-replay | done (native provider health check coalescing, timed reuse, reset and cancellation; six pinned Go outcomes and 70-case provider replay) |
 | 0 | `common/singleflight/` | 142 | 49 | 0 (0) | native-rust + app-replay | done (native per-key in-flight DNS tasks and retained GeoSite/GeoIP matcher results, with independent keys and generation invalidation; six pinned scenarios and live DNS/geo regressions) |
 | 0 | `common/structure/` | 504 | 25 | 1 (0) | native-rust + app-replay | done (DynValue + StructureDecoder weak coercion) |
-| 0 | `common/utils/` | 445 | 3 | 24 (7) | cgo-unit + wire | open |
+| 0 | `common/utils/` | 445 | 3 | 24 (7) | cgo-unit + wire | in_progress (Shared unsigned range parsing matches rule diagnostics, port, DSCP and UID routing, and provider probe status ranges.) |
 | 0 | `common/yaml/` | 10 | 95 | 2 (0) | native-rust + app-replay | done (serde-saphyr YAML v3 compat options) |
 | 0 | `component/age/` | 224 | 62 | 9 (2) | cgo-unit + wire | done (wired into front door, 20/20 replay) |
 | 0 | `component/cidr/` | 136 | 59 | 2 (0) | native-rust + app-replay | done (verified vs mihomo MRSv1 wire) |
@@ -83,7 +83,7 @@
 | 10 | `component/geodata/memconservative/` | 274 | 41 | 1 (1) | cgo-unit + wire | done (streaming seek varint decoder) |
 | 10 | `component/geodata/standard/` | 74 | 73 | 2 (2) | cgo-unit + wire | done (standard protobuf loader) |
 | 10 | `rules/bundle/` | 39 | 90 | 2 (0) | native-rust + app-replay | done (BundleMRS.7z lookup, native LZMA2/Zstandard archive reads, cache materialization and file/HTTP provider parity) |
-| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite, GeoIP, ASN and REMATCH-NAME routing verified) |
+| 11 | `rules/common/` | 1155 | 0 | 24 (2) | cgo-unit + wire | done (rule types and standalone matchers; configured GeoSite, GeoIP, ASN and REMATCH-NAME routing verified; unsigned port, DSCP and UID range diagnostics and live routing match the pinned reference) |
 | 12 | `rules/logic/` | 220 | 63 | 4 (0) | native-rust + app-replay | done (AND/OR/NOT/SUB-RULE + PASS-RULE) |
 | 12 | `rules/provider/` | 780 | 2 | 10 (0) | native-rust + app-replay | done (inline/file/HTTP providers, bundle resources, geodata rules, native MRS encoding and decoding, and convert-ruleset argument and diagnostic parity) |
 | 13 | `rules/` | 100 | 100 | 1 (0) | native-rust + app-replay | done (ParseRulePayload + ParseRule) |

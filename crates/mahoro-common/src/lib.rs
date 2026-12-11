@@ -6,6 +6,7 @@ pub mod bandwidth;
 pub mod batch;
 pub mod buffer_pool;
 pub mod constant;
+pub mod integer_ranges;
 pub mod local_time;
 pub mod lru;
 pub mod metadata;

@@ -1076,11 +1076,11 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
         let mut parsed_chain = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
             let rule = parse_rule_line(line, None).map_err(|error| match error {
-                RuleError::EmptyRematchName | RuleError::UidUnsupported => {
-                    ConfigError::ReferenceDiagnostic(format!(
-                        "sub-rules[{name}][{index}] [{line}] error: {error}"
-                    ))
-                }
+                RuleError::EmptyRematchName
+                | RuleError::InvalidRange(_)
+                | RuleError::UidUnsupported => ConfigError::ReferenceDiagnostic(format!(
+                    "sub-rules[{name}][{index}] [{line}] error: {error}"
+                )),
                 _ => ConfigError::Validation(format!("sub-rule [{name}] {line}: {error}")),
             })?;
             let target = rule.adapter();
@@ -1104,11 +1104,11 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
     for (index, line) in raw.rules.iter().enumerate() {
         let rule =
             parse_rule_line(line, Some(Arc::clone(&sub_rules))).map_err(|error| match error {
-                RuleError::EmptyRematchName | RuleError::UidUnsupported => {
-                    ConfigError::ReferenceDiagnostic(format!(
-                        "rules[{index}] [{line}] error: {error}"
-                    ))
-                }
+                RuleError::EmptyRematchName
+                | RuleError::InvalidRange(_)
+                | RuleError::UidUnsupported => ConfigError::ReferenceDiagnostic(format!(
+                    "rules[{index}] [{line}] error: {error}"
+                )),
                 _ => ConfigError::Validation(format!("rule [{line}]: {error}")),
             })?;
         if rule.rule_type() == mahoro_common::constant::RuleType::SubRules {

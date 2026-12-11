@@ -147,34 +147,6 @@ impl NameFilters {
 
 /// Parses the expected HTTP status ranges used by provider checks and delay endpoints.
 pub fn parse_expected_status(value: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
-    let expected = value.trim();
-    let mut ranges = Vec::new();
-    if !matches!(expected, "" | "*") {
-        let parts: Vec<_> = expected.split(['/', ',']).collect();
-        if parts.len() > 28 {
-            return Err("invalid expected status".to_owned());
-        }
-        for item in parts.into_iter().filter(|part| !part.is_empty()) {
-            let item = item.trim();
-            let (start, end) = if item.is_empty() {
-                ("0", "0")
-            } else {
-                item.split_once('-').unwrap_or((item, item))
-            };
-            let parse_number = |number: &str| -> Result<u16, String> {
-                let number = number.trim_matches(['[', ']', ' ']);
-                if number.starts_with('+') {
-                    return Err("invalid expected status".to_owned());
-                }
-                number
-                    .parse::<u64>()
-                    .map(|n| n as u16)
-                    .map_err(|_| "invalid expected status".to_owned())
-            };
-            let start = parse_number(start)?;
-            let end = parse_number(end)?;
-            ranges.push(start.min(end)..=end.max(start));
-        }
-    }
-    Ok(ranges)
+    mahoro_common::integer_ranges::parse_unsigned_ranges(value, |status| status as u16)
+        .map_err(|_| "invalid expected status".to_owned())
 }
