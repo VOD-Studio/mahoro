@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use hickory_proto::rr::Name;
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
@@ -38,7 +39,17 @@ impl DnsPolicy {
         self.blocks.push(PolicyBlock::Matcher(matcher, servers));
     }
 
-    pub(crate) fn servers_for(&self, domain: &str) -> Option<&[NameServer]> {
+    pub(crate) fn servers_for(&self, name: &Name, domain: &str) -> Option<&[NameServer]> {
+        if domain.contains('\\')
+            && let Some(literal) = ascii_policy_domain(name, domain.len())
+            && let Some(servers) = self.match_domain(&literal)
+        {
+            return Some(servers);
+        }
+        self.match_domain(domain)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<&[NameServer]> {
         self.blocks.iter().find_map(|block| match block {
             PolicyBlock::Domains(trie) => trie
                 .search(domain)
@@ -49,6 +60,26 @@ impl DnsPolicy {
             }
         })
     }
+}
+
+// The reference DNS decoder leaves printable characters such as '<' literal.
+fn ascii_policy_domain(name: &Name, capacity: usize) -> Option<String> {
+    let mut domain = String::with_capacity(capacity);
+    for label in name.iter() {
+        if !domain.is_empty() {
+            domain.push('.');
+        }
+        for &byte in label {
+            if !(b' '..=b'~').contains(&byte) {
+                return None;
+            }
+            if b". '@;()\"\\".contains(&byte) {
+                domain.push('\\');
+            }
+            domain.push(char::from(byte));
+        }
+    }
+    Some(domain)
 }
 
 impl fmt::Debug for DnsPolicy {

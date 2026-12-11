@@ -20,7 +20,7 @@ use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{RuleError, RuleRef};
 use mahoro_transport::hysteria2::GeckoPacketSize;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 
 mod diagnostic;
 mod global_listener;
@@ -393,11 +393,44 @@ pub struct RawDns {
     pub default_nameserver: Vec<String>,
     pub cache_algorithm: String,
     pub cache_max_size: usize,
+    #[serde(deserialize_with = "deserialize_dns_policy")]
     pub nameserver_policy: IndexMap<String, StringOrVec>,
     pub proxy_server_nameserver: Vec<String>,
+    #[serde(deserialize_with = "deserialize_dns_policy")]
     pub proxy_server_nameserver_policy: IndexMap<String, StringOrVec>,
     pub direct_nameserver: Vec<String>,
     pub direct_nameserver_follow_policy: bool,
+}
+
+fn deserialize_dns_policy<'de, D>(
+    deserializer: D,
+) -> Result<IndexMap<String, StringOrVec>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename = "__yaml_literal_map")]
+    struct LiteralMap(IndexMap<String, DynValue>);
+
+    let Some(LiteralMap(entries)) = Option::deserialize(deserializer)? else {
+        return Ok(IndexMap::new());
+    };
+    // Mihomo overwrites duplicate values in place before validating their types.
+    entries
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                DynValue::String(value) => StringOrVec::Single(value),
+                DynValue::Seq(values) => StringOrVec::List(values),
+                _ => {
+                    return Err(D::Error::custom(
+                        "value format error, must be string or array",
+                    ));
+                }
+            };
+            Ok((key, value))
+        })
+        .collect()
 }
 
 impl RawDns {
@@ -850,13 +883,17 @@ impl ValidatedConfig {
 
 /// Decrypts (if age-armored) and unmarshals `RawConfig` over `DefaultRawConfig`.
 pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
+    #[derive(Deserialize)]
+    #[serde(rename = "__yaml_skip_ignored_nodes")]
+    struct ConfigDocument(RawConfig);
+
     let decrypted =
         age::decrypt_bytes(buf, &[""]).map_err(|e| ConfigError::Decrypt(e.to_string()))?;
     if decrypted.iter().all(u8::is_ascii_whitespace) {
         return Ok(RawConfig::default());
     }
-    yaml::from_slice::<Option<RawConfig>>(&decrypted)
-        .map(Option::unwrap_or_default)
+    yaml::from_slice::<Option<ConfigDocument>>(&decrypted)
+        .map(|document| document.map(|ConfigDocument(raw)| raw).unwrap_or_default())
         .map_err(|error| match &error {
             yaml::ReadError::Other(message)
                 if message

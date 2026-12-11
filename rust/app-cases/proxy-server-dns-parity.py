@@ -94,12 +94,15 @@ dns:
   enhanced-mode: fake-ip
   nameserver: [{LOOPBACK}:{main.server_address[1]}]
 """
-    policy_lines = f"""  proxy-server-nameserver-policy:
-    'mapped.relay.test,second.relay.test': [{LOOPBACK}:{policy.server_address[1]}]
-    'GeoSite:cn@policy': {LOOPBACK}:{policy.server_address[1]}
-    'Rule-Set:Relays': {LOOPBACK}:{policy.server_address[1]}
+    policy_anchor = f"""policy-anchor: &policy
+  'mapped.relay.test,second.relay.test': {LOOPBACK}:{proxy.server_address[1]}
+  'mapped.relay.test,second.relay.test': [{LOOPBACK}:{policy.server_address[1]}]
+  'GeoSite:cn@policy': {LOOPBACK}:{policy.server_address[1]}
+  'Rule-Set:Relays': {LOOPBACK}:{policy.server_address[1]}
 """
+    policy_lines = "  proxy-server-nameserver-policy: *policy\n"
     with_policy = config + f"  proxy-server-nameserver: [{LOOPBACK}:{proxy.server_address[1]}]\n" + policy_lines
+    with_policy = policy_anchor + with_policy
 
     def verify(name, address, udp=False):
         assert request(ctl, "PUT", "/proxies/Pick", {"name": name})[0] == 204
@@ -130,7 +133,7 @@ dns:
         validate = policy_cases["check_config"]
         validate(binary, home, with_policy)
         for invalid, error in (
-            (config + policy_lines, "disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set"),
+            (policy_anchor + config + policy_lines, "disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set"),
             (config + "  respect-rules: true\n", "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty"),
             (config + "  proxy-server-nameserver: [rcode://unknown]\n", "unsupported RCode type: unknown"),
             (with_policy.replace("mapped.relay.test,second.relay.test", "bad..test"), "dns.proxy-server-nameserver-policy[0]"),

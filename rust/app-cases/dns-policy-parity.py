@@ -162,6 +162,46 @@ dns:
     print(f"{binary}: GeoSite policy downloads at startup, -t and reload passed")
 
 
+def exercise_yaml(binary):
+    ctl, mixed, listen = free_ports(3)
+    config = f"""
+mixed-port: {mixed}
+log-level: warning
+policy-anchor: &policy
+  overlap.test: false
+  'rule-set:RuleFirst': rcode://server_failure
+  overlap.test: rcode://name_error
+  <<: rcode://refused
+dns-defaults: &dns
+  enable: true
+  listen: {LOOPBACK}:{listen}
+rule-providers:
+  RuleFirst:
+    type: inline
+    behavior: domain
+    payload: [overlap.test, rule-only.test]
+dns:
+  <<: *dns
+  nameserver: [rcode://success]
+  nameserver-policy: *policy
+"""
+    with daemon(binary, config, ctl, mixed) as home:
+        expect_dns(listen, "overlap.test", 3, ready=True)
+        expect_dns(listen, "rule-only.test", 2)
+        expect_dns(listen, "<<", 5)
+        check_config(binary, home, config)
+
+        updated = config.replace("rcode://name_error", "rcode://not_implemented")
+        assert request(ctl, "PUT", "/configs", {"payload": updated})[0] == 204
+        expect_dns(listen, "overlap.test", 4, ready=True)
+
+        # The surrounding DNS map still rejects repeated fields.
+        rejected = config + "  enable: true\n  enable: false\n"
+        assert request(ctl, "PUT", "/configs", {"payload": rejected})[0] == 400
+        expect_dns(listen, "overlap.test", 4)
+    print(f"{binary}: DNS policy YAML duplicates, literal merge keys, aliases and reload passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -172,6 +212,7 @@ def main():
             binary = str(Path(binary).resolve())
             exercise(binary)
             exercise_download(binary)
+            exercise_yaml(binary)
 
 
 if __name__ == "__main__":

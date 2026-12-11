@@ -1158,7 +1158,7 @@ impl DnsResolver {
             .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
         let name = question.name().to_utf8();
         let domain = name.trim_end_matches('.');
-        let policy = self.config.policy.servers_for(domain);
+        let policy = self.config.policy.servers_for(question.name(), domain);
         let fallback = &self.config.fallback;
         let may_fallback = policy.is_none()
             && !fallback.nameservers.is_empty()
