@@ -998,6 +998,29 @@ impl Tunnel {
             .with_proxy_dialer(self.proxy_dialer.clone())
     }
 
+    pub(crate) fn log_dial_error(
+        &self,
+        route: &MatchOutcome,
+        metadata: &Metadata,
+        error: &io::Error,
+    ) {
+        let network = metadata.network.as_str().to_ascii_uppercase();
+        let proxy = route.adapter.name();
+        let rule = if route.rule_name.is_empty() {
+            String::new()
+        } else {
+            format!(" (match {}/{})", route.rule_name, route.rule_payload)
+        };
+        self.proxy_dialer.log(
+            LogLevel::Warning,
+            format!(
+                "[{network}] dial {proxy}{rule} {} --> {} error: {error}",
+                metadata.source_detail(),
+                metadata.remote_address(),
+            ),
+        );
+    }
+
     /// Dials a daemon-owned UDP service, optionally through a tracked named outbound.
     pub async fn dial_service_udp(
         &self,
@@ -1320,34 +1343,37 @@ impl Tunnel {
         let mut initial_upload = 0;
         let mut retry = DialRetry::new();
         let dial = loop {
-            if let Some(dial) = retry
-                .attempt(async {
-                    let mut dial = matched
-                        .adapter
-                        .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
-                        .await?;
-                    if dial.stream.as_ref().needs_handshake() {
-                        if sniffed_prefix.is_empty() {
-                            let mut first_payload = [0; 4096];
-                            if let Ok(Ok(read)) = tokio::time::timeout_at(
-                                first_payload_deadline,
-                                inbound.read(&mut first_payload),
-                            )
-                            .await
-                            {
-                                sniffed_prefix.extend_from_slice(&first_payload[..read]);
-                            }
+            let establish = async {
+                let mut dial = matched
+                    .adapter
+                    .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
+                    .await?;
+                if dial.stream.as_ref().needs_handshake() {
+                    if sniffed_prefix.is_empty() {
+                        let mut first_payload = [0; 4096];
+                        if let Ok(Ok(read)) = tokio::time::timeout_at(
+                            first_payload_deadline,
+                            inbound.read(&mut first_payload),
+                        )
+                        .await
+                        {
+                            sniffed_prefix.extend_from_slice(&first_payload[..read]);
                         }
-                        if sniffed_prefix.is_empty() {
-                            let _ = dial.stream.write(&[]).await?;
-                        } else {
-                            dial.stream.write_all(&sniffed_prefix).await?;
-                        }
-                        dial.stream.flush().await?;
-                        initial_upload = sniffed_prefix.len() as i64;
-                        sniffed_prefix.clear();
                     }
-                    Ok(dial)
+                    if sniffed_prefix.is_empty() {
+                        let _ = dial.stream.write(&[]).await?;
+                    } else {
+                        dial.stream.write_all(&sniffed_prefix).await?;
+                    }
+                    dial.stream.flush().await?;
+                    initial_upload = sniffed_prefix.len() as i64;
+                    sniffed_prefix.clear();
+                }
+                Ok(dial)
+            };
+            if let Some(dial) = retry
+                .attempt(establish, |error| {
+                    self.log_dial_error(&matched, &metadata, error)
                 })
                 .await?
             {

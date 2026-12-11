@@ -890,7 +890,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 ## GOST
 
-- `gost-relay` 出站已通过六种配置的 TCP 和 UDP 对照。用例覆盖 IPv4、IPv6、域名、认证、forward 模式、证书指纹与 Chrome 指纹 TLS 握手、单连接 SMUX v1、UDP 固定目标及应答长度帧拆分。固定版、独立版和 Front Door 均拒绝服务端返回的未授权状态，Front Door 回退日志为空。连接错误可返回拨号调用方，Rust 隧道的拨号失败日志仍待补齐。[GOST Relay 对照](app-cases/gost-relay-parity.py)
+- `gost-relay` 出站已通过六种配置的 TCP 和 UDP 对照。用例覆盖 IPv4、IPv6、域名、认证、forward 模式、证书指纹与 Chrome 指纹 TLS 握手、单连接 SMUX v1、UDP 固定目标及应答长度帧拆分。固定版、独立版和 Front Door 均拒绝服务端返回的未授权状态，Front Door 回退日志为空。TCP 和 UDP 拨号失败日志同时核对代理名称、匹配规则、连接地址及未授权错误。[GOST Relay 对照](app-cases/gost-relay-parity.py)
 
 - Shadowsocks `gost-plugin` 通过 WebSocket、TLS、默认 SMUX 和关闭 SMUX 的 TCP 与 UDP-over-TCP 对照。早期数据用例核对首个 SMUX 帧放入 WebSocket 握手头。三种二进制各通过 **5/5**，ECH 矩阵各通过 **11/11**，Front Door 回退日志为空。原有 `v2ray-plugin` 的承载与证书文件回归也通过。[GOST 插件对照](app-cases/shadowsocks-gost-plugin-parity.py) · [ECH 对照](app-cases/proxy-ech-parity.py)
 

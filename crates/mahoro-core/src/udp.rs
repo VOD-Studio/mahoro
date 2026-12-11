@@ -124,7 +124,12 @@ impl Tunnel {
         let mut retry = DialRetry::new();
         let outbound = loop {
             if let Some(dial) = retry
-                .attempt(matched.adapter.dial_datagram(&dial_metadata, &ctx))
+                .attempt(
+                    matched.adapter.dial_datagram(&dial_metadata, &ctx),
+                    |error| {
+                        self.log_dial_error(&matched, &metadata, error);
+                    },
+                )
                 .await?
             {
                 break dial;

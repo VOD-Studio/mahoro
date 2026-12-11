@@ -30,11 +30,18 @@ impl DialRetry {
     pub(crate) async fn attempt<T>(
         &mut self,
         establish: impl Future<Output = io::Result<T>> + Send,
+        on_error: impl FnOnce(&io::Error) + Send,
     ) -> io::Result<Option<T>> {
-        let error = match timeout_at(self.deadline, establish).await? {
-            Ok(outbound) => return Ok(Some(outbound)),
-            Err(error) => error,
+        let error = match timeout_at(self.deadline, establish).await {
+            Ok(Ok(outbound)) => return Ok(Some(outbound)),
+            Ok(Err(error)) => error,
+            Err(elapsed) => {
+                let error = io::Error::from(elapsed);
+                on_error(&error);
+                return Err(error);
+            }
         };
+        on_error(&error);
         if permanent(&error) {
             return Err(error);
         }

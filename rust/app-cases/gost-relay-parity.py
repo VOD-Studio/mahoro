@@ -13,6 +13,7 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
+import time
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-outbound-parity.py")))
@@ -35,7 +36,10 @@ class Smux:
 
     def recv(self, size):
         while not self.pending:
-            version, command, length, stream_id = struct.unpack("<BBHI", read(self.stream, 8))
+            first = self.stream.recv(1)
+            if not first:
+                return b""
+            version, command, length, stream_id = struct.unpack("<BBHI", first + read(self.stream, 7))
             assert version == 1 and stream_id == self.stream_id, (version, command, stream_id)
             if command == 1:
                 assert length == 0
@@ -86,6 +90,8 @@ class Relay(socketserver.BaseRequestHandler):
             wire.sendall(first_size[1:] + first + second_size + second)
         else:
             wire.sendall(read(wire, 5))
+            # Let the client receive the echo before closing the relay carrier.
+            assert not wire.recv(1)
 
 
 def config(node, mixed):
@@ -148,10 +154,11 @@ def verify_rejection(binary, upstream, fallback):
     upstream.requests = []
     upstream.status = 2
     node = {"name": "denied", "type": "gost-relay", "server": LOOPBACK,
-            "port": upstream.server_address[1], "password": "bad"}
+            "port": upstream.server_address[1], "password": "bad", "udp": True}
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if fallback else None
-    with daemon(binary, config(node, mixed), ctl, mixed, env=env):
+    with daemon(binary, config(node, mixed), ctl, mixed, env=env) as home:
         with socket.create_connection((LOOPBACK, mixed), timeout=4) as client:
+            tcp_port = client.getsockname()[1]
             client.sendall(b"\x05\x01\x00")
             assert read(client, 2) == b"\x05\x00"
             client.sendall(b"\x05\x01\x00" + target("192.0.2.23", 53))
@@ -163,7 +170,26 @@ def verify_rejection(binary, upstream, fallback):
                 pass
             if reply:
                 assert len(reply) == 10 and reply[0] == 5, reply.hex()
-        assert upstream.requests, "relay did not receive the rejected connection"
+
+        control, relay = connect_socks(mixed, 3, target("0.0.0.0", 0))
+        with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagrams:
+            datagrams.connect((LOOPBACK, relay[1]))
+            udp_port = datagrams.getsockname()[1]
+            dns["udp_send"](datagrams, target("192.0.2.23", 53), b"rejected")
+            prefix = "dial denied (match Match/) "
+            failure = "gost relay connect failed with status 0x02 (unauthorized)"
+            expected = [
+                f"[TCP] {prefix}{LOOPBACK}:{tcp_port} --> 192.0.2.23:53 error: {LOOPBACK}:{node['port']} connect error: {failure}",
+                f"[UDP] {prefix}{LOOPBACK}:{udp_port} --> 192.0.2.23:53 error: {LOOPBACK}:{node['port']} udp connect error: {failure}",
+            ]
+            deadline = time.monotonic() + 4
+            while True:
+                logs = (home / "process.log").read_text()
+                if all(line in logs for line in expected):
+                    break
+                assert time.monotonic() < deadline, (expected, logs)
+                time.sleep(0.02)
+        assert {command for command, _ in upstream.requests} == {1, 129}
 
 
 def main():
