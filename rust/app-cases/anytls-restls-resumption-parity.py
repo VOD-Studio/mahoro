@@ -28,13 +28,17 @@ TROJAN_PASSWORD = "restls-ticket-trojan-fixture"
 PROFILES = {"chrome": "chrome_psk_shuffle", "firefox": "firefox105", "safari": "safari16", "ios": "ios"}
 
 
+class WebCarrierNoResponse(Exception):
+    pass
+
+
 class TrojanEcho(socketserver.BaseRequestHandler):
     def handle(self):
         while data := self.request.recv(4096):
             self.request.sendall(data)
 
 
-def verify(client, server, identity, tcp_port, udp_port, profile, protocol):
+def verify(client, server, identity, tcp_port, udp_port, profile, protocol, carrier):
     cert, _ = identity
     relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
@@ -45,6 +49,8 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol):
         if protocol == "trojan":
             listener = {"name": "Peer", "type": protocol, "listen": LOOPBACK, "port": port,
                         "users": [{"username": "fixture", "password": TROJAN_PASSWORD}]}
+            if carrier != "tcp":
+                listener["ws-path"] = "/tickets"
         else:
             listener = anytls["listener"](port)
             del listener["certificate"], listener["private-key"]
@@ -67,6 +73,14 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol):
         if protocol == "trojan":
             node = {"name": "Dedicated", "type": protocol, "server": LOOPBACK, "port": capture_port,
                     "password": TROJAN_PASSWORD, "udp": True, "fingerprint": pin} | options
+            if carrier != "tcp":
+                # The ticket comparison only needs ordinary application records.
+                # Use fixed padding without scripted response records during upgrade.
+                listener["res-tls"]["restls-script"] = "512,512"
+                node["restls-opts"]["restls-script"] = "512,512"
+                node.update({"network": "ws", "alpn": ["h2"], "ws-opts": {
+                    "path": listener["ws-path"], "v2ray-http-upgrade": carrier == "httpupgrade",
+                }})
         else:
             node = anytls["node"]("Dedicated", capture_port, pin, **options, **{"disable-reuse": True})
         config = {"mixed-port": mixed, "mode": "rule", "proxies": [node], "rules": ["MATCH,Dedicated"]}
@@ -82,8 +96,18 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol):
         def exchange(payload):
             with proxy_client(mixed, tcp_port, "socks5") as stream:
                 if protocol == "trojan":
-                    stream.sendall(payload)
-                    assert anytls["read"](stream, len(payload)) == payload
+                    if carrier == "tcp":
+                        stream.sendall(payload)
+                        assert anytls["read"](stream, len(payload)) == payload
+                    else:
+                        try:
+                            stream.sendall(payload)
+                            first_byte = stream.recv(1)
+                        except (BrokenPipeError, ConnectionResetError, TimeoutError) as error:
+                            raise WebCarrierNoResponse(payload) from error
+                        if not first_byte:
+                            raise WebCarrierNoResponse(payload)
+                        assert first_byte + anytls["read"](stream, len(payload) - 1) == payload
                 else:
                     anytls["reuse"]["exchange"](stream, payload)
                 anytls["reuse"]["finish"](stream)
@@ -91,7 +115,13 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol):
         for payload in (b"first carrier", b"second carrier"):
             exchange(payload)
         sock = udp["start_client"](stack, seconds=5)
-        udp["exchange"](sock, mixed, udp["target"](LOOPBACK, udp_port), b"UDP on a fresh carrier")
+        payload = b"UDP on a fresh carrier"
+        try:
+            udp["exchange"](sock, mixed, udp["target"](LOOPBACK, udp_port), payload)
+        except TimeoutError as error:
+            if carrier == "tcp":
+                raise
+            raise WebCarrierNoResponse(payload) from error
         # A replacement TLS context invalidates the cover's outstanding tickets.
         replacement = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         replacement.minimum_version = replacement.maximum_version = ssl.TLSVersion.TLSv1_2
@@ -119,7 +149,10 @@ def main():
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--protocol", choices=("anytls", "trojan"), default="anytls")
+    parser.add_argument("--carrier", choices=("tcp", "ws", "httpupgrade"), default="tcp")
     args = parser.parse_args()
+    if args.protocol != "trojan" and args.carrier != "tcp":
+        parser.error("WebSocket and HTTPUpgrade carriers require --protocol trojan")
     original = str(Path(args.original).resolve())
     clients = [original]
     if not args.reference_only:
@@ -134,7 +167,22 @@ def main():
             oracle = None
             for client in clients:
                 for server in (original,) if client == original else (original, client):
-                    sessions, hellos = verify(client, server, identity, tcp_port, udp_port, profile, args.protocol)
+                    # The pinned binary can drop a Web carrier without returning
+                    # any application bytes, including against itself. Restart
+                    # the entire ticket sequence to get a fresh cache and cover.
+                    attempts = 6 if args.carrier != "tcp" and original in (client, server) else 1
+                    for attempt in range(1, attempts + 1):
+                        try:
+                            sessions, hellos = verify(
+                                client, server, identity, tcp_port, udp_port, profile, args.protocol, args.carrier
+                            )
+                        except WebCarrierNoResponse as error:
+                            if attempt == attempts:
+                                raise
+                            print(f"{client} -> {server}: {args.carrier} {profile} gave no response to "
+                                  f"{error}; restarting ticket sequence ({attempt}/{attempts})", flush=True)
+                        else:
+                            break
                     assert sessions == [("TLSv1.2", resumed) for resumed in
                                         (False, uses_tickets, uses_tickets, False, uses_tickets)], sessions
                     first = dict(hellos[0][-1])
@@ -149,8 +197,8 @@ def main():
                     if oracle is None:
                         oracle = comparable
                     assert comparable == oracle, (profile, oracle, comparable)
-                    print(f"{client} -> {server}: {args.protocol} {profile} matched five handshakes and TCP/UDP",
-                          flush=True)
+                    print(f"{client} -> {server}: {args.protocol} {args.carrier} {profile} "
+                          "matched five handshakes and TCP/UDP", flush=True)
 
 
 if __name__ == "__main__":
