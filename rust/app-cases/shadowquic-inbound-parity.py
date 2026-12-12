@@ -213,6 +213,7 @@ def verify_key_updates(probe, binary, binaries, version, target):
         server_log = Path(directory, "server-fallback.log")
         with daemon(binary, json.dumps(server), ctl, mixed,
                     env={"RUST_ANYTHING_FALLBACK_LOG": str(server_log)}):
+            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(server)})[0] == 204
             for suite in ("aes128", "aes256", "chacha20"):
                 command = [probe, "key-update-client", version, f"{LOOPBACK}:{listener_port}", str(target), suite]
                 if binary != original:
@@ -228,6 +229,7 @@ def verify_key_updates(probe, binary, binaries, version, target):
                 client_log = Path(directory, f"client-{index}-fallback.log")
                 with daemon(client, json.dumps(outbound_config), client_ctl, client_port,
                             env={"RUST_ANYTHING_FALLBACK_LOG": str(client_log)}):
+                    assert request(client_ctl, "PUT", "/configs", {"payload": json.dumps(outbound_config)})[0] == 204
                     with outbound["tunnel"](client_port, carrier["socks"]["target"](LOOPBACK, target)) as stream:
                         for value in (b"a", b"b"):
                             outbound["exchange_tcp"](stream, value * (384 * 1024))
