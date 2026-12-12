@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahoro_core::config::{Hysteria2Masquerade, NamedProxyConfig};
+use mahoro_inbound::CurrentTunnel;
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::hysteria2::{Server, ServerOptions, UdpOptions};
 use quinn_jls::{TransportConfig, VarInt, congestion::BbrProfile};
@@ -120,6 +121,7 @@ async fn serve(
 ) {
     let mut tasks = JoinSet::new();
     let (sender, mut requests) = mpsc::channel(64);
+    let current_tunnel: CurrentTunnel = Arc::new(move || live.borrow().running.tunnel.clone());
     loop {
         tokio::select! {
             biased;
@@ -132,10 +134,11 @@ async fn serve(
             }
             Some(request) = requests.recv() => {
                 let config = config.clone();
-                let tunnel = live.borrow().running.tunnel.clone();
+                let tunnel = current_tunnel();
+                let current_tunnel = current_tunnel.clone();
                 tasks.spawn(async move {
                     let _ = mahoro_inbound::hysteria2::handle_request(
-                        request, local, route(&config), config.mux, tunnel,
+                        request, local, route(&config), config.mux, tunnel, current_tunnel,
                     ).await;
                 });
             }

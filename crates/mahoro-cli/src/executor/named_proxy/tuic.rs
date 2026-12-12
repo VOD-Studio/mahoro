@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mahoro_core::config::{NamedProxyConfig, RawTls, RawTuicServer, tuic_server_options};
-use mahoro_inbound::ProxyRoute;
+use mahoro_inbound::{CurrentTunnel, ProxyRoute};
 use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::tuic::server::{Server, ServerOptions};
 use tokio::net::UdpSocket;
@@ -209,6 +209,7 @@ async fn serve(
 ) {
     let mut tasks = JoinSet::new();
     let (sender, mut requests) = mpsc::channel(64);
+    let current_tunnel: CurrentTunnel = Arc::new(move || live.borrow().running.tunnel.clone());
     loop {
         tokio::select! {
             biased;
@@ -221,7 +222,8 @@ async fn serve(
             }
             Some(request) = requests.recv() => {
                 let route = route.clone();
-                let tunnel = live.borrow().running.tunnel.clone();
+                let tunnel = current_tunnel();
+                let current_tunnel = current_tunnel.clone();
                 tasks.spawn(async move {
                     let _ = mahoro_inbound::tuic::handle_request(
                         request,
@@ -229,6 +231,7 @@ async fn serve(
                         route.as_route(),
                         route.mux,
                         tunnel,
+                        current_tunnel,
                     )
                     .await;
                 });

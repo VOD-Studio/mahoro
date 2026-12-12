@@ -11,8 +11,8 @@ use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::mpsc;
 
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams};
-use crate::{ProxyConnection, ProxyRoute};
+use crate::trojan::{DatagramInput, relay_sing_tcp_with_routes, route_datagrams};
+use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 mod files;
 mod reverse;
@@ -26,6 +26,7 @@ pub async fn handle_request(
     route: ProxyRoute<'_>,
     mux: MuxOptions,
     tunnel: Arc<Tunnel>,
+    current_tunnel: CurrentTunnel,
 ) -> io::Result<()> {
     let metadata = |target, peer, local, user: &str| {
         let mut metadata = socks_addr_to_metadata(
@@ -48,7 +49,15 @@ pub async fn handle_request(
             metadata.in_ip = None;
             metadata.in_port = 0;
             let connection = ProxyConnection::new(request.peer, local, None);
-            relay_sing_tcp(&mut request.stream, metadata, mux, connection, tunnel).await
+            relay_sing_tcp_with_routes(
+                &mut request.stream,
+                metadata,
+                mux,
+                connection,
+                tunnel,
+                Some(current_tunnel),
+            )
+            .await
         }
         Request::Udp(request) => {
             let local = SocketAddr::new(request.local_ip.unwrap_or(local.ip()), local.port());
