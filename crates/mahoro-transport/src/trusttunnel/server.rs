@@ -21,6 +21,7 @@ use crate::h2stream::Http2Stream;
 use crate::sing_mux::MuxStream;
 use crate::sudoku::raw::PrefixedIo;
 
+use super::IcmpStream;
 use super::http1::{self, Body, BodyStream, ResponseBody};
 
 pub enum Target {
@@ -40,19 +41,60 @@ pub trait Handler: Send + Sync + 'static {
         user: String,
         stream: &'a mut dyn MuxStream,
     ) -> Relay<'a>;
+
+    fn icmp_handler(&self) -> Option<&dyn IcmpHandler> {
+        None
+    }
 }
 
-enum Dispatch {
-    Reply { status: StatusCode, flush: bool },
-    Relay { target: Target, user: String },
+/// Handles framed ping requests on an authenticated TrustTunnel stream.
+pub trait IcmpHandler: Send + Sync {
+    fn relay_icmp<'a>(
+        &'a self,
+        user: String,
+        stream: IcmpStream<&'a mut dyn MuxStream>,
+    ) -> Relay<'a>;
 }
 
-fn dispatch(
-    handler: &impl Handler,
+enum Dispatch<'a> {
+    Reply {
+        status: StatusCode,
+        flush: bool,
+    },
+    Relay {
+        target: Target,
+        user: String,
+    },
+    Icmp {
+        handler: &'a dyn IcmpHandler,
+        user: String,
+    },
+}
+
+impl Dispatch<'_> {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Reply { status, .. } => *status,
+            Self::Relay { .. } | Self::Icmp { .. } => StatusCode::OK,
+        }
+    }
+
+    async fn relay(self, handler: &impl Handler, stream: &mut dyn MuxStream) {
+        let result = match self {
+            Self::Reply { .. } => return,
+            Self::Relay { target, user } => handler.relay(target, user, stream),
+            Self::Icmp { handler, user } => handler.relay_icmp(user, IcmpStream::new(stream)),
+        };
+        let _ = result.await;
+    }
+}
+
+fn dispatch<'a>(
+    handler: &'a impl Handler,
     method: &Method,
     authority: &str,
     authorization: Option<&HeaderValue>,
-) -> Dispatch {
+) -> Dispatch<'a> {
     let user = authorization
         .and_then(|value| value.as_bytes().split_at_checked(6))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"Basic "))
@@ -81,9 +123,12 @@ fn dispatch(
             };
         }
         "_icmp" => {
-            return Dispatch::Reply {
-                status: StatusCode::NOT_IMPLEMENTED,
-                flush: true,
+            return match handler.icmp_handler() {
+                Some(handler) => Dispatch::Icmp { handler, user },
+                None => Dispatch::Reply {
+                    status: StatusCode::NOT_IMPLEMENTED,
+                    flush: true,
+                },
             };
         }
         "_udp2" => Target::Udp,
@@ -147,16 +192,9 @@ async fn serve_h1(
                 .map_or("", http::uri::Authority::as_str),
             request.proxy_auth.as_ref(),
         );
-        let (status, response_body) = match &action {
-            Dispatch::Reply {
-                status,
-                flush: false,
-            } => (*status, no_body),
-            Dispatch::Reply {
-                status,
-                flush: true,
-            } => (*status, ResponseBody::Streaming),
-            Dispatch::Relay { .. } => (StatusCode::OK, ResponseBody::Streaming),
+        let response_body = match &action {
+            Dispatch::Reply { flush: false, .. } => no_body,
+            _ => ResponseBody::Streaming,
         };
         let mut close = request.close
             || request.expect_continue
@@ -172,12 +210,17 @@ async fn serve_h1(
                     .map_or(true, |length| length > HTTP1_DRAIN_LIMIT)
             };
         }
-        http1::write_response(&mut writer, request.version, status, close, response_body).await?;
+        http1::write_response(
+            &mut writer,
+            request.version,
+            action.status(),
+            close,
+            response_body,
+        )
+        .await?;
         if response_body == ResponseBody::Streaming {
             let mut stream = BodyStream::new(body, &mut writer, request.version);
-            if let Dispatch::Relay { target, user } = action {
-                let _ = handler.relay(target, user, &mut stream).await;
-            }
+            action.relay(handler, &mut stream).await;
             stream.shutdown().await?;
         }
         if close {
@@ -250,23 +293,20 @@ async fn serve_h2_request(
         authority,
         request.headers().get(PROXY_AUTHORIZATION),
     );
-    let status = match &result {
-        Dispatch::Reply { status, .. } => *status,
-        Dispatch::Relay { .. } => StatusCode::OK,
-    };
     let mut response = Response::builder()
-        .status(status)
+        .status(result.status())
         .header(DATE, httpdate::fmt_http_date(SystemTime::now()));
     if request.method() != Method::HEAD && matches!(&result, Dispatch::Reply { flush: false, .. }) {
         response = response.header(CONTENT_LENGTH, "0");
     }
     let response = response.body(()).map_err(io::Error::other)?;
+    let end_stream = matches!(&result, Dispatch::Reply { .. });
     let send = sender
-        .send_response(response, matches!(&result, Dispatch::Reply { .. }))
+        .send_response(response, end_stream)
         .map_err(io::Error::other)?;
-    if let Dispatch::Relay { target, user } = result {
+    if !end_stream {
         let mut stream = Http2Stream::from_bodies(send, request.into_body());
-        let _ = handler.relay(target, user, &mut stream).await;
+        result.relay(handler, &mut stream).await;
         stream.shutdown().await?;
     }
     Ok(())

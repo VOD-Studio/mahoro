@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use bytes::{Buf, Bytes};
 use h3::error::Code;
 use h3::server::{self, RequestResolver, RequestStream};
+use http::Response;
 use http::header::{CONTENT_LENGTH, DATE, PROXY_AUTHORIZATION};
-use http::{Response, StatusCode};
 use quinn_jls::{Connection, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
@@ -78,12 +78,8 @@ async fn serve_request(
         authority,
         request.headers().get(PROXY_AUTHORIZATION),
     );
-    let status = match &result {
-        Dispatch::Reply { status, .. } => *status,
-        Dispatch::Relay { .. } => StatusCode::OK,
-    };
     let mut response = Response::builder()
-        .status(status)
+        .status(result.status())
         .header(DATE, httpdate::fmt_http_date(SystemTime::now()));
     if matches!(&result, Dispatch::Reply { flush: false, .. }) {
         response = response.header(CONTENT_LENGTH, "0");
@@ -95,9 +91,7 @@ async fn serve_request(
         .map_err(io::Error::other)?;
 
     let mut stream = BodyStream::new(stream);
-    if let Dispatch::Relay { target, user } = result {
-        let _ = handler.relay(target, user, &mut stream).await;
-    }
+    result.relay(handler, &mut stream).await;
     stream.shutdown().await
 }
 
