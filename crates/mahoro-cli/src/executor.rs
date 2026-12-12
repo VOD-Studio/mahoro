@@ -1084,6 +1084,7 @@ impl Executor {
         Firewall::validate(&config.raw).map_err(firewall_error)?;
         mahoro_net::interfaces::flush_interface_cache();
         Tunnel::prepare_geodata(&config, &self.home).await?;
+        let forwarding = old.tunnel.suspend_forwarding();
         let tunnel = Tunnel::from_validated_config_at(
             &config,
             Some(self.cache.clone()),
@@ -1093,6 +1094,8 @@ impl Executor {
         tunnel.set_outbound_logger(self.outbound_logs.clone());
         tunnel.inherit_geodata_usage(&old.tunnel);
         tunnel.inherit_udp_dispatcher(&old.tunnel);
+        tunnel.inherit_forwarding_status(&old.tunnel);
+        forwarding.allow_internal();
         tunnel.initialize_providers().await;
         Self::bind_dns_service(&tunnel, &self.live);
         let live = Live::new(config.raw, tunnel).await?;
@@ -1130,6 +1133,7 @@ impl Executor {
                 &self.udp_sessions,
             )
             .await;
+        drop(forwarding);
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
         Ok(self.current().raw)

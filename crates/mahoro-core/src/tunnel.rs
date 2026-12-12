@@ -128,6 +128,45 @@ fn find_proxy_in_chain(
     }
 }
 
+#[repr(u8)]
+enum ForwardingPhase {
+    Running,
+    Suspended,
+    InnerOnly,
+}
+
+pub(crate) struct ForwardingStatus {
+    phase: AtomicU8,
+}
+
+impl ForwardingStatus {
+    fn set_phase(&self, phase: ForwardingPhase) {
+        self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(crate) fn allows(&self, inbound: InboundType) -> bool {
+        let phase = self.phase.load(Ordering::Acquire);
+        phase == ForwardingPhase::Running as u8
+            || (phase == ForwardingPhase::InnerOnly as u8 && inbound == InboundType::Inner)
+    }
+}
+
+/// Restores forwarding when a configuration apply succeeds, fails, or is cancelled.
+#[must_use]
+pub struct ForwardingPause<'a>(&'a ForwardingStatus);
+
+impl ForwardingPause<'_> {
+    pub fn allow_internal(&self) {
+        self.0.set_phase(ForwardingPhase::InnerOnly);
+    }
+}
+
+impl Drop for ForwardingPause<'_> {
+    fn drop(&mut self) {
+        self.0.set_phase(ForwardingPhase::Running);
+    }
+}
+
 /// Central proxy tunnel coordinating DNS, rules, proxies, cache, and connection statistics.
 pub struct Tunnel {
     mode: AtomicU8,
@@ -149,6 +188,7 @@ pub struct Tunnel {
     dialer: RwLock<Arc<Dialer>>,
     cache: Option<Arc<CacheStore>>,
     udp_dispatcher: OnceLock<Arc<UdpDispatcher>>,
+    forwarding: OnceLock<Arc<ForwardingStatus>>,
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
 }
 
@@ -207,6 +247,7 @@ impl Tunnel {
             dialer: RwLock::new(dialer),
             cache,
             udp_dispatcher: OnceLock::new(),
+            forwarding: OnceLock::new(),
             enrollment_routes: HashMap::new(),
         }
     }
@@ -518,6 +559,35 @@ impl Tunnel {
 
     pub fn udp_dispatcher(&self) -> &Arc<UdpDispatcher> {
         self.udp_dispatcher.get_or_init(Arc::default)
+    }
+
+    fn forwarding_status(&self) -> &Arc<ForwardingStatus> {
+        self.forwarding.get_or_init(|| {
+            Arc::new(ForwardingStatus {
+                phase: AtomicU8::new(ForwardingPhase::Running as u8),
+            })
+        })
+    }
+
+    pub(crate) fn shared_forwarding_status(&self) -> Arc<ForwardingStatus> {
+        self.forwarding_status().clone()
+    }
+
+    pub fn inherit_forwarding_status(&self, previous: &Self) {
+        let _ = self.forwarding.set(previous.shared_forwarding_status());
+    }
+
+    pub fn suspend_forwarding(&self) -> ForwardingPause<'_> {
+        let status = self.forwarding_status();
+        status.set_phase(ForwardingPhase::Suspended);
+        ForwardingPause(status)
+    }
+
+    #[must_use]
+    pub fn allows_inbound(&self, inbound: InboundType) -> bool {
+        self.forwarding
+            .get()
+            .is_none_or(|status| status.allows(inbound))
     }
 
     /// Returns the timestamp of the first existing database in Geo update order.
@@ -1333,6 +1403,9 @@ impl Tunnel {
             && metadata.host.eq_ignore_ascii_case(host)
         {
             return enrollment::serve(inbound, enrollment::Registry::shared(), *key).await;
+        }
+        if !self.allows_inbound(metadata.inbound_type) {
+            return Ok(());
         }
         Self::apply_dns_mapping(&self.resolver, &mut metadata);
         let missing_fakeip = metadata.host.is_empty()

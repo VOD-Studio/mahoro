@@ -57,6 +57,7 @@ type FramedResponse = (SocketAddr, Vec<u8>);
 type PacketSender = mpsc::Sender<UdpPacket<Reply>>;
 
 struct Incoming<'a> {
+    inbound_type: InboundType,
     target: SocksAddr,
     payload: Cow<'a, [u8]>,
     reply: Reply,
@@ -181,7 +182,9 @@ impl UdpSessions {
             if size > UDP_RECEIVE_BUFFER_SIZE {
                 continue;
             }
-            if let Some((ingress, format)) = inbound(peer, &mut buffer[..size]) {
+            if let Some((ingress, format)) = inbound(peer, &mut buffer[..size])
+                && ingress.tunnel.allows_inbound(ingress.inbound_type)
+            {
                 let reply = match format {
                     UdpReplyFormat::Shadowsocks2022(codec) => Reply::Roaming(
                         self.roaming
@@ -266,6 +269,7 @@ impl UdpSessions {
             key,
             &ingress.tunnel,
             Incoming {
+                inbound_type: ingress.inbound_type,
                 target: ingress.target,
                 payload: ingress.payload,
                 reply,
@@ -307,13 +311,18 @@ impl UdpSessions {
         tunnel.udp_dispatcher().dispatch(key, || {
             let sessions = self.clone();
             let tunnel = tunnel.clone();
+            let inbound_type = incoming.inbound_type;
             let packet = UdpPacket {
                 target: incoming.target,
                 payload: incoming.payload.into_owned(),
                 resolver: tunnel.resolver().clone(),
                 reply: incoming.reply,
             };
-            move || sessions.admit(key, tunnel, packet, lifetime, metadata)
+            move || {
+                if tunnel.allows_inbound(inbound_type) {
+                    sessions.admit(key, tunnel, packet, lifetime, metadata);
+                }
+            }
         });
     }
 
@@ -417,6 +426,7 @@ impl FramedIngress {
             self.key,
             tunnel,
             Incoming {
+                inbound_type: base.inbound_type,
                 target,
                 payload: Cow::Owned(payload),
                 reply: self.reply.clone(),
@@ -553,6 +563,7 @@ impl WriteBack {
                 tunnel
                     .udp_dispatcher()
                     .dispatch(UdpDispatchKey::Source(peer), || {
+                        let tunnel = tunnel.clone();
                         let packet = UdpPacket {
                             target: target.clone(),
                             payload: buf[..size].to_vec(),
@@ -560,7 +571,9 @@ impl WriteBack {
                             reply: Reply::Transparent,
                         };
                         move || {
-                            let _ = sender.try_send(packet);
+                            if tunnel.allows_inbound(InboundType::TProxy) {
+                                let _ = sender.try_send(packet);
+                            }
                         }
                     });
             }

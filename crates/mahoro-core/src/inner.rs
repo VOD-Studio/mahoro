@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::config::split_tunnel_address;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{ForwardingStatus, Tunnel};
 use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use crate::udp_dispatch::{UdpAssociationId, UdpDispatchKey, UdpDispatcher};
 
@@ -70,6 +70,7 @@ pub struct DatagramSender<R> {
     packets: mpsc::Sender<UdpPacket<R>>,
     resolver: Arc<DnsResolver>,
     dispatcher: Arc<UdpDispatcher>,
+    forwarding: Arc<ForwardingStatus>,
     key: UdpDispatchKey,
 }
 
@@ -87,6 +88,7 @@ impl<R: Send + 'static> DatagramSender<R> {
         }
         self.dispatcher.dispatch(self.key, || {
             let packets = self.packets.clone();
+            let forwarding = self.forwarding.clone();
             let packet = UdpPacket {
                 target: target.clone(),
                 payload,
@@ -94,7 +96,9 @@ impl<R: Send + 'static> DatagramSender<R> {
                 resolver: self.resolver.clone(),
             };
             move || {
-                let _ = packets.try_send(packet);
+                if forwarding.allows(InboundType::Inner) {
+                    let _ = packets.try_send(packet);
+                }
             }
         });
         Ok(())
@@ -129,6 +133,7 @@ pub fn connect_udp<R: Clone + Send + 'static>(
     let (write_back, replies) = mpsc::channel(UDP_QUEUE_CAPACITY);
     let resolver = tunnel.resolver().clone();
     let dispatcher = tunnel.udp_dispatcher().clone();
+    let forwarding = tunnel.shared_forwarding_status();
     let tunnel = tunnel.clone();
     let proxy = proxy.to_owned();
     let worker = tokio::spawn(async move {
@@ -169,6 +174,7 @@ pub fn connect_udp<R: Clone + Send + 'static>(
             packets,
             resolver,
             dispatcher,
+            forwarding,
             key: UdpDispatchKey::Association(UdpAssociationId::new()),
         },
         DatagramReceiver { replies, worker },
