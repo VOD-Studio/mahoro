@@ -340,6 +340,7 @@ def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavi
         log = Path(directory, "listener-fallback.log")
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         if behavior == "ordinary upstream":
             subprocess.run([probe, "cover-client", other, f"{LOOPBACK}:{inbound}", certificate],
                            check=True, timeout=6)
@@ -356,12 +357,14 @@ def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavi
                 hop_ctl, hop_port = free_ports(2)
                 hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
                 stack.enter_context(daemon(hop_binary, json.dumps(hop), hop_ctl, hop_port))
+                assert request(hop_ctl, "PUT", "/configs", {"payload": json.dumps(hop)})[0] == 204
                 client["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                           "port": hop_port, "udp": True})
                 proxy["dialer-proxy"] = "Hop"
             client_log = Path(directory, "client-fallback.log")
             stack.enter_context(daemon(client_binary, json.dumps(client), client_ctl, client_mixed,
                                        env={"RUST_ANYTHING_FALLBACK_LOG": str(client_log)}))
+            assert request(client_ctl, "PUT", "/configs", {"payload": json.dumps(client)})[0] == 204
             socks = carrier["socks"]
             address = socks["target"](LOOPBACK, tcp)
             with outbound["tunnel"](client_mixed, address) as stream:
@@ -590,6 +593,7 @@ def verify_dual_listener(probe, binary, target):
     with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-dual-") as directory:
         log = Path(directory, "fallback.log")
         with daemon(binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
             for version in ("v1", "v2"):
                 subprocess.run([probe, "stats", version, f"{LOOPBACK}:{inbound}", str(target), PASSWORD],
                                check=True, timeout=6)
@@ -675,11 +679,13 @@ def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
                     hop_ctl, hop_port = free_ports(2)
                     hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
                     stack.enter_context(daemon(hop_binary, json.dumps(hop), hop_ctl, hop_port))
+                    assert request(hop_ctl, "PUT", "/configs", {"payload": json.dumps(hop)})[0] == 204
                     config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                               "port": hop_port, "udp": True})
                     proxy["dialer-proxy"] = "Hop"
                 with daemon(binary, json.dumps(config), ctl, mixed,
                             env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+                    assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                     with outbound["tunnel"](mixed, target) as stream:
                         outbound["exchange_tcp"](stream, carrier["MESSAGE"])
                     assert select.select([server.stdout], [], [], 5)[0], "initial session did not complete"
