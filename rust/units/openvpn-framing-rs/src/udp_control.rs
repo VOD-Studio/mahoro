@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::client_control::{ClientControl, Event, MAX_CONTROL_PAYLOAD, PeerReset};
 use crate::data_epoch::is_data_packet;
 
-const RETRANSMIT_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const RETRANSMIT_INTERVAL: Duration = Duration::from_secs(1);
 const DATA_CAPACITY: usize = 256;
 
 pub struct UdpControl {

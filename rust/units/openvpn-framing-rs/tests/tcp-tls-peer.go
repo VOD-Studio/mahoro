@@ -122,7 +122,11 @@ func main() {
 	})
 	defer deadline.Stop()
 	name, tlsVersion := os.Args[1], tls.VersionTLS13
-	negotiating := len(os.Args) >= 4
+	mode := ""
+	if len(os.Args) >= 4 {
+		mode = os.Args[3]
+	}
+	negotiating := mode != "" && mode != "udp-stream"
 	rekey := negotiating && (os.Args[3] == "tcp-rekey" || os.Args[3] == "udp-rekey")
 	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
 	if len(os.Args) == 5 {
@@ -145,7 +149,7 @@ func main() {
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
 	transport := openvpn.ProtoTCP
-	if negotiating && (os.Args[3] == "udp-negotiate" || os.Args[3] == "udp-lzo" || os.Args[3] == "udp-rekey") {
+	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" {
 		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {

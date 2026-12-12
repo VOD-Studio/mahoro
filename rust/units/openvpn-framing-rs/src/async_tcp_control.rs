@@ -8,22 +8,16 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-use crate::client_control::{ClientControl, Event, PeerReset};
+pub use crate::async_control::CarrierEvent as TcpEvent;
+use crate::async_control::{ControlEvents, input_control};
+use crate::client_control::{ClientControl, Event};
 use crate::data_epoch::is_data_packet;
 use crate::{SessionId, invalid};
 
-pub enum TcpEvent {
-    Control(Vec<u8>),
-    Data(Bytes),
-    PeerReset(PeerReset),
-    ControlProgress,
-}
-
 pub struct AsyncTcpControl<T> {
     io: Framed<T, LengthDelimitedCodec>,
-    client: ClientControl,
+    events: ControlEvents,
     remote: SessionId,
-    announced_reset: Option<PeerReset>,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
@@ -38,14 +32,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
                 return Err(invalid("empty openvpn TCP packet"));
             }
             if !is_data_packet(&packet) {
-                input_control(&mut client, &packet)?;
+                input_control(&mut client, &packet, Instant::now())?;
             }
             if let Some(Event::ServerReset(remote)) = client.pop_event() {
                 let mut carrier = Self {
                     io,
-                    client,
+                    events: ControlEvents::new(client),
                     remote,
-                    announced_reset: None,
                 };
                 carrier.send_pending_ack().await?;
                 return Ok(carrier);
@@ -65,8 +58,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
     /// A caller can select on this read while staying responsive to local I/O.
     /// Send pending acknowledgments after observing control progress.
     pub async fn next_event(&mut self) -> io::Result<Option<TcpEvent>> {
-        if let Some(Event::Payload(payload)) = self.client.pop_event() {
-            return Ok(Some(TcpEvent::Control(payload)));
+        if let Some(event) = self.events.pop_control() {
+            return Ok(Some(event));
         }
         let Some(packet) = self.io.next().await.transpose()? else {
             return Ok(None);
@@ -77,28 +70,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
         if is_data_packet(&packet) {
             return Ok(Some(TcpEvent::Data(packet.freeze())));
         }
-        input_control(&mut self.client, &packet)?;
-        if let Some(reset) = self.client.pending_peer_reset()
-            && self.announced_reset != Some(reset)
-        {
-            self.announced_reset = Some(reset);
-            return Ok(Some(TcpEvent::PeerReset(reset)));
-        }
-        match self.client.pop_event() {
-            Some(Event::Payload(payload)) => Ok(Some(TcpEvent::Control(payload))),
-            _ => Ok(Some(TcpEvent::ControlProgress)),
-        }
+        self.events.receive(&packet, Instant::now()).map(Some)
     }
 
     pub async fn send_pending_ack(&mut self) -> io::Result<()> {
-        if let Some(ack) = self.client.take_ack()? {
+        if let Some(ack) = self.events.client.take_ack()? {
             self.io.send(Bytes::from(ack)).await?;
         }
         Ok(())
     }
 
     pub async fn send_control(&mut self, payload: Vec<u8>) -> io::Result<()> {
-        let packet = self.client.send_control(payload)?;
+        let packet = self.events.client.send_control(payload)?;
         self.io.send(Bytes::from(packet)).await
     }
 
@@ -114,20 +97,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
 
     /// Adopts the observed peer reset after the caller drains the retiring TLS data.
     pub async fn respond_to_peer_reset(&mut self) -> io::Result<()> {
-        if self.client.has_ready_payload() {
+        if self.events.client.has_ready_payload() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "OpenVPN previous control payload is still ready",
             ));
         }
-        let response = self.client.respond_to_peer_reset()?;
+        let response = self.events.client.respond_to_peer_reset()?;
         self.io.send(Bytes::from(response)).await
-    }
-}
-
-fn input_control(client: &mut ClientControl, packet: &[u8]) -> io::Result<()> {
-    match client.input(packet, Instant::now()) {
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(()),
-        result => result,
     }
 }
