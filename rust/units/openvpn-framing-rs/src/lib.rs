@@ -5,6 +5,7 @@ pub mod cipher_policy;
 pub mod client_control;
 pub mod data_aead;
 pub mod key_method;
+pub mod negotiation;
 pub mod push;
 pub mod receive_window;
 pub mod replay;

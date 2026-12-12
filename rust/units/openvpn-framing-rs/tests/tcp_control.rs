@@ -1,10 +1,14 @@
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, Protection};
+use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
+use openvpn_framing_rs::negotiation::negotiate_initial;
 use openvpn_framing_rs::tcp_control::TcpControl;
 use openvpn_framing_rs::tls_auth::TlsAuth;
 use openvpn_framing_rs::tls_crypt::{Role, TlsCrypt};
@@ -16,60 +20,12 @@ use rustls::{ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, Str
 #[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned TCP TLS peer"]
 fn carries_a_verified_tls_stream_over_tcp_in_each_control_mode() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
-    let key = std::array::from_fn(|index| index as u8);
-    let mut body = key.to_vec();
-    body.extend_from_slice(b"wrapped-client-key-fixture");
-    let pem = pem::encode(&pem::Pem::new("OpenVPN tls-crypt-v2 client key", body));
     for (version, protocol) in [
         ("12", ProtocolVersion::TLSv1_2),
         ("13", ProtocolVersion::TLSv1_3),
     ] {
-        for (mode, protection) in [
-            ("plain", Protection::Plain),
-            (
-                "auth",
-                Protection::Auth(TlsAuth::new(&key, "1", "SHA384").unwrap()),
-            ),
-            (
-                "crypt",
-                Protection::Crypt(TlsCrypt::new(&key, Role::Client)),
-            ),
-            (
-                "crypt-v2",
-                Protection::CryptV2(TlsCryptV2::from_pem(pem.as_bytes()).unwrap()),
-            ),
-        ] {
-            let mut go = Command::new(&peer)
-                .args([mode, version])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut startup = String::new();
-            BufReader::new(go.stdout.take().unwrap())
-                .read_line(&mut startup)
-                .unwrap();
-            let (socket, root) = startup.trim_end().split_once('\t').unwrap();
-            let mut roots = RootCertStore::empty();
-            roots
-                .add(CertificateDer::from(hex::decode(root).unwrap()))
-                .unwrap();
-            let config = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connection = ClientConnection::new(
-                Arc::new(config),
-                ServerName::try_from("openvpn.fixture.test").unwrap(),
-            )
-            .unwrap();
-            let socket = TcpStream::connect(socket).unwrap();
-            socket.set_nodelay(true).unwrap();
-            let timeout = Some(Duration::from_secs(5));
-            socket.set_read_timeout(timeout).unwrap();
-            socket.set_write_timeout(timeout).unwrap();
-            let controller =
-                ClientControl::new([1, 2, 3, 4, 5, 6, 7, 8], protection, 1_700_000_000).unwrap();
-            let carrier = TcpControl::establish(ShortIo(socket), controller).unwrap();
-            let mut stream = StreamOwned::new(connection, carrier);
+        for (mode, protection) in protection_cases() {
+            let (mut go, mut stream) = connect(&peer, &[mode, version], protection);
             stream.write_all(&[0x12, 0x34, 0x56].repeat(4096)).unwrap();
             stream.flush().unwrap();
             assert_eq!(stream.conn.protocol_version(), Some(protocol), "{mode}");
@@ -81,6 +37,135 @@ fn carries_a_verified_tls_stream_over_tcp_in_each_control_mode() {
             assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
         }
     }
+}
+
+#[test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned TCP TLS peer"]
+fn negotiates_initial_openvpn_keys_and_push_over_real_tls() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let secret = std::array::from_fn(|index| index as u8 + 1);
+    let random = RandomPair {
+        first: [0x11; 32],
+        second: [0x37; 32],
+    };
+    let record = ClientRecord {
+        pre_master: &secret,
+        random: &random,
+        options: b"V4,dev-type tun,tls-client",
+        username: b"fixture",
+        password: b"fixture-password",
+        peer_info: b"IV_PROTO=22\n",
+    };
+    let policy = CipherPolicy {
+        primary: DataCipher::Aes128Gcm,
+        preferred: &[DataCipher::Aes128Gcm, DataCipher::Aes192Gcm],
+        fallback: None,
+    };
+    for version in ["12", "13"] {
+        for (mode, protection) in protection_cases() {
+            let (mut go, mut stream) = connect(&peer, &[mode, version, "negotiate"], protection);
+            let mut negotiated = negotiate_initial(
+                &mut stream,
+                &record,
+                &policy,
+                [1, 2, 3, 4, 5, 6, 7, 8],
+                [8, 7, 6, 5, 4, 3, 2, 1],
+            )
+            .unwrap();
+            assert_eq!(negotiated.cipher, DataCipher::Aes192Gcm, "{mode}");
+            assert_eq!(negotiated.push.peer_id, 42, "{mode}");
+            assert_eq!(
+                negotiated.push.prefixes,
+                ["10.42.0.17/24", "fd42::17/64"].map(|prefix| prefix.parse().unwrap()),
+                "{mode}"
+            );
+            assert_eq!(
+                negotiated.auth_pending_timeout,
+                Some(Duration::from_secs(75)),
+                "{mode}"
+            );
+            assert_eq!(negotiated.control_remainder, b"INFO", "{mode}");
+
+            let wire = negotiated.data.encrypt(b"client data key").unwrap();
+            stream
+                .write_all(&(wire.len() as u16).to_be_bytes())
+                .unwrap();
+            stream.write_all(&wire).unwrap();
+            stream.flush().unwrap();
+            let mut length = [0; 2];
+            stream.read_exact(&mut length).unwrap();
+            let mut payload = vec![0; usize::from(u16::from_be_bytes(length))];
+            stream.read_exact(&mut payload).unwrap();
+            assert_eq!(
+                negotiated.data.decrypt(&payload).unwrap(),
+                b"server data key",
+                "{mode}"
+            );
+            stream.write_all(&[0x7f]).unwrap();
+            stream.flush().unwrap();
+            assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+        }
+    }
+}
+
+fn protection_cases() -> [(&'static str, Protection); 4] {
+    let key = std::array::from_fn(|index| index as u8);
+    let mut body = key.to_vec();
+    body.extend_from_slice(b"wrapped-client-key-fixture");
+    let pem = pem::encode(&pem::Pem::new("OpenVPN tls-crypt-v2 client key", body));
+    [
+        ("plain", Protection::Plain),
+        (
+            "auth",
+            Protection::Auth(TlsAuth::new(&key, "1", "SHA384").unwrap()),
+        ),
+        (
+            "crypt",
+            Protection::Crypt(TlsCrypt::new(&key, Role::Client)),
+        ),
+        (
+            "crypt-v2",
+            Protection::CryptV2(TlsCryptV2::from_pem(pem.as_bytes()).unwrap()),
+        ),
+    ]
+}
+
+fn connect(
+    peer: &OsStr,
+    args: &[&str],
+    protection: Protection,
+) -> (Child, StreamOwned<ClientConnection, TcpControl<ShortIo>>) {
+    let mut go = Command::new(peer)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut startup = String::new();
+    BufReader::new(go.stdout.take().unwrap())
+        .read_line(&mut startup)
+        .unwrap();
+    let (socket, root) = startup.trim_end().split_once('\t').unwrap();
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(hex::decode(root).unwrap()))
+        .unwrap();
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connection = ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from("openvpn.fixture.test").unwrap(),
+    )
+    .unwrap();
+    let socket = TcpStream::connect(socket).unwrap();
+    socket.set_nodelay(true).unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    socket.set_read_timeout(timeout).unwrap();
+    socket.set_write_timeout(timeout).unwrap();
+    let controller =
+        ClientControl::new([1, 2, 3, 4, 5, 6, 7, 8], protection, 1_700_000_000).unwrap();
+    let carrier = TcpControl::establish(ShortIo(socket), controller).unwrap();
+    (go, StreamOwned::new(connection, carrier))
 }
 
 struct ShortIo(TcpStream);

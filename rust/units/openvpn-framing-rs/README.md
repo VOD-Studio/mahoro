@@ -193,3 +193,7 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
   run -mod=readonly "$unit/tests/cipher-policy-reference.go" > "$scratch/go-cipher-policy.tsv"
 cmp "$unit/tests/go-cipher-policy.tsv" "$scratch/go-cipher-policy.tsv"
 ```
+
+## Initial TLS negotiation
+
+`negotiation::negotiate_initial` exchanges the key-method record and PUSH_REQUEST on an authenticated TLS stream, merges the assigned addresses, selects the peer's cipher and derives the initial AEAD channel. The pinned Go TLS fixture verifies AES-192-GCM in both directions after segmented IPv4/IPv6 configuration and a coalesced deferred-auth notice. The same `tcp_control` test command covers both TLS versions and all four outer protection modes. The negotiated keys are checked with fixture packets carried inside TLS.

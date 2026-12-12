@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/big"
@@ -69,7 +70,7 @@ func certificates() (tls.Certificate, []byte, error) {
 }
 
 func main() {
-	if len(os.Args) != 3 {
+	if len(os.Args) != 3 && len(os.Args) != 4 {
 		panic("expected key mode and TLS version")
 	}
 	deadline := time.AfterFunc(15*time.Second, func() {
@@ -138,6 +139,12 @@ func main() {
 	if err := stream.Handshake(); err != nil {
 		panic(err)
 	}
+	if len(os.Args) == 4 && os.Args[3] == "negotiate" {
+		if err := serveNegotiation(stream, client, server); err != nil {
+			panic(err)
+		}
+		return
+	}
 	request := bytes.Repeat([]byte{0x12, 0x34, 0x56}, 4096)
 	input := make([]byte, len(request))
 	if _, err := io.ReadFull(stream, input); err != nil || !bytes.Equal(request, input) {
@@ -150,4 +157,96 @@ func main() {
 	if _, err := io.ReadFull(stream, final); err != nil || final[0] != 0x7f {
 		panic(fmt.Sprintf("read final client byte: %v", err))
 	}
+}
+
+func serveNegotiation(tlsStream *tls.Conn, clientID, serverID openvpn.SessionID) error {
+	var sources openvpn.KeySource2
+	var header [5]byte
+	if _, err := io.ReadFull(tlsStream, header[:]); err != nil {
+		return err
+	}
+	if header != [5]byte{0, 0, 0, 0, openvpn.KeyMethod2} {
+		return fmt.Errorf("unexpected key method header")
+	}
+	for _, random := range [][]byte{
+		sources.Client.PreMaster[:], sources.Client.Random1[:], sources.Client.Random2[:],
+	} {
+		if _, err := io.ReadFull(tlsStream, random); err != nil {
+			return err
+		}
+	}
+	for _, expected := range []string{
+		"V4,dev-type tun,tls-client", "fixture", "fixture-password", "IV_PROTO=22\n",
+	} {
+		text, err := readFrame(tlsStream)
+		if err != nil || !bytes.Equal(text, []byte(expected+"\x00")) {
+			return fmt.Errorf("unexpected key method field: %v", err)
+		}
+	}
+	for _, random := range [][]byte{sources.Server.Random1[:], sources.Server.Random2[:]} {
+		if _, err := io.ReadFull(rand.Reader, random); err != nil {
+			return err
+		}
+	}
+	reply := append(header[:], sources.Server.Random1[:]...)
+	reply = append(reply, sources.Server.Random2[:]...)
+	peerOptions := []byte("V4,dev-type tun,tls-server\x00")
+	reply = binary.BigEndian.AppendUint16(reply, uint16(len(peerOptions)))
+	reply = append(reply, peerOptions...)
+	reply = append(reply, 0, 0, 0, 0, 0, 0)
+	reply = append(reply, []byte("AUTH_PENDING,timeout 75\x00"+
+		"PUSH_REPLY,ifconfig 10.42.0.17 255.255.255.0,peer-id 42,push-continuation 2\x00")...)
+	if _, err := tlsStream.Write(reply); err != nil {
+		return err
+	}
+	request := make([]byte, len("PUSH_REQUEST\x00"))
+	if _, err := io.ReadFull(tlsStream, request); err != nil || string(request) != "PUSH_REQUEST\x00" {
+		return fmt.Errorf("expected PUSH_REQUEST: %v", err)
+	}
+	if _, err := tlsStream.Write([]byte("PUSH_REPLY,ifconfig-ipv6 fd42::17/64," +
+		"data-ciphers AES-192-GCM:AES-128-GCM,push-continuation 1\x00INFO")); err != nil {
+		return err
+	}
+	keys, err := openvpn.DeriveClientKeyMaterial(sources, clientID, serverID, 24)
+	if err != nil {
+		return err
+	}
+	reversed := &openvpn.KeyMaterial{
+		SendCipherKey: keys.RecvCipherKey, SendHMACKey: keys.RecvHMACKey,
+		RecvCipherKey: keys.SendCipherKey, RecvHMACKey: keys.SendHMACKey,
+	}
+	channel, err := openvpn.NewDataChannel(reversed, openvpn.CipherAES192GCM, "", 42, 0)
+	if err != nil {
+		return err
+	}
+	wire, err := readFrame(tlsStream)
+	if err != nil {
+		return err
+	}
+	plain, err := channel.Decrypt(wire)
+	if err != nil || !bytes.Equal(plain, []byte("client data key")) {
+		return fmt.Errorf("client derived data key: %v", err)
+	}
+	response, err := channel.Encrypt([]byte("server data key"))
+	if err != nil {
+		return err
+	}
+	wire = binary.BigEndian.AppendUint16(nil, uint16(len(response)))
+	wire = append(wire, response...)
+	if _, err := tlsStream.Write(wire); err != nil {
+		return err
+	}
+	var confirmed [1]byte
+	_, err = io.ReadFull(tlsStream, confirmed[:])
+	return err
+}
+
+func readFrame(reader io.Reader) ([]byte, error) {
+	var length [2]byte
+	if _, err := io.ReadFull(reader, length[:]); err != nil {
+		return nil, err
+	}
+	body := make([]byte, binary.BigEndian.Uint16(length[:]))
+	_, err := io.ReadFull(reader, body)
+	return body, err
 }
