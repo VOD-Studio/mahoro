@@ -128,3 +128,23 @@ export MAHORO_MIERU_CLIENT_SESSION_PEER="$scratch/target/debug/examples/session_
       -run '^TestMahoroMieruClientConnectSession$' github.com/enfein/mieru/v3/apis/server) \
     > "$scratch/client-session-interop.log"
 ```
+
+## UDP datagram metadata and payload-free headers
+
+`udp_header::DatagramMetadata` preserves ordinary UDP session controls, data metadata and the two ACK opcodes. `HeaderCodec` authenticates payload-free datagrams with a fresh nonce for each outgoing datagram. It verifies authenticated timestamps and exact padding lengths, and returns the authenticated nonce prefix for the caller's replay admission. A UDP session receiver still needs peer checks, replay state and protocol dispatch.
+
+Pinned Go emits eight metadata vectors, including both data directions and a nonzero fragment. The in-memory Go underlay and Rust exchange six encrypted records for empty open and close controls and both ACK directions. Both re-reads agree on all fields and preserved padding, and Rust emits a fresh nonce. The reference's payload-bearing encryption reuses a nonce across distinct authenticated blocks. Encrypted application data remains pending a safe interoperability design. The current codec rejects payload-bearing records, and UDP session reliability, multiplexing and daemon wiring remain separate.
+
+Use the same scratch module and run:
+
+```sh
+cp "$unit_root/tests/reference_udp_header_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_udp_header_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example udp_header_peer
+export MAHORO_MIERU_UDP_HEADER_PEER="$scratch/target/debug/examples/udp_header_peer"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
+      -run '^TestMahoroMieruUDPHeader$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/udp-header-oracle.log"
+sed -n 's/^UDP_METADATA //p' "$scratch/udp-header-oracle.log" > "$scratch/go-udp-metadata.txt"
+cmp "$unit_root/go-udp-metadata.txt" "$scratch/go-udp-metadata.txt"
+```

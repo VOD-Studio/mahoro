@@ -1,8 +1,9 @@
-//! Wire codecs for Mieru sessions and their ordinary TCP carrier.
+//! Wire codecs for ordinary Mieru sessions and carrier records.
 
 pub mod tcp_carrier;
 pub mod tcp_metadata;
 pub mod tcp_session;
+pub mod udp_header;
 
 use std::io;
 

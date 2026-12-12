@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::tcp_metadata::{MAX_SESSION_PAYLOAD, METADATA_LEN, SegmentKind, TcpMetadata};
 
-const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 16;
+pub(super) const NONCE_LEN: usize = 24;
+pub(super) const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = METADATA_LEN + TAG_LEN;
 pub(super) const INITIAL_HEADER_LEN: usize = NONCE_LEN + HEADER_LEN;
 const MAX_USERNAME_LEN: usize = 64;
@@ -82,14 +82,22 @@ pub fn client(
     password: &[u8],
     current_minute: u32,
 ) -> io::Result<(RecordReader, RecordWriter)> {
-    validate_credentials(username, password)?;
-    let password = hash_password(username, password);
-    let cipher = derive_cipher(&password, rounded_epoch(current_minute));
+    let cipher = current_cipher(username, password, current_minute)?;
     let reader = RecordReader {
         cipher: cipher.clone(),
         next_nonce: None,
     };
     Ok((reader, RecordWriter::new(cipher, username)))
+}
+
+pub(super) fn current_cipher(
+    username: &str,
+    password: &[u8],
+    current_minute: u32,
+) -> io::Result<XChaCha20Poly1305> {
+    validate_credentials(username, password)?;
+    let password = hash_password(username, password);
+    Ok(derive_cipher(&password, rounded_epoch(current_minute)))
 }
 
 impl ServerKeys {
@@ -311,7 +319,7 @@ fn derive_cipher(password: &[u8; 32], epoch: i64) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new((&*key).into())
 }
 
-fn make_nonce(username: &str) -> io::Result<Nonce> {
+pub(super) fn make_nonce(username: &str) -> io::Result<Nonce> {
     let mut nonce = [0; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
     let hint = user_hint(username, &nonce);
@@ -363,7 +371,7 @@ fn append_encrypted(
     Ok(())
 }
 
-fn decrypt_header(
+pub(super) fn decrypt_header(
     cipher: &XChaCha20Poly1305,
     nonce: &Nonce,
     ciphertext: &[u8],
