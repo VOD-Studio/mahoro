@@ -61,7 +61,7 @@ struct Profile {
     mux: SessionOptions,
     connections: NonZeroU16,
     auto_expire: Option<Duration>,
-    scavenge_ttl: Duration,
+    scavenge_ttl: i64,
 }
 
 #[derive(Default)]
@@ -181,8 +181,14 @@ impl Client {
     }
 
     fn scavenge(&self, mux: &Arc<ClientSession>, started: Instant, expiry: Instant) {
-        let retire = expiry + self.profile.scavenge_ttl;
-        let elapsed = retire.saturating_duration_since(started).as_secs();
+        let elapsed = expiry.saturating_duration_since(started);
+        let ttl = Duration::from_secs(self.profile.scavenge_ttl.unsigned_abs());
+        let retire = if self.profile.scavenge_ttl < 0 {
+            elapsed.saturating_sub(ttl)
+        } else {
+            elapsed + ttl
+        };
+        let elapsed = retire.as_secs();
         let sweep =
             started + Duration::from_secs((elapsed / SCAVENGE_PERIOD + 1) * SCAVENGE_PERIOD);
         let session = Arc::downgrade(mux);
@@ -329,8 +335,11 @@ impl Profile {
                 .map_err(|_| unavailable(name))
         };
         let auto_expire = seconds(config.auto_expire, "autoexpire")?;
-        if !auto_expire.is_zero() && config.scavenge_ttl < 0 {
-            return Err(unavailable("negative scavengettl"));
+        let max_ttl = i64::from(u32::MAX);
+        if config.scavenge_ttl > max_ttl
+            || (!auto_expire.is_zero() && config.scavenge_ttl < -max_ttl)
+        {
+            return Err(unavailable("scavengettl"));
         }
         Ok(Self {
             envelope,
@@ -355,7 +364,7 @@ impl Profile {
             },
             connections,
             auto_expire: (!auto_expire.is_zero()).then_some(auto_expire),
-            scavenge_ttl: seconds(config.scavenge_ttl, "scavengettl")?,
+            scavenge_ttl: config.scavenge_ttl,
         })
     }
 }
