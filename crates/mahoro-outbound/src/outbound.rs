@@ -4334,6 +4334,7 @@ fn parse_base_proxy(
                 tls.alpn = alpn.iter().map(|value| (*value).to_owned()).collect();
             }
             let gun = matches!(network, StreamNetwork::Grpc { .. });
+            let tcp = matches!(network, StreamNetwork::Tcp);
             let mut adapter = TrojanAdapter::new(name, server, port, &password, tls, network, udp);
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             if let Some(shadow_tls) = parse_shadow_tls(&fields)? {
@@ -4353,7 +4354,7 @@ fn parse_base_proxy(
                     text("private-key")?,
                     "ShadowTLS",
                 )?;
-            } else if let Some(restls) = parse_restls(&fields, gun)? {
+            } else if let Some(restls) = parse_restls(&fields, gun || tcp)? {
                 adapter.tls.server_name = fields
                     .get_string_opt("sni")
                     .map_err(|error| error.to_string())?;
@@ -4363,6 +4364,8 @@ fn parse_base_proxy(
                     .filter(|name| !name.is_empty());
                 let restls = if gun {
                     restls_for_gun(restls, &adapter.tls)?
+                } else if tcp {
+                    restls.with_browser_profile(&adapter.tls)?
                 } else {
                     restls
                 };

@@ -177,7 +177,8 @@ rules: ['MATCH,Choose']
                 cover = covers[hint]
                 seen = [cover.sessions.get(timeout=5) for _ in range(1 if network == "grpc" else 2)]
                 if hint == "tls12":
-                    assert seen == [("TLSv1.2", False), ("TLSv1.2", reference_client)], seen
+                    resumes = reference_client or protocol == "trojan"
+                    assert seen == [("TLSv1.2", False), ("TLSv1.2", resumes)], seen
                 else:
                     assert all(version == "TLSv1.3" for version, _ in seen), seen
                 print(f"{client} -> {server}: {protocol} Restls {name} TCP and UDP passed", flush=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare AnyTLS Restls TLS 1.2 tickets over fresh loopback carriers."""
+"""Compare AnyTLS and Trojan Restls TLS 1.2 tickets over fresh loopback carriers."""
 
 import argparse
 from contextlib import ExitStack
@@ -24,10 +24,17 @@ daemon, free_ports, proxy_client, serving = (
     anytls[name] for name in ("daemon", "free_ports", "proxy_client", "serving")
 )
 PASSWORD = "restls-ticket-fixture"
+TROJAN_PASSWORD = "restls-ticket-trojan-fixture"
 PROFILES = {"chrome": "chrome_psk_shuffle", "firefox": "firefox105", "safari": "safari16", "ios": "ios"}
 
 
-def verify(client, server, identity, tcp_port, udp_port, profile):
+class TrojanEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(4096):
+            self.request.sendall(data)
+
+
+def verify(client, server, identity, tcp_port, udp_port, profile, protocol):
     cert, _ = identity
     relay_ctl, relay_mixed, port, ctl, mixed = free_ports(5)
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
@@ -35,8 +42,12 @@ def verify(client, server, identity, tcp_port, udp_port, profile):
         cover = shadow["handshake_server"](stack, identity, handler=restls["Cover"])
         cover.context.maximum_version = ssl.TLSVersion.TLSv1_2
         cover.sessions = queue.Queue()
-        listener = anytls["listener"](port)
-        del listener["certificate"], listener["private-key"]
+        if protocol == "trojan":
+            listener = {"name": "Peer", "type": protocol, "listen": LOOPBACK, "port": port,
+                        "users": [{"username": "fixture", "password": TROJAN_PASSWORD}]}
+        else:
+            listener = anytls["listener"](port)
+            del listener["certificate"], listener["private-key"]
         listener["res-tls"] = {
             "enable": True, "password": PASSWORD, "proxy": "DIRECT",
             "dest": f"{LOOPBACK}:{cover.server_address[1]}",
@@ -49,20 +60,36 @@ def verify(client, server, identity, tcp_port, udp_port, profile):
         capture.hellos, capture.alerts = queue.Queue(), None
         capture.standard_order = True
         capture_port = stack.enter_context(serving(capture))
-        node = anytls["node"]("Dedicated", capture_port, pin, **{
-            "sni": CERTIFICATE_NAME, "client-fingerprint": profile, "disable-reuse": True,
+        options = {
+            "sni": CERTIFICATE_NAME, "client-fingerprint": profile,
             "alpn": ["http/1.1"], "restls-opts": {"password": PASSWORD, "version-hint": "tls12"},
-        })
+        }
+        if protocol == "trojan":
+            node = {"name": "Dedicated", "type": protocol, "server": LOOPBACK, "port": capture_port,
+                    "password": TROJAN_PASSWORD, "udp": True, "fingerprint": pin} | options
+        else:
+            node = anytls["node"]("Dedicated", capture_port, pin, **options, **{"disable-reuse": True})
         config = {"mixed-port": mixed, "mode": "rule", "proxies": [node], "rules": ["MATCH,Dedicated"]}
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-restls-ticket-"))
         fallback = Path(directory, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         stack.enter_context(daemon(server, json.dumps(relay), relay_ctl, relay_mixed, env=env))
         stack.enter_context(daemon(client, json.dumps(config), ctl, mixed, env=env))
-        for payload in (b"first carrier", b"second carrier"):
+        for controller, settings in ((relay_ctl, relay), (ctl, config)):
+            status, _, result = anytls["request"](controller, "PUT", "/configs",
+                                                 {"payload": json.dumps(settings)})
+            assert status == 204, result
+        def exchange(payload):
             with proxy_client(mixed, tcp_port, "socks5") as stream:
-                anytls["reuse"]["exchange"](stream, payload)
+                if protocol == "trojan":
+                    stream.sendall(payload)
+                    assert anytls["read"](stream, len(payload)) == payload
+                else:
+                    anytls["reuse"]["exchange"](stream, payload)
                 anytls["reuse"]["finish"](stream)
+
+        for payload in (b"first carrier", b"second carrier"):
+            exchange(payload)
         sock = udp["start_client"](stack, seconds=5)
         udp["exchange"](sock, mixed, udp["target"](LOOPBACK, udp_port), b"UDP on a fresh carrier")
         # A replacement TLS context invalidates the cover's outstanding tickets.
@@ -72,9 +99,7 @@ def verify(client, server, identity, tcp_port, udp_port, profile):
         replacement.set_alpn_protocols(["h2", "http/1.1"])
         cover.context = replacement
         for payload in (b"expired ticket, full handshake", b"replacement ticket"):
-            with proxy_client(mixed, tcp_port, "socks5") as stream:
-                anytls["reuse"]["exchange"](stream, payload)
-                anytls["reuse"]["finish"](stream)
+            exchange(payload)
         sessions = [cover.sessions.get(timeout=5) for _ in range(5)]
         hellos = [capture.hellos.get(timeout=5)[0] for _ in sessions]
         assert not fallback.exists() or not fallback.read_bytes(), fallback
@@ -93,6 +118,7 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--reference-only", action="store_true")
+    parser.add_argument("--protocol", choices=("anytls", "trojan"), default="anytls")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     clients = [original]
@@ -100,14 +126,15 @@ def main():
         clients.extend(str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary)
     with ExitStack() as stack:
         identity = stack.enter_context(anytls["provider"]["loopback_certificate"](CERTIFICATE_NAME))
-        tcp_port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), anytls["tcp"]["Echo"])))
+        echo = TrojanEcho if args.protocol == "trojan" else anytls["tcp"]["Echo"]
+        tcp_port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), echo)))
         udp_port = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         for profile in PROFILES:
             uses_tickets = profile in ("chrome", "firefox")
             oracle = None
             for client in clients:
                 for server in (original,) if client == original else (original, client):
-                    sessions, hellos = verify(client, server, identity, tcp_port, udp_port, profile)
+                    sessions, hellos = verify(client, server, identity, tcp_port, udp_port, profile, args.protocol)
                     assert sessions == [("TLSv1.2", resumed) for resumed in
                                         (False, uses_tickets, uses_tickets, False, uses_tickets)], sessions
                     first = dict(hellos[0][-1])
@@ -122,7 +149,8 @@ def main():
                     if oracle is None:
                         oracle = comparable
                     assert comparable == oracle, (profile, oracle, comparable)
-                    print(f"{client} -> {server}: {profile} matched five handshakes and TCP/UDP", flush=True)
+                    print(f"{client} -> {server}: {args.protocol} {profile} matched five handshakes and TCP/UDP",
+                          flush=True)
 
 
 if __name__ == "__main__":
