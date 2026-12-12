@@ -901,6 +901,35 @@ fn brutal_paces_quic_with_packet_loss_feedback() {
 }
 
 #[test]
+fn jls_keep_alive_waits_for_the_probe_timeout_on_a_delayed_path() {
+    let mut transport = TransportConfig::default();
+    transport
+        .jls_recovery()
+        .keep_alive_interval(Some(Duration::from_millis(1)))
+        .keep_alive_within_idle_timeout(true);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(50);
+    let (client, _) = pair.connect_with(config);
+    let initial_pings = pair.client_conn_mut(client).stats().frame_tx.ping;
+
+    pair.time += Duration::from_millis(10);
+    pair.drive_client();
+    assert_eq!(
+        pair.client_conn_mut(client).stats().frame_tx.ping,
+        initial_pings
+    );
+
+    pair.time += Duration::from_secs(1);
+    pair.drive_client();
+    assert_eq!(
+        pair.client_conn_mut(client).stats().frame_tx.ping,
+        initial_pings + 1,
+    );
+}
+
+#[test]
 fn jls_newreno_probes_without_an_rtt_sample() {
     let mut transport = TransportConfig::default();
     transport.jls_recovery();

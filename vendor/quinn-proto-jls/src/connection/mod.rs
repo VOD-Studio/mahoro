@@ -2195,6 +2195,9 @@ impl Connection {
         {
             interval = interval.min(idle / 2);
         }
+        if self.config.jls_recovery {
+            interval = interval.max(self.pto(SpaceId::Data) * 3 / 2);
+        }
         self.timers.set(Timer::KeepAlive, now + interval);
     }
 
@@ -3913,8 +3916,13 @@ impl Connection {
 
     fn set_peer_params(&mut self, params: TransportParameters) {
         self.streams.set_params(&params);
+        let mut remote_idle = params.max_idle_timeout;
+        if self.config.jls_recovery && remote_idle.0 != 0 {
+            // The JLS reference applies a five-second floor to advertised idle timeouts.
+            remote_idle = remote_idle.max(VarInt(5_000));
+        }
         self.idle_timeout =
-            negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(params.max_idle_timeout));
+            negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(remote_idle));
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
         if let Some(info) = params.preferred_address {
             self.rem_cids.insert(NewConnectionId {
