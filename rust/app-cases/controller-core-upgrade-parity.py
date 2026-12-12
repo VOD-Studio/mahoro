@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare controller core updates against a loopback release source on Linux x86-64."""
+"""Compare controller core updates against a loopback release source on x86-64."""
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
 import http.server
@@ -15,10 +16,11 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-REFERENCE = ROOT / "reference/mihomo"
+REFERENCE = (ROOT / "reference/mihomo").resolve()
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
 sighup = runpy.run_path(str(Path(__file__).with_name("controller-sighup-parity.py")))
 LOOPBACK = controller["LOOPBACK"]
@@ -27,7 +29,7 @@ request = controller["request"]
 LIMIT = 32 * 1024 * 1024
 STABLE = "/releases/latest/download"
 ALPHA = "/releases/download/Prerelease-Alpha"
-VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+VERSION = "v" + tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 
 
 class Releases(http.server.BaseHTTPRequestHandler):
@@ -53,24 +55,52 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
-def verify(binary, server, home, asset_base, *, env=None):
+@contextmanager
+def upgrade_daemon(executable, config, port, mixed, home, env, wine):
+    prefix = (wine,) if wine else ()
+    native_path = wine_path if wine else os.fspath
+    try:
+        with controller["daemon"](
+            str(executable), config, port, mixed, home=home, env=env,
+            prefix=prefix, native_path=native_path,
+        ):
+            yield
+    finally:
+        if executable.suffix == ".exe":
+            subprocess.run(
+                [*prefix, "taskkill", "/F", "/IM", executable.name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+
+
+def wine_path(path):
+    return "Z:" + str(Path(path).resolve()).replace("/", "\\")
+
+
+def verify(binary, server, home, asset_base, *, env=None, wine=None, payload_binary=None):
+    windows = binary.suffix == ".exe"
     home.mkdir()
-    executable = home / "kernel"
+    executable = home / (f"{home.parent.name}-{home.name}.exe" if windows else "kernel")
     payload = home / "payload"
     shutil.copy2(binary, executable)
-    shutil.copy2(binary, payload)
-    subprocess.run(["strip", "--strip-all", str(payload)], check=True)
+    shutil.copy2(payload_binary or binary, payload)
+    if not windows:
+        subprocess.run(["strip", "--strip-all", str(payload)], check=True)
     with payload.open("ab") as stream:
         stream.write(b"\nupgrade parity fixture\n")
     saved = digest(executable)
     payload_digest = digest(payload)
     assert payload_digest != saved
     archive = io.BytesIO()
-    with gzip.GzipFile(filename=asset_base, fileobj=archive, mode="wb") as stream, payload.open("rb") as source:
-        shutil.copyfileobj(source, stream)
+    if windows:
+        with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as stream:
+            stream.write(payload, f"{asset_base}.exe")
+    else:
+        with gzip.GzipFile(filename=asset_base, fileobj=archive, mode="wb") as stream, payload.open("rb") as source:
+            shutil.copyfileobj(source, stream)
     package = archive.getvalue()
     assert len(package) < LIMIT
-    package_name = f"{asset_base}-{VERSION}.gz"
+    package_name = f"{asset_base}-{VERSION}.{'zip' if windows else 'gz'}"
     stable_version = f"{STABLE}/version.txt"
     alpha_version = f"{ALPHA}/version.txt"
     stable_asset, alpha_asset = f"{STABLE}/{package_name}", f"{ALPHA}/{package_name}"
@@ -78,23 +108,31 @@ def verify(binary, server, home, asset_base, *, env=None):
     server.requests = []
 
     port, mixed = controller["free_ports"](2)
-    config = f"mixed-port: {mixed}\nmode: rule\nlog-level: warning\n"
-    with controller["daemon"](str(executable), config, port, mixed, home=home, env=env):
-        assert request(port, "POST", "/upgrade", auth=None)[::2] == (401, {"message": "Unauthorized"})
+    config = (
+        f"mixed-port: {mixed}\nmode: rule\nlog-level: warning\n"
+        "rules:\n  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n  - MATCH,REJECT\n"
+    )
+
+    def upgrade(path, **kwargs):
+        return request(port, "POST", path, timeout=15 if windows else 5, **kwargs)
+
+    with upgrade_daemon(executable, config, port, mixed, home, env, wine):
+        assert upgrade("/upgrade", auth=None)[::2] == (401, {"message": "Unauthorized"})
         assert request(port, "GET", "/upgrade")[0] == 405
         assert not server.requests
 
         error = {"message": f"update error: already using latest version {VERSION}"}
-        assert request(port, "POST", "/upgrade?force=false&force=true")[::2] == (500, error)
-        assert request(port, "POST", "/upgrade/?channel=ALPHA&force=True")[::2] == (500, error)
+        response = upgrade("/upgrade?force=false&force=true")[::2]
+        assert response == (500, error), (response, server.requests)
+        assert upgrade("/upgrade/?channel=ALPHA&force=True")[::2] == (500, error)
         assert server.requests == [stable_version, alpha_version]
 
-        status, _, body = request(port, "POST", "/upgrade/?channel=ALPHA&force=true")
+        status, _, body = upgrade("/upgrade/?channel=ALPHA&force=true")
         assert status == 500 and body["message"].startswith("unpacking:"), (status, body)
         assert server.requests[-2:] == [alpha_version, alpha_asset]
 
         server.assets[alpha_asset] = (200, bytes(LIMIT))
-        status, _, body = request(port, "POST", "/upgrade?channel=alpha&force=true")
+        status, _, body = upgrade("/upgrade?channel=alpha&force=true")
         assert status == 500 and body["message"].endswith(f"more than {LIMIT} bytes"), (status, body)
         assert not (home / "meta-backup").exists()
         assert digest(executable) == saved
@@ -104,17 +142,18 @@ def verify(binary, server, home, asset_base, *, env=None):
         config_path.write_text(config.replace("mode: rule", "mode: global"))
         with controller["websocket"](port, "/traffic", auth=BEARER) as receive:
             assert {"up", "down"} <= receive().keys()
-            assert request(port, "POST", "/upgrade?channel=release&force=true")[::2] == (200, {"status": "ok"})
+            assert upgrade("/upgrade?channel=release&force=true")[::2] == (200, {"status": "ok"})
             sighup["await_result"](lambda: sighup["check_mode"](sighup["tcp"](port), "global", BEARER))
         assert server.requests[-2:] == [stable_version, stable_asset]
         assert digest(executable) == payload_digest
-        assert (executable.stat().st_mode & 0o777) == (binary.stat().st_mode & 0o777)
+        if not windows:
+            assert (executable.stat().st_mode & 0o777) == (binary.stat().st_mode & 0o777)
         assert digest(home / "meta-backup" / executable.name) == saved
         assert not (home / "meta-update").exists(), home
     print(f"{binary.name}: controller upgrade, forced install, backup and restart passed", flush=True)
 
 
-def build_reference(temp, release_root):
+def build_reference(temp, release_root, windows=False):
     source = REFERENCE / "component/updater/update_core.go"
     patched = temp / "update_core.go"
     original_root = "https://github.com/MetaCubeX/mihomo/releases/"
@@ -123,49 +162,69 @@ def build_reference(temp, release_root):
     patched.write_text(text.replace(original_root, release_root))
     overlay = temp / "overlay.json"
     overlay.write_text(json.dumps({"Replace": {str(source): str(patched)}}))
-    binary = temp / "reference-mihomo"
+    binary = temp / ("reference-mihomo.exe" if windows else "reference-mihomo")
+    env = {**os.environ, "GOAMD64": "v1"}
+    ldflags = f"-X github.com/metacubex/mihomo/constant.Version={VERSION}"
+    if windows:
+        env.update(GOOS="windows", GOARCH="amd64", CGO_ENABLED="0")
+        ldflags = f"-s -w {ldflags}"
     subprocess.run([
         "go", "build", "-overlay", str(overlay), "-tags", "with_gvisor",
-        "-ldflags", f"-X github.com/metacubex/mihomo/constant.Version={VERSION}",
-        "-o", str(binary), ".",
-    ], cwd=REFERENCE, check=True, env={**os.environ, "GOAMD64": "v1"})
+        "-ldflags", ldflags, "-o", str(binary), ".",
+    ], cwd=REFERENCE, check=True, env=env)
     return binary
 
 
-def build_rust(target, release_root, front_door):
+def build_rust(target, release_root, front_door, windows, wine):
     if front_door:
         args, name = ["--manifest-path", "rust/app/Cargo.toml"], "mihomo"
     else:
         args, name = ["-p", "mahoro-cli"], "mahoro"
+    cmd = ["cargo", "build", "--target-dir", str(target)]
+    if windows:
+        cmd.append("--release")
+    artifact_dir = target
+    if wine:
+        triple = "x86_64-pc-windows-gnu"
+        cmd.extend(("--target", triple))
+        artifact_dir /= triple
+    artifact_dir /= "release" if windows else "debug"
     subprocess.run(
-        ["cargo", "build", "--target-dir", str(target), *args],
+        [*cmd, *args],
         cwd=ROOT, check=True, env={**os.environ, "MAHORO_UPDATE_RELEASE_ROOT": release_root},
     )
-    return target / "debug" / name
+    return artifact_dir / (f"{name}.exe" if windows else name)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, help="Cargo target directory for the fixture builds")
     parser.add_argument("--front-door", action="store_true", help="also verify the Rust migration Front Door")
+    parser.add_argument("--wine", help="run x86-64 Windows targets on Linux with this Wine executable")
     args = parser.parse_args()
-    assert platform.system() == "Linux" and platform.machine() == "x86_64"
+    windows = platform.system() == "Windows" or bool(args.wine)
+    assert platform.system() in ("Linux", "Windows") and platform.machine().lower() in ("x86_64", "amd64")
+    assert not args.wine or platform.system() == "Linux"
+    asset_platform = "windows" if windows else "linux"
     with tempfile.TemporaryDirectory(prefix="mahoro-core-upgrade-") as directory, \
          http.server.ThreadingHTTPServer((LOOPBACK, 0), Releases) as server, \
          controller["serving"](server) as port:
         temp = Path(directory)
         target = args.target_dir.resolve() if args.target_dir else temp / "cargo"
         release_root = f"http://{LOOPBACK}:{port}/releases/"
-        original = build_reference(temp, release_root)
-        verify(original, server, temp / "original", "mihomo-linux-amd64-v1")
-        native = build_rust(target, release_root, False)
-        verify(native, server, temp / "native", "mahoro-linux-amd64-v1")
+        original = build_reference(temp, release_root, windows)
+        verify(original, server, temp / "original", f"mihomo-{asset_platform}-amd64-v1", wine=args.wine)
+        native = build_rust(target, release_root, False, windows, args.wine)
+        mahoro_asset = f"mahoro-{asset_platform}-amd64-v1"
+        verify(native, server, temp / "native", mahoro_asset, wine=args.wine)
         if args.front_door:
-            front_door = build_rust(target, release_root, True)
+            front_door = build_rust(target, release_root, True, windows, args.wine)
             fallback = temp / "fallback.log"
             verify(
-                front_door, server, temp / "front-door", "mahoro-linux-amd64-v1",
-                env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+                front_door, server, temp / "front-door", mahoro_asset,
+                env={"RUST_ANYTHING_FALLBACK_LOG": wine_path(fallback) if args.wine else str(fallback)},
+                wine=args.wine,
+                payload_binary=native if windows else None,
             )
             assert not fallback.read_bytes()
 
