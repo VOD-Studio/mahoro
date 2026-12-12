@@ -272,7 +272,9 @@ impl Authentication {
             Arc::new(move || live.borrow().running.tunnel.clone())
         };
         if let Some(options) = &config.shadowsocks {
-            let service = ShadowsocksService::new(options)?.with_mux(config.mux);
+            let service = ShadowsocksService::new(options)?
+                .with_mux(config.mux)
+                .with_current_tunnel(current_tunnel());
             let sessions = shadowsocks_sessions(&service, udp_sessions);
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if let Some(options) = &config.snell {

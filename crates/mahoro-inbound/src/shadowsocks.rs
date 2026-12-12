@@ -19,15 +19,16 @@ use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
 
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::relay_sing_tcp;
+use crate::trojan::relay_sing_tcp_with_routes;
 use crate::udp::{UdpIngress, UdpReplyFormat, UdpSessions};
-use crate::{ProxyConnection, ProxyRoute};
+use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub struct ShadowsocksService {
     protocol: Protocol,
     users: Vec<String>,
     obfs: Option<SimpleObfsMode>,
     mux: MuxOptions,
+    current_tunnel: Option<CurrentTunnel>,
 }
 
 enum Protocol {
@@ -126,11 +127,17 @@ impl ShadowsocksService {
             users,
             obfs,
             mux: MuxOptions::default(),
+            current_tunnel: None,
         })
     }
 
     pub fn with_mux(mut self, mux: MuxOptions) -> Self {
         self.mux = mux;
+        self
+    }
+
+    pub fn with_current_tunnel(mut self, current_tunnel: CurrentTunnel) -> Self {
+        self.current_tunnel = Some(current_tunnel);
         self
     }
 
@@ -208,7 +215,15 @@ impl ShadowsocksService {
             metadata.raw_src_addr = Some(crate::canonical_socket_addr(connection.peer));
             metadata.raw_dst_addr = target.to_socket_addr().map(crate::canonical_socket_addr);
         }
-        relay_sing_tcp(stream, metadata, self.mux, connection, tunnel).await
+        relay_sing_tcp_with_routes(
+            stream,
+            metadata,
+            self.mux,
+            connection,
+            tunnel,
+            self.current_tunnel.clone(),
+        )
+        .await
     }
 
     pub async fn serve_udp(
