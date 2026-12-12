@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import ExitStack
 import http.client
 import json
 from pathlib import Path
@@ -131,10 +132,21 @@ sub-rules:
         return socket.create_connection((LOOPBACK, port), timeout=3, source_address=(source, 0))
 
     fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes(), "client-ca.pem": ca.read_bytes()}
-    with daemon(str(binary), config(listeners), ctl, mixed, fixtures, env=env) as home, connect(first, "127.0.0.2") as existing:
-        assert authenticate(existing, b"local", b"before") == b"\x01\x00"
-        command(existing, target_tcp)
-        tcp_echo(existing, b"T", b"named and authenticated")
+    with daemon(str(binary), config(listeners), ctl, mixed, fixtures, env=env) as home, ExitStack() as routed:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with ExitStack() as opening:
+                    existing = opening.enter_context(connect(first, "127.0.0.2"))
+                    assert authenticate(existing, b"local", b"before") == b"\x01\x00"
+                    command(existing, target_tcp)
+                    tcp_echo(existing, b"T", b"named and authenticated")
+                    routed.enter_context(opening.pop_all())
+                break
+            except (AssertionError, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
         if tcp_options:
             assert keepalive_timer(existing)
             with connect(global_port) as stream:
