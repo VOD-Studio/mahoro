@@ -6,7 +6,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kcptun_rs::fec::{DATA_OVERHEAD, GroupCodec, Packet, Receiver, Recovered, Sender, Shard};
-use kcptun_rs::session::Session;
+use kcptun_rs::session::{FlushMode, Session};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 use serde::Deserialize;
 
@@ -280,6 +280,75 @@ fn one_data_shard_completion_allows_a_later_parity_to_form_a_new_group() {
     assert_eq!(tracker.pending_groups(), 0);
 }
 
+#[test]
+fn recovered_ack_advances_una_without_using_its_rtt_sample() {
+    for recovered in [false, true] {
+        let mut sender = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+        let mut receiver = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+        sender.tune_retransmission(false, 30, 2);
+        assert_eq!(sender.write(b"first"), 5);
+        receiver.input(20, &sender.flush(10)[0]).unwrap();
+        let ack = receiver.flush(20);
+        let flush = if recovered {
+            sender.input_recovered(50, &ack[0])
+        } else {
+            sender.input(50, &ack[0])
+        };
+        assert_eq!(flush.unwrap(), Some(FlushMode::Full));
+        assert_eq!(sender.pending_segments(), 0);
+        assert_eq!(sender.write(b"next"), 4);
+        assert_eq!(sender.flush(60).len(), 1);
+        let deadline = if recovered { 260 } else { 180 };
+        assert!(sender.flush(deadline - 1).is_empty());
+        assert_eq!(sender.flush(deadline).len(), 1);
+    }
+}
+
+#[test]
+fn a_recovered_window_advertisement_leaves_the_regular_window_in_effect() {
+    let mut sender = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 4, 1).unwrap();
+    assert_eq!(sender.write(b"fill"), 4);
+    receiver.input(2, &sender.flush(1)[0]).unwrap();
+    sender.input(3, &receiver.flush(2)[0]).unwrap();
+    assert_eq!(sender.pending_segments(), 0);
+    assert_eq!(sender.write(b"next"), 4);
+    assert!(sender.flush(4).is_empty());
+
+    let mut buffer = [0; 4];
+    assert_eq!(receiver.read(&mut buffer), 4);
+    assert_eq!(&buffer, b"fill");
+    let reopened = receiver.flush(5);
+    let mut packet = reopened[0].as_slice();
+    let update = Segment::decode(&mut packet).unwrap();
+    assert_eq!(update.command, SegmentCommand::WindowTell);
+    assert_eq!(update.receiving_window, 1);
+    sender.input_recovered(6, &reopened[0]).unwrap();
+    assert!(sender.flush(6).is_empty());
+    sender.input(7, &reopened[0]).unwrap();
+    assert_eq!(sender.flush(7).len(), 1);
+}
+
+#[test]
+fn a_recovered_selective_ack_still_triggers_fast_retransmission() {
+    let mut sender = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    sender.tune_retransmission(false, 30, 1);
+    assert_eq!(sender.write(&[7; 80]), 80);
+    let sent = sender.flush(0);
+    assert_eq!(sent.len(), 2);
+    receiver.input(5, &sent[1]).unwrap();
+    let ack = receiver.flush(5);
+    assert_eq!(
+        sender.input_recovered(10, &ack[0]).unwrap(),
+        Some(FlushMode::Full)
+    );
+    let retransmit = sender.flush(10);
+    assert_eq!(retransmit.len(), 1);
+    let mut packet = retransmit[0].as_slice();
+    assert_eq!(Segment::decode(&mut packet).unwrap().sequence, 0);
+}
+
 struct GoPeer {
     child: Child,
     output: BufReader<ChildStdout>,
@@ -353,17 +422,46 @@ fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
         let mut input = [0; 1500];
         let mut received = Vec::new();
         let mut plaintext = [0; 256];
+        let mut fec = Receiver::new(3, 2).unwrap();
+        let mut withheld = None;
+        let mut restored_withheld = false;
         while started.elapsed() < Duration::from_secs(4) {
             match socket.recv(&mut input) {
                 Ok(size) => {
                     let packet = Packet::decode(&input[..size]).expect("Go FEC packet");
-                    if let Shard::Data(datagram) = packet.shard {
-                        session
-                            .input(started.elapsed().as_millis() as u32, datagram)
-                            .unwrap();
-                        let count = session.read(&mut plaintext);
-                        received.extend_from_slice(&plaintext[..count]);
+                    if drop_middle
+                        && withheld.is_none()
+                        && let Shard::Data(datagram) = packet.shard
+                    {
+                        let mut remaining = datagram;
+                        if std::iter::from_fn(|| Segment::decode(&mut remaining))
+                            .any(|segment| segment.command == SegmentCommand::Push)
+                        {
+                            withheld = Some(Recovered {
+                                sequence: packet.sequence,
+                                datagram: datagram.to_vec(),
+                            });
+                            continue;
+                        }
                     }
+                    let now = started.elapsed().as_millis() as u32;
+                    let recovered = fec
+                        .input(&input[..size], |original| {
+                            session.input(now, original).unwrap();
+                        })
+                        .unwrap();
+                    for recovered in recovered {
+                        if withheld
+                            .as_ref()
+                            .is_some_and(|withheld| withheld.sequence == recovered.sequence)
+                        {
+                            assert_eq!(withheld.as_ref(), Some(&recovered));
+                            restored_withheld = true;
+                        }
+                        session.input_recovered(now, &recovered.datagram).unwrap();
+                    }
+                    let count = session.read(&mut plaintext);
+                    received.extend_from_slice(&plaintext[..count]);
                 }
                 Err(error)
                     if matches!(
@@ -377,6 +475,7 @@ fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
             }
         }
         assert_eq!(received, payload, "withheld middle shard: {drop_middle}");
+        assert_eq!(restored_withheld, drop_middle);
         assert_eq!(session.pending_segments(), 0);
         assert_eq!(
             peer.next_line(),
@@ -384,6 +483,22 @@ fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
         );
         peer.finish();
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Go FEC peer; see README.md"]
+fn pinned_go_recovered_input_preserves_window_and_rtt_but_advances_ack_state() {
+    let executable = env::var_os("KCPTUN_GO_FEC_PEER").expect("set KCPTUN_GO_FEC_PEER");
+    let output = Command::new(executable).arg("input").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "recovered ACK preserves window and RTT, advances UNA, and triggers fast retry"
+    );
 }
 
 #[test]

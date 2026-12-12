@@ -73,6 +73,8 @@ The fixed-ratio receive tracker passes each original data datagram to its caller
 
 `Sender::push` emits the original shard on every call and keeps its bytes for parity. On group completion, it emits parity if the gap between the last two arrivals is under 500 ms. A longer or equal gap suppresses parity and still reserves its sequence slots. A long gap earlier in the group leaves its data available for parity. Tests verify 499, 500 and 501 ms boundaries, aligned sequence wrap with and without parity, and the first-send behavior for one data shard. A pinned Go UDP probe verifies the two different gap positions with ordinary acknowledgments between sends. The complete and one-loss loopback cases use the incremental Rust sender.
 
+`Session::input` consumes original KCP datagrams. `Session::input_recovered` retains the remote window and RTT estimate from original traffic while processing data, cumulative and selective ACKs, and fast retransmission normally. A pinned Go in-memory exchange confirms those differences. The Rust timer test derives a 120 ms timeout from an ordinary ACK and retains the initial 200 ms timeout when the same ACK arrives through FEC. The composed loopback fixture withholds an original data shard in each direction and verifies that the Rust and Go receivers reconstruct the missing data and deliver the exact 209-byte echo.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -144,6 +146,55 @@ func checkTiming() {
 	fmt.Println("data 0 1 2 5 6 7; parity 8 9")
 }
 
+func checkRecoveredInput() {
+	for _, source := range []kcp.PacketType{kcp.IKCP_PACKET_REGULAR, kcp.IKCP_PACKET_FEC} {
+		var sent, ack []byte
+		sender := kcp.NewKCP(conversation, func(packet []byte, size int) { sent = bytes.Clone(packet[:size]) })
+		receiver := kcp.NewKCP(conversation, func(packet []byte, size int) { ack = bytes.Clone(packet[:size]) })
+		sender.NoDelay(0, 30, 2, 1)
+		receiver.WndSize(4, 1)
+		if sender.Send([]byte("window")) != 0 {
+			panic("Go recovered-input fixture write failed")
+		}
+		sender.Update()
+		if receiver.Input(sent, kcp.IKCP_PACKET_REGULAR, true) != 0 || ack == nil {
+			panic("Go recovered-input fixture failed to generate a closed-window ACK")
+		}
+		if sender.Input(ack, source, true) != 0 || sender.WaitSnd() != 0 {
+			panic("Go recovered-input fixture did not advance UNA")
+		}
+		// These standalone KCP state fields have no public getters.
+		state := reflect.ValueOf(sender).Elem()
+		window := state.FieldByName("rmt_wnd").Uint()
+		timeout := state.FieldByName("rx_rto").Uint()
+		if source == kcp.IKCP_PACKET_REGULAR && (window != 0 || timeout == 200) {
+			panic(fmt.Sprintf("regular ACK window %d timeout %d", window, timeout))
+		}
+		if source == kcp.IKCP_PACKET_FEC && (window != 32 || timeout != 200) {
+			panic(fmt.Sprintf("recovered ACK window %d timeout %d", window, timeout))
+		}
+	}
+
+	var packets [][]byte
+	var ack []byte
+	sender := kcp.NewKCP(conversation, func(packet []byte, size int) { packets = append(packets, bytes.Clone(packet[:size])) })
+	receiver := kcp.NewKCP(conversation, func(packet []byte, size int) { ack = bytes.Clone(packet[:size]) })
+	sender.NoDelay(0, 30, 1, 1)
+	if sender.SetMtu(64) != 0 || sender.Send(make([]byte, 40)) != 0 || sender.Send(make([]byte, 40)) != 0 {
+		panic("Go fast-retry fixture setup failed")
+	}
+	sender.Update()
+	if len(packets) != 2 || receiver.Input(packets[1], kcp.IKCP_PACKET_REGULAR, true) != 0 || ack == nil {
+		panic("Go fast-retry fixture failed to acknowledge the later packet")
+	}
+	packets = nil
+	if sender.Input(ack, kcp.IKCP_PACKET_FEC, true) != 0 || len(packets) != 1 ||
+		binary.LittleEndian.Uint32(packets[0][kcp.IKCP_SN_OFFSET:]) != 0 {
+		panic("recovered Go ACK did not trigger retransmission of the missing first sequence")
+	}
+	fmt.Println("recovered ACK preserves window and RTT, advances UNA, and triggers fast retry")
+}
+
 func echo(length int64) {
 	socket := localSocket()
 	defer socket.Close()
@@ -176,6 +227,10 @@ func main() {
 	}
 	if len(os.Args) == 2 && os.Args[1] == "timing" {
 		checkTiming()
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "input" {
+		checkRecoveredInput()
 		return
 	}
 	if len(os.Args) != 3 || os.Args[1] != "echo" {

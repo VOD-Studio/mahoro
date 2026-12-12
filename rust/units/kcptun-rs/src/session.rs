@@ -19,6 +19,12 @@ pub enum FlushMode {
     Full,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PacketSource {
+    Regular,
+    Recovered,
+}
+
 pub struct Session {
     conversation: u32,
     mtu: usize,
@@ -274,7 +280,21 @@ impl Session {
 
     /// Process a datagram using the same monotonic milliseconds as `flush`.
     /// Returns the immediate flush requested by this input, if any.
-    pub fn input(&mut self, now: u32, mut packet: &[u8]) -> io::Result<Option<FlushMode>> {
+    pub fn input(&mut self, now: u32, packet: &[u8]) -> io::Result<Option<FlushMode>> {
+        self.input_from(now, packet, PacketSource::Regular)
+    }
+
+    /// Process a FEC-recovered datagram using the window and RTT from regular traffic.
+    pub fn input_recovered(&mut self, now: u32, packet: &[u8]) -> io::Result<Option<FlushMode>> {
+        self.input_from(now, packet, PacketSource::Recovered)
+    }
+
+    fn input_from(
+        &mut self,
+        now: u32,
+        mut packet: &[u8],
+        source: PacketSource,
+    ) -> io::Result<Option<FlushMode>> {
         if packet.len() < HEADER_LEN {
             return Err(invalid_packet());
         }
@@ -286,7 +306,9 @@ impl Session {
             if segment.conversation != self.conversation {
                 return Err(invalid_packet());
             }
-            self.remote_window = segment.receiving_window;
+            if source == PacketSource::Regular {
+                self.remote_window = segment.receiving_window;
+            }
             if !before(self.next_send, segment.unacknowledged) {
                 while self
                     .in_flight
@@ -307,7 +329,9 @@ impl Session {
                 Command::WindowTell => (),
             }
         }
-        if let Some(timestamp) = last_ack {
+        if source == PacketSource::Regular
+            && let Some(timestamp) = last_ack
+        {
             self.retransmission.record_ack(now, timestamp);
         }
         if before(previous_una, self.oldest_send()) {
