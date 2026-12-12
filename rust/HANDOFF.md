@@ -328,10 +328,11 @@
 
 ## ShadowQUIC
 
+- 单条可靠 UDP 子流被对端正常停止后，关联继续服务其他目标。QUIC v1/v2 的三入口共通过六组，核对后续回包与原关联 ID。 [独立子流回放](app-cases/shadowquic-packet-stream-stop-parity.py)
 - ShadowQUIC 出站按 `ip-version` 和 `tcp-concurrent` 选择候选地址。直连与 SOCKS5 各 30 项对照通过，覆盖双栈竞速、单栈多地址和代理服务器专用 DNS。只提供 IPv4 监听时，首选 IPv6 的三个入口均约 300 毫秒回退。QUIC v1/v2 版本重试与 0-RTT 回归通过。 [地址回放](app-cases/shadowquic-address-parity.py)
-- ShadowQUIC 出站保活服从协商的空闲期限。三个入口各通过默认禁用、短间隔和长间隔六项对照，验证长时间空闲后复用同一连接。固定版对远端期限设有 5 秒下限，较短期限的行为仍有差异。 [保活回放](app-cases/shadowquic-keepalive-parity.py)
+- ShadowQUIC 出站保活服从协商的空闲期限。三个入口各通过默认禁用、短间隔和长间隔六项对照，验证长时间空闲后复用同一连接。三入口也通过 1.4 秒远端期限的对照。固定版的 5 秒远端下限和按探测超时调整的保活间隔已接入原生 QUIC。 [保活回放](app-cases/shadowquic-keepalive-parity.py)
 - `max-open-streams` 为负时，ShadowQUIC 出站不给对端发起双向或单向流的额度。省略或显式零保留 1,024 条。三个入口共通过 30 项，原有出站 TCP 正常。命名监听器和出站的 `max-datagram-frame-size: -1` 允许向支持 DATAGRAM 的对端单向发送，双方仍可用可靠流承载 UDP。24 项回放核对单向收发、可靠 UDP 和存量 TCP。 [流额度回放](app-cases/shadowquic-stream-limit-parity.py) · [DATAGRAM 回放](app-cases/shadowquic-datagram-limit-parity.py)
-- 命名 ShadowQUIC 对 ALPN 的标量、映射和无效列表项返回固定版错误。显式空列表仍用默认 h3，但触发监听器替换。三个入口各通过 141 项配置检查和 QUIC v1/v2 的存量流及重连检查。原始 Unicode SNI 尚有差异，对应的 ASCII IDNA 形式已通过。 [配置回放](app-cases/shadowquic-listener-config-parity.py) · [重载回放](app-cases/shadowquic-upstream-sni-parity.py)
+- 命名 ShadowQUIC 对 ALPN 的标量、映射和无效列表项返回固定版错误。显式空列表仍用默认 h3，但触发监听器替换。三个入口各通过 141 项配置检查和 QUIC v1/v2 的存量流及重连检查。固定版入站和出站均支持原始 Unicode SNI。两个 Rust 入口双向对照均通过对应的 ASCII IDNA 形式，原始 Unicode 仍待支持。 [配置回放](app-cases/shadowquic-listener-config-parity.py) · [重载回放](app-cases/shadowquic-upstream-sni-parity.py)
 
 - QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。[复测命令](../vendor/quinn-proto-jls/README.md)
 - ShadowQUIC 入站和出站从握手开始采用固定版 JLS QUIC 的默认 NewReno。首个 RTT 样本前按 100 ms 估算，初始拥塞窗口为 32 个 1280 字节包。固定版 Go 的 **18/18** 个检查点核对初始发包、ACK 延迟校正、跨包号空间的迟到 ACK、Retry 取样、MTU 增长和恢复。模拟握手验证 200 ms、400 ms 两级探测退避及 Retry 的 5 ms 取样下限，首次 Initial 已超时时跳过 Retry 取样。QUIC v1/v2 默认配置的本机对照直连与 SOCKS5 各 **36/36**，两个并发 TCP 流各回显 10 MiB，并验证两种 UDP 模式。显式拥塞控制与带宽协商回归共 **72/72**，0-RTT 回归 **54/54**。Front Door 回退日志为空。[固定版发送选择](https://github.com/MetaCubeX/jls-quic-go/blob/732f2fc9a34d/internal/ackhandler/sent_packet_handler.go) · [RTT 估算器](https://github.com/MetaCubeX/jls-quic-go/blob/732f2fc9a34d/internal/utils/rtt_stats.go) · [Go 轨迹](app-cases/fixtures/shadowquic-default-congestion-trace.txt) · [实机对照](app-cases/shadowquic-outbound-parity.py)
