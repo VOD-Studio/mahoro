@@ -107,10 +107,14 @@ func record() {
 	}
 }
 
-func echo(mode string, length int64) {
+func echo(mode string, length int64, fec bool) {
 	socket := packetConn()
 	defer socket.Close()
-	listener, err := kcp.ServeConn(blockFor(mode), 0, 0, socket)
+	var dataShards, parityShards int
+	if fec {
+		dataShards, parityShards = 3, 2
+	}
+	listener, err := kcp.ServeConn(blockFor(mode), dataShards, parityShards, socket)
 	if err != nil {
 		panic(err)
 	}
@@ -126,7 +130,11 @@ func echo(mode string, length int64) {
 	if _, err := io.CopyN(stream, stream, length); err != nil {
 		panic(err)
 	}
-	fmt.Println("echoed")
+	if fec {
+		fmt.Printf("echoed %d\n", kcp.DefaultSnmp.Copy().FECRecovered)
+	} else {
+		fmt.Println("echoed")
+	}
 	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 		panic(err)
 	}
@@ -137,12 +145,12 @@ func main() {
 		record()
 		return
 	}
-	if len(os.Args) != 4 || os.Args[1] != "echo" {
-		panic("expected echo mode and length")
+	if (len(os.Args) != 4 && len(os.Args) != 5) || os.Args[1] != "echo" {
+		panic("expected echo mode, length, and optional FEC")
 	}
 	length, err := strconv.ParseInt(os.Args[3], 10, 32)
 	if err != nil {
 		panic(err)
 	}
-	echo(os.Args[2], length)
+	echo(os.Args[2], length, len(os.Args) == 5 && os.Args[4] == "fec")
 }

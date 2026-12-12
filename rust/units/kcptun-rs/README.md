@@ -87,4 +87,10 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test fec -- --include-ignored
 ```
 
+## Standalone packet stream
+
+`carrier::PacketSession` combines the standard KCP session, the selected plaintext envelope, and an optional fixed FEC ratio. It caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
+
+The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and five local pinned Go transfers. Those cover `null` and `none` with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
+
 Future transport work includes automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, UDP packet encryption, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.

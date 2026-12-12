@@ -1,5 +1,6 @@
 //! Configuration and standard KCP framing for the Mihomo Kcptun transport.
 
+pub mod carrier;
 mod config;
 pub mod fec;
 pub mod packet;
