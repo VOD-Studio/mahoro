@@ -3414,9 +3414,6 @@ fn parse_restls_plugin(
             .map_err(|error| error.to_string())
     };
     let force_tls12 = flag("force-tls12")?;
-    if force_tls12 {
-        validate_restls_fingerprint(fields)?;
-    }
     let client = RestlsClient::new(
         &text("password")?.unwrap_or_default(),
         &text("restls-script")?.unwrap_or_default(),
@@ -3438,11 +3435,7 @@ fn parse_restls_plugin(
         fingerprint,
         ..TlsClientOptions::default()
     };
-    let client = if force_tls12 {
-        client
-    } else {
-        client.with_browser_profile(&options)?
-    };
+    let client = client.with_browser_profile(&options)?;
     Ok(TlsPlugin {
         layer: TlsLayer::Restls(client),
         options,

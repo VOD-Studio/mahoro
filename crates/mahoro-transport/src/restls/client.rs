@@ -26,6 +26,29 @@ use super::script::{Command, Line, server_script};
 use super::{ALERT, APPLICATION, CCS, HANDSHAKE, HEADER_LEN, Session, invalid, send};
 use crate::sing_mux::MuxStream;
 
+#[cfg(test)]
+mod tests {
+    use super::{RestlsClient, TlsClientOptions, io};
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test]
+    async fn force_tls12_with_tls13_hint_rejects_without_writing() {
+        let (carrier, mut peer) = duplex(1024);
+        let options = TlsClientOptions::default();
+        let client = RestlsClient::new("fixture", "", "tls13", true)
+            .unwrap()
+            .with_browser_profile(&options)
+            .unwrap();
+        let error = client
+            .connect(carrier, &options, "localhost")
+            .await
+            .err()
+            .expect("contradictory TLS settings must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
 pub struct RestlsClient {
     secret: [u8; 32],
     script: Arc<[Line]>,
@@ -79,10 +102,10 @@ impl RestlsClient {
         options: &TlsClientOptions,
     ) -> Result<shaped::ClientConfig, String> {
         let mut provider = shaped::crypto::ring::default_provider();
-        if self.tls12_hint {
+        if self.tls12_hint || self.force_tls12 {
             provider.kx_groups = supported_groups();
         }
-        fingerprint::restls_client_config(options, provider, self.tls12_hint)
+        fingerprint::restls_client_config(options, provider, self.tls12_hint, self.force_tls12)
             .map_err(|error| error.to_string())
     }
 
@@ -92,6 +115,12 @@ impl RestlsClient {
         options: &TlsClientOptions,
         server: &str,
     ) -> io::Result<RestlsStream> {
+        if self.force_tls12 && !self.tls12_hint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "restls: force-tls12 requires a tls12 version hint",
+            ));
+        }
         let name = options
             .server_name
             .as_deref()
@@ -99,7 +128,7 @@ impl RestlsClient {
             .unwrap_or(server);
         let name = ServerName::try_from(name.to_owned())
             .map_err(|_| invalid("restls: invalid TLS server name"))?;
-        let (mut keys, signer) = if self.tls12_hint || self.force_tls12 {
+        let (mut keys, signer) = if self.tls12_hint {
             let (keys, id) = PreparedKeys::generate(&self.secret).map_err(io::Error::other)?;
             (
                 keys,
@@ -123,7 +152,7 @@ impl RestlsClient {
             cache.config.clone()
         } else {
             let mut provider = shaped::crypto::ring::default_provider();
-            if self.tls12_hint || self.force_tls12 {
+            if self.tls12_hint {
                 provider.kx_groups = supported_groups();
             }
             let versions: &[_] = if self.force_tls12 {

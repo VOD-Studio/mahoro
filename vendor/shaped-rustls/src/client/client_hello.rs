@@ -446,8 +446,8 @@ impl TryFrom<Vec<CipherSuite>> for ClientHelloAdvertisedCipherSuites {
 
 /// Explicit advertised TLS supported_versions list and order.
 ///
-/// This affects only the serialized ClientHello extension body. It does not
-/// enable protocol versions that are not enabled in the rustls config.
+/// This sets the serialized ClientHello extension body. TLS 1.3 negotiation
+/// also requires that TLS 1.3 is both enabled and advertised.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientHelloAdvertisedSupportedVersions(Vec<ProtocolVersion>);
 
@@ -1362,8 +1362,7 @@ impl ClientHelloPlan {
 
     /// Use an explicit advertised supported_versions list and order.
     ///
-    /// This affects only the serialized ClientHello extension. It does not
-    /// enable protocol versions that are not enabled in the rustls config.
+    /// TLS 1.3 negotiation requires that TLS 1.3 is both enabled and advertised.
     pub fn with_advertised_supported_versions(
         mut self,
         versions: ClientHelloAdvertisedSupportedVersions,

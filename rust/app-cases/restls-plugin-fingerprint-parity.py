@@ -42,10 +42,12 @@ def listener(protocol, port, cover, hint):
     } | fields
 
 
-def node(protocol, port, hint, profile, fingerprint):
+def node(protocol, port, hint, profile, fingerprint, force_tls12):
     plugin = {"host": "localhost", "password": OUTER, "version-hint": hint}
     if fingerprint:
         plugin["fingerprint"] = fingerprint
+    if force_tls12:
+        plugin["force-tls12"] = True
     result = {"server": LOOPBACK, "port": port, "udp": True}
     if protocol == "snell":
         result.update({
@@ -62,7 +64,7 @@ def node(protocol, port, hint, profile, fingerprint):
     return result
 
 
-def exercise(binary, protocol, backend, hint, sessions, certificate, echo, datagram):
+def exercise(binary, protocol, backend, hint, sessions, certificate, echo, datagram, force_tls12):
     cert = certificate.read_text()
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
     ctl, mixed = free_ports(2)
@@ -77,7 +79,8 @@ def exercise(binary, protocol, backend, hint, sessions, certificate, echo, datag
             for kind in ("tcp", "udp"):
                 selection = f"{name}-{kind}"
                 capture, port = tls["capture_client_hello"](stack, backend, preset)
-                proxies.append(node(protocol, port, hint, profile, fingerprint) | {"name": selection})
+                proxy = node(protocol, port, hint, profile, fingerprint, force_tls12)
+                proxies.append(proxy | {"name": selection})
                 captures[selection] = capture
         config = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning",
@@ -127,6 +130,7 @@ def main():
     parser.add_argument("--build", default="")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--cover", type=Path)
+    parser.add_argument("--force-tls12", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     candidates = [str(Path(name).resolve()) for name in (args.build, args.front_door) if name]
@@ -141,7 +145,7 @@ def main():
         identity = stack.enter_context(certificate("localhost"))
         echo = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for hint in ("tls12", "tls13"):
+        for hint in ("tls12",) if args.force_tls12 else ("tls12", "tls13"):
             with ExitStack() as case:
                 cover, sessions = case.enter_context(restls["tls_cover"](executable, identity, hint))
                 ctl, mixed, snell, shadowsocks = free_ports(4)
@@ -154,7 +158,7 @@ def main():
                 case.enter_context(daemon(original, json.dumps(config), ctl, mixed))
                 assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                 for name, port in backends.items():
-                    fixture = (name, port, hint, sessions, identity[0], echo, datagram)
+                    fixture = (name, port, hint, sessions, identity[0], echo, datagram, args.force_tls12)
                     expected = exercise(original, *fixture)
                     for candidate in candidates:
                         assert exercise(candidate, *fixture) == expected, (candidate, name, hint)

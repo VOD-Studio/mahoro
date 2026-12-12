@@ -55,6 +55,7 @@ pub(super) type ClientContext<'a> = crate::common_state::Context<'a, ClientConne
 
 struct ExpectServerHello {
     input: ClientHelloInput,
+    tls13_offered: bool,
     transcript_buffer: HandshakeHashBuffer,
     // The key schedule for sending early data.
     //
@@ -1562,8 +1563,22 @@ fn emit_client_hello_for_retry(
             schedule
         });
 
+    let tls13_offered = supported_versions.tls13
+        && input
+            .plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.advertised_supported_versions
+                    .as_ref()
+            })
+            .is_none_or(|versions| {
+                versions
+                    .as_slice()
+                    .contains(&ProtocolVersion::TLSv1_3)
+            });
     let next = ExpectServerHello {
         input,
+        tls13_offered,
         transcript_buffer,
         early_data_key_schedule,
         offered_key_share: key_share,
@@ -1571,7 +1586,7 @@ fn emit_client_hello_for_retry(
         ech_state,
     };
 
-    Ok(if supported_versions.tls13 && retryreq.is_none() {
+    Ok(if tls13_offered && retryreq.is_none() {
         Box::new(ExpectServerHelloOrHelloRetryRequest {
             next,
             extra_exts: extra_exts.into_owned(),
@@ -1867,7 +1882,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
         let config = &self.input.config;
-        let tls13_supported = config.supports_version(TLSv1_3, cx.common.protocol);
+        let tls13_supported = self.tls13_offered;
 
         let server_version = if server_hello.legacy_version == TLSv1_2 {
             server_hello

@@ -135,8 +135,7 @@ rules: ['MATCH,Choose']
                     expected_tls = "TLSv1.2" if hint == "tls12" else "TLSv1.3"
                     assert all(version == expected_tls for version, _ in seen), seen
                     if hint == "tls12":
-                        resumed = reference_client or name != "tls12-forced"
-                        assert [value for _, value in seen] == [False, resumed], seen
+                        assert [value for _, value in seen] == [False, True], seen
                     else:
                         source = ingress["tcp"]["metadata"]["sourcePort"]
                         local = str(stream.getsockname()[1])

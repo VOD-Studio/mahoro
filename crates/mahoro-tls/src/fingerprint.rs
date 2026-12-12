@@ -164,8 +164,14 @@ pub fn restls_client_config(
     options: &TlsClientOptions,
     provider: CryptoProvider,
     tls12_hint: bool,
+    force_tls12: bool,
 ) -> Result<ClientConfig, TlsClientError> {
-    let mut config = configure_client(options, Arc::new(provider), false, HelloEncoding::Restls)?;
+    let mut config = configure_client(
+        options,
+        Arc::new(provider),
+        false,
+        HelloEncoding::Restls { force_tls12 },
+    )?;
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     if tls12_hint
         && matches!(
@@ -189,7 +195,8 @@ fn configure_client(
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     // Mihomo sets neither ClientSessionCache nor OmitEmptyPsk for TLSMirror.
     // uTLS rejects these presets before writing an empty PSK extension.
-    if encoding != HelloEncoding::Restls && PSK_PRESETS.contains(&name) {
+    let restls = matches!(encoding, HelloEncoding::Restls { .. });
+    if !restls && PSK_PRESETS.contains(&name) {
         return Err(CaError::Tls("empty psk detected".to_owned()).into());
     }
     let real_ech = options.ech.is_some();
@@ -213,9 +220,7 @@ fn configure_client(
         ))
     };
     let customizer: Arc<dyn ClientHelloCustomizer>;
-    let (tls13, legacy_tls, cert_decompressors) = if name == "randomized"
-        && encoding != HelloEncoding::Restls
-    {
+    let (tls13, legacy_tls, cert_decompressors) = if name == "randomized" && !restls {
         if real_ech {
             return Err(unsupported_ech().into());
         }
@@ -248,7 +253,7 @@ fn configure_client(
         customizer = randomized;
         (tls13, legacy_tls, &[][..])
     } else {
-        let profile = if encoding == HelloEncoding::Restls {
+        let profile = if restls {
             Some(BrowserProfile::restls(name))
         } else {
             BrowserProfile::named(name)
@@ -323,7 +328,9 @@ pub(crate) enum HelloEncoding {
     Websocket,
     ShadowTlsV2,
     Standard,
-    Restls,
+    Restls {
+        force_tls12: bool,
+    },
     Jls {
         explicit_alpn: bool,
     },
@@ -672,7 +679,8 @@ impl ClientHelloCustomizer for Fingerprint {
             });
         let jls_without_h2 =
             jls_explicit_alpn && !context.alpn_protocols.iter().any(|alpn| alpn == b"h2");
-        let restls_ticket = self.encoding == HelloEncoding::Restls && context.offers_tls12_ticket;
+        let restls_ticket =
+            matches!(self.encoding, HelloEncoding::Restls { .. }) && context.offers_tls12_ticket;
         let standard = self.encoding == HelloEncoding::Standard || restls_ticket;
         let http1_only = matches!(
             self.encoding,
@@ -696,6 +704,10 @@ impl ClientHelloCustomizer for Fingerprint {
         let mut groups = wire.groups.to_vec();
         groups.retain(|&group| self.encoding.allows_group(NamedGroup::from(group)));
         let mut versions = wire.versions.to_vec();
+        if matches!(self.encoding, HelloEncoding::Restls { force_tls12: true }) {
+            // The pinned preset keeps its key shares and caps the advertised versions.
+            versions.retain(|version| *version <= u16::from(ProtocolVersion::TLSv1_2));
+        }
         match self.profile {
             BrowserProfile::Safari16 | BrowserProfile::Safari26 | BrowserProfile::Ios14 => {
                 forced = forced.with_signed_certificate_timestamp_empty();
