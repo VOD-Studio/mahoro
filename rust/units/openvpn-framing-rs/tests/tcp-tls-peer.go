@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -262,6 +263,12 @@ func main() {
 	if err := stream.Handshake(); err != nil {
 		panic(err)
 	}
+	if strings.HasPrefix(mode, "auth-wait-") {
+		if err := serveDeferredAuth(stream, mode); err != nil {
+			panic(fmt.Errorf("%s: %w", mode, err))
+		}
+		return
+	}
 	if rekey {
 		if err := serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
 			return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, nil)
@@ -481,6 +488,48 @@ func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID 
 		return err
 	}
 	return confirmExchange(fresh)
+}
+
+func serveDeferredAuth(stream *tls.Conn, mode string) error {
+	const primary = openvpn.CipherAES128GCM
+	options := openvpn.InstallScriptOptionsString(openvpn.ProtoTCP, primary, openvpn.AuthSHA256, "")
+	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, openvpn.CipherAES192GCM}, "", nil)
+	_, reply, err := prepareKeyMethodReply(stream, options, "fixture", "fixture-password", peerInfo)
+	if err != nil {
+		return err
+	}
+	first, update := "1", "3"
+	switch mode {
+	case "auth-wait-shorten":
+		first, update = "4", "1"
+	case "auth-wait-zero":
+		first, update = "4", "0"
+	case "auth-wait-extend":
+	default:
+		return fmt.Errorf("unknown deferred authentication fixture %q", mode)
+	}
+	if _, err := stream.Write(append(reply, ("AUTH_PENDING,timeout " + first + "\x00")...)); err != nil {
+		return err
+	}
+	request := make([]byte, len("PUSH_REQUEST\x00"))
+	if _, err := io.ReadFull(stream, request); err != nil || string(request) != "PUSH_REQUEST\x00" {
+		return fmt.Errorf("expected PUSH_REQUEST: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if _, err := stream.Write([]byte("AUTH_PENDING,timeout " + update + "\x00")); err != nil {
+		return err
+	}
+	if mode == "auth-wait-extend" {
+		time.Sleep(time.Second)
+		if _, err := stream.Write([]byte("PUSH_REPLY,ifconfig 10.42.0.17 255.255.255.0,peer-id 42,cipher AES-192-GCM\x00")); err != nil {
+			return err
+		}
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		return err
+	}
+	fmt.Println("confirmed")
+	return nil
 }
 
 func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string, earlyData bool, delayedPush *loopbackUDP, after func(*openvpn.DataChannel) error) error {

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rustls::ClientConnection;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 pub use carrier::{Carrier, CarrierEvent};
 
@@ -23,6 +23,7 @@ use crate::negotiation::{MAX_CONTROL_BUFFER, Negotiated, NegotiationOptions, fin
 use crate::push::{PushReply, PushStream};
 
 const MAX_QUEUED_DATA: usize = 256;
+const INITIAL_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct AsyncClient<C> {
     carrier: C,
@@ -66,12 +67,28 @@ impl<C: Carrier> AsyncClient<C> {
         };
         initial.handshake().await?;
         let (server, control) = initial.exchange_key_method(record).await?;
+        let established = Instant::now();
         initial.write(b"PUSH_REQUEST\0").await?;
         let mut pushes = PushStream::default();
         let mut reply = pushes.input(&control)?;
+        let mut continuation_deadline = None;
         let mut chunk = [0; 4096];
         while reply.is_none() {
-            let count = initial.read(&mut chunk).await?;
+            if pushes.awaiting_continuation() && continuation_deadline.is_none() {
+                continuation_deadline = Some(Instant::now() + INITIAL_CONTINUATION_TIMEOUT);
+            }
+            let auth_deadline = pushes
+                .auth_pending_timeout()
+                .map(|timeout| established + timeout);
+            let deadline = auth_deadline.into_iter().chain(continuation_deadline).min();
+            let count = match deadline {
+                Some(deadline) => timeout_at(deadline, initial.read(&mut chunk))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "OpenVPN push reply deadline")
+                    })??,
+                None => initial.read(&mut chunk).await?,
+            };
             reply = pushes.input(&chunk[..count])?;
         }
         let push = reply.expect("the loop waits for a complete push");

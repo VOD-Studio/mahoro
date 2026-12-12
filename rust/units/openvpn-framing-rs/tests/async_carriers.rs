@@ -224,6 +224,75 @@ async fn negotiation_keeps_a_soft_reset_received_before_final_udp_push() {
     finish_peer(&mut go, &mut output);
 }
 
+#[tokio::test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+async fn deferred_authentication_replaces_the_initial_push_deadline() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let policy = CipherPolicy {
+        primary: DataCipher::Aes128Gcm,
+        preferred: &[DataCipher::Aes128Gcm, DataCipher::Aes192Gcm],
+        fallback: None,
+    };
+    let options = install_options(Transport::Tcp, policy.primary, "", false).unwrap();
+    let info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
+    for (mode, min_ms, max_ms) in [
+        ("auth-wait-extend", 1200, 3000),
+        ("auth-wait-shorten", 900, 2000),
+        ("auth-wait-zero", 200, 900),
+    ] {
+        let (mut go, mut output, address, config) = spawn_peer(&peer, &["plain", "13", mode]);
+        let socket = TcpStream::connect(address)
+            .await
+            .unwrap()
+            .into_std()
+            .unwrap();
+        // Keep the fixture socket open for the peer's witness after a timeout.
+        let guard = socket.try_clone().unwrap();
+        let socket = TcpStream::from_std(socket).unwrap();
+        let state = ClientControl::new(LOCAL, Protection::Plain, 1_700_000_000).unwrap();
+        let carrier = AsyncTcpControl::establish(socket, state).await.unwrap();
+        let randoms = ClientRandoms::generate().unwrap();
+        let record = randoms.record(
+            options.as_bytes(),
+            info.as_bytes(),
+            b"fixture",
+            b"fixture-password",
+        );
+        let start = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            AsyncClient::negotiate(
+                carrier,
+                fixture_tls(config),
+                &record,
+                &policy,
+                NegotiationOptions::default(),
+            ),
+        )
+        .await
+        .expect("the control deadline must fire before the caller timeout");
+        let elapsed = start.elapsed();
+        if mode == "auth-wait-extend" {
+            let client = result.unwrap();
+            assert_eq!(
+                client.negotiated.auth_pending_timeout,
+                Some(Duration::from_secs(3))
+            );
+            assert_eq!(client.negotiated.push.peer_id, 42);
+        } else {
+            let error = result.err().expect("the peer has no final PUSH_REPLY");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{mode}");
+        }
+        assert!(
+            (Duration::from_millis(min_ms)..Duration::from_millis(max_ms)).contains(&elapsed),
+            "{mode} elapsed {elapsed:?}",
+        );
+        drop(go.stdin.take());
+        finish_peer(&mut go, &mut output);
+        drop(guard);
+    }
+}
+
 async fn exchange_rekey<C: SessionCarrier>(
     client: &mut AsyncClient<C>,
     fresh: ClientConnection,
