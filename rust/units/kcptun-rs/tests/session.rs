@@ -4,7 +4,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kcptun_rs::carrier::{PacketSession, effective_send_window};
+use kcptun_rs::carrier::{PacketSession, effective_receive_window, effective_send_window};
 use kcptun_rs::packet::PlaintextEnvelope;
 use kcptun_rs::session::{FlushMode, Session};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
@@ -58,6 +58,22 @@ fn pinned_go_large_send_window_matches_the_native_peer_limited_burst() {
         .parse()
         .unwrap();
     assert_eq!(first_large_window_burst(), expected);
+}
+
+#[test]
+fn configured_receive_window_accepts_the_two_wide_boundary_values() {
+    for (configured, expected) in [
+        (-1, Some(32)),
+        (0, Some(32)),
+        (512, Some(512)),
+        (65_535, Some(65_535)),
+        (65_536, Some(65_536)),
+        (65_537, Some(65_537)),
+        (65_538, None),
+        (i64::MAX, None),
+    ] {
+        assert_eq!(effective_receive_window(configured), expected);
+    }
 }
 
 fn wide_receive_session(window: u32) -> io::Result<PacketSession> {

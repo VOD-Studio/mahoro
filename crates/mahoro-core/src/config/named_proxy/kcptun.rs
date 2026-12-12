@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 use std::time::Duration;
 
 use kcptun_rs::Config;
-use kcptun_rs::carrier::{effective_send_window, effective_udp_mtu};
+use kcptun_rs::carrier::{effective_receive_window, effective_send_window, effective_udp_mtu};
 use kcptun_rs::fec::MAX_SEND_SHARDS;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
@@ -33,7 +33,7 @@ pub struct KcptunServerOptions {
     pub fec: Option<(usize, usize)>,
     pub mtu: u16,
     pub send_window: u16,
-    pub receive_window: u16,
+    pub receive_window: u32,
     pub no_delay: bool,
     pub fast_resend: u32,
     pub congestion_control: bool,
@@ -154,12 +154,8 @@ impl NamedKcptun {
         };
         let send_window =
             effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
-        let receive_window = u16::try_from(if config.rcv_wnd <= 0 {
-            32
-        } else {
-            config.rcv_wnd
-        })
-        .map_err(|_| unavailable("receive window"))?;
+        let receive_window = effective_receive_window(config.rcv_wnd)
+            .ok_or_else(|| unavailable("receive window"))?;
         let keep_alive = u64::try_from(config.keep_alive).map_err(|_| unavailable("keepalive"))?;
         let idle_timeout = if keep_alive >= DEFAULT_IDLE_TIMEOUT {
             keep_alive

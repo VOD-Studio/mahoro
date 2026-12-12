@@ -1,4 +1,4 @@
-// Record FEC headers for an ordinary AES-GCM Kcptun loopback transfer.
+// Record KCP or FEC headers for an ordinary AES-GCM Kcptun loopback transfer.
 package main
 
 import (
@@ -20,6 +20,7 @@ type packetOpener interface {
 
 func main() {
 	forward := flag.String("forward", "", "IPv4 loopback Kcptun listener")
+	window := flag.Bool("window", false, "record KCP window headers without FEC")
 	flag.Parse()
 	server, err := netip.ParseAddrPort(*forward)
 	if err != nil || !server.Addr().Is4() || !server.Addr().IsLoopback() {
@@ -64,14 +65,34 @@ func main() {
 		if err != nil || len(body) < 6 {
 			log.Fatal("invalid fixture Kcptun datagram")
 		}
-		sequence := binary.LittleEndian.Uint32(body[:4])
-		kind := binary.LittleEndian.Uint16(body[4:6])
-		if kind != 0xf1 && kind != 0xf2 {
-			log.Fatal("expected a Kcptun FEC data or parity packet")
+		if *window {
+			printKCPWindow(direction, body)
+		} else {
+			sequence := binary.LittleEndian.Uint32(body[:4])
+			kind := binary.LittleEndian.Uint16(body[4:6])
+			if kind != 0xf1 && kind != 0xf2 {
+				log.Fatal("expected a Kcptun FEC data or parity packet")
+			}
+			fmt.Printf("%s %d %d %d\n", direction, sequence, kind, len(body)-6)
 		}
-		fmt.Printf("%s %d %d %d\n", direction, sequence, kind, len(body)-6)
 		if _, err := socket.WriteToUDPAddrPort(packet, target); err != nil {
 			log.Fatal(err)
 		}
+	}
+}
+
+func printKCPWindow(direction string, packet []byte) {
+	for len(packet) >= 24 {
+		credit := binary.LittleEndian.Uint16(packet[6:8])
+		una := binary.LittleEndian.Uint32(packet[16:20])
+		length := binary.LittleEndian.Uint32(packet[20:24])
+		if length > uint32(len(packet)-24) {
+			log.Fatal("incomplete fixture KCP segment")
+		}
+		fmt.Printf("%s %d %d %d\n", direction, packet[4], credit, una)
+		packet = packet[24+int(length):]
+	}
+	if len(packet) != 0 {
+		log.Fatal("incomplete fixture KCP header")
 	}
 }

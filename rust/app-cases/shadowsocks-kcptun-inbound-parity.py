@@ -89,12 +89,13 @@ def assert_udp_only(port):
 
 
 @contextmanager
-def setup(server_binary, client_binary, health, options, version, *, rotate=False, udp_relay=None):
+def setup(server_binary, client_binary, health, options, version, *, rotate=False, udp_relay=None, client_options=None):
     ctl, mixed, client_ctl, client_mixed, port = free_ports(5)
     server = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "listeners": [listener(port, options)],
               "rules": [f"DST-PORT,{health},DIRECT", f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
-    client_options = {key: value for key, value in options.items() if key != "ratelimit"}
+    if client_options is None:
+        client_options = {key: value for key, value in options.items() if key != "ratelimit"}
     nodes = [node("Before", port, client_options, version=version)]
     rotated_options = options | {"key": "rotated local kcptun fixture key",
                                  "smuxbuf": 4097, "streambuf": 257}
@@ -185,7 +186,7 @@ def verify_reload(server, client, endpoints, options):
 
 def verify_unsupported(binary):
     cases = [({"smuxver": -1}, "Shadowsocks kcp-tun SMUX version is unavailable"),
-             ({"rcvwnd": 65536}, "Shadowsocks kcp-tun receive window is unavailable"),
+             ({"rcvwnd": 65538}, "Shadowsocks kcp-tun receive window is unavailable"),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
              ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),

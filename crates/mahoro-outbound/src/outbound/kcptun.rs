@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use kcptun_rs::Config;
-use kcptun_rs::carrier::{PacketSession, effective_send_window, effective_udp_mtu};
+use kcptun_rs::carrier::{
+    PacketSession, effective_receive_window, effective_send_window, effective_udp_mtu,
+};
 use kcptun_rs::fec::MAX_SEND_SHARDS;
 use kcptun_rs::packet::PacketEnvelope;
 use kcptun_rs::udp::{KcpStream, PacketFuture, RoutedDatagrams, UdpStreamOptions};
@@ -48,7 +50,7 @@ struct Profile {
     fec: Option<(usize, usize)>,
     mtu: u16,
     send_window: u16,
-    receive_window: u16,
+    receive_window: u32,
     no_delay: bool,
     fast_resend: u32,
     congestion_control: bool,
@@ -224,7 +226,7 @@ impl Client {
             .to_canonical();
         let address = SocketAddr::new(ip, port);
         let profile = &self.profile;
-        let mut session = PacketSession::new(
+        let mut session = PacketSession::new_with_receive_window(
             rand::random(),
             profile.mtu,
             profile.send_window,
@@ -301,12 +303,8 @@ impl Profile {
         } else {
             config.interval.clamp(10, 5000) as u32
         };
-        let receive_window = u16::try_from(if config.rcv_wnd <= 0 {
-            32
-        } else {
-            config.rcv_wnd
-        })
-        .map_err(|_| unavailable("receive window"))?;
+        let receive_window = effective_receive_window(config.rcv_wnd)
+            .ok_or_else(|| unavailable("receive window"))?;
         let send_window =
             effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
         let keep_alive = u64::try_from(config.keep_alive).map_err(|_| unavailable("keepalive"))?;

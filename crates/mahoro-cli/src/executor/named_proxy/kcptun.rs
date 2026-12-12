@@ -60,7 +60,7 @@ pub(super) fn spawn(
             ..UdpStreamOptions::default()
         },
         move |conversation, envelope| {
-            let mut session = PacketSession::new(
+            let mut session = PacketSession::new_with_receive_window(
                 conversation,
                 mtu,
                 send_window,

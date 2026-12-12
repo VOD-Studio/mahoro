@@ -4,7 +4,7 @@ use std::io;
 
 use crate::fec::{DATA_OVERHEAD, Packet as FecPacket, Receiver, Sender};
 use crate::packet::{MAX_UDP_MTU, MIN_KCP_MTU, PacketEnvelope, overhead_for_crypt};
-use crate::session::{FlushMode, Session};
+use crate::session::{FlushMode, MAX_RECEIVE_WINDOW, Session};
 
 const DEFAULT_SESSION_UDP_MTU: u16 = 1400;
 
@@ -12,6 +12,12 @@ const DEFAULT_SESSION_UDP_MTU: u16 = 1400;
 pub fn effective_send_window(configured: i64) -> Option<u16> {
     let window = u32::try_from(if configured <= 0 { 32 } else { configured }).ok()?;
     Some(window.min(u32::from(u16::MAX)) as u16)
+}
+
+/// Resolve a default-filled Kcptun receive window within the local queue cap.
+pub fn effective_receive_window(configured: i64) -> Option<u32> {
+    let window = u32::try_from(if configured <= 0 { 32 } else { configured }).ok()?;
+    (window <= MAX_RECEIVE_WINDOW as u32).then_some(window)
 }
 
 /// Resolve the UDP MTU from a default-filled Kcptun configuration.

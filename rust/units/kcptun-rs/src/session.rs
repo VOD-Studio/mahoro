@@ -13,7 +13,7 @@ const INITIAL_PROBE_WAIT: u32 = 500;
 const MAX_PROBE_WAIT: u32 = 120_000;
 const DEAD_LINK_TRANSMISSIONS: u32 = 20;
 const MIN_SLOW_START_THRESHOLD: u32 = 2;
-const MAX_RECEIVE_WINDOW: usize = u16::MAX as usize + 2;
+pub(crate) const MAX_RECEIVE_WINDOW: usize = u16::MAX as usize + 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlushMode {
