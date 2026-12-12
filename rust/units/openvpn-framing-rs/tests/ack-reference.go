@@ -58,6 +58,9 @@ func main() {
 		case "transmit":
 			traceTransmit()
 			return
+		case "replay":
+			traceReplay()
+			return
 		}
 	}
 	key := make([]byte, 256)
@@ -267,5 +270,66 @@ func traceTransmit() {
 		}
 		fmt.Printf("%s\t%s\t%d\t%d\t%s\n",
 			step.action, decimal(step.queued), channel.PendingMessages(), channel.PendingACKs(), result)
+	}
+}
+
+func traceReplay() {
+	ctx := context.Background()
+	local := openvpn.SessionID{1, 2, 3, 4, 5, 6, 7, 8}
+	remote := openvpn.SessionID{8, 7, 6, 5, 4, 3, 2, 1}
+	key := make([]byte, 256)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	client, err := openvpn.NewTLSCrypt(key, true)
+	if err != nil {
+		panic(err)
+	}
+	server, err := openvpn.NewTLSCrypt(key, false)
+	if err != nil {
+		panic(err)
+	}
+	var wire capture
+	channel := openvpn.NewControlChannel(&wire, client, local)
+	channel.SetRemoteSessionID(remote)
+	steps := []struct {
+		name      string
+		timestamp uint32
+		packetID  uint32
+		messageID uint32
+	}{
+		{"initial", 100, 1, 0},
+		{"duplicate-datagram", 100, 1, 0},
+		{"reliable-retransmission", 100, 2, 0},
+		{"reordered-ahead", 100, 4, 2},
+		{"reordered-earlier", 100, 3, 1},
+		{"advance", 100, 7, 3},
+		{"reordered-after-advance", 100, 5, 4},
+		{"newer-timestamp", 101, 1, 5},
+		{"late-previous-timestamp", 100, 6, 6},
+		{"current-timestamp", 101, 2, 6},
+	}
+	for _, step := range steps {
+		packet := openvpn.ControlPacket{
+			Opcode: openvpn.PControlV1, LocalSession: remote,
+			MessageID: step.messageID, Payload: []byte{byte(step.messageID), 0x5a},
+		}
+		raw, err := packet.Encode(server, step.packetID, step.timestamp)
+		if err != nil {
+			panic(err)
+		}
+		wire.reads = append(wire.reads, raw)
+		for {
+			if _, err := channel.Read(ctx); err == io.EOF {
+				break
+			} else if err != nil {
+				panic(err)
+			}
+		}
+		admitted := channel.PendingACKs() != 0
+		if err := channel.SendAck(ctx); err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s\t%d\t%d\t%t\n", step.name, step.packetID, step.timestamp, admitted)
 	}
 }

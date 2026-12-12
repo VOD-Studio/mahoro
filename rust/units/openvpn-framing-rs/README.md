@@ -89,6 +89,16 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-transmit.tsv" "$scratch/go-transmit.tsv"
 ```
 
+## Protected control replay window
+
+The 64-packet replay window tracks authenticated packet IDs against their peer timestamp and local receipt time. An ordinary reliable retransmission can carry a fresh protected packet ID. Ten pinned stages compare admission for retransmission, an exact repeated datagram, reordering and timestamp rollover. A native test checks the 15-second backtrack duration, expired gaps and the 64-packet boundary. The window state belongs to the outer control session across TLS key epochs.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/ack-reference.go" replay > "$scratch/go-replay.tsv"
+cmp "$unit/tests/go-replay.tsv" "$scratch/go-replay.tsv"
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.
