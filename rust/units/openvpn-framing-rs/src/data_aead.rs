@@ -16,6 +16,12 @@ const PEER_ID_UNSET: u32 = 0x00ff_ffff;
 const TAG_SIZE: usize = 16;
 const REKEY_THRESHOLD: u32 = 0xff00_0000;
 
+pub(crate) fn is_data_packet(packet: &[u8]) -> bool {
+    packet
+        .first()
+        .is_some_and(|code| matches!(code >> OPCODE_SHIFT, DATA_V1 | DATA_V2))
+}
+
 pub struct DataChannel {
     send: Direction,
     receive: Direction,

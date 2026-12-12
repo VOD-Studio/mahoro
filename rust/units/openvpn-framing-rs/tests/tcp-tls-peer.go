@@ -140,7 +140,7 @@ func main() {
 		panic(err)
 	}
 	if len(os.Args) == 4 && os.Args[3] == "negotiate" {
-		if err := serveNegotiation(stream, client, server); err != nil {
+		if err := serveNegotiation(stream, mux, client, server); err != nil {
 			panic(err)
 		}
 		return
@@ -159,7 +159,7 @@ func main() {
 	}
 }
 
-func serveNegotiation(tlsStream *tls.Conn, clientID, serverID openvpn.SessionID) error {
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID) error {
 	var sources openvpn.KeySource2
 	var header [5]byte
 	if _, err := io.ReadFull(tlsStream, header[:]); err != nil {
@@ -219,7 +219,7 @@ func serveNegotiation(tlsStream *tls.Conn, clientID, serverID openvpn.SessionID)
 	if err != nil {
 		return err
 	}
-	wire, err := readFrame(tlsStream)
+	wire, err := mux.ReadDataPacket(context.Background())
 	if err != nil {
 		return err
 	}
@@ -231,9 +231,14 @@ func serveNegotiation(tlsStream *tls.Conn, clientID, serverID openvpn.SessionID)
 	if err != nil {
 		return err
 	}
-	wire = binary.BigEndian.AppendUint16(nil, uint16(len(response)))
-	wire = append(wire, response...)
-	if _, err := tlsStream.Write(wire); err != nil {
+	control := make([]byte, len("client-control\x00"))
+	if _, err := io.ReadFull(tlsStream, control); err != nil || string(control) != "client-control\x00" {
+		return fmt.Errorf("expected interleaved client control text: %v", err)
+	}
+	if _, err := tlsStream.Write([]byte("_continued\x00")); err != nil {
+		return err
+	}
+	if err := mux.WriteDataPacket(context.Background(), response); err != nil {
 		return err
 	}
 	var confirmed [1]byte

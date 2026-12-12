@@ -41,7 +41,7 @@ fn carries_a_verified_tls_stream_over_tcp_in_each_control_mode() {
 
 #[test]
 #[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned TCP TLS peer"]
-fn negotiates_initial_openvpn_keys_and_push_over_real_tls() {
+fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
     let secret = std::array::from_fn(|index| index as u8 + 1);
     let random = RandomPair {
@@ -87,20 +87,18 @@ fn negotiates_initial_openvpn_keys_and_push_over_real_tls() {
             assert_eq!(negotiated.control_remainder, b"INFO", "{mode}");
 
             let wire = negotiated.data.encrypt(b"client data key").unwrap();
-            stream
-                .write_all(&(wire.len() as u16).to_be_bytes())
-                .unwrap();
-            stream.write_all(&wire).unwrap();
+            stream.write_all(b"client-control\0").unwrap();
             stream.flush().unwrap();
-            let mut length = [0; 2];
-            stream.read_exact(&mut length).unwrap();
-            let mut payload = vec![0; usize::from(u16::from_be_bytes(length))];
-            stream.read_exact(&mut payload).unwrap();
+            stream.sock.write_data(&wire).unwrap();
+            let payload = stream.sock.read_data().unwrap().unwrap();
             assert_eq!(
                 negotiated.data.decrypt(&payload).unwrap(),
                 b"server data key",
                 "{mode}"
             );
+            let mut remaining_text = [0; 11];
+            stream.read_exact(&mut remaining_text).unwrap();
+            assert_eq!(&remaining_text, b"_continued\0", "{mode}");
             stream.write_all(&[0x7f]).unwrap();
             stream.flush().unwrap();
             assert!(go.wait().unwrap().success(), "{mode} TLS {version}");

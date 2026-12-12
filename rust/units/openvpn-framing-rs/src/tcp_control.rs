@@ -1,10 +1,14 @@
 //! A blocking byte stream over the initial OpenVPN control session on TCP.
 
+use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Write};
 use std::time::Instant;
 
 use crate::client_control::{ClientControl, Event, MAX_CONTROL_PAYLOAD};
+use crate::data_aead::is_data_packet;
 use crate::{append_tcp_packet, decode_tcp_packet};
+
+const DATA_CAPACITY: usize = 256;
 
 pub struct TcpControl<S> {
     io: S,
@@ -12,6 +16,8 @@ pub struct TcpControl<S> {
     frames: Vec<u8>,
     consumed: usize,
     read_payload: Cursor<Vec<u8>>,
+    data_frames: VecDeque<Vec<u8>>,
+    established: bool,
     write_frame: Vec<u8>,
     write_failed: bool,
 }
@@ -26,6 +32,8 @@ impl<S: Read + Write> TcpControl<S> {
             frames: Vec::new(),
             consumed: 0,
             read_payload: Cursor::new(Vec::new()),
+            data_frames: VecDeque::new(),
+            established: false,
             write_frame: Vec::new(),
             write_failed: false,
         };
@@ -33,6 +41,7 @@ impl<S: Read + Write> TcpControl<S> {
         stream.flush()?;
         while stream.pump()? {
             if let Some(Event::ServerReset(_)) = stream.client.pop_event() {
+                stream.established = true;
                 stream.send_ack()?;
                 return Ok(stream);
             }
@@ -43,11 +52,50 @@ impl<S: Read + Write> TcpControl<S> {
         ))
     }
 
+    /// Sends an already protected data packet on the same TCP connection as TLS control traffic.
+    pub fn write_data(&mut self, packet: &[u8]) -> io::Result<()> {
+        if !is_data_packet(packet) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not an OpenVPN data packet",
+            ));
+        }
+        self.send_ack()?;
+        self.write_packet(packet)?;
+        self.flush()
+    }
+
+    /// Receives one protected data packet while preserving interleaved control data for TLS.
+    pub fn read_data(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(packet) = self.data_frames.pop_front() {
+                return Ok(Some(packet));
+            }
+            if !self.pump()? {
+                return Ok(None);
+            }
+            self.send_ack()?;
+        }
+    }
+
     fn pump(&mut self) -> io::Result<bool> {
         loop {
             let remaining = &self.frames[self.consumed..];
             if let Some(packet) = decode_tcp_packet(remaining)? {
+                let data = is_data_packet(packet.payload);
+                if data && self.data_frames.len() == DATA_CAPACITY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "OpenVPN TCP data queue is full",
+                    ));
+                }
                 self.consumed = self.frames.len() - packet.remaining.len();
+                if data {
+                    if self.established {
+                        self.data_frames.push_back(packet.payload.to_vec());
+                    }
+                    return Ok(true);
+                }
                 match self.client.input(packet.payload, Instant::now()) {
                     Ok(()) => return Ok(true),
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
