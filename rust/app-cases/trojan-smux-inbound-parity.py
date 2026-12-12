@@ -84,6 +84,8 @@ listeners: {json.dumps(listeners)}
     with tempfile.TemporaryDirectory(prefix="mahoro-trojan-smux-") as directory:
         fallback = Path(directory, "fallback.log")
         with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            status, _, response = trojan["request"](ctl, "PUT", "/configs", {"payload": config})
+            assert status == 204, response
             for name, port in (("Raw", raw), ("WebSocket", framed), ("Grpc", gun)):
                 with ExitStack() as channels:
                     relay = None
