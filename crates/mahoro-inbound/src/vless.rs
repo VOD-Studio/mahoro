@@ -26,6 +26,9 @@ use crate::trojan::{relay_fixed_udp, relay_sing_tcp, relay_vmess_mux};
 use crate::web_upgrade::{self, ProxyHttp};
 use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
+/// Resolves the active rules when a VLESS stream opens on an accepted HTTP carrier.
+pub type CurrentTunnel = Arc<dyn Fn() -> Arc<Tunnel> + Send + Sync>;
+
 pub struct VlessService {
     users: HashMap<[u8; 16], (String, String)>,
     decryption: Option<Arc<VlessDecryptionServer>>,
@@ -77,11 +80,13 @@ impl VlessService {
         stream: impl MuxStream + 'static,
         mut connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         let Some(server) = &self.xhttp else {
-            return self.handle_tcp(stream, connection, route, tunnel).await;
+            return self
+                .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                .await;
         };
         if !options.websocket_path.is_empty() || !options.grpc_service.is_empty() {
             return shared_http::serve(
@@ -90,7 +95,7 @@ impl VlessService {
                 stream,
                 connection,
                 route,
-                tunnel,
+                current_tunnel,
                 options,
             )
             .await;
@@ -103,15 +108,17 @@ impl VlessService {
         server
             .serve(stream, move |stream| {
                 let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-                let (listener, tunnel, connection) =
-                    (listener.clone(), tunnel.clone(), connection.clone());
+                let (listener, current_tunnel, connection) =
+                    (listener.clone(), current_tunnel.clone(), connection.clone());
                 async move {
                     let route = ProxyRoute {
                         name: &name,
                         rule: &rule,
                         proxy: &proxy,
                     };
-                    let _ = listener.handle_tcp(stream, connection, route, tunnel).await;
+                    let _ = listener
+                        .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                        .await;
                 }
             })
             .await
@@ -122,17 +129,17 @@ impl VlessService {
         stream: impl MuxStream + 'static,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         match web_upgrade::accept(stream, &options).await? {
             Some(ProxyHttp::Grpc(stream)) => {
-                self.handle_grpc_with_http(stream, connection, route, tunnel, options)
+                self.handle_grpc_with_http(stream, connection, route, current_tunnel, options)
                     .await
             }
             Some(ProxyHttp::Upgrade(mut stream)) => {
                 let result = self
-                    .handle_tcp(&mut stream, connection, route, tunnel)
+                    .handle_tcp_current(&mut stream, connection, route, current_tunnel.as_ref())
                     .await;
                 stream.finish().await;
                 result
@@ -153,8 +160,14 @@ impl VlessService {
             websocket_path: "",
             grpc_service: service,
         };
-        self.handle_grpc_with_http(stream, connection, route, tunnel, options)
-            .await
+        self.handle_grpc_with_http(
+            stream,
+            connection,
+            route,
+            Arc::new(move || tunnel.clone()),
+            options,
+        )
+        .await
     }
 
     async fn handle_grpc_with_http(
@@ -162,7 +175,7 @@ impl VlessService {
         stream: impl MuxStream,
         mut connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         let name: Arc<str> = Arc::from(route.name);
@@ -171,14 +184,17 @@ impl VlessService {
         connection.brutal = Carrier::grpc();
         web_upgrade::serve_grpc(stream, options, move |stream| {
             let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-            let (listener, tunnel, connection) = (self.clone(), tunnel.clone(), connection.clone());
+            let (listener, current_tunnel, connection) =
+                (self.clone(), current_tunnel.clone(), connection.clone());
             async move {
                 let route = ProxyRoute {
                     name: &name,
                     rule: &rule,
                     proxy: &proxy,
                 };
-                let _ = listener.handle_tcp(stream, connection, route, tunnel).await;
+                let _ = listener
+                    .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                    .await;
             }
         })
         .await
@@ -191,14 +207,30 @@ impl VlessService {
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
+        self.handle_tcp_current(stream, connection, route, move || tunnel)
+            .await
+    }
+
+    async fn handle_tcp_current(
+        &self,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+    ) -> io::Result<()> {
         if let Some(decryption) = &self.decryption {
             let stream = decryption.handshake(stream).await?;
             return self
-                .handle_vless_stream(stream, connection, route, tunnel)
+                .handle_vless_stream(stream, connection, route, current_tunnel)
                 .await;
         }
-        self.handle_vless_stream(UnsupportedCarrier(stream), connection, route, tunnel)
-            .await
+        self.handle_vless_stream(
+            UnsupportedCarrier(stream),
+            connection,
+            route,
+            current_tunnel,
+        )
+        .await
     }
 
     pub async fn handle_vision<C: VisionCarrier>(
@@ -212,10 +244,10 @@ impl VlessService {
             stream.enable_bulk_tls();
             let stream = decryption.handshake(stream).await?;
             return self
-                .handle_vless_stream(stream, connection, route, tunnel)
+                .handle_vless_stream(stream, connection, route, move || tunnel)
                 .await;
         }
-        self.handle_vless_stream(stream, connection, route, tunnel)
+        self.handle_vless_stream(stream, connection, route, move || tunnel)
             .await
     }
 
@@ -224,7 +256,7 @@ impl VlessService {
         mut stream: C,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
     ) -> io::Result<()> {
         let request = vless::read_request_header(&mut stream).await?;
         let (username, user_flow) = self.users.get(request.uuid.as_bytes()).ok_or_else(|| {
@@ -259,6 +291,7 @@ impl VlessService {
         metadata.special_rules = route.rule.to_owned();
         metadata.special_proxy = route.proxy.to_owned();
 
+        let tunnel = current_tunnel();
         match request_flow {
             FLOW_VISION => {
                 let mut stream = VisionStream::server(stream, request.uuid).map_err(|err| {

@@ -35,7 +35,7 @@ use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
 use mahoro_inbound::trusttunnel;
-use mahoro_inbound::vless::VlessService;
+use mahoro_inbound::vless::{CurrentTunnel as VlessTunnel, VlessService};
 use mahoro_inbound::vmess::VmessService;
 use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
@@ -239,7 +239,10 @@ enum Authentication {
     Local(Arc<AuthStore>),
     Trojan(Arc<TrojanUsers>),
     AnyTls(Arc<AnyTlsService>),
-    Vless(Arc<VlessService>),
+    Vless {
+        service: Arc<VlessService>,
+        current_tunnel: VlessTunnel,
+    },
     Vmess(Arc<VmessService>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
@@ -253,6 +256,7 @@ impl Authentication {
         config: &NamedProxyConfig,
         udp_sessions: &SocksUdpSessions,
         mieru_replay: &ServerReplay,
+        live: &watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
         if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
             return Err("TCP Brutal is only supported on Linux".to_owned());
@@ -286,10 +290,14 @@ impl Authentication {
                 &config.padding_scheme,
             )?)))
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
-            Ok(Self::Vless(Arc::new(
+            let service =
                 VlessService::new(&config.vless_users, &config.vless_decryption, config.mux)?
-                    .with_xhttp(config.xhttp.as_ref())?,
-            )))
+                    .with_xhttp(config.xhttp.as_ref())?;
+            let live = live.clone();
+            Ok(Self::Vless {
+                service: Arc::new(service),
+                current_tunnel: Arc::new(move || live.borrow().running.tunnel.clone()),
+            })
         } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
             Ok(Self::Vmess(Arc::new(VmessService::with_alter_ids(
                 &config.vmess_users,
@@ -385,6 +393,7 @@ impl ProxyListeners {
                         &config,
                         udp_sessions,
                         &self.mieru_replay,
+                        &live,
                     ) {
                         Ok(auth) => auth,
                         Err(error) => {
@@ -1134,7 +1143,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone())
                 .await
             {
-                if let Authentication::Vless(service) = auth
+                if let Authentication::Vless { service, .. } = auth
                     && config.grpc_service_name.is_empty()
                     && config.websocket_path.is_empty()
                     && config.xhttp.is_none()
@@ -1155,7 +1164,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
         Some(tls::Acceptor::Rustls(tls_config)) => {
-            if let Authentication::Vless(service) = auth
+            if let Authentication::Vless { service, .. } = auth
                 && config.grpc_service_name.is_empty()
                 && config.websocket_path.is_empty()
                 && config.xhttp.is_none()
@@ -1186,7 +1195,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         #[cfg(feature = "controller-ech")]
         Some(tls::Acceptor::Ech(acceptor)) => {
-            if let Authentication::Vless(service) = auth
+            if let Authentication::Vless { service, .. } = auth
                 && config.grpc_service_name.is_empty()
                 && config.websocket_path.is_empty()
                 && config.xhttp.is_none()
@@ -1324,14 +1333,17 @@ where
         Authentication::AnyTls(service) => {
             return service.handle(stream, connection, route, tunnel).await;
         }
-        Authentication::Vless(service) => {
+        Authentication::Vless {
+            service,
+            current_tunnel,
+        } => {
             if service.uses_xhttp() {
                 return service
                     .handle_xhttp(
                         stream,
                         connection,
                         route,
-                        tunnel,
+                        current_tunnel.clone(),
                         ProxyHttpOptions {
                             websocket_path: &config.websocket_path,
                             grpc_service: &config.grpc_service_name,
@@ -1345,7 +1357,7 @@ where
                         stream,
                         connection,
                         route,
-                        tunnel,
+                        current_tunnel.clone(),
                         ProxyHttpOptions {
                             websocket_path: &config.websocket_path,
                             grpc_service: &config.grpc_service_name,

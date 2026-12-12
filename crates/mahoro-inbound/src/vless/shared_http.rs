@@ -9,14 +9,13 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::grpc;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::xhttp::{self, ResponseBody};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
-use super::VlessService;
+use super::{CurrentTunnel, VlessService};
 use crate::brutal::Carrier;
 use crate::web_upgrade::{self, Pattern, PendingUpgrade};
 use crate::{PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute};
@@ -24,7 +23,7 @@ use crate::{PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 #[derive(Clone)]
 struct SharedHttp {
     listener: Arc<VlessService>,
-    tunnel: Arc<Tunnel>,
+    current_tunnel: CurrentTunnel,
     connection: ProxyConnection,
     name: Arc<str>,
     rule: Arc<str>,
@@ -39,7 +38,7 @@ impl SharedHttp {
             self.connection.brutal = carrier;
         }
         self.listener
-            .handle_tcp(
+            .handle_tcp_current(
                 stream,
                 self.connection,
                 ProxyRoute {
@@ -47,7 +46,7 @@ impl SharedHttp {
                     rule: &self.rule,
                     proxy: &self.proxy,
                 },
-                self.tunnel,
+                self.current_tunnel.as_ref(),
             )
             .await
     }
@@ -91,7 +90,7 @@ pub(super) async fn serve(
     mut stream: impl MuxStream + 'static,
     connection: ProxyConnection,
     route: ProxyRoute<'_>,
-    tunnel: Arc<Tunnel>,
+    current_tunnel: CurrentTunnel,
     options: ProxyHttpOptions<'_>,
 ) -> io::Result<()> {
     let websocket = (!options.websocket_path.is_empty())
@@ -101,7 +100,7 @@ pub(super) async fn serve(
         .then(|| Arc::from(grpc::service_path(options.grpc_service)));
     let service = SharedHttp {
         listener,
-        tunnel,
+        current_tunnel,
         connection,
         name: Arc::from(route.name),
         rule: Arc::from(route.rule),
