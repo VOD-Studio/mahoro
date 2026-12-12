@@ -49,7 +49,13 @@ Reusing a crate could reduce protocol maintenance, with timing and window behavi
 
 The pinned `crypt: null` setting carries the standard KCP datagram directly. `crypt: none` uses the identity block and prefixes every datagram with a random 16-byte nonce and a 4-byte little-endian IEEE CRC32 over the KCP datagram. Both modes carry plaintext. The CRC lets the receiver detect accidental corruption. The outer MTU caps at 1500 bytes, and `none` reserves 20 bytes of that budget for its envelope.
 
-The Go probe generates captures with `Config.NewBlock` and the pinned `kcp-go` UDP session. Six capture profiles exercise both modes, small writes, segmentation under a 128-byte MTU, and the 1500-byte cap. The Rust differential compares all wire bytes after substituting the captured nonce for its freshly generated nonce. The live echo also verifies that Go and Rust exchange 5,918 bytes per direction in each mode. These probes set the FEC shard counts directly to zero below the Mihomo config defaults.
+The Go probe generates captures with `Config.NewBlock` and the pinned `kcp-go` UDP session. Six capture profiles exercise both plaintext modes, small writes, segmentation under a 128-byte MTU, and the 1500-byte cap. The Rust differential compares all wire bytes after substituting the captured nonce for its freshly generated nonce. The live echo also verifies that Go and Rust exchange 5,918 bytes per direction in each mode. These probes set the FEC shard counts directly to zero below the Mihomo config defaults.
+
+## Default AES UDP envelope
+
+Kcptun's default `aes` setting derives a 32-byte key with PBKDF2-HMAC-SHA1, using the `kcp-go` salt and 4,096 rounds. The packet encoder uses the pinned AES-256-CFB128 format with the 16-byte random prefix and little-endian IEEE CRC32. In FEC sessions, each data and parity shard receives its own prefix, checksum, and encryption after the Reed–Solomon encoding step. The envelope reserves 20 bytes of the UDP MTU. On receive, decryption and checksum verification happen before KCP or FEC decoding.
+
+The Go packet probe leaves `Crypt` empty so Mihomo selects its default and uses a synthetic fixture passphrase. Three encrypted captures exercise the same payload sizes and MTUs as the plaintext profiles. Rust checks the decoded segments and reproduces the complete first Go UDP payload using its captured nonce. Live standalone sessions exchange 497 bytes per direction without FEC and 2,393 bytes per direction with the default 10+3 FEC ratio. The FEC fixture decodes parity packets sent by both peers.
 
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
@@ -60,7 +66,8 @@ TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo build -
 "$scratch/packet-peer" > "$scratch/packet-vectors.json"
 KCPTUN_GO_PACKET_VECTORS="$scratch/packet-vectors.json" KCPTUN_GO_PACKET_PEER="$scratch/packet-peer" \
   TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
-  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test packet -- --include-ignored
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml \
+  --lib --test packet -- --include-ignored
 ```
 
 ## Standard FEC groups
@@ -89,8 +96,8 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 ## Standalone packet stream
 
-`carrier::PacketSession` combines the standard KCP session, the selected plaintext envelope, and an optional fixed FEC ratio. It caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
+`carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. For AES, derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
 
-The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and five local pinned Go transfers. Those cover `null` and `none` with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
+The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and seven local pinned Go transfers. Those cover `null`, `none`, and `aes` with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
 
-Future transport work includes automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, UDP packet encryption, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
+Future transport work includes automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, other packet ciphers, pooling, and runtime integration with SMUX and Snappy.

@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use kcptun_rs::carrier::PacketSession;
 use kcptun_rs::fec::{DATA_OVERHEAD, Packet as FecPacket, Shard};
-use kcptun_rs::packet::PlaintextEnvelope;
+use kcptun_rs::packet::{PacketEnvelope, PlaintextEnvelope};
 use kcptun_rs::session::Session;
 use kcptun_rs::wire::{Command as SegmentCommand, HEADER_LEN, Segment};
 use serde::Deserialize;
 
 const CONVERSATION: u32 = 0xf172_a93c;
+const PASSPHRASE: &[u8] = b"packet-fixture";
 
 #[derive(Deserialize)]
 struct PacketCase {
@@ -32,23 +33,27 @@ fn decode_hex(value: &str) -> Vec<u8> {
 }
 
 #[test]
-fn plaintext_envelopes_match_pinned_go_packets_and_mtu() {
+fn envelopes_match_pinned_go_packets_and_mtu() {
     let vectors = env::var_os("KCPTUN_GO_PACKET_VECTORS").map_or_else(
         || include_str!("packet-vectors.json").to_owned(),
         |path| fs::read_to_string(path).expect("read live pinned Go packet vectors"),
     );
     let vectors: Vec<PacketCase> = serde_json::from_str(&vectors).unwrap();
-    assert_eq!(vectors.len(), 6);
+    assert_eq!(vectors.len(), 9);
     let mut generated_nonces = HashSet::new();
     for case in vectors {
-        let envelope = PlaintextEnvelope::from_crypt(&case.mode).unwrap();
+        let envelope = PacketEnvelope::from_crypt(&case.mode, PASSPHRASE).unwrap();
         let payload = decode_hex(&case.payload);
         let maximum_payload = usize::from(envelope.kcp_mtu(case.udp_mtu).unwrap()) - HEADER_LEN;
         assert_eq!(case.packets.len(), payload.len().div_ceil(maximum_payload));
         let mut rebuilt_payload = Vec::new();
+        let mut go_buffer = Vec::new();
+        let mut rust_buffer = Vec::new();
         for (sequence, wire) in case.packets.into_iter().enumerate() {
             let wire = decode_hex(&wire);
-            let datagram = envelope.decode(&wire).expect("decode pinned Go envelope");
+            let datagram = envelope
+                .decode(&wire, &mut go_buffer)
+                .expect("decode pinned Go envelope");
             let mut remaining = datagram;
             let segment = Segment::decode(&mut remaining).expect("decode pinned Go KCP segment");
             assert!(remaining.is_empty());
@@ -69,14 +74,22 @@ fn plaintext_envelopes_match_pinned_go_packets_and_mtu() {
 
             let mut encoded = Vec::new();
             envelope.encode(datagram, &mut encoded).unwrap();
-            assert_eq!(envelope.decode(&encoded), Some(datagram));
-            if envelope == PlaintextEnvelope::None {
-                let nonce = <[u8; 16]>::try_from(&encoded[..16]).unwrap();
-                assert!(generated_nonces.insert(nonce));
-                // Keep the fixture's nonce when comparing the Go and Rust wire bytes.
-                encoded[..16].copy_from_slice(&wire[..16]);
+            assert_eq!(envelope.decode(&encoded, &mut rust_buffer), Some(datagram));
+            match case.mode.as_str() {
+                "aes" => {
+                    let nonce = <[u8; 16]>::try_from(&rust_buffer[..16]).unwrap();
+                    assert!(generated_nonces.insert(nonce));
+                }
+                "none" => {
+                    let nonce = <[u8; 16]>::try_from(&encoded[..16]).unwrap();
+                    assert!(generated_nonces.insert(nonce));
+                    // Keep the fixture's nonce when comparing the Go and Rust wire bytes.
+                    encoded[..16].copy_from_slice(&wire[..16]);
+                    assert_eq!(encoded, wire);
+                }
+                "null" => assert_eq!(encoded, wire),
+                _ => unreachable!("verified fixture mode"),
             }
-            assert_eq!(encoded, wire, "{} MTU {}", case.mode, case.udp_mtu);
         }
         assert_eq!(rebuilt_payload, payload);
     }
@@ -88,11 +101,23 @@ struct GoPeer {
 }
 
 impl GoPeer {
-    fn start(executable: &std::ffi::OsStr, mode: &str, length: usize, fec: bool) -> Self {
+    fn start(
+        executable: &std::ffi::OsStr,
+        mode: &str,
+        length: usize,
+        fec: Option<(usize, usize)>,
+    ) -> Self {
         let mut command = Command::new(executable);
         command.args(["echo", mode, &length.to_string()]);
-        if fec {
-            command.arg("fec");
+        match fec {
+            None => (),
+            Some((3, 2)) => {
+                command.arg("fec");
+            }
+            Some((10, 3)) => {
+                command.arg("default-fec");
+            }
+            Some(_) => panic!("unknown FEC fixture configuration"),
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -132,7 +157,7 @@ fn pinned_go_transfers_plaintext_packets_with_both_envelopes() {
         .collect();
     for mode in ["null", "none"] {
         let envelope = PlaintextEnvelope::from_crypt(mode).unwrap();
-        let mut peer = GoPeer::start(&executable, mode, payload.len(), false);
+        let mut peer = GoPeer::start(&executable, mode, payload.len(), None);
         let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
         assert!(target.ip().is_loopback());
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -259,8 +284,7 @@ fn send_wire(socket: &UdpSocket, packet: &[u8]) {
     assert_eq!(socket.send(packet).unwrap(), packet.len());
 }
 
-fn carries_first_push(envelope: PlaintextEnvelope, packet: &[u8]) -> bool {
-    let packet = FecPacket::decode(envelope.decode(packet).unwrap()).unwrap();
+fn carries_first_push(packet: FecPacket<'_>) -> bool {
     let Shard::Data(mut datagram) = packet.shard else {
         return false;
     };
@@ -270,17 +294,26 @@ fn carries_first_push(envelope: PlaintextEnvelope, packet: &[u8]) -> bool {
 
 #[test]
 #[ignore = "requires the pinned Go packet peer; see README.md"]
-fn pinned_go_packet_pipeline_covers_both_envelopes_and_optional_fec() {
+fn pinned_go_packet_pipeline_covers_all_envelopes_and_optional_fec() {
     let executable = env::var_os("KCPTUN_GO_PACKET_PEER").expect("set KCPTUN_GO_PACKET_PEER");
     for (mode, fec, loss) in [
-        ("null", false, false),
-        ("none", false, false),
-        ("null", true, false),
-        ("none", true, false),
-        ("none", true, true),
+        ("null", None, false),
+        ("none", None, false),
+        ("null", Some((3, 2)), false),
+        ("none", Some((3, 2)), false),
+        ("none", Some((3, 2)), true),
+        ("aes", None, false),
+        ("aes", Some((10, 3)), false),
     ] {
-        let envelope = PlaintextEnvelope::from_crypt(mode).unwrap();
-        let length = if loss { 213 } else { 497 };
+        let envelope = PacketEnvelope::from_crypt(mode, PASSPHRASE).unwrap();
+        let default_fec = fec == Some((10, 3));
+        let length = if default_fec {
+            2393
+        } else if loss {
+            213
+        } else {
+            497
+        };
         let payload: Vec<_> = (0..length)
             .map(|index| (index * 73 + index / 16) as u8)
             .collect();
@@ -292,12 +325,31 @@ fn pinned_go_packet_pipeline_covers_both_envelopes_and_optional_fec() {
         socket
             .set_read_timeout(Some(Duration::from_millis(5)))
             .unwrap();
-        let mut pipeline =
-            PacketSession::new(CONVERSATION, 128, 4, 4, envelope, fec.then_some((3, 2))).unwrap();
+        let (send_window, receive_window) = if default_fec { (128, 512) } else { (4, 4) };
+        let mut pipeline = PacketSession::new(
+            CONVERSATION,
+            128,
+            send_window,
+            receive_window,
+            envelope.clone(),
+            fec,
+        )
+        .unwrap();
         pipeline.set_ack_no_delay(true);
         let mut queued = pipeline.write(&payload);
         let initial = pipeline.flush(0).unwrap();
         assert_eq!(initial[0].len(), 128);
+        let mut decode_buffer = Vec::new();
+        if default_fec {
+            let parity_count = initial
+                .iter()
+                .filter(|packet| {
+                    let body = envelope.decode(packet, &mut decode_buffer).unwrap();
+                    matches!(FecPacket::decode(body).unwrap().shard, Shard::Parity(_))
+                })
+                .count();
+            assert_eq!(parity_count, 9);
+        }
         if loss {
             assert_eq!(initial.len(), 5);
             // Send parity before the last surviving data shard so Go recovers before any KCP retry.
@@ -312,6 +364,7 @@ fn pinned_go_packet_pipeline_covers_both_envelopes_and_optional_fec() {
 
         let started = Instant::now();
         let mut withheld = false;
+        let mut go_parity = 0;
         let mut received = Vec::new();
         let mut wire = [0; 1500];
         let mut read = [0; 256];
@@ -319,15 +372,22 @@ fn pinned_go_packet_pipeline_covers_both_envelopes_and_optional_fec() {
             match socket.recv(&mut wire) {
                 Ok(size) => {
                     let packet = &wire[..size];
-                    if loss && carries_first_push(envelope, packet) {
-                        if !withheld {
-                            withheld = true;
-                            continue;
+                    if loss || default_fec {
+                        let body = envelope.decode(packet, &mut decode_buffer).unwrap();
+                        let fec_packet = FecPacket::decode(body).unwrap();
+                        if matches!(fec_packet.shard, Shard::Parity(_)) {
+                            go_parity += 1;
                         }
-                        assert!(
-                            !received.is_empty(),
-                            "Go retransmitted before Rust recovered the withheld shard"
-                        );
+                        if loss && carries_first_push(fec_packet) {
+                            if !withheld {
+                                withheld = true;
+                                continue;
+                            }
+                            assert!(
+                                !received.is_empty(),
+                                "Go retransmitted before Rust recovered the withheld shard"
+                            );
+                        }
                     }
                     let now = started.elapsed().as_millis() as u64;
                     for packet in pipeline.input(now, packet).unwrap() {
@@ -354,13 +414,16 @@ fn pinned_go_packet_pipeline_covers_both_envelopes_and_optional_fec() {
                 send_wire(&socket, &packet);
             }
         }
-        let case = format!("{mode}, FEC {fec}, loss {loss}");
+        let case = format!("{mode}, FEC {fec:?}, loss {loss}");
+        if default_fec {
+            assert!(go_parity >= 3, "{case}");
+        }
         assert_eq!(withheld, loss, "{case}");
         assert_eq!(queued, payload.len(), "{case}");
         assert_eq!(received, payload, "{case}");
         assert_eq!(pipeline.pending_segments(), 0, "{case}");
         let reply = peer.next_line();
-        if fec {
+        if fec.is_some() {
             assert_eq!(reply, format!("echoed {}", u8::from(loss)), "{case}");
         } else {
             assert_eq!(reply, "echoed", "{case}");

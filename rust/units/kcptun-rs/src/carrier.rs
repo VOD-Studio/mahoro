@@ -1,19 +1,20 @@
-//! An I/O-independent KCP byte stream carried in plaintext UDP packets.
+//! An I/O-independent KCP byte stream carried in UDP packets.
 
 use std::io;
 
 use crate::fec::{DATA_OVERHEAD, Packet as FecPacket, Receiver, Sender};
-use crate::packet::PlaintextEnvelope;
+use crate::packet::PacketEnvelope;
 use crate::session::{FlushMode, Session};
 
 pub struct PacketSession {
     session: Session,
     outbound: OutboundPackets,
     receive_fec: Option<Receiver>,
+    receive_buffer: Vec<u8>,
 }
 
 struct OutboundPackets {
-    envelope: PlaintextEnvelope,
+    envelope: PacketEnvelope,
     fec: Option<Sender>,
 }
 
@@ -24,9 +25,10 @@ impl PacketSession {
         udp_mtu: u16,
         send_window: u16,
         receive_window: u16,
-        envelope: PlaintextEnvelope,
+        envelope: impl Into<PacketEnvelope>,
         fec: Option<(usize, usize)>,
     ) -> io::Result<Self> {
+        let envelope = envelope.into();
         let fec_overhead = if fec.is_some() { DATA_OVERHEAD } else { 0 };
         let kcp_mtu = envelope
             .kcp_mtu(udp_mtu)
@@ -47,6 +49,7 @@ impl PacketSession {
                 fec: send_fec,
             },
             receive_fec,
+            receive_buffer: Vec::new(),
         })
     }
 
@@ -68,9 +71,13 @@ impl PacketSession {
 
     /// Process one UDP datagram and return the immediate outgoing packets in wire order.
     pub fn input(&mut self, now_ms: u64, packet: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        let datagram = self.outbound.envelope.decode(packet).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid KCP UDP envelope")
-        })?;
+        let datagram = self
+            .outbound
+            .envelope
+            .decode(packet, &mut self.receive_buffer)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid KCP UDP envelope")
+            })?;
         let mut output = Vec::new();
         if let Some(receiver) = &mut self.receive_fec
             && FecPacket::decode(datagram).is_some()
@@ -128,24 +135,13 @@ impl OutboundPackets {
         for datagram in session.flush_with_mode(now_ms as u32, mode) {
             if let Some(sender) = &mut self.fec {
                 let encoded = sender.push(now_ms, &datagram)?;
-                self.append(encoded.data, output)?;
+                output.push(self.envelope.encode_packet(encoded.data)?);
                 for parity in encoded.parity {
-                    self.append(parity, output)?;
+                    output.push(self.envelope.encode_packet(parity)?);
                 }
             } else {
-                self.append(datagram, output)?;
+                output.push(self.envelope.encode_packet(datagram)?);
             }
-        }
-        Ok(())
-    }
-
-    fn append(&self, datagram: Vec<u8>, output: &mut Vec<Vec<u8>>) -> io::Result<()> {
-        if self.envelope == PlaintextEnvelope::Null {
-            output.push(datagram);
-        } else {
-            let mut wire = Vec::with_capacity(datagram.len() + self.envelope.overhead());
-            self.envelope.encode(&datagram, &mut wire)?;
-            output.push(wire);
         }
         Ok(())
     }
