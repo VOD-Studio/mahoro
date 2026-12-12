@@ -1,6 +1,8 @@
+mod multiplex;
+
 use std::io;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -15,13 +17,14 @@ use super::{
 use crate::tcp_carrier;
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl};
 use crate::{append_socks_message, decode_socks_header};
+pub use multiplex::{MultiplexClient, MultiplexSession};
 
 /// Client credentials and replay admission for one account. Reuse across
 /// connected TCP carriers to share admission for the first server record.
 pub struct SingleSessionClient {
     username: Box<str>,
     password: Zeroizing<Vec<u8>>,
-    responses: Mutex<ReplayWindow>,
+    responses: Arc<Mutex<ReplayWindow>>,
 }
 
 /// An ordinary authenticated TCP CONNECT with a successful SOCKS response.
@@ -39,7 +42,7 @@ impl SingleSessionClient {
         Ok(Self {
             username: username.into(),
             password: Zeroizing::new(password.to_vec()),
-            responses: Mutex::new(ReplayWindow::default()),
+            responses: Arc::new(Mutex::new(ReplayWindow::default())),
         })
     }
 
@@ -101,13 +104,8 @@ impl SingleSessionClient {
             receive.buffer.drain(..open.consumed);
             let mut reply = open.payload;
             let (bound_address, consumed) = loop {
-                if let Some((status, address)) = decode_socks_header(&reply)?
-                    && let Some((target, used)) = decode_address(address)?
-                {
-                    if status != 0 {
-                        return Err(socks_error(status));
-                    }
-                    break (target, used + 3);
+                if let Some(decoded) = decode_reply(&reply)? {
+                    break decoded;
                 }
                 match receive.next(&mut io).await? {
                     Event::Data(payload) => reply.extend_from_slice(&payload),
@@ -132,11 +130,15 @@ impl SingleSessionClient {
     }
 
     fn admit_response(&self, prefix: [u8; PREFIX_LEN]) -> io::Result<()> {
-        self.responses
-            .lock()
-            .map_err(|_| io::Error::other("Mieru admission state unavailable"))?
-            .reserve(prefix, Instant::now())
+        reserve_response(&self.responses, prefix)
     }
+}
+
+fn reserve_response(responses: &Mutex<ReplayWindow>, prefix: [u8; PREFIX_LEN]) -> io::Result<()> {
+    responses
+        .lock()
+        .map_err(|_| io::Error::other("Mieru admission state unavailable"))?
+        .reserve(prefix, Instant::now())
 }
 
 impl<IO> ClientSession<IO>
@@ -204,6 +206,19 @@ fn encode_request(target: &ConnectTarget) -> io::Result<Vec<u8>> {
     let mut request = Vec::with_capacity(3 + address.len());
     append_socks_message(&mut request, 1, &address);
     Ok(request)
+}
+
+fn decode_reply(reply: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
+    let Some((status, address)) = decode_socks_header(reply)? else {
+        return Ok(None);
+    };
+    let Some((target, used)) = decode_address(address)? else {
+        return Ok(None);
+    };
+    if status != 0 {
+        return Err(socks_error(status));
+    }
+    Ok(Some((target, used + 3)))
 }
 
 fn session_closed(status: u8) -> io::Error {

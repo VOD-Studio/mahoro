@@ -22,7 +22,7 @@ use crate::tcp_carrier::{
 };
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::{append_socks_message, decode_socks_header};
-pub use client::{ClientSession, SingleSessionClient};
+pub use client::{ClientSession, MultiplexClient, MultiplexSession, SingleSessionClient};
 use replay::{PREFIX_LEN, ReplayWindow};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

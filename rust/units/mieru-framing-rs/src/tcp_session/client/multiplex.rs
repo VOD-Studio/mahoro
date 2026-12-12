@@ -1,0 +1,717 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use tokio::io::{self as async_io, AsyncRead, AsyncWrite, DuplexStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::{self, MissedTickBehavior, timeout};
+
+use super::{
+    SingleSessionClient, decode_reply, encode_request, random_session_id, reserve_response,
+    session_closed,
+};
+use crate::tcp_carrier::{self, Record};
+use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
+use crate::tcp_session::multiplex::{
+    CARRIER_QUEUE, Outgoing, Pending, REAP_INTERVAL, SESSION_QUEUE, enqueue, flush_pending,
+    relay_application, write_carrier,
+};
+use crate::tcp_session::replay::{PREFIX_LEN, ReplayWindow};
+use crate::tcp_session::{
+    CLOSE_TIMEOUT, ConnectTarget, HANDSHAKE_TIMEOUT, MAX_DATA, control_kind, current_minute,
+    invalid_session, read_until,
+};
+
+/// A handle for opening ordinary CONNECT sessions on one driven carrier.
+#[derive(Clone)]
+pub struct MultiplexClient {
+    opens: mpsc::Sender<Open>,
+}
+
+/// One authenticated CONNECT stream on a multiplexed TCP carrier.
+pub struct MultiplexSession {
+    bound_address: ConnectTarget,
+    stream: DuplexStream,
+}
+
+impl MultiplexSession {
+    pub fn bound_address(&self) -> &ConnectTarget {
+        &self.bound_address
+    }
+
+    /// Closing or dropping this stream closes its logical session.
+    pub fn into_stream(self) -> DuplexStream {
+        self.stream
+    }
+}
+
+impl SingleSessionClient {
+    /// Creates a multiplexed client for an already connected carrier. Run
+    /// the returned future while using the handle. Dropping the last handle
+    /// ends the carrier and its remaining sessions.
+    pub fn multiplexed<IO>(
+        &self,
+        carrier: IO,
+    ) -> io::Result<(
+        MultiplexClient,
+        impl Future<Output = io::Result<()>> + use<IO>,
+    )>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (reader, writer) =
+            tcp_carrier::client(&self.username, &self.password, current_minute()?)?;
+        let responses = Arc::clone(&self.responses);
+        let (opens, requested) = mpsc::channel(CARRIER_QUEUE);
+        Ok((MultiplexClient { opens }, async move {
+            let (peer_input, peer_output) = async_io::split(carrier);
+            let (frames, outgoing) = mpsc::channel(CARRIER_QUEUE);
+            let state = ClientDriver::new(frames);
+            tokio::try_join!(
+                state.run(peer_input, reader, requested, responses),
+                write_carrier(peer_output, writer, outgoing),
+            )?;
+            Ok(())
+        }))
+    }
+}
+
+impl MultiplexClient {
+    /// Waits for both the logical open response and a successful SOCKS reply.
+    pub async fn connect(&self, target: &ConnectTarget) -> io::Result<MultiplexSession> {
+        let request = encode_request(target)?;
+        let (result, received) = oneshot::channel();
+        timeout(HANDSHAKE_TIMEOUT, async {
+            self.opens
+                .send(Open { request, result })
+                .await
+                .map_err(|_| carrier_closed())?;
+            received.await.map_err(|_| carrier_closed())?
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru CONNECT handshake"))?
+    }
+}
+
+struct Open {
+    request: Vec<u8>,
+    result: OpenResult,
+}
+
+type OpenResult = oneshot::Sender<io::Result<MultiplexSession>>;
+
+struct ClientDriver {
+    sessions: HashMap<u32, LogicalSession>,
+    retired: HashMap<u32, Instant>,
+    output: mpsc::Sender<Outgoing>,
+    events: mpsc::Sender<WorkerEvent>,
+    worker_events: mpsc::Receiver<WorkerEvent>,
+    workers: JoinSet<()>,
+    next_generation: u64,
+}
+
+struct LogicalSession {
+    next_receive: u32,
+    next_send: u32,
+    stage: Stage,
+}
+
+enum Stage {
+    Opening(OpenResult),
+    SocksReply { result: OpenResult, bytes: Vec<u8> },
+    Forwarding(Worker),
+}
+
+struct Worker {
+    generation: u64,
+    input: mpsc::Sender<Vec<u8>>,
+    close: oneshot::Sender<()>,
+}
+
+struct WorkerEvent {
+    id: u32,
+    generation: u64,
+    event: ApplicationOutput,
+}
+
+enum ApplicationOutput {
+    Data(Vec<u8>),
+    Finished,
+}
+
+impl ClientDriver {
+    fn new(output: mpsc::Sender<Outgoing>) -> Self {
+        let (events, worker_events) = mpsc::channel(CARRIER_QUEUE);
+        Self {
+            sessions: HashMap::new(),
+            retired: HashMap::new(),
+            output,
+            events,
+            worker_events,
+            workers: JoinSet::new(),
+            next_generation: 0,
+        }
+    }
+
+    async fn run(
+        mut self,
+        mut carrier: impl AsyncRead + Unpin,
+        mut reader: tcp_carrier::RecordReader,
+        mut requested: mpsc::Receiver<Open>,
+        responses: Arc<Mutex<ReplayWindow>>,
+    ) -> io::Result<()> {
+        let mut pending = None;
+        let mut buffer = Vec::new();
+        let mut first = true;
+        let mut closing = None;
+        let mut reap = time::interval_at(time::Instant::now() + REAP_INTERVAL, REAP_INTERVAL);
+        reap.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let can_read = pending.is_none();
+            tokio::select! {
+                request = requested.recv(), if closing.is_none() => {
+                    if let Some(request) = request {
+                        self.open(request).await?;
+                    } else {
+                        for (id, session) in std::mem::take(&mut self.sessions) {
+                            self.local_close(id, session, None).await?;
+                        }
+                        pending.take();
+                        // Let the peer finish the logical closes before sending TCP EOF.
+                        closing = Some(time::Instant::now() + CLOSE_TIMEOUT);
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = closing {
+                        time::sleep_until(deadline).await;
+                    }
+                }, if closing.is_some() => break,
+                Some(message) = self.worker_events.recv() => {
+                    self.application_output(message, &mut pending).await?;
+                }
+                finished = self.workers.join_next(), if !self.workers.is_empty() => {
+                    if let Some(Err(error)) = finished {
+                        return Err(io::Error::other(error));
+                    }
+                }
+                _ = flush_pending(&mut pending), if !can_read => {}
+                frame = read_until(&mut carrier, &mut buffer, |input, minute| {
+                    reader.decode(input, minute)
+                }), if can_read => {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && buffer.is_empty() => break,
+                        Err(error) => return Err(error),
+                    };
+                    if first {
+                        self.admit_first(&responses, &buffer, &frame)?;
+                        first = false;
+                    }
+                    buffer.drain(..frame.consumed);
+                    self.input(frame, &mut pending).await?;
+                }
+                _ = reap.tick() => self.reap().await?,
+            }
+        }
+        self.workers.shutdown().await;
+        Ok(())
+    }
+
+    fn admit_first(
+        &self,
+        responses: &Mutex<ReplayWindow>,
+        bytes: &[u8],
+        frame: &Record,
+    ) -> io::Result<()> {
+        let id = frame.metadata.session_id;
+        let response = match frame.metadata.kind {
+            SegmentKind::Session {
+                control: SessionControl::OpenResponse,
+                ..
+            } => true,
+            SegmentKind::Session {
+                control: SessionControl::CloseRequest,
+                ..
+            } => frame.payload.is_empty(),
+            _ => false,
+        };
+        if !(self.sessions.contains_key(&id) || self.retired.contains_key(&id))
+            || frame.metadata.sequence != 0
+            || !response
+        {
+            return Err(invalid_session());
+        }
+        let prefix = *bytes
+            .first_chunk::<PREFIX_LEN>()
+            .ok_or_else(invalid_session)?;
+        reserve_response(responses, prefix)
+    }
+
+    async fn open(&mut self, request: Open) -> io::Result<()> {
+        if request.result.is_closed() {
+            return Ok(());
+        }
+        let id = loop {
+            let id = random_session_id()?;
+            if !self.sessions.contains_key(&id) && !self.retired.contains_key(&id) {
+                break id;
+            }
+        };
+        let mut session = LogicalSession {
+            next_receive: 0,
+            next_send: 0,
+            stage: Stage::Opening(request.result),
+        };
+        session
+            .write(
+                &self.output,
+                id,
+                control_kind(SessionControl::OpenRequest),
+                request.request,
+            )
+            .await?;
+        self.sessions.insert(id, session);
+        Ok(())
+    }
+
+    async fn input(&mut self, record: Record, pending: &mut Option<Pending>) -> io::Result<()> {
+        let metadata = record.metadata;
+        let id = metadata.session_id;
+        let Some(mut session) = self.sessions.remove(&id) else {
+            if self.retired.contains_key(&id) {
+                return Ok(());
+            }
+            return match metadata.kind {
+                SegmentKind::Data {
+                    direction: DataDirection::ServerToClient,
+                    acknowledged_before,
+                    ..
+                } => {
+                    let mut metadata = metadata;
+                    metadata.kind = control_kind(SessionControl::CloseRequest);
+                    metadata.sequence = acknowledged_before;
+                    metadata.payload_len = 0;
+                    metadata.suffix_padding = 0;
+                    metadata.minute = current_minute()?;
+                    enqueue(
+                        &self.output,
+                        Outgoing {
+                            metadata,
+                            payload: Vec::new(),
+                        },
+                    )
+                    .await
+                }
+                SegmentKind::Session {
+                    control: SessionControl::CloseRequest | SessionControl::CloseResponse,
+                    ..
+                } => Ok(()),
+                _ => Err(invalid_session()),
+            };
+        };
+        match metadata.kind {
+            SegmentKind::Session {
+                control: SessionControl::OpenResponse,
+                status,
+            } => {
+                if !matches!(session.stage, Stage::Opening(_)) {
+                    return Err(invalid_session());
+                }
+                session.receive_sequence(metadata.sequence)?;
+                if status != 0 {
+                    self.local_close(id, session, Some(session_closed(status)))
+                        .await?;
+                } else {
+                    self.socks_reply(id, session, record.payload).await?;
+                }
+            }
+            SegmentKind::Data {
+                direction: DataDirection::ServerToClient,
+                ..
+            } => {
+                session.receive_sequence(metadata.sequence)?;
+                match &session.stage {
+                    Stage::Opening(_) => return Err(invalid_session()),
+                    Stage::SocksReply { .. } => {
+                        self.socks_reply(id, session, record.payload).await?
+                    }
+                    Stage::Forwarding(worker) => {
+                        if let Err(mpsc::error::TrySendError::Full(payload)) =
+                            worker.input.try_send(record.payload)
+                        {
+                            *pending = Some(Pending {
+                                id,
+                                input: worker.input.clone(),
+                                payload,
+                            });
+                        }
+                        self.sessions.insert(id, session);
+                    }
+                }
+            }
+            SegmentKind::Session {
+                control: SessionControl::CloseRequest,
+                status,
+            } if record.payload.is_empty() => {
+                session
+                    .write(
+                        &self.output,
+                        id,
+                        control_kind(SessionControl::CloseResponse),
+                        Vec::new(),
+                    )
+                    .await?;
+                self.local_close(id, session, Some(session_closed(status)))
+                    .await?;
+            }
+            SegmentKind::Session {
+                control: SessionControl::CloseResponse,
+                status,
+            } if record.payload.is_empty() => {
+                self.retire(id, session.stage, Some(session_closed(status)));
+            }
+            _ => return Err(invalid_session()),
+        }
+        Ok(())
+    }
+
+    async fn socks_reply(
+        &mut self,
+        id: u32,
+        mut session: LogicalSession,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        let previous = session.stage;
+        let (result, bytes) = match previous {
+            Stage::Opening(result) => (result, payload),
+            Stage::SocksReply { result, mut bytes } => {
+                bytes.extend_from_slice(&payload);
+                (result, bytes)
+            }
+            Stage::Forwarding(_) => return Err(invalid_session()),
+        };
+        match decode_reply(&bytes) {
+            Ok(Some((bound_address, consumed))) => {
+                let (stream, worker) = async_io::duplex(2 * MAX_DATA);
+                if result
+                    .send(Ok(MultiplexSession {
+                        bound_address,
+                        stream,
+                    }))
+                    .is_err()
+                {
+                    self.close_output(id, &mut session.next_send).await?;
+                    self.retired.insert(id, Instant::now());
+                    return Ok(());
+                }
+                session.stage = Stage::Forwarding(self.forward(id, worker, bytes, consumed));
+                self.sessions.insert(id, session);
+            }
+            Ok(None) => {
+                session.stage = Stage::SocksReply { result, bytes };
+                self.sessions.insert(id, session);
+            }
+            Err(error) => {
+                let _ = result.send(Err(error));
+                self.close_output(id, &mut session.next_send).await?;
+                self.retired.insert(id, Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    fn forward(
+        &mut self,
+        id: u32,
+        application: DuplexStream,
+        initial: Vec<u8>,
+        offset: usize,
+    ) -> Worker {
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1);
+        let (input, received) = mpsc::channel(SESSION_QUEUE);
+        let (close, mut closed) = oneshot::channel();
+        let events = self.events.clone();
+        self.workers.spawn(async move {
+            let notify = |event| async {
+                events
+                    .send(WorkerEvent {
+                        id,
+                        generation,
+                        event,
+                    })
+                    .await
+                    .map_err(io::Error::other)
+            };
+            let work = relay_application(application, received, &initial[offset..], |data| {
+                notify(ApplicationOutput::Data(data))
+            });
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _ = &mut closed => { let _ = timeout(CLOSE_TIMEOUT, &mut work).await; }
+                _ = &mut work => {
+                    tokio::select! {
+                        _ = closed => {}
+                        _ = notify(ApplicationOutput::Finished) => {}
+                    }
+                }
+            }
+        });
+        Worker {
+            generation,
+            input,
+            close,
+        }
+    }
+
+    async fn application_output(
+        &mut self,
+        message: WorkerEvent,
+        pending: &mut Option<Pending>,
+    ) -> io::Result<()> {
+        let id = message.id;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        if !matches!(&session.stage, Stage::Forwarding(worker) if worker.generation == message.generation)
+        {
+            return Ok(());
+        }
+        match message.event {
+            ApplicationOutput::Data(data) => {
+                session
+                    .write(
+                        &self.output,
+                        id,
+                        SegmentKind::Data {
+                            direction: DataDirection::ClientToServer,
+                            acknowledged_before: 0,
+                            receive_window: 4096,
+                            fragment: 0,
+                            prefix_padding: 0,
+                        },
+                        data,
+                    )
+                    .await
+            }
+            ApplicationOutput::Finished => {
+                if pending.as_ref().is_some_and(|record| record.id == id) {
+                    pending.take();
+                }
+                if let Some(session) = self.sessions.remove(&id) {
+                    self.local_close(id, session, None).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn local_close(
+        &mut self,
+        id: u32,
+        mut session: LogicalSession,
+        failure: Option<io::Error>,
+    ) -> io::Result<()> {
+        self.retire(id, session.stage, failure);
+        self.close_output(id, &mut session.next_send).await
+    }
+
+    async fn close_output(&self, id: u32, sequence: &mut u32) -> io::Result<()> {
+        send_frame(
+            &self.output,
+            id,
+            sequence,
+            control_kind(SessionControl::CloseRequest),
+            Vec::new(),
+        )
+        .await
+    }
+
+    fn retire(&mut self, id: u32, stage: Stage, failure: Option<io::Error>) {
+        self.retired.insert(id, Instant::now());
+        match stage {
+            Stage::Opening(result) | Stage::SocksReply { result, .. } => {
+                let _ = result.send(Err(failure.unwrap_or_else(carrier_closed)));
+            }
+            Stage::Forwarding(worker) => {
+                let _ = worker.close.send(());
+            }
+        }
+    }
+
+    async fn reap(&mut self) -> io::Result<()> {
+        self.retired.retain(|_, at| at.elapsed() < REAP_INTERVAL);
+        let canceled: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(&id, session)| match &session.stage {
+                Stage::Opening(result) | Stage::SocksReply { result, .. } if result.is_closed() => {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in canceled {
+            if let Some(session) = self.sessions.remove(&id) {
+                self.local_close(id, session, None).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LogicalSession {
+    fn receive_sequence(&mut self, sequence: u32) -> io::Result<()> {
+        if sequence != self.next_receive {
+            return Err(invalid_session());
+        }
+        self.next_receive = self.next_receive.wrapping_add(1);
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        output: &mpsc::Sender<Outgoing>,
+        id: u32,
+        kind: SegmentKind,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        send_frame(output, id, &mut self.next_send, kind, payload).await
+    }
+}
+
+async fn send_frame(
+    output: &mpsc::Sender<Outgoing>,
+    id: u32,
+    sequence: &mut u32,
+    kind: SegmentKind,
+    payload: Vec<u8>,
+) -> io::Result<()> {
+    let metadata = TcpMetadata {
+        minute: current_minute()?,
+        session_id: id,
+        sequence: *sequence,
+        payload_len: u16::try_from(payload.len()).map_err(io::Error::other)?,
+        suffix_padding: 0,
+        kind,
+    };
+    enqueue(output, Outgoing { metadata, payload }).await?;
+    *sequence = sequence.wrapping_add(1);
+    Ok(())
+}
+
+fn carrier_closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "Mieru multiplexed carrier closed",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn a_late_first_response_to_a_canceled_open_keeps_the_sibling_live() {
+        let (frames, mut wire) = mpsc::channel(4);
+        let mut driver = ClientDriver::new(frames);
+        let request = encode_request(&ConnectTarget::Socket(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            8080,
+        ))))
+        .unwrap();
+        let (result_a, canceled) = oneshot::channel();
+        let (result_b, connected) = oneshot::channel();
+        driver
+            .open(Open {
+                request: request.clone(),
+                result: result_a,
+            })
+            .await
+            .unwrap();
+        driver
+            .open(Open {
+                request,
+                result: result_b,
+            })
+            .await
+            .unwrap();
+        let a = wire.recv().await.unwrap().metadata.session_id;
+        let b = wire.recv().await.unwrap().metadata.session_id;
+        drop(canceled);
+        driver.reap().await.unwrap();
+        assert_eq!(wire.recv().await.unwrap().metadata.session_id, a);
+
+        let minute = current_minute().unwrap();
+        let opened = TcpMetadata {
+            minute,
+            session_id: a,
+            sequence: 0,
+            payload_len: 0,
+            suffix_padding: 0,
+            kind: control_kind(SessionControl::OpenResponse),
+        };
+        let late = Record {
+            metadata: opened,
+            payload: Vec::new(),
+            consumed: 0,
+        };
+        let replay = Mutex::new(ReplayWindow::default());
+        // The caller supplies the decoded authenticated record and its prefix.
+        driver
+            .admit_first(&replay, &[1; PREFIX_LEN], &late)
+            .unwrap();
+        let mut pending = None;
+        driver.input(late, &mut pending).await.unwrap();
+        assert!(!driver.sessions.contains_key(&a));
+
+        driver
+            .input(
+                Record {
+                    metadata: TcpMetadata {
+                        session_id: b,
+                        ..opened
+                    },
+                    payload: Vec::new(),
+                    consumed: 0,
+                },
+                &mut pending,
+            )
+            .await
+            .unwrap();
+        driver
+            .input(
+                Record {
+                    metadata: TcpMetadata {
+                        minute,
+                        session_id: b,
+                        sequence: 1,
+                        payload_len: 10,
+                        suffix_padding: 0,
+                        kind: SegmentKind::Data {
+                            direction: DataDirection::ServerToClient,
+                            acknowledged_before: 0,
+                            receive_window: 4096,
+                            fragment: 0,
+                            prefix_padding: 0,
+                        },
+                    },
+                    payload: vec![5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+                    consumed: 0,
+                },
+                &mut pending,
+            )
+            .await
+            .unwrap();
+        let session = connected.await.unwrap().unwrap();
+        assert_eq!(
+            session.bound_address(),
+            &ConnectTarget::Socket(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),)
+        );
+    }
+}

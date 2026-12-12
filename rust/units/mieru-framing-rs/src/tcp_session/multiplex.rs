@@ -17,9 +17,9 @@ use crate::tcp_carrier::{Record, RecordWriter};
 use crate::tcp_metadata::{SessionControl, TcpMetadata};
 use crate::tcp_mux::{ServerSessions, SessionInput, SessionOutput};
 
-const SESSION_QUEUE: usize = 16;
-const CARRIER_QUEUE: usize = 32;
-const REAP_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const SESSION_QUEUE: usize = 16;
+pub(super) const CARRIER_QUEUE: usize = 32;
+pub(super) const REAP_INTERVAL: Duration = Duration::from_secs(5);
 const SOCKS_SUCCESS: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
 impl SingleSessionListener {
@@ -121,10 +121,10 @@ struct Worker {
     close: oneshot::Sender<()>,
 }
 
-struct Pending {
-    id: u32,
-    input: mpsc::Sender<Vec<u8>>,
-    payload: Vec<u8>,
+pub(super) struct Pending {
+    pub(super) id: u32,
+    pub(super) input: mpsc::Sender<Vec<u8>>,
+    pub(super) payload: Vec<u8>,
 }
 
 struct WorkerEvent {
@@ -158,9 +158,9 @@ enum ApplicationEvent {
     Finished,
 }
 
-struct Outgoing {
-    metadata: TcpMetadata,
-    payload: Vec<u8>,
+pub(super) struct Outgoing {
+    pub(super) metadata: TcpMetadata,
+    pub(super) payload: Vec<u8>,
 }
 
 impl<Dial, Dialed, UP> Driver<Dial>
@@ -306,7 +306,7 @@ where
     }
 }
 
-async fn flush_pending(pending: &mut Option<Pending>) {
+pub(super) async fn flush_pending(pending: &mut Option<Pending>) {
     if let Some(item) = pending.as_ref() {
         let permit = item.input.clone().reserve_owned().await;
         if let (Some(item), Ok(permit)) = (pending.take(), permit) {
@@ -315,14 +315,14 @@ async fn flush_pending(pending: &mut Option<Pending>) {
     }
 }
 
-async fn enqueue(output: &mpsc::Sender<Outgoing>, frame: Outgoing) -> io::Result<()> {
+pub(super) async fn enqueue(output: &mpsc::Sender<Outgoing>, frame: Outgoing) -> io::Result<()> {
     output
         .send(frame)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Mieru carrier writer"))
 }
 
-async fn write_carrier(
+pub(super) async fn write_carrier(
     mut carrier: impl AsyncWrite + Unpin,
     mut cipher: RecordWriter,
     mut outgoing: mpsc::Receiver<Outgoing>,
@@ -364,24 +364,39 @@ where
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru CONNECT request"))??;
     events.send(ApplicationEvent::Ready).await?;
     let upstream = connect(username, target).await?;
-    let (mut from_upstream, mut to_upstream) = async_io::split(upstream);
+    relay_application(upstream, incoming, &initial, |data| {
+        events.send(ApplicationEvent::Data(data))
+    })
+    .await
+}
+
+pub(super) async fn relay_application<IO, Notify, Sent>(
+    application: IO,
+    mut incoming: mpsc::Receiver<Vec<u8>>,
+    initial: &[u8],
+    notify: Notify,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Notify: Fn(Vec<u8>) -> Sent,
+    Sent: Future<Output = io::Result<()>>,
+{
+    let (mut from_application, mut to_application) = async_io::split(application);
     let upload = async {
-        to_upstream.write_all(&initial).await?;
+        to_application.write_all(initial).await?;
         while let Some(bytes) = incoming.recv().await {
-            to_upstream.write_all(&bytes).await?;
+            to_application.write_all(&bytes).await?;
         }
-        to_upstream.shutdown().await
+        to_application.shutdown().await
     };
     let download = async {
         let mut data = vec![0; MAX_DATA];
         loop {
-            let bytes = from_upstream.read(&mut data).await?;
+            let bytes = from_application.read(&mut data).await?;
             if bytes == 0 {
                 return Ok(());
             }
-            events
-                .send(ApplicationEvent::Data(data[..bytes].to_vec()))
-                .await?;
+            notify(data[..bytes].to_vec()).await?;
         }
     };
     tokio::select! {

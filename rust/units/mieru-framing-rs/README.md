@@ -180,6 +180,24 @@ export MAHORO_MIERU_CLIENT_SESSION_PEER="$scratch/target/debug/examples/session_
     > "$scratch/client-session-interop.log"
 ```
 
+### Standalone multiplex client
+
+`SingleSessionClient::multiplexed` returns a cloneable CONNECT handle and a future that drives one already connected carrier. It shares first-response replay admission with the single-session client. Each CONNECT waits for the logical open and application SOCKS response, then yields its bound address and a bounded duplex stream. One writer serializes encrypted records for all sessions.
+
+Closing a child stream sends its logical close while other streams remain usable. Dropping the last handle sends any remaining logical closes and gives the peer a bounded interval to complete them before carrier shutdown. The pinned Go server test accepts one loopback carrier. It checks the authenticated account and the distinct CONNECT targets, exchanges 128 KiB in both directions, and verifies A closes before B continues, C uses the same carrier, and C's upstream EOF leaves B alive. A Rust-only check covers a canceled CONNECT whose first carrier reply arrives late. Carrier selection, multiple-carrier pooling and daemon integration remain separate.
+
+```sh
+cp "$unit_root/tests/reference_mux_trace_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_trace_test.go"
+cp "$unit_root/tests/reference_mux_server_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_server_test.go"
+cp "$unit_root/tests/reference_mux_client_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_client_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_mux_client
+export MAHORO_MIERU_MUX_CLIENT_PEER="$scratch/target/debug/examples/session_mux_client"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
+      -run '^TestMahoroMieruTCPMuxClient$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/tcp-mux-client-oracle.log"
+```
+
 ## UDP datagram metadata and payload-free headers
 
 `udp_header::DatagramMetadata` preserves ordinary UDP session controls, data metadata and the two ACK opcodes. `HeaderCodec` authenticates payload-free datagrams with a fresh nonce for each outgoing datagram. It verifies authenticated timestamps and exact padding lengths, and returns the authenticated nonce prefix for the caller's replay admission. A UDP session receiver still needs peer checks, replay state and protocol dispatch.
