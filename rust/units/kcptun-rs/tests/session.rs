@@ -4,10 +4,60 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kcptun_rs::carrier::effective_send_window;
 use kcptun_rs::session::{FlushMode, Session};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 
 const CONVERSATION: u32 = 0xf382_a163;
+
+fn first_large_window_burst() -> usize {
+    let send_window = effective_send_window(65_536).unwrap();
+    let mut sender = Session::new(CONVERSATION, 64, send_window, 32).unwrap();
+    let mut peer = Session::new(CONVERSATION, 64, 4, 3).unwrap();
+    assert_eq!(peer.write(b"credit"), 6);
+    sender.input(0, &peer.flush(0)[0]).unwrap();
+    assert_eq!(sender.write(&[0; 200]), 200);
+    sender
+        .flush(0)
+        .into_iter()
+        .filter(|packet| {
+            Segment::decode(&mut packet.as_slice()).unwrap().command == SegmentCommand::Push
+        })
+        .count()
+}
+
+#[test]
+fn configured_send_window_stays_within_wire_credit() {
+    assert_eq!(effective_send_window(0), Some(32));
+    assert_eq!(effective_send_window(-1), Some(32));
+    assert_eq!(effective_send_window(1), Some(1));
+    assert_eq!(effective_send_window(65_535), Some(u16::MAX));
+    assert_eq!(effective_send_window(65_536), Some(u16::MAX));
+    assert_eq!(effective_send_window(i64::from(u32::MAX)), Some(u16::MAX));
+    assert_eq!(effective_send_window(i64::from(u32::MAX) + 1), None);
+    assert_eq!(first_large_window_burst(), 3);
+}
+
+#[test]
+#[ignore = "requires the pinned Go session peer; see README.md"]
+fn pinned_go_large_send_window_matches_the_native_peer_limited_burst() {
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").unwrap();
+    let result = Command::new(executable)
+        .arg("send-window")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let expected: usize = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(first_large_window_burst(), expected);
+}
 
 #[test]
 fn fills_the_window_and_retransmits_at_initial_timeout_without_ack_feedback() {

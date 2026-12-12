@@ -29,6 +29,7 @@ PASSTHROUGH = {"crypt": "null", "nocomp": True, "datashard": -1, "parityshard": 
                "keepalive": 1, "mode": "fast3", "acknodelay": True}
 V2_OPTIONS = {"key": KEY, **outbound["V2_OPTIONS"]}
 RATE_OPTIONS = {"key": KEY, "ratelimit": outbound["RATE_LIMIT"]}
+LARGE_SEND_WINDOW = {"key": KEY, **outbound["LARGE_SEND_WINDOW"]}
 AES_GCM_OPTIONS = {"key": KEY, "crypt": outbound["AES_GCM_MODE"]}
 ENCRYPTED_PROFILES = tuple(
     ({"key": KEY, "crypt": crypt}, version)
@@ -151,9 +152,10 @@ def verify_profile(server, client, endpoints, options, version):
             exchange(next_stream, b"subsequent TCP child")
     smux_version = options.get("smuxver", 1)
     pacing = f", rate {rate} B/s" if rate else ""
+    send_window = f", send window {options['sndwnd']}" if "sndwnd" in options else ""
     crypt = options.get("crypt", "aes")
     fec = "off" if options.get("datashard", 10) < 0 else "on"
-    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}, crypt {crypt}, FEC {fec}{pacing}, "
+    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}, crypt {crypt}, FEC {fec}{pacing}{send_window}, "
           f"TCP, UoT v{version}, UDP-only binding and child close passed", flush=True)
 
 
@@ -183,6 +185,7 @@ def verify_reload(server, client, endpoints, options):
 
 def verify_unsupported(binary):
     cases = [({"smuxver": -1}, "Shadowsocks kcp-tun SMUX version is unavailable"),
+             ({"rcvwnd": 65536}, "Shadowsocks kcp-tun receive window is unavailable"),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
              ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
@@ -222,10 +225,12 @@ def main():
             verify_profile(server, original, endpoints, V2_OPTIONS, 2)
             verify_reload(server, original, endpoints, V2_OPTIONS)
             verify_profile(server, original, endpoints, RATE_OPTIONS, 2)
+            verify_profile(server, original, endpoints, LARGE_SEND_WINDOW, 2)
             for options, version in ENCRYPTED_PROFILES:
                 verify_profile(server, original, endpoints, options, version)
         for client in native:
             verify_profile(original, client, endpoints, V2_OPTIONS, 2)
+            verify_profile(original, client, endpoints, LARGE_SEND_WINDOW, 2)
             for options, version in ENCRYPTED_PROFILES:
                 verify_profile(original, client, endpoints, options, version)
         if native:
@@ -234,6 +239,7 @@ def main():
         if args.build:
             verify_profile(native[0], native[0], endpoints, {"key": KEY}, 2)
             verify_profile(native[0], native[0], endpoints, V2_OPTIONS, 2)
+            verify_profile(native[0], native[0], endpoints, LARGE_SEND_WINDOW, 2)
             for options, version in ENCRYPTED_PROFILES:
                 verify_profile(native[0], native[0], endpoints, options, version)
             verify_unsupported(native[0])

@@ -8,6 +8,12 @@ use crate::session::{FlushMode, Session};
 
 const DEFAULT_SESSION_UDP_MTU: u16 = 1400;
 
+/// Bound a configured KCP send window by the peer's 16-bit advertised credit.
+pub fn effective_send_window(configured: i64) -> Option<u16> {
+    let window = u32::try_from(if configured <= 0 { 32 } else { configured }).ok()?;
+    Some(window.min(u32::from(u16::MAX)) as u16)
+}
+
 /// Resolve the UDP MTU from a default-filled Kcptun configuration.
 /// The pinned carrier retains its constructor MTU when it rejects a smaller request.
 pub fn effective_udp_mtu(crypt: &str, configured_mtu: i64, fec: bool) -> Option<u16> {

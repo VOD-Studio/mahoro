@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use kcptun_rs::Config;
-use kcptun_rs::carrier::{PacketSession, effective_udp_mtu};
+use kcptun_rs::carrier::{PacketSession, effective_send_window, effective_udp_mtu};
 use kcptun_rs::fec::MAX_SEND_SHARDS;
 use kcptun_rs::packet::PacketEnvelope;
 use kcptun_rs::udp::{KcpStream, PacketFuture, RoutedDatagrams, UdpStreamOptions};
@@ -294,11 +294,14 @@ impl Profile {
         } else {
             config.interval.clamp(10, 5000) as u32
         };
-        let kcp_window = |size: i64, name| {
-            u16::try_from(if size <= 0 { 32 } else { size }).map_err(|_| unavailable(name))
-        };
-        let receive_window = kcp_window(config.rcv_wnd, "receive window")?;
-        let send_window = kcp_window(config.snd_wnd, "send window")?;
+        let receive_window = u16::try_from(if config.rcv_wnd <= 0 {
+            32
+        } else {
+            config.rcv_wnd
+        })
+        .map_err(|_| unavailable("receive window"))?;
+        let send_window =
+            effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
         let keep_alive = u64::try_from(config.keep_alive).map_err(|_| unavailable("keepalive"))?;
         let idle = if keep_alive >= DEFAULT_MUX_TIMEOUT {
             keep_alive

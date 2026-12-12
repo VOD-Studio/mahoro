@@ -37,6 +37,7 @@ LEAN_OPTIONS = {
 }
 V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
 RATE_LIMIT = 192_000
+LARGE_SEND_WINDOW = {"sndwnd": 65536}
 AES_CFB_MODES = ("aes-128", "aes-192")
 AES_GCM_MODE = "aes-128-gcm"
 PACKET_CIPHER_PROFILES = (
@@ -130,7 +131,7 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
     if options is None:
         options = LEAN_OPTIONS if routed else {}
     rate = options.get("ratelimit", 0)
-    peer_options = {key: value for key, value in options.items() if key != "ratelimit"}
+    peer_options = {key: value for key, value in options.items() if key not in {"ratelimit", "sndwnd"}}
     relay = {
         "mixed-port": relay_mixed, "mode": "direct", "log-level": "warning",
         "listeners": [{"type": "shadowsocks", "name": "backend", "listen": LOOPBACK,
@@ -238,7 +239,8 @@ def config_dispatch(binary, work, flavor):
              ({"crypt": "xtea"}, ""),
              ({"crypt": "tea"}, ""),
              ({"crypt": "xor"}, ""),
-             ({"ratelimit": RATE_LIMIT}, ""),
+             ({"ratelimit": RATE_LIMIT}, ""), (LARGE_SEND_WINDOW, ""),
+             ({"rcvwnd": 65536}, "Shadowsocks kcptun receive window is unavailable"),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
              ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
@@ -303,6 +305,8 @@ def main():
                        options=options, uot_version=version)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-paced", False,
                    options={"ratelimit": RATE_LIMIT})
+            verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-large-send-window",
+                   False, options=LARGE_SEND_WINDOW, uot_version=2)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-expiry", False, expires=True)
 
 

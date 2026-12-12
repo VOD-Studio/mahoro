@@ -16,6 +16,10 @@ import (
 )
 
 func main() {
+	if os.Args[1] == "send-window" {
+		checkLargeSendWindow()
+		return
+	}
 	if os.Args[1] == "dead" {
 		checkDeadLink()
 		return
@@ -81,6 +85,48 @@ func main() {
 	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 		panic(err)
 	}
+}
+
+func checkLargeSendWindow() {
+	const conv = 0xf382a163
+	var dataPackets int
+	var credit []byte
+	sender := kcp.NewKCP(conv, func(data []byte, size int) {
+		if data[4] == kcp.IKCP_CMD_PUSH {
+			dataPackets++
+		}
+	})
+	peer := kcp.NewKCP(conv, func(data []byte, size int) {
+		credit = bytes.Clone(data[:size])
+	})
+	sender.WndSize(65536, 32)
+	peer.WndSize(4, 3)
+	sender.NoDelay(0, 10, 2, 1)
+	peer.NoDelay(0, 10, 2, 1)
+	if sender.SetMtu(64) != 0 || peer.SetMtu(64) != 0 || peer.Send([]byte("credit")) != 0 {
+		panic("could not initialize the KCP send-window fixture")
+	}
+	for deadline := time.Now().Add(time.Second); len(credit) == 0 && time.Now().Before(deadline); {
+		peer.Update()
+		if len(credit) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if sender.Input(credit, kcp.IKCP_PACKET_REGULAR, false) != 0 {
+		panic("KCP did not accept the peer's advertised window")
+	}
+	for range 5 {
+		if sender.Send(make([]byte, 40)) != 0 {
+			panic("could not queue fixture data")
+		}
+	}
+	for deadline := time.Now().Add(time.Second); dataPackets == 0 && time.Now().Before(deadline); {
+		sender.Update()
+		if dataPackets == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	fmt.Println(dataPackets)
 }
 
 func checkCongestion(fast bool) {
