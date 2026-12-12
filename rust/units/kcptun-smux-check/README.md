@@ -6,7 +6,7 @@ The pinned Mihomo fixture calls `kcptun.NewServer` and `kcptun.NewClient.OpenStr
 
 The connected UDP carrier also echoes 497 and 196,627 bytes against the pinned server at its default MTU with AES, 10+3 FEC, and Snappy. A second AES profile disables both FEC and compression. The shared-listener case runs three real pinned Go clients against a native listener capped at two carriers. Each uses default AES, 10+3 FEC, and Snappy and checks the same two echo lengths with distinct payloads. The third client enters after the first carrier closes while the second remains active.
 
-The test-only Snappy adapter encodes each accepted write independently, drains framed output on flush and shutdown, and keeps incomplete input until a frame can be decoded. A small duplex test checks byte-for-byte write framing and fragmented reads independently of the Go loopback.
+The harness uses the standalone `kcptun_snappy_rs::SnappyIo` stream. Its own duplex tests check byte-for-byte write framing, fragmented reads, flush, shutdown, and cancellation. [Snappy stream tests](../kcptun-snappy-rs/README.md)
 
 Kcptun selects an 8,192-byte maximum send frame, a 4 MiB receive budget, a 2 MiB stream budget, and 10-second keepalives with a default 30-second timeout. The workspace v1 implementation keeps its default 32 KiB maximum send frame and shared 4 MiB receive budget. Native callers can opt into a smaller send frame with `open_single_with_max_frame_size` or `serve_with_max_frame_size`. The wire gate captures one 20,000-byte write by the pinned Go client and a single Rust server echo at the 8,192-byte limit. Each sends data frames of 8,192, 8,192, and 3,616 bytes. A native client test also checks the existing 32 KiB default and the 8 KiB opt-in.
 

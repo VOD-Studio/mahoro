@@ -12,7 +12,7 @@ use kcptun_rs::fec::{Packet, Shard};
 use kcptun_rs::packet::{PacketEnvelope, PlaintextEnvelope};
 use kcptun_rs::udp::{KcpListener, KcpStream, UdpStreamOptions};
 use kcptun_rs::wire::Segment;
-use kcptun_snappy_rs::Decoder;
+use kcptun_snappy_rs::{Decoder, SnappyIo};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
     Lines,
@@ -24,11 +24,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{advance, interval, sleep, timeout};
 
 include!(concat!(env!("OUT_DIR"), "/smux_fixture.rs"));
-
-#[path = "support/snappy.rs"]
-mod snappy;
-
-use snappy::SnappyIo;
 
 const CONVERSATION: u32 = 0xf172_a93c;
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);

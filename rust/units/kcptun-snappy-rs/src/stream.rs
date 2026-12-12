@@ -2,9 +2,15 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use kcptun_snappy_rs::{Decoder, Encoder};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::{Decoder, Encoder};
+
+/// A bidirectional Snappy framed stream over an async carrier.
+///
+/// Each accepted write forms its own sequence of Snappy blocks. Flush drains
+/// the current encoded write. Shutdown drains it before closing the carrier's
+/// write half.
 pub struct SnappyIo<IO> {
     inner: IO,
     encoder: Encoder,
@@ -14,6 +20,13 @@ pub struct SnappyIo<IO> {
     read_offset: usize,
     outgoing: Vec<u8>,
     write_offset: usize,
+    write_state: WriteState,
+}
+
+enum WriteState {
+    Open,
+    ShuttingDown,
+    Closed,
 }
 
 impl<IO> SnappyIo<IO> {
@@ -27,6 +40,7 @@ impl<IO> SnappyIo<IO> {
             read_offset: 0,
             outgoing: Vec::new(),
             write_offset: 0,
+            write_state: WriteState::Open,
         }
     }
 }
@@ -105,6 +119,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SnappyIo<IO> {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if !matches!(this.write_state, WriteState::Open) {
+            return Poll::Ready(if input.is_empty() {
+                Ok(0)
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            });
+        }
         ready!(this.poll_drain(cx))?;
         this.encoder.encode_write(input, &mut this.outgoing);
         Poll::Ready(Ok(input.len()))
@@ -118,44 +139,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SnappyIo<IO> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
-    }
-}
-
-#[tokio::test]
-async fn preserves_write_boundaries_and_reads_fragmented_frames() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let first = b"short";
-    let second = [73; 321];
-    let mut encoder = Encoder::default();
-    let mut first_wire = Vec::new();
-    let mut second_wire = Vec::new();
-    encoder.encode_write(first, &mut first_wire);
-    encoder.encode_write(&second, &mut second_wire);
-    let (stream, mut wire) = tokio::io::duplex(13);
-    let peer = tokio::spawn(async move {
-        let mut capture = vec![0; first_wire.len()];
-        wire.read_exact(&mut capture).await.unwrap();
-        assert_eq!(capture, first_wire);
-        capture.resize(second_wire.len(), 0);
-        wire.read_exact(&mut capture).await.unwrap();
-        assert_eq!(capture, second_wire);
-        for piece in first_wire.iter().chain(&second_wire) {
-            wire.write_all(&[*piece]).await.unwrap();
+        if matches!(this.write_state, WriteState::Closed) {
+            return Poll::Ready(Ok(()));
         }
-        wire.shutdown().await.unwrap();
-    });
-
-    let mut stream = SnappyIo::new(stream);
-    stream.write_all(first).await.unwrap();
-    stream.flush().await.unwrap();
-    stream.write_all(&second).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut received = Vec::new();
-    stream.read_to_end(&mut received).await.unwrap();
-    assert_eq!(&received[..first.len()], first);
-    assert_eq!(&received[first.len()..], &second);
-    peer.await.unwrap();
+        ready!(this.poll_drain(cx))?;
+        this.write_state = WriteState::ShuttingDown;
+        ready!(Pin::new(&mut this.inner).poll_shutdown(cx))?;
+        this.write_state = WriteState::Closed;
+        Poll::Ready(Ok(()))
+    }
 }

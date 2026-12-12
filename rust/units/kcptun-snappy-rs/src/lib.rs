@@ -1,6 +1,9 @@
 //! Snappy framing with one flush per Kcptun write.
 
 mod block;
+mod stream;
+
+pub use stream::SnappyIo;
 
 use std::fmt;
 

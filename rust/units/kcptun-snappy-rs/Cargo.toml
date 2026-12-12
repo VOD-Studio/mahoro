@@ -5,14 +5,18 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 license = "BSD-3-Clause"
-description = "Framed Snappy codec for Mihomo Kcptun"
+description = "Framed Snappy codec and async stream for Mihomo Kcptun"
 
 [workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 [lints.rust]
 unsafe_code = "deny"
