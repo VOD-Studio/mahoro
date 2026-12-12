@@ -5,6 +5,7 @@ pub mod cipher_policy;
 pub mod client_control;
 pub mod data_aead;
 pub mod data_cbc;
+pub mod data_channel;
 mod data_epoch;
 pub mod key_method;
 pub mod negotiation;

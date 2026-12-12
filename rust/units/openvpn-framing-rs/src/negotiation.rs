@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use crate::cipher_policy::{CipherPolicy, DataCipher};
-use crate::data_aead::DataChannel;
+use crate::data_channel::DataChannel;
 use crate::key_method::{ClientRecord, ServerRecord, derive_client_keys};
 use crate::push::{PushReply, PushStream};
 use crate::{SessionId, invalid};
@@ -20,11 +20,23 @@ pub struct Negotiated {
 }
 
 /// Exchanges the initial key-method record and PUSH_REQUEST over an authenticated TLS stream.
-/// The transport supplies the handshake and read deadlines. This entry point supports AEAD data.
+/// The transport supplies the handshake and read deadlines. CBC defaults to HMAC-SHA256.
 pub fn negotiate_initial(
     tls: &mut (impl Read + Write),
     record: &ClientRecord<'_>,
     policy: &CipherPolicy<'_>,
+    client_session: SessionId,
+    server_session: SessionId,
+) -> io::Result<Negotiated> {
+    negotiate_initial_with_auth(tls, record, policy, "", client_session, server_session)
+}
+
+/// Exchanges initial keys with a configured CBC HMAC digest.
+pub fn negotiate_initial_with_auth(
+    tls: &mut (impl Read + Write),
+    record: &ClientRecord<'_>,
+    policy: &CipherPolicy<'_>,
+    auth: &str,
     client_session: SessionId,
     server_session: SessionId,
 ) -> io::Result<Negotiated> {
@@ -58,12 +70,6 @@ pub fn negotiate_initial(
         return Err(invalid("OpenVPN push reply missing assigned address"));
     }
     let cipher = policy.negotiate(&push)?;
-    let suite = cipher.aead_suite().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "negotiated OpenVPN data cipher requires CBC",
-        )
-    })?;
     let keys = derive_client_keys(
         record.pre_master,
         record.random,
@@ -72,7 +78,7 @@ pub fn negotiate_initial(
         server_session,
         cipher.key_length(),
     )?;
-    let data = DataChannel::new(&keys, suite, Some(push.peer_id), 0)?;
+    let data = DataChannel::new(&keys, cipher, auth, Some(push.peer_id), 0)?;
     let auth_pending_timeout = pushes.auth_pending_timeout();
     Ok(Negotiated {
         push,
