@@ -23,15 +23,19 @@ LOOPBACK, UUID, daemon, free_ports, request, serving, proxy_client = (
 )
 OUTER = "vless-restls-websocket-fixture"
 PATH = "/restls-vless"
+HTTP_HOST = "carrier.fixture:8443"
+HTTP_SCRIPT = "512,512"
 MESSAGE = bytes(range(256)) * 70
 PROFILES = ("", "chrome", "firefox", "safari", "ios", "chrome120")
 CARRIERS = ("websocket", "httpupgrade", "tcp")
 
 
 @contextmanager
-def tls_cover(executable, identity, hint):
+def tls_cover(executable, identity, hint, alpn="http/1.1"):
     cert, key = identity
     command = [executable, "-cert", cert, "-key", key, f"-tls12={str(hint == 'tls12').lower()}"]
+    if alpn != "http/1.1":
+        command.extend(("-alpn", alpn))
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
         received = queue.Queue()
 
@@ -73,8 +77,8 @@ def config_node(network, port, hint, profile, pin):
         "packet-encoding": "packetaddr" if network == "websocket" else "xudp",
         "restls-opts": {"password": OUTER, "version-hint": hint, "restls-script": gun["restls"]["SCRIPT"]},
     }
-    if network == "tcp":
-        node.update({"network": "tcp", "servername": "localhost"})
+    if network in ("tcp", "http", "h2"):
+        node.update({"network": network, "servername": "localhost"})
     else:
         node["ws-opts"] = {"path": PATH, "v2ray-http-upgrade": network == "httpupgrade"}
     if network == "httpupgrade":
@@ -85,12 +89,21 @@ def config_node(network, port, hint, profile, pin):
         node["ws-opts"]["early-data-header-name"] = "Sec-WebSocket-Protocol"
     elif network == "websocket":
         node["ws-opts"]["headers"] = {"Host": "localhost"}
+    elif network == "http":
+        node["http-opts"] = {
+            "method": "POST", "path": [PATH], "headers": {"Host": [HTTP_HOST], "X-Restls": ["fixture"]},
+        }
+    elif network == "h2":
+        node["h2-opts"] = {"host": [HTTP_HOST], "path": PATH}
+    if network in ("http", "h2"):
+        node["restls-opts"]["restls-script"] = HTTP_SCRIPT
     if profile:
         node["client-fingerprint"] = profile
     return node
 
 
-def exercise(binary, backend, cover_sessions, certificate, target, echo, network, hint, profiles):
+def exercise(binary, backend, cover_sessions, certificate, target, echo, network, hint, profiles,
+             *, alpn="http/1.1", kinds=("tcp", "udp"), check_request=None):
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vless-restls-")))
@@ -103,7 +116,7 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
             cases.append(("", "cert-name"))
         for profile, case in cases:
             parsed = gun["RESTLS_PROFILE"].get(profile, "chrome_psk_shuffle")
-            for kind in ("tcp", "udp"):
+            for kind in kinds:
                 # A separate proxy gets a fresh TLS 1.2 ticket cache for each initial hello.
                 name = f"{case}-{kind}"
                 capture, port = tls["capture_client_hello"](stack, backend, parsed)
@@ -114,6 +127,8 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                 if case == "trusted-cover" and network == "tcp":
                     del node["network"], node["servername"]
                     node.update({"server": "localhost", "packet-encoding": "packetaddr"})
+                if case == "trusted-cover" and network in ("http", "h2"):
+                    node["packet-encoding"] = "packetaddr"
                 if case == "cert-name":
                     node.update({"servername": "restls.fixture.test", "name-cert-verify": "localhost"})
                 nodes.append(node)
@@ -171,8 +186,10 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                 # The Restls preset retains both ALPN offers.
                 assert extensions[16] == "000c02683208687474702f312e31", (name, extensions[16])
                 selected = cover_sessions.get(timeout=5)
-                assert selected == f"{'303' if hint == 'tls12' else '304'} http/1.1", selected
+                assert selected == f"{'303' if hint == 'tls12' else '304'} {alpn}", selected
                 if failure is None:
+                    if check_request:
+                        check_request()
                     break
                 if attempt == 2:
                     raise AssertionError((binary, network, hint, name, "traffic failed")) from failure

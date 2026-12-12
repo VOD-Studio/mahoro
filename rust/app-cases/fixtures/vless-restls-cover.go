@@ -16,6 +16,7 @@ func main() {
 	cert := flag.String("cert", "", "TLS certificate")
 	key := flag.String("key", "", "TLS private key")
 	legacy := flag.Bool("tls12", false, "require TLS 1.2")
+	alpn := flag.String("alpn", "http/1.1", "selected cover ALPN")
 	flag.Parse()
 	identity, err := tls.LoadX509KeyPair(*cert, *key)
 	if err != nil {
@@ -29,7 +30,7 @@ func main() {
 		Certificates: []tls.Certificate{identity},
 		MinVersion:   version, MaxVersion: version,
 		CurvePreferences: []tls.CurveID{tls.X25519},
-		NextProtos:       []string{"http/1.1"},
+		NextProtos:       []string{*alpn},
 		// The carrier replay checks full ClientHellos on each traffic attempt.
 		SessionTicketsDisabled: true,
 	})

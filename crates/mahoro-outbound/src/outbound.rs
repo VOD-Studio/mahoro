@@ -4493,14 +4493,8 @@ fn parse_base_proxy(
             let host = v2ray_tls_host(&network, &server);
             let carrier_host = host.to_owned();
             let gun = matches!(network, StreamNetwork::Grpc { .. });
-            let restls_websocket = matches!(
-                network,
-                StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_)
-            );
             // The XHTTP network is attached after the TLS layer is configured.
             let xhttp = get_str(map, "network").as_deref() == Some("xhttp");
-            let restls_native =
-                !xhttp && (gun || restls_websocket || matches!(network, StreamNetwork::Tcp));
             let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
             let reality = parse_reality(&fields)?;
             let flow = get_str(map, "flow");
@@ -4563,9 +4557,9 @@ fn parse_base_proxy(
                 adapter.tls_layer = Arc::new(TlsLayer::ShadowTls(shadow));
             } else if xhttp && parse_shadow_tls(&fields)?.is_some() {
                 return Err("VLESS ShadowTLS over XHTTP is unavailable".to_owned());
-            } else if let Some(restls) = parse_restls(&fields, restls_native)? {
-                if !restls_native {
-                    return Err("VLESS Restls over this transport is unavailable".to_owned());
+            } else if let Some(restls) = parse_restls(&fields, !xhttp)? {
+                if xhttp {
+                    return Err("VLESS Restls over XHTTP is unavailable".to_owned());
                 }
                 if !gun && adapter.is_vision() {
                     return Err("VLESS Vision over Restls is unavailable".to_owned());
@@ -4783,6 +4777,8 @@ mod tests {
         for extra in [
             vec![("restls-opts", restls.clone())],
             vec![("network", text("tcp")), ("restls-opts", restls.clone())],
+            vec![("network", text("http")), ("restls-opts", restls.clone())],
+            vec![("network", text("h2")), ("restls-opts", restls.clone())],
             vec![
                 ("network", websocket.clone()),
                 ("restls-opts", restls.clone()),
@@ -4808,10 +4804,6 @@ mod tests {
                 "Restls requires TLS",
             ),
             (
-                map(&[("network", text("h2")), ("restls-opts", restls.clone())]),
-                "VLESS Restls over this transport is unavailable",
-            ),
-            (
                 map(&[
                     ("flow", text("xtls-rprx-vision")),
                     ("restls-opts", restls.clone()),
@@ -4820,7 +4812,7 @@ mod tests {
             ),
             (
                 map(&[("network", xhttp), ("restls-opts", restls)]),
-                "VLESS Restls over this transport is unavailable",
+                "VLESS Restls over XHTTP is unavailable",
             ),
         ] {
             let error = parse_proxy_at(&config, std::path::Path::new("."))
