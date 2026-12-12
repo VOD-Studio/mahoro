@@ -116,4 +116,20 @@ TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test udp
 ```
 
-Future transport work includes packet pacing and rate limits, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, config diagnostics, other packet ciphers, UDP listener ownership, pooling, and daemon integration with SMUX and Snappy.
+## Shared UDP listener
+
+`udp::KcpListener::start` takes ownership of an unconnected Tokio UDP socket, a packet envelope, a session factory, and an active-session limit. Each accepted carrier uses the same byte-stream driver as `KcpStream::start`. The listener decrypts each datagram before dispatch and keeps a 128-entry accept backlog and a 128-datagram inbox per carrier. An exhausted queue drops the datagram so standard KCP retransmission can retry it.
+
+The listener keeps one conversation per UDP source address. Standard KCP and FEC data carry the conversation ID. Parity joins an existing route. A different conversation can replace the current one at an occupied address with a sequence-zero packet. Driver exit frees that address and the occupied session slot. `close` waits for accepted drivers to stop and for the socket to be released. Dropping the listener cancels all of its drivers.
+
+The local gate checks same-address restart with reordered data, parity arriving before a first data shard, idle slot release, and socket cleanup while application code retains a stream. The pinned Go gate opens two simultaneous real Kcptun clients on one listener with default AES, 10+3 FEC, and Snappy. A third waits at the session limit and connects after the first carrier closes. Each client sends 497 and 196,627 bytes and checks the exact echo. [Pinned Go replay](../kcptun-smux-check/README.md)
+
+```sh
+scratch_parent="$PWD/target/mahoro-parity-tmp"
+mkdir -p "$scratch_parent"
+scratch=$(mktemp -d "$scratch_parent/kcptun-listener.XXXXXX")
+TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test listener
+```
+
+Future transport work includes packet pacing and rate limits, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, config diagnostics, other packet ciphers, pooling, and daemon integration with SMUX and Snappy.

@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::net::SocketAddr;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,14 +10,15 @@ use std::time::{Duration, Instant};
 use kcptun_rs::carrier::PacketSession;
 use kcptun_rs::fec::{Packet, Shard};
 use kcptun_rs::packet::{PacketEnvelope, PlaintextEnvelope};
-use kcptun_rs::udp::{KcpStream, UdpStreamOptions};
+use kcptun_rs::udp::{KcpListener, KcpStream, UdpStreamOptions};
 use kcptun_rs::wire::Segment;
 use kcptun_snappy_rs::Decoder;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+    Lines,
 };
 use tokio::net::UdpSocket;
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{advance, interval, sleep, timeout};
@@ -35,6 +37,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 const NOP_HEADER: [u8; 8] = [1, 3, 0, 0, 0, 0, 0, 0];
 const UDP_FIXTURE_KEY: &[u8] = b"async-kcptun-fixture";
+const LARGE_ECHO: usize = 196_627;
 
 #[derive(Default)]
 struct WireTrace {
@@ -331,7 +334,7 @@ async fn connected_aes_echo(with_fec: bool) {
         let mut child = session.reserve().unwrap().open().await.unwrap();
         echo(&mut child, 497, 17).await.unwrap();
         assert_eq!(lines.next_line().await.unwrap().unwrap(), "opened 3");
-        echo(&mut child, 196_627, 103).await.unwrap();
+        echo(&mut child, LARGE_ECHO, 103).await.unwrap();
         child.shutdown().await.unwrap();
         assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 3");
         drop(peer.stdin.take());
@@ -351,6 +354,131 @@ async fn connected_aes_carrier_echoes_through_pinned_kcptun_default_fec_and_snap
 #[ignore = "requires the pinned Go Kcptun peer; see README.md"]
 async fn connected_aes_carrier_echoes_through_pinned_kcptun_without_fec() {
     connected_aes_echo(false).await;
+}
+
+struct ListenerClient {
+    child: Child,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl ListenerClient {
+    fn start(target: SocketAddr, marker: &str) -> Self {
+        let mut child = go_peer("listener-client", true)
+            .args([target.to_string().as_str(), marker])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self { child, lines }
+    }
+
+    async fn address(&mut self, status: &str) -> SocketAddr {
+        self.lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .strip_prefix(status)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    async fn finish(mut self, mut completed: mpsc::Receiver<u64>) {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"continue\n")
+            .await
+            .unwrap();
+        assert_eq!(self.lines.next_line().await.unwrap().unwrap(), "closed 3");
+        assert_eq!(completed.recv().await.unwrap(), (497 + LARGE_ECHO) as u64);
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().await.unwrap().success());
+    }
+}
+
+fn serve_listener_stream(stream: KcpStream) -> (JoinHandle<io::Result<()>>, mpsc::Receiver<u64>) {
+    let (finished, complete) = mpsc::channel(1);
+    let server = tokio::spawn(smux::serve_with_options(
+        SnappyIo::new(stream),
+        kcptun_options(),
+        move |stream| {
+            let finished = finished.clone();
+            async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let bytes = tokio::io::copy(&mut read, &mut write).await.unwrap();
+                finished.send(bytes).await.unwrap();
+            }
+        },
+    ));
+    (server, complete)
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn pinned_default_kcptun_clients_share_a_bounded_native_udp_listener() {
+    timeout(TEST_TIMEOUT, async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let envelope = PacketEnvelope::from_crypt("aes", UDP_FIXTURE_KEY).unwrap();
+        let mut listener = KcpListener::start(
+            socket,
+            envelope,
+            NonZeroUsize::new(2).unwrap(),
+            UdpStreamOptions::default(),
+            |conversation, envelope| {
+                let mut session =
+                    PacketSession::new(conversation, 1350, 128, 512, envelope, Some((10, 3)))?;
+                session.tune_retransmission(false, 30, 2);
+                Ok(session)
+            },
+        )
+        .unwrap();
+        let target = listener.local_addr();
+        let mut first = ListenerClient::start(target, "a");
+        let mut second = ListenerClient::start(target, "b");
+        let first_addr = first.address("opening ").await;
+        let second_addr = second.address("opening ").await;
+        assert_ne!(first_addr, second_addr);
+        let mut carriers = HashMap::new();
+        for _ in 0..2 {
+            let (stream, addr) = listener.accept().await.unwrap();
+            assert!(
+                carriers
+                    .insert(addr, serve_listener_stream(stream))
+                    .is_none()
+            );
+        }
+        assert_eq!(first.address("ready ").await, first_addr);
+        assert_eq!(second.address("ready ").await, second_addr);
+        let (first_task, first_complete) = carriers.remove(&first_addr).unwrap();
+        let (second_task, second_complete) = carriers.remove(&second_addr).unwrap();
+
+        let mut third = ListenerClient::start(target, "c");
+        let pending_addr = third.address("opening ").await;
+        assert!(
+            timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        );
+        first.finish(first_complete).await;
+        first_task.abort();
+        assert!(first_task.await.unwrap_err().is_cancelled());
+
+        let (third_stream, third_addr) = listener.accept().await.unwrap();
+        let (third_task, third_complete) = serve_listener_stream(third_stream);
+        assert_eq!(third_addr, pending_addr);
+        assert_eq!(third.address("ready ").await, third_addr);
+        assert_ne!(third_addr, second_addr);
+        tokio::join!(second.finish(second_complete), third.finish(third_complete));
+        listener.close().await.unwrap();
+        assert!(second_task.await.unwrap().is_err());
+        assert!(third_task.await.unwrap().is_err());
+        UdpSocket::bind(target).await.unwrap();
+    })
+    .await
+    .expect("pinned Kcptun clients did not complete the shared listener transfer");
 }
 
 fn data_frame_sizes(mut wire: &[u8]) -> Vec<usize> {

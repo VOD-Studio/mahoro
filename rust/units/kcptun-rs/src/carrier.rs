@@ -81,13 +81,22 @@ impl PacketSession {
 
     /// Process one UDP datagram and return the immediate outgoing packets in wire order.
     pub fn input(&mut self, now_ms: u64, packet: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        let datagram = self
+        let mut buffer = std::mem::take(&mut self.receive_buffer);
+        let result = self
             .outbound
             .envelope
-            .decode(packet, &mut self.receive_buffer)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid KCP UDP envelope")
-            })?;
+            .decode(packet, &mut buffer)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid KCP UDP envelope"))
+            .and_then(|datagram| self.input_datagram(now_ms, datagram));
+        self.receive_buffer = buffer;
+        result
+    }
+
+    pub(crate) fn input_datagram(
+        &mut self,
+        now_ms: u64,
+        datagram: &[u8],
+    ) -> io::Result<Vec<Vec<u8>>> {
         let mut output = Vec::new();
         if let Some(receiver) = &mut self.receive_fec
             && FecPacket::decode(datagram).is_some()

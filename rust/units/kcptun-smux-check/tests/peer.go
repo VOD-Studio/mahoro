@@ -124,6 +124,43 @@ func client(target string, compressed, oversized bool) {
 	}
 }
 
+func listenerClient(target string, marker byte) {
+	address, err := net.ResolveUDPAddr("udp4", target)
+	if err != nil || !address.IP.IsLoopback() {
+		panic("the fixture requires a loopback UDP address")
+	}
+	client := kcptun.NewClient(kcptun.Config{Key: "async-kcptun-fixture"})
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	stream, err := client.OpenStream(ctx, func(context.Context) (net.PacketConn, net.Addr, error) {
+		socket, err := localSocket()
+		return socket, address, err
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("opening %s\n", stream.LocalAddr())
+	if err := exchange(stream, 497, marker); err != nil {
+		panic(err)
+	}
+	fmt.Printf("ready %s\n", stream.LocalAddr())
+	commands := bufio.NewReader(os.Stdin)
+	if command, err := commands.ReadString('\n'); err != nil || command != "continue\n" {
+		panic("expected Rust to release the large echo")
+	}
+	if err := exchange(stream, 196627, marker+73); err != nil {
+		panic(err)
+	}
+	if err := stream.Close(); err != nil {
+		panic(err)
+	}
+	fmt.Printf("closed %d\n", stream.ID())
+	if _, err := io.Copy(io.Discard, commands); err != nil {
+		panic(err)
+	}
+}
+
 func main() {
 	compressed := os.Args[2] == "snappy"
 	switch os.Args[1] {
@@ -141,6 +178,8 @@ func main() {
 		client(os.Args[3], compressed, false)
 	case "large-client":
 		client(os.Args[3], compressed, true)
+	case "listener-client":
+		listenerClient(os.Args[3], os.Args[4][0])
 	default:
 		panic("expected server or client")
 	}

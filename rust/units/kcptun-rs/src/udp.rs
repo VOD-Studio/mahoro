@@ -1,7 +1,12 @@
-//! Async byte stream over KCP on an owned, connected UDP socket.
+//! Async KCP streams over connected UDP or a shared listener socket.
+
+mod listener;
+
+pub use listener::KcpListener;
 
 use std::future::{Future, pending};
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker, ready};
@@ -10,8 +15,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at};
 
 use crate::carrier::PacketSession;
@@ -21,7 +26,7 @@ use crate::wire::HEADER_LEN;
 const APPLICATION_BUFFER_SIZE: usize = 64 * 1024;
 const STAGING_SIZE: usize = 8 * 1024;
 
-/// Clock settings for a connected UDP stream.
+/// Clock settings for a UDP stream.
 #[derive(Clone, Copy, Debug)]
 pub struct UdpStreamOptions {
     /// How often to flush KCP pending ACKs, probes, and retransmissions.
@@ -39,15 +44,33 @@ impl Default for UdpStreamOptions {
     }
 }
 
+impl UdpStreamOptions {
+    fn validate(self) -> io::Result<()> {
+        let started = Instant::now();
+        if self.update_interval.is_zero()
+            || started.checked_add(self.update_interval).is_none()
+            || self.receive_idle_timeout.is_some_and(|duration| {
+                duration.is_zero() || started.checked_add(duration).is_none()
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid KCP UDP timer duration",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A bounded Tokio byte stream driven by a standard KCP session.
 ///
 /// Writes enter a bounded local buffer. Flush waits for their first UDP sends.
 /// Write shutdown waits for acknowledgment and leaves reads available. KCP
 /// has no stream FIN.
-/// Dropping the stream cancels its driver and releases the owned UDP socket.
+/// Dropping the stream cancels its driver and releases its UDP endpoint.
 pub struct KcpStream {
     local: DuplexStream,
-    driver: JoinHandle<()>,
+    driver: AbortHandle,
     state: Arc<DriverState>,
     written_bytes: u64,
     shutdown: Option<oneshot::Receiver<()>>,
@@ -85,11 +108,33 @@ impl DriverState {
     }
 }
 
-struct DriverGuard(Arc<DriverState>);
+struct DriverIo {
+    state: Arc<DriverState>,
+    application: DuplexStream,
+    acknowledged: Option<oneshot::Sender<()>>,
+}
 
-impl Drop for DriverGuard {
+impl DriverIo {
+    async fn run(mut self, endpoint: PacketIo, session: PacketSession, options: UdpStreamOptions) {
+        if let Err(error) = drive(
+            endpoint,
+            session,
+            &mut self.application,
+            options,
+            &self.state,
+            &mut self.acknowledged,
+        )
+        .await
+        {
+            self.state.fail(error);
+        }
+    }
+}
+
+impl Drop for DriverIo {
     fn drop(&mut self) {
-        self.0.fail(io::ErrorKind::ConnectionAborted.into());
+        // Publish cancellation before the application pipe and shutdown waiter close.
+        self.state.fail(io::ErrorKind::ConnectionAborted.into());
     }
 }
 
@@ -102,21 +147,23 @@ impl KcpStream {
         options: UdpStreamOptions,
     ) -> io::Result<Self> {
         socket.peer_addr()?;
-        let started = Instant::now();
-        if options.update_interval.is_zero()
-            || started.checked_add(options.update_interval).is_none()
-            || options.receive_idle_timeout.is_some_and(|duration| {
-                duration.is_zero() || started.checked_add(duration).is_none()
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid KCP UDP timer duration",
-            ));
-        }
+        options.validate()?;
+        Handle::try_current().map_err(io::Error::other)?;
+        Ok(Self::attach(
+            PacketIo::Connected(socket),
+            session,
+            options,
+            None,
+        ))
+    }
 
-        let runtime = Handle::try_current().map_err(io::Error::other)?;
-        let (local, mut remote) = tokio::io::duplex(APPLICATION_BUFFER_SIZE);
+    fn attach(
+        endpoint: PacketIo,
+        session: PacketSession,
+        options: UdpStreamOptions,
+        drivers: Option<&mut JoinSet<()>>,
+    ) -> Self {
+        let (local, remote) = tokio::io::duplex(APPLICATION_BUFFER_SIZE);
         let (acknowledged, shutdown) = oneshot::channel();
         let (written_bytes, transmitted_bytes) = session.send_offsets();
         let state = Arc::new(DriverState {
@@ -126,39 +173,35 @@ impl KcpStream {
                 waiter: None,
             }),
         });
-        let driver_state = DriverGuard(state.clone());
-        let driver = runtime.spawn(async move {
-            let mut acknowledged = Some(acknowledged);
-            if let Err(error) = drive(
-                socket,
-                session,
-                &mut remote,
-                options,
-                &driver_state.0,
-                &mut acknowledged,
-            )
-            .await
-            {
-                driver_state.0.fail(error);
-            }
-        });
-        Ok(Self {
+        let driver_io = DriverIo {
+            state: state.clone(),
+            application: remote,
+            acknowledged: Some(acknowledged),
+        };
+        let task = driver_io.run(endpoint, session, options);
+        let driver = match drivers {
+            Some(drivers) => drivers.spawn(task),
+            None => tokio::spawn(task).abort_handle(),
+        };
+        Self {
             local,
             driver,
             state,
             written_bytes,
             shutdown: Some(shutdown),
-        })
+        }
     }
 
     fn terminal_error(&self) -> Option<io::Error> {
-        self.state.terminal.get().map(|error| {
-            error.raw_os_error().map_or_else(
-                || io::Error::new(error.kind(), error.clone()),
-                io::Error::from_raw_os_error,
-            )
-        })
+        self.state.terminal.get().map(copy_error)
     }
+}
+
+fn copy_error(error: &Arc<io::Error>) -> io::Error {
+    error.raw_os_error().map_or_else(
+        || io::Error::new(error.kind(), error.clone()),
+        io::Error::from_raw_os_error,
+    )
 }
 
 impl Drop for KcpStream {
@@ -230,8 +273,42 @@ impl AsyncWrite for KcpStream {
     }
 }
 
+enum PacketIo {
+    Connected(UdpSocket),
+    Accepted {
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+        datagrams: mpsc::Receiver<Vec<u8>>,
+    },
+}
+
+enum PacketInput {
+    UdpPayload(usize),
+    Decoded(Vec<u8>),
+}
+
+impl PacketIo {
+    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<PacketInput> {
+        match self {
+            Self::Connected(socket) => socket.recv(buffer).await.map(PacketInput::UdpPayload),
+            Self::Accepted { datagrams, .. } => datagrams
+                .recv()
+                .await
+                .map(PacketInput::Decoded)
+                .ok_or_else(|| io::ErrorKind::ConnectionAborted.into()),
+        }
+    }
+
+    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Connected(socket) => socket.send(packet).await,
+            Self::Accepted { socket, peer, .. } => socket.send_to(packet, *peer).await,
+        }
+    }
+}
+
 async fn drive(
-    socket: UdpSocket,
+    mut endpoint: PacketIo,
     mut session: PacketSession,
     application: &mut DuplexStream,
     options: UdpStreamOptions,
@@ -262,7 +339,7 @@ async fn drive(
         let accepted = session.write(&from_app[outgoing.clone()]);
         outgoing.start += accepted;
         if accepted != 0 {
-            send_packets(&socket, session.flush(now_ms())?, deadline).await?;
+            send_packets(&endpoint, session.flush(now_ms())?, deadline).await?;
         }
         let current_transmitted = session.send_offsets().1;
         if current_transmitted != transmitted {
@@ -282,7 +359,7 @@ async fn drive(
         tokio::select! {
             _ = wait_idle(deadline) => return Err(idle_error()),
             _ = clock.tick() => {
-                send_packets(&socket, session.flush(now_ms())?, deadline).await?;
+                send_packets(&endpoint, session.flush(now_ms())?, deadline).await?;
             }
             read = app_read.read(&mut from_app), if !write_closed && outgoing.is_empty() => {
                 let size = read?;
@@ -292,17 +369,21 @@ async fn drive(
             written = app_write.write(&to_app[incoming.clone()]), if !incoming.is_empty() => {
                 incoming.start += written?;
             }
-            received = socket.recv(&mut datagram) => {
-                let size = received?;
-                if (HEADER_LEN..=MAX_UDP_MTU as usize).contains(&size) {
-                    match session.input(now_ms(), &datagram[..size]) {
-                        Ok(packets) => {
-                            deadline = next_deadline();
-                            send_packets(&socket, packets, deadline).await?;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => (),
-                        Err(error) => return Err(error),
+            received = endpoint.recv(&mut datagram) => {
+                let result = match received? {
+                    PacketInput::UdpPayload(size) if (HEADER_LEN..=MAX_UDP_MTU as usize).contains(&size) => {
+                        session.input(now_ms(), &datagram[..size])
                     }
+                    PacketInput::Decoded(datagram) => session.input_datagram(now_ms(), &datagram),
+                    PacketInput::UdpPayload(_) => continue,
+                };
+                match result {
+                    Ok(packets) => {
+                        deadline = next_deadline();
+                        send_packets(&endpoint, packets, deadline).await?;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => (),
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -321,16 +402,16 @@ async fn wait_idle(deadline: Option<Instant>) {
 }
 
 async fn send_packets(
-    socket: &UdpSocket,
+    endpoint: &PacketIo,
     packets: Vec<Vec<u8>>,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
     for packet in packets {
         let sent = match deadline {
-            Some(deadline) => timeout_at(deadline, socket.send(&packet))
+            Some(deadline) => timeout_at(deadline, endpoint.send(&packet))
                 .await
                 .map_err(|_| idle_error())??,
-            None => socket.send(&packet).await?,
+            None => endpoint.send(&packet).await?,
         };
         if sent != packet.len() {
             return Err(io::Error::new(
