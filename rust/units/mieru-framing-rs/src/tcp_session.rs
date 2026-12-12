@@ -1,5 +1,6 @@
 //! A single ordinary CONNECT session on an authenticated TCP carrier.
 
+mod client;
 mod replay;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::tcp_carrier::{AcceptedRecord, Record, RecordReader, RecordWriter, ServerKeys};
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::{append_socks_message, decode_socks_header};
+pub use client::{ClientSession, SingleSessionClient};
 use replay::{PREFIX_LEN, ReplayWindow};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,12 +85,14 @@ impl SingleSessionListener {
             let mut receive = Receive {
                 id,
                 sequence: 1,
+                direction: DataDirection::ClientToServer,
                 cipher: first.reader,
                 buffer: receive_buffer,
             };
             let mut send = Transmit {
                 id,
                 sequence: 0,
+                direction: DataDirection::ServerToClient,
                 cipher: first.writer,
                 buffer: Vec::new(),
             };
@@ -101,7 +105,7 @@ impl SingleSessionListener {
                 }
                 match receive.next(&mut io).await? {
                     Event::Data(payload) => request.extend_from_slice(&payload),
-                    Event::Control(control) => {
+                    Event::Control(control, _) => {
                         if control == SessionControl::CloseRequest {
                             send.control(&mut io, SessionControl::CloseResponse).await?;
                         }
@@ -186,110 +190,137 @@ where
             }
         };
 
-        let (mut from_peer, mut to_peer) = async_io::split(self.io);
-        let (mut from_upstream, mut to_upstream) = async_io::split(upstream);
-        let (peer_closing, mut peer_closed) = oneshot::channel();
-        let (local_closing, mut local_closed) = oneshot::channel();
-
-        let upload = async {
-            let acknowledge = tokio::select! {
-                biased;
-                signal = &mut local_closed => {
-                    signal.is_ok() && self.receive.finish_close(&mut from_peer).await?
-                }
-                result = self.receive.upload(&mut from_peer, &mut to_upstream, &self.initial_data) => {
-                    result?;
-                    true
-                }
-            };
-            let _ = peer_closing.send(acknowledge);
-            Ok::<_, io::Error>(())
-        };
-        let download = async {
-            let mut data = vec![0; MAX_DATA];
-            let (acknowledge, initiated_close) = loop {
-                tokio::select! {
-                    biased;
-                    signal = &mut peer_closed => {
-                        break (signal.unwrap_or(false), false);
-                    }
-                    bytes = from_upstream.read(&mut data) => {
-                        let bytes = bytes?;
-                        if bytes == 0 {
-                            let _ = local_closing.send(());
-                            self.send.control(&mut to_peer, SessionControl::CloseRequest).await?;
-                            break (peer_closed.await.unwrap_or(false), true);
-                        }
-                        self.send.data(&mut to_peer, &data[..bytes]).await?;
-                    }
-                }
-            };
-            if acknowledge {
-                self.send
-                    .control(&mut to_peer, SessionControl::CloseResponse)
-                    .await?;
-            }
-            Ok(initiated_close)
-        };
-        let ((), initiated_close) = tokio::try_join!(upload, download)?;
-        if initiated_close {
-            // Give the peer a bounded opportunity to finish its logical
-            // close while the underlying TCP connection is still open.
-            let _ = timeout(CLOSE_TIMEOUT, from_peer.read(&mut [0])).await;
-        }
-        to_peer.shutdown().await
+        relay_session(
+            self.io,
+            upstream,
+            self.initial_data,
+            self.receive,
+            self.send,
+        )
+        .await
     }
+}
+
+async fn relay_session(
+    carrier: impl AsyncRead + AsyncWrite + Unpin,
+    local: impl AsyncRead + AsyncWrite + Unpin,
+    initial_data: Vec<u8>,
+    mut receive: Receive,
+    mut send: Transmit,
+) -> io::Result<()> {
+    let (mut from_peer, mut to_peer) = async_io::split(carrier);
+    let (mut from_local, mut to_local) = async_io::split(local);
+    let (peer_closing, mut peer_closed) = oneshot::channel();
+    let (local_closing, mut local_closed) = oneshot::channel();
+
+    let forward_to_local = async {
+        let acknowledge = tokio::select! {
+            biased;
+            signal = &mut local_closed => {
+                signal.is_ok() && receive.finish_close(&mut from_peer).await?
+            }
+            result = receive.forward(&mut from_peer, &mut to_local, &initial_data) => {
+                result?;
+                true
+            }
+        };
+        let _ = peer_closing.send(acknowledge);
+        Ok::<_, io::Error>(())
+    };
+    let forward_to_peer = async {
+        let mut data = vec![0; MAX_DATA];
+        let (acknowledge, initiated_close) = loop {
+            tokio::select! {
+                biased;
+                signal = &mut peer_closed => {
+                    break (signal.unwrap_or(false), false);
+                }
+                bytes = from_local.read(&mut data) => {
+                    let bytes = bytes?;
+                    if bytes == 0 {
+                        let _ = local_closing.send(());
+                        send.control(&mut to_peer, SessionControl::CloseRequest).await?;
+                        break (peer_closed.await.unwrap_or(false), true);
+                    }
+                    send.data(&mut to_peer, &data[..bytes]).await?;
+                }
+            }
+        };
+        if acknowledge {
+            send.control(&mut to_peer, SessionControl::CloseResponse)
+                .await?;
+        }
+        Ok(initiated_close)
+    };
+    let ((), initiated_close) = tokio::try_join!(forward_to_local, forward_to_peer)?;
+    if initiated_close {
+        // Give the peer a bounded opportunity to finish its logical
+        // close while the underlying TCP connection is still open.
+        let _ = timeout(CLOSE_TIMEOUT, from_peer.read(&mut [0])).await;
+    }
+    to_peer.shutdown().await
 }
 
 struct Receive {
     id: u32,
     sequence: u32,
+    direction: DataDirection,
     cipher: RecordReader,
     buffer: Vec<u8>,
 }
 
 enum Event {
     Data(Vec<u8>),
-    Control(SessionControl),
+    Control(SessionControl, u8),
 }
 
 impl Receive {
-    async fn next(&mut self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<Event> {
+    async fn record(&mut self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<Record> {
+        let record = self.buffered_record(io).await?;
+        self.buffer.drain(..record.consumed);
+        Ok(record)
+    }
+
+    async fn buffered_record(&mut self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<Record> {
         let record: Record = read_until(io, &mut self.buffer, |input, minute| {
             self.cipher.decode(input, minute)
         })
         .await?;
-        self.buffer.drain(..record.consumed);
         if record.metadata.session_id != self.id || record.metadata.sequence != self.sequence {
             return Err(invalid_session());
         }
         self.sequence = self.sequence.wrapping_add(1);
+        Ok(record)
+    }
+
+    async fn next(&mut self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<Event> {
+        let record = self.record(io).await?;
         match record.metadata.kind {
             SegmentKind::Data {
-                direction: DataDirection::ClientToServer,
+                direction,
                 fragment: 0,
                 ..
-            } => Ok(Event::Data(record.payload)),
+            } if direction == self.direction => Ok(Event::Data(record.payload)),
             SegmentKind::Session {
                 control: control @ (SessionControl::CloseRequest | SessionControl::CloseResponse),
-                ..
-            } if record.payload.is_empty() => Ok(Event::Control(control)),
+                status,
+            } if record.payload.is_empty() => Ok(Event::Control(control, status)),
             _ => Err(invalid_session()),
         }
     }
 
-    async fn upload(
+    async fn forward(
         &mut self,
         peer: &mut (impl AsyncRead + Unpin),
-        upstream: &mut (impl AsyncWrite + Unpin),
+        local: &mut (impl AsyncWrite + Unpin),
         initial: &[u8],
     ) -> io::Result<()> {
-        upstream.write_all(initial).await?;
+        local.write_all(initial).await?;
         loop {
             match self.next(peer).await? {
-                Event::Data(payload) => upstream.write_all(&payload).await?,
-                Event::Control(SessionControl::CloseRequest) => return Ok(()),
-                Event::Control(_) => return Err(invalid_session()),
+                Event::Data(payload) => local.write_all(&payload).await?,
+                Event::Control(SessionControl::CloseRequest, _) => return Ok(()),
+                Event::Control(_, _) => return Err(invalid_session()),
             }
         }
     }
@@ -298,8 +329,8 @@ impl Receive {
         let finish = async {
             loop {
                 match self.next(peer).await {
-                    Ok(Event::Data(_) | Event::Control(SessionControl::CloseResponse)) => {}
-                    Ok(Event::Control(_)) => return Ok(true),
+                    Ok(Event::Data(_) | Event::Control(SessionControl::CloseResponse, _)) => {}
+                    Ok(Event::Control(_, _)) => return Ok(true),
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
                     Err(error) => return Err(error),
                 }
@@ -315,6 +346,7 @@ impl Receive {
 struct Transmit {
     id: u32,
     sequence: u32,
+    direction: DataDirection,
     cipher: RecordWriter,
     buffer: Vec<u8>,
 }
@@ -332,7 +364,7 @@ impl Transmit {
         self.write(
             io,
             SegmentKind::Data {
-                direction: DataDirection::ServerToClient,
+                direction: self.direction,
                 acknowledged_before: 0,
                 receive_window: 4096,
                 fragment: 0,
@@ -396,6 +428,10 @@ fn decode_target(input: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
             Err(invalid_session())
         };
     };
+    Ok(decode_address(address)?.map(|(target, used)| (target, used + 3)))
+}
+
+fn decode_address(address: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
     let Some((&family, address)) = address.split_first() else {
         return Ok(None);
     };
@@ -444,7 +480,7 @@ fn decode_target(input: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
         }
         ConnectTarget::Domain { name, .. } => ConnectTarget::Domain { name, port },
     };
-    Ok(Some((target, 6 + used)))
+    Ok(Some((target, 3 + used)))
 }
 
 fn current_minute() -> io::Result<u32> {

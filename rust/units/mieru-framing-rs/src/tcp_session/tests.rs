@@ -132,3 +132,86 @@ async fn read_peer(
     input.drain(..record.consumed);
     record
 }
+
+#[tokio::test]
+async fn client_keeps_bytes_after_a_split_socks_success() {
+    let (client_io, mut server_io) = async_io::duplex(4096);
+    let (mut application, local) = async_io::duplex(4096);
+    let target = ConnectTarget::Domain {
+        name: "localhost".into(),
+        port: 8080,
+    };
+    let bound = ConnectTarget::Socket("[::1]:9090".parse().unwrap());
+    let payload = b"greeting after the application reply";
+    let client = async {
+        let owner = SingleSessionClient::new("fixture", b"fixture-password").unwrap();
+        let session = owner.connect(client_io, &target).await.unwrap();
+        assert_eq!(session.bound_address(), &bound);
+        session.relay(local).await.unwrap();
+    };
+    let server = async {
+        let keys =
+            ServerKeys::new("fixture", b"fixture-password", current_minute().unwrap()).unwrap();
+        let mut buffer = Vec::new();
+        let first = read_until(&mut server_io, &mut buffer, |input, minute| {
+            keys.accept(input, minute)
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.record.metadata.sequence, 0);
+        assert_eq!(
+            first.record.metadata.kind,
+            control_kind(SessionControl::OpenRequest)
+        );
+        let (requested, consumed) = decode_target(&first.record.payload).unwrap().unwrap();
+        assert_eq!(requested, target);
+        assert_eq!(consumed, first.record.payload.len());
+        buffer.drain(..first.record.consumed);
+        let id = first.record.metadata.session_id;
+        let mut send = Transmit {
+            id,
+            sequence: 0,
+            direction: DataDirection::ServerToClient,
+            cipher: first.writer,
+            buffer: Vec::new(),
+        };
+        send.control(&mut server_io, SessionControl::OpenResponse)
+            .await
+            .unwrap();
+
+        let reply = b"\x05\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x23\x82";
+        send.data(&mut server_io, &reply[..9]).await.unwrap();
+        let mut continued = reply[9..].to_vec();
+        continued.extend_from_slice(payload);
+        send.data(&mut server_io, &continued).await.unwrap();
+
+        let mut receive = Receive {
+            id,
+            sequence: 1,
+            direction: DataDirection::ClientToServer,
+            cipher: first.reader,
+            buffer,
+        };
+        let closed = receive.next(&mut server_io).await.unwrap();
+        assert!(matches!(
+            closed,
+            Event::Control(SessionControl::CloseRequest, 0)
+        ));
+        send.control(&mut server_io, SessionControl::CloseResponse)
+            .await
+            .unwrap();
+        server_io.shutdown().await.unwrap();
+    };
+    let app = async {
+        let mut received = vec![0; payload.len()];
+        application.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        application.shutdown().await.unwrap();
+        assert_eq!(application.read(&mut [0]).await.unwrap(), 0);
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::join!(client, server, app)
+    })
+    .await
+    .unwrap();
+}

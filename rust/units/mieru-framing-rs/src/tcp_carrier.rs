@@ -209,7 +209,7 @@ impl RecordWriter {
     }
 }
 
-fn validate_credentials(username: &str, password: &[u8]) -> io::Result<()> {
+pub(super) fn validate_credentials(username: &str, password: &[u8]) -> io::Result<()> {
     if username.is_empty() || username.len() > MAX_USERNAME_LEN || password.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

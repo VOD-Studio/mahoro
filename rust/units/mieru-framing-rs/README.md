@@ -80,7 +80,7 @@ cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scra
 
 The session keeps independent sequence counters, reads the CONNECT address, and hands the authenticated username and target to the caller. It sends Mihomo's application success response with the synthetic bound address `0.0.0.0:0`, then invokes the supplied connector and relays both ways. The two peers can initiate orderly logical closure. When the upstream closes, the Rust side allows bounded time for the logical exchange before closing the TCP carrier.
 
-The pinned Go `apis/client` regression uses STANDARD with multiplexing off. It connects through the Rust listener to an IPv4 loopback echo server, observes the authenticated username and target in Rust, and verifies a server-first greeting and 128 KiB byte-for-byte in each direction. One carrier closes at the client's request and the next at the upstream's EOF. The Rust-only tests cover replay store capacity and expiry, the exact open and application reply records, and split IPv6 and domain-name CONNECT decoding with trailing application bytes. Native outbound sessions, multiple accounts, multiplexing, UDP ASSOCIATE, and daemon integration remain separate.
+The pinned Go `apis/client` regression uses STANDARD with multiplexing off. It connects through the Rust listener to an IPv4 loopback echo server, observes the authenticated username and target in Rust, and verifies a server-first greeting and 128 KiB byte-for-byte in each direction. One carrier closes at the client's request and the next at the upstream's EOF. The Rust-only tests cover replay store capacity and expiry, the exact open and application reply records, and split IPv6 and domain-name CONNECT decoding with trailing application bytes.
 
 Use the scratch module setup above, then run:
 
@@ -93,4 +93,23 @@ export MAHORO_MIERU_SESSION_PEER="$scratch/target/debug/examples/session_listene
     go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
       -run '^TestMahoroMieruConnectSession$' github.com/enfein/mieru/v3/apis/client) \
     > "$scratch/session-interop.log"
+```
+
+## Reciprocal TCP CONNECT client
+
+`tcp_session::SingleSessionClient` opens one session on a connected TCP carrier. Share the client across carriers for a configured account so it retains the authenticated first-response replay window. It sends the SOCKS CONNECT target with the logical open request, validates the authenticated session status, and waits for the complete application SOCKS result. It exposes the bound address on success and preserves the SOCKS response code on refusal. The successful session forwards data and orderly closure through the same relay as the server.
+
+The pinned Go `apis/server` regression observes the selected username and IPv4 loopback target. It returns the ordinary synthetic bind address, forwards a server-first greeting and 128 KiB in each direction, and verifies client- and server-initiated closure. A separate authenticated request gets SOCKS refusal code 5. The native in-memory check covers a domain target and a split IPv6-bound success reply with trailing application bytes. Multiple accounts, multiplexing, UDP ASSOCIATE, alternative traffic profiles, and daemon integration remain separate.
+
+Use the same scratch module and run:
+
+```sh
+chmod u+w "$scratch/reference/apis/server"
+cp "$unit_root/tests/reference_client_session_test.go" "$scratch/reference/apis/server/mahoro_reference_client_session_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_client
+export MAHORO_MIERU_CLIENT_SESSION_PEER="$scratch/target/debug/examples/session_client"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 30s -v \
+      -run '^TestMahoroMieruClientConnectSession$' github.com/enfein/mieru/v3/apis/server) \
+    > "$scratch/client-session-interop.log"
 ```
