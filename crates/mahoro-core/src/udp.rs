@@ -15,13 +15,30 @@ use mahoro_outbound::adapter::{
 };
 use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep};
 
 use crate::dial_retry::DialRetry;
 use crate::stats::{ConnectionTracker, NewTrackerParams};
 use crate::tunnel::Tunnel;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn receive_until_idle(
+    receive: impl Future<Output = io::Result<(usize, SocketAddr)>>,
+    activity: &Notify,
+) -> Option<io::Result<(usize, SocketAddr)>> {
+    let idle = sleep(IDLE_TIMEOUT);
+    tokio::pin!(receive, idle);
+    loop {
+        // An adapter may have already read a datagram into an in-flight response.
+        // Renew its deadline without dropping the receive.
+        tokio::select! {
+            packet = &mut receive => return Some(packet),
+            () = activity.notified() => idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT),
+            () = &mut idle => return None,
+        }
+    }
+}
 
 /// Number of datagrams an inbound UDP session queues while establishing its outbound.
 pub const UDP_QUEUE_CAPACITY: usize = 128;
@@ -203,18 +220,12 @@ impl Tunnel {
         let download = async {
             let mut buffer = PooledBuffer::new(u16::MAX as usize);
             loop {
-                let received = timeout(IDLE_TIMEOUT, async {
-                    tokio::select! {
-                        packet = socket.recv_from(&mut buffer) => Some(packet),
-                        () = activity.notified() => None,
-                    }
-                })
-                .await;
-                let (size, from) = match received {
-                    Ok(Some(packet)) => packet?,
-                    Ok(None) => continue,
-                    Err(_) => return Ok(()),
+                let Some(packet) =
+                    receive_until_idle(socket.recv_from(&mut buffer), &activity).await
+                else {
+                    return Ok(());
                 };
+                let (size, from) = packet?;
                 let source = restored_ips
                     .lock()
                     .expect("UDP destination map")
@@ -231,5 +242,36 @@ impl Tunnel {
             result = download => result,
             result = upload => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn upload_renews_a_pending_datagram_read() {
+        let activity = Notify::new();
+        let (send, response) = oneshot::channel();
+        let packet = (7, SocketAddr::from(([127, 0, 0, 1], 53)));
+        let receive = async { response.await.map_err(io::Error::other) };
+        let mut read = std::pin::pin!(receive_until_idle(receive, &activity));
+
+        poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending());
+            activity.notify_one();
+            assert!(read.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        // An actor can complete its original receive after the upload has renewed the idle timer.
+        send.send(packet).unwrap();
+        assert_eq!(read.await.unwrap().unwrap(), packet);
     }
 }
