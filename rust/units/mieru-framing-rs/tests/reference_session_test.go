@@ -106,7 +106,7 @@ func mahoroMieruConnectSessions(t *testing.T, users []mahoroSessionUser) {
 	}
 }
 
-func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, socket *net.TCPListener, user mahoroSessionUser, closeUpstream bool, listenerOutput *bufio.Reader) {
+func mahoroMieruSessionClient(t *testing.T, port int32, user mahoroSessionUser) Client {
 	t.Helper()
 	client := NewClient()
 	config := &ClientConfig{
@@ -129,6 +129,12 @@ func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, s
 	if err := client.Start(); err != nil {
 		t.Fatal(err)
 	}
+	return client
+}
+
+func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, socket *net.TCPListener, user mahoroSessionUser, closeUpstream bool, listenerOutput *bufio.Reader) {
+	t.Helper()
+	client := mahoroMieruSessionClient(t, port, user)
 	defer client.Stop()
 	payload := bytes.Repeat([]byte("0123456789abc\x00\xfe\xff"), 8192)
 	greeting := []byte(user.name + " server-first greeting")

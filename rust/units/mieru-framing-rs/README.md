@@ -110,6 +110,21 @@ Run the same listener setup above with this test selector.
     > "$scratch/multi-account-session-interop.log"
 ```
 
+### Refused upstream route
+
+An upstream connector failure after the synthetic SOCKS success goes through the bounded logical close. The Go client receives EOF and the Rust caller receives the original connector error. The test injects a local refusal while two authenticated accounts have active, independently routed echo sessions. Both original sessions continue to echo and the second account can open a fresh carrier.
+
+```sh
+cp "$unit_root/tests/reference_session_test.go" "$scratch/reference/apis/client/mahoro_reference_session_test.go"
+cp "$unit_root/tests/reference_route_refusal_test.go" "$scratch/reference/apis/client/mahoro_reference_route_refusal_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_refusal
+export MAHORO_MIERU_ROUTE_REFUSAL_PEER="$scratch/target/debug/examples/session_refusal"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
+      -run '^TestMahoroMieruRouteRefusal$' github.com/enfein/mieru/v3/apis/client) \
+    > "$scratch/route-refusal.log"
+```
+
 ## Reciprocal TCP CONNECT client
 
 `tcp_session::SingleSessionClient` opens one session on a connected TCP carrier. Share the client across carriers for a configured account so it retains the authenticated first-response replay window. It sends the SOCKS CONNECT target with the logical open request, validates the authenticated session status, and waits for the complete application SOCKS result. It exposes the bound address on success and preserves the SOCKS response code on refusal. The successful session forwards data and orderly closure through the same relay as the server.

@@ -232,9 +232,19 @@ where
         let upstream = match connect(self.target).await {
             Ok(upstream) => upstream,
             Err(error) => {
-                self.send
-                    .control(&mut self.io, SessionControl::CloseRequest)
-                    .await?;
+                let close = async {
+                    self.send
+                        .control(&mut self.io, SessionControl::CloseRequest)
+                        .await?;
+                    if self.receive.finish_close(&mut self.io).await? {
+                        self.send
+                            .control(&mut self.io, SessionControl::CloseResponse)
+                            .await?;
+                    }
+                    linger_before_shutdown(&mut self.io).await;
+                    self.io.shutdown().await
+                };
+                let _ = timeout(CLOSE_TIMEOUT * 2, close).await;
                 return Err(error);
             }
         };
@@ -303,11 +313,15 @@ async fn relay_session(
     };
     let ((), initiated_close) = tokio::try_join!(forward_to_local, forward_to_peer)?;
     if initiated_close {
-        // Give the peer a bounded opportunity to finish its logical
-        // close while the underlying TCP connection is still open.
-        let _ = timeout(CLOSE_TIMEOUT, from_peer.read(&mut [0])).await;
+        linger_before_shutdown(&mut from_peer).await;
     }
     to_peer.shutdown().await
+}
+
+async fn linger_before_shutdown(peer: &mut (impl AsyncRead + Unpin)) {
+    // Give the peer a bounded opportunity to finish its logical close
+    // while the underlying TCP connection is still open.
+    let _ = timeout(CLOSE_TIMEOUT, peer.read(&mut [0])).await;
 }
 
 struct Receive {
