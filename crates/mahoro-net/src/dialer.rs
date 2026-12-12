@@ -315,6 +315,18 @@ impl Dialer {
         self.bind_udp_socket(local_addr, Some(peer), opts)
     }
 
+    /// Binds an unconnected UDP socket using the same destination policy as a UDP dial.
+    pub fn bind_udp_for_dial(
+        &self,
+        local_addr: SocketAddr,
+        peer: SocketAddr,
+        opts: Option<&DialOptions>,
+    ) -> io::Result<UdpSocket> {
+        self.udp_socket(local_addr, opts, |socket, opts| {
+            apply_connect_socket_options(socket, opts, peer.ip())
+        })
+    }
+
     /// Opens a connected UDP socket with the same interface policy as a TCP dial.
     pub async fn connect_udp(
         &self,
@@ -322,9 +334,7 @@ impl Dialer {
         opts: Option<&DialOptions>,
     ) -> io::Result<UdpSocket> {
         let local = crate::datagram_queue::wildcard_addr(peer);
-        let socket = self.udp_socket(local, opts, |socket, opts| {
-            apply_connect_socket_options(socket, opts, peer.ip())
-        })?;
+        let socket = self.bind_udp_for_dial(local, peer, opts)?;
         socket.connect(peer).await?;
         Ok(socket)
     }

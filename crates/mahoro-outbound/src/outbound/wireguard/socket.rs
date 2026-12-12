@@ -191,11 +191,11 @@ impl Transport {
                 } else {
                     let peer = (endpoints.len() == 1).then_some(peers[0]);
                     let socket = match peer {
-                        Some(peer) => {
-                            context
-                                .dialer
-                                .bind_udp_for(local, peer, Some(&self.state.options))?
-                        }
+                        Some(peer) => context.dialer.bind_udp_for_dial(
+                            local,
+                            peer,
+                            Some(&self.state.options),
+                        )?,
                         None => context.dialer.bind_udp(local, Some(&self.state.options))?,
                     };
                     side.local = Some(socket.local_addr()?);
