@@ -241,7 +241,10 @@ enum Authentication {
         users: Arc<TrojanUsers>,
         current_tunnel: CurrentTunnel,
     },
-    AnyTls(Arc<AnyTlsService>),
+    AnyTls {
+        service: Arc<AnyTlsService>,
+        current_tunnel: CurrentTunnel,
+    },
     Vless {
         service: Arc<VlessService>,
         current_tunnel: CurrentTunnel,
@@ -297,10 +300,13 @@ impl Authentication {
                 config.users.iter().flatten().cloned(),
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::AnyTls { .. }) {
-            Ok(Self::AnyTls(Arc::new(AnyTlsService::new(
-                config.users.as_deref().unwrap_or_default(),
-                &config.padding_scheme,
-            )?)))
+            Ok(Self::AnyTls {
+                service: Arc::new(AnyTlsService::new(
+                    config.users.as_deref().unwrap_or_default(),
+                    &config.padding_scheme,
+                )?),
+                current_tunnel: current_tunnel(),
+            })
         } else if matches!(config.protocol, NamedProxyProtocol::Vless { .. }) {
             let service =
                 VlessService::new(&config.vless_users, &config.vless_decryption, config.mux)?
@@ -1371,8 +1377,13 @@ where
             )
             .await;
         }
-        Authentication::AnyTls(service) => {
-            return service.handle(stream, connection, route, tunnel).await;
+        Authentication::AnyTls {
+            service,
+            current_tunnel,
+        } => {
+            return service
+                .handle(stream, connection, route, current_tunnel.clone())
+                .await;
         }
         Authentication::Vless {
             service,

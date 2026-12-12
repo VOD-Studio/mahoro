@@ -292,7 +292,7 @@ fn relay_tcp<'a>(
 ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
     Box::pin(async move {
         if let Some(version) = UotVersion::for_destination(&metadata.host) {
-            return relay_uot(stream, metadata, version, tunnel).await;
+            return relay_uot(stream, metadata, version, tunnel, mux).await;
         }
         if metadata.host == sing_mux::DESTINATION {
             return sing_mux::serve(stream, mux.options.padding, move |child, session| {
@@ -467,13 +467,17 @@ async fn relay_uot<IO>(
     mut metadata: Metadata,
     version: UotVersion,
     tunnel: Arc<Tunnel>,
+    mux: MuxContext,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mode = version.accept(&mut stream).await?;
     metadata.network = Network::Udp;
-    relay_datagrams(stream, metadata, tunnel, DatagramFormat::Framed(mode)).await
+    relay_datagrams_current(stream, metadata, DatagramFormat::Framed(mode), || {
+        mux.datagram_tunnel(&tunnel)
+    })
+    .await
 }
 
 enum DatagramFormat {

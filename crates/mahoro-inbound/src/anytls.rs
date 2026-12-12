@@ -5,7 +5,6 @@ use std::io;
 use std::sync::Arc;
 
 use mahoro_common::metadata::InboundType;
-use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::anytls::{self, DEFAULT_PADDING_SCHEME, PaddingScheme};
 use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::socks5::SocksAddr;
@@ -13,8 +12,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::relay_sing_tcp;
-use crate::{ProxyConnection, ProxyRoute};
+use crate::trojan::relay_sing_tcp_with_routes;
+use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub struct AnyTlsService {
     users: HashMap<[u8; 32], Arc<str>>,
@@ -49,7 +48,7 @@ impl AnyTlsService {
         io: impl AsyncRead + AsyncWrite + Unpin + Send,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
         let (name, rule, proxy) = (
             route.name.to_owned(),
@@ -62,7 +61,7 @@ impl AnyTlsService {
             |digest| self.users.get(digest).cloned(),
             move |user, mut stream| {
                 let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-                let (connection, tunnel) = (connection.clone(), tunnel.clone());
+                let (connection, current_tunnel) = (connection.clone(), current_tunnel.clone());
                 async move {
                     let Ok(target) = SocksAddr::read_async(&mut stream).await else {
                         return;
@@ -81,12 +80,13 @@ impl AnyTlsService {
                     );
                     metadata.special_rules = rule;
                     metadata.special_proxy = proxy;
-                    let _ = relay_sing_tcp(
+                    let _ = relay_sing_tcp_with_routes(
                         &mut stream,
                         metadata,
                         MuxOptions::default(),
                         connection,
-                        tunnel,
+                        current_tunnel(),
+                        Some(current_tunnel),
                     )
                     .await;
                 }
