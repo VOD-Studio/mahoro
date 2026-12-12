@@ -12,7 +12,7 @@ use bytes::{Buf, Bytes};
 use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream};
 use http::header::{ACCEPT_ENCODING, USER_AGENT};
-use http::{Method, Request, StatusCode, Uri, Version};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
 use rand::seq::IndexedRandom;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
@@ -110,11 +110,28 @@ pub struct Http2Stream {
 
 enum ResponseBody {
     Waiting {
-        response: ResponseFuture,
+        response: PendingResponse,
         deadline: Option<Pin<Box<Sleep>>>,
     },
     Reading(ReceiveBody),
     Ended,
+}
+
+enum PendingResponse {
+    Inline(ResponseFuture),
+    Background(JoinSet<io::Result<Response<RecvStream>>>),
+}
+
+impl PendingResponse {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Response<RecvStream>>> {
+        match self {
+            Self::Inline(response) => Pin::new(response).poll(cx).map_err(io::Error::other),
+            Self::Background(tasks) => match ready!(tasks.poll_join_next(cx)) {
+                Some(result) => Poll::Ready(result.map_err(io::Error::other)?),
+                None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            },
+        }
+    }
 }
 
 impl Http2Stream {
@@ -132,8 +149,30 @@ impl Http2Stream {
         Self {
             send: stream.send,
             read: ResponseBody::Waiting {
-                response: stream.response,
+                response: PendingResponse::Inline(stream.response),
                 deadline: timeout.map(|timeout| Box::pin(sleep(timeout))),
+            },
+            shutdown: false,
+            _driver: None,
+            _lease: Some(stream.lease),
+        }
+    }
+
+    pub(crate) fn from_pending_with_observer(
+        stream: PendingStream,
+        observer: impl FnOnce(StatusCode) + Send + 'static,
+    ) -> Self {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let response = stream.response.await.map_err(io::Error::other)?;
+            observer(response.status());
+            Ok(response)
+        });
+        Self {
+            send: stream.send,
+            read: ResponseBody::Waiting {
+                response: PendingResponse::Background(tasks),
+                deadline: None,
             },
             shutdown: false,
             _driver: None,
@@ -226,8 +265,8 @@ impl AsyncRead for Http2Stream {
             return Poll::Ready(Ok(()));
         }
         if let ResponseBody::Waiting { response, deadline } = &mut self.read {
-            let result = match Pin::new(response).poll(cx) {
-                Poll::Ready(response) => response.map_err(io::Error::other),
+            let result = match response.poll(cx) {
+                Poll::Ready(response) => response,
                 Poll::Pending
                     if deadline
                         .as_mut()

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use mahoro_common::metadata::Metadata;
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::shadowquic::CongestionOptions;
+use mahoro_transport::trusttunnel::HealthConnector;
 use mahoro_transport::trusttunnel::quic::{client_endpoint_config, client_transport_config};
 use mahoro_transport::xhttp::QuicDialed;
 use quinn_jls::ClientConfig;
@@ -12,11 +13,11 @@ use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::client::Resumption;
 use tokio::time::timeout;
 
-use super::TrustTunnel;
-use crate::adapter::{DialContext, resolve_direct_udp_target};
+use super::ServerEndpoint;
+use crate::adapter::{DialContext, PooledDialContext, resolve_direct_udp_target};
 use crate::outbound::{ClientKeyFiles, ech, quic_socket};
 
-impl TrustTunnel {
+impl ServerEndpoint {
     pub(super) async fn dial_quic(
         &self,
         context: &DialContext,
@@ -82,5 +83,19 @@ impl TrustTunnel {
             })
         })
         .await?
+    }
+
+    pub(super) fn quic_health_connector(
+        self: &Arc<Self>,
+        context: &DialContext,
+        congestion: Option<CongestionOptions>,
+    ) -> HealthConnector<QuicDialed> {
+        let server = self.clone();
+        let route = PooledDialContext::new(context);
+        Arc::new(move || {
+            let server = server.clone();
+            let context = route.context();
+            Box::pin(async move { server.dial_quic(&context, congestion).await })
+        })
     }
 }

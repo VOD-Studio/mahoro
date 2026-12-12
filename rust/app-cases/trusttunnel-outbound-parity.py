@@ -125,19 +125,20 @@ def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate
           flush=True)
 
 
-def check_profiles(binary, backend_port, implementation):
+def check_profiles(binary, backend_port):
     proxy = {"name": OUTBOUND, "type": "trusttunnel", "server": LOOPBACK, "port": backend_port}
     profiles = [
-        ("h2", {"alpn": ["h2", "http/1.1"]}, False),
-        ("missing-h2", {"alpn": ["http/1.1"]}, False),
-        ("udp", {"udp": True}, False),
-        ("quic", {"quic": True}, False),
-        ("missing-h3", {"quic": True, "alpn": ["h2"]}, False),
-        ("health-check", {"health-check": True}, True),
+        ("h2", {"alpn": ["h2", "http/1.1"]}),
+        ("missing-h2", {"alpn": ["http/1.1"]}),
+        ("udp", {"udp": True}),
+        ("quic", {"quic": True}),
+        ("missing-h3", {"quic": True, "alpn": ["h2"]}),
+        ("health-check", {"health-check": True}),
+        ("quic-health-check", {"quic": True, "health-check": True}),
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-config-") as directory:
         home = Path(directory)
-        for name, options, pending in profiles:
+        for name, options in profiles:
             config = home / f"{name}.json"
             log = home / f"{name}.fallback"
             env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(log)}
@@ -148,15 +149,11 @@ def check_profiles(binary, backend_port, implementation):
             )
             if name.startswith("missing-"):
                 expected = f"require alpn {name.removeprefix('missing-')}"
-            elif pending and implementation == "native":
-                expected = "trusttunnel outbound is unavailable"
             else:
                 expected = "test is successful"
             assert result.returncode == int(expected != "test is successful"), (binary, name, result)
             assert expected in result.stdout + result.stderr, (binary, name, result)
-            assert (log.exists() and log.stat().st_size > 0) == (
-                implementation == "front-door" and pending
-            ), (binary, name)
+            assert not log.exists() or not log.stat().st_size, (binary, name)
     print(f"{binary}: {len(profiles)} TrustTunnel configuration and dispatch checks passed", flush=True)
 
 
@@ -168,12 +165,10 @@ def main():
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [("reference", original)]
+    binaries = [original]
     if not args.reference_only:
         binaries.extend(
-            (implementation, str(Path(binary).resolve()))
-            for implementation, binary in [("native", args.build), ("front-door", args.front_door)]
-            if binary
+            str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary
         )
 
     with ExitStack() as stack:
@@ -197,8 +192,8 @@ def main():
             "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
         }))
         assert_pinned_tls(port, cert)
-        for implementation, binary in binaries:
-            check_profiles(binary, port, implementation)
+        for binary in binaries:
+            check_profiles(binary, port)
             exercise(binary, ctl, port, echo, banner, echo6, cert)
 
 

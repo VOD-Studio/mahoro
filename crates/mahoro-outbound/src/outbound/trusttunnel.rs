@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -14,19 +15,26 @@ use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::shadowquic::CongestionOptions;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::trusttunnel::quic::Client as QuicClient;
-use mahoro_transport::trusttunnel::{Client, Datagrams};
+use mahoro_transport::trusttunnel::{Client, Datagrams, HealthConnector};
 
 use super::{
     ClientKeyFiles, StreamTls, ech, metadata_to_socks_addr, resolve_target_addrs, wrap_server_tls,
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
+    resolve_udp_target, with_remote_ip,
 };
 
 pub(super) struct TrustTunnel {
     name: String,
+    endpoint: Arc<ServerEndpoint>,
+    udp: bool,
+    transport: Transport,
+    delays: DelayStore,
+}
+
+struct ServerEndpoint {
     server: String,
     port: u16,
     tls: TlsClientOptions,
@@ -34,9 +42,6 @@ pub(super) struct TrustTunnel {
     interface: Option<String>,
     routing_mark: Option<u32>,
     preference: DirectIpPreference,
-    udp: bool,
-    transport: Transport,
-    delays: DelayStore,
 }
 
 enum Transport {
@@ -91,9 +96,7 @@ impl TrustTunnel {
                 .map_err(|error| error.to_string())
         };
         let (quic, alpn) = parse_alpn(fields)?;
-        if flag("health-check")? {
-            return Err("trusttunnel outbound is unavailable".to_owned());
-        }
+        let health_check = flag("health-check")?;
         let mut tls = TlsClientOptions {
             server_name: text("sni")?.filter(|name| !name.is_empty()),
             certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
@@ -128,6 +131,7 @@ impl TrustTunnel {
                     max_connections,
                     min_streams,
                     max_streams,
+                    health_check,
                 ),
                 congestion: CongestionOptions::from_config(
                     &text("congestion-controller")?.unwrap_or_default(),
@@ -142,24 +146,31 @@ impl TrustTunnel {
                 max_connections,
                 min_streams,
                 max_streams,
+                health_check,
             ))
         };
         let routing_mark = number("routing-mark")? as u32;
         Ok(Self {
             name,
-            server,
-            port,
-            tls,
-            key_files,
-            interface: text("interface-name")?.filter(|name| !name.is_empty()),
-            routing_mark: (routing_mark != 0).then_some(routing_mark),
-            preference: DirectIpPreference::from_config(&text("ip-version")?.unwrap_or_default()),
+            endpoint: Arc::new(ServerEndpoint {
+                server,
+                port,
+                tls,
+                key_files,
+                interface: text("interface-name")?.filter(|name| !name.is_empty()),
+                routing_mark: (routing_mark != 0).then_some(routing_mark),
+                preference: DirectIpPreference::from_config(
+                    &text("ip-version")?.unwrap_or_default(),
+                ),
+            }),
             udp: flag("udp")?,
             transport,
             delays: DelayStore::default(),
         })
     }
+}
 
+impl ServerEndpoint {
     async fn dial_server(&self, ctx: &DialContext) -> io::Result<(BoxedStream, Option<IpAddr>)> {
         let tcp = if let Some(stream) = ctx.dial_via_proxy(&self.server, self.port).await? {
             stream
@@ -203,6 +214,19 @@ impl TrustTunnel {
         .await?;
         Ok((transport.stream, transport.peer))
     }
+
+    fn tcp_health_connector(
+        self: &Arc<Self>,
+        context: &DialContext,
+    ) -> HealthConnector<(BoxedStream, Option<IpAddr>)> {
+        let server = self.clone();
+        let route = PooledDialContext::new(context);
+        Arc::new(move || {
+            let server = server.clone();
+            let context = route.context();
+            Box::pin(async move { server.dial_server(&context).await })
+        })
+    }
 }
 
 impl ProxyAdapter for TrustTunnel {
@@ -231,12 +255,22 @@ impl ProxyAdapter for TrustTunnel {
             let target = metadata_to_socks_addr(metadata)?;
             let (stream, peer): (BoxedStream, _) = match &self.transport {
                 Transport::Http2(client) => {
-                    let (stream, peer) = client.dial(&target, || self.dial_server(ctx)).await?;
+                    let (stream, peer) = client
+                        .dial(
+                            &target,
+                            || self.endpoint.dial_server(ctx),
+                            || self.endpoint.tcp_health_connector(ctx),
+                        )
+                        .await?;
                     (Box::new(stream), peer)
                 }
                 Transport::Http3 { client, congestion } => {
                     let (stream, peer) = client
-                        .dial(&target, || self.dial_quic(ctx, *congestion))
+                        .dial(
+                            &target,
+                            || self.endpoint.dial_quic(ctx, *congestion),
+                            || self.endpoint.quic_health_connector(ctx, *congestion),
+                        )
                         .await?;
                     (Box::new(stream), peer)
                 }
@@ -254,12 +288,20 @@ impl ProxyAdapter for TrustTunnel {
             let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
             let (socket, peer): (Box<dyn DatagramSocket>, _) = match &self.transport {
                 Transport::Http2(client) => {
-                    let (socket, peer) = client.listen_packets(|| self.dial_server(ctx)).await?;
+                    let (socket, peer) = client
+                        .listen_packets(
+                            || self.endpoint.dial_server(ctx),
+                            || self.endpoint.tcp_health_connector(ctx),
+                        )
+                        .await?;
                     (Box::new(socket), peer)
                 }
                 Transport::Http3 { client, congestion } => {
                     let (socket, peer) = client
-                        .listen_packets(|| self.dial_quic(ctx, *congestion))
+                        .listen_packets(
+                            || self.endpoint.dial_quic(ctx, *congestion),
+                            || self.endpoint.quic_health_connector(ctx, *congestion),
+                        )
                         .await?;
                     (Box::new(socket), peer)
                 }
@@ -270,7 +312,8 @@ impl ProxyAdapter for TrustTunnel {
                 direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![self.provider_name().to_owned()],
-                remote_destination: peer.map_or_else(|| self.server.clone(), |ip| ip.to_string()),
+                remote_destination: peer
+                    .map_or_else(|| self.endpoint.server.clone(), |ip| ip.to_string()),
             })
         })
     }

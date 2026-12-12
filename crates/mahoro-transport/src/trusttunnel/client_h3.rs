@@ -15,11 +15,14 @@ use http::{Request, StatusCode};
 use quinn_jls::{Connection, Endpoint, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::hysteria2::http3::{Bidi, Http3Connection, Open, Receive, Transmit};
 use crate::stream_limits::StreamLimits;
 use crate::xhttp::QuicDialed;
+
+use super::health::HealthTimer;
+use super::health_status;
 
 const MAX_RESPONSE_HEADER_SIZE: u64 = 10 << 20;
 const WRITE_CHUNK: usize = 16 * 1024;
@@ -41,17 +44,48 @@ impl H3Pool {
         &self,
         request: Request<()>,
         dial: Dial,
+        timer: Option<HealthTimer>,
     ) -> io::Result<(H3BodyStream, Option<IpAddr>)>
     where
         Dial: Fn() -> Connect + Sync,
         Connect: Future<Output = io::Result<QuicDialed>> + Send,
     {
-        let mut lease = self.reserve(&dial).await?;
+        let (stream, lease) = self.open_request(request, &dial).await?;
+        let peer = lease.0.peer;
+        Ok((H3BodyStream::new(stream, lease, timer), peer))
+    }
+
+    pub(super) async fn check<Dial, Connect>(
+        &self,
+        request: Request<()>,
+        dial: Dial,
+    ) -> io::Result<()>
+    where
+        Dial: Fn() -> Connect + Sync,
+        Connect: Future<Output = io::Result<QuicDialed>> + Send,
+    {
+        let (mut stream, _lease) = self.open_request(request, &dial).await?;
+        stream.finish().await.map_err(io::Error::other)?;
+        let response = stream.recv_response().await.map_err(io::Error::other)?;
+        stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+        health_status(response.status())
+    }
+
+    async fn open_request<Dial, Connect>(
+        &self,
+        request: Request<()>,
+        dial: &Dial,
+    ) -> io::Result<(RequestStream<Bidi, Bytes>, Lease)>
+    where
+        Dial: Fn() -> Connect + Sync,
+        Connect: Future<Output = io::Result<QuicDialed>> + Send,
+    {
+        let mut lease = self.reserve(dial).await?;
         let stream = match lease.send_request(request.clone()).await {
             Ok(stream) => stream,
             Err(error) if error.retry => {
                 drop(lease);
-                lease = self.reserve(&dial).await?;
+                lease = self.reserve(dial).await?;
                 lease
                     .send_request(request)
                     .await
@@ -59,8 +93,7 @@ impl H3Pool {
             }
             Err(error) => return Err(error.source),
         };
-        let peer = lease.0.peer;
-        Ok((H3BodyStream::new(stream, lease), peer))
+        Ok((stream, lease))
     }
 
     async fn reserve<Dial, Connect>(&self, dial: &Dial) -> io::Result<Lease>
@@ -209,10 +242,10 @@ pub struct H3BodyStream {
 }
 
 impl H3BodyStream {
-    fn new(stream: RequestStream<Bidi, Bytes>, lease: Lease) -> Self {
+    fn new(stream: RequestStream<Bidi, Bytes>, lease: Lease, timer: Option<HealthTimer>) -> Self {
         let (send, receive) = stream.split();
         let mut receive = ReceiveBody::new(receive);
-        let response = Box::pin(async move {
+        let receive_head = async move {
             let status = receive
                 .stream
                 .recv_response()
@@ -226,7 +259,24 @@ impl H3BodyStream {
                 )));
             }
             Ok(receive)
-        });
+        };
+        let response: ReceiveHead = if let Some(timer) = timer {
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move {
+                let body = receive_head.await?;
+                timer.reset();
+                Ok(body)
+            });
+            Box::pin(async move {
+                tasks
+                    .join_next()
+                    .await
+                    .ok_or(io::ErrorKind::BrokenPipe)?
+                    .map_err(io::Error::other)?
+            })
+        } else {
+            Box::pin(receive_head)
+        };
         Self {
             send,
             response: ResponseBody::Waiting(response),

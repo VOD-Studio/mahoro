@@ -161,9 +161,7 @@ def main():
             ))
             assert select.select([delayed.stdout], [], [], 3)[0], "delayed HTTP/3 peer failed to start"
             delayed_port = int(delayed.stdout.readline())
-        for implementation, binary in [
-            ("reference", original), ("native", args.build), ("front-door", args.front_door),
-        ]:
+        for binary in (original, args.build, args.front_door):
             if not binary:
                 continue
             binary = str(Path(binary).resolve())
@@ -171,7 +169,7 @@ def main():
                 stack.enter_context(serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["PlainEcho"])))
                 for _ in range(2)
             ]
-            tcp["check_profiles"](binary, port, implementation)
+            tcp["check_profiles"](binary, port)
             tcp["exercise"](binary, ctl, port, echo, banner, echo6, cert, quic=True)
             exercise_pool(binary, ctl, port, cert, stack)
             if delayed_port is not None:

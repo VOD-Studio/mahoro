@@ -22,13 +22,17 @@ use crate::socks5::SocksAddr;
 use crate::xhttp::QuicDialed;
 
 use super::client_h3::H3Pool;
-use super::{Datagrams, Destination, authorization, client_limits, connect_request};
+use super::health::Pools;
+use super::{
+    ClientStream, Datagrams, Destination, HealthConnector, authorization, client_limits,
+    connect_request,
+};
 
 pub use super::client_h3::H3BodyStream;
 
 pub struct Client {
     authorization: HeaderValue,
-    pool: H3Pool,
+    pools: Pools<H3Pool>,
 }
 
 impl Client {
@@ -38,10 +42,15 @@ impl Client {
         max_connections: i64,
         min_streams: i64,
         max_streams: i64,
+        health_check: bool,
     ) -> Self {
         Self {
             authorization: authorization(username, password),
-            pool: H3Pool::new(client_limits(max_connections, min_streams, max_streams)),
+            pools: Pools::new(
+                client_limits(max_connections, min_streams, max_streams),
+                health_check,
+                |limits, _| H3Pool::new(limits),
+            ),
         }
     }
 
@@ -49,30 +58,51 @@ impl Client {
         &self,
         destination: &SocksAddr,
         dial: Dial,
-    ) -> io::Result<(H3BodyStream, Option<IpAddr>)>
+        health_dial: impl FnOnce() -> HealthConnector<QuicDialed>,
+    ) -> io::Result<(ClientStream<H3BodyStream>, Option<IpAddr>)>
     where
         Dial: Fn() -> Connect + Sync,
         Connect: Future<Output = io::Result<QuicDialed>> + Send,
     {
-        let request = connect_request(
-            Destination::Tcp(destination),
-            &self.authorization,
-            Version::HTTP_3,
-        )?;
-        self.pool.open(request, dial).await
+        self.open(Destination::Tcp(destination), dial, health_dial)
+            .await
     }
 
     pub async fn listen_packets<Dial, Connect>(
         &self,
         dial: Dial,
-    ) -> io::Result<(Datagrams<H3BodyStream>, Option<IpAddr>)>
+        health_dial: impl FnOnce() -> HealthConnector<QuicDialed>,
+    ) -> io::Result<(Datagrams<ClientStream<H3BodyStream>>, Option<IpAddr>)>
     where
         Dial: Fn() -> Connect + Sync,
         Connect: Future<Output = io::Result<QuicDialed>> + Send,
     {
-        let request = connect_request(Destination::Udp, &self.authorization, Version::HTTP_3)?;
-        let (stream, peer) = self.pool.open(request, dial).await?;
+        let (stream, peer) = self.open(Destination::Udp, dial, health_dial).await?;
         Ok((Datagrams::new(stream), peer))
+    }
+
+    async fn open<Dial, Connect>(
+        &self,
+        destination: Destination<'_>,
+        dial: Dial,
+        health_dial: impl FnOnce() -> HealthConnector<QuicDialed>,
+    ) -> io::Result<(ClientStream<H3BodyStream>, Option<IpAddr>)>
+    where
+        Dial: Fn() -> Connect + Sync,
+        Connect: Future<Output = io::Result<QuicDialed>> + Send,
+    {
+        let request = connect_request(destination, &self.authorization, Version::HTTP_3)?;
+        let auth = self.authorization.clone();
+        let (pool, health) = self.pools.reserve(health_dial, move |pool, dial| {
+            let auth = auth.clone();
+            async move {
+                let probe = connect_request(Destination::Health, &auth, Version::HTTP_3)?;
+                pool.check(probe, || dial()).await
+            }
+        });
+        let timer = health.as_ref().map(|lease| lease.timer.clone());
+        let (stream, peer) = pool.open(request, dial, timer).await?;
+        Ok((ClientStream::new(stream, health), peer))
     }
 }
 

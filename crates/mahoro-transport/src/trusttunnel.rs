@@ -2,6 +2,7 @@
 
 mod client_h3;
 mod datagrams;
+mod health;
 mod http1;
 pub mod quic;
 pub mod server;
@@ -14,18 +15,20 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::header::{PROXY_AUTHORIZATION, USER_AGENT};
 use http::uri::Authority;
-use http::{HeaderValue, Method, Request, Uri, Version};
+use http::{HeaderValue, Method, Request, StatusCode, Uri, Version};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::h2stream::{Http2Stream, pool::H2Pool};
 use crate::socks5::SocksAddr;
 use crate::stream_limits::StreamLimits;
+use health::Pools;
 
 pub use datagrams::{Datagrams, InboundPackets, write_packet_reply};
+pub use health::{ClientStream, HealthConnector};
 
 pub struct Client {
     authorization: HeaderValue,
-    pool: H2Pool,
+    pools: Pools<H2Pool>,
 }
 
 impl Client {
@@ -35,12 +38,20 @@ impl Client {
         max_connections: i64,
         min_streams: i64,
         max_streams: i64,
+        health_check: bool,
     ) -> Self {
         let limits = client_limits(max_connections, min_streams, max_streams);
         Self {
             authorization: authorization(username, password),
-            pool: H2Pool::new(limits, Duration::ZERO, h2::client::Builder::new(), false)
-                .with_idle_timeout(Duration::from_secs(30)),
+            pools: Pools::new(limits, health_check, |limits, logical_client| {
+                H2Pool::new(
+                    limits,
+                    Duration::ZERO,
+                    h2::client::Builder::new(),
+                    logical_client,
+                )
+                .with_idle_timeout(Duration::from_secs(30))
+            }),
         }
     }
 
@@ -48,25 +59,28 @@ impl Client {
         &self,
         destination: &SocksAddr,
         dial: Dial,
-    ) -> io::Result<(Http2Stream, Option<IpAddr>)>
+        health_dial: impl FnOnce() -> HealthConnector<(IO, Option<IpAddr>)>,
+    ) -> io::Result<(ClientStream<Http2Stream>, Option<IpAddr>)>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
-        self.open(Destination::Tcp(destination), dial).await
+        self.open(Destination::Tcp(destination), dial, health_dial)
+            .await
     }
 
     pub async fn listen_packets<IO, Dial, Connect>(
         &self,
         dial: Dial,
-    ) -> io::Result<(Datagrams, Option<IpAddr>)>
+        health_dial: impl FnOnce() -> HealthConnector<(IO, Option<IpAddr>)>,
+    ) -> io::Result<(Datagrams<ClientStream<Http2Stream>>, Option<IpAddr>)>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
-        let (stream, peer) = self.open(Destination::Udp, dial).await?;
+        let (stream, peer) = self.open(Destination::Udp, dial, health_dial).await?;
         Ok((Datagrams::new(stream), peer))
     }
 
@@ -74,16 +88,62 @@ impl Client {
         &self,
         destination: Destination<'_>,
         dial: Dial,
-    ) -> io::Result<(Http2Stream, Option<IpAddr>)>
+        health_dial: impl FnOnce() -> HealthConnector<(IO, Option<IpAddr>)>,
+    ) -> io::Result<(ClientStream<Http2Stream>, Option<IpAddr>)>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         Dial: Fn() -> Connect,
         Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     {
         let request = connect_request(destination, &self.authorization, Version::HTTP_2)?;
-        let stream = self.pool.open(request, dial, false).await?;
+        let auth = self.authorization.clone();
+        let (pool, health) = self.pools.reserve(health_dial, move |pool, dial| {
+            let auth = auth.clone();
+            async move { check_http2(&pool, &auth, || dial()).await }
+        });
+        let stream = pool.open(request, dial, false).await?;
         let peer = stream.lease.peer();
-        Ok((Http2Stream::from_pending(stream, None), peer))
+        let stream = if let Some(lease) = &health {
+            let timer = lease.timer.clone();
+            Http2Stream::from_pending_with_observer(stream, move |status| {
+                if status == StatusCode::OK {
+                    timer.reset();
+                }
+            })
+        } else {
+            Http2Stream::from_pending(stream, None)
+        };
+        Ok((ClientStream::new(stream, health), peer))
+    }
+}
+
+async fn check_http2<IO, Connect>(
+    pool: &H2Pool,
+    auth: &HeaderValue,
+    dial: impl Fn() -> Connect,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+{
+    let request = connect_request(Destination::Health, auth, Version::HTTP_2)?;
+    let mut stream = pool.open(request, dial, false).await?;
+    stream
+        .send
+        .send_data(bytes::Bytes::new(), true)
+        .map_err(io::Error::other)?;
+    let response = stream.response.await.map_err(io::Error::other)?;
+    health_status(response.status())
+}
+
+fn health_status(status: StatusCode) -> io::Result<()> {
+    if status == StatusCode::OK {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "unexpected status code: {}",
+            status.as_u16()
+        )))
     }
 }
 
@@ -114,6 +174,7 @@ fn authorization(username: &[u8], password: &[u8]) -> HeaderValue {
 enum Destination<'a> {
     Tcp(&'a SocksAddr),
     Udp,
+    Health,
 }
 
 fn connect_request(
@@ -121,7 +182,10 @@ fn connect_request(
     authorization: &HeaderValue,
     version: Version,
 ) -> io::Result<Request<()>> {
-    let os = std::env::consts::OS;
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
     let (authority, user_agent) = match destination {
         Destination::Tcp(destination) => (
             destination
@@ -131,6 +195,7 @@ fn connect_request(
             format!("{os} mihomo/{}", env!("CARGO_PKG_VERSION")),
         ),
         Destination::Udp => (Authority::from_static("_udp2"), format!("{os} _udp2")),
+        Destination::Health => (Authority::from_static("_check"), os.to_owned()),
     };
     Request::builder()
         .method(Method::CONNECT)
