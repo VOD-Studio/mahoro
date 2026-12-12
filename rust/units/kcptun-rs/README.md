@@ -45,4 +45,22 @@ KCPTUN_GO_SESSION_PEER="$scratch/session-peer" TMPDIR="$scratch" CARGO_TARGET_DI
 
 Reusing a crate could reduce protocol maintenance, with timing and window behavior requiring pinned-reference verification. The native session uses the existing wire codec and needs no additional dependencies. Maintaining it in this repository requires extending the state-machine differential alongside the supported behavior.
 
+## Plaintext UDP envelopes
+
+The pinned `crypt: null` setting carries the standard KCP datagram directly. `crypt: none` uses the identity block and prefixes every datagram with a random 16-byte nonce and a 4-byte little-endian IEEE CRC32 over the KCP datagram. Both modes carry plaintext. The CRC lets the receiver detect accidental corruption. The outer MTU caps at 1500 bytes, and `none` reserves 20 bytes of that budget for its envelope.
+
+The Go probe generates captures with `Config.NewBlock` and the pinned `kcp-go` UDP session. Six capture profiles exercise both modes, small writes, segmentation under a 128-byte MTU, and the 1500-byte cap. The Rust differential compares all wire bytes after substituting the captured nonce for its freshly generated nonce. The live echo also verifies that Go and Rust exchange 5,918 bytes per direction in each mode. These probes set the FEC shard counts directly to zero below the Mihomo config defaults.
+
+```sh
+scratch_parent="$PWD/target/mahoro-parity-tmp"
+mkdir -p "$scratch_parent"
+scratch=$(mktemp -d "$scratch_parent/kcptun-packet.XXXXXX")
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo build -mod=readonly \
+  -o "$scratch/packet-peer" "$PWD/rust/units/kcptun-rs/tests/packet-peer.go"
+"$scratch/packet-peer" > "$scratch/packet-vectors.json"
+KCPTUN_GO_PACKET_VECTORS="$scratch/packet-vectors.json" KCPTUN_GO_PACKET_PEER="$scratch/packet-peer" \
+  TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test packet -- --include-ignored
+```
+
 Future transport work includes packet pacing, config diagnostics, UDP packet encryption and FEC, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
