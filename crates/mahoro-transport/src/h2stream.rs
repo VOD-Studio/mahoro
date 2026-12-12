@@ -73,6 +73,13 @@ pub async fn connect_http2(
     Ok(stream)
 }
 
+/// Opens and closes an HTTP/2 connection without sending an HTTP request.
+pub async fn close_empty_http2(io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+    let (client, connection) = h2::client::handshake(io).await.map_err(io::Error::other)?;
+    drop(client);
+    connection.await.map_err(io::Error::other)
+}
+
 pub(crate) async fn connect_request(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     request: Request<()>,

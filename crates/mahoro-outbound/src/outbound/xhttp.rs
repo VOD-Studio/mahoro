@@ -156,6 +156,17 @@ fn ip_preference(map: &IndexMap<String, DynValue>) -> DirectIpPreference {
 }
 
 impl Network {
+    pub(super) fn uses_restls(&self) -> bool {
+        std::iter::once(&self.upload)
+            .chain(self.download.iter())
+            .any(|route| {
+                route
+                    .tls
+                    .as_ref()
+                    .is_some_and(|tls| matches!(tls.layer.as_ref(), TlsLayer::Restls(_)))
+            })
+    }
+
     /// Builds the transport after the adapter's own TLS layer is configured.
     pub(super) fn decode(
         map: &IndexMap<String, DynValue>,

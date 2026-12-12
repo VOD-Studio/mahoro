@@ -17,6 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
+use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -32,7 +33,7 @@ use mahoro_tls::jls::{FingerprintedJlsClient, JlsClient};
 use mahoro_tls::reality::{RealityClient, RealityClientConfig};
 use mahoro_tls::record_tls::RecordTlsStream;
 use mahoro_transport::grpc::{GrpcClient, GrpcOptions};
-use mahoro_transport::h2stream::{Http2Options, connect_http2};
+use mahoro_transport::h2stream::{Http2Options, close_empty_http2, connect_http2};
 use mahoro_transport::http_connect::read_response as read_connect_response;
 use mahoro_transport::http1stream::{Http1Options, Http1Stream};
 use mahoro_transport::mkcp;
@@ -2416,6 +2417,24 @@ impl VlessAdapter {
             .is_some_and(|addons| addons.flow == VLESS_FLOW_VISION)
     }
 
+    fn restls_vision_wrapper(&self) -> Option<&'static str> {
+        let uses_restls = matches!(self.tls_layer.as_ref(), TlsLayer::Restls(_))
+            || matches!(&self.network, StreamNetwork::Xhttp(network) if network.uses_restls());
+        uses_restls.then_some(match &self.network {
+            StreamNetwork::Tcp => "*restls.Restls",
+            StreamNetwork::Ws(_) => "*deadline.Conn",
+            StreamNetwork::HttpUpgrade(options) if options.max_early_data != 0 => "*deadline.Conn",
+            StreamNetwork::HttpUpgrade(options) if options.httpupgrade_fast_open => {
+                "*net.earlyConn"
+            }
+            StreamNetwork::HttpUpgrade(_) => "*net.BufferedConn",
+            StreamNetwork::Http1(_) => "*vmess.httpConn",
+            StreamNetwork::Http2(_) => "*vmess.h2Conn",
+            StreamNetwork::Grpc { .. } => "*gun.Conn",
+            StreamNetwork::Xhttp(_) => "*xhttp.Conn",
+        })
+    }
+
     async fn connect_stream(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
         if let StreamNetwork::Xhttp(network) = &self.network {
             return network.connect(ctx).await;
@@ -2458,6 +2477,47 @@ impl VlessAdapter {
         &self,
         ctx: &DialContext,
     ) -> io::Result<(RecordTlsStream<BoxedStream>, Option<IpAddr>)> {
+        if let Some(wrapper) = self.restls_vision_wrapper() {
+            if let StreamNetwork::Http2(_) = self.network
+                && let Some(mut options) = self.tls.clone()
+            {
+                // The reference initializes HTTP/2 before Vision, but starts PUT on first I/O.
+                options.alpn = vec!["h2".to_owned()];
+                let scoped = ctx.without_brutal_socket();
+                let tls = StreamTls {
+                    options: &options,
+                    layer: &self.tls_layer,
+                    websocket: false,
+                };
+                let (carrier, _) = dial_server_transport(
+                    &self.server,
+                    self.port,
+                    Some(tls),
+                    false,
+                    scoped.as_ref(),
+                )
+                .await?;
+                tokio::time::timeout(DEFAULT_TCP_TIMEOUT, close_empty_http2(carrier)).await??;
+            } else {
+                drop(self.connect_stream(ctx).await?);
+            }
+            ctx.log(LogLevel::Warning, || {
+                format!("vision: not a valid supported TLS connection: {wrapper}")
+            });
+            let endpoint = Metadata {
+                host: self.server.clone(),
+                dst_port: self.port,
+                ..Metadata::default()
+            }
+            .remote_address();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{endpoint} connect error: {}",
+                    vless_vision::ERR_UNSUPPORTED_OUTER
+                ),
+            ));
+        }
         let Some(tls) = &self.tls else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4558,9 +4618,6 @@ fn parse_base_proxy(
             } else if xhttp && parse_shadow_tls(&fields)?.is_some() {
                 return Err("VLESS ShadowTLS over XHTTP is unavailable".to_owned());
             } else if let Some(restls) = parse_restls(&fields, true)? {
-                if !gun && adapter.is_vision() {
-                    return Err("VLESS Vision over Restls is unavailable".to_owned());
-                }
                 let tls = adapter.tls.as_mut().ok_or("Restls requires TLS")?;
                 tls.certificate_name =
                     get_str(map, "name-cert-verify").filter(|name| !name.is_empty());
@@ -4780,6 +4837,10 @@ mod tests {
             vec![("network", text("h2")), ("restls-opts", restls.clone())],
             vec![("network", xhttp.clone()), ("restls-opts", restls.clone())],
             vec![
+                ("flow", text("xtls-rprx-vision")),
+                ("restls-opts", restls.clone()),
+            ],
+            vec![
                 ("network", xhttp.clone()),
                 ("restls-opts", options(&[("version-hint", text("tls13"))])),
                 (
@@ -4810,13 +4871,6 @@ mod tests {
                     ("restls-opts", restls.clone()),
                 ]),
                 "Restls requires TLS",
-            ),
-            (
-                map(&[
-                    ("flow", text("xtls-rprx-vision")),
-                    ("restls-opts", restls.clone()),
-                ]),
-                "VLESS Vision over Restls is unavailable",
             ),
             (
                 map(&[
