@@ -123,7 +123,7 @@ impl RekeyExchange<'_> {
     /// Uses the cached push when a peer sends no update during the caller's probe.
     pub fn finish(
         mut self,
-        policy: &CipherPolicy<'_>,
+        policy: &CipherPolicy<'_, impl AsRef<str>>,
         auth: &str,
         key_id: u8,
     ) -> io::Result<Rekeyed> {

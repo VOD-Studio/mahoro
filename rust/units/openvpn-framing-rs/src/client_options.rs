@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 
-use crate::cipher_policy::DataCipher;
+use crate::cipher_policy::{DataCipher, normalize_name};
 use crate::tls_auth::Digest;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,7 +15,7 @@ pub enum Transport {
 
 pub fn install_options(
     transport: Transport,
-    cipher: DataCipher,
+    cipher: impl AsRef<str>,
     auth: &str,
     comp_lzo: bool,
 ) -> io::Result<String> {
@@ -29,7 +29,13 @@ pub fn install_options(
         (1550, "")
     };
     // The install profile advertises only 128 or 256 here, including with AES-192.
-    let key_size = if cipher.key_length() == 32 { 256 } else { 128 };
+    let cipher = normalize_name(cipher.as_ref());
+    let key_size =
+        if DataCipher::from_normalized(&cipher).is_some_and(|cipher| cipher.key_length() == 32) {
+            256
+        } else {
+            128
+        };
     let auth = Digest::parse(auth).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -37,15 +43,14 @@ pub fn install_options(
         )
     })?;
     Ok(format!(
-        "V4,dev-type tun,link-mtu {mtu},tun-mtu 1500,proto {proto},{compression}cipher {},auth {},keysize {key_size},key-method 2,tls-client",
-        cipher.name(),
+        "V4,dev-type tun,link-mtu {mtu},tun-mtu 1500,proto {proto},{compression}cipher {cipher},auth {},keysize {key_size},key-method 2,tls-client",
         auth.name(),
     ))
 }
 
 pub fn install_peer_info(
     primary: DataCipher,
-    preferred: &[DataCipher],
+    preferred: &[impl AsRef<str>],
     comp_lzo: bool,
     peer_info: &BTreeMap<String, String>,
 ) -> String {
@@ -57,7 +62,7 @@ pub fn install_peer_info(
     } else {
         preferred
             .iter()
-            .map(|cipher| cipher.name())
+            .map(|cipher| normalize_name(cipher.as_ref()))
             .collect::<Vec<_>>()
             .join(":")
     };

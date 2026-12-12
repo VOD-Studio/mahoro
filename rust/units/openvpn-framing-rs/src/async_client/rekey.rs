@@ -23,7 +23,7 @@ impl<C: Carrier> AsyncClient<C> {
         &mut self,
         fresh: ClientConnection,
         record: &ClientRecord<'_>,
-        policy: &CipherPolicy<'_>,
+        policy: &CipherPolicy<'_, impl AsRef<str>>,
         auth: &str,
         deadline: Instant,
     ) -> io::Result<()> {

@@ -36,8 +36,8 @@ pub(super) struct Config {
     pub(super) preference: DirectIpPreference,
     pub(super) nameservers: Vec<NameServer>,
     cipher: DataCipher,
-    preferred: Vec<DataCipher>,
-    fallback: Option<DataCipher>,
+    preferred: Vec<String>,
+    fallback: Option<String>,
     interface: Option<String>,
     routing_mark: Option<u32>,
     multipath: bool,
@@ -182,18 +182,9 @@ impl Config {
         }
         // The Go adapter advertises UDP independently of the decoded setting.
         flag("udp")?;
-        let parse_cipher = |name: &str| {
-            DataCipher::parse(name)
-                .ok_or_else(|| format!("OpenVPN data cipher {name:?} is unavailable"))
-        };
-        let preferred = list("data-ciphers")?
-            .iter()
-            .map(|value| parse_cipher(value))
-            .collect::<Result<Vec<_>, _>>()?;
+        let preferred = list("data-ciphers")?;
         let fallback = string("data-ciphers-fallback")?;
-        let fallback = (!fallback.is_empty())
-            .then(|| parse_cipher(&fallback))
-            .transpose()?;
+        let fallback = (!fallback.is_empty()).then_some(fallback);
         let mut peer_info = BTreeMap::new();
         match fields.get("peer-info") {
             None | Some(DynValue::Null) => {}
@@ -209,7 +200,9 @@ impl Config {
             }
             Some(_) => return Err("OpenVPN peer-info must be a map".to_owned()),
         }
-        let advertised = preferred.first().copied().unwrap_or(prepared.cipher);
+        let advertised = preferred
+            .first()
+            .map_or(prepared.cipher.name(), String::as_str);
         let options = install_options(
             prepared.transport,
             advertised,
@@ -217,7 +210,8 @@ impl Config {
             prepared.comp_lzo,
         )
         .map_err(|error| error.to_string())?;
-        let peer_info = install_peer_info(advertised, &preferred, prepared.comp_lzo, &peer_info);
+        let peer_info =
+            install_peer_info(prepared.cipher, &preferred, prepared.comp_lzo, &peer_info);
         // Pinned config validation checks the PEM envelopes and defers DER and
         // key-pair checks to the transport handshake.
         let tls = prepared.tls_config(default_crypto_provider());
@@ -253,11 +247,11 @@ impl Config {
         })
     }
 
-    pub(super) fn cipher_policy(&self) -> CipherPolicy<'_> {
+    pub(super) fn cipher_policy(&self) -> CipherPolicy<'_, String> {
         CipherPolicy {
             primary: self.cipher,
             preferred: &self.preferred,
-            fallback: self.fallback,
+            fallback: self.fallback.clone(),
         }
     }
 

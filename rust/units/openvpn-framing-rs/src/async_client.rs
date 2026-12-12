@@ -55,7 +55,7 @@ impl<C: Carrier> AsyncClient<C> {
         mut carrier: C,
         mut tls: ClientConnection,
         record: &ClientRecord<'_>,
-        policy: &CipherPolicy<'_>,
+        policy: &CipherPolicy<'_, impl AsRef<str>>,
         options: NegotiationOptions<'_>,
     ) -> io::Result<Self> {
         let sessions = carrier.session_ids();

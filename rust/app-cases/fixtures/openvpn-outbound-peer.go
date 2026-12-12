@@ -1,6 +1,6 @@
 // A local pinned Go OpenVPN peer with an in-memory dual-stack IP echo target.
 // Run with the client transport (tcp or udp), optionally followed by dns,
-// mtu-v4 or mtu-dual-stack.
+// mtu-v4, mtu-dual-stack, or cipher-list and a JSON cipher profile.
 // The first stdout line is JSON.
 package main
 
@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/metacubex/http"
@@ -47,14 +48,26 @@ type echo struct {
 	UDP int    `json:"udp"`
 }
 
+type cipherCase struct {
+	Offered  []string `json:"offered"`
+	Fallback string   `json:"fallback"`
+	Pushed   []string `json:"pushed"`
+	Legacy   string   `json:"legacy"`
+}
+
 func main() {
-	if len(os.Args) < 2 || len(os.Args) > 3 || (os.Args[1] != "tcp" && os.Args[1] != "udp") {
+	if len(os.Args) < 2 || len(os.Args) > 4 || (os.Args[1] != "tcp" && os.Args[1] != "udp") {
 		log.Fatal("expected tcp or udp, optionally followed by a fixture profile")
 	}
 	profile := ""
-	if len(os.Args) == 3 {
+	var cipherProfile cipherCase
+	if len(os.Args) >= 3 {
 		profile = os.Args[2]
-		if profile != "dns" && profile != "mtu-v4" && profile != "mtu-dual-stack" {
+		switch {
+		case len(os.Args) == 4 && profile == "cipher-list":
+			check(json.Unmarshal([]byte(os.Args[3]), &cipherProfile))
+		case len(os.Args) == 3 && (profile == "dns" || profile == "mtu-v4" || profile == "mtu-dual-stack"):
+		default:
 			log.Fatal("unknown OpenVPN fixture profile")
 		}
 	}
@@ -132,25 +145,62 @@ func main() {
 	if stream.ConnectionState().ServerName != "" {
 		log.Fatal("OpenVPN client sent an unexpected TLS server name")
 	}
-	sources := keyExchange(stream, transport, cipher)
-	keys, err := openvpn.DeriveClientKeyMaterial(sources, client, server, openvpn.CipherKeyLength(cipher))
-	check(err)
-	keys = &openvpn.KeyMaterial{
-		SendCipherKey: keys.RecvCipherKey, RecvCipherKey: keys.SendCipherKey,
-		SendHMACKey: keys.RecvHMACKey, RecvHMACKey: keys.SendHMACKey,
+	peerInfo := openvpn.InstallScriptPeerInfo(cipher, cipherProfile.Offered, "", nil)
+	primary := cipher
+	if len(cipherProfile.Offered) != 0 {
+		_, names, _ := strings.Cut(peerInfo, "IV_CIPHERS=")
+		names, _, _ = strings.Cut(names, "\n")
+		primary, _, _ = strings.Cut(names, ":")
 	}
-	data, err := openvpn.NewDataChannel(keys, cipher, openvpn.AuthSHA256, peerID, 0)
-	check(err)
+	options := openvpn.InstallScriptOptionsString(transport, primary, openvpn.AuthSHA256, "")
+	sources := keyExchange(stream, options, peerInfo)
 	addresses := "ifconfig 10.42.9.2 255.255.255.0"
 	if profile != "mtu-v4" {
 		addresses += ",ifconfig-ipv6 fd42:9::2/64"
 	}
-	if traceMTU {
+	if profile != "cipher-list" {
+		cipherProfile.Legacy = cipher
+	}
+	push := fmt.Sprintf("PUSH_REPLY,%s,peer-id %d", addresses, peerID)
+	if len(cipherProfile.Pushed) != 0 {
+		push += ",data-ciphers " + strings.Join(cipherProfile.Pushed, ":")
+	}
+	if cipherProfile.Legacy != "" {
+		push += ",cipher " + cipherProfile.Legacy
+	}
+	pushed, err := openvpn.ParsePushReply(push)
+	check(err)
+	config := openvpn.ClientConfig{Cipher: cipher, DataCiphers: cipherProfile.Offered, FallbackCipher: cipherProfile.Fallback}
+	chosen, cipherErr := config.NegotiateCipher(pushed.DataCiphers, pushed.Cipher)
+	var data *openvpn.DataChannel
+	if cipherErr == nil {
+		keys, err := openvpn.DeriveClientKeyMaterial(sources, client, server, openvpn.CipherKeyLength(chosen))
+		check(err)
+		keys = &openvpn.KeyMaterial{
+			SendCipherKey: keys.RecvCipherKey, RecvCipherKey: keys.SendCipherKey,
+			SendHMACKey: keys.RecvHMACKey, RecvHMACKey: keys.SendHMACKey,
+		}
+		data, cipherErr = openvpn.NewDataChannel(keys, chosen, openvpn.AuthSHA256, peerID, 0)
+	}
+	earlyMarker := traceMTU || profile == "cipher-list"
+	if earlyMarker {
 		fmt.Println("authenticated")
 	}
-	_, err = fmt.Fprintf(stream, "PUSH_REPLY,%s,peer-id %d,cipher %s\x00", addresses, peerID, cipher)
+	_, err = io.WriteString(stream, push+"\x00")
+	if cipherErr != nil {
+		// An authenticated client can close as soon as it processes the push.
+		if err == nil {
+			ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			if data, err := mux.ReadDataPacket(ctx); len(data) != 0 || err == nil {
+				log.Fatal("unexpected data from client after rejected cipher")
+			}
+		}
+		fmt.Println("no-data")
+		return
+	}
 	check(err)
-	if !traceMTU {
+	if !earlyMarker {
 		fmt.Println("authenticated")
 	}
 
@@ -404,7 +454,7 @@ func dnsReply(wire []byte, network string, v4, v6 netip.Addr) []byte {
 	return replyWire
 }
 
-func keyExchange(stream io.ReadWriter, transport, cipher string) openvpn.KeySource2 {
+func keyExchange(stream io.ReadWriter, options, peerInfo string) openvpn.KeySource2 {
 	var sources openvpn.KeySource2
 	var header [5]byte
 	_, err := io.ReadFull(stream, header[:])
@@ -417,9 +467,9 @@ func keyExchange(stream io.ReadWriter, transport, cipher string) openvpn.KeySour
 		check(err)
 	}
 	for _, expected := range []string{
-		openvpn.InstallScriptOptionsString(transport, cipher, openvpn.AuthSHA256, ""),
+		options,
 		user, password,
-		openvpn.InstallScriptPeerInfo(cipher, nil, "", nil),
+		peerInfo,
 	} {
 		var length uint16
 		check(binary.Read(stream, binary.BigEndian, &length))
@@ -435,9 +485,9 @@ func keyExchange(stream io.ReadWriter, transport, cipher string) openvpn.KeySour
 	_, err = rand.Read(sources.Server.Random2[:])
 	reply := append(header[:], sources.Server.Random1[:]...)
 	reply = append(reply, sources.Server.Random2[:]...)
-	options := []byte("V4,dev-type tun,tls-server\x00")
-	reply = binary.BigEndian.AppendUint16(reply, uint16(len(options)))
-	reply = append(reply, options...)
+	serverOptions := []byte("V4,dev-type tun,tls-server\x00")
+	reply = binary.BigEndian.AppendUint16(reply, uint16(len(serverOptions)))
+	reply = append(reply, serverOptions...)
 	reply = append(reply, 0, 0, 0, 0, 0, 0)
 	_, err = stream.Write(reply)
 	check(err)

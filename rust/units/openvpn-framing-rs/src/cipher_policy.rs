@@ -1,5 +1,6 @@
 //! OpenVPN data cipher selection from local settings and the peer's push reply.
 
+use std::borrow::Cow;
 use std::io;
 
 use crate::data_aead::Suite;
@@ -18,11 +19,15 @@ pub enum DataCipher {
 
 impl DataCipher {
     pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_uppercase().as_str() {
-            "" | "AES-128-GCM" => Some(Self::Aes128Gcm),
+        Self::from_normalized(&normalize_name(name))
+    }
+
+    pub(crate) fn from_normalized(name: &str) -> Option<Self> {
+        match name {
+            "AES-128-GCM" => Some(Self::Aes128Gcm),
             "AES-192-GCM" => Some(Self::Aes192Gcm),
             "AES-256-GCM" => Some(Self::Aes256Gcm),
-            "AES-CBC" | "AES-128-CBC" => Some(Self::Aes128Cbc),
+            "AES-128-CBC" => Some(Self::Aes128Cbc),
             "AES-192-CBC" => Some(Self::Aes192Cbc),
             "AES-256-CBC" => Some(Self::Aes256Cbc),
             "CHACHA20-POLY1305" => Some(Self::ChaCha20Poly1305),
@@ -61,45 +66,140 @@ impl DataCipher {
     }
 }
 
-pub struct CipherPolicy<'a> {
-    pub primary: DataCipher,
-    pub preferred: &'a [DataCipher],
-    pub fallback: Option<DataCipher>,
-}
-
-impl CipherPolicy<'_> {
-    pub fn negotiate(&self, peer: &PushReply) -> io::Result<DataCipher> {
-        let pushed = (!peer.cipher.is_empty()).then_some(peer.cipher.as_str());
-        let mut list = peer
-            .data_ciphers
-            .iter()
-            .filter_map(|name| DataCipher::parse(name));
-        if pushed.is_none() && peer.data_ciphers.is_empty() {
-            return Ok(self.primary);
-        }
-        if !self.preferred.is_empty() {
-            let preferred = if peer.data_ciphers.is_empty() {
-                pushed
-                    .and_then(DataCipher::parse)
-                    .filter(|cipher| self.preferred.contains(cipher))
-            } else {
-                list.find(|cipher| self.preferred.contains(cipher))
-            };
-            return preferred.or(self.fallback).ok_or_else(no_common_cipher);
-        }
-        if let Some(pushed) = pushed {
-            let cipher = DataCipher::parse(pushed);
-            if cipher == Some(self.primary) {
-                return Ok(self.primary);
-            }
-            return self.fallback.or(cipher).ok_or_else(no_common_cipher);
-        }
-        Ok(list
-            .next()
-            .map_or(self.primary, |cipher| self.fallback.unwrap_or(cipher)))
+impl AsRef<str> for DataCipher {
+    fn as_ref(&self) -> &str {
+        self.name()
     }
 }
 
-fn no_common_cipher() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "no common OpenVPN data cipher")
+pub(crate) fn normalize_name(name: &str) -> Cow<'_, str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Cow::Borrowed(DataCipher::Aes128Gcm.name());
+    }
+    let uppercase = if name.is_ascii() {
+        if name.bytes().any(|byte| byte.is_ascii_lowercase()) {
+            Cow::Owned(name.to_ascii_uppercase())
+        } else {
+            Cow::Borrowed(name)
+        }
+    } else {
+        Cow::Owned(name.chars().map(simple_uppercase).collect())
+    };
+    if uppercase == "AES-CBC" {
+        Cow::Borrowed(DataCipher::Aes128Cbc.name())
+    } else {
+        uppercase
+    }
+}
+
+fn simple_uppercase(value: char) -> char {
+    // Go uses a single uppercase code point per input code point. Rust's full
+    // mapping expands these Greek letters, which also have single-code-point forms.
+    match value {
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+            char::from_u32(u32::from(value) + 8).expect("Greek uppercase code point")
+        }
+        '\u{1fb3}' => '\u{1fbc}',
+        '\u{1fc3}' => '\u{1fcc}',
+        '\u{1ff3}' => '\u{1ffc}',
+        _ => {
+            let mut uppercase = value.to_uppercase();
+            let first = uppercase.next().unwrap_or(value);
+            if uppercase.next().is_some() {
+                value
+            } else {
+                first
+            }
+        }
+    }
+}
+
+pub struct CipherPolicy<'a, Name = DataCipher> {
+    pub primary: DataCipher,
+    pub preferred: &'a [Name],
+    pub fallback: Option<Name>,
+}
+
+impl<Name: AsRef<str>> CipherPolicy<'_, Name> {
+    pub fn negotiate(&self, peer: &PushReply) -> io::Result<DataCipher> {
+        if peer.cipher.is_empty() && peer.data_ciphers.is_empty() {
+            return Ok(self.primary);
+        }
+        let fallback = self
+            .fallback
+            .as_ref()
+            .map(AsRef::as_ref)
+            .filter(|name| !name.is_empty());
+        if self.preferred.is_empty() {
+            return self.without_preferred(peer, fallback);
+        }
+        let server = if peer.data_ciphers.is_empty() {
+            std::slice::from_ref(&peer.cipher)
+        } else {
+            &peer.data_ciphers
+        };
+        let local: Vec<_> = self.preferred.iter().map(AsRef::as_ref).collect();
+        let preferred: Vec<_> = local.iter().map(|name| normalize_name(name)).collect();
+        for name in server {
+            let name = normalize_name(name);
+            if preferred.contains(&name) {
+                return selected(&name);
+            }
+        }
+        if let Some(name) = fallback {
+            return selected(&normalize_name(name));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "negotiate data cipher: no common data cipher between client [{}] and server [{}]",
+                local.join(" "),
+                server.join(" "),
+            ),
+        ))
+    }
+
+    fn without_preferred(
+        &self,
+        peer: &PushReply,
+        fallback: Option<&str>,
+    ) -> io::Result<DataCipher> {
+        if !peer.cipher.is_empty() {
+            let cipher = DataCipher::parse(&peer.cipher);
+            if cipher == Some(self.primary) {
+                return Ok(self.primary);
+            }
+            if let Some(name) = fallback {
+                return selected(&normalize_name(name));
+            }
+            return cipher.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "negotiate data cipher: server pushed unsupported cipher {:?}",
+                        peer.cipher
+                    ),
+                )
+            });
+        }
+        let cipher = peer
+            .data_ciphers
+            .iter()
+            .find_map(|name| DataCipher::parse(name));
+        match (cipher, fallback) {
+            (None, _) => Ok(self.primary),
+            (Some(cipher), None) => Ok(cipher),
+            (Some(_), Some(name)) => selected(&normalize_name(name)),
+        }
+    }
+}
+
+fn selected(name: &str) -> io::Result<DataCipher> {
+    DataCipher::from_normalized(name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("create send cipher: unsupported openvpn cipher {name:?}"),
+        )
+    })
 }

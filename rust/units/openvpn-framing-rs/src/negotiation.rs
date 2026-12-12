@@ -50,7 +50,7 @@ pub struct NegotiationOptions<'a> {
 pub fn negotiate_initial(
     tls: &mut (impl Read + Write),
     record: &ClientRecord<'_>,
-    policy: &CipherPolicy<'_>,
+    policy: &CipherPolicy<'_, impl AsRef<str>>,
     client_session: SessionId,
     server_session: SessionId,
 ) -> io::Result<Negotiated> {
@@ -61,7 +61,7 @@ pub fn negotiate_initial(
 pub fn negotiate_initial_with_auth(
     tls: &mut (impl Read + Write),
     record: &ClientRecord<'_>,
-    policy: &CipherPolicy<'_>,
+    policy: &CipherPolicy<'_, impl AsRef<str>>,
     auth: &str,
     client_session: SessionId,
     server_session: SessionId,
@@ -83,7 +83,7 @@ pub fn negotiate_initial_with_auth(
 pub fn negotiate_initial_with_options(
     tls: &mut (impl Read + Write),
     record: &ClientRecord<'_>,
-    policy: &CipherPolicy<'_>,
+    policy: &CipherPolicy<'_, impl AsRef<str>>,
     options: NegotiationOptions<'_>,
     client_session: SessionId,
     server_session: SessionId,
@@ -113,7 +113,7 @@ pub fn negotiate_initial_with_options(
 pub(crate) fn finish_initial(
     record: &ClientRecord<'_>,
     server_random: RandomPair,
-    policy: &CipherPolicy<'_>,
+    policy: &CipherPolicy<'_, impl AsRef<str>>,
     options: NegotiationOptions<'_>,
     (client_session, server_session): (SessionId, SessionId),
     push: PushReply,

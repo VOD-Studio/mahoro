@@ -272,7 +272,7 @@ fn exchange_rekey_data<T: Read + Write>(
     ))
     .unwrap();
     let options = install_options(transport, cipher, auth, false).unwrap();
-    let peer_info = install_peer_info(cipher, &[], false, &BTreeMap::new());
+    let peer_info = install_peer_info(cipher, &[] as &[DataCipher], false, &BTreeMap::new());
     let record = ClientRecord {
         pre_master: &[0x3f; 48],
         random: &RandomPair {
@@ -314,7 +314,7 @@ fn exchange_rekey_data<T: Read + Write>(
     } else {
         assert!(!exchange.has_push_update());
     }
-    let policy = CipherPolicy {
+    let policy: CipherPolicy<'_> = CipherPolicy {
         primary: cipher,
         preferred: &[],
         fallback: None,
