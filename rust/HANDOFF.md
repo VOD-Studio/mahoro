@@ -973,6 +973,11 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 内联 Provider 支持按名称选择私有设备进行 MagicDNS 查询。启用后端时，守护进程和配置检查会报告筛选和覆写后仍生效的节点配置错误。文件、Base64 和标准输入共覆盖 36 项原生拒绝和 37 项默认构建预期回退。另验证了筛掉无效节点后仍能接受有效配置。[Provider DNS 回放](app-cases/tailscale-private-parity.py) · [入口诊断回放](app-cases/tailscale-front-policy.py)
 - Tailscale 和 EasyTier 分别使用 32 和 16 段 smoltcp 重组设置。可选功能引用独立的本地源码，默认构建的依赖图保留 EasyTier 原有配置。两套启用 Tailscale 的构建另通过 EasyTier 的 16 项 DNS 对照和两项诊断。[依赖来源](../vendor/geiserx-ts-netstack-smoltcp-core/MAHORO-PROVENANCE.md)
 
+### SSH 出站
+
+- 使用 `proto-ssh` 启用原生 `type: ssh` 出站。节点必须配置至少一条 Ed25519 主机公钥，密码和未加密 Ed25519 私钥均可认证。私钥支持内联内容和配置目录内的文件。SSH 仅发起 `direct-tcpip` 转发。固定版、独立 Mahoro 和 Front Door 的隔离回放覆盖认证、并发通道、重连、SOCKS5 上游拨号和认证前拒绝错误的主机公钥。[出站回放](app-cases/ssh-outbound-parity.py)
+- 内联 Provider 使用筛选和覆写后的节点类型与主机公钥。两种启动入口覆盖文件、Base64 和标准输入，共验证 24 项原生拒绝与 25 项禁用功能时的预期回退。覆写生成的 SSH 节点通过实际认证转发。运行验证覆盖 Linux。[Provider 诊断回放](app-cases/ssh-provider-policy.py)
+
 ## 后续兼容范围
 
 - Linux 的 `proto-tailscale` 可选出站支持私有 Headscale 的 IPv4 节点连接和命名 DNS。分流与递归 DNS、出口节点、子网路由、IPv6 数据连接和其他平台仍待支持。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。明文 Gun 和共享 XHTTP 的协议识别，以及 XHTTP 的明文 HTTP/1.1 头部读取仍有等待上限差异。固定版在暂停 31.5 秒后接受全部七项普通请求，Rust 在同一检查中只通过独立 XHTTP 的 HTTP/2 场景。

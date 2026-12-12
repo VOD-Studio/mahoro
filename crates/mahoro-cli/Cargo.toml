@@ -31,6 +31,7 @@ proto-tailscale = ["mahoro-outbound/proto-tailscale"]
 proto-zerotier = ["mahoro-outbound/proto-zerotier"]
 proto-mieru = ["mahoro-outbound/proto-mieru"]
 proto-sudoku = ["mahoro-outbound/proto-sudoku"]
+proto-ssh = ["mahoro-outbound/proto-ssh"]
 
 [dependencies]
 mahoro-tls.workspace = true

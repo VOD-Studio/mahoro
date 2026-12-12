@@ -123,9 +123,7 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
         )
     {
         let message = error.to_string();
-        if matches!(error, ConfigError::TailscaleProfile(_))
-            || is_provider_type_diagnostic(&message)
-        {
+        if matches!(error, ConfigError::NativeProfile(_)) || is_provider_type_diagnostic(&message) {
             return Some(report_failure(&message, failure_path));
         }
         if let Err(error) = config.raw.validate_hosts(|_| {}) {

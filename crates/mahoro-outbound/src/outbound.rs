@@ -109,6 +109,8 @@ mod shadowquic;
 mod shadowsocks_plugin;
 mod sing_mux;
 mod snell;
+#[cfg(feature = "proto-ssh")]
+mod ssh;
 mod sudoku;
 #[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
 mod tailscale;
@@ -4085,7 +4087,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Parses a proxy whose relative file references use the configuration home.
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
-const UNPORTED_PROXY_TYPES: &[&str] = &["ssh", "zerotier"];
+const UNPORTED_PROXY_TYPES: &[&str] = &["zerotier"];
 
 /// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
 /// later, when the configuration home is known.
@@ -4096,6 +4098,17 @@ pub fn validate_easytier(name: &str, decoder: &StructureDecoder<'_>) -> Result<(
     {
         let _ = (name, decoder);
         Ok(())
+    }
+}
+
+/// Validates the pinned SSH profile without opening a connection.
+pub fn validate_ssh(fields: &StructureDecoder<'_>, home: Option<&Path>) -> Result<(), String> {
+    #[cfg(feature = "proto-ssh")]
+    return ssh::validate(fields, home);
+    #[cfg(not(feature = "proto-ssh"))]
+    {
+        let _ = (fields, home);
+        Err("ssh outbound is unavailable".to_owned())
     }
 }
 
@@ -4277,6 +4290,7 @@ fn parse_base_proxy(
         )?));
     }
     if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
+        || (!crate::SSH_ENABLED && proxy_type == "ssh")
         || (!crate::TAILSCALE_ENABLED && proxy_type == "tailscale")
         || (!cfg!(feature = "proto-openvpn") && proxy_type == "openvpn")
         || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
@@ -4786,6 +4800,8 @@ fn parse_base_proxy(
             }
             adapter
         }
+        #[cfg(feature = "proto-ssh")]
+        "ssh" => Arc::new(ssh::Ssh::from_config(name, server, port, &decoder, home)?),
         "shadowquic" => Arc::new(shadowquic::ShadowQuic::from_config(
             name, server, port, &decoder,
         )?),

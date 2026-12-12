@@ -585,7 +585,7 @@ impl Tunnel {
             let provider = ProxyProvider::from_config(name, definition, home).map_err(|error| {
                 let message = format!("parse proxy provider {name} error: {error}");
                 match error {
-                    ConfigError::TailscaleProfile(_) => ConfigError::TailscaleProfile(message),
+                    ConfigError::NativeProfile(_) => ConfigError::NativeProfile(message),
                     _ => ConfigError::Validation(message),
                 }
             })?;

@@ -631,7 +631,7 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
 }
 
 fn native_profile_rejection(error: ConfigError) -> Option<ExitCode> {
-    if matches!(error, ConfigError::TailscaleProfile(_)) {
+    if matches!(error, ConfigError::NativeProfile(_)) {
         eprintln!("Parse config error: {error}");
         Some(ExitCode::FAILURE)
     } else {

@@ -17,7 +17,7 @@ use mahoro_net::interfaces::has_global_ipv6_address;
 use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
 use mahoro_outbound::outbound::{
-    HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru, validate_openvpn,
+    HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru, validate_openvpn, validate_ssh,
     validate_tailscale, validate_trusttunnel,
 };
 use mahoro_rules::cidr::IpPrefix;
@@ -87,8 +87,8 @@ pub enum ConfigError {
     Validation(String),
     /// Validation error that can be returned directly by the compatibility CLI.
     ReferenceDiagnostic(String),
-    /// A named opt-in Tailscale profile rejected by native validation.
-    TailscaleProfile(String),
+    /// An opt-in proxy profile rejected by native validation before compatibility dispatch.
+    NativeProfile(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -96,7 +96,7 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Decrypt(e) => write!(f, "decrypt config error: {e}"),
             Self::Yaml(e) => e.fmt(f),
-            Self::Validation(e) | Self::ReferenceDiagnostic(e) | Self::TailscaleProfile(e) => {
+            Self::Validation(e) | Self::ReferenceDiagnostic(e) | Self::NativeProfile(e) => {
                 f.write_str(e)
             }
         }
@@ -119,10 +119,14 @@ impl From<&str> for ConfigError {
 
 impl ConfigError {
     pub(crate) fn from_proxy(definition: &IndexMap<String, DynValue>, message: String) -> Self {
-        if mahoro_outbound::TAILSCALE_ENABLED
-            && matches!(definition.get("type"), Some(DynValue::String(kind)) if kind.eq_ignore_ascii_case("tailscale"))
-        {
-            Self::TailscaleProfile(message)
+        let native = matches!(
+            definition.get("type"),
+            Some(DynValue::String(kind))
+                if (mahoro_outbound::TAILSCALE_ENABLED && kind.eq_ignore_ascii_case("tailscale"))
+                    || (mahoro_outbound::SSH_ENABLED && kind.eq_ignore_ascii_case("ssh"))
+        );
+        if native {
+            Self::NativeProfile(message)
         } else {
             Self::Validation(message)
         }
@@ -133,7 +137,7 @@ impl ConfigError {
         match self {
             Self::Yaml(yaml::ReadError::Syntax(message))
             | Self::ReferenceDiagnostic(message)
-            | Self::TailscaleProfile(message) => Some(message),
+            | Self::NativeProfile(message) => Some(message),
             _ => None,
         }
     }
@@ -1078,11 +1082,15 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
                     HttpAdapter::validate_headers(&decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("easytier") {
                     validate_easytier(name, &decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("ssh") && mahoro_outbound::SSH_ENABLED {
+                    validate_ssh(&decoder, home).map_err(|error| {
+                        ConfigError::NativeProfile(format!("proxy {index}: {error}"))
+                    })?;
                 } else if kind.eq_ignore_ascii_case("tailscale")
                     && mahoro_outbound::TAILSCALE_ENABLED
                 {
                     let diagnostic =
-                        |error| ConfigError::TailscaleProfile(format!("proxy {index}: {error}"));
+                        |error| ConfigError::NativeProfile(format!("proxy {index}: {error}"));
                     validate_tailscale(proxy, home).map_err(diagnostic)?;
                     let needs_underlay_hooks = raw.tun.enable
                         || !raw.interface_name.is_empty()
