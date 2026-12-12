@@ -1,6 +1,7 @@
 //! OpenVPN control packet fields and length-prefixed TCP packets.
 
 pub mod push;
+pub mod tls_crypt;
 
 use std::io;
 

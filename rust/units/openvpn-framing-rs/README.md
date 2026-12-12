@@ -18,7 +18,18 @@ cmp "$unit/tests/go-wire.tsv" "$scratch/go-wire.tsv"
 cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target"
 ```
 
-Control-channel cryptography, reliable delivery, TLS sessions, the data channel and the outbound adapter are separate work.
+Reliable delivery, TLS sessions, the data channel and the outbound adapter are separate work.
+
+## tls-crypt control protection
+
+`tls_crypt::TlsCrypt` protects and opens control packets using the directional keys in the 256-byte static key. The authenticated packet ID and timestamp are returned for use by a future control session. The pinned Go TLS-crypt implementation supplies six exact vectors covering client and server resets, acknowledgment, control records spanning multiple AES blocks and a soft reset with a rotated key ID. Rust writes the same bytes and reads the resulting packets in both roles.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/tls-crypt-reference.go" > "$scratch/go-tls-crypt.tsv"
+cmp "$unit/tests/go-tls-crypt.tsv" "$scratch/go-tls-crypt.tsv"
+cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target"
+```
 
 ## Pushed configuration
 
