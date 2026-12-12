@@ -49,16 +49,17 @@ def assert_pinned_tls(port, certificate):
             time.sleep(0.025)
 
 
-def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate, *, quic=False):
+def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate, *,
+             quic=False, proxy_options=None, extra_proxies=()):
     ctl, mixed = free_ports(2)
     config = {
         "mixed-port": mixed, "mode": "rule", "ipv6": True, "log-level": "warning",
         "tls": {"custom-certifactes": [certificate.read_text()]},
-        "proxies": [{
+        "proxies": [*extra_proxies, {
             "name": OUTBOUND, "type": "trusttunnel", "server": LOOPBACK, "port": backend_port,
             "username": USER, "password": PASSWORD, "sni": SERVER_NAME,
             "quic": quic, "udp": False, "health-check": False,
-        }],
+        } | (proxy_options or {})],
         "rules": [f"MATCH,{OUTBOUND}"],
     }
     with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-client-") as folder:
@@ -130,7 +131,7 @@ def check_profiles(binary, backend_port, implementation):
         ("h2", {"alpn": ["h2", "http/1.1"]}, False),
         ("missing-h2", {"alpn": ["http/1.1"]}, False),
         ("udp", {"udp": True}, False),
-        ("quic", {"quic": True}, True),
+        ("quic", {"quic": True}, False),
         ("missing-h3", {"quic": True, "alpn": ["h2"]}, False),
         ("health-check", {"health-check": True}, True),
     ]

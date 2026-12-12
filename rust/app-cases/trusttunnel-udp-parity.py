@@ -18,16 +18,17 @@ TARGET = cases["TARGET_NAME"]
 PREFIX = b"\0\0\0"
 
 
-def exercise(binary, peer_port, dest4, alternate, dest6, certificate, limit, *, quic=False):
+def exercise(binary, peer_port, dest4, alternate, dest6, certificate, limit, *,
+             quic=False, proxy_options=None, extra_proxies=()):
     ctl, mixed = free_ports(2)
     config = {
         "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
         "hosts": {TARGET: LOCAL},
         "tls": {"custom-certifactes": [certificate.read_text()]},
-        "proxies": [
+        "proxies": [*extra_proxies,
             {"type": "trusttunnel", "name": "Tunnel", "server": LOCAL, "port": peer_port,
              "sni": SERVER, "username": cases["USER"], "password": cases["PASSWORD"],
-             "udp": True, "quic": quic},
+             "udp": True, "quic": quic} | (proxy_options or {}),
         ],
         "rules": ["MATCH,Tunnel"],
     }

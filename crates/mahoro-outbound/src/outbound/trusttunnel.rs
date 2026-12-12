@@ -1,4 +1,6 @@
-//! TrustTunnel outbound over TLS and HTTP/2.
+//! TrustTunnel outbound over HTTP/2 and HTTP/3.
+
+mod quic;
 
 use std::borrow::Cow;
 use std::io;
@@ -9,6 +11,9 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_tls::client::TlsClientOptions;
+use mahoro_transport::shadowquic::CongestionOptions;
+use mahoro_transport::sing_mux::MuxStream;
+use mahoro_transport::trusttunnel::quic::Client as QuicClient;
 use mahoro_transport::trusttunnel::{Client, Datagrams};
 
 use super::{
@@ -30,8 +35,16 @@ pub(super) struct TrustTunnel {
     routing_mark: Option<u32>,
     preference: DirectIpPreference,
     udp: bool,
-    client: Client,
+    transport: Transport,
     delays: DelayStore,
+}
+
+enum Transport {
+    Http2(Client),
+    Http3 {
+        client: QuicClient,
+        congestion: Option<CongestionOptions>,
+    },
 }
 
 pub(super) fn parse_alpn(fields: &StructureDecoder<'_>) -> Result<(bool, Vec<String>), String> {
@@ -78,7 +91,7 @@ impl TrustTunnel {
                 .map_err(|error| error.to_string())
         };
         let (quic, alpn) = parse_alpn(fields)?;
-        if quic || flag("health-check")? {
+        if flag("health-check")? {
             return Err("trusttunnel outbound is unavailable".to_owned());
         }
         let mut tls = TlsClientOptions {
@@ -102,13 +115,35 @@ impl TrustTunnel {
             Some(DynValue::ByteString(bytes)) => Ok(Cow::Borrowed(bytes.as_slice())),
             _ => Ok::<_, String>(Cow::Owned(text(key)?.unwrap_or_default().into_bytes())),
         };
-        let client = Client::new(
-            credential("username")?.as_ref(),
-            credential("password")?.as_ref(),
-            number("max-connections")?,
-            number("min-streams")?,
-            number("max-streams")?,
-        );
+        let username = credential("username")?;
+        let password = credential("password")?;
+        let max_connections = number("max-connections")?;
+        let min_streams = number("min-streams")?;
+        let max_streams = number("max-streams")?;
+        let transport = if quic {
+            Transport::Http3 {
+                client: QuicClient::new(
+                    &username,
+                    &password,
+                    max_connections,
+                    min_streams,
+                    max_streams,
+                ),
+                congestion: CongestionOptions::from_config(
+                    &text("congestion-controller")?.unwrap_or_default(),
+                    number("cwnd")?,
+                    &text("bbr-profile")?.unwrap_or_default(),
+                ),
+            }
+        } else {
+            Transport::Http2(Client::new(
+                &username,
+                &password,
+                max_connections,
+                min_streams,
+                max_streams,
+            ))
+        };
         let routing_mark = number("routing-mark")? as u32;
         Ok(Self {
             name,
@@ -120,7 +155,7 @@ impl TrustTunnel {
             routing_mark: (routing_mark != 0).then_some(routing_mark),
             preference: DirectIpPreference::from_config(&text("ip-version")?.unwrap_or_default()),
             udp: flag("udp")?,
-            client,
+            transport,
             delays: DelayStore::default(),
         })
     }
@@ -194,8 +229,19 @@ impl ProxyAdapter for TrustTunnel {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let target = metadata_to_socks_addr(metadata)?;
-            let (stream, peer) = self.client.dial(&target, || self.dial_server(ctx)).await?;
-            Ok(with_remote_ip(Box::new(stream), peer))
+            let (stream, peer): (BoxedStream, _) = match &self.transport {
+                Transport::Http2(client) => {
+                    let (stream, peer) = client.dial(&target, || self.dial_server(ctx)).await?;
+                    (Box::new(stream), peer)
+                }
+                Transport::Http3 { client, congestion } => {
+                    let (stream, peer) = client
+                        .dial(&target, || self.dial_quic(ctx, *congestion))
+                        .await?;
+                    (Box::new(stream), peer)
+                }
+            };
+            Ok(with_remote_ip(stream, peer))
         })
     }
 
@@ -206,9 +252,20 @@ impl ProxyAdapter for TrustTunnel {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
-            let (socket, peer) = self.client.listen_packets(|| self.dial_server(ctx)).await?;
+            let (socket, peer): (Box<dyn DatagramSocket>, _) = match &self.transport {
+                Transport::Http2(client) => {
+                    let (socket, peer) = client.listen_packets(|| self.dial_server(ctx)).await?;
+                    (Box::new(socket), peer)
+                }
+                Transport::Http3 { client, congestion } => {
+                    let (socket, peer) = client
+                        .listen_packets(|| self.dial_quic(ctx, *congestion))
+                        .await?;
+                    (Box::new(socket), peer)
+                }
+            };
             Ok(TrackedDatagram {
-                socket: Box::new(socket),
+                socket,
                 destination,
                 direct_ip_preference: None,
                 chain: vec![self.name.clone()],
@@ -231,7 +288,7 @@ impl ProxyAdapter for TrustTunnel {
     }
 }
 
-impl DatagramSocket for Datagrams {
+impl<S: MuxStream> DatagramSocket for Datagrams<S> {
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],

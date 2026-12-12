@@ -17,13 +17,13 @@ const IP_SIZE: usize = 16;
 const ENDPOINT_SIZE: usize = IP_SIZE + size_of::<u16>();
 const ENDPOINTS_SIZE: usize = 2 * ENDPOINT_SIZE;
 
-pub struct Datagrams {
-    reader: Mutex<PacketReader<ReadHalf<Http2Stream>>>,
-    writer: Mutex<WriteHalf<Http2Stream>>,
+pub struct Datagrams<S = Http2Stream> {
+    reader: Mutex<PacketReader<ReadHalf<S>>>,
+    writer: Mutex<WriteHalf<S>>,
 }
 
-impl Datagrams {
-    pub(super) fn new(stream: Http2Stream) -> Self {
+impl<S: AsyncRead + AsyncWrite + Unpin> Datagrams<S> {
+    pub(super) fn new(stream: S) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader: Mutex::new(PacketReader::new(reader)),
@@ -38,7 +38,9 @@ impl Datagrams {
         frame.put_u8(APP_NAME.len() as u8);
         frame.extend_from_slice(APP_NAME);
         frame.extend_from_slice(payload);
-        self.writer.lock().await.write_all(&frame).await?;
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
         Ok(payload.len())
     }
 

@@ -137,6 +137,16 @@ pub enum StreamError {
 }
 
 impl StreamError {
+    /// Returns whether the remote peer sent GOAWAY before the operation.
+    pub fn is_remote_closing(&self) -> bool {
+        matches!(self, Self::RemoteClosing)
+    }
+
+    /// Returns whether the error occurred on the connection.
+    pub fn is_connection_error(&self) -> bool {
+        matches!(self, Self::ConnectionError(_))
+    }
+
     /// Returns if the error is H3_NO_ERROR
     pub fn is_h3_no_error(&self) -> bool {
         match self {
