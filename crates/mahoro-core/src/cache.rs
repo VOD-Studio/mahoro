@@ -243,7 +243,15 @@ impl CacheStore {
 
     /// Loads all persisted `group -> selected` entries (empty if `store_selected` is disabled).
     pub fn selected_map(&self) -> Result<HashMap<String, String>, CacheError> {
-        if !self.store_selected() {
+        self.selected_map_for(self.store_selected())
+    }
+
+    /// Reads selections using the profile being built during configuration reload.
+    pub(crate) fn selected_map_for(
+        &self,
+        store_selected: bool,
+    ) -> Result<HashMap<String, String>, CacheError> {
+        if !store_selected {
             return Ok(HashMap::new());
         }
         let read_txn = self

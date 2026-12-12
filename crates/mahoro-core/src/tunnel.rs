@@ -448,7 +448,7 @@ impl Tunnel {
         }
         let saved_selected = cache
             .as_deref()
-            .and_then(|c| c.selected_map().ok())
+            .and_then(|cache| cache.selected_map_for(raw.profile.store_selected).ok())
             .unwrap_or_default();
         let mut proxy_providers = ProxyProviders::new();
         for (name, definition) in &raw.proxy_providers {
