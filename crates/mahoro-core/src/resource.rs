@@ -9,6 +9,7 @@ use mahoro_outbound::adapter::{BoxFuture, ProxyDialer};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -16,9 +17,43 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::dial_proxy::RuntimeProxyDialer;
+
+pub(crate) const PROVIDER_LOAD_CONCURRENCY: usize = if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+)) {
+    usize::MAX
+} else if cfg!(target_arch = "mips") {
+    1
+} else {
+    5
+};
+
+/// Waits for every provider in a loading phase and bounds the number of active jobs.
+pub(crate) async fn load_providers(
+    phase: &str,
+    limit: usize,
+    jobs: impl IntoIterator<Item = impl Future<Output = ()> + Send + 'static>,
+) {
+    let mut loading = JoinSet::new();
+    for job in jobs {
+        if loading.len() == limit
+            && let Some(Err(error)) = loading.join_next().await
+        {
+            eprintln!("initialize {phase} provider task: {error}");
+        }
+        loading.spawn(job);
+    }
+    while let Some(result) = loading.join_next().await {
+        if let Err(error) = result {
+            eprintln!("initialize {phase} provider task: {error}");
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResourceFile {
@@ -241,5 +276,61 @@ impl ProviderFileWatcher {
             _watcher: watcher,
             task,
         }))
+    }
+}
+
+#[cfg(test)]
+mod provider_loading_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::sync::{Semaphore, mpsc};
+
+    use super::load_providers;
+
+    #[tokio::test]
+    async fn provider_slots_refill_without_waiting_for_the_rest_of_the_phase() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for limit in [1, 5, usize::MAX] {
+                let (started, mut arrivals) = mpsc::unbounded_channel();
+                let release = Arc::new(Semaphore::new(0));
+                let loading = tokio::spawn(load_providers(
+                    "test",
+                    limit,
+                    (0..8).map({
+                        let release = release.clone();
+                        move |index| {
+                            let started = started.clone();
+                            let release = release.clone();
+                            async move {
+                                started.send(index).unwrap();
+                                release.acquire().await.unwrap().forget();
+                            }
+                        }
+                    }),
+                ));
+                let initial = limit.min(8);
+                let mut seen = Vec::new();
+                for _ in 0..initial {
+                    seen.push(arrivals.recv().await.unwrap());
+                }
+                for _ in initial..8 {
+                    tokio::task::yield_now().await;
+                    assert!(
+                        arrivals.try_recv().is_err(),
+                        "provider ran outside its slot"
+                    );
+                    release.add_permits(1);
+                    seen.push(arrivals.recv().await.unwrap());
+                }
+                assert!(!loading.is_finished());
+                release.add_permits(initial);
+                loading.await.unwrap();
+                seen.sort_unstable();
+                assert_eq!(seen, (0..8).collect::<Vec<_>>());
+            }
+        })
+        .await
+        .unwrap();
     }
 }

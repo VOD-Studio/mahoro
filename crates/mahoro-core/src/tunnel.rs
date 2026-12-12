@@ -47,7 +47,9 @@ use crate::geo_runtime::GeoRuntime;
 use crate::process::find_process;
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::http::HttpSettings;
-use crate::resource::{ProviderFileWatcher, report_update};
+use crate::resource::{
+    PROVIDER_LOAD_CONCURRENCY, ProviderFileWatcher, load_providers, report_update,
+};
 use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
@@ -678,37 +680,36 @@ impl Tunnel {
             }
             Err(error) => eprintln!("watch proxy providers: {error}"),
         }
-        let mut loading = tokio::task::JoinSet::new();
-        for provider in self.proxy_providers.values() {
-            let provider = provider.clone();
-            loading.spawn(async move {
-                if let Err(error) = provider.initialize_local().await {
-                    eprintln!("initialize proxy provider {}: {error}", provider.name());
+        let local: Vec<_> = self
+            .proxy_providers
+            .values()
+            .map(|provider| {
+                let provider = provider.clone();
+                async move {
+                    if let Err(error) = provider.initialize_local().await {
+                        eprintln!("initialize proxy provider {}: {error}", provider.name());
+                    }
                 }
-            });
-        }
-        while let Some(result) = loading.join_next().await {
-            if let Err(error) = result {
-                eprintln!("initialize proxy provider task: {error}");
-            }
-        }
-        for provider in self.proxy_providers.values() {
-            let provider = provider.clone();
-            let tunnel = self.clone();
-            loading.spawn(async move {
-                if let Err(error) = provider
-                    .initialize_http(&tunnel, &tunnel.provider_http)
-                    .await
-                {
-                    eprintln!("initialize proxy provider {}: {error}", provider.name());
+            })
+            .collect();
+        load_providers("proxy", PROVIDER_LOAD_CONCURRENCY, local).await;
+        let remote: Vec<_> = self
+            .proxy_providers
+            .values()
+            .map(|provider| {
+                let provider = provider.clone();
+                let tunnel = self.clone();
+                async move {
+                    if let Err(error) = provider
+                        .initialize_http(&tunnel, &tunnel.provider_http)
+                        .await
+                    {
+                        eprintln!("initialize proxy provider {}: {error}", provider.name());
+                    }
                 }
-            });
-        }
-        while let Some(result) = loading.join_next().await {
-            if let Err(error) = result {
-                eprintln!("initialize HTTP proxy provider task: {error}");
-            }
-        }
+            })
+            .collect();
+        load_providers("HTTP proxy", PROVIDER_LOAD_CONCURRENCY, remote).await;
         for (name, provider) in self.proxy_providers.iter() {
             if let Some(interval) = provider.health_interval() {
                 self.schedule_proxy_health_check(provider, interval);
@@ -754,22 +755,21 @@ impl Tunnel {
     }
 
     async fn initialize_rule_providers(self: &Arc<Self>) {
-        let mut loading = tokio::task::JoinSet::new();
-        for (name, provider) in &self.rule_providers {
-            let provider = provider.clone();
-            let name = name.clone();
-            let tunnel = self.clone();
-            loading.spawn(async move {
-                if let Err(error) = provider.initialize(&tunnel, &tunnel.provider_http).await {
-                    eprintln!("initialize rule provider {name}: {error}");
+        let providers: Vec<_> = self
+            .rule_providers
+            .iter()
+            .map(|(name, provider)| {
+                let provider = provider.clone();
+                let name = name.clone();
+                let tunnel = self.clone();
+                async move {
+                    if let Err(error) = provider.initialize(&tunnel, &tunnel.provider_http).await {
+                        eprintln!("initialize rule provider {name}: {error}");
+                    }
                 }
-            });
-        }
-        while let Some(result) = loading.join_next().await {
-            if let Err(error) = result {
-                eprintln!("initialize rule provider task: {error}");
-            }
-        }
+            })
+            .collect();
+        load_providers("rule", PROVIDER_LOAD_CONCURRENCY, providers).await;
         // Bundle extraction can create provider files and their parent directories.
         match ProviderFileWatcher::start(self.rule_providers.values(), self.proxy_dialer.clone()) {
             Ok(watcher) => {
