@@ -1,0 +1,102 @@
+[
+  {
+    "chunk": "415554485f50454e44",
+    "name": "continuation",
+    "state": "pending"
+  },
+  {
+    "chunk": "494e472c74696d656f757420373500494e464f5f5052452c6e6f746500505553485f5245504c592c6966636f6e6669672031302e322e",
+    "name": "continuation",
+    "state": "pending",
+    "timeout": 75
+  },
+  {
+    "chunk": "302e37203235352e3235352e3235352e302c726f7574652031302e342e302e30203235352e3235352e302e302c646863702d6f7074696f6e20444e5320312e312e312e312c706565722d69642034322c646174612d63697068657273204145532d3235362d47434d3a4145532d3132382d47434d2c72656469726563742d6761746577617920646566312c707573682d636f6e74696e756174696f6e203200",
+    "name": "continuation",
+    "state": "pending",
+    "timeout": 75
+  },
+  {
+    "block_ipv6": true,
+    "chunk": "505553485f5245504c592c6966636f6e6669672d6970763620666430303a3a372f36342c726f7574652031302e342e302e30203235352e3235352e302e302c726f7574652d6970763620666430313a3a2f36342c646863702d6f7074696f6e20444e5320312e312e312e312c646863702d6f7074696f6e20444e5320323030313a6462383a3a35332c646174612d63697068657273204145532d3132382d47434d2c636970686572204145532d3132382d47434d2c626c6f636b2d697076362c617574682d746f6b656e2d75736572205a6d6c34644856795a513d3d2c617574682d746f6b656e20666978747572652d746f6b656e2c707573682d636f6e74696e756174696f6e203100494e464f",
+    "cipher": "AES-128-GCM",
+    "ciphers": [
+      "AES-256-GCM",
+      "AES-128-GCM"
+    ],
+    "continuation": 1,
+    "dns": [
+      "1.1.1.1",
+      "2001:db8::53"
+    ],
+    "name": "continuation",
+    "peer": 42,
+    "prefixes": [
+      "10.2.0.7/24",
+      "fd00::7/64"
+    ],
+    "redirect": true,
+    "routes": [
+      "10.4.0.0/16",
+      "fd01::/64"
+    ],
+    "state": "ready",
+    "tail": "494e464f",
+    "timeout": 75,
+    "token": "fixture-token",
+    "token_user": "fixture"
+  },
+  {
+    "chunk": "415554485f50454e44494e4700",
+    "name": "pending-only",
+    "state": "pending",
+    "timeout": 60
+  },
+  {
+    "chunk": "415554485f50454e44494e472c74696d656f7574203130303030303030303030303030303030303030303030303030303000",
+    "name": "pending-only",
+    "state": "pending",
+    "timeout": 1800
+  },
+  {
+    "chunk": "415554485f50454e44494e472c74696d656f7574203000",
+    "name": "pending-only",
+    "state": "pending",
+    "timeout": 0
+  },
+  {
+    "block_ipv6": false,
+    "chunk": "505553485f5245504c592c6966636f6e6669672031302e322e302e38203235352e3235352e3235352e3000",
+    "cipher": "",
+    "ciphers": null,
+    "continuation": 0,
+    "dns": null,
+    "name": "pending-only",
+    "peer": 16777215,
+    "prefixes": [
+      "10.2.0.8/24"
+    ],
+    "redirect": false,
+    "routes": null,
+    "state": "ready",
+    "tail": "",
+    "timeout": 0,
+    "token": "",
+    "token_user": ""
+  },
+  {
+    "chunk": "415554485f4641",
+    "name": "authentication-failure",
+    "state": "pending"
+  },
+  {
+    "chunk": "494c45442c6669787475726500505553485f5245504c592c6966636f6e6669672031302e322e302e38203235352e3235352e3235352e3000",
+    "name": "authentication-failure",
+    "state": "auth"
+  },
+  {
+    "chunk": "494e464f2c6e6f746500524553544152542c6669787475726500",
+    "name": "server-closure",
+    "state": "closed"
+  }
+]

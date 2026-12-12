@@ -1,11 +1,14 @@
 //! Configuration received from the OpenVPN control channel.
 
+mod stream;
+
 use std::net::IpAddr;
 use std::{fmt, io};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use ipnet::{IpNet, Ipv4Net};
+pub use stream::PushStream;
 
 pub const PEER_ID_UNSET: u32 = 0x00ff_ffff;
 
@@ -78,6 +81,28 @@ impl PushReply {
         (!self.auth_token.is_empty()).then_some((&self.auth_token_user, &self.auth_token))
     }
 
+    fn merge_segment(&mut self, next: Self) {
+        append_unique(&mut self.prefixes, next.prefixes);
+        append_unique(&mut self.routes, next.routes);
+        append_unique(&mut self.dns, next.dns);
+        append_unique(&mut self.data_ciphers, next.data_ciphers);
+        if next.peer_id != PEER_ID_UNSET {
+            self.peer_id = next.peer_id;
+        }
+        if !next.cipher.is_empty() {
+            self.cipher = next.cipher;
+        }
+        self.redirect |= next.redirect;
+        self.block_ipv6 |= next.block_ipv6;
+        self.continuation = next.continuation;
+        if !next.auth_token_user.is_empty() {
+            self.auth_token_user = next.auth_token_user;
+        }
+        if !next.auth_token.is_empty() {
+            self.auth_token = next.auth_token;
+        }
+    }
+
     fn apply_option(&mut self, option: &str) -> io::Result<()> {
         let mut fields = option.split_whitespace();
         match (fields.next(), fields.next(), fields.next()) {
@@ -136,6 +161,18 @@ impl PushReply {
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn append_unique<T: PartialEq>(previous: &mut Vec<T>, next: Vec<T>) {
+    if previous.is_empty() {
+        *previous = next;
+    } else {
+        for item in next {
+            if !previous.contains(&item) {
+                previous.push(item);
+            }
+        }
     }
 }
 

@@ -165,3 +165,21 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-push.json" "$scratch/go-push.json"
 cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target"
 ```
+
+`PushStream` assembles NUL-delimited control text across TLS reads, preserving incomplete tails and merging PUSH_REPLY continuation segments in wire order. A pinned Go overlay records eleven steps covering a split AUTH_PENDING, timeout bounds, split and coalesced replies, authentication failure and server closure.
+
+```sh
+python3 - "$PWD/reference/mihomo/transport/openvpn/mahoro_push_stream_test.go" \
+  "$unit/tests/push-stream-reference_test.go" "$scratch/push-stream-overlay.json" <<'PYCODE'
+import json, sys
+from pathlib import Path
+virtual, fixture, output = sys.argv[1:]
+Path(output).write_text(json.dumps({"Replace": {virtual: fixture}}))
+PYCODE
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo test -mod=readonly \
+  -overlay "$scratch/push-stream-overlay.json" ./transport/openvpn \
+  -run '^TestMahoroPushStreamReference$' -v -count=1 > "$scratch/go-push-stream.log"
+sed -n '/^GO_PUSH_STREAM_BEGIN$/,/^GO_PUSH_STREAM_END$/{ /^GO_PUSH_STREAM_/d; p; }' \
+  "$scratch/go-push-stream.log" > "$scratch/go-push-stream.json"
+cmp "$unit/tests/go-push-stream.json" "$scratch/go-push-stream.json"
+```
