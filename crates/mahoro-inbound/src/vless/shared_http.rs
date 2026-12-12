@@ -47,6 +47,7 @@ impl SharedHttp {
                     proxy: &self.proxy,
                 },
                 self.current_tunnel.as_ref(),
+                self.current_tunnel.clone(),
             )
             .await
     }

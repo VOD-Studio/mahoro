@@ -1158,7 +1158,10 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone())
                 .await
             {
-                if let Authentication::Vless { service, .. } = auth
+                if let Authentication::Vless {
+                    service,
+                    current_tunnel,
+                } = auth
                     && config.grpc_service_name.is_empty()
                     && config.websocket_path.is_empty()
                     && config.xhttp.is_none()
@@ -1170,6 +1173,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             connection,
                             route(config),
                             current.running.tunnel.clone(),
+                            current_tunnel.clone(),
                         )
                         .await;
                     return;
@@ -1179,7 +1183,10 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
         Some(tls::Acceptor::Rustls(tls_config)) => {
-            if let Authentication::Vless { service, .. } = auth
+            if let Authentication::Vless {
+                service,
+                current_tunnel,
+            } = auth
                 && config.grpc_service_name.is_empty()
                 && config.websocket_path.is_empty()
                 && config.xhttp.is_none()
@@ -1197,6 +1204,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             connection,
                             route(config),
                             current.running.tunnel.clone(),
+                            current_tunnel.clone(),
                         )
                         .await;
                 }
@@ -1210,7 +1218,10 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         #[cfg(feature = "controller-ech")]
         Some(tls::Acceptor::Ech(acceptor)) => {
-            if let Authentication::Vless { service, .. } = auth
+            if let Authentication::Vless {
+                service,
+                current_tunnel,
+            } = auth
                 && config.grpc_service_name.is_empty()
                 && config.websocket_path.is_empty()
                 && config.xhttp.is_none()
@@ -1223,6 +1234,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             connection,
                             route(config),
                             current.running.tunnel.clone(),
+                            current_tunnel.clone(),
                         )
                         .await;
                 }
@@ -1383,7 +1395,9 @@ where
                     )
                     .await;
             }
-            return service.handle_tcp(stream, connection, route, tunnel).await;
+            return service
+                .handle_tcp(stream, connection, route, tunnel, current_tunnel.clone())
+                .await;
         }
         Authentication::Vmess {
             service,

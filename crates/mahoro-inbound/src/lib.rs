@@ -70,7 +70,7 @@ impl ProxyConnection {
     }
 }
 
-/// Resolves the active tunnel when a stream opens on an accepted HTTP carrier.
+/// Resolves the active tunnel when a logical stream starts.
 pub type CurrentTunnel = Arc<dyn Fn() -> Arc<Tunnel> + Send + Sync>;
 
 /// Inbound name and optional routing overrides for a proxy listener.

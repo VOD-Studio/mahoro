@@ -35,11 +35,19 @@ pub use crate::{ProxyConnection as TrojanConnection, ProxyHttpOptions as TrojanH
 struct MuxContext {
     options: MuxOptions,
     carrier: Carrier,
+    current_tunnel: Option<CurrentTunnel>,
 }
 
 impl MuxContext {
     fn nested(self, carrier: Carrier) -> Self {
         Self { carrier, ..self }
+    }
+
+    fn child_tunnel(&self, tunnel: Arc<Tunnel>) -> Arc<Tunnel> {
+        match &self.current_tunnel {
+            Some(current) => current(),
+            None => tunnel,
+        }
     }
 }
 
@@ -197,6 +205,7 @@ where
     let mux = MuxContext {
         options: auth.mux,
         carrier,
+        current_tunnel: None,
     };
     let tunnel = current_tunnel();
     if command == CMD_MUX {
@@ -291,7 +300,14 @@ fn relay_tcp<'a>(
             .await;
         }
         if metadata.host == vmess_mux::DESTINATION {
-            return relay_vmess_mux(stream, metadata, mux.options, tunnel).await;
+            return relay_vmess_mux_with_routes(
+                stream,
+                metadata,
+                mux.options,
+                tunnel,
+                mux.current_tunnel,
+            )
+            .await;
         }
         tunnel.handle_tcp(stream, metadata).await
     })
@@ -306,9 +322,23 @@ pub(crate) async fn relay_vmess_mux<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    relay_vmess_mux_with_routes(stream, metadata, options, tunnel, None).await
+}
+
+pub(crate) async fn relay_vmess_mux_with_routes<IO>(
+    stream: IO,
+    metadata: Metadata,
+    options: MuxOptions,
+    tunnel: Arc<Tunnel>,
+    current_tunnel: Option<CurrentTunnel>,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mux = MuxContext {
         options,
         carrier: Carrier::nested("*vmess.serverMuxConn", "*vmess.serverMuxConn"),
+        current_tunnel,
     };
     vmess_mux::serve(stream, move |child| {
         relay_vmess_child(child, metadata.clone(), mux.clone(), tunnel.clone())
@@ -337,9 +367,21 @@ pub(crate) async fn relay_sing_tcp(
     connection: ProxyConnection,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
+    relay_sing_tcp_with_routes(stream, metadata, options, connection, tunnel, None).await
+}
+
+pub(crate) async fn relay_sing_tcp_with_routes(
+    stream: &mut dyn MuxStream,
+    metadata: Metadata,
+    options: MuxOptions,
+    connection: ProxyConnection,
+    tunnel: Arc<Tunnel>,
+    current_tunnel: Option<CurrentTunnel>,
+) -> io::Result<()> {
     let mux = MuxContext {
         options,
         carrier: connection.brutal,
+        current_tunnel,
     };
     relay_tcp(stream, metadata, mux, tunnel).await
 }
@@ -374,6 +416,7 @@ async fn relay_mux_child<IO>(
                     sing_mux::Protocol::Yamux => "*yamux.Stream",
                     sing_mux::Protocol::H2Mux => "*mux.httpConn",
                 };
+                let tunnel = mux.child_tunnel(tunnel);
                 let mux = mux.nested(Carrier::nested("*mux.serverConn", top));
                 relay_tcp(&mut stream, metadata, mux, tunnel).await
             }
@@ -400,6 +443,7 @@ async fn relay_vmess_child(
                 .src_ip
                 .map(|ip| SocketAddr::new(ip, metadata.src_port));
             set_target(&mut metadata, target);
+            let tunnel = mux.child_tunnel(tunnel);
             relay_tcp(&mut stream, metadata, mux, tunnel).await
         }
         vmess_mux::Child::Udp(reader, writer) => {

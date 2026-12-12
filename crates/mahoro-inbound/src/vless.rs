@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{relay_fixed_udp, relay_sing_tcp, relay_vmess_mux};
+use crate::trojan::{relay_fixed_udp, relay_sing_tcp_with_routes, relay_vmess_mux_with_routes};
 use crate::web_upgrade::{self, ProxyHttp};
 use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
@@ -90,7 +90,13 @@ impl VlessService {
     ) -> io::Result<()> {
         let Some(server) = &self.xhttp else {
             return self
-                .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                .handle_tcp_current(
+                    stream,
+                    connection,
+                    route,
+                    current_tunnel.as_ref(),
+                    current_tunnel.clone(),
+                )
                 .await;
         };
         if !options.websocket_path.is_empty() || !options.grpc_service.is_empty() {
@@ -122,7 +128,13 @@ impl VlessService {
                         proxy: &proxy,
                     };
                     let _ = listener
-                        .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                        .handle_tcp_current(
+                            stream,
+                            connection,
+                            route,
+                            current_tunnel.as_ref(),
+                            current_tunnel.clone(),
+                        )
                         .await;
                 }
             })
@@ -144,7 +156,13 @@ impl VlessService {
             }
             Some(ProxyHttp::Upgrade(mut stream)) => {
                 let result = self
-                    .handle_tcp_current(&mut stream, connection, route, current_tunnel.as_ref())
+                    .handle_tcp_current(
+                        &mut stream,
+                        connection,
+                        route,
+                        current_tunnel.as_ref(),
+                        current_tunnel.clone(),
+                    )
                     .await;
                 stream.finish().await;
                 result
@@ -198,7 +216,13 @@ impl VlessService {
                     proxy: &proxy,
                 };
                 let _ = listener
-                    .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                    .handle_tcp_current(
+                        stream,
+                        connection,
+                        route,
+                        current_tunnel.as_ref(),
+                        current_tunnel.clone(),
+                    )
                     .await;
             }
         })
@@ -211,8 +235,9 @@ impl VlessService {
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
+        mux_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
-        self.handle_tcp_current(stream, connection, route, move || tunnel)
+        self.handle_tcp_current(stream, connection, route, move || tunnel, mux_tunnel)
             .await
     }
 
@@ -222,11 +247,12 @@ impl VlessService {
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+        mux_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
         if let Some(decryption) = &self.decryption {
             let stream = decryption.handshake(stream).await?;
             return self
-                .handle_vless_stream(stream, connection, route, current_tunnel)
+                .handle_vless_stream(stream, connection, route, current_tunnel, mux_tunnel)
                 .await;
         }
         self.handle_vless_stream(
@@ -234,6 +260,7 @@ impl VlessService {
             connection,
             route,
             current_tunnel,
+            mux_tunnel,
         )
         .await
     }
@@ -244,15 +271,16 @@ impl VlessService {
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
+        mux_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
         if let Some(decryption) = &self.decryption {
             stream.enable_bulk_tls();
             let stream = decryption.handshake(stream).await?;
             return self
-                .handle_vless_stream(stream, connection, route, move || tunnel)
+                .handle_vless_stream(stream, connection, route, move || tunnel, mux_tunnel)
                 .await;
         }
-        self.handle_vless_stream(stream, connection, route, move || tunnel)
+        self.handle_vless_stream(stream, connection, route, move || tunnel, mux_tunnel)
             .await
     }
 
@@ -262,6 +290,7 @@ impl VlessService {
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+        mux_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
         let request = vless::read_request_header(&mut stream).await?;
         let (username, user_flow) = self.users.get(request.uuid.as_bytes()).ok_or_else(|| {
@@ -304,13 +333,30 @@ impl VlessService {
                 })?;
                 match request.command {
                     CMD_TCP => {
-                        relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await
+                        relay_sing_tcp_with_routes(
+                            &mut stream,
+                            metadata,
+                            self.mux,
+                            connection,
+                            tunnel,
+                            Some(mux_tunnel),
+                        )
+                        .await
                     }
                     CMD_UDP => Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("{FLOW_VISION} flow does not support UDP"),
                     )),
-                    CMD_MUX => relay_vmess_mux(stream, metadata, self.mux, tunnel).await,
+                    CMD_MUX => {
+                        relay_vmess_mux_with_routes(
+                            stream,
+                            metadata,
+                            self.mux,
+                            tunnel,
+                            Some(mux_tunnel),
+                        )
+                        .await
+                    }
                     command => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unknown command: {command}"),
@@ -322,10 +368,27 @@ impl VlessService {
                 let mut stream = ResponsePrefix::with_header(stream, [vless::VERSION, 0]);
                 match request.command {
                     CMD_TCP => {
-                        relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await
+                        relay_sing_tcp_with_routes(
+                            &mut stream,
+                            metadata,
+                            self.mux,
+                            connection,
+                            tunnel,
+                            Some(mux_tunnel),
+                        )
+                        .await
                     }
                     CMD_UDP => relay_fixed_udp(stream, metadata, target, tunnel).await,
-                    CMD_MUX => relay_vmess_mux(stream, metadata, self.mux, tunnel).await,
+                    CMD_MUX => {
+                        relay_vmess_mux_with_routes(
+                            stream,
+                            metadata,
+                            self.mux,
+                            tunnel,
+                            Some(mux_tunnel),
+                        )
+                        .await
+                    }
                     command => Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unknown command: {command}"),
