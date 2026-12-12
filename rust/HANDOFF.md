@@ -650,7 +650,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - 控制面 HTTPS 在证书与私钥均省略时生成内存中的 RSA-2048 自签名证书。每次启动监听器生成一组凭据，同时应用配置中的客户端证书策略和 Bearer 鉴权。只提供一项凭据时，HTTPS 不启动，其他监听器可以继续服务。[缺省证书实机对照](app-cases/controller-default-cert-parity.py)
 - Linux 的 `controller-ech` 构建支持 HTTPS 控制面的 `tls.ech-key`，需要带 ECH 的 OpenSSL 4.0+。支持 Go 和 Rust 生成的内联或文件密钥、多把密钥共享同一 config ID、密钥与证书独立热换，以及 mTLS 和 Bearer 鉴权。旧 ECH 密钥被拒绝时沿用参考实现的空重试列表。[ECH 握手实机对照](app-cases/controller-ech-parity.py)
 - [历史 Whole-App Replay](app-cases/replay-report.md) 对 Front Door 为 **20/20**，回退率 **0.0% (0/20)**。独立二进制也通过 **20/20**，包括四个 MRS 转换用例。Mahoro 品牌版本格式见 [ADR-006](DECISIONS.md#adr-006-品牌标识与第三方-gui面板版本兼容)。
-- `rust-anything obligations . --check` 报告 **6 blockers**，均为工具无法证明完整、需要人工签认的 Go 检测族。16 个 CLI 参数已绑定到现有回放，缺少用例的义务为 **0**，waived 和 attested 均为 **0**。[CLI 回放绑定](obligations-bindings.toml)
+- 在隔离目录中扫描固定版 Go 的 CLI 入口时，16 个参数均有现有回放，未绑定的义务为 **0**，仍有 **6** 个检测族待确认。扫描同一版本的完整 Go 源码时，工具另列出 **1,172** 条导出函数和 **1,300** 条错误路径义务，待与单元和实机对照建立映射。两次扫描的 waived 和 attested 数均为 **0**。[CLI 回放绑定](obligations-bindings.toml)
 
 复现实机对照
 
