@@ -265,6 +265,7 @@ pub enum ProxyType {
     Masque,
     OpenVpn,
     EasyTier,
+    Tailscale,
     Selector,
     Fallback,
     UrlTest,
@@ -306,6 +307,7 @@ impl ProxyType {
             Self::Masque => "Masque",
             Self::OpenVpn => "OpenVPN",
             Self::EasyTier => "EasyTier",
+            Self::Tailscale => "Tailscale",
             Self::Selector => "Selector",
             Self::Fallback => "Fallback",
             Self::UrlTest => "URLTest",
@@ -620,7 +622,10 @@ impl DialContext {
         context
     }
 
-    #[cfg(feature = "proto-wireguard")]
+    #[cfg(any(
+        feature = "proto-wireguard",
+        all(target_os = "linux", feature = "proto-tailscale")
+    ))]
     pub(crate) fn has_upstream_proxy(&self) -> bool {
         self.upstream_proxy.is_some()
     }

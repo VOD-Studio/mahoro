@@ -12,6 +12,7 @@ path = "src/main.rs"
 [features]
 android-cmfa = ["mahoro-cli/android-cmfa"]
 controller-ech = ["mahoro-cli/controller-ech"]
+proto-tailscale = ["mahoro-cli/proto-tailscale"]
 
 [dependencies]
 clap = "4"
@@ -24,6 +25,7 @@ mahoro-rules = { path = "../../crates/mahoro-rules" }
 [workspace]
 
 [patch.crates-io]
+geiserx_ts_netstack_smoltcp_core = { path = "../../vendor/geiserx-ts-netstack-smoltcp-core" }
 tcpip = { path = "../../vendor/tcpip" }
 zstd = { path = "../../crates/mahoro-zstd" }
 h2 = { path = "../../vendor/h2" }

@@ -63,6 +63,18 @@ pub trait UpstreamRouter: Debug + Send + Sync {
         })
     }
 
+    fn exchange_tailscale<'a>(
+        &'a self,
+        name: &'a str,
+        _request: &'a Message,
+    ) -> DnsIo<'a, Message> {
+        Box::pin(async move {
+            Err(io::Error::other(format!(
+                "proxy {name:?} does not provide Tailscale DNS"
+            )))
+        })
+    }
+
     fn connect<'a>(
         &'a self,
         route: &'a str,

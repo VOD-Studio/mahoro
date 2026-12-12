@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -17,7 +18,7 @@ use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
 use mahoro_outbound::outbound::{
     HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru, validate_openvpn,
-    validate_trusttunnel,
+    validate_tailscale, validate_trusttunnel,
 };
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::parser::parse_rule_line;
@@ -86,6 +87,8 @@ pub enum ConfigError {
     Validation(String),
     /// Validation error that can be returned directly by the compatibility CLI.
     ReferenceDiagnostic(String),
+    /// A named opt-in Tailscale profile rejected by native validation.
+    TailscaleProfile(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -93,7 +96,9 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Decrypt(e) => write!(f, "decrypt config error: {e}"),
             Self::Yaml(e) => e.fmt(f),
-            Self::Validation(e) | Self::ReferenceDiagnostic(e) => f.write_str(e),
+            Self::Validation(e) | Self::ReferenceDiagnostic(e) | Self::TailscaleProfile(e) => {
+                f.write_str(e)
+            }
         }
     }
 }
@@ -104,9 +109,9 @@ impl ConfigError {
     /// Returns a diagnostic ready for a reference-compatible entry point.
     pub fn compatibility_diagnostic(&self) -> Option<&str> {
         match self {
-            Self::Yaml(yaml::ReadError::Syntax(message)) | Self::ReferenceDiagnostic(message) => {
-                Some(message)
-            }
+            Self::Yaml(yaml::ReadError::Syntax(message))
+            | Self::ReferenceDiagnostic(message)
+            | Self::TailscaleProfile(message) => Some(message),
             _ => None,
         }
     }
@@ -940,6 +945,15 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).
 pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
+    parse_with_home(buf, None)
+}
+
+/// Parses and validates a configuration using its actual home for owned paths.
+pub fn parse_and_validate_at(buf: &[u8], home: &Path) -> Result<ValidatedConfig, ConfigError> {
+    parse_with_home(buf, Some(home))
+}
+
+fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, ConfigError> {
     let mut raw = unmarshal_raw_config(buf)?;
     let tunnels = raw
         .tunnels
@@ -1042,6 +1056,24 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     HttpAdapter::validate_headers(&decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("easytier") {
                     validate_easytier(name, &decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("tailscale")
+                    && mahoro_outbound::TAILSCALE_ENABLED
+                {
+                    let diagnostic =
+                        |error| ConfigError::TailscaleProfile(format!("proxy {index}: {error}"));
+                    validate_tailscale(proxy, home).map_err(diagnostic)?;
+                    let needs_underlay_hooks = raw.tun.enable
+                        || !raw.interface_name.is_empty()
+                        || raw.effective_routing_mark() != 0
+                        || raw.disable_keep_alive
+                        || raw.keep_alive_idle != 0
+                        || raw.keep_alive_interval != 0
+                        || !raw.tls.custom_certificates.is_empty();
+                    if needs_underlay_hooks {
+                        return Err(diagnostic(
+                            "Tailscale cannot apply the configured Mahoro underlay socket or certificate policy".to_owned(),
+                        ));
+                    }
                 } else if kind.eq_ignore_ascii_case("trusttunnel") {
                     validate_trusttunnel(&decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("mieru") {

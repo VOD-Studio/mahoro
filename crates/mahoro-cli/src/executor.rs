@@ -1085,10 +1085,11 @@ impl Executor {
         mahoro_net::interfaces::flush_interface_cache();
         Tunnel::prepare_geodata(&config, &self.home).await?;
         let forwarding = old.tunnel.suspend_forwarding();
-        let tunnel = Tunnel::from_validated_config_at(
+        let tunnel = Tunnel::reload_validated_config_at(
             &config,
             Some(self.cache.clone()),
-            old.tunnel.stats().clone(),
+            &old.tunnel,
+            &old.raw,
             &self.home,
         )?;
         tunnel.set_outbound_logger(self.outbound_logs.clone());

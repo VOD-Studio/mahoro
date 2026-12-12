@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Named Tailscale parity using two real, offline Headscale nodes.
+
+Build the seed with the pinned Go module, e.g. from reference/mihomo:
+    go build -o /var/tmp/mahoro-tail-peer ../../rust/app-cases/fixtures/tailscale/peer.go
+
+Pass locally available Headscale 0.29.8, pinned Go, and opt-in Rust binaries.
+This Linux test re-execs in a private user/network namespace without default routes.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import runpy
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+CASES = Path(__file__).resolve().parent
+LOCAL_IP = "10.84.50.1"
+DOMAIN = "peers.mahoro.test"
+
+
+def port(bind=LOCAL_IP):
+    with socket.socket() as sock:
+        sock.bind((bind, 0))
+        return sock.getsockname()[1]
+
+
+def wait_until(operation, name, timeout=30):
+    deadline = time.monotonic() + timeout
+    error = None
+    while time.monotonic() < deadline:
+        try:
+            return operation()
+        except (OSError, AssertionError, ValueError) as exc:
+            error = exc
+            time.sleep(0.25)
+    raise RuntimeError(f"{name} timed out") from error
+
+
+def command(args, **options):
+    return subprocess.run(args, check=True, **options)
+
+
+def read_text_from(child, timeout):
+    assert select.select([child.stdout], [], [], timeout)[0], "peer readiness timed out"
+    line = child.stdout.readline()
+    assert line, "peer closed before readiness"
+    return json.loads(line)
+
+
+def dns_query(port, name, qtype, expected=None, rcode=0):
+    labels = [part.encode("ascii") for part in name.split(".")]
+    qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
+    request = struct.pack("!HHHHHH", 0x6A14, 0x0100, 1, 0, 0, 0)
+    wire = request + qname + struct.pack("!HH", qtype, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(3)
+        client.sendto(wire, ("127.0.0.1", port))
+        response, _ = client.recvfrom(4096)
+    dns_id, flags, _, answers, _, _ = struct.unpack("!HHHHHH", response[:12])
+    assert (dns_id, flags & 0xF) == (0x6A14, rcode), (name, qtype, response.hex())
+    if expected is None:
+        assert answers == 0, response.hex()
+    else:
+        assert answers == 1 and expected in response, (expected, response.hex())
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(5)
+
+
+@contextlib.contextmanager
+def local_headscale(work, headscale, marker, socket_path):
+    directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
+    print(f"Headscale runtime files at {directory}", flush=True)
+    listen = port()
+    url = f"https://127.0.0.1:{listen}"
+    cert, private_key = directory / "cert.pem", directory / "key.pem"
+    authority, authority_key = directory / "ca.pem", directory / "ca.key"
+    request = directory / "server.csr"
+    cert_options = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    command(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=Private interop fixture CA",
+         "-addext", "basicConstraints=critical,CA:true,pathlen:0",
+         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+         "-keyout", authority_key, "-out", authority],
+        **cert_options,
+    )
+    command(
+        ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+         "-addext", f"subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{LOCAL_IP}",
+         "-addext", "basicConstraints=critical,CA:false",
+         "-addext", "extendedKeyUsage=serverAuth",
+         "-keyout", private_key, "-out", request],
+        **cert_options,
+    )
+    command(
+        ["openssl", "x509", "-req", "-days", "1", "-sha256", "-CAcreateserial",
+         "-in", request, "-CA", authority, "-CAkey", authority_key,
+         "-copy_extensions", "copy", "-out", cert],
+        **cert_options,
+    )
+    config = {
+        "server_url": url, "listen_addr": f"0.0.0.0:{listen}",
+        "tls_cert_path": str(cert), "tls_key_path": str(private_key),
+        "grpc_listen_addr": f"127.0.0.1:{port('127.0.0.1')}", "metrics_listen_addr": "",
+        "database": {"type": "sqlite", "sqlite": {"path": str(directory / "headscale.sqlite")}},
+        "noise": {"private_key_path": str(directory / "noise.key")},
+        "unix_socket": str(socket_path),
+        "unix_socket_permission": "0700",
+        "derp": {
+            "urls": [], "paths": [], "auto_update_enabled": False,
+            "server": {"enabled": True, "region_id": 901, "region_code": "private",
+                       "region_name": "Private replay relay", "verify_clients": True,
+                       "stun_listen_addr": f"{LOCAL_IP}:{port()}",
+                       "private_key_path": str(directory / "derp.key"),
+                       "automatically_add_embedded_derp_region": True, "ipv4": LOCAL_IP},
+        },
+        "prefixes": {"v4": "100.66.77.0/24", "v6": "fd7a:115c:a1e0:84::/64"},
+        "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": True,
+                "nameservers": {"global": [LOCAL_IP], "split": {}},
+                "extra_records": [
+                    {"name": f"{'static' if marker.endswith('.250') else 'second'}.{DOMAIN}",
+                     "type": "A", "value": marker},
+                    {"name": f"vpn.{DOMAIN}", "type": "A", "value": "10.42.9.1"},
+                ]},
+        "policy": {"mode": "file", "path": ""},
+        "logtail": {"enabled": False},
+        "log": {"level": "info"},
+    }
+    config_file = directory / "headscale.json"
+    config_file.write_text(json.dumps(config))
+    cli = [str(headscale), "--config", str(config_file)]
+    command(cli + ["configtest"], cwd=directory)
+    # The explicit SSL context is private to this test. No system trust modification.
+    trust = ssl.create_default_context(cafile=str(authority))
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context((directory / "headscale.log").open("wb"))
+        server = subprocess.Popen(cli + ["serve"], cwd=directory, stdout=log, stderr=subprocess.STDOUT)
+        stack.callback(stop, server)
+
+        def ping():
+            with urllib.request.urlopen(url + "/health", context=trust, timeout=1) as response:
+                assert response.status == 200
+        wait_until(ping, "Headscale health")
+
+        def json_cli(*args):
+            result = command(cli + [*args, "--output", "json"], cwd=directory,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return json.loads(result.stdout)
+
+        user = json_cli("users", "create", "replay")
+        uid = user.get("id") or user.get("ID")
+        assert uid is not None, list(user)
+        key_file = directory / "preauth.key"
+        key = json_cli("preauthkeys", "create", "--user", str(uid), "--reusable", "--expiration", "20m")
+        credential = key.get("key") or key.get("Key")
+        assert isinstance(credential, str), list(key)
+        key_file.write_text(credential)
+        env = dict(os.environ, SSL_CERT_FILE=str(authority), TS_NO_LOGS_NO_SUPPORT="true")
+        yield directory, url, key_file, env, json_cli
+
+
+
+def udp_association(stack, mixed, socks):
+    client = socks["start_client"](stack, seconds=3)
+    association = stack.enter_context(socket.create_connection(("127.0.0.1", mixed), timeout=5))
+    association.sendall(b"\x05\x01\x00")
+    assert socks["read"](association, 2) == b"\x05\x00"
+    association.sendall(b"\x05\x03\x00" + socks["target"]("0.0.0.0", 0))
+    reply = socks["read"](association, 4)
+    assert reply[:3] == b"\x05\x00\x00", reply
+    socks["read"](association, {1: 4, 4: 16}[reply[3]] + 2)
+    return client
+
+
+def config_checks(label, binary, app_home, config, env):
+    version = subprocess.run([binary, "-v"], env=env, check=True,
+                             capture_output=True, text=True, timeout=10)
+    tags = version.stdout.splitlines()[1].removeprefix("Use tags: ").split(", ")
+    assert "with_gvisor" in tags and "no_tailscale" not in tags, (label, tags)
+    invalid_settings = [
+        (False, "dialer-proxy", "DIRECT"),
+        (False, "routing-mark", 73),
+        (False, "interface-name", "probe-net"),
+        (False, "accept-routes", True),
+        (False, "exit-node", "seed"),
+        (False, "ip-version", "dual"),
+        (False, "control-url", "https://controlplane.tailscale.com"),
+        (True, "routing-mark", 73),
+        (True, "interface-name", "probe-net"),
+        (True, "tun", {"enable": True}),
+    ]
+    settings = app_home / "standalone-validation.json"
+    for global_setting, key, value in [(False, None, None), *invalid_settings]:
+        conf = {**config, "proxies": [proxy.copy() for proxy in config["proxies"]]}
+        if key:
+            target = conf if global_setting else conf["proxies"][0]
+            target[key] = value
+        settings.write_text(json.dumps(conf))
+        check = subprocess.run([binary, "-d", app_home, "-f", settings, "-t"], env=env,
+                               check=False, capture_output=True, text=True, timeout=10)
+        if key:
+            assert check.returncode != 0, (label, key, check.stdout, check.stderr)
+            assert "Tailscale" in check.stdout + check.stderr, (label, key, check.stdout, check.stderr)
+        else:
+            assert check.returncode == 0, (label, check.stdout, check.stderr)
+    assert not (app_home / "state-alpha").exists(), "validation opened node state"
+    assert not (app_home / "state-beta").exists(), "validation opened node state"
+    print(f"{label}: validation accepts the private profile and rejects {len(invalid_settings)} unsupported profiles", flush=True)
+
+
+def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle):
+    controller = runpy.run_path(str(CASES / "controller-parity.py"))
+    vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
+    socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
+    control, mixed, dns, bootstrap = controller["free_ports"](4)
+    app_home = work / label
+    app_home.mkdir(mode=0o700)
+    fallback = app_home / "fallback.log"
+    environment = fixture_env | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    settings = {
+        "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
+        "proxies": [
+            {"name": name, "type": "tailscale", "hostname": f"{label}-{name.lower()}",
+             "control-url": domain[1], "auth-key": domain[2].read_text().strip(),
+             "state-dir": f"state-{name.lower()}", "udp": name == "Alpha",
+             "accept-routes": False, "ip-version": "ipv4"}
+            for name, domain in zip(("Alpha", "Beta"), contexts)
+        ],
+        "rules": ["MATCH,Alpha"],
+        "dns": {"enable": True, "listen": f"127.0.0.1:{dns}", "ipv6": True,
+                "enhanced-mode": "redir-host", "nameserver": ["ts://Alpha"],
+                "default-nameserver": [f"127.0.0.1:{bootstrap}"],
+                "nameserver-policy": {f"second.{DOMAIN}": ["TAILSCALE://Beta"]}},
+    }
+    if label != "original":
+        config_checks(label, binary, app_home, settings, environment)
+    document = json.dumps(settings)
+    port_tcp = int(identity["tcp"].rsplit(":", 1)[1])
+    port_udp = int(identity["udp"].rsplit(":", 1)[1])
+    seed_name = f"seed.{DOMAIN}"
+    with contextlib.ExitStack() as stack:
+        host_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        host_udp.bind(("127.0.0.1", bootstrap))
+        stack.enter_context(controller["daemon"](str(binary), document, control, mixed, home=app_home, env=environment))
+        status, _, reply = controller["request"](control, "PUT", "/configs", {"payload": document})
+        assert status == 204, (label, status, reply)
+        status, _, proxies = controller["request"](control, "GET", "/proxies")
+        assert status == 200 and proxies["proxies"]["Alpha"]["type"] == "Tailscale", proxies
+        assert proxies["proxies"]["Alpha"]["udp"] is True and proxies["proxies"]["Beta"]["udp"] is False
+
+        for name, qtype, expected in [
+            (seed_name, 1, socket.inet_aton(identity["ipv4"])),
+            (seed_name, 28, None),
+            (f"static.{DOMAIN}", 1, socket.inet_aton("100.66.77.250")),
+            (f"second.{DOMAIN}", 1, socket.inet_aton("100.66.77.251")),
+            (".".join(reversed(identity["ipv4"].split("."))) + ".in-addr.arpa", 12, b"\x04seed"),
+        ]:
+            wait_until(lambda: dns_query(dns, name, qtype, expected), f"{label}: DNS {name}/{qtype}")
+        print(f"{label}: named DNS A/AAAA/PTR, transaction ID, and independent control instances passed", flush=True)
+
+        def tcp_echo(host):
+            with vision["socks_tcp"](mixed, host, port_tcp) as stream:
+                payload = (f"{label} local tailnet TCP echo ".encode()) * 256
+                stream.sendall(payload)
+                assert socks["read"](stream, len(payload)) == payload
+
+        for host in [identity["ipv4"], seed_name]:
+            wait_until(lambda: tcp_echo(host), f"{label} TCP echo to {host}", timeout=45)
+        print(f"{label}: local peer TCP echo by tailnet address and MagicDNS name passed", flush=True)
+
+        associations = [udp_association(stack, mixed, socks) for _ in range(2)]
+        header = b"\x00\x00\x00" + socks["target"](identity["ipv4"], port_udp)
+        for index, client in enumerate(associations):
+            client.sendto(header + f"{label} local tailnet UDP echo {index}".encode(), ("127.0.0.1", mixed))
+        for index, client in enumerate(associations):
+            expected = header + f"{label} local tailnet UDP echo {index}".encode()
+            assert client.recvfrom(8192)[0] == expected, (label, index)
+        print(f"{label}: concurrent local peer UDP associations passed", flush=True)
+
+        if lifecycle:
+            with vision["socks_tcp"](mixed, seed_name, port_tcp) as old:
+                payload = b"tailnet TCP remains active during reload"
+                old.sendall(payload)
+                assert socks["read"](old, len(payload)) == payload
+                key_file = app_home / "state-alpha" / "keys.json"
+                old_keys = key_file.read_bytes() if key_file.exists() else None
+                status, _, reply = controller["request"](control, "PUT", "/configs", {"payload": document})
+                assert status == 204, (label, status, reply)
+                old.sendall(payload)
+                assert socks["read"](old, len(payload)) == payload
+                associations[0].sendto(header + payload, ("127.0.0.1", mixed))
+                assert associations[0].recvfrom(8192)[0] == header + payload
+                wait_until(lambda: tcp_echo(seed_name), f"{label}: new TCP after reload", timeout=20)
+                wait_until(lambda: dns_query(dns, seed_name, 1, socket.inet_aton(identity["ipv4"])),
+                           f"{label}: DNS after reload", timeout=20)
+                if old_keys:
+                    assert key_file.read_bytes() == old_keys
+            print(f"{label}: same-config reload preserved live TCP/UDP and admitted new TCP/DNS", flush=True)
+
+        if label != "original":
+            dns_query(dns, "ordinary.outside.test", 1, rcode=2)
+            assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
+            print(f"{label}: off-authority DNS failed without looping through host bootstrap", flush=True)
+    assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())
+
+
+def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport):
+    vpn = runpy.run_path(str(CASES / "openvpn-outbound-parity.py"))
+    wg = runpy.run_path(str(CASES / "wireguard-parity.py"))
+    ctl, mixed, bootstrap = vpn["free_ports"](3)
+    scratch = work / f"{label}-openvpn-{transport}"
+    scratch.mkdir()
+    fallback = scratch / "fallback.log"
+    env = dict(os.environ) | environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with contextlib.ExitStack() as stack:
+        process, details = stack.enter_context(vpn["peer"](peer_binary, transport, scratch, "dns"))
+        target = details["targets"][0]
+        assert target["ip"] == "10.42.9.1", target
+        config = vpn["make_config"](mixed, details, transport, None)
+        config["proxies"][0].update({"remote-dns-resolve": True, "ip-version": "ipv4",
+                                     "ping": 0, "ping-restart": 0, "dns": ["ts://View"]})
+        config["proxies"].append({
+            "name": "View", "type": "tailscale", "hostname": f"{label}-vpn-{transport}",
+            "control-url": first[1], "auth-key": first[2].read_text().strip(),
+            "state-dir": "overlay-state", "ip-version": "ipv4", "accept-routes": False,
+        })
+        dns_guard = f"127.0.0.1:{bootstrap}"
+        config["dns"] = {"enable": True, "nameserver": [dns_guard], "default-nameserver": [dns_guard]}
+        host_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        host_udp.bind(("127.0.0.1", bootstrap))
+        stack.enter_context(vpn["daemon"](binary, json.dumps(config), ctl, mixed, home=scratch, env=env))
+        vpn["reload"](ctl, config)
+
+        def echo(hostname):
+            with vpn["socks_tcp"](mixed, hostname, target["tcp"]) as stream:
+                vpn["echo_tcp"](stream, b"Tailscale authoritative DNS selects the OpenVPN endpoint")
+
+        echo(target["ip"])
+        assert vpn["line"](process) == "authenticated"
+        name = f"vpn.{DOMAIN}"
+        wait_until(lambda: echo(name), f"{label} OpenVPN {transport} Tailscale DNS")
+        wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
+        peer_log = scratch / f"peer-{transport}.log"
+        assert not any(line.startswith("dns ") for line in peer_log.read_text().splitlines())
+        assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
+    assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())
+    print(f"{label}: {transport.upper()} OpenVPN resolves named Tailscale DNS for TCP/UDP without other DNS", flush=True)
+
+
+def directory_locked(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def exercise_directory_ownership(label, binary, work, first, identity, environment):
+    controller = runpy.run_path(str(CASES / "controller-parity.py"))
+    scope = work / f"{label}-lease"
+    scope.mkdir()
+    shared = scope / "shared-state"
+    failure = scope / "failed-state"
+    sentinel = scope / "unrelated.txt"
+    sentinel.write_bytes(b"unrelated private fixture state")
+    environment |= {"SAFE_PATHS": os.pathsep.join(map(str, (shared, failure)))}
+    seed = f"seed.{DOMAIN}"
+    answer = socket.inet_aton(identity["ipv4"])
+
+    def launch(stack, suffix, state, *, alias=None, auth=None, same_process_competitor=False):
+        home = scope / suffix
+        home.mkdir()
+        control, mixed, dns, bootstrap = controller["free_ports"](4)
+        proxy = {
+            "name": alias or "Overlay", "type": "tailscale", "hostname": f"{label}-{state.name}",
+            "control-url": first[1], "state-dir": str(state),
+            "auth-key": first[2].read_text().strip() if auth is None else auth,
+            "ip-version": "ipv4", "accept-routes": False, "udp": True,
+        }
+        settings = {
+            "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
+            "proxies": [proxy], "rules": [f"MATCH,{proxy['name']}"],
+            "dns": {"enable": True, "listen": f"127.0.0.1:{dns}", "enhanced-mode": "redir-host",
+                    "nameserver": [f"ts://{proxy['name']}"],
+                    "default-nameserver": [f"127.0.0.1:{bootstrap}"]},
+        }
+        if same_process_competitor:
+            settings["proxies"].append({**proxy, "name": "AlsoConfigured", "hostname": f"{label}-duplicate"})
+            settings["dns"]["nameserver-policy"] = {f"static.{DOMAIN}": ["ts://AlsoConfigured"]}
+        fallback = home / "fallback.log"
+        env = environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        document = json.dumps(settings)
+        stack.enter_context(controller["daemon"](str(binary), document, control, mixed, home=home, env=env))
+        status, _, reply = controller["request"](control, "PUT", "/configs", {"payload": document})
+        assert status == 204, (label, suffix, reply)
+        stack.callback(lambda: assert_no_fallback(fallback))
+        return control, dns, mixed, settings
+
+    with contextlib.ExitStack() as contender:
+        with contextlib.ExitStack() as owner:
+            _, dns, _, _ = launch(owner, "owner", shared, same_process_competitor=True)
+            wait_until(lambda: dns_query(dns, seed, 1, answer), f"{label}: directory owner DNS")
+            assert directory_locked(shared)
+            key_file = shared / "keys.json"
+            keys = key_file.read_bytes()
+            dns_query(dns, f"static.{DOMAIN}", 1, rcode=2)
+            dns_query(dns, seed, 1, answer)
+
+            _, new_dns, _, _ = launch(contender, "other-process", shared, alias="OtherConfig")
+            dns_query(new_dns, seed, 1, rcode=2)
+            assert directory_locked(shared)
+            assert key_file.read_bytes() == keys
+            dns_query(dns, seed, 1, answer)
+        wait_until(lambda: dns_query(new_dns, seed, 1, answer), f"{label}: directory handed to contender")
+        assert key_file.read_bytes() == keys
+    print(f"{label}: one state owner per path within and across processes, with reuse after release", flush=True)
+
+    vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
+    socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
+    with contextlib.ExitStack() as stack:
+        control, dns, mixed, settings = launch(stack, "changed-config", shared)
+        wait_until(lambda: dns_query(dns, seed, 1, answer), f"{label}: first generation DNS")
+        port = int(identity["tcp"].rsplit(":", 1)[1])
+        with vision["socks_tcp"](mixed, seed, port) as old:
+            payload = b"old generation stays alive until last stream closes"
+            old.sendall(payload)
+            assert socks["read"](old, len(payload)) == payload
+            settings["proxies"][0]["udp"] = False
+            status, _, reply = controller["request"](control, "PUT", "/configs",
+                                                      {"payload": json.dumps(settings)})
+            assert status == 204, (label, reply)
+            _, _, listed = controller["request"](control, "GET", "/proxies")
+            assert listed["proxies"]["Overlay"]["udp"] is False, listed
+            dns_query(dns, seed, 1, rcode=2)
+            assert directory_locked(shared)
+            old.sendall(payload)
+            assert socks["read"](old, len(payload)) == payload
+        wait_until(lambda: dns_query(dns, seed, 1, answer), f"{label}: changed generation takes state")
+        assert key_file.read_bytes() == keys
+    print(f"{label}: changed same-name reload waits for the live generation to release its directory",
+          flush=True)
+
+    cli = first[4]
+    user = cli("users", "create", f"{label}-expired")
+    expired = cli("preauthkeys", "create", "--user", str(user["id"]), "--expiration", "20m")
+    cli("preauthkeys", "expire", "--id", str(expired["id"]))
+    with contextlib.ExitStack() as stack:
+        failed_control, failed_dns, _, _ = launch(stack, "failed", failure, auth=expired["key"])
+        dns_query(failed_dns, seed, 1, rcode=2)
+
+        def failed_start_released():
+            assert (failure / "keys.json").is_file(), "failed request never started the device"
+            assert not directory_locked(failure), "failed startup still owns state"
+
+        wait_until(failed_start_released, f"{label}: failed startup releases state", timeout=38)
+        assert controller["request"](failed_control, "GET", "/configs")[0] == 200
+        _, recovered_dns, _, _ = launch(stack, "recovered", failure)
+        wait_until(lambda: dns_query(recovered_dns, seed, 1, answer), f"{label}: valid launch takes released failed state")
+    assert sentinel.read_bytes() == b"unrelated private fixture state"
+    print(f"{label}: expired authentication released state while the failed daemon stayed live", flush=True)
+
+
+def assert_no_fallback(path):
+    assert not path.exists() or not path.read_text().strip(), path
+
+
+def run_in_namespace(args):
+    assert os.readlink("/proc/self/ns/net") != os.environ["MAHORO_TAIL_PARENT_NET"]
+    for command_argv in (
+        ["ip", "link", "set", "lo", "up"],
+        ["ip", "link", "add", "probe-net", "type", "veth", "peer", "name", "probe-peer"],
+        ["ip", "link", "set", "probe-net", "up"],
+        ["ip", "link", "set", "probe-peer", "up"],
+        ["ip", "addr", "add", f"{LOCAL_IP}/24", "dev", "probe-net"],
+    ):
+        command(command_argv, timeout=4)
+    assert not subprocess.check_output(["ip", "route", "show", "default"], text=True)
+    assert not subprocess.check_output(["ip", "-6", "route", "show", "default"], text=True)
+
+    os.umask(0o077)
+    work = Path(tempfile.mkdtemp(prefix="tailnet-parity-", dir=args.work))
+    print(f"Private replay files in {work}", flush=True)
+    with contextlib.ExitStack() as stack:
+        socket_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tail-", dir="/tmp")))
+        contexts = [
+            stack.enter_context(local_headscale(work, args.headscale, marker, socket_dir / f"headscale-{index}.sock"))
+            for index, marker in enumerate(["100.66.77.250", "100.66.77.251"])
+        ]
+        first = contexts[0]
+        log = stack.enter_context((work / "peer.log").open("wb"))
+        child = subprocess.Popen([args.peer, first[0] / "seed-state", first[1], "seed", first[2]],
+                                 env=first[3], stdout=subprocess.PIPE, stderr=log, text=True)
+        stack.callback(stop, child)
+        seed = read_text_from(child, 40)
+        ca = work / "private-control-ca-bundle.pem"
+        ca.write_bytes(b"".join(Path(context[3]["SSL_CERT_FILE"]).read_bytes() for context in contexts))
+        env = {"SSL_CERT_FILE": str(ca), "TS_RS_EXTRA_CA_PEM": str(ca),
+               "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true",
+               "RUST_ANYTHING_ORIGINAL_BASE": str(args.original)}
+        for label in ["original", "native", "front"]:
+            binary = getattr(args, label)
+            if binary:
+                exercise(label, binary, work, contexts, seed, dict(os.environ) | env, args.lifecycle)
+                if args.lifecycle and label != "original":
+                    exercise_directory_ownership(label, binary, work, first, seed, dict(os.environ) | env)
+                if args.openvpn_peer:
+                    for transport in ("tcp", "udp"):
+                        exercise_openvpn(label, binary, work, first, env, args.openvpn_peer, transport)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ["original", "headscale", "peer", "work"]:
+        parser.add_argument(f"--{flag}", type=Path, required=True)
+    parser.add_argument("--native", type=Path)
+    parser.add_argument("--front", type=Path)
+    parser.add_argument("--openvpn-peer", type=Path)
+    parser.add_argument("--lifecycle", action="store_true")
+    parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:
+        value = getattr(args, key)
+        if value:
+            setattr(args, key, value.resolve(strict=True))
+    if args.in_namespace:
+        run_in_namespace(args)
+    else:
+        environment = dict(os.environ) | {"MAHORO_TAIL_PARENT_NET": os.readlink("/proc/self/ns/net")}
+        command(["unshare", "--user", "--map-root-user", "--net", sys.executable, __file__,
+                 *sys.argv[1:], "--in-namespace"], env=environment, timeout=320)
+
+
+if __name__ == "__main__":
+    main()

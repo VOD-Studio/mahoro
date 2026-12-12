@@ -110,6 +110,8 @@ mod shadowsocks_plugin;
 mod sing_mux;
 mod snell;
 mod sudoku;
+#[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
+mod tailscale;
 mod tlsmirror;
 mod trusttunnel;
 mod tuic;
@@ -4083,7 +4085,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Parses a proxy whose relative file references use the configuration home.
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
-const UNPORTED_PROXY_TYPES: &[&str] = &["ssh", "tailscale", "zerotier"];
+const UNPORTED_PROXY_TYPES: &[&str] = &["ssh", "zerotier"];
 
 /// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
 /// later, when the configuration home is known.
@@ -4094,6 +4096,20 @@ pub fn validate_easytier(name: &str, decoder: &StructureDecoder<'_>) -> Result<(
     {
         let _ = (name, decoder);
         Ok(())
+    }
+}
+
+/// Validates the supported private native Tailscale profile without opening a connection.
+pub fn validate_tailscale(
+    map: &IndexMap<String, DynValue>,
+    home: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
+    return tailscale::Tailscale::validate(map, home);
+    #[cfg(not(all(target_os = "linux", feature = "proto-tailscale")))]
+    {
+        let _ = (map, home);
+        Err("tailscale outbound is unavailable".to_owned())
     }
 }
 
@@ -4254,7 +4270,14 @@ fn parse_base_proxy(
             fast_open,
         ));
     }
+    #[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
+    if proxy_type == "tailscale" {
+        return Ok(Arc::new(tailscale::Tailscale::from_config(
+            name, map, home,
+        )?));
+    }
     if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
+        || (!crate::TAILSCALE_ENABLED && proxy_type == "tailscale")
         || (!cfg!(feature = "proto-openvpn") && proxy_type == "openvpn")
         || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
         || (!cfg!(feature = "proto-easytier") && proxy_type == "easytier")

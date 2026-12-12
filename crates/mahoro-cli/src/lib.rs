@@ -28,7 +28,7 @@ use mahoro_api::{ConfigRuntime, Controller};
 #[cfg(unix)]
 use mahoro_common::constant::LogLevel;
 use mahoro_core::cache::{CacheStore, DEFAULT_CACHE_FILENAME};
-use mahoro_core::config::{RawConfig, ValidatedConfig, parse_and_validate};
+use mahoro_core::config::{ConfigError, RawConfig, ValidatedConfig, parse_and_validate_at};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::{age, generator};
@@ -158,10 +158,13 @@ fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
         ConfigSource::File(path) => Some(path.as_path()),
         ConfigSource::Bytes(_) => None,
     };
-    match settings.load().and_then(|config| {
-        validate_config_at(&config, &settings.home)?;
-        Ok(config)
-    }) {
+    match settings
+        .load()
+        .map_err(|error| error.to_string())
+        .and_then(|config| {
+            validate_config_at(&config, &settings.home)?;
+            Ok(config)
+        }) {
         Ok(config) => {
             info("Start initial configuration in progress");
             info(&format!(
@@ -462,9 +465,12 @@ impl Settings {
         Ok(())
     }
 
-    fn load(&self) -> Result<ValidatedConfig, String> {
-        let bytes = self.source.read().map_err(|error| error.to_string())?;
-        let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
+    fn load(&self) -> Result<ValidatedConfig, ConfigError> {
+        let bytes = self
+            .source
+            .read()
+            .map_err(|error| ConfigError::Validation(error.to_string()))?;
+        let mut config = parse_and_validate_at(&bytes, &self.home)?;
         self.flags.overrides(&mut config.raw);
         Ok(config)
     }
@@ -589,7 +595,14 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
         report_config_init_error(&error);
         return Some(ExitCode::FAILURE);
     }
-    let config = settings.load().ok()?;
+    let config = match settings.load() {
+        Ok(config) => config,
+        Err(error @ ConfigError::TailscaleProfile(_)) => {
+            eprintln!("Parse config error: {error}");
+            return Some(ExitCode::FAILURE);
+        }
+        Err(_) => return None,
+    };
     #[cfg(target_os = "linux")]
     if let Err(error) = executor::validate_tun_route_indices(&config) {
         eprintln!("{error}");

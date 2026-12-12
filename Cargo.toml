@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/geiserx-ts-netstack-smoltcp-core",
     "vendor/h2",
     "vendor/h3",
     "vendor/hickory-proto",
@@ -11,6 +12,7 @@ exclude = [
     "vendor/rustls-webpki",
     "vendor/serde-saphyr",
     "vendor/shaped-rustls",
+    "vendor/smoltcp-tailscale",
     "vendor/tcpip",
 ]
 members = [
@@ -70,6 +72,8 @@ strip = "symbols"
 panic = "abort"
 
 [patch.crates-io]
+# Give Tailscale and EasyTier separate smoltcp assembler limits.
+geiserx_ts_netstack_smoltcp_core = { path = "vendor/geiserx-ts-netstack-smoltcp-core" }
 # Keep TCP data packets within small IPv4 tunnel MTUs.
 tcpip = { path = "vendor/tcpip" }
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.

@@ -34,6 +34,12 @@ pub struct InterfaceMonitor {
 }
 
 impl InterfaceMonitor {
+    /// Returns whether a Linux TUN currently selects the interface for outbound sockets.
+    #[must_use]
+    pub fn outbound_selection_active() -> bool {
+        ACTIVE.load().is_some()
+    }
+
     pub async fn start(
         tun_name: String,
         bind_outbound: bool,

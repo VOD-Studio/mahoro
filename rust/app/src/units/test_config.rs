@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use mahoro_cli::Flags;
-use mahoro_core::config::parse_and_validate;
+use mahoro_core::config::parse_and_validate_at;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 
@@ -25,6 +25,8 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
         return None;
     }
 
+    let cwd = std::env::current_dir().ok()?;
+    let home_dir = mahoro_cli::configuration_home(&cwd, home_dir);
     let (config_bytes, display_path) = if !config_string.is_empty() {
         let Ok(bytes) = mahoro_cli::decode_config_string(config_string) else {
             return Some(mahoro_cli::run(args));
@@ -45,9 +47,7 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
         mahoro_cli::configure_age_secret_key(age_secret_key);
         (buf, PathBuf::from("config.yaml"))
     } else {
-        let cwd = std::env::current_dir().ok()?;
         mahoro_cli::configure_age_secret_key(age_secret_key);
-        let home_dir = mahoro_cli::configuration_home(&cwd, home_dir);
         let cfg_path = if config_file.is_empty() {
             home_dir.join("config.yaml")
         } else {
@@ -67,7 +67,7 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
     let start = Instant::now();
     let failure_path =
         (config_string.is_empty() && config_file != "-").then_some(display_path.as_path());
-    let mut validated = match parse_and_validate(&config_bytes) {
+    let mut validated = match parse_and_validate_at(&config_bytes, &home_dir) {
         Ok(config) => Some(config),
         Err(error) => {
             if let Some(message) = error.compatibility_diagnostic() {
@@ -95,9 +95,7 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
     });
     if let Some(config) = &validated {
         let result = if validate_dns {
-            let cwd = std::env::current_dir().ok()?;
-            let home = mahoro_cli::configuration_home(&cwd, home_dir);
-            mahoro_cli::validate_config_at(config, &home)
+            mahoro_cli::validate_config_at(config, &home_dir)
         } else {
             config.raw.dns.validate_nameservers()
         };
@@ -117,20 +115,16 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
     if let Some(config) = &validated
         && !validate_dns
         && validate_providers
+        && let Err(error) =
+            Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home_dir)
     {
-        let cwd = std::env::current_dir().ok()?;
-        let home = mahoro_cli::configuration_home(&cwd, home_dir);
-        if let Err(error) =
-            Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home)
-        {
-            if is_provider_type_diagnostic(&error) {
-                return Some(report_failure(&error, failure_path));
-            }
-            if let Err(error) = config.raw.validate_hosts(|_| {}) {
-                return Some(report_failure(&error, failure_path));
-            }
-            validated = None;
+        if is_provider_type_diagnostic(&error) {
+            return Some(report_failure(&error, failure_path));
         }
+        if let Err(error) = config.raw.validate_hosts(|_| {}) {
+            return Some(report_failure(&error, failure_path));
+        }
+        validated = None;
     }
     let Some(validated) = validated else {
         // Keep mihomo's diagnostic wording for config errors, including configs supplied on stdin.

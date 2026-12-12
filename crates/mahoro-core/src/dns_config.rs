@@ -356,6 +356,11 @@ pub(crate) fn parse_nameservers<'a>(
         .map(|(index, server)| {
             let mut server = NameServer::parse(server)
                 .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
+            if server.protocol == NameServerProtocol::Tailscale
+                && !mahoro_outbound::TAILSCALE_ENABLED
+            {
+                return Err("Tailscale nameserver is unavailable".to_owned());
+            }
             if respect_rules && server.tag.is_none() {
                 server.tag = Some(RESPECT_RULES_TAG.to_owned());
             }
@@ -383,9 +388,10 @@ pub(crate) fn primary_nameservers(
     let bootstrap = parse_nameservers(dns.default_nameserver.iter().map(String::as_str), false)?;
     if bootstrap.iter().any(|server| match server.protocol {
         NameServerProtocol::System => false,
-        NameServerProtocol::Rcode(_) | NameServerProtocol::Dhcp | NameServerProtocol::EasyTier => {
-            true
-        }
+        NameServerProtocol::Rcode(_)
+        | NameServerProtocol::Dhcp
+        | NameServerProtocol::EasyTier
+        | NameServerProtocol::Tailscale => true,
         _ => server.socket_addr().is_none(),
     }) {
         return Err("default nameserver should be pure IP".into());

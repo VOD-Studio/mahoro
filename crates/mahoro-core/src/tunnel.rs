@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
 use mahoro_dns::hosts::HostValue;
 use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
@@ -194,6 +195,38 @@ pub struct Tunnel {
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
 }
 
+enum TunnelContinuity<'a> {
+    New(Arc<ConnectionManager>),
+    Reload {
+        tunnel: &'a Tunnel,
+        raw: &'a RawConfig,
+    },
+}
+
+impl TunnelContinuity<'_> {
+    fn preserved_proxy(
+        &self,
+        definition: &IndexMap<String, DynValue>,
+    ) -> Option<Arc<dyn ProxyAdapter>> {
+        let Self::Reload { tunnel, raw } = self else {
+            return None;
+        };
+        if !mahoro_outbound::TAILSCALE_ENABLED {
+            return None;
+        }
+        let Some(DynValue::String(name)) = definition.get("name") else {
+            return None;
+        };
+        let previous = tunnel
+            .get_proxy(name)
+            .filter(|proxy| proxy.proxy_type() == ProxyType::Tailscale)?;
+        raw.proxies
+            .iter()
+            .any(|entry| entry == definition)
+            .then_some(previous)
+    }
+}
+
 impl Tunnel {
     /// Creates a new [`Tunnel`] with default built-in adapters (`DIRECT`, `REJECT`, `REJECT-DROP`, `PASS`).
     #[must_use]
@@ -270,7 +303,7 @@ impl Tunnel {
             None,
             &[],
             cache,
-            ConnectionManager::new(),
+            TunnelContinuity::New(ConnectionManager::new()),
             Path::new("."),
         )
     }
@@ -290,13 +323,41 @@ impl Tunnel {
         stats: Arc<ConnectionManager>,
         home: &Path,
     ) -> Result<Arc<Self>, String> {
+        Self::from_validated_config_with(config, cache, TunnelContinuity::New(stats), home)
+    }
+
+    /// Rebuilds the live tunnel and retains unchanged named Tailscale devices.
+    pub fn reload_validated_config_at(
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
+        previous: &Self,
+        previous_raw: &RawConfig,
+        home: &Path,
+    ) -> Result<Arc<Self>, String> {
+        Self::from_validated_config_with(
+            config,
+            cache,
+            TunnelContinuity::Reload {
+                tunnel: previous,
+                raw: previous_raw,
+            },
+            home,
+        )
+    }
+
+    fn from_validated_config_with(
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
+        continuity: TunnelContinuity<'_>,
+        home: &Path,
+    ) -> Result<Arc<Self>, String> {
         Self::build(
             &config.raw,
             config.rules.clone(),
             Some(&config.sub_rules),
             &config.named_proxy,
             cache,
-            stats,
+            continuity,
             home,
         )
     }
@@ -328,10 +389,14 @@ impl Tunnel {
         sub_rules: Option<&SubRulesMap>,
         named_proxy: &[NamedProxyConfig],
         cache: Option<Arc<CacheStore>>,
-        stats: Arc<ConnectionManager>,
+        continuity: TunnelContinuity<'_>,
         home: &Path,
     ) -> Result<Arc<Self>, String> {
         let mode = raw.mode;
+        let stats = match &continuity {
+            TunnelContinuity::New(stats) => stats.clone(),
+            TunnelContinuity::Reload { tunnel, .. } => tunnel.stats().clone(),
+        };
         let geo_rules = GeoRuleLists::from_rules(
             rules
                 .iter()
@@ -485,7 +550,10 @@ impl Tunnel {
             .map_err(|_| "proxies lock poisoned")?
             .clone();
         for pmap in &raw.proxies {
-            let adapter = parse_proxy_at(pmap, home)?;
+            let adapter = match continuity.preserved_proxy(pmap) {
+                Some(adapter) => adapter,
+                None => parse_proxy_at(pmap, home)?,
+            };
             if registry.contains_key(adapter.name()) {
                 return Err(format!("proxy {} is the duplicate name", adapter.name()));
             }
@@ -1633,27 +1701,42 @@ impl DnsRoute {
         let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
         Ok(DnsRouteDatagram { socket, peer })
     }
-}
-
-impl UpstreamRouter for DnsRoute {
-    fn exchange_easytier<'a>(&'a self, name: &'a str, request: &'a Message) -> DnsIo<'a, Message> {
+    fn exchange_overlay<'a>(
+        &'a self,
+        name: &'a str,
+        request: &'a Message,
+        proxy_type: ProxyType,
+    ) -> DnsIo<'a, Message> {
         Box::pin(async move {
             let tunnel = self.tunnel()?;
             let proxy = tunnel
                 .proxy_providers()
                 .values()
                 .rev()
-                .find_map(|provider| provider.find_proxy(name, ProxyType::EasyTier))
+                .find_map(|provider| provider.find_proxy(name, proxy_type))
                 .or_else(|| {
                     tunnel
                         .get_proxy(name)
-                        .filter(|proxy| proxy.proxy_type() == ProxyType::EasyTier)
+                        .filter(|proxy| proxy.proxy_type() == proxy_type)
                 })
                 .ok_or_else(|| {
-                    io::Error::other(format!("proxy {name:?} does not provide EasyTier DNS"))
+                    io::Error::other(format!(
+                        "proxy {name:?} does not provide {} DNS",
+                        proxy_type.as_str()
+                    ))
                 })?;
             proxy.exchange_dns(request, &tunnel.dial_context()).await
         })
+    }
+}
+
+impl UpstreamRouter for DnsRoute {
+    fn exchange_easytier<'a>(&'a self, name: &'a str, request: &'a Message) -> DnsIo<'a, Message> {
+        self.exchange_overlay(name, request, ProxyType::EasyTier)
+    }
+
+    fn exchange_tailscale<'a>(&'a self, name: &'a str, request: &'a Message) -> DnsIo<'a, Message> {
+        self.exchange_overlay(name, request, ProxyType::Tailscale)
     }
 
     fn connect<'a>(

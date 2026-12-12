@@ -72,6 +72,8 @@ pub enum DnsError {
     InvalidNameServer(String),
     /// An EasyTier nameserver has no proxy name in its URL.
     MissingEasyTierProxyName,
+    /// A Tailscale nameserver has no proxy name in its URL.
+    MissingTailscaleProxyName,
     /// Domain name could not be encoded as a DNS name.
     InvalidDomain(String),
     /// No upstream nameservers are configured.
@@ -105,6 +107,7 @@ impl fmt::Display for DnsError {
         match self {
             Self::InvalidNameServer(s) => write!(f, "invalid nameserver: {s}"),
             Self::MissingEasyTierProxyName => f.write_str("missing EasyTier proxy name"),
+            Self::MissingTailscaleProxyName => f.write_str("missing Tailscale proxy name"),
             Self::InvalidDomain(s) => write!(f, "invalid domain name: {s}"),
             Self::NoNameServers => f.write_str("no upstream nameservers configured"),
             Self::ResolveFailed(s) | Self::NoAddresses(s) => write!(f, "dns resolve failed: {s}"),
@@ -153,6 +156,7 @@ pub enum NameServerProtocol {
     System,
     Dhcp,
     EasyTier,
+    Tailscale,
     Rcode(ResponseCode),
 }
 
@@ -244,18 +248,27 @@ impl NameServer {
                 disable_tls_reuse: false,
             });
         }
-        if matches!(scheme.as_str(), "easytier" | "et") {
+        if matches!(scheme.as_str(), "easytier" | "et" | "tailscale" | "ts") {
+            let is_tailscale = matches!(scheme.as_str(), "tailscale" | "ts");
             let authority = rest.split(['/', '?']).next().unwrap_or_default();
             let host = authority
                 .rsplit_once('@')
                 .map_or(authority, |(_, host)| host);
             if host.is_empty() {
-                return Err(DnsError::MissingEasyTierProxyName);
+                return Err(if is_tailscale {
+                    DnsError::MissingTailscaleProxyName
+                } else {
+                    DnsError::MissingEasyTierProxyName
+                });
             }
-            let host = easytier_proxy_name(host)
+            let host = overlay_proxy_name(host)
                 .ok_or_else(|| DnsError::InvalidNameServer(raw.to_owned()))?;
             return Ok(Self {
-                protocol: NameServerProtocol::EasyTier,
+                protocol: if is_tailscale {
+                    NameServerProtocol::Tailscale
+                } else {
+                    NameServerProtocol::EasyTier
+                },
                 host,
                 port: 0,
                 path: None,
@@ -360,7 +373,7 @@ impl NameServer {
     }
 }
 
-fn easytier_proxy_name(authority: &str) -> Option<String> {
+fn overlay_proxy_name(authority: &str) -> Option<String> {
     // The entire URL host (including any port) is a case-sensitive proxy name.
     let port = if authority.starts_with('[') {
         &authority[authority.rfind(']')? + 1..]
@@ -1794,7 +1807,10 @@ async fn exchange_upstream(
 ) -> Result<Message, DnsError> {
     if matches!(
         server.protocol,
-        NameServerProtocol::System | NameServerProtocol::Dhcp | NameServerProtocol::EasyTier
+        NameServerProtocol::System
+            | NameServerProtocol::Dhcp
+            | NameServerProtocol::EasyTier
+            | NameServerProtocol::Tailscale
     ) {
         return exchange_upstream_at(server, query, options, &[]).await;
     }
@@ -1849,15 +1865,26 @@ async fn exchange_upstream_at(
                 .await
                 .map_err(|_| DnsError::ResolveFailed("DHCP DNS query timed out".into()))?;
         }
-        NameServerProtocol::EasyTier => {
-            let unavailable = || format!("proxy {:?} does not provide EasyTier DNS", server.host);
+        NameServerProtocol::EasyTier | NameServerProtocol::Tailscale => {
+            let is_tailscale = server.protocol == NameServerProtocol::Tailscale;
+            let overlay = if is_tailscale {
+                "Tailscale"
+            } else {
+                "EasyTier"
+            };
+            let unavailable = || format!("proxy {:?} does not provide {overlay} DNS", server.host);
             let router = options
                 .host_router
                 .as_ref()
                 .ok_or_else(|| DnsError::ProxyDnsFailed(unavailable()))?;
             let request =
                 Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
-            return tokio::time::timeout(timeout, router.exchange_easytier(&server.host, &request))
+            let exchange = if is_tailscale {
+                router.exchange_tailscale(&server.host, &request)
+            } else {
+                router.exchange_easytier(&server.host, &request)
+            };
+            return tokio::time::timeout(timeout, exchange)
                 .await
                 .map_err(|_| DnsError::ProxyDnsFailed("context deadline exceeded".into()))?
                 .map_err(|error| DnsError::ProxyDnsFailed(error.to_string()));

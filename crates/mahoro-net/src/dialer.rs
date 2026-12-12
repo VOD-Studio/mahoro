@@ -39,6 +39,12 @@ pub struct TunDialMark {
 
 #[cfg(target_os = "linux")]
 impl TunDialMark {
+    /// Returns whether native underlay sockets currently need the TUN output mark.
+    #[must_use]
+    pub fn is_active() -> bool {
+        TUN_OUTPUT_MARK.load(Ordering::Acquire) != 0
+    }
+
     pub fn claim(mark: NonZeroU32) -> Option<Self> {
         TUN_OUTPUT_MARK
             .compare_exchange(0, mark.get(), Ordering::AcqRel, Ordering::Acquire)

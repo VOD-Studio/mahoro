@@ -150,7 +150,9 @@ impl Config {
         let mut nameservers = Vec::new();
         for (index, value) in list("dns")?.iter().enumerate().filter(|_| remote_dns) {
             let (scheme, tail) = value.split_once("://").unwrap_or(("", ""));
-            if scheme.eq_ignore_ascii_case("tailscale") || scheme.eq_ignore_ascii_case("ts") {
+            if !crate::TAILSCALE_ENABLED
+                && (scheme.eq_ignore_ascii_case("tailscale") || scheme.eq_ignore_ascii_case("ts"))
+            {
                 return Err("OpenVPN Tailscale nameserver is unavailable".to_owned());
             }
             let server = NameServer::parse(value)
@@ -163,6 +165,7 @@ impl Config {
                 | NameServerProtocol::Https
                 | NameServerProtocol::Quic
                 | NameServerProtocol::EasyTier
+                | NameServerProtocol::Tailscale
                 | NameServerProtocol::Rcode(_) => true,
                 // Go only rewrites the exact bare aliases to system DNS. In
                 // particular, system#... itself denotes a tunneled UDP hostname.
