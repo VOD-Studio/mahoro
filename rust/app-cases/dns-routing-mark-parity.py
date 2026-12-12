@@ -24,6 +24,7 @@ LOOPBACK = plain["LOOPBACK"]
 PRIVATE = "10.241.73.2"
 INITIAL_MARK = 0x80006353
 RELOAD_MARK = 0x6351
+PROXY_MARK = 0x6319
 
 
 def plain_server(stack, address):
@@ -39,15 +40,15 @@ def plain_server(stack, address):
 def install_observer(sockets):
     table = "mahoro_dns_mark"
     rules = []
-    for name, address, port, transport in sockets:
+    for name, address, port, transport, _ in sockets:
         packet = f"ip daddr {address} {transport} dport {port}"
         if transport == "tcp":
             packet += " tcp flags & (syn | ack) == syn"
-        elif name in ("doq", "doh3"):
+        elif name.startswith(("doq", "doh3")):
             # Count QUIC client Initials. Old connection teardown packets can arrive after reload.
             packet += " udp length >= 1200 @th,64,8 & 0xf0 == 0xc0"
         rules.append(f'{packet} counter comment "{name}:total";')
-        for mark in (0, INITIAL_MARK, RELOAD_MARK):
+        for mark in (0, INITIAL_MARK, RELOAD_MARK, PROXY_MARK):
             rules.append(f'{packet} meta mark {mark:#x} counter comment "{name}:{mark:#x}";')
     lines = "\n".join(rules)
     subprocess.run(["nft", "-f", "-"], check=True, text=True, timeout=5,
@@ -58,12 +59,12 @@ def install_observer(sockets):
 
 def check_marks(binary, epoch, sockets, before, after, expected_mark):
     failures = []
-    for name, address, _, _ in sockets:
+    for name, _, _, _, override in sockets:
         counts = {key.split(":")[1]: value - before[key] for key, value in after.items()
                   if key.startswith(f"{name}:")}
         total = counts.pop("total")
         seen = {key: count for key, count in counts.items() if count}
-        expected = expected_mark if address == PRIVATE or name in ("doq", "doh3") else 0
+        expected = expected_mark if override is None else override
         print(f"{binary}: {epoch} {name}: packets={total} marks={seen} expected={expected:#x}", flush=True)
         if not total or seen != {f"{expected:#x}": total}:
             failures.append((epoch, name, seen, expected))
@@ -89,16 +90,24 @@ def verify(binary, peer):
     with ExitStack() as stack:
         loopback_port, loopback_queries = plain_server(stack, LOOPBACK)
         private_port, private_queries = plain_server(stack, PRIVATE)
+        interface_port, interface_queries = plain_server(stack, LOOPBACK)
+        proxy_port, proxy_queries = plain_server(stack, LOOPBACK)
         cert, key = stack.enter_context(quic["tls"]["providers"]["loopback_certificate"]("peer.test"))
         doq_port, doq_events = stack.enter_context(quic["server"](peer, cert, key))
         h3_port, h3_events = stack.enter_context(quic["server"](peer, cert, key, protocol="h3"))
+        doq_interface_port, doq_interface_events = stack.enter_context(quic["server"](peer, cert, key))
         sockets = [
-            ("loopback-udp", LOOPBACK, loopback_port, "udp"),
-            ("loopback-tcp", LOOPBACK, loopback_port, "tcp"),
-            ("private-udp", PRIVATE, private_port, "udp"),
-            ("private-tcp", PRIVATE, private_port, "tcp"),
-            ("doq", LOOPBACK, doq_port, "udp"),
-            ("doh3", LOOPBACK, h3_port, "udp"),
+            ("loopback-udp", LOOPBACK, loopback_port, "udp", 0),
+            ("loopback-tcp", LOOPBACK, loopback_port, "tcp", 0),
+            ("private-udp", PRIVATE, private_port, "udp", None),
+            ("private-tcp", PRIVATE, private_port, "tcp", None),
+            ("interface-udp", LOOPBACK, interface_port, "udp", 0),
+            ("interface-tcp", LOOPBACK, interface_port, "tcp", 0),
+            ("proxy-udp", LOOPBACK, proxy_port, "udp", PROXY_MARK),
+            ("proxy-tcp", LOOPBACK, proxy_port, "tcp", 0),
+            ("doq", LOOPBACK, doq_port, "udp", None),
+            ("doh3", LOOPBACK, h3_port, "udp", None),
+            ("doq-interface", LOOPBACK, doq_interface_port, "udp", None),
         ]
         table = install_observer(sockets)
 
@@ -109,6 +118,7 @@ def verify(binary, peer):
                 "log-level": "warning",
                 "find-process-mode": "off",
                 "ipv6": False,
+                "proxies": [{"name": "MarkedDirect", "type": "direct", "routing-mark": PROXY_MARK}],
                 "tls": {"custom-certifactes": [cert.read_text()]},
                 "dns": {
                     "enable": True,
@@ -117,40 +127,42 @@ def verify(binary, peer):
                     "default-nameserver": [f"udp://{LOOPBACK}:{loopback_port}"],
                     "nameserver-policy": {
                         "+.private-mark.test": f"udp://{PRIVATE}:{private_port}",
+                        "+.interface-mark.test": f"udp://{LOOPBACK}:{interface_port}#lo",
+                        "+.proxy-mark.test": f"udp://{LOOPBACK}:{proxy_port}#MarkedDirect",
                         "+.doq-mark.test": f"quic://{LOOPBACK}:{doq_port}",
                         "+.doh3-mark.test": f"https://{LOOPBACK}:{h3_port}/custom/dns-query#h3=true",
+                        "+.doq-interface-mark.test": f"quic://{LOOPBACK}:{doq_interface_port}#lo",
                     },
                 },
             })
 
         def probes(epoch, expected_mark):
             before = marks["counters"](table)
-            plain["expect_answer"](controller, f"{epoch}.loopback-mark.test", plain["COMPLETE"])
-            plain["expect_answer"](controller, f"{epoch}.private-mark.test", plain["COMPLETE"])
-            for protocol in ("doq", "doh3"):
+            for path in ("loopback", "private", "interface", "proxy"):
+                plain["expect_answer"](controller, f"{epoch}.{path}-mark.test", plain["COMPLETE"])
+            for protocol in ("doq", "doh3", "doq-interface"):
                 quic["expect_answer"](controller, f"{epoch}.{protocol}-mark.test", quic["ANSWER"])
             after = marks["counters"](table)
             return check_marks(binary, epoch, sockets, before, after, expected_mark)
 
         stack.enter_context(plain["daemon"](binary, configuration(INITIAL_MARK), controller, mixed))
         failures = probes("initial", INITIAL_MARK)
-        doq_warm = quic_connection(doq_events, "initial")
-        h3_warm = quic_connection(h3_events, "initial", http3=True)
-        quic["expect_answer"](controller, "warm.doq-mark.test", quic["ANSWER"])
-        quic["expect_answer"](controller, "warm.doh3-mark.test", quic["ANSWER"])
-        assert quic_connection(doq_events, "warm") == doq_warm, doq_events
-        assert quic_connection(h3_events, "warm", http3=True) == h3_warm, h3_events
+        quic_paths = [("doq", doq_events), ("doh3", h3_events), ("doq-interface", doq_interface_events)]
+        warm = {}
+        for name, events in quic_paths:
+            warm[name] = quic_connection(events, "initial", http3=name == "doh3")
+            quic["expect_answer"](controller, f"warm.{name}-mark.test", quic["ANSWER"])
+            assert quic_connection(events, "warm", http3=name == "doh3") == warm[name], events
 
         quic["replace"](controller, configuration(RELOAD_MARK))
         failures += probes("reload", RELOAD_MARK)
-        doq_reloaded = quic_connection(doq_events, "reload")
-        h3_reloaded = quic_connection(h3_events, "reload", http3=True)
-        assert doq_reloaded != doq_warm, doq_events
-        assert h3_reloaded != h3_warm, h3_events
-        assert loopback_queries == private_queries == {"udp": 2, "tcp": 2}, (loopback_queries, private_queries)
-        assert not [event for event in doq_events + h3_events if event["event"] == "error"]
+        for name, events in quic_paths:
+            assert quic_connection(events, "reload", http3=name == "doh3") != warm[name], events
+            assert not [event for event in events if event["event"] == "error"], events
+        for queries in (loopback_queries, private_queries, interface_queries, proxy_queries):
+            assert queries == {"udp": 2, "tcp": 2}, queries
 
-    print(f"{binary}: both QUIC transports reused warm connections and reconnected after PUT /configs", flush=True)
+    print(f"{binary}: all QUIC paths reused warm connections and reconnected after PUT /configs", flush=True)
     if failures:
         print(f"{binary}: {len(failures)} DNS mark mismatches: {failures}", file=sys.stderr, flush=True)
     return bool(failures)

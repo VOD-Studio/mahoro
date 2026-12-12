@@ -1615,6 +1615,24 @@ impl DnsRoute {
         }
         Ok(())
     }
+
+    async fn dial_proxy_datagram(
+        tunnel: &Tunnel,
+        proxy: &dyn ProxyAdapter,
+        context: &DialContext,
+        metadata: Metadata,
+    ) -> io::Result<DnsRouteDatagram> {
+        if !proxy.support_udp() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("proxy adapter [{}] UDP is not supported", proxy.name()),
+            ));
+        }
+        let datagram = proxy.dial_datagram(&metadata, context).await?;
+        let peer = datagram.destination;
+        let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
+        Ok(DnsRouteDatagram { socket, peer })
+    }
 }
 
 impl UpstreamRouter for DnsRoute {
@@ -1684,16 +1702,37 @@ impl UpstreamRouter for DnsRoute {
             let mut metadata = Self::metadata(host, addr.port(), Some(addr.ip()), Network::Udp);
             let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
             let proxy = proxy.unwrap_or_else(|| Arc::new(DirectAdapter::new()));
-            if !proxy.support_udp() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("proxy adapter [{}] UDP is not supported", proxy.name()),
-                ));
-            }
-            let datagram = proxy.dial_datagram(&metadata, &context).await?;
-            let peer = datagram.destination;
-            let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
-            Ok(Box::new(DnsRouteDatagram { socket, peer }) as Box<dyn DnsDatagram>)
+            let socket =
+                Self::dial_proxy_datagram(&tunnel, proxy.as_ref(), &context, metadata).await?;
+            Ok(Box::new(socket) as Box<dyn DnsDatagram>)
+        })
+    }
+
+    fn exchange_datagram<'a>(
+        &'a self,
+        route: &'a str,
+        host: &'a str,
+        addr: SocketAddr,
+        query: &'a [u8],
+    ) -> DnsIo<'a, Vec<u8>> {
+        Box::pin(async move {
+            let tunnel = self.tunnel()?;
+            let mut metadata = Self::metadata(host, addr.port(), Some(addr.ip()), Network::Udp);
+            let (proxy, context) = Self::outbound(&tunnel, route, &mut metadata).await;
+            let mut reply = vec![0; 4096];
+            let size = if let Some(proxy) = proxy {
+                let socket =
+                    Self::dial_proxy_datagram(&tunnel, proxy.as_ref(), &context, metadata).await?;
+                socket.send(query).await?;
+                socket.recv(&mut reply).await?
+            } else {
+                // A plain DNS query bound to an interface uses the connected dial policy.
+                let socket = context.dialer.connect_udp(addr, None).await?;
+                socket.send(query).await?;
+                socket.recv(&mut reply).await?
+            };
+            reply.truncate(size);
+            Ok(reply)
         })
     }
 }
