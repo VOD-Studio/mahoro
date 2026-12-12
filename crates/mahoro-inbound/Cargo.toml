@@ -47,4 +47,5 @@ url = "2"
 
 [dev-dependencies]
 mahoro-rules.workspace = true
+tokio = { version = "1", features = ["test-util"] }
 

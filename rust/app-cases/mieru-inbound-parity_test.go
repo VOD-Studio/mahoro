@@ -95,7 +95,9 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		{"users", map[string]string{"first-user": strings.Repeat("p", 65)}, "user password exceeds 64 bytes"},
 		{"port", "*", "port is not set"},
 		{"port", "0-4", "port number 0 is invalid"},
+		{"tcp-idle-timeout", -1, "invalid TCP idle timeout: mininum supported value is 60"},
 		{"tcp-idle-timeout", 59, "invalid TCP idle timeout: mininum supported value is 60"},
+		{"tcp-idle-timeout", int64(9223372037), "is invalid: time: invalid duration"},
 	} {
 		candidate := configuration("TCP", namedMieruOld, "route-old")
 		listener := candidate["listeners"].([]map[string]any)[0]
@@ -107,6 +109,11 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		namedMieruTestConfig(t, binary, home, configPath, fallbackLog, candidate, test.message)
 	}
 	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, valid, "")
+	for _, seconds := range []int64{0, 60, 9223372036} {
+		candidate := configuration("TCP", namedMieruOld, "route-old")
+		candidate["listeners"].([]map[string]any)[0]["tcp-idle-timeout"] = seconds
+		namedMieruTestConfig(t, binary, home, configPath, fallbackLog, candidate, "")
+	}
 	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
 		t.Fatalf("supported configuration used fallback: %s", log)
 	}
@@ -117,7 +124,6 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	}{
 		{"transport", "UDP", "UDP transport"},
 		{"user-hint-is-mandatory", true, "user-hint-is-mandatory"},
-		{"tcp-idle-timeout", 60, "tcp-idle-timeout"},
 	} {
 		advanced := configuration("TCP", namedMieruOld, "route-old")
 		advanced["listeners"].([]map[string]any)[0][test.key] = test.value
@@ -222,7 +228,7 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	namedMieruReload(t, httpClient, baseURL, configuration("TCP", namedMieruNew, "route-new"))
 	closeWait, cancelClose := context.WithTimeout(ctx, 8*time.Second)
 	defer cancelClose()
-	for _, done := range []<-chan struct{}{carrierDone, otherDone} {
+	for _, done := range []<-chan struct{}{carrierDone.closed, otherDone.closed} {
 		select {
 		case <-done:
 		case <-closeWait.Done():
@@ -367,7 +373,17 @@ func namedMieruConnection(t *testing.T, ctx context.Context, client *http.Client
 	return metadata
 }
 
-func namedMieruCarrier(t *testing.T, ctx context.Context, port int, user, password string) (*StreamUnderlay, int, <-chan struct{}) {
+type namedMieruLifetime struct {
+	transportEnded <-chan time.Time
+	closed         <-chan struct{}
+}
+
+func namedMieruCarrier(t *testing.T, ctx context.Context, port int, user, password string) (*StreamUnderlay, int, namedMieruLifetime) {
+	t.Helper()
+	return namedMieruCarrierTo(t, ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), user, password)
+}
+
+func namedMieruCarrierTo(t *testing.T, ctx context.Context, address, user, password string) (*StreamUnderlay, int, namedMieruLifetime) {
 	t.Helper()
 	dialer := net.Dialer{Timeout: time.Second}
 	var socket net.Conn
@@ -375,7 +391,7 @@ func namedMieruCarrier(t *testing.T, ctx context.Context, port int, user, passwo
 	defer cancel()
 	namedMieruAwait(t, lookup, func() error {
 		var err error
-		socket, err = dialer.DialContext(lookup, "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		socket, err = dialer.DialContext(lookup, "tcp", address)
 		return err
 	})
 	block, err := cipher.BlockCipherFromPassword(cipher.HashPassword([]byte(password), []byte(user)), false)
@@ -390,12 +406,14 @@ func namedMieruCarrier(t *testing.T, ctx context.Context, port int, user, passwo
 	}
 	t.Cleanup(func() { _ = carrier.Close() })
 	done := make(chan struct{})
+	transportEnded := make(chan time.Time, 1)
 	go func() {
 		defer close(done)
 		_ = carrier.RunEventLoop(ctx)
+		transportEnded <- time.Now()
 		_ = carrier.Close()
 	}()
-	return carrier, socket.LocalAddr().(*net.TCPAddr).Port, done
+	return carrier, socket.LocalAddr().(*net.TCPAddr).Port, namedMieruLifetime{transportEnded, done}
 }
 
 func namedMieruOpen(t *testing.T, carrier *StreamUnderlay, id uint32, command byte, target model.AddrSpec) *Session {

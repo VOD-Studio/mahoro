@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use mahoro_common::structure::StructureDecoder;
 
 use super::named_tunnel::{
@@ -16,6 +18,11 @@ pub struct NamedMieru {
 }
 
 impl NamedMieru {
+    #[must_use]
+    pub fn tcp_idle_timeout(&self) -> Option<Duration> {
+        (self.tcp_idle_timeout > 0).then(|| Duration::from_secs(self.tcp_idle_timeout as u64))
+    }
+
     pub(super) fn decode(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> Self {
         let transport = collect_error(errors, decode_text(fields, "transport", "transport"));
         let mut users =
@@ -110,14 +117,17 @@ impl NamedMieru {
                 return Err(server_error("user password exceeds 64 bytes"));
             }
         }
+        if self.tcp_idle_timeout > i64::MAX / 1_000_000_000 {
+            let timeout = format!("\"{}s\"", self.tcp_idle_timeout);
+            return Err(server_error(&format!(
+                "TCP idle timeout {timeout} is invalid: time: invalid duration {timeout}"
+            )));
+        }
         if self.transport == "UDP" {
             return Err(unavailable("UDP transport"));
         }
         if self.user_hint_is_mandatory {
             return Err(unavailable("user-hint-is-mandatory"));
-        }
-        if self.tcp_idle_timeout != 0 {
-            return Err(unavailable("tcp-idle-timeout"));
         }
         Ok(())
     }

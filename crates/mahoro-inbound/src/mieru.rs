@@ -1,5 +1,7 @@
 //! Named Mieru listeners over authenticated TCP carriers.
 
+mod idle;
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use mieru_framing_rs::tcp_session::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+use self::idle::IdleCarriers;
 use crate::socks::socks_addr_to_metadata;
 use crate::udp::{FramedIngress, UdpSessions};
 use crate::{ProxyConnection, canonical_socket_addr};
@@ -26,6 +29,7 @@ pub struct MieruService {
     listener: SingleSessionListener,
     route: Arc<NamedListenerConfig>,
     sessions: UdpSessions,
+    idle_carriers: Option<IdleCarriers>,
 }
 
 impl MieruService {
@@ -46,6 +50,7 @@ impl MieruService {
             listener,
             route: Arc::new(route.clone()),
             sessions,
+            idle_carriers: config.tcp_idle_timeout().map(IdleCarriers::new),
         })
     }
 
@@ -58,50 +63,60 @@ impl MieruService {
         let current_tunnel = Arc::new(current_tunnel);
         let route = self.route.clone();
         let sessions = self.sessions.clone();
-        self.listener
-            .serve_multiplexed_sessions(carrier, move |username, request, stream| {
-                let route = route.clone();
-                let sessions = sessions.clone();
-                let current_tunnel = current_tunnel.clone();
-                let peer = connection.peer;
-                let local = connection.local;
-                async move {
-                    let mut metadata = socks_addr_to_metadata(
-                        &SocksAddr::Ipv4(Ipv4Addr::UNSPECIFIED, 0),
-                        InboundType::Mieru,
-                        peer,
-                        local,
-                        &route.name,
-                        username.to_string(),
-                    );
-                    metadata.special_rules.clone_from(&route.rule);
-                    metadata.special_proxy.clone_from(&route.proxy);
-                    match request {
-                        SessionRequest::Connect(target) => {
-                            match target {
-                                ConnectTarget::Socket(address) => {
-                                    metadata.dst_ip = Some(address.ip().to_canonical());
-                                    metadata.dst_port = address.port();
-                                }
-                                ConnectTarget::Domain { name, port } => {
-                                    metadata.dst_ip =
-                                        name.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-                                    metadata.dst_port = port;
-                                    if metadata.dst_ip.is_none() {
-                                        metadata.host = name;
-                                    }
+        let handle = move |username: Arc<str>, request, stream| {
+            let route = route.clone();
+            let sessions = sessions.clone();
+            let current_tunnel = current_tunnel.clone();
+            let peer = connection.peer;
+            let local = connection.local;
+            async move {
+                let mut metadata = socks_addr_to_metadata(
+                    &SocksAddr::Ipv4(Ipv4Addr::UNSPECIFIED, 0),
+                    InboundType::Mieru,
+                    peer,
+                    local,
+                    &route.name,
+                    username.to_string(),
+                );
+                metadata.special_rules.clone_from(&route.rule);
+                metadata.special_proxy.clone_from(&route.proxy);
+                match request {
+                    SessionRequest::Connect(target) => {
+                        match target {
+                            ConnectTarget::Socket(address) => {
+                                metadata.dst_ip = Some(address.ip().to_canonical());
+                                metadata.dst_port = address.port();
+                            }
+                            ConnectTarget::Domain { name, port } => {
+                                metadata.dst_ip =
+                                    name.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+                                metadata.dst_port = port;
+                                if metadata.dst_ip.is_none() {
+                                    metadata.host = name;
                                 }
                             }
-                            current_tunnel().handle_tcp(stream, metadata).await
                         }
-                        SessionRequest::AssociateUdp => {
-                            metadata.network = Network::Udp;
-                            relay_udp(stream, sessions, peer, metadata, &*current_tunnel).await
-                        }
+                        current_tunnel().handle_tcp(stream, metadata).await
+                    }
+                    SessionRequest::AssociateUdp => {
+                        metadata.network = Network::Udp;
+                        relay_udp(stream, sessions, peer, metadata, &*current_tunnel).await
                     }
                 }
-            })
-            .await
+            }
+        };
+        if let Some(idle_carriers) = &self.idle_carriers {
+            let (carrier, expired) = idle_carriers.track(carrier);
+            tokio::select! {
+                biased;
+                _ = expired => Err(io::Error::new(io::ErrorKind::TimedOut, "Mieru TCP idle timeout")),
+                result = self.listener.serve_multiplexed_sessions(carrier, handle) => result,
+            }
+        } else {
+            self.listener
+                .serve_multiplexed_sessions(carrier, handle)
+                .await
+        }
     }
 }
 
