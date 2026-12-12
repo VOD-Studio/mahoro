@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named Kcptun listener IPv4 TOS and IPv6 Traffic Class on loopback."""
+"""Compare named Kcptun IPv4 TOS and IPv6 Traffic Class on loopback."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -21,15 +21,17 @@ LOOPBACK = named["LOOPBACK"]
 
 
 @contextmanager
-def relay(address, family):
+def relay(address, host, family, outgoing):
     if family == socket.AF_INET:
         level, enable, control_type = socket.IPPROTO_IP, socket.IP_RECVTOS, socket.IP_TOS
     else:
         level, enable, control_type = socket.IPPROTO_IPV6, socket.IPV6_RECVTCLASS, socket.IPV6_TCLASS
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-        with socket.socket(family, socket.SOCK_DGRAM) as server:
-            client.bind((LOOPBACK, 0))
-            server.setsockopt(level, enable, 1)
+    client_family, server_family = (family, socket.AF_INET) if outgoing else (socket.AF_INET, family)
+    with socket.socket(client_family, socket.SOCK_DGRAM) as client:
+        with socket.socket(server_family, socket.SOCK_DGRAM) as server:
+            client.bind((host if outgoing else LOOPBACK, 0))
+            measured = client if outgoing else server
+            measured.setsockopt(level, enable, 1)
             server.connect(address)
             observed = Queue()
             stop = Event()
@@ -39,16 +41,15 @@ def relay(address, family):
                 while not stop.is_set():
                     ready, _, _ = select.select((client, server), (), (), 0.1)
                     for sock in ready:
+                        packet, fields, _, source = sock.recvmsg(2048, socket.CMSG_SPACE(4))
+                        for layer, field, value in fields:
+                            if (layer, field) == (level, control_type):
+                                observed.put(int.from_bytes(value, sys.byteorder))
                         if sock is client:
-                            packet, client_address = client.recvfrom(2048)
+                            client_address = source
                             server.send(packet)
-                        else:
-                            packet, fields, _, _ = server.recvmsg(2048, socket.CMSG_SPACE(4))
-                            for layer, field, value in fields:
-                                if (layer, field) == (level, control_type):
-                                    observed.put(int.from_bytes(value, sys.byteorder))
-                            if client_address is not None:
-                                client.sendto(packet, client_address)
+                        elif client_address is not None:
+                            client.sendto(packet, client_address)
 
             thread = Thread(target=forward, daemon=True)
             thread.start()
@@ -60,27 +61,33 @@ def relay(address, family):
                 assert not thread.is_alive()
 
 
-def verify(binary, original, endpoints, family, host, configured, expected):
+def verify(binary, original, endpoints, family, host, configured, expected, outgoing):
     echo, health = endpoints
     server_ctl, server_mixed, client_ctl, client_mixed = named["free_ports"](4)
-    with socket.socket(family, socket.SOCK_DGRAM) as reserved:
-        reserved.bind((host, 0))
+    listener_host = LOOPBACK if outgoing else host
+    listener_family = socket.AF_INET if outgoing else family
+    with socket.socket(listener_family, socket.SOCK_DGRAM) as reserved:
+        reserved.bind((listener_host, 0))
         port = reserved.getsockname()[1]
     options = {"key": named["KEY"], "crypt": "aes-128-gcm"}
-    listener_options = options if configured is None else options | {"dscp": configured}
-    listener = named["listener"](port, listener_options) | {"listen": host}
+    marked = options if configured is None else options | {"dscp": configured}
+    listener = named["listener"](port, options if outgoing else marked) | {"listen": listener_host}
     server = {"mixed-port": server_mixed, "mode": "direct", "listeners": [listener]}
     with ExitStack() as stack:
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="kcptun-dscp-"))
         fallback = Path(directory, "fallback.log")
-        stack.enter_context(named["daemon"](binary, json.dumps(server), server_ctl, server_mixed,
+        server_binary = original if outgoing else binary
+        stack.enter_context(named["daemon"](server_binary, json.dumps(server), server_ctl, server_mixed,
                                            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
         named["ready"](server_mixed, health)
-        relay_port, observed = stack.enter_context(relay((host, port), family))
-        proxy = named["node"]("Kcptun", relay_port, options)
-        client = {"mixed-port": client_mixed, "mode": "rule", "proxies": [proxy],
+        relay_port, observed = stack.enter_context(relay((listener_host, port), host, family, outgoing))
+        proxy = named["node"]("Kcptun", relay_port, marked if outgoing else options)
+        proxy["server"] = host if outgoing else LOOPBACK
+        client = {"ipv6": True, "mixed-port": client_mixed, "mode": "rule", "proxies": [proxy],
                   "rules": [f"DST-PORT,{health},DIRECT", "MATCH,Kcptun"]}
-        stack.enter_context(named["daemon"](original, json.dumps(client), client_ctl, client_mixed))
+        client_binary = binary if outgoing else original
+        stack.enter_context(named["daemon"](client_binary, json.dumps(client), client_ctl, client_mixed,
+                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
         named["ready"](client_mixed, health)
         with named["proxy_client"](client_mixed, echo, "socks5") as stream:
             named["exchange"](stream, b"named Kcptun Traffic Class")
@@ -88,7 +95,8 @@ def verify(binary, original, endpoints, family, host, configured, expected):
         while not observed.empty():
             values.append(observed.get_nowait())
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-        print(f"{Path(binary).name}: listen {host!r}, dscp {configured}, Traffic Class {values[0]}",
+        role = "outbound" if outgoing else "inbound"
+        print(f"{Path(binary).name} {role} {host!r}, dscp {configured}, Traffic Class {values[0]}",
               flush=True)
         assert set(values) == {expected}, (binary, host, configured, expected, values)
 
@@ -110,9 +118,10 @@ def main():
         for executable in (args.original, args.build, args.front_door):
             if executable:
                 binary = str(executable.resolve())
-                for family, host, marked in ((socket.AF_INET, LOOPBACK, 52), (socket.AF_INET6, "::1", 13)):
-                    verify(binary, original, endpoints, family, host, None, 0)
-                    verify(binary, original, endpoints, family, host, 13, marked)
+                for outgoing in (False, True):
+                    for family, host, marked in ((socket.AF_INET, LOOPBACK, 52), (socket.AF_INET6, "::1", 13)):
+                        verify(binary, original, endpoints, family, host, None, 0, outgoing)
+                        verify(binary, original, endpoints, family, host, 13, marked, outgoing)
 
 
 if __name__ == "__main__":
