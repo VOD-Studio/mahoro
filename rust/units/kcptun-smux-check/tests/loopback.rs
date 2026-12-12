@@ -1,7 +1,9 @@
 use std::env;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kcptun_rs::carrier::PacketSession;
@@ -26,6 +28,13 @@ use snappy::SnappyIo;
 
 const CONVERSATION: u32 = 0xf172_a93c;
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
+const KCPTUN_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(8192).unwrap();
+
+#[derive(Default)]
+struct WireTrace {
+    received: Vec<u8>,
+    sent: Vec<u8>,
+}
 
 fn kcp(conversation: u32) -> io::Result<PacketSession> {
     let mut session = PacketSession::new(
@@ -58,6 +67,7 @@ async fn drive_carrier(
     socket: UdpSocket,
     mut route: Option<(SocketAddr, PacketSession)>,
     stream: DuplexStream,
+    trace: Option<Arc<Mutex<WireTrace>>>,
 ) -> io::Result<()> {
     let (mut local_read, mut local_write) = tokio::io::split(stream);
     let epoch = Instant::now();
@@ -76,6 +86,13 @@ async fn drive_carrier(
                 if size == 0 {
                     break;
                 }
+                if let Some(trace) = &trace {
+                    trace
+                        .lock()
+                        .unwrap()
+                        .received
+                        .extend_from_slice(&plaintext[..size]);
+                }
                 local_write.write_all(&plaintext[..size]).await?;
             }
         }
@@ -85,6 +102,9 @@ async fn drive_carrier(
                 let size = read?;
                 if size == 0 {
                     return Ok(());
+                }
+                if let Some(trace) = &trace {
+                    trace.lock().unwrap().sent.extend_from_slice(&application[..size]);
                 }
                 queued = 0..size;
             }
@@ -107,12 +127,16 @@ async fn drive_carrier(
 fn start_carrier(
     socket: UdpSocket,
     peer: Option<SocketAddr>,
+    trace: Option<Arc<Mutex<WireTrace>>>,
 ) -> io::Result<(DuplexStream, JoinHandle<io::Result<()>>)> {
     let route = peer
         .map(|address| kcp(CONVERSATION).map(|session| (address, session)))
         .transpose()?;
     let (stream, driver) = tokio::io::duplex(64 * 1024);
-    Ok((stream, tokio::spawn(drive_carrier(socket, route, driver))))
+    Ok((
+        stream,
+        tokio::spawn(drive_carrier(socket, route, driver, trace)),
+    ))
 }
 
 fn go_peer(mode: &str, compressed: bool) -> Command {
@@ -151,7 +175,7 @@ async fn rust_client(compressed: bool) {
         let target: SocketAddr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
         assert!(target.ip().is_loopback());
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (stream, carrier) = start_carrier(socket, Some(target)).unwrap();
+        let (stream, carrier) = start_carrier(socket, Some(target), None).unwrap();
         let session = if compressed {
             smux::ClientSession::start(SnappyIo::new(stream))
         } else {
@@ -184,7 +208,7 @@ async fn go_client(compressed: bool) {
     timeout(TEST_TIMEOUT, async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = socket.local_addr().unwrap();
-        let (stream, carrier) = start_carrier(socket, None).unwrap();
+        let (stream, carrier) = start_carrier(socket, None, None).unwrap();
         let (send_closed, mut closed) = mpsc::channel(2);
         let handle = move |stream| {
             let send_closed = send_closed.clone();
@@ -246,4 +270,99 @@ async fn native_smux_over_snappy_interoperates_with_the_default_kcptun_server() 
 #[ignore = "requires the pinned Go Kcptun peer; see README.md"]
 async fn default_kcptun_client_interoperates_with_native_snappy_and_smux() {
     go_client(true).await;
+}
+
+fn data_frame_sizes(mut wire: &[u8]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    while !wire.is_empty() {
+        let (&[version, command, low, high, first, second, third, fourth], rest) =
+            wire.split_first_chunk::<8>().expect("complete SMUX header");
+        assert_eq!(version, 1);
+        let length = usize::from(u16::from_le_bytes([low, high]));
+        if command == 2 {
+            assert_eq!(u32::from_le_bytes([first, second, third, fourth]), 3);
+            sizes.push(length);
+        }
+        wire = &rest[length..];
+    }
+    sizes
+}
+
+#[tokio::test]
+async fn native_client_keeps_default_frames_and_accepts_the_opt_in_limit() {
+    timeout(TEST_TIMEOUT, async {
+        for opt_in in [false, true] {
+            let (carrier, mut remote) = tokio::io::duplex(64 * 1024);
+            let session = if opt_in {
+                smux::ClientSession::start_with_max_frame_size(carrier, KCPTUN_FRAME_SIZE)
+            } else {
+                smux::ClientSession::start(carrier)
+            };
+            let mut stream = session.reserve().unwrap().open().await.unwrap();
+            let write_size = if opt_in { 20000 } else { 40000 };
+            stream.write_all(&vec![7; write_size]).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut sizes = Vec::new();
+            let mut received = 0;
+            while received < write_size {
+                let mut header = [0; 8];
+                remote.read_exact(&mut header).await.unwrap();
+                let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+                if header[1] == 2 {
+                    sizes.push(length);
+                    received += length;
+                }
+                let mut data = vec![0; length];
+                remote.read_exact(&mut data).await.unwrap();
+                assert!(data.iter().all(|&byte| byte == 7));
+            }
+            let expected: &[usize] = if opt_in {
+                &[8192, 8192, 3616]
+            } else {
+                &[32768, 7232]
+            };
+            assert_eq!(sizes, expected);
+        }
+    })
+    .await
+    .expect("native SMUX frame comparison stalled");
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn pinned_kcptun_and_native_smux_split_large_writes_at_8192_on_the_wire() {
+    timeout(TEST_TIMEOUT, async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = socket.local_addr().unwrap();
+        let trace = Arc::new(Mutex::new(WireTrace::default()));
+        let (stream, carrier) = start_carrier(socket, None, Some(trace.clone())).unwrap();
+        let server = tokio::spawn(smux::serve_with_max_frame_size(
+            stream,
+            KCPTUN_FRAME_SIZE,
+            |mut stream| async move {
+                let mut payload = vec![0; 20000];
+                stream.read_exact(&mut payload).await.unwrap();
+                stream.write_all(&payload).await.unwrap();
+                stream.flush().await.unwrap();
+            },
+        ));
+        let mut peer = go_peer("large-client", false)
+            .arg(target.to_string())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "echoed 3");
+        {
+            let wire = trace.lock().unwrap();
+            assert_eq!(data_frame_sizes(&wire.received), [8192, 8192, 3616]);
+            assert_eq!(data_frame_sizes(&wire.sent), [8192, 8192, 3616]);
+        }
+        drop(peer.stdin.take());
+        assert!(peer.wait().await.unwrap().success());
+        server.abort();
+        carrier.abort();
+    })
+    .await
+    .expect("pinned Kcptun SMUX frame comparison stalled");
 }

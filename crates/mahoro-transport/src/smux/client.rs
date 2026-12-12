@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use super::{Outgoing, Peers, SmuxStream, drive_session, open_stream};
+use super::{DEFAULT_MAX_FRAME_SIZE, Outgoing, Peers, SmuxStream, drive_session, open_stream};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -19,11 +20,19 @@ pub(crate) struct ClientSession {
     peers: Peers,
     outgoing: mpsc::Sender<Outgoing>,
     next_id: Mutex<u32>,
+    max_frame_size: NonZeroU16,
     _driver: JoinSet<()>,
 }
 
 impl ClientSession {
     pub(crate) fn start(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Arc<Self> {
+        Self::start_with_max_frame_size(io, DEFAULT_MAX_FRAME_SIZE)
+    }
+
+    pub(crate) fn start_with_max_frame_size(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        max_frame_size: NonZeroU16,
+    ) -> Arc<Self> {
         let peers = Peers::default();
         let (outgoing, frames) = mpsc::channel(128);
         let mut driver = JoinSet::new();
@@ -36,6 +45,7 @@ impl ClientSession {
             peers,
             outgoing,
             next_id: Mutex::new(1),
+            max_frame_size,
             _driver: driver,
         })
     }
@@ -56,7 +66,7 @@ impl ClientSession {
                 .ok_or_else(|| io::Error::other("smux stream IDs exhausted"))?;
             *next_id
         };
-        let stream = open_stream(&self.peers, &self.outgoing, id)
+        let stream = open_stream(&self.peers, &self.outgoing, id, self.max_frame_size)
             .ok_or_else(|| io::Error::other("duplicate smux stream ID"))?;
         Ok(ClientStream {
             stream: Some(stream),

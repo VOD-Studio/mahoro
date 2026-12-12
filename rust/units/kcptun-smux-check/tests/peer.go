@@ -64,7 +64,7 @@ func exchange(stream *smux.Stream, length int, marker byte) error {
 	return nil
 }
 
-func client(target string, compressed bool) {
+func client(target string, compressed, oversized bool) {
 	address, err := net.ResolveUDPAddr("udp4", target)
 	if err != nil || !address.IP.IsLoopback() {
 		panic("the fixture requires a loopback UDP address")
@@ -80,6 +80,17 @@ func client(target string, compressed bool) {
 	first, err := client.OpenStream(ctx, dial)
 	if err != nil {
 		panic(err)
+	}
+	if oversized {
+		defer first.Close()
+		if err := exchange(first, 20000, 173); err != nil {
+			panic(err)
+		}
+		fmt.Printf("echoed %d\n", first.ID())
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			panic(err)
+		}
+		return
 	}
 	second, err := client.OpenStream(ctx, dial)
 	if err != nil {
@@ -119,7 +130,9 @@ func main() {
 	case "server":
 		server(compressed)
 	case "client":
-		client(os.Args[3], compressed)
+		client(os.Args[3], compressed, false)
+	case "large-client":
+		client(os.Args[3], compressed, true)
 	default:
 		panic("expected server or client")
 	}

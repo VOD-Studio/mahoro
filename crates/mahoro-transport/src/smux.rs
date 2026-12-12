@@ -11,10 +11,22 @@ pub async fn open_single(
     ClientSession::start(carrier).reserve()?.open().await
 }
 
+/// Opens one SMUX v1 stream with an explicit maximum outbound data payload per frame.
+pub async fn open_single_with_max_frame_size(
+    carrier: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    max_frame_size: NonZeroU16,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send> {
+    ClientSession::start_with_max_frame_size(carrier, max_frame_size)
+        .reserve()?
+        .open()
+        .await
+}
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::io;
+use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -31,7 +43,7 @@ const FIN: u8 = 1;
 const DATA: u8 = 2;
 const NOP: u8 = 3;
 const WINDOW_UPDATE: u8 = 4;
-const MAX_FRAME: usize = 32768;
+const DEFAULT_MAX_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(32768).unwrap();
 const RECEIVE_BUFFER: usize = 4194304;
 
 struct Chunk {
@@ -60,10 +72,24 @@ where
     Handle: Fn(SmuxStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
+    serve_with_max_frame_size(io, DEFAULT_MAX_FRAME_SIZE, handle).await
+}
+
+/// Accepts SMUX v1 child streams with an explicit maximum outbound data payload per frame.
+pub async fn serve_with_max_frame_size<IO, Handle, Task>(
+    io: IO,
+    max_frame_size: NonZeroU16,
+    handle: Handle,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(SmuxStream) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
     let (outgoing, frames) = mpsc::channel(128);
     let peers = Peers::default();
     drive_session(io, frames, &peers, |id| {
-        if let Some(stream) = open_stream(&peers, &outgoing, id) {
+        if let Some(stream) = open_stream(&peers, &outgoing, id, max_frame_size) {
             let finished = stream.local_finished.clone();
             let peers = peers.clone();
             let outgoing = outgoing.clone();
@@ -158,7 +184,12 @@ async fn read_frames(
     }
 }
 
-fn open_stream(peers: &Peers, outgoing: &mpsc::Sender<Outgoing>, id: u32) -> Option<SmuxStream> {
+fn open_stream(
+    peers: &Peers,
+    outgoing: &mpsc::Sender<Outgoing>,
+    id: u32,
+    max_frame_size: NonZeroU16,
+) -> Option<SmuxStream> {
     let mut peers = peers.lock().unwrap();
     let Entry::Vacant(slot) = peers.entry(id) else {
         return None;
@@ -171,6 +202,7 @@ fn open_stream(peers: &Peers, outgoing: &mpsc::Sender<Outgoing>, id: u32) -> Opt
     });
     Some(SmuxStream {
         id,
+        max_frame_size,
         receiver,
         current: None,
         outgoing: PollSender::new(outgoing.clone()),
@@ -185,7 +217,7 @@ async fn write_frames(
     mut write: impl AsyncWrite + Unpin,
     mut receiver: mpsc::Receiver<Outgoing>,
 ) -> io::Result<()> {
-    let mut wire = Vec::with_capacity(8 + MAX_FRAME);
+    let mut wire = Vec::with_capacity(8 + usize::from(DEFAULT_MAX_FRAME_SIZE.get()));
     while let Some(frame) = receiver.recv().await {
         let (command, id, data) = match frame {
             Outgoing::Open(id) => (OPEN, id, None),
@@ -214,6 +246,7 @@ async fn write_frames(
 /// A reliable bidirectional child stream, independent from the other stream IDs.
 pub struct SmuxStream {
     id: u32,
+    max_frame_size: NonZeroU16,
     receiver: mpsc::UnboundedReceiver<Chunk>,
     current: Option<Chunk>,
     outgoing: PollSender<Outgoing>,
@@ -275,7 +308,7 @@ impl AsyncWrite for SmuxStream {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let id = self.id;
-        let count = input.len().min(MAX_FRAME);
+        let count = input.len().min(usize::from(self.max_frame_size.get()));
         ready!(self.send(cx, || Outgoing::Data(
             id,
             Bytes::copy_from_slice(&input[..count])
