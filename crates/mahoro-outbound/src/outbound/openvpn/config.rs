@@ -165,6 +165,7 @@ impl Config {
                 NameServerProtocol::Udp
                 | NameServerProtocol::Tcp
                 | NameServerProtocol::Tls
+                | NameServerProtocol::Http
                 | NameServerProtocol::Https
                 | NameServerProtocol::Quic
                 | NameServerProtocol::Rcode(_) => true,

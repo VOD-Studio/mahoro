@@ -1,5 +1,5 @@
 // A local pinned Go OpenVPN peer with an in-memory dual-stack IP echo target.
-// Run with the client transport (tcp or udp), optionally followed by dns,
+// Run with the client transport (tcp or udp), optionally followed by dns, dns-http,
 // mtu-v4, mtu-dual-stack, or cipher-list and a JSON cipher profile.
 // The first stdout line is JSON.
 package main
@@ -66,7 +66,7 @@ func main() {
 		switch {
 		case len(os.Args) == 4 && profile == "cipher-list":
 			check(json.Unmarshal([]byte(os.Args[3]), &cipherProfile))
-		case len(os.Args) == 3 && (profile == "dns" || profile == "mtu-v4" || profile == "mtu-dual-stack"):
+		case len(os.Args) == 3 && (profile == "dns" || profile == "dns-http" || profile == "mtu-v4" || profile == "mtu-dual-stack"):
 		default:
 			log.Fatal("unknown OpenVPN fixture profile")
 		}
@@ -86,7 +86,7 @@ func main() {
 	check(stack.Start())
 	targets := []echo{serveEcho(ctx, stack, v4.Addr()), serveEcho(ctx, stack, v6.Addr())}
 	cert, ca := certificate()
-	var resolver, dot, doh, doq, h3 int
+	var resolver, dot, doh, doq, h3, plainDoH int
 	if profile == "dns" {
 		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert)
 		dnsCert := mtls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}
@@ -94,11 +94,15 @@ func main() {
 		doq = serveDoQ(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
 		h3 = serveDoH3(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
 	}
+	if profile == "dns-http" {
+		servePlainDoH(ctx, stack, v4.Addr(), v6.Addr(), 80, "/")
+		plainDoH = servePlainDoH(ctx, stack, v4.Addr(), v6.Addr(), 0, "/private/dns-query")
+	}
 	var packets openvpn.PacketIO
 	publish := func(port int) {
 		check(json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"port": port, "ca": string(ca), "targets": targets, "cipher": cipher,
-			"dns": resolver, "dot": dot, "doh": doh, "doq": doq, "h3": h3,
+			"dns": resolver, "dot": dot, "doh": doh, "doq": doq, "h3": h3, "plain_doh": plainDoH,
 		}))
 	}
 	if transport == "tcp" {
@@ -289,10 +293,25 @@ func serveDoH(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cer
 		TLSConfig:         &mtls.Config{Certificates: []mtls.Certificate{cert}, MinVersion: mtls.VersionTLS12},
 		ReadHeaderTimeout: 3 * time.Second,
 		Protocols:         &protocols,
-		Handler:           dohHandler(2, "h2", "https", port, v4, v6),
+		Handler:           dohHandler(2, "h2", "https", "/private/dns-query", port, v4, v6),
 	}
 	go func() { check(server.ServeTLS(listener, "", "")) }()
 	return port
+}
+
+func servePlainDoH(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, port uint16, path string) int {
+	listener, err := stack.ListenTCP(ctx, "tcp4", netip.AddrPortFrom(v4, port))
+	check(err)
+	actualPort := listener.Addr().(*net.TCPAddr).Port
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	server := &http.Server{
+		ReadHeaderTimeout: 3 * time.Second,
+		Protocols:         &protocols,
+		Handler:           dohHandler(1, "", "http", path, actualPort, v4, v6),
+	}
+	go func() { check(server.Serve(listener)) }()
+	return actualPort
 }
 
 func serveDoH3(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert mtls.Certificate) int {
@@ -301,18 +320,25 @@ func serveDoH3(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, ce
 	port := socket.LocalAddr().(*net.UDPAddr).Port
 	server := &http3.Server{
 		TLSConfig: dnsQUICConfig(cert, "h3"),
-		Handler:   dohHandler(3, "h3", "h3", port, v4, v6),
+		Handler:   dohHandler(3, "h3", "h3", "/private/dns-query", port, v4, v6),
 	}
 	go func() { check(server.Serve(socket)) }()
 	return port
 }
 
-func dohHandler(version int, alpn, protocol string, port int, v4, v6 netip.Addr) http.HandlerFunc {
+func dohHandler(version int, alpn, protocol, path string, port int, v4, v6 netip.Addr) http.HandlerFunc {
 	authority := fmt.Sprintf("%s:%d", dnsHost, port)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || r.ProtoMajor != version || r.TLS.NegotiatedProtocol != alpn ||
-			r.TLS.ServerName != dnsHost || r.Host != authority ||
-			r.Method != http.MethodGet || r.URL.Path != "/private/dns-query" ||
+		transportOK := r.TLS != nil && r.TLS.NegotiatedProtocol == alpn && r.TLS.ServerName == dnsHost
+		if version == 1 {
+			fmt.Fprintf(os.Stderr, "plain doh %s %s %s %s connection=%q\n",
+				r.RemoteAddr, r.Method, r.Host, r.URL.Path, r.Header.Get("Connection"))
+			transportOK = r.TLS == nil && r.Proto == "HTTP/1.1" && r.ContentLength == 0 && !r.URL.IsAbs() &&
+				r.Header.Get("User-Agent") == "" && r.Header.Get("Accept-Encoding") == "" &&
+				r.Header.Get("Connection") == ""
+		}
+		if !transportOK || r.ProtoMajor != version || r.Host != authority ||
+			r.Method != http.MethodGet || r.URL.Path != path ||
 			r.Header.Get("Accept") != "application/dns-message" || len(r.URL.Query()) != 1 {
 			http.Error(w, "unexpected DoH request", http.StatusBadRequest)
 			return
@@ -331,6 +357,13 @@ func dohHandler(version int, alpn, protocol string, port int, v4, v6 netip.Addr)
 		if reply == nil {
 			http.Error(w, "invalid DoH question", http.StatusBadRequest)
 			return
+		}
+		if version == 1 {
+			var query dns.Msg
+			check(query.Unpack(wire))
+			if query.Question[0].Name == "reroute.openvpn.fixture." {
+				w.Header().Set("Connection", "close")
+			}
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
 		_, _ = w.Write(reply)

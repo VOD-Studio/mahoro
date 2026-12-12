@@ -35,7 +35,7 @@ use tokio::io::AsyncWriteExt;
 use url::{Host, Url};
 
 use crate::dhcp::DhcpPool;
-use crate::doh::{DohRequest, DohResponse, DohTcpPool, basic_authorization, exchange_http1};
+use crate::doh::{DohPlainPool, DohRequest, DohResponse, DohTcpPool, basic_authorization};
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
 use crate::dot::DotPool;
@@ -683,6 +683,7 @@ impl DnsResolver {
             dot: DotPool::default(),
             doh3: Doh3Pool::default(),
             doh_tcp: DohTcpPool::default(),
+            doh_plain: DohPlainPool::default(),
             cache: Arc::new(WireCache::new(
                 config.cache_max_size,
                 config.cache_algorithm,
@@ -718,6 +719,7 @@ impl DnsResolver {
         self.bootstrap.dot.reset();
         self.bootstrap.doh3.reset();
         self.bootstrap.doh_tcp.reset();
+        self.bootstrap.doh_plain.reset();
     }
 
     /// Updates the socket policy for new upstream connections across linked resolvers.
@@ -1724,6 +1726,7 @@ struct BootstrapResolver {
     dot: DotPool,
     doh3: Doh3Pool,
     doh_tcp: DohTcpPool,
+    doh_plain: DohPlainPool,
 }
 
 #[derive(Clone)]
@@ -2164,15 +2167,19 @@ async fn exchange_doh_request(
     request: &DohRequest,
     dial: UpstreamDial<'_>,
 ) -> Result<DohResponse, DnsError> {
-    if !request.is_https() {
-        return exchange_http1(dial.connect().await?, request).await;
-    }
     let target = TlsUpstream {
         host: dial.host.to_owned(),
         port: dial.port,
         security: server.quic_security.clone(),
         route: server.tag.clone(),
     };
+    if !request.is_https() {
+        return options
+            .bootstrap
+            .doh_plain
+            .exchange(target, request, || dial.connect())
+            .await;
+    }
     options
         .bootstrap
         .doh_tcp

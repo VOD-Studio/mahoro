@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{
     Engine,
@@ -18,7 +19,9 @@ use hyper::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use percent_encoding::percent_decode_str;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::sleep;
 use url::Url;
 
 use crate::quic_socket::TlsUpstream;
@@ -26,6 +29,8 @@ use crate::resolver::DnsError;
 use crate::upstream::DnsStream;
 
 pub(crate) const DNS_MEDIA_TYPE: &str = "application/dns-message";
+const HTTP1_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const HTTP1_IDLE_PER_ORIGIN: usize = 2;
 
 pub(crate) enum DohResponse {
     Answer(Message),
@@ -192,6 +197,129 @@ pub(crate) fn basic_authorization(url: &Url) -> Option<header::HeaderValue> {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct DohPlainPool(Mutex<HashMap<TlsUpstream, Arc<PlainDohClient>>>);
+
+impl DohPlainPool {
+    pub fn reset(&self) {
+        self.0.lock().expect("plain DoH client pool lock").clear();
+    }
+
+    pub async fn exchange<F>(
+        &self,
+        target: TlsUpstream,
+        request: &DohRequest,
+        open: impl Fn() -> F,
+    ) -> Result<DohResponse, DnsError>
+    where
+        F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
+    {
+        let client = self
+            .0
+            .lock()
+            .expect("plain DoH client pool lock")
+            .entry(target)
+            .or_default()
+            .clone();
+        client.exchange(request, open).await
+    }
+}
+
+#[derive(Debug, Default)]
+struct PlainDohClient {
+    idle: Mutex<Vec<PlainConnection>>,
+}
+
+impl PlainDohClient {
+    async fn exchange<F>(
+        &self,
+        request: &DohRequest,
+        open: impl Fn() -> F,
+    ) -> Result<DohResponse, DnsError>
+    where
+        F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
+    {
+        let idle_connection = {
+            let mut idle = self.idle.lock().expect("plain DoH idle connection lock");
+            idle.retain(|connection| !connection.sender.is_closed());
+            idle.pop()
+        };
+        let reused = idle_connection.is_some();
+        let mut connection = match idle_connection {
+            Some(reused) => reused,
+            None => PlainConnection::open(open().await?).await?,
+        };
+        connection.idle.send_replace(false);
+        let message = http1_request(request)?;
+        let response = match connection.send(message).await {
+            Ok(response) => response,
+            Err(error) if !reused => return Err(hyper_error(error)),
+            Err(_) => {
+                connection = PlainConnection::open(open().await?).await?;
+                connection
+                    .send(http1_request(request)?)
+                    .await
+                    .map_err(hyper_error)?
+            }
+        };
+        let result = read_response(response).await;
+        if matches!(&result, Ok(DohResponse::Answer(_))) && !connection.sender.is_closed() {
+            let mut idle = self.idle.lock().expect("plain DoH idle connection lock");
+            idle.retain(|connection| !connection.sender.is_closed());
+            if idle.len() < HTTP1_IDLE_PER_ORIGIN {
+                connection.idle.send_replace(true);
+                idle.push(connection);
+            }
+        }
+        result
+    }
+}
+
+#[derive(Debug)]
+struct PlainConnection {
+    sender: http1::SendRequest<Empty<Bytes>>,
+    idle: watch::Sender<bool>,
+    _driver: JoinSet<()>,
+}
+
+impl PlainConnection {
+    async fn open(stream: impl DnsStream + 'static) -> Result<Self, DnsError> {
+        let (sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(hyper_error)?;
+        let (idle, mut state) = watch::channel(false);
+        let mut driver = JoinSet::new();
+        driver.spawn(async move {
+            tokio::pin!(connection);
+            loop {
+                let is_idle = *state.borrow_and_update();
+                tokio::select! {
+                    _ = &mut connection => break,
+                    changed = state.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = sleep(HTTP1_IDLE_TIMEOUT), if is_idle => break,
+                }
+            }
+        });
+        Ok(Self {
+            sender,
+            idle,
+            _driver: driver,
+        })
+    }
+
+    async fn send(
+        &mut self,
+        message: Request<Empty<Bytes>>,
+    ) -> Result<Response<Incoming>, hyper::Error> {
+        self.sender.ready().await?;
+        self.sender.send_request(message).await
+    }
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct DohTcpPool(Mutex<HashMap<(TlsUpstream, bool), Arc<DohTcpClient>>>);
 
 impl DohTcpPool {
@@ -326,10 +454,7 @@ impl DohTcpClient {
     }
 }
 
-pub(crate) async fn exchange_http1(
-    stream: impl DnsStream + 'static,
-    request: &DohRequest,
-) -> Result<DohResponse, DnsError> {
+fn http1_request(request: &DohRequest) -> Result<Request<Empty<Bytes>>, DnsError> {
     let mut message = request.to_http().map(|()| Empty::<Bytes>::new());
     let authority = request.authority();
     let path = request.uri.path_and_query().expect("DoH URI has a path");
@@ -338,6 +463,14 @@ pub(crate) async fn exchange_http1(
         header::HOST,
         header::HeaderValue::from_str(authority.as_str()).map_err(hyper_error)?,
     );
+    Ok(message)
+}
+
+async fn exchange_http1(
+    stream: impl DnsStream + 'static,
+    request: &DohRequest,
+) -> Result<DohResponse, DnsError> {
+    let mut message = http1_request(request)?;
     message.headers_mut().insert(
         header::CONNECTION,
         header::HeaderValue::from_static("close"),
