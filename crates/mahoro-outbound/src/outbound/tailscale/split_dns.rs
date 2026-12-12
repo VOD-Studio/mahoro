@@ -114,12 +114,7 @@ impl RunningDevice {
         query: &Message,
         wire: &[u8],
     ) -> io::Result<Message> {
-        // Finish the local bind even if the DNS race ends while the actor is returning its
-        // socket handle, so the resulting socket and its port lease both get dropped.
-        let running = self.clone();
-        let transport = tokio::spawn(async move { running.open_udp().await })
-            .await
-            .map_err(io::Error::other)??;
+        let transport = self.open_udp().await?;
         let socket = &transport.socket;
         socket
             .send_to(address, wire)

@@ -308,18 +308,24 @@ impl RunningDevice {
         &self.node.as_ref().expect("running device owns its state").0
     }
 
-    async fn open_udp(&self) -> io::Result<LeasedUdp> {
+    async fn open_udp(self: &Arc<Self>) -> io::Result<LeasedUdp> {
         let local = self.device().ipv4_addr().await.map_err(io::Error::other)?;
         let port = PortLease::acquire(&self.ports)?;
-        let socket = self
-            .device()
-            .udp_bind((local, port.value).into())
-            .await
-            .map_err(io::Error::other)?;
-        Ok(LeasedUdp {
-            socket,
-            _port: port,
+        let running = self.clone();
+        // Own the socket and lease through the actor's bind response even if the caller cancels.
+        tokio::spawn(async move {
+            let socket = running
+                .device()
+                .udp_bind((local, port.value).into())
+                .await
+                .map_err(io::Error::other)?;
+            Ok(LeasedUdp {
+                socket,
+                _port: port,
+            })
         })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn target(&self, metadata: &Metadata) -> io::Result<SocketAddr> {
