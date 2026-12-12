@@ -1,0 +1,434 @@
+{
+  "configs": [
+    {
+      "name": "default",
+      "input": {},
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "fast",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 0,
+        "interval": 30,
+        "resend": 2,
+        "nc": 1,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "normal",
+      "input": {
+        "mode": "normal",
+        "nodelay": 1,
+        "interval": 47,
+        "resend": 4,
+        "nc": 0
+      },
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "normal",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 0,
+        "interval": 40,
+        "resend": 2,
+        "nc": 1,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "fast",
+      "input": {
+        "mode": "fast",
+        "nodelay": 1,
+        "interval": 47,
+        "resend": 4,
+        "nc": 0
+      },
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "fast",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 0,
+        "interval": 30,
+        "resend": 2,
+        "nc": 1,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "fast2",
+      "input": {
+        "mode": "fast2",
+        "nodelay": 1,
+        "interval": 47,
+        "resend": 4,
+        "nc": 0
+      },
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "fast2",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 1,
+        "interval": 20,
+        "resend": 2,
+        "nc": 1,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "fast3",
+      "input": {
+        "mode": "fast3",
+        "nodelay": 1,
+        "interval": 47,
+        "resend": 4,
+        "nc": 0
+      },
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "fast3",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 1,
+        "interval": 10,
+        "resend": 2,
+        "nc": 1,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "FAST",
+      "input": {
+        "mode": "FAST",
+        "nodelay": 1,
+        "interval": 47,
+        "resend": 4,
+        "nc": 0
+      },
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "FAST",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 1,
+        "interval": 47,
+        "resend": 4,
+        "nc": 0,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "manual-default-interval",
+      "input": {
+        "mode": "manual"
+      },
+      "output": {
+        "key": "it's a secrect",
+        "crypt": "aes",
+        "mode": "manual",
+        "conn": 1,
+        "autoexpire": 0,
+        "scavengettl": 600,
+        "mtu": 1350,
+        "ratelimit": 0,
+        "sndwnd": 128,
+        "rcvwnd": 512,
+        "datashard": 10,
+        "parityshard": 3,
+        "dscp": 0,
+        "nocomp": false,
+        "acknodelay": false,
+        "nodelay": 0,
+        "interval": 50,
+        "resend": 0,
+        "nc": 0,
+        "sockbuf": 4194304,
+        "smuxver": 1,
+        "smuxbuf": 4194304,
+        "framesize": 8192,
+        "streambuf": 2097152,
+        "keepalive": 10
+      }
+    },
+    {
+      "name": "explicit-options",
+      "input": {
+        "key": "fixture-key",
+        "crypt": "aes-128-gcm",
+        "mode": "manual",
+        "conn": 3,
+        "autoexpire": 900,
+        "scavengettl": 50,
+        "mtu": 1280,
+        "ratelimit": 1500,
+        "sndwnd": 64,
+        "rcvwnd": 256,
+        "datashard": 5,
+        "parityshard": 2,
+        "dscp": 8,
+        "nocomp": true,
+        "acknodelay": true,
+        "nodelay": 1,
+        "interval": 27,
+        "resend": 4,
+        "nc": 1,
+        "sockbuf": 65536,
+        "smuxver": 3,
+        "smuxbuf": 16384,
+        "framesize": 4096,
+        "streambuf": 8192,
+        "keepalive": 4
+      },
+      "output": {
+        "key": "fixture-key",
+        "crypt": "aes-128-gcm",
+        "mode": "manual",
+        "conn": 3,
+        "autoexpire": 900,
+        "scavengettl": 50,
+        "mtu": 1280,
+        "ratelimit": 1500,
+        "sndwnd": 64,
+        "rcvwnd": 256,
+        "datashard": 5,
+        "parityshard": 2,
+        "dscp": 8,
+        "nocomp": true,
+        "acknodelay": true,
+        "nodelay": 1,
+        "interval": 27,
+        "resend": 4,
+        "nc": 1,
+        "sockbuf": 65536,
+        "smuxver": 2,
+        "smuxbuf": 16384,
+        "framesize": 4096,
+        "streambuf": 8192,
+        "keepalive": 4
+      }
+    }
+  ],
+  "wires": [
+    {
+      "name": "client-push",
+      "datagram": "3ca972f1510034120000000000000000000000000800000000017f80ff6b6370",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "push",
+          "fragment": 0,
+          "receiving_window": 4660,
+          "timestamp": 0,
+          "sequence": 0,
+          "unacknowledged": 0,
+          "payload": "00017f80ff6b6370"
+        }
+      ]
+    },
+    {
+      "name": "server-zero-window-ack",
+      "datagram": "3ca972f15200000000000000000000000100000000000000",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "ack",
+          "fragment": 0,
+          "receiving_window": 0,
+          "timestamp": 0,
+          "sequence": 0,
+          "unacknowledged": 1,
+          "payload": ""
+        }
+      ]
+    },
+    {
+      "name": "client-window-ask",
+      "datagram": "3ca972f15300341200000000000000000000000000000000",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "window-ask",
+          "fragment": 0,
+          "receiving_window": 4660,
+          "timestamp": 0,
+          "sequence": 0,
+          "unacknowledged": 0,
+          "payload": ""
+        }
+      ]
+    },
+    {
+      "name": "server-window-tell-and-push",
+      "datagram": "3ca972f154000100000000000000000001000000000000003ca972f151000100f40100000000000001000000120000004b43502077696e646f77206973206f70656e",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "window-tell",
+          "fragment": 0,
+          "receiving_window": 1,
+          "timestamp": 0,
+          "sequence": 0,
+          "unacknowledged": 1,
+          "payload": ""
+        },
+        {
+          "conversation": 4050823484,
+          "command": "push",
+          "fragment": 0,
+          "receiving_window": 1,
+          "timestamp": 500,
+          "sequence": 0,
+          "unacknowledged": 1,
+          "payload": "4b43502077696e646f77206973206f70656e"
+        }
+      ]
+    },
+    {
+      "name": "client-response-ack",
+      "datagram": "3ca972f152003312f4010000000000000100000000000000",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "ack",
+          "fragment": 0,
+          "receiving_window": 4659,
+          "timestamp": 500,
+          "sequence": 0,
+          "unacknowledged": 1,
+          "payload": ""
+        }
+      ]
+    },
+    {
+      "name": "client-next-push",
+      "datagram": "3ca972f151003412fe01000001000000010000000c0000006e6578742072657175657374",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "push",
+          "fragment": 0,
+          "receiving_window": 4660,
+          "timestamp": 510,
+          "sequence": 1,
+          "unacknowledged": 1,
+          "payload": "6e6578742072657175657374"
+        }
+      ]
+    },
+    {
+      "name": "server-next-ack",
+      "datagram": "3ca972f152000000fe010000010000000200000000000000",
+      "segments": [
+        {
+          "conversation": 4050823484,
+          "command": "ack",
+          "fragment": 0,
+          "receiving_window": 0,
+          "timestamp": 510,
+          "sequence": 1,
+          "unacknowledged": 2,
+          "payload": ""
+        }
+      ]
+    }
+  ]
+}
