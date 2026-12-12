@@ -159,10 +159,6 @@ impl fmt::Debug for RoutedSocket {
 }
 
 impl RoutedSocket {
-    pub(super) fn new(socket: Box<dyn DatagramSocket>, peer: SocketAddr) -> Self {
-        Self::with_codec(socket, peer, None)
-    }
-
     pub(super) fn with_codec(
         socket: Box<dyn DatagramSocket>,
         peer: SocketAddr,

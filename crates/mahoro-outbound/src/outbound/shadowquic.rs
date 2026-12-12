@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_dns::resolver::DnsResolver;
-use mahoro_net::datagram_queue::wildcard_addr;
+use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_net::dialer::DialOptions;
+use mahoro_net::interfaces::canonical_socket_address;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
 use mahoro_transport::shadowquic::{
@@ -19,17 +20,17 @@ use quinn_jls::congestion::ControllerSwitch;
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::client::{ClientSessionMemoryCache, Resumption};
 use quinn_jls::{
-    ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, VarInt,
+    ClientConfig, Connection, ConnectionError, Endpoint, EndpointConfig, TransportConfig, VarInt,
     rustls,
 };
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 
-use super::{metadata_to_socks_addr, quic_socket::RoutedSocket};
+use super::{metadata_to_socks_addr, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_direct_udp_target, resolve_udp_target, with_remote_ip,
+    resolve_udp_target, with_remote_ip,
 };
 
 mod resumption;
@@ -62,6 +63,26 @@ struct Carrier {
     tls: rustls::ClientConfig,
     tickets: HashMap<u32, Arc<ClientSessionMemoryCache>>,
     session: Option<(u32, Arc<Session>)>,
+}
+
+#[derive(Clone)]
+struct Handshake {
+    endpoint: EndpointConfig,
+    version: u32,
+    sni: String,
+    tls: rustls::ClientConfig,
+    tickets: HashMap<u32, Arc<ClientSessionMemoryCache>>,
+    transport: Arc<TransportConfig>,
+    switch_congestion: bool,
+}
+
+struct Connected {
+    endpoint: Endpoint,
+    connection: Connection,
+    version: u32,
+    tickets: Option<Arc<SessionTickets>>,
+    early_deadline: Option<Instant>,
+    controller: Option<ControllerSwitch>,
 }
 
 impl ShadowQuic {
@@ -185,17 +206,20 @@ impl ShadowQuic {
             }
             active.session = None;
         }
-        let peer = resolve_direct_udp_target(
-            &context.resolver,
-            &Metadata {
-                host: self.server.clone(),
-                dst_ip: self.server.parse().ok(),
-                dst_port: self.port,
-                ..Default::default()
-            },
-            self.preference,
-        )
-        .await?;
+        let resolver = context.resolver.proxy_server();
+        let resolved = match self.preference.only() {
+            Some(family) => resolver.resolve_real_ip_family(&self.server, family).await,
+            None => resolver.resolve_real_ip(&self.server).await,
+        }
+        .map_err(io::Error::other)?;
+        let addresses: Vec<_> = resolved
+            .socket_addrs(self.port)
+            .map(canonical_socket_address)
+            .collect();
+        let prefer_v6 = self
+            .preference
+            .preferred()
+            .map(|family| family == IpFamily::V6);
         let mut options = context.dialer.default_options().clone();
         if let Some(interface) = &self.interface {
             options.interface_name = Some(interface.clone());
@@ -203,73 +227,54 @@ impl ShadowQuic {
         if self.mark.is_some() {
             options.routing_mark = self.mark;
         }
-        let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.supported_versions(self.versions.clone());
-        let runtime = Arc::new(TokioRuntime);
-        let endpoint = if let Some(socket) = context.dial_datagram_via_proxy(peer).await? {
-            Endpoint::new_with_abstract_socket(
-                endpoint_config,
-                None,
-                Box::new(RoutedSocket::new(socket, peer)),
-                runtime,
-            )?
-        } else {
-            let socket = context
-                .dialer
-                .bind_udp_for(wildcard_addr(peer), peer, Some(&options))?
-                .into_std()?;
-            Endpoint::new(endpoint_config, None, socket, runtime)?
-        };
-        let original = self.versions[0];
-        let deadline = Instant::now() + options.connect_timeout;
-        let mut transport = self.transport.clone();
-        let controller = (self.congestion.is_some() || self.bandwidth.enabled()).then(|| {
-            let control = ControllerSwitch::default();
-            Arc::make_mut(&mut transport).congestion_controller_switch(control.clone());
-            control
-        });
-        let (version, client) = timeout_at(deadline, async {
-            let mut version = original;
-            loop {
-                let (mut config, tickets) = self.client_config(active, version)?;
-                config.transport_config(transport.clone());
-                if version != original {
-                    config.negotiated_from(original);
-                }
-                let connecting = endpoint
-                    .connect_with(config, peer, &self.sni)
-                    .map_err(io::Error::other)?;
-                let (connecting, tickets) = if let Some(tickets) = tickets {
-                    match connecting.into_0rtt() {
-                        Ok(connection) => {
-                            let client =
-                                Session::early_client(endpoint, connection, deadline, move || {
-                                    tickets.verified()
-                                });
-                            return Ok((version, client));
-                        }
-                        Err(connecting) => (connecting, Some(tickets)),
-                    }
-                } else {
-                    (connecting, None)
-                };
-                match connecting.await {
-                    Ok(connection) => {
-                        Session::verify_peer(&connection)?;
-                        if let Some(tickets) = tickets {
-                            tickets.verified();
-                        }
-                        return Ok((version, Session::client(endpoint, connection)));
-                    }
-                    Err(ConnectionError::VersionNegotiation(negotiated)) if version == original => {
-                        // Both attempts share one socket and deadline, including dialer-proxy.
-                        version = negotiated;
-                    }
-                    Err(error) => return Err(io::Error::other(error)),
-                }
+        if self.zero_rtt {
+            for &version in &self.versions {
+                active
+                    .tickets
+                    .entry(version)
+                    .or_insert_with(|| Arc::new(ClientSessionMemoryCache::new(8)));
             }
-        })
-        .await??;
+        }
+        let mut endpoint = EndpointConfig::default();
+        endpoint.supported_versions(self.versions.clone());
+        let handshake = Handshake {
+            endpoint,
+            version: self.versions[0],
+            sni: self.sni.clone(),
+            tls: active.tls.clone(),
+            tickets: active.tickets.clone(),
+            transport: self.transport.clone(),
+            switch_congestion: self.congestion.is_some() || self.bandwidth.enabled(),
+        };
+        let Connected {
+            endpoint,
+            connection,
+            version,
+            tickets,
+            early_deadline,
+            controller,
+        } = context
+            .dialer
+            .dial_tcp_with(&addresses, prefer_v6, |peer| {
+                let handshake = handshake.clone();
+                let context = context.clone();
+                let options = options.clone();
+                async move { handshake.connect(peer, &context, &options).await }
+            })
+            .await?;
+        // Commit tickets and start application traffic only on the selected address.
+        let verified = move || {
+            if let Some(tickets) = tickets {
+                tickets.verified();
+            }
+        };
+        let client = match early_deadline {
+            Some(deadline) => Session::early_client(endpoint, connection, deadline, verified),
+            None => {
+                verified();
+                Session::client(endpoint, connection)
+            }
+        };
         if let Some(control) = controller {
             if let Some(congestion) = self.congestion {
                 congestion.select(&control);
@@ -297,18 +302,85 @@ impl ShadowQuic {
         tls.jls_config = rustls::jls::JlsClientConfig::new(&self.password, &self.username);
         Ok(tls)
     }
+}
+
+impl Handshake {
+    async fn connect(
+        mut self,
+        peer: SocketAddr,
+        context: &DialContext,
+        options: &DialOptions,
+    ) -> io::Result<Connected> {
+        let endpoint = quic_socket::open_endpoint_config(
+            context,
+            peer,
+            options,
+            None,
+            self.endpoint.clone(),
+            false,
+        )
+        .await?;
+        let controller = self.switch_congestion.then(|| {
+            let control = ControllerSwitch::default();
+            Arc::make_mut(&mut self.transport).congestion_controller_switch(control.clone());
+            control
+        });
+        let deadline = Instant::now() + options.connect_timeout;
+        let mut version = self.version;
+        timeout_at(deadline, async {
+            loop {
+                let (config, tickets) = self.client_config(version)?;
+                let connecting = endpoint
+                    .connect_with(config, peer, &self.sni)
+                    .map_err(io::Error::other)?;
+                let connecting = if tickets.is_some() {
+                    match connecting.into_0rtt() {
+                        Ok(connection) => {
+                            return Ok(Connected {
+                                endpoint,
+                                connection,
+                                version,
+                                tickets,
+                                early_deadline: Some(deadline),
+                                controller,
+                            });
+                        }
+                        Err(connecting) => connecting,
+                    }
+                } else {
+                    connecting
+                };
+                match connecting.await {
+                    Ok(connection) => {
+                        Session::verify_peer(&connection)?;
+                        return Ok(Connected {
+                            endpoint,
+                            connection,
+                            version,
+                            tickets,
+                            early_deadline: None,
+                            controller,
+                        });
+                    }
+                    Err(ConnectionError::VersionNegotiation(negotiated))
+                        if version == self.version =>
+                    {
+                        // Both attempts share one socket and deadline, including dialer-proxy.
+                        version = negotiated;
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        })
+        .await?
+    }
 
     fn client_config(
         &self,
-        carrier: &mut Carrier,
         version: u32,
     ) -> io::Result<(ClientConfig, Option<Arc<SessionTickets>>)> {
-        let mut tls = carrier.tls.clone();
-        let tickets = self.zero_rtt.then(|| {
-            let cache = carrier
-                .tickets
-                .entry(version)
-                .or_insert_with(|| Arc::new(ClientSessionMemoryCache::new(8)));
+        let mut tls = self.tls.clone();
+        let tickets = self.tickets.get(&version).map(|cache| {
             let tickets = Arc::new(SessionTickets::new(cache.clone()));
             tls.resumption = Resumption::store(tickets.clone());
             tickets
@@ -316,6 +388,10 @@ impl ShadowQuic {
         let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = ClientConfig::new(Arc::new(crypto));
         config.version(version);
+        config.transport_config(self.transport.clone());
+        if version != self.version {
+            config.negotiated_from(self.version);
+        }
         Ok((config, tickets))
     }
 }
