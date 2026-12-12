@@ -512,6 +512,64 @@ async fn stream_limit_listener(version: u32, limit: usize) -> Result<()> {
     serve_echo(&connection, false).await
 }
 
+async fn packet_stream_stop_listener(version: u32) -> Result<()> {
+    let endpoint = endpoint(version, Some(jls_listener_config(false)?))?;
+    println!("{}", endpoint.local_addr()?.port());
+    let connection = endpoint
+        .accept()
+        .await
+        .ok_or("missing JLS session")?
+        .await?;
+    assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
+    let (mut control, mut receive) = connection.accept_bi().await?;
+    let mut command = [0; 8];
+    receive.read_exact(&mut command).await?;
+    assert_eq!(command, [4, 1, 0, 0, 0, 0, 0, 0]);
+    for port in [8080u16, 8081] {
+        let mut header = [0; 9];
+        receive.read_exact(&mut header).await?;
+        assert_eq!(&header[..7], &connect_header(port)[1..]);
+        let id = &header[7..];
+        let mut packet = connection.accept_uni().await?;
+        let mut frame = [0; 4];
+        packet.read_exact(&mut frame).await?;
+        assert_eq!(&frame[..2], id);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([frame[2], frame[3]])),
+            MESSAGE.len(),
+        );
+        let mut payload = [0; MESSAGE.len()];
+        packet.read_exact(&mut payload).await?;
+        assert_eq!(&payload, MESSAGE);
+
+        control.write_all(&header).await?;
+        let mut reply = connection.open_uni().await?;
+        reply.write_all(id).await?;
+        reply
+            .write_all(&((MESSAGE.len() + 2) as u16).to_be_bytes())
+            .await?;
+        reply.write_all(&port.to_be_bytes()).await?;
+        reply.write_all(MESSAGE).await?;
+        reply.finish()?;
+        reply.stopped().await?;
+        if port == 8080 {
+            let before = connection.stats();
+            packet.stop(0u32.into())?;
+            loop {
+                let stats = connection.stats();
+                if stats.frame_tx.stop_sending > before.frame_tx.stop_sending
+                    && stats.frame_rx.acks > before.frame_rx.acks
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            println!("first packet stream stopped");
+        }
+    }
+    Ok(())
+}
+
 async fn serve_echo(connection: &Connection, early: bool) -> Result<()> {
     let (mut send, mut receive) = connection.accept_bi().await?;
     assert_eq!(receive.is_0rtt(), early);
@@ -875,6 +933,7 @@ async fn main() -> Result<()> {
                 stream_limit_listener(version, args.next().ok_or("missing stream limit")?.parse()?)
                     .await
             }
+            "packet-stream-stop-listener" => packet_stream_stop_listener(version).await,
             "brutal-loopback" => brutal_loopback(version).await,
             "brutal-inbound" => {
                 brutal_inbound(

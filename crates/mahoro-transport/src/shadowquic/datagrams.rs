@@ -317,11 +317,8 @@ async fn send_packets(
                 .send_datagram(packet.freeze())
                 .map_err(io::Error::other)
         };
-        let stream_failed = over_stream && result.is_err();
+        // Each destination has its own packet stream. The control stream still serves other routes.
         let _ = request.complete.send(result);
-        if stream_failed {
-            break;
-        }
     }
 }
 
