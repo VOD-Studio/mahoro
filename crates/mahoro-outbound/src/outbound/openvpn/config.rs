@@ -3,6 +3,7 @@ use std::io;
 use std::time::Duration;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_dns::resolver::{NameServer, NameServerProtocol};
 use mahoro_net::dialer::DialOptions;
 use mahoro_tls::ca::default_crypto_provider;
 use mahoro_tun::ip_stack::TcpCongestion;
@@ -33,6 +34,7 @@ pub(super) struct Config {
     pub(super) mtu: u16,
     pub(super) congestion: Option<TcpCongestion>,
     pub(super) preference: DirectIpPreference,
+    pub(super) nameservers: Vec<NameServer>,
     cipher: DataCipher,
     preferred: Vec<DataCipher>,
     fallback: Option<DataCipher>,
@@ -139,9 +141,27 @@ impl Config {
         .prepare()
         .map_err(|error| error.to_string())?;
         let remote_dns = flag("remote-dns-resolve")?;
-        let dns = list("dns")?;
-        if remote_dns && !dns.is_empty() {
-            return Err("OpenVPN remote DNS resolution is unavailable".to_owned());
+        let mut nameservers = Vec::new();
+        for (index, value) in list("dns")?.iter().enumerate().filter(|_| remote_dns) {
+            if let Some((scheme, _)) = value.split_once("://")
+                && matches!(scheme.to_ascii_lowercase().as_str(), "tailscale" | "ts")
+            {
+                return Err("OpenVPN Tailscale nameserver is unavailable".to_owned());
+            }
+            let server = NameServer::parse(value)
+                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
+            if !matches!(
+                server.protocol,
+                NameServerProtocol::Udp | NameServerProtocol::Tcp | NameServerProtocol::Tls
+            ) {
+                return Err(format!(
+                    "OpenVPN {:?} nameserver is unavailable",
+                    server.protocol
+                ));
+            }
+            if !nameservers.contains(&server) {
+                nameservers.push(server);
+            }
         }
         // The Go adapter advertises UDP independently of the decoded setting.
         flag("udp")?;
@@ -204,6 +224,7 @@ impl Config {
             mtu,
             congestion,
             preference: DirectIpPreference::from_config(&string("ip-version")?),
+            nameservers,
             cipher: prepared.cipher,
             preferred,
             fallback,

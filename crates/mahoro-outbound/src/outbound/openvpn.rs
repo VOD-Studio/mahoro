@@ -2,6 +2,7 @@
 
 mod carrier;
 mod config;
+mod dns;
 
 use std::future::Future;
 use std::io;
@@ -54,8 +55,19 @@ impl Drop for Starting {
 struct Link {
     context: PooledDialContext,
     stack: IpStack,
+    dns: Option<DnsResolver>,
     closed: CancellationToken,
     worker: JoinHandle<()>,
+}
+
+impl Link {
+    async fn connect_tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
+        tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => Err(closed()),
+            result = self.stack.connect_tcp(target) => result,
+        }
+    }
 }
 
 impl Drop for Link {
@@ -157,10 +169,13 @@ impl ProxyAdapter for OpenVpn {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let link = self.ready(context).await?;
+            let ip = metadata
+                .dst_ip
+                .filter(|_| link.dns.is_none() || metadata.host.is_empty());
             let addresses = addresses(
-                &context.resolver,
+                link.dns.as_ref().unwrap_or(&context.resolver),
                 &metadata.host,
-                metadata.dst_ip,
+                ip,
                 metadata.dst_port,
                 self.config.preference,
             )
@@ -174,17 +189,11 @@ impl ProxyAdapter for OpenVpn {
                 .dialer
                 .dial_tcp_with(&addresses, prefer_v6, |target| {
                     let link = link.clone();
-                    async move {
-                        tokio::select! {
-                            biased;
-                            _ = link.closed.cancelled() => Err(closed()),
-                            result = link.stack.connect_tcp(target) => Ok((result?, target)),
-                        }
-                    }
+                    async move { Ok((link.connect_tcp(target).await?, target)) }
                 })
                 .await?;
             Ok(with_remote_ip(
-                Box::new(StackStream::new(io, link)),
+                Box::new(StackStream::new(io, &link.closed, Some(link.clone()))),
                 Some(target.ip()),
             ))
         })
@@ -198,8 +207,7 @@ impl ProxyAdapter for OpenVpn {
         Box::pin(async move {
             let link = self.ready(context).await?;
             let destination =
-                resolve_direct_udp_target(&context.resolver, metadata, self.config.preference)
-                    .await?;
+                udp_target(&link, &context.resolver, metadata, self.config.preference).await?;
             let socket = link.stack.bind_udp().await?;
             Ok(TrackedDatagram {
                 socket: Box::new(StackDatagram {
@@ -216,6 +224,22 @@ impl ProxyAdapter for OpenVpn {
             })
         })
     }
+}
+
+async fn udp_target(
+    link: &Link,
+    resolver: &DnsResolver,
+    metadata: &Metadata,
+    preference: DirectIpPreference,
+) -> io::Result<SocketAddr> {
+    if let Some(dns) = &link.dns {
+        let mut target = metadata.pure();
+        if !target.host.is_empty() {
+            target.dst_ip = None;
+        }
+        return resolve_direct_udp_target(dns, &target, preference).await;
+    }
+    resolve_direct_udp_target(resolver, metadata, preference).await
 }
 
 async fn addresses(
@@ -249,15 +273,15 @@ struct StackStream {
     io: TcpStream,
     read_closed: Pin<Box<WaitForCancellationFutureOwned>>,
     write_closed: Pin<Box<WaitForCancellationFutureOwned>>,
-    _link: Arc<Link>,
+    _link: Option<Arc<Link>>,
 }
 
 impl StackStream {
-    fn new(io: TcpStream, link: Arc<Link>) -> Self {
+    fn new(io: TcpStream, closed: &CancellationToken, link: Option<Arc<Link>>) -> Self {
         Self {
             io,
-            read_closed: Box::pin(link.closed.clone().cancelled_owned()),
-            write_closed: Box::pin(link.closed.clone().cancelled_owned()),
+            read_closed: Box::pin(closed.clone().cancelled_owned()),
+            write_closed: Box::pin(closed.clone().cancelled_owned()),
             _link: link,
         }
     }
@@ -313,7 +337,8 @@ impl DatagramSocket for StackDatagram {
         &'a self,
         metadata: &'a Metadata,
     ) -> Option<BoxFuture<'a, io::Result<SocketAddr>>> {
-        Some(Box::pin(resolve_direct_udp_target(
+        Some(Box::pin(udp_target(
+            &self.link,
             &self.resolver,
             metadata,
             self.preference,

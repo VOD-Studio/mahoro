@@ -1,5 +1,6 @@
 // A local pinned Go OpenVPN peer with an in-memory dual-stack IP echo target.
-// Run with the client transport (tcp or udp). The first stdout line is JSON.
+// Run with the client transport (tcp or udp), optionally followed by dns.
+// The first stdout line is JSON.
 package main
 
 import (
@@ -24,6 +25,7 @@ import (
 
 	"github.com/metacubex/mihomo/transport/openvpn"
 	"github.com/metacubex/mipstack"
+	"github.com/miekg/dns"
 )
 
 const (
@@ -39,8 +41,9 @@ type echo struct {
 }
 
 func main() {
-	if len(os.Args) != 2 || (os.Args[1] != "tcp" && os.Args[1] != "udp") {
-		log.Fatal("expected tcp or udp")
+	if len(os.Args) < 2 || len(os.Args) > 3 || (os.Args[1] != "tcp" && os.Args[1] != "udp") ||
+		(len(os.Args) == 3 && os.Args[2] != "dns") {
+		log.Fatal("expected tcp or udp, optionally followed by dns")
 	}
 	ctx := context.Background()
 	transport := os.Args[1]
@@ -56,10 +59,15 @@ func main() {
 	check(stack.Start())
 	targets := []echo{serveEcho(ctx, stack, v4.Addr()), serveEcho(ctx, stack, v6.Addr())}
 	cert, ca := certificate()
+	var resolver, dot int
+	if len(os.Args) == 3 {
+		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert)
+	}
 	var packets openvpn.PacketIO
 	publish := func(port int) {
 		check(json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"port": port, "ca": string(ca), "targets": targets, "cipher": cipher,
+			"dns": resolver, "dot": dot,
 		}))
 	}
 	if transport == "tcp" {
@@ -148,6 +156,100 @@ func main() {
 		_, err = stack.Write([][]byte{ip}, 0)
 		check(err)
 	}
+}
+
+func serveDNS(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert tls.Certificate) (int, int) {
+	bind := netip.AddrPortFrom(v4, 15353)
+	tcp, err := stack.ListenTCP(ctx, "tcp4", bind)
+	check(err)
+	port := tcp.Addr().(*net.TCPAddr).Port
+	udp, err := stack.ListenUDP(ctx, "udp4", netip.AddrPortFrom(v4, uint16(port)))
+	check(err)
+	plainTLS, err := stack.ListenTCP(ctx, "tcp4", netip.AddrPortFrom(v4, 0))
+	check(err)
+	dot := tls.NewListener(plainTLS, &tls.Config{
+		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12,
+	})
+	for _, entry := range []struct {
+		network  string
+		listener net.Listener
+	}{{"tcp", tcp}, {"tls", dot}} {
+		go func() {
+			for {
+				stream, err := entry.listener.Accept()
+				if err != nil {
+					return
+				}
+				go exchangeDNSStream(stream, entry.network, v4, v6)
+			}
+		}()
+	}
+	go func() {
+		buffer := make([]byte, 4096)
+		for {
+			length, peer, err := udp.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			if reply := dnsReply(buffer[:length], "udp", v4, v6); reply != nil {
+				_, _ = udp.WriteTo(reply, peer)
+			}
+		}
+	}()
+	return port, plainTLS.Addr().(*net.TCPAddr).Port
+}
+
+func exchangeDNSStream(stream net.Conn, network string, v4, v6 netip.Addr) {
+	defer stream.Close()
+	var length uint16
+	for {
+		if err := binary.Read(stream, binary.BigEndian, &length); err != nil {
+			return
+		}
+		query := make([]byte, length)
+		if _, err := io.ReadFull(stream, query); err != nil {
+			return
+		}
+		reply := dnsReply(query, network, v4, v6)
+		if reply == nil {
+			return
+		}
+		wire := binary.BigEndian.AppendUint16(nil, uint16(len(reply)))
+		if _, err := stream.Write(append(wire, reply...)); err != nil {
+			return
+		}
+	}
+}
+
+func dnsReply(wire []byte, network string, v4, v6 netip.Addr) []byte {
+	var query, reply dns.Msg
+	if query.Unpack(wire) != nil || len(query.Question) != 1 {
+		return nil
+	}
+	question := query.Question[0]
+	reply.SetReply(&query)
+	fmt.Fprintf(os.Stderr, "dns %s %s %d\n", network, question.Name, question.Qtype)
+	header := dns.RR_Header{Name: question.Name, Rrtype: question.Qtype, Class: dns.ClassINET, Ttl: 60}
+	switch question.Name {
+	case "truncate.openvpn.fixture.":
+		reply.Truncated = network == "udp"
+		if !reply.Truncated && question.Qtype == dns.TypeA {
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}
+		}
+	case "ipv4.openvpn.fixture.", "reroute.openvpn.fixture.":
+		if question.Qtype == dns.TypeA {
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}
+		}
+	case "ipv6.openvpn.fixture.":
+		if question.Qtype == dns.TypeAAAA {
+			reply.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: v6.AsSlice()}}
+		}
+	default:
+		reply.Rcode = dns.RcodeNameError
+	}
+	replyWire, err := reply.Pack()
+	check(err)
+	return replyWire
 }
 
 func keyExchange(stream io.ReadWriter, transport, cipher string) openvpn.KeySource2 {

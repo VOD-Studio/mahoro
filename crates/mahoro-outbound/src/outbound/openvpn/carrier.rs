@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::CancellationToken;
 
-use super::{Config, Link, addresses, closed};
+use super::{Config, Link, addresses, closed, dns};
 use crate::adapter::{BoxedStream, DatagramSocket, DialContext, PooledDialContext};
 
 const REKEY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -168,6 +168,13 @@ async fn negotiate(
         config.mtu,
         config.congestion,
     )?;
+    let ipv6 = client
+        .negotiated
+        .push
+        .prefixes
+        .iter()
+        .any(|prefix| prefix.addr().to_canonical().is_ipv6());
+    let nameservers = config.nameservers.clone();
     let closed = CancellationToken::new();
     let finish = closed.clone().drop_guard();
     let worker = tokio::spawn(async move {
@@ -176,9 +183,16 @@ async fn negotiate(
             tracing::debug!(server = %config.server, %error, "OpenVPN link closed");
         }
     });
-    Ok(Arc::new(Link {
+    Ok(Arc::new_cyclic(|link| Link {
         context: PooledDialContext::new(context),
         stack,
+        dns: (!nameservers.is_empty()).then(|| {
+            context.resolver.for_routed_nameservers(
+                nameservers,
+                Arc::new(dns::TunnelRoute::new(link.clone())),
+                ipv6,
+            )
+        }),
         closed,
         worker,
     }))

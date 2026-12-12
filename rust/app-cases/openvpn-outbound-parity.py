@@ -42,10 +42,10 @@ def line(process, timeout=5):
 
 
 @contextmanager
-def peer(binary, transport, home):
+def peer(binary, transport, home, *options):
     log_path = home / f"peer-{transport}.log"
     with log_path.open("wb") as log:
-        process = subprocess.Popen([binary, transport], stdout=subprocess.PIPE, stderr=log, bufsize=0)
+        process = subprocess.Popen([binary, transport, *options], stdout=subprocess.PIPE, stderr=log, bufsize=0)
         try:
             yield process, json.loads(line(process))
         except Exception:
@@ -122,8 +122,10 @@ def validate(binary, flavor, configured, home):
         ("ca", {"ca": ""}, "openvpn config requires inline <ca> block"),
         ("timeout", {"handshake-timeout": -1}, "openvpn handshake timeout must be non-negative"),
         ("transition", {"tran-window": -1}, "openvpn tran-window must be non-negative"),
-        ("remote-dns", {"remote-dns-resolve": True, "dns": ["10.42.9.1"]},
-         "OpenVPN remote DNS resolution is unavailable" if flavor == "native" else ""),
+        ("remote-dns-empty", {"remote-dns-resolve": True}, ""),
+        ("remote-dns", {"remote-dns-resolve": True, "dns": ["10.42.9.1"]}, ""),
+        ("remote-dns-system", {"remote-dns-resolve": True, "dns": ["system"]},
+         "OpenVPN System nameserver is unavailable" if flavor == "native" else ""),
     ):
         proxies = [configured | changes]
         config = home / f"{name}.yaml"
@@ -135,7 +137,7 @@ def validate(binary, flavor, configured, home):
         )
         assert result.returncode == bool(error) and error in result.stdout + result.stderr, (name, result)
         used_fallback = fallback.exists() and bool(fallback.stat().st_size)
-        assert used_fallback == (name == "remote-dns" and flavor == "front"), (name, result)
+        assert used_fallback == (name == "remote-dns-system" and flavor == "front"), (name, result)
 
 
 def exercise(binary, flavor, original, fixture, transport, proxied):
