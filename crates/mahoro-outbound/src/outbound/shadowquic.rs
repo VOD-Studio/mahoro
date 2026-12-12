@@ -122,7 +122,9 @@ impl ShadowQuic {
             size("recv-window", 0)?,
         );
         if let Some(interval) = integer("keep-alive-interval")?.filter(|interval| *interval > 0) {
-            transport.keep_alive_interval(Some(Duration::from_millis(interval as u64)));
+            transport
+                .keep_alive_interval(Some(Duration::from_millis(interval as u64)))
+                .keep_alive_within_idle_timeout(true);
         }
         if flag("disable-mtu-discovery")? {
             transport.mtu_discovery_config(None);
