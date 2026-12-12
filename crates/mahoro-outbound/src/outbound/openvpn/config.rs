@@ -149,9 +149,8 @@ impl Config {
         let remote_dns = flag("remote-dns-resolve")?;
         let mut nameservers = Vec::new();
         for (index, value) in list("dns")?.iter().enumerate().filter(|_| remote_dns) {
-            if let Some((scheme, _)) = value.split_once("://")
-                && matches!(scheme.to_ascii_lowercase().as_str(), "tailscale" | "ts")
-            {
+            let (scheme, tail) = value.split_once("://").unwrap_or(("", ""));
+            if scheme.eq_ignore_ascii_case("tailscale") || scheme.eq_ignore_ascii_case("ts") {
                 return Err("OpenVPN Tailscale nameserver is unavailable".to_owned());
             }
             let server = NameServer::parse(value)
@@ -168,16 +167,15 @@ impl Config {
                 // Go only rewrites the exact bare aliases to system DNS. In
                 // particular, system#... itself denotes a tunneled UDP hostname.
                 NameServerProtocol::System => {
-                    matches!(value.as_str(), "system" | "dhcp://system")
-                        || value
-                            .split_once("://")
-                            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("system"))
+                    value == "system"
+                        || (scheme.eq_ignore_ascii_case("dhcp") && tail == "system")
+                        || scheme.eq_ignore_ascii_case("system")
                 }
                 // The reference uses the raw DHCP URL tail as the interface name.
                 NameServerProtocol::Dhcp => {
-                    value.strip_prefix("dhcp://") == Some(server.host.as_str())
+                    scheme.eq_ignore_ascii_case("dhcp") && tail == server.host
                 }
-                NameServerProtocol::Http3 => value.trim_start().starts_with("https://"),
+                NameServerProtocol::Http3 => scheme.trim_start().eq_ignore_ascii_case("https"),
             };
             if !supported {
                 return Err(format!(

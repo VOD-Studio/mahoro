@@ -180,6 +180,8 @@ impl NameServer {
 
         let (base, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
         let base = base.trim();
+        let (raw_scheme, rest) = base.split_once("://").unwrap_or(("", base));
+        let scheme = raw_scheme.to_ascii_lowercase();
         let fragment = percent_decode_str(fragment).decode_utf8_lossy();
         let mut tag = None;
         let mut params = HashMap::new();
@@ -205,7 +207,7 @@ impl NameServer {
 
         if base.eq_ignore_ascii_case("system")
             || base.eq_ignore_ascii_case("system://")
-            || base == "dhcp://system"
+            || (scheme == "dhcp" && rest == "system")
         {
             return Ok(Self {
                 tag,
@@ -214,8 +216,8 @@ impl NameServer {
                 ..Self::system()
             });
         }
-        if let Some(value) = base.strip_prefix("rcode://") {
-            let name = value.split(['/', '?']).next().unwrap_or_default();
+        if scheme == "rcode" {
+            let name = rest.split(['/', '?']).next().unwrap_or_default();
             let code = match name {
                 "success" => ResponseCode::NoError,
                 "format_error" => ResponseCode::FormErr,
@@ -238,9 +240,7 @@ impl NameServer {
                 disable_tls_reuse: false,
             });
         }
-        if let Some((scheme, rest)) = base.split_once("://")
-            && (scheme.eq_ignore_ascii_case("easytier") || scheme.eq_ignore_ascii_case("et"))
-        {
+        if matches!(scheme.as_str(), "easytier" | "et") {
             let authority = rest.split(['/', '?']).next().unwrap_or_default();
             let host = authority
                 .rsplit_once('@')
@@ -264,40 +264,30 @@ impl NameServer {
             });
         }
 
-        let (protocol, rest, default_port) = if let Some(r) = base.strip_prefix("udp://") {
-            (NameServerProtocol::Udp, r, 53)
-        } else if let Some(r) = base.strip_prefix("tcp://") {
-            (NameServerProtocol::Tcp, r, 53)
-        } else if let Some(r) = base.strip_prefix("tls://") {
-            (NameServerProtocol::Tls, r, 853)
-        } else if let Some(r) = base.strip_prefix("http://") {
-            (NameServerProtocol::Http, r, 80)
-        } else if let Some(r) = base.strip_prefix("https://") {
-            let protocol = if h3_only {
-                NameServerProtocol::Http3
-            } else {
-                NameServerProtocol::Https
-            };
-            (protocol, r, 443)
-        } else if let Some(r) = base.strip_prefix("quic://") {
-            (NameServerProtocol::Quic, r, 853)
-        } else if let Some(r) = base.strip_prefix("h3://") {
-            (NameServerProtocol::Http3, r, 443)
-        } else if let Some(r) = base.strip_prefix("dhcp://") {
-            return Ok(Self {
-                protocol: NameServerProtocol::Dhcp,
-                host: r.to_string(),
-                port: 0,
-                path: None,
-                tag,
-                disabled_types,
-                ecs,
-                quic_security: QuicSecurity::default(),
-                http_authorization: None,
-                disable_tls_reuse: false,
-            });
-        } else {
-            (NameServerProtocol::Udp, base, 53)
+        let (protocol, rest, default_port) = match scheme.as_str() {
+            "udp" => (NameServerProtocol::Udp, rest, 53),
+            "tcp" => (NameServerProtocol::Tcp, rest, 53),
+            "tls" => (NameServerProtocol::Tls, rest, 853),
+            "http" => (NameServerProtocol::Http, rest, 80),
+            "https" if h3_only => (NameServerProtocol::Http3, rest, 443),
+            "https" => (NameServerProtocol::Https, rest, 443),
+            "quic" => (NameServerProtocol::Quic, rest, 853),
+            "h3" if raw_scheme == "h3" => (NameServerProtocol::Http3, rest, 443),
+            "dhcp" => {
+                return Ok(Self {
+                    protocol: NameServerProtocol::Dhcp,
+                    host: rest.to_owned(),
+                    port: 0,
+                    path: None,
+                    tag,
+                    disabled_types,
+                    ecs,
+                    quic_security: QuicSecurity::default(),
+                    http_authorization: None,
+                    disable_tls_reuse: false,
+                });
+            }
+            _ => (NameServerProtocol::Udp, base, 53),
         };
 
         let (host, port, path, http_authorization) = if matches!(
@@ -2423,6 +2413,41 @@ mod tests {
 
         let sys = NameServer::parse("system").unwrap();
         assert_eq!(sys.protocol, NameServerProtocol::System);
+    }
+
+    #[test]
+    fn nameserver_scheme_case_preserves_the_authority_and_parameters() {
+        for (alternate, canonical) in [
+            ("UDP://192.0.2.1:5353#Link", "udp://192.0.2.1:5353#Link"),
+            ("TcP://[2001:db8::1]", "tcp://[2001:db8::1]"),
+            (
+                "TLS://Resolver.Local#name-cert-verify=DNS.Local",
+                "tls://Resolver.Local#name-cert-verify=DNS.Local",
+            ),
+            (
+                "HTTP://User:Pass@Resolver.Local/Query",
+                "http://User:Pass@Resolver.Local/Query",
+            ),
+            (
+                "HTTPS://Resolver.Local/Query",
+                "https://Resolver.Local/Query",
+            ),
+            (
+                "HTTPS://Resolver.Local/Query#h3=true",
+                "https://Resolver.Local/Query#h3=true",
+            ),
+            ("QUIC://Resolver.Local#Link", "quic://Resolver.Local#Link"),
+            ("DHCP://PrivateLink", "dhcp://PrivateLink"),
+            ("DHCP://system", "dhcp://system"),
+            ("Et://MiXeD", "et://MiXeD"),
+            ("RCODE://name_error", "rcode://name_error"),
+        ] {
+            assert_eq!(
+                NameServer::parse(alternate).unwrap(),
+                NameServer::parse(canonical).unwrap(),
+                "{alternate}",
+            );
+        }
     }
 
     async fn spawn_mock_udp_dns(reply_ip: Ipv4Addr) -> SocketAddr {

@@ -43,7 +43,7 @@ class GlobalDNS(socketserver.BaseRequestHandler):
         udp.sendto(reply, self.client_address)
 
 
-def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True):
+def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppercase_schemes=False):
     ctl, mixed = vpn["free_ports"](2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-dns-")))
@@ -80,6 +80,11 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True):
                 options["dns"] = [
                     f"https://doh-fixture:local-doh-password@{NAMESERVER}:{port}/private/dns-query#{fragment}",
                 ]
+        if uppercase_schemes:
+            options["dns"] = [
+                f"{scheme.upper()}://{suffix}"
+                for scheme, suffix in (value.split("://", 1) for value in options["dns"])
+            ]
         name = options["name"]
         config["rules"] = [
             *(f"DOMAIN,{host},{name}" for host in (V4_NAME, V6_NAME, TRUNCATED)),
@@ -161,6 +166,8 @@ def main():
     parser.add_argument("--front-door", type=Path)
     parser.add_argument("--protocol", choices=PROTOCOLS, action="append")
     parser.add_argument("--transport", choices=("tcp", "udp"), action="append")
+    parser.add_argument("--uppercase-schemes", action="store_true",
+                        help="check successful lookups with uppercase URL schemes")
     args = parser.parse_args()
     protocols = args.protocol or PROTOCOLS
     transports = args.transport or ("tcp", "udp")
@@ -170,8 +177,10 @@ def main():
         binary, fixture = str(candidate.resolve()), str(args.peer.resolve())
         for transport in transports:
             for protocol in protocols:
-                exercise(binary, flavor, fixture, protocol, transport)
-                if protocol in QUIC_ALPN or (protocol == "https" and transport == transports[0]):
+                exercise(binary, flavor, fixture, protocol, transport, uppercase_schemes=args.uppercase_schemes)
+                if not args.uppercase_schemes and (
+                    protocol in QUIC_ALPN or (protocol == "https" and transport == transports[0])
+                ):
                     exercise(binary, flavor, fixture, protocol, transport, trusted=False)
 
 
