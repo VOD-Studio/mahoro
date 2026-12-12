@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{DatagramInput, relay_sing_tcp, relay_vmess_mux, route_datagrams};
+use crate::trojan::{
+    DatagramInput, relay_sing_tcp_with_routes, relay_vmess_mux_with_routes, route_datagrams,
+};
 use crate::web_upgrade::{self, ProxyHttp};
 use crate::{CurrentTunnel, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
@@ -101,7 +103,13 @@ impl VmessService {
                     proxy: &proxy,
                 };
                 let _ = listener
-                    .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                    .handle_tcp_current(
+                        stream,
+                        connection,
+                        route,
+                        current_tunnel.as_ref(),
+                        Some(current_tunnel.clone()),
+                    )
                     .await;
             }
         })
@@ -123,7 +131,13 @@ impl VmessService {
             }
             Some(ProxyHttp::Upgrade(mut stream)) => {
                 let result = self
-                    .handle_tcp_current(&mut stream, connection, route, current_tunnel.as_ref())
+                    .handle_tcp_current(
+                        &mut stream,
+                        connection,
+                        route,
+                        current_tunnel.as_ref(),
+                        Some(current_tunnel.clone()),
+                    )
                     .await;
                 stream.finish().await;
                 result
@@ -139,7 +153,19 @@ impl VmessService {
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
-        self.handle_tcp_current(stream, connection, route, move || tunnel)
+        self.handle_tcp_current(stream, connection, route, move || tunnel, None)
+            .await
+    }
+
+    pub async fn handle_tcp_with_routes(
+        &self,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        mux_tunnel: CurrentTunnel,
+    ) -> io::Result<()> {
+        self.handle_tcp_current(stream, connection, route, move || tunnel, Some(mux_tunnel))
             .await
     }
 
@@ -149,6 +175,7 @@ impl VmessService {
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+        mux_tunnel: Option<CurrentTunnel>,
     ) -> io::Result<()> {
         let (user, request, mut stream) = self.auth.accept(stream).await?;
         let mut metadata = socks_addr_to_metadata(
@@ -164,9 +191,21 @@ impl VmessService {
 
         let tunnel = current_tunnel();
         match request.command {
-            CMD_TCP => relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await,
+            CMD_TCP => {
+                relay_sing_tcp_with_routes(
+                    &mut stream,
+                    metadata,
+                    self.mux,
+                    connection,
+                    tunnel,
+                    mux_tunnel,
+                )
+                .await
+            }
             CMD_UDP => relay_udp(stream, metadata, request.target, tunnel).await,
-            CMD_MUX => relay_vmess_mux(stream, metadata, self.mux, tunnel).await,
+            CMD_MUX => {
+                relay_vmess_mux_with_routes(stream, metadata, self.mux, tunnel, mux_tunnel).await
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unknown VMess command",

@@ -1428,7 +1428,9 @@ where
                     )
                     .await;
             }
-            return service.handle_tcp(stream, connection, route, tunnel).await;
+            return service
+                .handle_tcp_with_routes(stream, connection, route, tunnel, current_tunnel.clone())
+                .await;
         }
         Authentication::Local(users) => Some(users.as_ref()),
         Authentication::Global => {

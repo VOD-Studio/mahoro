@@ -320,18 +320,6 @@ fn relay_tcp<'a>(
     })
 }
 
-pub(crate) async fn relay_vmess_mux<IO>(
-    stream: IO,
-    metadata: Metadata,
-    options: MuxOptions,
-    tunnel: Arc<Tunnel>,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    relay_vmess_mux_with_routes(stream, metadata, options, tunnel, None).await
-}
-
 pub(crate) async fn relay_vmess_mux_with_routes<IO>(
     stream: IO,
     metadata: Metadata,
