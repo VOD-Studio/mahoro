@@ -31,6 +31,7 @@ use mahoro_inbound::sudoku::SudokuService;
 use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
+use mahoro_inbound::trusttunnel;
 use mahoro_inbound::vless::VlessService;
 use mahoro_inbound::vmess::VmessService;
 use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
@@ -225,6 +226,7 @@ enum Authentication {
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
     Sudoku(Arc<SudokuService>),
+    TrustTunnel(Arc<AuthStore>),
 }
 
 impl Authentication {
@@ -245,6 +247,10 @@ impl Authentication {
             Ok(Self::Sudoku(Arc::new(SudokuService::new(
                 options, config.mux,
             )?)))
+        } else if config.protocol == NamedProxyProtocol::TrustTunnel {
+            Ok(Self::TrustTunnel(Arc::new(AuthStore::from_credentials(
+                config.users.iter().flatten().cloned(),
+            ))))
         } else if matches!(config.protocol, NamedProxyProtocol::AnyTls { .. }) {
             Ok(Self::AnyTls(Arc::new(AnyTlsService::new(
                 config.users.as_deref().unwrap_or_default(),
@@ -478,8 +484,9 @@ impl ProxyListeners {
                         ))
                     }
                     (BoundListener::Tcp(listener), _, None) => {
-                        // Replacing a TLSMirror listener closes its active carrier streams.
-                        let closing = active.config.tlsmirror.as_ref().map(|_| {
+                        let managed = active.config.tlsmirror.is_some()
+                            || active.config.trusttunnel.is_some();
+                        let closing = managed.then(|| {
                             let (close, closing) = oneshot::channel();
                             stop = Some(close);
                             closing
@@ -602,6 +609,9 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     }
     let options = &config.tls;
     let missing_cert = options.certificate.is_empty() || options.private_key.is_empty();
+    if config.protocol == NamedProxyProtocol::TrustTunnel && missing_cert {
+        return Err("disallow using TrustTunnel without certificates config".to_owned());
+    }
     let client_auth_mode = ClientAuthMode::from_config(
         &options.client_auth_type,
         !options.client_auth_cert.is_empty(),
@@ -818,13 +828,18 @@ async fn serve(
                     continue;
                 }
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
+                let live = live.clone();
                 let connection = async move {
                     let socket = config
                         .mux
                         .brutal
                         .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
                     let connection = ProxyConnection::new(peer, local, socket.as_ref());
-                    serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
+                    if let Authentication::TrustTunnel(users) = auth {
+                        serve_trusttunnel(stream, connection, &config, users, live, tls).await;
+                    } else {
+                        serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
+                    }
                 };
                 if managed {
                     connections.spawn(connection);
@@ -836,6 +851,36 @@ async fn serve(
         }
     }
     connections.shutdown().await;
+}
+
+async fn serve_trusttunnel(
+    stream: TcpStream,
+    connection: ProxyConnection,
+    config: &NamedProxyConfig,
+    users: Arc<AuthStore>,
+    live: watch::Receiver<Arc<Live>>,
+    tls: Option<tls::Acceptor>,
+) {
+    let current_tunnel = move || live.borrow().running.tunnel.clone();
+    match tls {
+        Some(tls::Acceptor::Rustls(tls_config)) => {
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
+            if let Ok(stream) = acceptor.accept(stream).await {
+                let _ =
+                    trusttunnel::serve(stream, users, connection, route(config), current_tunnel)
+                        .await;
+            }
+        }
+        #[cfg(feature = "controller-ech")]
+        Some(tls::Acceptor::Ech(acceptor)) => {
+            if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
+                let _ =
+                    trusttunnel::serve(stream, users, connection, route(config), current_tunnel)
+                        .await;
+            }
+        }
+        _ => unreachable!("the TrustTunnel listener requires TLS certificates"),
+    }
 }
 
 async fn serve_mkcp(
@@ -1111,6 +1156,9 @@ where
                 .await;
         }
         Authentication::Sudoku(_) => unreachable!("the named listener handles Sudoku directly"),
+        Authentication::TrustTunnel(_) => {
+            unreachable!("the named listener handles TrustTunnel directly")
+        }
         Authentication::Trojan(users) => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return handle_trojan_http(
@@ -1196,6 +1244,7 @@ where
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. }
         | NamedProxyProtocol::Sudoku
+        | NamedProxyProtocol::TrustTunnel
         | NamedProxyProtocol::ShadowQuic
         | NamedProxyProtocol::Hysteria2
         | NamedProxyProtocol::Tuic

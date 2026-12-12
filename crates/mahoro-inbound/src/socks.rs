@@ -96,7 +96,11 @@ pub(crate) fn socks_addr_to_metadata(
     };
     let sing_inbound = matches!(
         inbound_type,
-        InboundType::Vmess | InboundType::Vless | InboundType::AnyTls | InboundType::Hysteria2
+        InboundType::Vmess
+            | InboundType::Vless
+            | InboundType::AnyTls
+            | InboundType::Hysteria2
+            | InboundType::TrustTunnel
     );
     Metadata {
         network: Network::Tcp,

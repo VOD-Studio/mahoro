@@ -981,6 +981,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "hysteria2"
                         | "hysteria2-realm"
                         | "tuic"
+                        | "trusttunnel"
                         | "vless"
                         | "vmess"
                 ) =>
@@ -992,7 +993,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     .listener
                     .name
             }
-            Some(DynValue::String(kind)) if matches!(kind.as_str(), "mieru" | "trusttunnel") => {
+            Some(DynValue::String(kind)) if kind == "mieru" => {
                 continue;
             }
             Some(DynValue::String(kind)) => {

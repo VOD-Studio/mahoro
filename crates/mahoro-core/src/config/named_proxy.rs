@@ -11,7 +11,8 @@ use mahoro_transport::vless::map_uuid;
 use mahoro_transport::{mekya, mkcp};
 
 use super::named_tunnel::{
-    NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, decode_udp, go_kind,
+    NamedListenerConfig, collect_error, decode_flag, decode_int, decode_string_list, decode_text,
+    decode_udp, go_kind,
 };
 use super::{
     ConfigError, NamedHysteria2, NamedShadowQuic, NamedSudoku, NamedTuic, RawTls, named_hysteria2,
@@ -50,7 +51,30 @@ pub struct NamedProxyConfig {
     pub shadowquic: Option<NamedShadowQuic>,
     pub hysteria2: Option<NamedHysteria2>,
     pub tuic: Option<NamedTuic>,
+    pub trusttunnel: Option<NamedTrustTunnel>,
     pub realm: Option<super::NamedRealm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedTrustTunnel {
+    pub network: Vec<String>,
+    pub congestion_controller: String,
+    pub cwnd: i64,
+    pub bbr_profile: String,
+}
+
+impl NamedTrustTunnel {
+    pub fn supports_tcp_only(&self) -> bool {
+        self.network.is_empty()
+            || (self
+                .network
+                .iter()
+                .any(|network| network.to_ascii_lowercase().starts_with("tcp"))
+                && !self
+                    .network
+                    .iter()
+                    .any(|network| network.to_ascii_lowercase().starts_with("udp")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +413,7 @@ pub enum NamedProxyProtocol {
     ShadowQuic,
     Hysteria2,
     Tuic,
+    TrustTunnel,
     Realm,
 }
 
@@ -415,6 +440,7 @@ impl NamedProxyConfig {
         let is_shadowquic = kind == "shadowquic";
         let is_hysteria2 = kind == "hysteria2";
         let is_tuic = kind == "tuic";
+        let is_trusttunnel = kind == "trusttunnel";
         let is_realm = kind == "hysteria2-realm";
         let supports_reality = matches!(
             kind,
@@ -460,6 +486,7 @@ impl NamedProxyConfig {
         let mut shadowquic = None;
         let mut hysteria2 = None;
         let mut tuic = None;
+        let mut trusttunnel = None;
         let mut realm = None;
         let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
@@ -469,6 +496,21 @@ impl NamedProxyConfig {
             } else {
                 NamedProxyProtocol::Mixed { udp }
             }
+        } else if is_trusttunnel {
+            trusttunnel = Some(NamedTrustTunnel {
+                network: collect_error(&mut errors, decode_string_list(&fields, "network"))
+                    .unwrap_or_default(),
+                congestion_controller: collect_error(
+                    &mut errors,
+                    decode_text(&fields, "congestion-controller", "congestion-controller"),
+                ),
+                cwnd: collect_error(&mut errors, decode_int(&fields, "cwnd")),
+                bbr_profile: collect_error(
+                    &mut errors,
+                    decode_text(&fields, "bbr-profile", "bbr-profile"),
+                ),
+            });
+            NamedProxyProtocol::TrustTunnel
         } else if is_sudoku {
             sudoku = Some(NamedSudoku::decode(&fields, &mut errors));
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
@@ -689,7 +731,7 @@ impl NamedProxyConfig {
             &["name", "users"]
         } else if is_shadowquic {
             &["jls-upstream", "name"]
-        } else if is_hysteria2 || is_tuic {
+        } else if is_hysteria2 || is_tuic || is_trusttunnel {
             &["certificate", "name", "private-key"]
         } else if is_realm {
             &["name", "token"]
@@ -751,6 +793,7 @@ impl NamedProxyConfig {
             shadowquic,
             hysteria2,
             tuic,
+            trusttunnel,
             realm,
         })
     }

@@ -1,6 +1,8 @@
-//! TrustTunnel CONNECT streams over TLS and HTTP/2.
+//! TrustTunnel CONNECT streams over HTTP.
 
 mod datagrams;
+mod http1;
+pub mod server;
 
 use std::future::Future;
 use std::io;
@@ -17,7 +19,7 @@ use crate::h2stream::{Http2Stream, pool::H2Pool};
 use crate::socks5::SocksAddr;
 use crate::stream_limits::StreamLimits;
 
-pub use datagrams::Datagrams;
+pub use datagrams::{Datagrams, InboundPackets, write_packet_reply};
 
 pub struct Client {
     authorization: HeaderValue,

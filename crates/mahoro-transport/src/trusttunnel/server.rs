@@ -1,0 +1,269 @@
+//! TrustTunnel request handling shared by the HTTP carriers.
+
+use std::future::{Future, poll_fn};
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http::header::{CONTENT_LENGTH, DATE, PROXY_AUTHORIZATION};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::h2stream::Http2Stream;
+use crate::sing_mux::MuxStream;
+use crate::sudoku::raw::PrefixedIo;
+
+use super::http1::{self, Body, BodyStream, ResponseBody};
+
+pub enum Target {
+    Tcp(String),
+    Udp,
+}
+
+pub type Relay<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+/// Selects the local user and forwards an authenticated stream.
+pub trait Handler: Send + Sync + 'static {
+    fn verify_user(&self, username: &[u8], password: &[u8]) -> Option<String>;
+
+    fn relay<'a>(
+        &'a self,
+        target: Target,
+        user: String,
+        stream: &'a mut dyn MuxStream,
+    ) -> Relay<'a>;
+}
+
+enum Dispatch {
+    Reply { status: StatusCode, flush: bool },
+    Relay { target: Target, user: String },
+}
+
+fn dispatch(
+    handler: &impl Handler,
+    method: &Method,
+    authority: &str,
+    authorization: Option<&HeaderValue>,
+) -> Dispatch {
+    let user = authorization
+        .and_then(|value| value.as_bytes().split_at_checked(6))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"Basic "))
+        .and_then(|(_, token)| STANDARD.decode(token).ok())
+        .and_then(|credentials| {
+            let separator = credentials.iter().position(|&byte| byte == b':')?;
+            handler.verify_user(&credentials[..separator], &credentials[separator + 1..])
+        });
+    let Some(user) = user else {
+        return Dispatch::Reply {
+            status: StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            flush: false,
+        };
+    };
+    if method != Method::CONNECT {
+        return Dispatch::Reply {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            flush: false,
+        };
+    }
+    let target = match authority {
+        "_check" => {
+            return Dispatch::Reply {
+                status: StatusCode::OK,
+                flush: true,
+            };
+        }
+        "_icmp" => {
+            return Dispatch::Reply {
+                status: StatusCode::NOT_IMPLEMENTED,
+                flush: true,
+            };
+        }
+        "_udp2" => Target::Udp,
+        authority => Target::Tcp(authority.to_owned()),
+    };
+    Dispatch::Relay { target, user }
+}
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const HTTP1_DRAIN_LIMIT: u64 = 256 * 1024;
+
+pub async fn serve(
+    mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    handler: Arc<impl Handler>,
+) -> io::Result<()> {
+    let mut prefix = Vec::with_capacity(HTTP2_PREFACE.len());
+    for &expected in HTTP2_PREFACE {
+        let mut byte = [0];
+        if io.read(&mut byte).await? == 0 {
+            return Ok(());
+        }
+        prefix.push(byte[0]);
+        if byte[0] != expected {
+            return serve_h1(PrefixedIo::new(io, prefix), handler.as_ref()).await;
+        }
+    }
+    serve_h2(PrefixedIo::new(io, prefix), handler).await
+}
+
+async fn serve_h1(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send,
+    handler: &impl Handler,
+) -> io::Result<()> {
+    let (reader, mut writer) = tokio::io::split(io);
+    let mut reader = BufReader::new(reader);
+    let mut head = http1::read_head(&mut reader).await?;
+    while let Some(request) = head {
+        let no_body = if request.method == Method::HEAD {
+            ResponseBody::Head
+        } else {
+            ResponseBody::Empty
+        };
+        if request.unsupported_expectation {
+            http1::write_response(
+                &mut writer,
+                request.version,
+                StatusCode::EXPECTATION_FAILED,
+                true,
+                no_body,
+            )
+            .await?;
+            return writer.shutdown().await;
+        }
+        let action = dispatch(
+            handler,
+            &request.method,
+            request
+                .authority
+                .as_ref()
+                .map_or("", http::uri::Authority::as_str),
+            request.proxy_auth.as_ref(),
+        );
+        let (status, response_body) = match &action {
+            Dispatch::Reply {
+                status,
+                flush: false,
+            } => (*status, no_body),
+            Dispatch::Reply {
+                status,
+                flush: true,
+            } => (*status, ResponseBody::Streaming),
+            Dispatch::Relay { .. } => (StatusCode::OK, ResponseBody::Streaming),
+        };
+        let mut close = request.close
+            || request.expect_continue
+            || (request.version == Version::HTTP_10 && response_body == ResponseBody::Streaming);
+        let mut body = request.body.reader(&mut reader);
+        if !close {
+            close = if matches!(request.body, Body::Fixed(size) if size >= HTTP1_DRAIN_LIMIT) {
+                true
+            } else {
+                let mut remaining = (&mut body).take(HTTP1_DRAIN_LIMIT + 1);
+                tokio::io::copy(&mut remaining, &mut tokio::io::sink())
+                    .await
+                    .map_or(true, |length| length > HTTP1_DRAIN_LIMIT)
+            };
+        }
+        http1::write_response(&mut writer, request.version, status, close, response_body).await?;
+        if response_body == ResponseBody::Streaming {
+            let mut stream = BodyStream::new(body, &mut writer, request.version);
+            if let Dispatch::Relay { target, user } = action {
+                let _ = handler.relay(target, user, &mut stream).await;
+            }
+            stream.shutdown().await?;
+        }
+        if close {
+            return writer.shutdown().await;
+        }
+        head = match timeout(IDLE_TIMEOUT, http1::read_head(&mut reader)).await {
+            Ok(result) => result?,
+            Err(_) => return writer.shutdown().await,
+        };
+    }
+    writer.shutdown().await
+}
+
+async fn serve_h2(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    handler: Arc<impl Handler>,
+) -> io::Result<()> {
+    const WINDOW_SIZE: u32 = 1 << 20;
+    const MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 320;
+    let mut connection = h2::server::Builder::new()
+        .max_concurrent_streams(250)
+        .initial_window_size(WINDOW_SIZE)
+        .initial_connection_window_size(WINDOW_SIZE)
+        .max_frame_size(1 << 20)
+        .max_header_list_size(MAX_HEADER_LIST_SIZE)
+        .header_table_size(4096)
+        .handshake(io)
+        .await
+        .map_err(io::Error::other)?;
+    let mut streams = JoinSet::new();
+    let idle = sleep(IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            incoming = connection.accept() => {
+                let Some((request, response)) = incoming.transpose().map_err(io::Error::other)? else {
+                    return Ok(());
+                };
+                let handler = handler.clone();
+                streams.spawn(async move {
+                    let _ = serve_h2_request(request, response, handler.as_ref()).await;
+                });
+            }
+            _ = streams.join_next(), if !streams.is_empty() => {
+                if streams.is_empty() {
+                    idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                }
+            }
+            () = &mut idle, if streams.is_empty() => {
+                connection.graceful_shutdown();
+                let _ = timeout(Duration::from_secs(1), poll_fn(|cx| connection.poll_closed(cx))).await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn serve_h2_request(
+    request: Request<h2::RecvStream>,
+    mut sender: h2::server::SendResponse<bytes::Bytes>,
+    handler: &impl Handler,
+) -> io::Result<()> {
+    let authority = request
+        .uri()
+        .authority()
+        .map_or("", http::uri::Authority::as_str);
+    let result = dispatch(
+        handler,
+        request.method(),
+        authority,
+        request.headers().get(PROXY_AUTHORIZATION),
+    );
+    let status = match &result {
+        Dispatch::Reply { status, .. } => *status,
+        Dispatch::Relay { .. } => StatusCode::OK,
+    };
+    let mut response = Response::builder()
+        .status(status)
+        .header(DATE, httpdate::fmt_http_date(SystemTime::now()));
+    if request.method() != Method::HEAD && matches!(&result, Dispatch::Reply { flush: false, .. }) {
+        response = response.header(CONTENT_LENGTH, "0");
+    }
+    let response = response.body(()).map_err(io::Error::other)?;
+    let send = sender
+        .send_response(response, matches!(&result, Dispatch::Reply { .. }))
+        .map_err(io::Error::other)?;
+    if let Dispatch::Relay { target, user } = result {
+        let mut stream = Http2Stream::from_bodies(send, request.into_body());
+        let _ = handler.relay(target, user, &mut stream).await;
+        stream.shutdown().await?;
+    }
+    Ok(())
+}
