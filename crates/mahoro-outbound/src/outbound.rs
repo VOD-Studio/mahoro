@@ -3425,7 +3425,11 @@ fn parse_restls_plugin(
         parse_fingerprint(value).map_err(|error| error.to_string())?;
     }
     let options = TlsClientOptions {
-        server_name: text("host")?,
+        server_name: Some(
+            options
+                .get_string("host")
+                .map_err(|error| error.to_string())?,
+        ),
         certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
         alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
         skip_cert_verify: flag("skip-cert-verify")?,
@@ -3435,7 +3439,7 @@ fn parse_restls_plugin(
         fingerprint,
         ..TlsClientOptions::default()
     };
-    let client = client.with_browser_profile(&options)?;
+    let client = client.with_plugin_browser_profile(&options)?;
     Ok(TlsPlugin {
         layer: TlsLayer::Restls(client),
         options,

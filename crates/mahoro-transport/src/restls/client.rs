@@ -67,6 +67,7 @@ pub struct RestlsClient {
     script: Arc<[Line]>,
     tls12_hint: bool,
     force_tls12: bool,
+    omit_server_name: bool,
     browser_config: Option<Box<Mutex<BrowserConfig>>>,
 }
 
@@ -98,6 +99,7 @@ impl RestlsClient {
             script: client_script(script)?,
             tls12_hint,
             force_tls12,
+            omit_server_name: false,
             browser_config: None,
         })
     }
@@ -108,6 +110,14 @@ impl RestlsClient {
             config: self.build_browser_config(options)?,
         })));
         Ok(self)
+    }
+
+    pub fn with_plugin_browser_profile(
+        mut self,
+        options: &TlsClientOptions,
+    ) -> Result<Self, String> {
+        self.omit_server_name = options.server_name.as_deref() == Some("");
+        self.with_browser_profile(options)
     }
 
     fn build_browser_config(
@@ -134,13 +144,27 @@ impl RestlsClient {
                 "restls: force-tls12 requires a tls12 version hint",
             ));
         }
-        let name = options
-            .server_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(server);
-        let name = ServerName::try_from(name.to_owned())
-            .map_err(|_| invalid("restls: invalid TLS server name"))?;
+        let name = if self.omit_server_name {
+            if !options.skip_cert_verify
+                && options.fingerprint.is_none()
+                && options.certificate_name.is_none()
+            {
+                return Err(invalid(
+                    "tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config",
+                ));
+            }
+            // An IP identity suppresses SNI. Pinning and explicit name policies
+            // still verify the certificate independently of the dial hostname.
+            ServerName::from(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            let name = options
+                .server_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(server);
+            ServerName::try_from(name.to_owned())
+                .map_err(|_| invalid("restls: invalid TLS server name"))?
+        };
         let (mut keys, signer) = if self.tls12_hint {
             let (keys, id) = PreparedKeys::generate(&self.secret).map_err(io::Error::other)?;
             (
