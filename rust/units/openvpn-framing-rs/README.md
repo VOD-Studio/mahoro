@@ -49,6 +49,16 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-tls-auth.tsv" "$scratch/go-tls-auth.tsv"
 ```
 
+## tls-crypt-v2 client reset
+
+`tls_crypt_v2::TlsCryptV2` loads the client PEM and uses its static material with the v1 directional codec. It sends the existing wrapped key with the initial V3 reset and any retransmission of that reset. Four pinned vectors cover those two resets, ordinary following control traffic and a protected server reply. The Go probe captures the actual reset and retransmission from the control channel before fixing the wall-clock timestamp.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/tls-crypt-v2-reference.go" > "$scratch/go-tls-crypt-v2.tsv"
+cmp "$unit/tests/go-tls-crypt-v2.tsv" "$scratch/go-tls-crypt-v2.tsv"
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.

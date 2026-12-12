@@ -3,6 +3,7 @@
 pub mod push;
 pub mod tls_auth;
 pub mod tls_crypt;
+pub mod tls_crypt_v2;
 
 use std::io;
 
