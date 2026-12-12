@@ -61,7 +61,7 @@ openvpn-framing-rs = { path = "../../rust/units/openvpn-framing-rs", optional = 
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 quinn-jls.workspace = true
 rand = "0.10"
-russh = { version = "=0.66.1", default-features = false, features = ["ring"], optional = true }
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "key-encryption"], optional = true }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 socket2.workspace = true

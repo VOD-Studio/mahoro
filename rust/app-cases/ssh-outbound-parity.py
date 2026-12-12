@@ -259,7 +259,7 @@ def main():
         ("interface-name", "lo", "interface-name is unsupported"),
         ("routing-mark", -1, "nonzero routing-mark is unsupported"),
         ("ip-version", "ipv4", "ip-version must be dual"),
-        ("private-key-passphrase", "test", "private-key-passphrase is unsupported"),
+        ("private-key", "-----BEGIN OPENSSH PRIVATE KEY-----\ninvalid", "SSH private key"),
         ("host-key-algorithms", ["ssh-rsa"], "supports the ssh-ed25519 host-key algorithm"),
         ("password", "", "requires a password or private key"),
     )

@@ -13,6 +13,7 @@ use russh::client;
 use russh::keys::{
     Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
     decode_secret_key,
+    ssh_key::{Cipher, Kdf},
 };
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -22,6 +23,8 @@ use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
     with_remote_ip,
 };
+
+const MAX_OPENSSH_BCRYPT_ROUNDS: u32 = 64;
 
 struct HostPins(Arc<[PublicKey]>);
 
@@ -57,7 +60,11 @@ struct Profile {
 }
 
 impl Profile {
-    fn parse(fields: &StructureDecoder<'_>, home: Option<&Path>) -> Result<Self, String> {
+    fn parse(
+        fields: &StructureDecoder<'_>,
+        home: Option<&Path>,
+        provider_name: Option<&str>,
+    ) -> Result<Self, String> {
         let text = |key| {
             fields
                 .get_string_opt(key)
@@ -82,8 +89,9 @@ impl Profile {
         if !matches!(text("ip-version")?.as_str(), "" | "dual") {
             return Err("ip-version must be dual in this SSH profile".to_owned());
         }
-        if !text("private-key-passphrase")?.is_empty() {
-            return Err("private-key-passphrase is unsupported in this SSH profile".to_owned());
+        let passphrase = text("private-key-passphrase")?;
+        if provider_name.is_some() && !passphrase.is_empty() {
+            return Err("SSH private-key-passphrase requires a top-level named proxy".to_owned());
         }
 
         let host_keys = list("host-key")?
@@ -121,8 +129,7 @@ impl Profile {
         };
         let identity = material
             .map(|pem| {
-                let key = decode_secret_key(&pem, None)
-                    .map_err(|error| format!("SSH private key: {error}"))?;
+                let key = load_identity(&pem, &passphrase)?;
                 if key.algorithm() != Algorithm::Ed25519 {
                     return Err("this SSH profile supports ssh-ed25519 private keys".to_owned());
                 }
@@ -144,7 +151,7 @@ impl Profile {
 }
 
 pub(super) fn validate(fields: &StructureDecoder<'_>, home: Option<&Path>) -> Result<(), String> {
-    Profile::parse(fields, home).map(drop)
+    Profile::parse(fields, home, None).map(drop)
 }
 
 impl Ssh {
@@ -154,8 +161,9 @@ impl Ssh {
         port: u16,
         fields: &StructureDecoder<'_>,
         home: &Path,
+        provider_name: Option<&str>,
     ) -> Result<Self, String> {
-        let profile = Profile::parse(fields, Some(home))?;
+        let profile = Profile::parse(fields, Some(home), provider_name)?;
         let mut config = client::Config::default();
         config.preferred.key = Cow::Borrowed(&[Algorithm::Ed25519]);
         Ok(Self {
@@ -222,6 +230,44 @@ impl Ssh {
     }
 }
 
+fn load_identity(pem: &str, passphrase: &str) -> Result<PrivateKey, String> {
+    if pem.trim_start().starts_with("PuTTY-User-Key-File-") {
+        return Err("PuTTY private keys are unsupported in this SSH profile".to_owned());
+    }
+    if passphrase.is_empty() {
+        return decode_secret_key(pem, None).map_err(|error| format!("SSH private key: {error}"));
+    }
+
+    let encrypted =
+        PrivateKey::from_openssh(pem).map_err(|error| format!("SSH private key: {error}"))?;
+    if !encrypted.is_encrypted() {
+        return Err("SSH private key is not password protected".to_owned());
+    }
+    if encrypted.algorithm() != Algorithm::Ed25519 {
+        return Err("this SSH profile supports ssh-ed25519 private keys".to_owned());
+    }
+    if !matches!(encrypted.cipher(), Cipher::Aes256Ctr | Cipher::Aes256Cbc) {
+        return Err("SSH encrypted private keys require AES-256-CTR or AES-256-CBC".to_owned());
+    }
+    let Kdf::Bcrypt { rounds, .. } = encrypted.kdf() else {
+        return Err("SSH encrypted private keys require the bcrypt KDF".to_owned());
+    };
+    validate_openssh_bcrypt_rounds(*rounds)?;
+    encrypted
+        .decrypt(passphrase)
+        .map_err(|_| "SSH private key decryption failed".to_owned())
+}
+
+fn validate_openssh_bcrypt_rounds(rounds: u32) -> Result<(), String> {
+    if (1..=MAX_OPENSSH_BCRYPT_ROUNDS).contains(&rounds) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SSH encrypted private keys require 1 to {MAX_OPENSSH_BCRYPT_ROUNDS} bcrypt rounds"
+        ))
+    }
+}
+
 impl ProxyAdapter for Ssh {
     fn name(&self) -> &str {
         &self.name
@@ -265,5 +311,25 @@ impl ProxyAdapter for Ssh {
 
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_OPENSSH_BCRYPT_ROUNDS, validate_openssh_bcrypt_rounds};
+
+    #[test]
+    fn rejects_bcrypt_round_counts_outside_profile_without_deriving() {
+        for rounds in [1, 32, MAX_OPENSSH_BCRYPT_ROUNDS] {
+            assert_eq!(validate_openssh_bcrypt_rounds(rounds), Ok(()));
+        }
+        for rounds in [0, MAX_OPENSSH_BCRYPT_ROUNDS + 1] {
+            assert_eq!(
+                validate_openssh_bcrypt_rounds(rounds)
+                    .as_ref()
+                    .map_err(String::as_str),
+                Err("SSH encrypted private keys require 1 to 64 bcrypt rounds"),
+            );
+        }
     }
 }

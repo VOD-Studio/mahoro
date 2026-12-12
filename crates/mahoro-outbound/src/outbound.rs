@@ -4151,7 +4151,7 @@ pub fn parse_proxy_at(
     map: &IndexMap<String, DynValue>,
     home: &Path,
 ) -> Result<Arc<dyn ProxyAdapter>, String> {
-    parse_proxy_from_provider(map, home, "")
+    parse_proxy_in_scope(map, home, None)
 }
 
 pub fn parse_proxy_from_provider(
@@ -4159,17 +4159,28 @@ pub fn parse_proxy_from_provider(
     home: &Path,
     provider_name: &str,
 ) -> Result<Arc<dyn ProxyAdapter>, String> {
+    parse_proxy_in_scope(map, home, Some(provider_name))
+}
+
+fn parse_proxy_in_scope(
+    map: &IndexMap<String, DynValue>,
+    home: &Path,
+    provider_name: Option<&str>,
+) -> Result<Arc<dyn ProxyAdapter>, String> {
     sing_mux::SingMuxAdapter::wrap(
-        parse_base_proxy(map, home)?,
+        parse_base_proxy(map, home, provider_name)?,
         &StructureDecoder::new_proxy_or_inbound(map),
-        provider_name,
+        provider_name.unwrap_or_default(),
     )
 }
 
 fn parse_base_proxy(
     map: &IndexMap<String, DynValue>,
     home: &Path,
+    provider_name: Option<&str>,
 ) -> Result<Arc<dyn ProxyAdapter>, String> {
+    #[cfg(not(feature = "proto-ssh"))]
+    let _ = provider_name;
     let name = get_str(map, "name").ok_or("proxy entry missing `name`")?;
     let proxy_type = get_str(map, "type")
         .ok_or_else(|| format!("proxy `{name}` missing `type`"))?
@@ -4801,7 +4812,14 @@ fn parse_base_proxy(
             adapter
         }
         #[cfg(feature = "proto-ssh")]
-        "ssh" => Arc::new(ssh::Ssh::from_config(name, server, port, &decoder, home)?),
+        "ssh" => Arc::new(ssh::Ssh::from_config(
+            name,
+            server,
+            port,
+            &decoder,
+            home,
+            provider_name,
+        )?),
         "shadowquic" => Arc::new(shadowquic::ShadowQuic::from_config(
             name, server, port, &decoder,
         )?),
