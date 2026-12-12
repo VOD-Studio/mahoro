@@ -105,7 +105,29 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+impl From<String> for ConfigError {
+    fn from(message: String) -> Self {
+        Self::Validation(message)
+    }
+}
+
+impl From<&str> for ConfigError {
+    fn from(message: &str) -> Self {
+        Self::Validation(message.to_owned())
+    }
+}
+
 impl ConfigError {
+    pub(crate) fn from_proxy(definition: &IndexMap<String, DynValue>, message: String) -> Self {
+        if mahoro_outbound::TAILSCALE_ENABLED
+            && matches!(definition.get("type"), Some(DynValue::String(kind)) if kind.eq_ignore_ascii_case("tailscale"))
+        {
+            Self::TailscaleProfile(message)
+        } else {
+            Self::Validation(message)
+        }
+    }
+
     /// Returns a diagnostic ready for a reference-compatible entry point.
     pub fn compatibility_diagnostic(&self) -> Option<&str> {
         match self {

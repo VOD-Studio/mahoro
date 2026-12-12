@@ -227,7 +227,7 @@ def config_checks(label, binary, app_home, config, env):
     print(f"{label}: validation accepts the private profile and rejects {len(invalid_settings)} unsupported profiles", flush=True)
 
 
-def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle):
+def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns):
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
     socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
@@ -251,6 +251,10 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle):
                 "default-nameserver": [f"127.0.0.1:{bootstrap}"],
                 "nameserver-policy": {f"second.{DOMAIN}": ["TAILSCALE://Beta"]}},
     }
+    if provider_dns:
+        settings["proxy-providers"] = {
+            "local-dns-node": {"type": "inline", "payload": [settings["proxies"].pop()]},
+        }
     if label != "original":
         config_checks(label, binary, app_home, settings, environment)
     document = json.dumps(settings)
@@ -265,7 +269,9 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle):
         assert status == 204, (label, status, reply)
         status, _, proxies = controller["request"](control, "GET", "/proxies")
         assert status == 200 and proxies["proxies"]["Alpha"]["type"] == "Tailscale", proxies
-        assert proxies["proxies"]["Alpha"]["udp"] is True and proxies["proxies"]["Beta"]["udp"] is False
+        assert proxies["proxies"]["Alpha"]["udp"] is True
+        if not provider_dns:
+            assert proxies["proxies"]["Beta"]["udp"] is False
 
         for name, qtype, expected in [
             (seed_name, 1, socket.inet_aton(identity["ipv4"])),
@@ -276,6 +282,8 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle):
         ]:
             wait_until(lambda: dns_query(dns, name, qtype, expected), f"{label}: DNS {name}/{qtype}")
         print(f"{label}: named DNS A/AAAA/PTR, transaction ID, and independent control instances passed", flush=True)
+        if provider_dns:
+            print(f"{label}: authoritative DNS selected the inline provider instance", flush=True)
 
         def tcp_echo(host):
             with vision["socks_tcp"](mixed, host, port_tcp) as stream:
@@ -523,7 +531,8 @@ def run_in_namespace(args):
         for label in ["original", "native", "front"]:
             binary = getattr(args, label)
             if binary:
-                exercise(label, binary, work, contexts, seed, dict(os.environ) | env, args.lifecycle)
+                exercise(label, binary, work, contexts, seed, dict(os.environ) | env,
+                         args.lifecycle, args.provider_dns)
                 if args.lifecycle and label != "original":
                     exercise_directory_ownership(label, binary, work, first, seed, dict(os.environ) | env)
                 if args.openvpn_peer:
@@ -539,6 +548,8 @@ def main():
     parser.add_argument("--front", type=Path)
     parser.add_argument("--openvpn-peer", type=Path)
     parser.add_argument("--lifecycle", action="store_true")
+    parser.add_argument("--provider-dns", action="store_true",
+                        help="Select the second private instance from an inline provider.")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:

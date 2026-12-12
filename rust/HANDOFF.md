@@ -969,7 +969,8 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 ### 私有 Headscale 出站
 
 - Linux 可用 `cargo build -p mahoro-cli --features proto-tailscale` 构建独立版，Front Door 使用 `cargo build --manifest-path rust/app/Cargo.toml --features proto-tailscale`。节点配置使用 `type: tailscale`，指定私有 IPv4 HTTPS `control-url`、`hostname`、`auth-key`、`state-dir` 和 `ip-version: ipv4`。UDP 转发由节点的 `udp` 字段控制。GeiserX 将此后端标为实验性，发布说明记录了尚未完成第三方安全审计。启用后端需要 `TS_RS_EXPERIMENT=this_is_unstable_software`，私有 CA 可通过 `TS_RS_EXTRA_CA_PEM` 指定。[GeiserX 后端说明](https://github.com/GeiserX/tailscale-rs#readme)
-- `ts://<节点名>` 按配置中的名称选择设备。顶层命名节点已验证 MagicDNS 区域的 A、AAAA、IPv4 PTR 和原查询 ID。区域外请求在此配置下返回 SERVFAIL。隔离网络内的两个 Headscale 实例验证了命名地址、TCP、两个并发 UDP 关联、DNS 隔离和 OpenVPN 远端 DNS。相同配置重载保留有效连接和设备，新配置遵守状态目录独占，认证失败会释放目录。两套 Rust 入口的固定版对照均无回退。顶层节点的不受支持选项在守护进程和配置检查入口返回显式诊断，文件、Base64 和标准输入覆盖各六项。Provider 节点的启动诊断另行验收。[配置与重载回放](app-cases/tailscale-private-parity.py) · [入口诊断回放](app-cases/tailscale-front-policy.py)
+- `ts://<节点名>` 按配置中的名称选择设备。顶层命名节点已验证 MagicDNS 区域的 A、AAAA、IPv4 PTR 和原查询 ID。区域外请求在此配置下返回 SERVFAIL。隔离网络内的两个 Headscale 实例验证了命名地址、TCP、两个并发 UDP 关联、DNS 隔离和 OpenVPN 远端 DNS。相同配置重载保留有效连接和设备，新配置遵守状态目录独占，认证失败会释放目录。两套 Rust 入口的固定版对照均无回退。[配置与重载回放](app-cases/tailscale-private-parity.py)
+- 内联 Provider 支持按名称选择私有设备进行 MagicDNS 查询。启用后端时，守护进程和配置检查会报告筛选和覆写后仍生效的节点配置错误。文件、Base64 和标准输入共覆盖 36 项原生拒绝和 37 项默认构建预期回退。另验证了筛掉无效节点后仍能接受有效配置。[Provider DNS 回放](app-cases/tailscale-private-parity.py) · [入口诊断回放](app-cases/tailscale-front-policy.py)
 - Tailscale 和 EasyTier 分别使用 32 和 16 段 smoltcp 重组设置。可选功能引用独立的本地源码，默认构建的依赖图保留 EasyTier 原有配置。两套启用 Tailscale 的构建另通过 EasyTier 的 16 项 DNS 对照和两项诊断。[依赖来源](../vendor/geiserx-ts-netstack-smoltcp-core/MAHORO-PROVENANCE.md)
 
 ## 后续兼容范围

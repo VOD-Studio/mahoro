@@ -39,7 +39,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
-use crate::config::{NamedProxyConfig, RawConfig, ValidatedConfig};
+use crate::config::{ConfigError, NamedProxyConfig, RawConfig, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
 use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
@@ -306,6 +306,7 @@ impl Tunnel {
             TunnelContinuity::New(ConnectionManager::new()),
             Path::new("."),
         )
+        .map_err(|error| error.to_string())
     }
 
     /// Rebuilds the routing tables while preserving the daemon's active connections and counters.
@@ -323,6 +324,17 @@ impl Tunnel {
         stats: Arc<ConnectionManager>,
         home: &Path,
     ) -> Result<Arc<Self>, String> {
+        Self::from_validated_config_at_with_diagnostic(config, cache, stats, home)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Builds routing tables with typed configuration diagnostics for compatibility dispatch.
+    pub fn from_validated_config_at_with_diagnostic(
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
+        stats: Arc<ConnectionManager>,
+        home: &Path,
+    ) -> Result<Arc<Self>, ConfigError> {
         Self::from_validated_config_with(config, cache, TunnelContinuity::New(stats), home)
     }
 
@@ -343,6 +355,7 @@ impl Tunnel {
             },
             home,
         )
+        .map_err(|error| error.to_string())
     }
 
     fn from_validated_config_with(
@@ -350,7 +363,7 @@ impl Tunnel {
         cache: Option<Arc<CacheStore>>,
         continuity: TunnelContinuity<'_>,
         home: &Path,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Arc<Self>, ConfigError> {
         Self::build(
             &config.raw,
             config.rules.clone(),
@@ -391,7 +404,7 @@ impl Tunnel {
         cache: Option<Arc<CacheStore>>,
         continuity: TunnelContinuity<'_>,
         home: &Path,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Arc<Self>, ConfigError> {
         let mode = raw.mode;
         let stats = match &continuity {
             TunnelContinuity::New(stats) => stats.clone(),
@@ -552,10 +565,11 @@ impl Tunnel {
         for pmap in &raw.proxies {
             let adapter = match continuity.preserved_proxy(pmap) {
                 Some(adapter) => adapter,
-                None => parse_proxy_at(pmap, home)?,
+                None => parse_proxy_at(pmap, home)
+                    .map_err(|error| ConfigError::from_proxy(pmap, error))?,
             };
             if registry.contains_key(adapter.name()) {
-                return Err(format!("proxy {} is the duplicate name", adapter.name()));
+                return Err(format!("proxy {} is the duplicate name", adapter.name()).into());
             }
             registry.insert(adapter.name().to_owned(), adapter);
         }
@@ -566,10 +580,15 @@ impl Tunnel {
         let mut proxy_providers = ProxyProviders::new();
         for (name, definition) in &raw.proxy_providers {
             if name == "default" {
-                return Err("can not defined a provider called `default`".to_owned());
+                return Err("can not defined a provider called `default`".into());
             }
-            let provider = ProxyProvider::from_config(name, definition, home)
-                .map_err(|error| format!("parse proxy provider {name} error: {error}"))?;
+            let provider = ProxyProvider::from_config(name, definition, home).map_err(|error| {
+                let message = format!("parse proxy provider {name} error: {error}");
+                match error {
+                    ConfigError::TailscaleProfile(_) => ConfigError::TailscaleProfile(message),
+                    _ => ConfigError::Validation(message),
+                }
+            })?;
             proxy_providers.insert(name.clone(), Arc::new(provider));
         }
         let sources = proxy_providers

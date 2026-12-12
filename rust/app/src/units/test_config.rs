@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use mahoro_cli::Flags;
-use mahoro_core::config::parse_and_validate_at;
+use mahoro_core::config::{ConfigError, parse_and_validate_at};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 
@@ -115,11 +115,18 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
     if let Some(config) = &validated
         && !validate_dns
         && validate_providers
-        && let Err(error) =
-            Tunnel::from_validated_config_at(config, None, ConnectionManager::new(), &home_dir)
+        && let Err(error) = Tunnel::from_validated_config_at_with_diagnostic(
+            config,
+            None,
+            ConnectionManager::new(),
+            &home_dir,
+        )
     {
-        if is_provider_type_diagnostic(&error) {
-            return Some(report_failure(&error, failure_path));
+        let message = error.to_string();
+        if matches!(error, ConfigError::TailscaleProfile(_))
+            || is_provider_type_diagnostic(&message)
+        {
+            return Some(report_failure(&message, failure_path));
         }
         if let Err(error) = config.raw.validate_hosts(|_| {}) {
             return Some(report_failure(&error, failure_path));

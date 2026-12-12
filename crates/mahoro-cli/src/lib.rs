@@ -597,11 +597,7 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
     }
     let config = match settings.load() {
         Ok(config) => config,
-        Err(error @ ConfigError::TailscaleProfile(_)) => {
-            eprintln!("Parse config error: {error}");
-            return Some(ExitCode::FAILURE);
-        }
-        Err(_) => return None,
+        Err(error) => return native_profile_rejection(error),
     };
     #[cfg(target_os = "linux")]
     if let Err(error) = executor::validate_tun_route_indices(&config) {
@@ -615,8 +611,14 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
         eprintln!("{error}");
         return Some(ExitCode::FAILURE);
     }
-    Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &settings.home)
-        .ok()?;
+    if let Err(error) = Tunnel::from_validated_config_at_with_diagnostic(
+        &config,
+        None,
+        ConnectionManager::new(),
+        &settings.home,
+    ) {
+        return native_profile_rejection(error);
+    }
     Some(match run_daemon(runtime, settings, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -626,6 +628,15 @@ fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -
             ExitCode::from(daemon_error_code(&error))
         }
     })
+}
+
+fn native_profile_rejection(error: ConfigError) -> Option<ExitCode> {
+    if matches!(error, ConfigError::TailscaleProfile(_)) {
+        eprintln!("Parse config error: {error}");
+        Some(ExitCode::FAILURE)
+    } else {
+        None
+    }
 }
 
 fn daemon_error_code(error: &str) -> u8 {

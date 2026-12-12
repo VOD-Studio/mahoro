@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+use crate::config::ConfigError;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
@@ -176,7 +177,7 @@ impl ProxyProvider {
         name: &str,
         definition: &Definition,
         home: &Path,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ConfigError> {
         let decoder = StructureDecoder::new_weak(definition);
         let vehicle = string(&decoder, "type")?;
         let parser = ProxyParser::parse(&decoder, home)?;
@@ -207,7 +208,7 @@ impl ProxyProvider {
                 };
                 (source, proxies, zero_time())
             }
-            _ => return Err(format!("unsupport vehicle type: {vehicle}")),
+            _ => return Err(format!("unsupport vehicle type: {vehicle}").into()),
         };
         Ok(Self {
             name: name.to_owned(),
@@ -675,9 +676,10 @@ impl ProxyParser {
                 .map_err(|conversion| format!("{error}, {conversion}"))?,
         };
         self.nodes(name, &proxies)
+            .map_err(|error| error.to_string())
     }
 
-    fn nodes(&self, name: &str, definitions: &[Definition]) -> Result<ProxySnapshot, String> {
+    fn nodes(&self, name: &str, definitions: &[Definition]) -> Result<ProxySnapshot, ConfigError> {
         let candidates: Vec<_> = definitions
             .iter()
             .enumerate()
@@ -708,7 +710,7 @@ impl ProxyParser {
             } else {
                 "doesn't match any proxy, please check your filter"
             }
-            .to_owned());
+            .into());
         }
         ordered
             .into_iter()
@@ -718,8 +720,13 @@ impl ProxyParser {
                 self.overrides
                     .apply(&mut definition, original)
                     .map_err(|error| format!("proxy {index} override error: {error}"))?;
-                let adapter = parse_proxy_from_provider(&definition, &self.home, name)
-                    .map_err(|error| format!("proxy {index} error: {error}"))?;
+                let adapter =
+                    parse_proxy_from_provider(&definition, &self.home, name).map_err(|error| {
+                        ConfigError::from_proxy(
+                            &definition,
+                            format!("proxy {index} error: {error}"),
+                        )
+                    })?;
                 Ok(Arc::new(ProviderProxy {
                     provider_name: name.to_owned(),
                     adapter,

@@ -64,6 +64,7 @@ def main():
             "control-url": "https://127.0.0.1:1", "auth-key": "local-fixture-key",
             "state-dir": "private-state", "ip-version": "ipv4",
         }]}
+        cases = []
         for setting, value, diagnostic in [
             ("dialer-proxy", "DIRECT", "Tailscale dialer-proxy is outside the private IPv4 profile"),
             ("state-dir", str(work / "outside"), "path is not subpath of home directory"),
@@ -72,6 +73,22 @@ def main():
             config = {**base, "proxies": [base["proxies"][0].copy()]}
             target = config if setting == "routing-mark" else config["proxies"][0]
             target[setting] = value
+            cases.append((setting, config, diagnostic))
+
+        node = base["proxies"][0]
+        for setting, payload, options, diagnostic in [
+            ("inline-payload", [{**node, "dialer-proxy": "DIRECT"}], {},
+             "Tailscale dialer-proxy is outside the private IPv4 profile"),
+            ("provider-dialer", [node], {"dialer-proxy": "DIRECT"},
+             "Tailscale dialer-proxy is outside the private IPv4 profile"),
+            ("provider-state", [{**node, "state-dir": str(work / "outside")}], {},
+             "path is not subpath of home directory"),
+        ]:
+            cases.append((setting, {"proxy-providers": {
+                "local": {"type": "inline", "payload": payload, **options},
+            }}, diagnostic))
+
+        for setting, config, diagnostic in cases:
             home = work / setting
             home.mkdir()
             config_file = home / "config.yaml"
@@ -89,7 +106,16 @@ def main():
             assert not (home / "private-state").exists()
             assert not (work / "outside").exists()
             print(f"{setting}: daemon and validation terminate natively in all three input forms", flush=True)
-        print("18 opt-in refusals and 18 expected inert default fallbacks", flush=True)
+        config = work / "filtered.yaml"
+        config.write_text(json.dumps({"proxy-providers": {"local": {
+            "type": "inline", "exclude-filter": "^Skip$",
+            "payload": [node, {**node, "name": "Skip", "dialer-proxy": "DIRECT"}],
+        }}}))
+        verify(front, environment, marker, fallback, ["-d", work, "-f", config, "-t"], None, 0)
+        verify(default, environment, marker, fallback, ["-d", work, "-f", config, "-t"], None, 77)
+        assert not (work / "private-state").exists()
+        print("36 opt-in refusals, 37 expected inert default fallbacks, and one filtered acceptance",
+              flush=True)
 
 
 if __name__ == "__main__":
