@@ -67,6 +67,7 @@ pub(super) fn spawn(
                 envelope,
                 fec,
             )?;
+            session.enable_receive_fec_adaptation();
             session.tune_retransmission(no_delay, interval_ms, fast_resend);
             session.set_ack_no_delay(ack_no_delay);
             session.set_congestion_control(congestion_control);

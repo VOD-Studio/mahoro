@@ -225,6 +225,7 @@ impl Client {
             profile.envelope.clone(),
             profile.fec,
         )?;
+        session.enable_receive_fec_adaptation();
         session.tune_retransmission(profile.no_delay, profile.interval_ms, profile.fast_resend);
         session.set_ack_no_delay(profile.ack_no_delay);
         session.set_congestion_control(profile.congestion_control);
