@@ -18,7 +18,7 @@ use kcptun_snappy_rs::SnappyIo;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_net::datagram_queue::wildcard_addr;
-use mahoro_transport::smux::{ClientSession, KeepAlive, SessionOptions};
+use mahoro_transport::smux::{ClientSession, KeepAlive, ReceiveBufferLimit, SessionOptions};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
@@ -28,7 +28,6 @@ use tokio_util::sync::CancellationToken;
 use super::DatagramRelay;
 use crate::adapter::{BoxedStream, DialContext, DirectIpPreference, PooledDialContext};
 
-const DEFAULT_MUX_BUFFER: i64 = 4 * 1024 * 1024;
 const DEFAULT_MUX_TIMEOUT: u64 = 30;
 const SCAVENGE_PERIOD: u64 = 5;
 
@@ -263,12 +262,6 @@ impl Profile {
         if config.rate_limit as u32 != 0 {
             return Err(unavailable("rate limiting"));
         }
-        if config.smux_buf != DEFAULT_MUX_BUFFER {
-            return Err(unavailable("custom smuxbuf"));
-        }
-        if config.stream_buf <= 0 || config.stream_buf > config.smux_buf {
-            return Err(unavailable("invalid streambuf"));
-        }
         let crypt = match config.crypt.as_str() {
             "aes" | "none" | "null" => config.crypt.as_str(),
             "tea" | "xor" | "aes-128" | "aes-192" | "blowfish" | "twofish" | "cast5" | "3des"
@@ -321,6 +314,8 @@ impl Profile {
             .ok()
             .and_then(NonZeroU16::new)
             .ok_or_else(|| unavailable("frame size"))?;
+        let receive_limit = ReceiveBufferLimit::new(config.smux_buf, config.stream_buf)
+            .map_err(|error| format!("Shadowsocks kcptun: {error}"))?;
         let connections = u16::try_from(config.conn)
             .ok()
             .and_then(NonZeroU16::new)
@@ -351,6 +346,7 @@ impl Profile {
             mux: SessionOptions {
                 max_frame_size,
                 keep_alive: Some(keep_alive),
+                receive_limit: Some(receive_limit),
             },
             connections,
             auto_expire: (!auto_expire.is_zero()).then_some(auto_expire),

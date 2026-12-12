@@ -44,7 +44,90 @@ fn kcptun_options() -> smux::SessionOptions {
     smux::SessionOptions {
         max_frame_size: KCPTUN_FRAME_SIZE,
         keep_alive: Some(smux::KeepAlive::new(PING_INTERVAL, IDLE_INTERVAL).unwrap()),
+        receive_limit: Some(smux::ReceiveBufferLimit::new(4_194_304, 2_097_152).unwrap()),
     }
+}
+
+#[test]
+fn receive_buffer_limits_match_pinned_validation_order() {
+    for (total, stream, message) in [
+        (0, -1, "max receive buffer must be positive"),
+        (
+            2_147_483_648,
+            -1,
+            "max receive buffer cannot be larger than 2147483647",
+        ),
+        (10, 0, "max stream buffer must be positive"),
+        (
+            10,
+            11,
+            "max stream buffer must not be larger than max receive buffer",
+        ),
+    ] {
+        let error = smux::ReceiveBufferLimit::new(total, stream).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), message);
+    }
+    assert!(smux::ReceiveBufferLimit::new(2_147_483_647, 2_147_483_647).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn v1_receives_one_final_frame_and_reopens_at_positive_session_credit() {
+    let (carrier, mut remote) = tokio::io::duplex(128);
+    let options = smux::SessionOptions {
+        receive_limit: Some(smux::ReceiveBufferLimit::new(10, 2).unwrap()),
+        ..smux::SessionOptions::default()
+    };
+    let session = smux::ClientSession::start_with_options(carrier, options);
+    let mut first: smux::ClientStream = session.open_stream().await.unwrap();
+    let mut second = session.open_stream().await.unwrap();
+    let mut header = [0; 8];
+    remote.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [1, 0, 0, 0, 3, 0, 0, 0]);
+    remote.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [1, 0, 0, 0, 5, 0, 0, 0]);
+
+    remote.write_all(&[1, 2, 12, 0, 3, 0, 0, 0]).await.unwrap();
+    remote.write_all(b"abcdefghijkl").await.unwrap();
+    remote
+        .write_all(&[1, 2, 1, 0, 5, 0, 0, 0, b'S'])
+        .await
+        .unwrap();
+    let deadline = Duration::from_millis(1);
+    assert!(timeout(deadline, second.read_u8()).await.is_err());
+    let mut initial = [0; 2];
+    timeout(deadline, first.read_exact(&mut initial))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&initial, b"ab");
+    assert!(timeout(deadline, second.read_u8()).await.is_err());
+    assert_eq!(
+        timeout(deadline, first.read_u8()).await.unwrap().unwrap(),
+        b'c'
+    );
+    assert_eq!(
+        timeout(deadline, second.read_u8()).await.unwrap().unwrap(),
+        b'S'
+    );
+    let mut rest = [0; 9];
+    first.read_exact(&mut rest).await.unwrap();
+    assert_eq!(&rest, b"defghijkl");
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn pinned_v1_preserves_the_same_session_credit_boundary() {
+    let output = timeout(TEST_TIMEOUT, go_peer("receive-buffer", false).output())
+        .await
+        .expect("pinned SMUX receive-buffer probe stalled")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"resumed at positive receive credit\n");
 }
 
 fn kcp(conversation: u32) -> io::Result<PacketSession> {

@@ -39,14 +39,14 @@ use std::future::Future;
 use std::io;
 use std::num::NonZeroU16;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::PollSender;
 
@@ -65,6 +65,7 @@ const MAX_KEEP_ALIVE_INTERVAL: Duration = Duration::from_nanos(i64::MAX as u64);
 pub struct SessionOptions {
     pub max_frame_size: NonZeroU16,
     pub keep_alive: Option<KeepAlive>,
+    pub receive_limit: Option<ReceiveBufferLimit>,
 }
 
 impl Default for SessionOptions {
@@ -72,7 +73,40 @@ impl Default for SessionOptions {
         Self {
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             keep_alive: None,
+            receive_limit: None,
         }
+    }
+}
+
+/// Limits for the v1 receive pool. The stream limit is validated by both SMUX
+/// versions. V1 consumes session credit and v2 also advertises stream credit.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiveBufferLimit {
+    total: usize,
+}
+
+impl ReceiveBufferLimit {
+    pub fn new(total: i64, stream: i64) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if total <= 0 {
+            return Err(invalid("max receive buffer must be positive"));
+        }
+        if total > i64::from(i32::MAX) {
+            return Err(invalid(
+                "max receive buffer cannot be larger than 2147483647",
+            ));
+        }
+        if stream <= 0 {
+            return Err(invalid("max stream buffer must be positive"));
+        }
+        if stream > total {
+            return Err(invalid(
+                "max stream buffer must not be larger than max receive buffer",
+            ));
+        }
+        Ok(Self {
+            total: total as usize,
+        })
     }
 }
 
@@ -110,9 +144,49 @@ struct ReceiveActivity {
     waiting_for_buffer: AtomicBool,
 }
 
+struct ReceiveBuffer {
+    limit: usize,
+    allow_final_frame: bool,
+    buffered: AtomicUsize,
+    released: Notify,
+}
+
+impl ReceiveBuffer {
+    fn new(limit: Option<ReceiveBufferLimit>) -> Self {
+        Self {
+            limit: limit.map_or(RECEIVE_BUFFER, |limit| limit.total),
+            allow_final_frame: limit.is_some(),
+            buffered: AtomicUsize::new(0),
+            released: Notify::new(),
+        }
+    }
+
+    fn available(&self) -> usize {
+        self.limit.saturating_sub(self.buffered.load(Relaxed))
+    }
+
+    async fn wait_for(&self, bytes: usize) {
+        while self.available() < bytes {
+            self.released.notified().await;
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes != 0 && self.buffered.fetch_sub(bytes, Relaxed) - bytes < self.limit {
+            self.released.notify_one();
+        }
+    }
+}
+
 struct Chunk {
     payload: Bytes,
-    permits: OwnedSemaphorePermit,
+    buffer: Arc<ReceiveBuffer>,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        self.buffer.release(self.payload.len());
+    }
 }
 
 enum Outgoing {
@@ -175,7 +249,7 @@ where
 {
     let (outgoing, frames) = mpsc::channel(128);
     let peers = Peers::default();
-    drive_session(io, frames, &peers, options.keep_alive, |id| {
+    drive_session(io, frames, &peers, options, |id| {
         if let Some(stream) = open_stream(&peers, &outgoing, id, options.max_frame_size) {
             let finished = stream.local_finished.clone();
             let peers = peers.clone();
@@ -197,11 +271,12 @@ async fn drive_session(
     io: impl AsyncRead + AsyncWrite + Unpin,
     frames: mpsc::Receiver<Outgoing>,
     peers: &Peers,
-    keep_alive: Option<KeepAlive>,
+    options: SessionOptions,
     handle_open: impl Fn(u32),
 ) -> io::Result<()> {
     let (read, write) = tokio::io::split(io);
-    let buffer_space = Arc::new(Semaphore::new(RECEIVE_BUFFER));
+    let keep_alive = options.keep_alive;
+    let buffer_space = Arc::new(ReceiveBuffer::new(options.receive_limit));
     let activity = ReceiveActivity::default();
     let result = tokio::select! {
         result = read_frames(read, peers, &buffer_space, keep_alive.map(|_| &activity), handle_open) => result,
@@ -222,7 +297,7 @@ fn periodic_timer(period: Duration) -> Interval {
 async fn check_idle(
     keep_alive: Option<KeepAlive>,
     activity: &ReceiveActivity,
-    buffer_space: &Semaphore,
+    buffer_space: &ReceiveBuffer,
 ) -> io::Result<()> {
     let Some(settings) = keep_alive else {
         return std::future::pending().await;
@@ -234,7 +309,7 @@ async fn check_idle(
         // queue can hold off reading the next header, including a pending NOP.
         if !activity.received_header.swap(false, Relaxed)
             && !activity.waiting_for_buffer.load(Relaxed)
-            && buffer_space.available_permits() > 0
+            && buffer_space.available() > 0
         {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -247,13 +322,15 @@ async fn check_idle(
 async fn read_frames(
     mut read: impl AsyncRead + Unpin,
     peers: &Peers,
-    buffer_space: &Arc<Semaphore>,
+    buffer_space: &Arc<ReceiveBuffer>,
     activity: Option<&ReceiveActivity>,
     handle_open: impl Fn(u32),
 ) -> io::Result<()> {
     loop {
-        if activity.is_some() && buffer_space.available_permits() == 0 {
-            drop(buffer_space.acquire().await.map_err(io::Error::other)?);
+        // With an explicit limit the pinned receiver reads a whole frame as
+        // long as at least one byte of session credit remains.
+        if buffer_space.allow_final_frame || activity.is_some() {
+            buffer_space.wait_for(1).await;
         }
         let mut header = [0; 8];
         read.read_exact(&mut header).await?;
@@ -286,21 +363,20 @@ async fn read_frames(
                     .get(&id)
                     .and_then(|peer| peer.queue.clone());
                 if let Some(queue) = queue {
-                    if let Some(activity) = activity {
-                        let waiting = buffer_space.available_permits() < usize::from(length);
-                        activity.waiting_for_buffer.store(waiting, Relaxed);
+                    let length = usize::from(length);
+                    if !buffer_space.allow_final_frame && buffer_space.available() < length {
+                        if let Some(activity) = activity {
+                            activity.waiting_for_buffer.store(true, Relaxed);
+                        }
+                        buffer_space.wait_for(length).await;
+                        if let Some(activity) = activity {
+                            activity.waiting_for_buffer.store(false, Relaxed);
+                        }
                     }
-                    let permits = buffer_space
-                        .clone()
-                        .acquire_many_owned(u32::from(length))
-                        .await
-                        .map_err(io::Error::other)?;
-                    if let Some(activity) = activity {
-                        activity.waiting_for_buffer.store(false, Relaxed);
-                    }
+                    buffer_space.buffered.fetch_add(length, Relaxed);
                     let _ = queue.send(Chunk {
                         payload: Bytes::from(payload),
-                        permits,
+                        buffer: buffer_space.clone(),
                     });
                 }
             }
@@ -435,7 +511,7 @@ impl AsyncRead for SmuxStream {
             let count = output.remaining().min(current.payload.len());
             output.put_slice(&current.payload[..count]);
             current.payload.advance(count);
-            drop(current.permits.split(count));
+            current.buffer.release(count);
             if current.payload.is_empty() {
                 self.current = None;
             }

@@ -161,6 +161,71 @@ func listenerClient(target string, marker byte) {
 	}
 }
 
+func receiveBuffer() {
+	left, right := net.Pipe()
+	config := smux.DefaultConfig()
+	config.KeepAliveDisabled = true
+	config.MaxReceiveBuffer = 10
+	config.MaxStreamBuffer = 2
+	server, err := smux.Server(left, config)
+	if err != nil {
+		panic(err)
+	}
+	defer server.Close()
+	sender := smux.DefaultConfig()
+	sender.KeepAliveDisabled = true
+	client, err := smux.Client(right, sender)
+	if err != nil {
+		panic(err)
+	}
+	defer client.Close()
+	open := func() (*smux.Stream, *smux.Stream) {
+		sent, err := client.OpenStream()
+		if err != nil {
+			panic(err)
+		}
+		accepted, err := server.AcceptStream()
+		if err != nil {
+			panic(err)
+		}
+		return sent, accepted
+	}
+	first, firstRead := open()
+	second, secondRead := open()
+	if n, err := first.Write([]byte("abcdefghijkl")); n != 12 || err != nil {
+		panic(fmt.Sprintf("first frame write %d: %v", n, err))
+	}
+	secondWritten := make(chan error, 1)
+	go func() {
+		_, err := second.Write([]byte("S"))
+		secondWritten <- err
+	}()
+	requireBlocked := func() {
+		secondRead.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+		n, err := secondRead.Read(make([]byte, 1))
+		if n != 0 || !errors.Is(err, smux.ErrTimeout) {
+			panic(fmt.Sprintf("second read before credit was positive: %d %v", n, err))
+		}
+		secondRead.SetReadDeadline(time.Time{})
+	}
+	read := func(stream *smux.Stream, expected string) {
+		buffer := make([]byte, len(expected))
+		if _, err := io.ReadFull(stream, buffer); err != nil || string(buffer) != expected {
+			panic(fmt.Sprintf("expected %q, got %q: %v", expected, buffer, err))
+		}
+	}
+	requireBlocked()
+	read(firstRead, "ab")
+	requireBlocked()
+	read(firstRead, "c")
+	read(secondRead, "S")
+	read(firstRead, "defghijkl")
+	if err := <-secondWritten; err != nil {
+		panic(err)
+	}
+	fmt.Println("resumed at positive receive credit")
+}
+
 func main() {
 	compressed := os.Args[2] == "snappy"
 	switch os.Args[1] {
@@ -180,6 +245,8 @@ func main() {
 		client(os.Args[3], compressed, true)
 	case "listener-client":
 		listenerClient(os.Args[3], os.Args[4][0])
+	case "receive-buffer":
+		receiveBuffer()
 	default:
 		panic("expected server or client")
 	}

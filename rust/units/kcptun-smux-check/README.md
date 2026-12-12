@@ -12,7 +12,9 @@ Kcptun selects an 8,192-byte maximum send frame, a 4 MiB receive budget, a 2 MiB
 
 Native clients and servers can enable keepalive with `SessionOptions` and `KeepAlive::new`. Existing entry points leave it disabled. The pinned Go Kcptun server and an opted-in Rust client exchange empty NOP frames on stream ID 0 after about 10 seconds, then use the same application stream for another echo. The gate runs with default Snappy and `nocomp: true` in parallel. Paused-clock tests check the independent 30-second idle intervals, a received NOP preserving the session through one interval, and data delivery after receive backpressure clears. The pinned timeout checks whether a complete header arrived during each interval. A silent session can survive the first check if it previously received a header.
 
-Configurable buffer limits, v2 `UPD` flow control, and daemon wiring remain separate. The pinned v2 stream starts with 256 KiB of peer credit and updates it through `UPD` frames.
+Kcptun applies `smuxbuf` as the session-wide receive limit. When at least one byte of credit remains, the v1 receiver accepts a complete frame and pauses the next header until credit is positive again. `streambuf` is validated against `smuxbuf`. In v1 it leaves the session credit behavior unchanged. Native and pinned Go fixtures use a 10-byte session pool and a 2-byte stream limit, verify a 12-byte frame and a second child waiting through zero available credit, and check that consuming one more byte resumes the second child. The named Shadowsocks replay also exercises receive limits below its configured frame size and changes the limits on a listener reload.
+
+The pinned v2 stream starts with 256 KiB of peer credit and updates it through `UPD` frames. V2 flow control remains a separate feature.
 
 Run from the repository root with the pinned Go dependencies already cached.
 

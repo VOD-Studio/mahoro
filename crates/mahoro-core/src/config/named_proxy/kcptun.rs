@@ -6,10 +6,8 @@ use kcptun_rs::Config;
 use kcptun_rs::fec::DATA_OVERHEAD;
 use kcptun_rs::packet::PlaintextEnvelope;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::smux::{KeepAlive, SessionOptions};
+use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions};
 
-const DEFAULT_SMUX_BUFFER: i64 = 4 * 1024 * 1024;
-const DEFAULT_STREAM_BUFFER: i64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: u64 = 30;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -117,12 +115,6 @@ impl NamedKcptun {
         if config.rate_limit as u32 != 0 {
             return Err(unavailable("rate limiting"));
         }
-        if config.smux_buf != DEFAULT_SMUX_BUFFER {
-            return Err(unavailable("custom smuxbuf"));
-        }
-        if config.stream_buf != DEFAULT_STREAM_BUFFER {
-            return Err(unavailable("custom streambuf"));
-        }
         let crypt = match config.crypt.as_str() {
             "null" => "null",
             "none" => "none",
@@ -179,6 +171,8 @@ impl NamedKcptun {
             .ok()
             .and_then(NonZeroU16::new)
             .ok_or_else(|| unavailable("frame size"))?;
+        let receive_limit = ReceiveBufferLimit::new(config.smux_buf, config.stream_buf)
+            .map_err(|error| format!("Shadowsocks kcp-tun: {error}"))?;
         Ok(KcptunServerOptions {
             key,
             crypt,
@@ -197,6 +191,7 @@ impl NamedKcptun {
             smux: SessionOptions {
                 max_frame_size: frame_size,
                 keep_alive: Some(keep_alive),
+                receive_limit: Some(receive_limit),
             },
         })
     }

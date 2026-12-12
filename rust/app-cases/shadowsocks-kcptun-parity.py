@@ -29,6 +29,8 @@ LEAN_OPTIONS = {
     "datashard": -1,
     "parityshard": -1,
     "framesize": 2048,
+    "smuxbuf": 1025,
+    "streambuf": 257,
     "keepalive": 1,
     "nocomp": True,
     "acknodelay": True,
@@ -170,8 +172,15 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
 
 
 def config_dispatch(binary, work, flavor):
-    cases = [({}, ""), ({"smuxver": 2}, "SMUX version"), ({"crypt": "aes-128-gcm"}, "cipher"),
-             ({"ratelimit": 1000}, "rate limiting"), ({"smuxbuf": 8388608}, "custom smuxbuf")]
+    cases = [({}, ""), ({"smuxbuf": 8388608}, ""),
+             ({"smuxbuf": 1025, "streambuf": 257}, ""),
+             ({"smuxver": 2}, "Shadowsocks kcptun SMUX version is unavailable"),
+             ({"crypt": "aes-128-gcm"}, "Shadowsocks kcptun cipher is unavailable"),
+             ({"ratelimit": 1000}, "Shadowsocks kcptun rate limiting is unavailable"),
+             ({"smuxbuf": -1}, "max receive buffer must be positive"),
+             ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
+             ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
+             ({"streambuf": -1}, "max stream buffer must be positive")]
     for index, (options, diagnostic) in enumerate(cases):
         proxy = {"type": "ss", "name": "kcptun", "server": LOOPBACK, "port": 9,
                  "cipher": "aes-128-gcm", "password": PASSWORD, "plugin": "kcptun",
@@ -182,7 +191,7 @@ def config_dispatch(binary, work, flavor):
         result = subprocess.run([binary, "-d", work, "-f", config, "-t"], capture_output=True,
                                 text=True, timeout=5,
                                 env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-        error = f"Shadowsocks kcptun {diagnostic} is unavailable" if flavor == "rust" and diagnostic else ""
+        error = diagnostic if flavor == "rust" else ""
         assert result.returncode == bool(error) and error in result.stdout + result.stderr, result
         delegated = fallback.exists() and bool(fallback.read_text().strip())
         assert delegated == (flavor == "front" and bool(diagnostic)), (flavor, diagnostic)

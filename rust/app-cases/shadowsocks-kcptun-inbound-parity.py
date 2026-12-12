@@ -25,7 +25,8 @@ USER = "local-kcp-user"
 PASSWORD = "local kcptun inbound SS fixture"
 KEY = "local kcptun listener fixture key"
 PASSTHROUGH = {"crypt": "null", "nocomp": True, "datashard": -1, "parityshard": -1,
-               "framesize": 2048, "keepalive": 1, "mode": "fast3", "acknodelay": True}
+               "framesize": 2048, "smuxbuf": 1025, "streambuf": 257,
+               "keepalive": 1, "mode": "fast3", "acknodelay": True}
 
 
 def listener(port, options, password=PASSWORD):
@@ -82,7 +83,8 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
               "listeners": [listener(port, options)],
               "rules": [f"DST-PORT,{health},DIRECT", f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
     nodes = [node("Before", port, options, version=version)]
-    rotated_options = options | {"key": "rotated local kcptun fixture key"}
+    rotated_options = options | {"key": "rotated local kcptun fixture key",
+                                 "smuxbuf": 4097, "streambuf": 257}
     rotated_password = "rotated local Shadowsocks fixture password"
     if rotate:
         nodes.append(node("After", port, rotated_options, rotated_password, version))
@@ -147,23 +149,26 @@ def verify_reload(server, client, endpoints):
                 socks["exchange"](udp_client, mixed, socks["target"](LOOPBACK, udp), b"UoT after reload")
                 current = wait_rows(ctl, port, lambda rows: len(rows) == 2)
                 assert all(item["id"] != old["id"] for item in current), current
-    print(f"{Path(server).name} <- {Path(client).name}: same-port reload retired old KCP carrier and accepted rotated keys", flush=True)
+    print(f"{Path(server).name} <- {Path(client).name}: same-port reload applied receive limits and rotated keys", flush=True)
 
 
 def verify_unsupported(binary):
-    cases = [("crypt", "aes-128", "cipher"), ("smuxver", 2, "SMUX version"),
-             ("ratelimit", 1024, "rate limiting"), ("smuxbuf", 1024, "custom smuxbuf"),
-             ("streambuf", 1024, "custom streambuf")]
+    cases = [("crypt", "aes-128", "Shadowsocks kcp-tun cipher is unavailable"),
+             ("smuxver", 2, "Shadowsocks kcp-tun SMUX version is unavailable"),
+             ("ratelimit", 1024, "Shadowsocks kcp-tun rate limiting is unavailable"),
+             ("smuxbuf", -1, "max receive buffer must be positive"),
+             ("smuxbuf", 2147483648, "max receive buffer cannot be larger than 2147483647"),
+             ("smuxbuf", 1024, "max stream buffer must not be larger than max receive buffer"),
+             ("streambuf", -1, "max stream buffer must be positive")]
     with tempfile.TemporaryDirectory(prefix="mahoro-kcptun-unsupported-") as directory:
         path = Path(directory, "config.yaml")
         port, = free_ports(1)
-        for key, value, reason in cases:
+        for key, value, expected in cases:
             config = {"mode": "direct", "listeners": [listener(port, {key: value})]}
             path.write_text(json.dumps(config))
             result = subprocess.run([binary, "-d", directory, "-f", str(path)],
                                     capture_output=True, text=True, timeout=5)
-            expected = f"Shadowsocks kcp-tun {reason} is unavailable"
-            assert result.returncode != 0 and expected in result.stderr, (key, result)
+            assert result.returncode != 0 and result.stderr.rstrip().endswith(expected), (key, result)
     print(f"{Path(binary).name}: {len(cases)} unsupported listener settings reported explicitly", flush=True)
 
 
@@ -189,6 +194,7 @@ def main():
             verify_reload(server, original, endpoints)
         if native:
             verify_profile(original, native[0], endpoints, {"key": KEY}, 1)
+            verify_profile(original, native[0], endpoints, PASSTHROUGH, 2)
         if args.build:
             verify_profile(native[0], native[0], endpoints, {"key": KEY}, 2)
             verify_unsupported(native[0])
