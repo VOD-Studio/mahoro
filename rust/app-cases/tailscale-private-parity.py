@@ -59,21 +59,69 @@ def read_text_from(child, timeout):
     return json.loads(line)
 
 
-def dns_query(port, name, qtype, expected=None, rcode=0):
+def dns_reply(port, name, qtype, rcode, identifier):
     labels = [part.encode("ascii") for part in name.split(".")]
     qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
-    request = struct.pack("!HHHHHH", 0x6A14, 0x0100, 1, 0, 0, 0)
+    request = struct.pack("!HHHHHH", identifier, 0x0100, 1, 0, 0, 0)
     wire = request + qname + struct.pack("!HH", qtype, 1)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(3)
         client.sendto(wire, ("127.0.0.1", port))
         response, _ = client.recvfrom(4096)
-    dns_id, flags, _, answers, _, _ = struct.unpack("!HHHHHH", response[:12])
-    assert (dns_id, flags & 0x20F) == (0x6A14, rcode), (name, qtype, response.hex())
+    dns_id, flags = struct.unpack_from("!HH", response)
+    assert (dns_id, flags & 0x820F) == (identifier, 0x8000 | rcode), (name, qtype, response.hex())
+    return response
+
+
+def dns_query(port, name, qtype, expected=None, rcode=0):
+    response = dns_reply(port, name, qtype, rcode, 0x6A14)
+    answers = struct.unpack_from("!H", response, 6)[0]
     if expected is None:
         assert answers == 0, response.hex()
     else:
         assert answers == 1 and expected in response, (expected, response.hex())
+
+
+def wire_name(wire, offset):
+    labels = []
+    end = None
+    while (size := wire[offset]) != 0:
+        if size & 0xC0 == 0xC0:
+            target = struct.unpack_from("!H", wire, offset)[0] & 0x3FFF
+            assert target < offset, (target, offset)
+            if end is None:
+                end = offset + 2
+            offset = target
+        else:
+            assert size <= 63, size
+            labels.append(wire[offset + 1:offset + 1 + size].decode("ascii"))
+            offset += size + 1
+    return ".".join(labels) + ".", end if end is not None else offset + 1
+
+
+def check_split_record(port, owner, kind, identifier, expected):
+    wire = dns_reply(port, owner, kind, 0, identifier)
+    assert struct.unpack_from("!4H", wire, 4) == (1, 1, 0, 0), wire.hex()
+    queried, offset = wire_name(wire, 12)
+    assert (queried, *struct.unpack_from("!2H", wire, offset)) == (owner + ".", kind, 1)
+    answered, offset = wire_name(wire, offset + 4)
+    answer_kind, klass, ttl, size = struct.unpack_from("!HHIH", wire, offset)
+    assert (answered, answer_kind, klass, ttl) == (owner + ".", kind, 1, 13), wire.hex()
+    offset += 10
+    assert offset + size == len(wire), wire.hex()
+    if kind == 16:
+        actual = wire[offset:]
+    elif kind == 33:
+        values = struct.unpack_from("!3H", wire, offset)
+        target, end = wire_name(wire, offset + 6)
+        assert end == len(wire), wire.hex()
+        actual = (*values, target)
+    else:
+        preference = struct.unpack_from("!H", wire, offset)[0]
+        target, end = wire_name(wire, offset + 2)
+        assert end == len(wire), wire.hex()
+        actual = (preference, target)
+    assert actual == expected, (owner, actual, expected)
 
 
 def stop(process):
@@ -313,6 +361,7 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
 
         if split_logs:
             exercise_split(label, dns, split_logs)
+            exercise_split_records(label, dns, split_logs)
 
         if lifecycle:
             with vision["socks_tcp"](mixed, seed_name, port_tcp) as old:
@@ -345,6 +394,8 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                     f"forward.invalid.{SPLIT_DOMAIN}",
                 ]:
                     dns_query(dns, name, 1, rcode=2)
+                    dns_query(dns, name, 16, rcode=2)
+                dns_query(dns, seed_name, 16, rcode=2)
                 assert [log.read_text() for log in split_logs] == before, "wrong tailnet resolver contacted"
                 assert not select.select(host_dns, [], [], 0.1)[0], "host split/global DNS was contacted"
             assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
@@ -365,13 +416,38 @@ def exercise_split(label, dns, logs):
         address = socket.inet_aton(result) if result else None
         wait_until(lambda: dns_query(dns, name, 1, address, 0 if result else 3),
                    f"{label}: split DNS {name}", timeout=10)
-        for index, (log, offset) in enumerate(zip(logs, offsets)):
-            traces = {line for line in log.read_bytes()[offset:].decode().splitlines()
-                      if line.startswith("split DNS ")}
-            expected = {f"split DNS {transport} {name}." for transport in ("udp", "tcp")} if index in peers else set()
-            assert traces == expected, (log, traces, expected)
+        check_split_traces(name, peers, logs, offsets)
     print(f"{label}: split DNS used TCP and UDP, recovered truncation, selected the deeper route, "
           "raced two resolvers, and preserved NXDOMAIN", flush=True)
+
+
+def check_split_traces(name, peers, logs, offsets):
+    for index, (log, offset) in enumerate(zip(logs, offsets)):
+        traces = {line for line in log.read_bytes()[offset:].decode().splitlines()
+                  if line.startswith("split DNS ")}
+        expected = {f"split DNS {transport} {name}." for transport in ("udp", "tcp")} if index in peers else set()
+        assert traces == expected, (log, traces, expected)
+
+
+def exercise_split_records(label, dns, logs):
+    cases = [
+        ("text", 16, 0, b"\x05proof\x08peer-one"),
+        ("mail.deep", 15, 1, (17, f"mx.deep.{SPLIT_DOMAIN}.")),
+        ("_echo._tcp", 33, 0, (3, 21, 8443, f"service.{SPLIT_DOMAIN}.")),
+    ]
+    for identifier, (prefix, kind, peer, expected) in enumerate(cases, start=0x6A15):
+        name = f"{prefix}.{SPLIT_DOMAIN}"
+        offsets = [log.stat().st_size for log in logs]
+        wait_until(lambda: check_split_record(dns, name, kind, identifier, expected),
+                   f"{label}: split DNS type {kind} for {name}", timeout=10)
+        check_split_traces(name, {peer}, logs, offsets)
+    for prefix, kind in [("web.deep", 65), ("svc.deep", 64)]:
+        name = f"{prefix}.{SPLIT_DOMAIN}"
+        offsets = [log.stat().st_size for log in logs]
+        dns_query(dns, name, kind, rcode=2)
+        check_split_traces(name, set(), logs, offsets)
+    print(f"{label}: TXT, MX and SRV preserved owner, class, TTL, ID and data. "
+          "HTTPS and SVCB returned SERVFAIL without reaching either peer.", flush=True)
 
 
 def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split):

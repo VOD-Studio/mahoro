@@ -350,11 +350,13 @@ impl RunningDevice {
             .first()
             .ok_or_else(|| io::Error::other("should have one question at least"))?;
         let kind = question.query_type();
-        if question.query_class() != DNSClass::IN
-            || !matches!(kind, RecordType::A | RecordType::AAAA | RecordType::PTR)
-        {
+        let magic_dns_type = matches!(kind, RecordType::A | RecordType::AAAA | RecordType::PTR);
+        if question.query_class() != DNSClass::IN {
+            return Err(unsupported("Tailscale DNS requires an IN question"));
+        }
+        if !magic_dns_type && !matches!(kind, RecordType::TXT | RecordType::MX | RecordType::SRV) {
             return Err(unsupported(
-                "Tailscale DNS supports only IN A, AAAA and PTR in this profile",
+                "Tailscale DNS query type is outside the private IPv4 profile",
             ));
         }
 
@@ -377,6 +379,11 @@ impl RunningDevice {
         let peer_ptr = kind == RecordType::PTR && ipv4_ptr(&host).is_some_and(tailnet_ipv4);
         if !tailnet_name && !peer_ptr {
             return self.exchange_split_dns(&config, request, question).await;
+        }
+        if !magic_dns_type {
+            return Err(unsupported(
+                "Tailscale MagicDNS supports only IN A, AAAA and PTR in this profile",
+            ));
         }
         let raw = device
             .query_dns(&fqdn, u16::from(kind))

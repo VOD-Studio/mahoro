@@ -98,6 +98,13 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 		udp.Close()
 		return nil, err
 	}
+	records := map[string]string{
+		"text.split.mahoro.test.":       "TXT \"proof\" \"peer-one\"",
+		"mail.deep.split.mahoro.test.":  "MX 17 mx.deep.split.mahoro.test.",
+		"_echo._tcp.split.mahoro.test.": "SRV 3 21 8443 service.split.mahoro.test.",
+		"web.deep.split.mahoro.test.":   "HTTPS 4 . alpn=h2,h3 port=8443",
+		"svc.deep.split.mahoro.test.":   "SVCB 2 target.deep.split.mahoro.test. alpn=h3 ipv4hint=100.66.77.242",
+	}
 	handler := dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
 		response := new(dns.Msg).SetReply(request)
 		response.RecursionAvailable = true
@@ -129,7 +136,18 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 		case "vpn.split.mahoro.test.":
 			answer = net.IPv4(10, 42, 9, 1)
 		default:
-			response.Rcode = dns.RcodeNameError
+			definition, ok := records[question.Name]
+			if !ok || strings.Contains(question.Name, ".deep.") != deep {
+				response.Rcode = dns.RcodeNameError
+				break
+			}
+			record, err := dns.NewRR(question.Name + " 13 IN " + definition)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if record.Header().Rrtype == question.Qtype {
+				response.Answer = []dns.RR{record}
+			}
 		}
 		if answer != nil && !response.Truncated && question.Qtype == dns.TypeA {
 			response.Answer = []dns.RR{&dns.A{
