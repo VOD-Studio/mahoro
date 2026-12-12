@@ -504,6 +504,11 @@
 - VLESS TCP、WebSocket 和 HTTPUpgrade 的 TLS 1.2 票据分别通过 20 组对照，每组包含五次握手，涵盖票据恢复、失效和更新。包含固定版对端的两个 Web 承载有间歇性无回包，从空缓存重跑相关序列后通过。[票据对照](app-cases/anytls-restls-resumption-parity.py)
 - 命名 AnyTLS 入站支持 `users` 映射、`IN-USER` 路由、明文显式启用和自定义填充方案。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过独立客户端的 TCP、传统 UDP-over-TCP、v2 已连接 UDP、错误密码和凭据重载检查。重载保留已认证的载体及其逻辑流，新建载体采用更新后的凭据。固定版 Mihomo 客户端与三种服务端各通过十一组 TCP/UDP 场景，含 TLS、mTLS、ECH、ShadowTLS v1–v3、JLS 和 Restls TLS 1.2/1.3。Front Door 无回退。[入站实机对照](app-cases/anytls-inbound-parity.py)
 
+## 入站复用的规则热重载
+
+- 命名 Shadowsocks 的 AEAD、2022、传统加密和 Kcptun 已通过 12 组 sing-mux 对照。命名 VMess 通过 18 组对照，覆盖内建复用和 TCP、WebSocket、HTTPUpgrade、gRPC、mKCP 上的 sing-mux。重载后，现有 TCP 流和 UDP 关联继续转发，新 TCP 子流和首个数据报按当前规则选路。[Shadowsocks 对照](app-cases/shadowsocks-mux-routing-reload-parity.py) · [VMess 对照](app-cases/vmess-mux-routing-reload-parity.py)
+- AnyTLS 的旧承载继续处理现有 TCP 流和 UDP 关联。承载上的新流和收到首个数据报的 UDP 流使用当前规则。固定版、独立 Mahoro 和 Front Door 对照共六组，覆盖 UoT v1 与 v2。[AnyTLS 对照](app-cases/anytls-routing-reload-parity.py)
+
 ## 隧道拨号重试
 
 - TCP 和 UDP 隧道共享 5 秒拨号预算，临时失败时从 10 毫秒起带抖动地退避，最多尝试十次。DNS 地址族错误、无地址应答及回环拒绝会提前返回。提前握手失败时保留首包，拨号成功后按实际转发字节记账。
@@ -964,7 +969,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - Trojan 的 sing-mux、原生 SMUX 与普通 UDP 会话在热更新后按新流和首个数据报读取当前规则。三个入口共通过 18 项明文、TLS 和 WebSocket 对照，已转发的 TCP、UDP 继续使用原路径。[Trojan 复用重载对照](app-cases/trojan-mux-routing-reload-parity.py)
 - VMess 和 Trojan 的 gRPC 流在通过认证后读取当前路由。同一条已接入连接上的新流使用重载后的规则，已有流继续转发。三个入口共通过 12 项明文与 TLS 对照，核对 TCP 源端口以确认复用同一载体。[gRPC 重载回放](app-cases/grpc-routing-reload-parity.py)
 
-- Kcptun 的命名入站和出站支持全部 14 种已知封包选择项。TEA 和 XOR 分别通过六条固定版 Go 向量和混合双向互通。GF(2¹⁶) 宽 FEC 发送支持 1024 分片以内的配置，独立包在 254+3 和 252+5 两种配置逐字节核对 1,408 字节的 Go 校验片。收包侧仍可恢复对端普通 3+2 FEC 的缺片。命名实测覆盖两个方向的 254+3 实际校验分片、非对齐 MTU 预留分片序号、TCP 与 UoT 数据，以及超过本地分片上限的配置诊断。固定版在已验证的路径只恢复 GF(256) 分组，宽 GF(2¹⁶) 校验片作为发送兼容。超过 1024 分片的配置仍待支持。命名入站、出站接受 65536 的发送窗口配置，Go 与 Rust 的独立发送端在对端通告三个可用槽时各从五个排队分段中发送三个。命名入站和出站接收窗口支持 65537 以内的配置。固定版和两套 Rust 入口的实机回放共 24 项，65537 支持双向 TCP 和 UoT，65536 的首个数据包通告零额度，65538 返回超过上限的诊断。[接收窗口对照](app-cases/shadowsocks-kcptun-receive-window-parity.py)DSCP 回放各入口通过 22 项实机检查，覆盖 IPv4 和 IPv6、有符号值及 IPv4-mapped 入站。KCP 出站的有符号 `scavengettl` 按五秒周期检查，`autoexpire: 6` 时 `-3` 在约五秒关闭原载体，`+1` 在约十秒关闭。三个入口均验证替换载体继续转发。[清理延迟对照](app-cases/shadowsocks-kcptun-scavenge-parity.py)命名入站和出站按固定版传递有符号 `sockbuf` 给系统，35 项 Linux 实机对照覆盖省略、显式 0、普通正值、负值和整数宽度边界。Windows MSVC 通过套接字辅助代码的编译检查，运行时待测。[缓冲区对照](app-cases/shadowsocks-kcptun-sockbuf-parity.py)[命名宽 FEC 回放](app-cases/shadowsocks-kcptun-wide-fec-parity.py) · [DSCP 对照](app-cases/shadowsocks-kcptun-dscp-parity.py)
+- Kcptun 的命名入站和出站支持全部 14 种已知封包选择项。TEA 和 XOR 分别通过六条固定版 Go 向量和混合双向互通。GF(2¹⁶) 宽 FEC 发送按有效 MTU 和原有内存预算校验分片数。独立包通过 72 项固定版测试。命名入站和出站通过 30 项实机对照，覆盖 254+3、1022+3 和 2045+3 三种分组、对齐时发出校验片、非对齐时保留校验片序号和双向 TCP 与 UoT。原生程序另通过四项超预算诊断。固定版在已验证路径恢复普通 GF(256) 分组，宽分组的原始数据照常转发。命名入站、出站接受 65536 的发送窗口配置，Go 与 Rust 的独立发送端在对端通告三个可用槽时各从五个排队分段中发送三个。命名入站和出站接收窗口支持 65537 以内的配置。固定版和两套 Rust 入口的实机回放共 24 项，65537 支持双向 TCP 和 UoT，65536 的首个数据包通告零额度，65538 返回超过上限的诊断。[接收窗口对照](app-cases/shadowsocks-kcptun-receive-window-parity.py)DSCP 回放各入口通过 22 项实机检查，覆盖 IPv4 和 IPv6、有符号值及 IPv4-mapped 入站。KCP 出站的有符号 `scavengettl` 按五秒周期检查，`autoexpire: 6` 时 `-3` 在约五秒关闭原载体，`+1` 在约十秒关闭。三个入口均验证替换载体继续转发。[清理延迟对照](app-cases/shadowsocks-kcptun-scavenge-parity.py)命名入站和出站按固定版传递有符号 `sockbuf` 给系统，35 项 Linux 实机对照覆盖省略、显式 0、普通正值、负值和整数宽度边界。Windows MSVC 通过套接字辅助代码的编译检查，运行时待测。[缓冲区对照](app-cases/shadowsocks-kcptun-sockbuf-parity.py)[命名宽 FEC 回放](app-cases/shadowsocks-kcptun-wide-fec-parity.py) · [DSCP 对照](app-cases/shadowsocks-kcptun-dscp-parity.py)
 
 ### 私有 Headscale 出站
 
