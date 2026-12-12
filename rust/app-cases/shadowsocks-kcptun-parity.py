@@ -52,6 +52,9 @@ PACKET_CIPHER_PROFILES = (
     ("cast5", {"crypt": "cast5"}, 2),
     ("cast5-no-fec", {"crypt": "cast5", "datashard": -1, "parityshard": -1,
                      "nocomp": True}, 1),
+    ("blowfish", {"crypt": "blowfish"}, 2),
+    ("blowfish-no-fec", {"crypt": "blowfish", "datashard": -1, "parityshard": -1,
+                        "nocomp": True}, 1),
 )
 
 
@@ -222,6 +225,7 @@ def config_dispatch(binary, work, flavor):
              ({"crypt": "twofish"}, ""),
              ({"crypt": "3des"}, ""),
              ({"crypt": "cast5"}, ""),
+             ({"crypt": "blowfish"}, ""),
              ({"crypt": "tea"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),

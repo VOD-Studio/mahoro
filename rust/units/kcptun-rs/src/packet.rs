@@ -4,6 +4,7 @@ use std::io;
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AeadInOut, Aes128Gcm};
+use blowfish::Blowfish;
 use cast5::Cast5;
 use cfb_mode::cipher::{Block, BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit};
 use des::TdesEde3;
@@ -99,6 +100,7 @@ enum CfbCipher {
     Twofish(Box<Twofish>),
     TripleDes(Box<TdesEde3>),
     Cast5(Box<Cast5>),
+    Blowfish(Box<Blowfish>),
 }
 
 impl CfbCipher {
@@ -110,6 +112,7 @@ impl CfbCipher {
             Self::Twofish(cipher) => encrypt_cfb(&**cipher, packet),
             Self::TripleDes(cipher) => encrypt_cfb(&**cipher, packet),
             Self::Cast5(cipher) => encrypt_cfb(&**cipher, packet),
+            Self::Blowfish(cipher) => encrypt_cfb(&**cipher, packet),
         }
     }
 
@@ -121,6 +124,7 @@ impl CfbCipher {
             Self::Twofish(cipher) => decrypt_cfb(&**cipher, packet),
             Self::TripleDes(cipher) => decrypt_cfb(&**cipher, packet),
             Self::Cast5(cipher) => decrypt_cfb(&**cipher, packet),
+            Self::Blowfish(cipher) => decrypt_cfb(&**cipher, packet),
         }
     }
 }
@@ -146,6 +150,12 @@ impl PacketEnvelope {
             "twofish" => EnvelopeKind::Cfb(CfbCipher::Twofish(Box::new(derive_cipher(passphrase)))),
             "3des" => EnvelopeKind::Cfb(CfbCipher::TripleDes(Box::new(derive_cipher(passphrase)))),
             "cast5" => EnvelopeKind::Cfb(CfbCipher::Cast5(Box::new(derive_cipher(passphrase)))),
+            "blowfish" => {
+                let key = derive_key(passphrase);
+                let cipher =
+                    Blowfish::new_from_slice(&key[..]).expect("fixed-size Kcptun Blowfish key");
+                EnvelopeKind::Cfb(CfbCipher::Blowfish(Box::new(cipher)))
+            }
             _ => return None,
         };
         Some(Self(envelope))
@@ -215,7 +225,7 @@ impl PacketEnvelope {
 
 pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
     Some(match crypt {
-        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" | "3des" | "cast5" => {
+        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" | "3des" | "cast5" | "blowfish" => {
             CHECKSUM_OVERHEAD
         }
         "aes-128-gcm" => GCM_OVERHEAD,
@@ -294,12 +304,12 @@ fn cfb_iv<C: BlockSizeUser>() -> Block<C> {
     Block::<C>::try_from(&CFB_IV[..C::block_size()]).expect("fixed-size Kcptun CFB IV")
 }
 
-fn encrypt_cfb<C: BlockCipherEncrypt + Clone>(cipher: &C, packet: &mut [u8]) {
-    cfb_mode::Encryptor::<C>::inner_iv_init(cipher.clone(), &cfb_iv::<C>()).encrypt(packet);
+fn encrypt_cfb<C: BlockCipherEncrypt>(cipher: &C, packet: &mut [u8]) {
+    cfb_mode::Encryptor::<&C>::inner_iv_init(cipher, &cfb_iv::<C>()).encrypt(packet);
 }
 
-fn decrypt_cfb<C: BlockCipherEncrypt + Clone>(cipher: &C, packet: &mut [u8]) {
-    cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &cfb_iv::<C>()).decrypt(packet);
+fn decrypt_cfb<C: BlockCipherEncrypt>(cipher: &C, packet: &mut [u8]) {
+    cfb_mode::Decryptor::<&C>::inner_iv_init(cipher, &cfb_iv::<C>()).decrypt(packet);
 }
 
 fn encode_gcm(
@@ -363,6 +373,7 @@ mod tests {
             ("twofish", 0x28),
             ("3des", 0x88),
             ("cast5", 0xe8),
+            ("blowfish", 0x48),
         ] {
             let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
             let EnvelopeKind::Cfb(cipher) = &envelope.0 else {

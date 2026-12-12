@@ -12,6 +12,7 @@ description = "Configuration defaults and standard KCP segment framing for Mihom
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
+blowfish = { version = "0.10", features = ["zeroize"] }
 cast5 = { version = "0.12", features = ["zeroize"] }
 cfb-mode = { version = "0.9", features = ["zeroize"] }
 crc32fast = "1.5.6"

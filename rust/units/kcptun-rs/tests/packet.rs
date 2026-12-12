@@ -32,6 +32,7 @@ fn configured_udp_mtu_retains_the_constructor_limit_for_rejected_requests() {
         ("twofish", 20),
         ("3des", 20),
         ("cast5", 20),
+        ("blowfish", 20),
     ] {
         for fec in [false, true] {
             let minimum = 50 + overhead + if fec { 8 } else { 0 };
@@ -80,7 +81,7 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
         |path| fs::read_to_string(path).expect("read live pinned Go packet vectors"),
     );
     let vectors: Vec<PacketCase> = serde_json::from_str(&vectors).unwrap();
-    assert_eq!(vectors.len(), 30);
+    assert_eq!(vectors.len(), 33);
     let mut generated_nonces = HashSet::new();
     for case in vectors {
         let envelope = PacketEnvelope::from_crypt(&case.mode, PASSPHRASE).unwrap();
@@ -121,7 +122,7 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
             envelope.encode(datagram, &mut encoded).unwrap();
             assert_eq!(envelope.decode(&encoded, &mut rust_buffer), Some(datagram));
             match case.mode.as_str() {
-                "aes" | "aes-128" | "aes-192" | "twofish" | "3des" | "cast5" => {
+                "aes" | "aes-128" | "aes-192" | "twofish" | "3des" | "cast5" | "blowfish" => {
                     let nonce = <[u8; 16]>::try_from(&rust_buffer[..16]).unwrap();
                     assert!(generated_nonces.insert(nonce.to_vec()));
                 }
@@ -371,6 +372,8 @@ fn pinned_go_packet_pipeline_covers_all_envelopes_and_optional_fec() {
         ("3des", Some((10, 3)), false),
         ("cast5", None, false),
         ("cast5", Some((10, 3)), false),
+        ("blowfish", None, false),
+        ("blowfish", Some((10, 3)), false),
     ] {
         let envelope = PacketEnvelope::from_crypt(mode, PASSPHRASE).unwrap();
         let default_fec = fec == Some((10, 3));
