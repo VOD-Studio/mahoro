@@ -505,10 +505,14 @@ pub fn apply_listener_socket_options(
     peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     let peer = peer.map(|address| address.ip().to_canonical());
-    let bind_interface = local
-        .is_none_or(|address| crate::interfaces::is_global_unicast(address.ip()))
-        && !peer.is_some_and(|ip| ip.is_loopback());
-    apply_platform_options(socket, options, peer, bind_interface, true)
+    let markable_local =
+        local.is_none_or(|address| crate::interfaces::is_global_unicast(address.ip()));
+    let bind_interface = markable_local && !peer.is_some_and(|ip| ip.is_loopback());
+    #[cfg(target_os = "linux")]
+    let apply_mark = markable_local;
+    #[cfg(not(target_os = "linux"))]
+    let apply_mark = true;
+    apply_platform_options(socket, options, peer, bind_interface, apply_mark)
 }
 
 /// Applies outbound dial socket policy before connecting to the destination.
@@ -625,6 +629,77 @@ mod tests {
                 .unwrap();
         }
         assert!(apply_listener_socket_options(&socket, &opts, None, None).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn udp_listener_skips_mark_for_an_explicit_wildcard_or_loopback() -> std::io::Result<()> {
+        use super::apply_listener_socket_options;
+        use socket2::{Domain, Socket, Type};
+        use std::net::SocketAddr;
+
+        let options = DialOptions {
+            routing_mark: Some(0x6351),
+            ..DialOptions::default()
+        };
+        for local in ["0.0.0.0:0", "127.0.0.1:0", "[::]:0", "[::1]:0"] {
+            let local: SocketAddr = local.parse().unwrap();
+            let socket = Socket::new(Domain::for_address(local), Type::DGRAM, None)?;
+            apply_listener_socket_options(&socket, &options, Some(local), None)?;
+            assert_eq!(socket.mark()?, 0, "{local}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a private Linux network namespace with the fixture's local IPs"]
+    fn udp_listener_routing_marks_match_pinned_go() -> std::io::Result<()> {
+        use super::apply_listener_socket_options;
+        use crate::datagram_queue::wildcard_addr;
+        use socket2::{Domain, Socket, Type};
+        use std::net::{SocketAddr, UdpSocket};
+        use std::time::Duration;
+
+        let mark = 0x8000_6353;
+        let options = DialOptions {
+            routing_mark: Some(mark),
+            ..DialOptions::default()
+        };
+        for (echo_address, local_address, expected) in [
+            ("127.0.0.1:0", None, mark),
+            ("127.0.0.1:0", Some("0.0.0.0:0"), 0),
+            ("127.0.0.1:0", Some("127.0.0.1:0"), 0),
+            ("127.0.0.1:0", Some("10.241.73.2:0"), mark),
+            ("[::1]:0", None, mark),
+            ("[::1]:0", Some("[::]:0"), 0),
+            ("[::1]:0", Some("[::1]:0"), 0),
+            ("[::1]:0", Some("[fd43:241:73::2]:0"), mark),
+        ] {
+            let echo = UdpSocket::bind(echo_address)?;
+            let peer = echo.local_addr()?;
+            let local: Option<SocketAddr> = local_address.map(|address| address.parse().unwrap());
+            let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, None)?;
+            apply_listener_socket_options(&socket, &options, local, Some(peer))?;
+            socket.bind(&local.unwrap_or_else(|| wildcard_addr(peer)).into())?;
+            let actual = socket.mark()?;
+            let socket = UdpSocket::from(socket);
+            let deadline = Some(Duration::from_secs(2));
+            echo.set_read_timeout(deadline)?;
+            socket.set_read_timeout(deadline)?;
+            socket.send_to(b"ping", peer)?;
+            let mut packet = [0; 16];
+            let (len, sender) = echo.recv_from(&mut packet)?;
+            echo.send_to(&packet[..len], sender)?;
+            let (len, sender) = socket.recv_from(&mut packet)?;
+            assert_eq!((&packet[..len], sender), (&b"ping"[..], peer));
+            println!(
+                "{echo_address}\t{}\t{actual:08x}",
+                local_address.unwrap_or("")
+            );
+            assert_eq!(actual, expected, "{local_address:?} via {peer}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
