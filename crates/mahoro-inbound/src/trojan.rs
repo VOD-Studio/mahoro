@@ -49,6 +49,13 @@ impl MuxContext {
             None => tunnel,
         }
     }
+
+    fn datagram_tunnel<'a>(&self, tunnel: &'a Arc<Tunnel>) -> Cow<'a, Arc<Tunnel>> {
+        match &self.current_tunnel {
+            Some(current) => Cow::Owned(current()),
+            None => Cow::Borrowed(tunnel),
+        }
+    }
 }
 
 pub async fn handle_trojan_http<IO>(
@@ -423,7 +430,10 @@ async fn relay_mux_child<IO>(
         }
         StreamRequest::Udp(mode) => {
             metadata.network = Network::Udp;
-            relay_datagrams(&mut stream, metadata, tunnel, DatagramFormat::Framed(mode)).await
+            relay_datagrams_current(&mut stream, metadata, DatagramFormat::Framed(mode), || {
+                mux.datagram_tunnel(&tunnel)
+            })
+            .await
         }
     };
     let _ = stream.shutdown().await;
@@ -458,7 +468,7 @@ async fn relay_vmess_child(
             };
             tokio::select! {
                 result = send => result,
-                result = route_datagrams(reader, metadata, tunnel, replies) => result,
+                result = route_datagrams_current(reader, metadata, || mux.datagram_tunnel(&tunnel), replies) => result,
             }
         }
     };
@@ -543,6 +553,18 @@ async fn relay_datagrams<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    relay_datagrams_current(stream, metadata, format, || Cow::Borrowed(&tunnel)).await
+}
+
+async fn relay_datagrams_current<'a, IO>(
+    stream: IO,
+    metadata: Metadata,
+    format: DatagramFormat,
+    current_tunnel: impl Fn() -> Cow<'a, Arc<Tunnel>> + Send + Sync,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let (reader, mut writer) = tokio::io::split(stream);
     let (reader, max_payload) = match &format {
         DatagramFormat::Trojan => (
@@ -574,7 +596,7 @@ where
     };
     tokio::select! {
         result = send => result,
-        result = route_datagrams(input, metadata, tunnel, replies) => result,
+        result = route_datagrams_current(input, metadata, current_tunnel, replies) => result,
     }
 }
 
