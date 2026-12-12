@@ -6,6 +6,7 @@ use bytes::{BufMut, BytesMut};
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct Settings {
     flags: SettingsFlags,
+    go_order: bool,
     // Fields
     header_table_size: Option<u32>,
     enable_push: Option<u32>,
@@ -60,6 +61,10 @@ impl Settings {
             flags: SettingsFlags::ack(),
             ..Settings::default()
         }
+    }
+
+    pub(crate) fn set_go_order(&mut self, enabled: bool) {
+        self.go_order = enabled;
     }
 
     pub fn is_ack(&self) -> bool {
@@ -226,36 +231,38 @@ impl Settings {
         });
     }
 
-    fn for_each<F: FnMut(Setting)>(&self, mut f: F) {
+    fn for_each<F: FnMut(Setting)>(&self, f: F) {
         use self::Setting::*;
 
-        if let Some(v) = self.header_table_size {
-            f(HeaderTableSize(v));
-        }
-
-        if let Some(v) = self.enable_push {
-            f(EnablePush(v));
-        }
-
-        if let Some(v) = self.max_concurrent_streams {
-            f(MaxConcurrentStreams(v));
-        }
-
-        if let Some(v) = self.initial_window_size {
-            f(InitialWindowSize(v));
-        }
-
-        if let Some(v) = self.max_frame_size {
-            f(MaxFrameSize(v));
-        }
-
-        if let Some(v) = self.max_header_list_size {
-            f(MaxHeaderListSize(v));
-        }
-
-        if let Some(v) = self.enable_connect_protocol {
-            f(EnableConnectProtocol(v));
-        }
+        let header_table = self.header_table_size.map(HeaderTableSize);
+        let enable_push = self.enable_push.map(EnablePush);
+        let concurrent_streams = self.max_concurrent_streams.map(MaxConcurrentStreams);
+        let initial_window = self.initial_window_size.map(InitialWindowSize);
+        let max_frame = self.max_frame_size.map(MaxFrameSize);
+        let max_header_list = self.max_header_list_size.map(MaxHeaderListSize);
+        let enable_connect = self.enable_connect_protocol.map(EnableConnectProtocol);
+        let fields = if self.go_order {
+            [
+                max_frame,
+                concurrent_streams,
+                max_header_list,
+                header_table,
+                initial_window,
+                enable_push,
+                enable_connect,
+            ]
+        } else {
+            [
+                header_table,
+                enable_push,
+                concurrent_streams,
+                initial_window,
+                max_frame,
+                max_header_list,
+                enable_connect,
+            ]
+        };
+        fields.into_iter().flatten().for_each(f);
     }
 }
 

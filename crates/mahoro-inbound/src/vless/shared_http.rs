@@ -115,7 +115,6 @@ pub(super) async fn serve(
         let server = server.clone();
         return server
             .http2_builder()
-            .max_concurrent_streams(250)
             .serve_connection(io, service_fn(move |request| {
                 let (server, service) = (server.clone(), service.clone());
                 async move { Ok::<_, Infallible>(service.respond(&server, request, None).await) }

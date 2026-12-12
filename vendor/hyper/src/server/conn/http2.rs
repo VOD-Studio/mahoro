@@ -222,6 +222,12 @@ impl<E> Builder<E> {
         self
     }
 
+    /// Encodes the initial SETTINGS fields in the order Go's HTTP/2 server sends them.
+    pub fn go_settings_order(&mut self, enabled: bool) -> &mut Self {
+        self.h2_builder.go_settings_order = enabled;
+        self
+    }
+
     /// Closes idle HTTP/2 connections with a NO_ERROR GOAWAY.
     ///
     /// HTTP/2 traffic outside a request, including PING, does not extend the

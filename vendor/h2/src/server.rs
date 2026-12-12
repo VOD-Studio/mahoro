@@ -826,6 +826,12 @@ impl Builder {
         self
     }
 
+    /// Encodes the initial SETTINGS fields in the order Go's HTTP/2 server sends them.
+    pub fn go_settings_order(&mut self, enabled: bool) -> &mut Self {
+        self.settings.set_go_order(enabled);
+        self
+    }
+
     /// Sets the maximum number of concurrent streams.
     ///
     /// The maximum concurrent streams setting only controls the maximum number

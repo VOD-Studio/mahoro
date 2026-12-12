@@ -44,8 +44,6 @@ const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ORPHAN_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Go's `http.DefaultMaxHeaderBytes`, which also bounds uplink data carried in headers.
 const MAX_HEADER_BYTES: usize = 1 << 20;
-/// Go's HTTP/2 server allows the header bytes plus ten typical fields of overhead.
-const MAX_HEADER_LIST_SIZE: u32 = (MAX_HEADER_BYTES + 10 * 32) as u32;
 /// Enough HTTP/1.1 header lines for header-placed uplink data in 64-byte chunks.
 const MAX_CHUNKED_HEADERS: usize = MAX_HEADER_BYTES / 64 + 128;
 const BODY_QUEUE: usize = 4;
@@ -272,7 +270,13 @@ impl Server {
     pub fn http2_builder(&self) -> http2::Builder<TokioExecutor> {
         let mut builder = http2::Builder::new(TokioExecutor::new());
         builder
-            .max_header_list_size(MAX_HEADER_LIST_SIZE)
+            .max_concurrent_streams(grpc::HTTP2_MAX_CONCURRENT_STREAMS)
+            .initial_stream_window_size(grpc::HTTP2_RECEIVE_WINDOW)
+            .initial_connection_window_size(grpc::HTTP2_RECEIVE_WINDOW)
+            .max_frame_size(grpc::HTTP2_MAX_FRAME_SIZE)
+            .max_header_list_size(grpc::HTTP2_MAX_HEADER_LIST_SIZE)
+            .header_table_size(grpc::HTTP2_HEADER_TABLE_SIZE)
+            .go_settings_order(true)
             .timer(TokioTimer::new())
             .idle_timeout(HTTP_IDLE_TIMEOUT);
         builder

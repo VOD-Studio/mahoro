@@ -197,6 +197,13 @@ pub fn service_path(service: &str) -> String {
     }
 }
 
+pub(crate) const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 250;
+pub(crate) const HTTP2_RECEIVE_WINDOW: u32 = 1 << 20;
+pub(crate) const HTTP2_MAX_FRAME_SIZE: u32 = 1 << 20;
+/// The 1 MiB HTTP header limit plus 32 bytes of overhead for ten fields.
+pub(crate) const HTTP2_MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 10 * 32;
+pub(crate) const HTTP2_HEADER_TABLE_SIZE: u32 = 4096;
+
 pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Reads enough bytes to distinguish an H2 preface from HTTP/1 and returns those bytes.
@@ -264,7 +271,13 @@ where
     let io = tokio::io::join(H2_PREFACE.as_slice().chain(reader), writer);
     let path = service_path(service);
     let mut connection: server::Connection<_, Bytes> = server::Builder::new()
-        .max_concurrent_streams(250)
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
+        .initial_window_size(HTTP2_RECEIVE_WINDOW)
+        .initial_connection_window_size(HTTP2_RECEIVE_WINDOW)
+        .max_frame_size(HTTP2_MAX_FRAME_SIZE)
+        .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+        .header_table_size(HTTP2_HEADER_TABLE_SIZE)
+        .go_settings_order(true)
         .handshake(io)
         .await
         .map_err(io::Error::other)?;
