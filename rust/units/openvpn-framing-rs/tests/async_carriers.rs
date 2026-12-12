@@ -138,6 +138,44 @@ async fn async_client_rekeys_the_established_tunnel_on_tcp_and_udp() {
     finish_peer(&mut go_udp, &mut udp_output);
 }
 
+#[tokio::test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+async fn async_client_reports_fragmented_late_authentication_failure() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let (mut go, mut output, address, config) =
+        spawn_peer(&peer, &["plain", "13", "async-auth-close"]);
+    let socket = TcpStream::connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, Protection::Plain, 1_700_000_000).unwrap();
+    let carrier = AsyncTcpControl::establish(socket, state).await.unwrap();
+    let mut client = negotiate_and_exchange(
+        carrier,
+        fixture_tls(config),
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+    )
+    .await;
+    let mut received = Vec::new();
+    loop {
+        let raw = client.next_carrier_event().await.unwrap().unwrap();
+        if let Some(ClientEvent::Control(plaintext)) =
+            client.handle_carrier_event(raw).await.unwrap()
+        {
+            received.extend_from_slice(&plaintext);
+            if let Err(error) = client.input_control(&plaintext) {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        received,
+        b"PUSH_REPLY,auth-token late-token\0AUTH_FAILED,fixture\0"
+    );
+    drop(go.stdin.take());
+    finish_peer(&mut go, &mut output);
+}
+
 async fn exchange_rekey<C: SessionCarrier>(
     client: &mut AsyncClient<C>,
     fresh: ClientConnection,
@@ -415,7 +453,11 @@ fn spawn_peer(
 ) -> (Child, BufReader<ChildStdout>, String, Arc<ClientConfig>) {
     let mut command = Command::new(peer);
     command.args(args);
-    let mut go = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut go = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut output = BufReader::new(go.stdout.take().unwrap());
     let mut ready = String::new();
     output.read_line(&mut ready).unwrap();

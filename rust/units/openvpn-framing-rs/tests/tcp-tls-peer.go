@@ -129,6 +129,7 @@ func main() {
 	negotiating := mode != "" && mode != "udp-stream"
 	rekey := negotiating && (os.Args[3] == "tcp-rekey" || os.Args[3] == "udp-rekey")
 	fullRekey := mode == "async-client-rekey" || mode == "udp-async-client-rekey"
+	terminalControl := mode == "async-auth-close"
 	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
 	if len(os.Args) == 5 {
 		dataCipher, dataAuth = openvpn.CipherAES192CBC, os.Args[4]
@@ -236,13 +237,28 @@ func main() {
 		return
 	}
 	if negotiating {
-		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate" || fullRekey
+		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate" || fullRekey || terminalControl
 		var after func(*openvpn.DataChannel) error
 		if fullRekey {
 			after = func(old *openvpn.DataChannel) error {
 				return serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
 					return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, old)
 				})
+			}
+		}
+		if terminalControl {
+			after = func(*openvpn.DataChannel) error {
+				for _, fragment := range []string{"AUTH_FA", "ILED,fixture\x00"} {
+					if _, err := stream.Write([]byte(fragment)); err != nil {
+						return err
+					}
+				}
+				// Keep the local fixture transport alive until Rust observes the control error.
+				if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+					return err
+				}
+				fmt.Println("confirmed")
+				return nil
 			}
 		}
 		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO, earlyData, after); err != nil {
