@@ -869,6 +869,8 @@ PY
 )
 ```
 
+TLSMirror 在已认证载体上核对了暂停写入和读取的恢复。Rust 的首次 `flush` 超时后，重试只转发一次已排队的字节。固定版 Go 的读期限到达后可以继续读同一连接，Rust 客户端的读超时也可以恢复，随后两端完成同一条流的回显。[载体期限对照](../crates/mahoro-transport/src/tlsmirror/stream_tests.rs)
+
 ### TUIC Go 线格式复验
 
 ```bash

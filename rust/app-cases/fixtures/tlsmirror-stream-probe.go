@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -44,7 +45,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server) PROFILE ADDRESS [CONTROL] | (randomized-hellos|shadowtls-v3-randomized-hellos|shadowtls-v3-randomized-retries) COUNT")
+		return fmt.Errorf("usage: probe (cover|cover-alert) PROFILE | (client|server|deadline-server) PROFILE ADDRESS [CONTROL] | (randomized-hellos|shadowtls-v3-randomized-hellos|shadowtls-v3-randomized-retries) COUNT")
 	}
 	mode, profile := args[0], args[1]
 	if mode == "randomized-hellos" || mode == "shadowtls-v3-randomized-hellos" || mode == "shadowtls-v3-randomized-retries" {
@@ -56,6 +57,10 @@ func run(args []string) error {
 	}
 	if mode == "cover" || mode == "cover-alert" {
 		return serveCover(profile, args[2:], mode == "cover-alert")
+	}
+	deadline := mode == "deadline-server"
+	if deadline {
+		mode = "server"
 	}
 	enrolled := profile == "enrolled"
 	extra := 0
@@ -146,6 +151,9 @@ func run(args []string) error {
 		return fmt.Errorf("unknown mode %q", mode)
 	}
 	defer conn.Close()
+	if deadline {
+		return deadlineExchange(conn)
+	}
 	local, remote := byte('S'), byte('C')
 	if mode == "client" {
 		local, remote = remote, local
@@ -171,6 +179,35 @@ func run(args []string) error {
 	}
 	fmt.Println("passed")
 	_, err = io.Copy(io.Discard, os.Stdin)
+	return err
+}
+
+func deadlineExchange(conn net.Conn) error {
+	var data [1]byte
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(conn, data[:]); err != nil || data[0] != 'a' {
+		return fmt.Errorf("initial deadline test byte: %q, %v", data, err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Millisecond)); err != nil {
+		return err
+	}
+	if _, err := conn.Read(data[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Errorf("idle TLSMirror read: %v", err)
+	}
+	fmt.Println("read deadline expired")
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(conn, data[:]); err != nil || data[0] != 'b' {
+		return fmt.Errorf("subsequent deadline test byte: %q, %v", data, err)
+	}
+	if _, err := conn.Write([]byte("resumed")); err != nil {
+		return err
+	}
+	fmt.Println("passed")
+	_, err := io.Copy(io.Discard, os.Stdin)
 	return err
 }
 

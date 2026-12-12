@@ -155,6 +155,52 @@ async fn interoperates_with_pinned_go_in_both_directions() {
 
 #[tokio::test]
 #[ignore = "requires the pinned Go TLSMirror peer in MAHORO_TLSMIRROR_PEER"]
+async fn flush_and_read_resume_on_the_same_carrier_after_a_deadline() {
+    let (_cover, upstream, options) = cover("watermark");
+    let mut configuration = config("watermark");
+    configuration.first_write_delay = Duration::from_millis(100);
+    timeout(Duration::from_secs(10), async {
+        let mut go_server = GoPeer::start(&["deadline-server", "watermark", &upstream]);
+        let mut client = dial(
+            TcpStream::connect(go_server.line()).await.unwrap(),
+            &options,
+            "localhost",
+            configuration,
+        )
+        .await
+        .unwrap();
+        client.write_all(b"a").await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(10), client.flush())
+                .await
+                .is_err()
+        );
+        client.flush().await.unwrap();
+
+        let go_server = tokio::task::spawn_blocking(move || {
+            assert_eq!(go_server.line(), "read deadline expired");
+            go_server
+        })
+        .await
+        .unwrap();
+        let mut reply = [0; 7];
+        assert!(
+            timeout(Duration::from_millis(10), client.read(&mut reply))
+                .await
+                .is_err()
+        );
+        client.write_all(b"b").await.unwrap();
+        client.flush().await.unwrap();
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"resumed");
+        go_server.finish().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go TLSMirror peer in MAHORO_TLSMIRROR_PEER"]
 async fn interoperates_with_pinned_go_enrollment_in_both_directions() {
     let (_cover, upstream, options) = cover("enrolled");
     let configuration = config("enrolled");
