@@ -673,6 +673,7 @@ impl NamedProxyConfig {
                 || simple_obfs.is_err()
                 || shadowsocks_needs_extra_transport(
                     &fields,
+                    &options,
                     shadow_tls.is_some(),
                     jls.is_some(),
                     restls.is_some(),
@@ -885,13 +886,16 @@ fn decode_shadowsocks_users(
 
 fn shadowsocks_needs_extra_transport(
     fields: &StructureDecoder<'_>,
+    options: &NamedShadowsocks,
     native_shadow_tls: bool,
     native_jls: bool,
     native_restls: bool,
 ) -> bool {
+    // The single-cipher embedded backend is selected before KCP is applied.
+    let embedded = options.users.is_empty() && options.cipher.is_none() && options.method != "none";
     encrypted_transport_needed(fields, native_shadow_tls, native_jls, native_restls)
         || !valid_optional_map(fields.get("kcp-tun"), |layer| {
-            disabled(layer)
+            (disabled(layer) || (embedded && layer.get_bool_opt("enable").is_ok()))
                 && valid_text(layer, &["key", "crypt", "mode"])
                 && ["nocomp", "acknodelay"]
                     .iter()
