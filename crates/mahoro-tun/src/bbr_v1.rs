@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn matches_pinned_mipstack_ack_trace() {
-        let trace = include_str!("../../tests/fixtures/bbr-v1-trace.txt");
+        let trace = include_str!("../tests/fixtures/bbr-v1-trace.txt");
         let mut cc = Bbr::new(1000);
         cc.random = 3;
         cc.set_rate(Some(RTT));

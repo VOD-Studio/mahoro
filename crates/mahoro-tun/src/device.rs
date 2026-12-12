@@ -131,15 +131,14 @@ impl TunDevice {
     pub fn listen_tcp(&self, congestion: Option<Congestion>) -> io::Result<TcpListener> {
         let mut connection = TcpOptions::default();
         if let Some(congestion) = congestion {
-            use crate::ip_stack::TcpCongestion;
+            use tcpip::tcp::congestion::Algorithm;
 
-            let controller = match congestion {
-                Congestion::Reno => TcpCongestion::Reno,
-                Congestion::Cubic => TcpCongestion::Cubic,
-                Congestion::Bbr => TcpCongestion::Bbr3,
-                Congestion::BbrV1 => TcpCongestion::Bbr,
+            connection.congestion = match congestion {
+                Congestion::Reno => Algorithm::Reno,
+                Congestion::Cubic => Algorithm::Cubic,
+                Congestion::Bbr => Algorithm::Bbr,
+                Congestion::BbrV1 => crate::bbr_v1::algorithm(),
             };
-            connection.congestion = controller.algorithm();
         }
         Ok(self.stack.tcp_listen(
             Local::Any,
