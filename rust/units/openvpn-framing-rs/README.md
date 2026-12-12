@@ -183,3 +183,13 @@ sed -n '/^GO_PUSH_STREAM_BEGIN$/,/^GO_PUSH_STREAM_END$/{ /^GO_PUSH_STREAM_/d; p;
   "$scratch/go-push-stream.log" > "$scratch/go-push-stream.json"
 cmp "$unit/tests/go-push-stream.json" "$scratch/go-push-stream.json"
 ```
+
+## Data cipher selection
+
+The cipher policy follows the pinned server-list order, supports the legacy single-cipher push and retains the configured fallback behavior. Thirteen pinned Go vectors cover aliases, list precedence, choices without local preferences, no common cipher and a server that supplies no cipher options.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/cipher-policy-reference.go" > "$scratch/go-cipher-policy.tsv"
+cmp "$unit/tests/go-cipher-policy.tsv" "$scratch/go-cipher-policy.tsv"
+```
