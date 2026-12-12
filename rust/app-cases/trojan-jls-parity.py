@@ -219,8 +219,8 @@ def capture_jls(stack, proxies):
 
 
 @contextmanager
-def jls_relay(executable, port, cover_port, alpn, read_event):
-    with subprocess.Popen([str(executable), f"{LOOPBACK}:{port}", f"{LOOPBACK}:{cover_port}", alpn],
+def jls_relay(executable, port, cover_port, alpn, read_event, *, options=()):
+    with subprocess.Popen([str(executable), *options, f"{LOOPBACK}:{port}", f"{LOOPBACK}:{cover_port}", alpn],
                           stdout=subprocess.PIPE, bufsize=0) as process:
         try:
             ready = read_event(process)

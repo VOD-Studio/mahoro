@@ -20,12 +20,12 @@ use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 
 use super::{
     ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, dial_server_with_alpn, ech,
-    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_restls, parse_v2ray_tls_opts,
-    quic_socket,
+    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_restls, parse_v2ray_jls,
+    parse_v2ray_tls_opts, quic_socket,
 };
 use crate::adapter::{
-    BoxedStream, DialContext, DirectIpPreference, PooledDialContext, resolve_direct_udp_target,
-    with_remote_ip,
+    BoxedStream, DialContext, DirectIpPreference, PooledDialContext, ProxyType,
+    resolve_direct_udp_target, with_remote_ip,
 };
 
 /// Proxy keys that `download-settings` can override for the download connection.
@@ -404,7 +404,7 @@ fn download_route(
         if !tls_enabled {
             return Err(format!("xhttp download-settings: {mode} requires TLS"));
         }
-        if !matches!(*mode, "Restls" | "REALITY") {
+        if !matches!(*mode, "Restls" | "JLS" | "REALITY") {
             return Err(format!(
                 "VLESS XHTTP download-settings {mode} is unavailable"
             ));
@@ -422,7 +422,16 @@ fn download_route(
             .get_string_opt(key)
             .map_err(|error| error.to_string())
     };
-    let layer = if let Some(restls) = parse_restls(&fields, true)? {
+    let jls = parse_v2ray_jls(
+        &fields,
+        &server,
+        (version == HttpVersion::Http2).then_some("h2"),
+        ProxyType::Vless,
+    )
+    .map_err(|error| error.replacen("'jls-opts'", "'xhttp-opts.download-settings.jls-opts'", 1))?;
+    let layer = if let Some(jls) = jls {
+        Arc::new(jls)
+    } else if let Some(restls) = parse_restls(&fields, true)? {
         let tls = tls
             .as_mut()
             .ok_or("xhttp download-settings: Restls requires TLS")?;
