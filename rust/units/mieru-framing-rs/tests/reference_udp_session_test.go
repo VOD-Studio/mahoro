@@ -170,7 +170,7 @@ func TestMahoroMieruUDPOverTCP(t *testing.T) {
 				}
 				go func() { relayed <- mahoroMuxClientRelay(stream, tcpTarget, deadline) }()
 			case constant.Socks5UDPAssociateCmd:
-				if request.DstAddr.Port != 0 || !request.DstAddr.IP.Equal(net.IPv4zero) {
+				if request.DstAddr.Port != a.Port || !request.DstAddr.IP.Equal(a.IP) {
 					t.Fatalf("UDP ASSOCIATE hint: %+v", request.DstAddr)
 				}
 				go func() { relayed <- mahoroRelayUDP(stream, deadline, a, b) }()

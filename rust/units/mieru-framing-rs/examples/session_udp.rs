@@ -90,7 +90,7 @@ async fn client(proxy: u16, tcp_port: u16, udp_ports: [u16; 2]) -> io::Result<()
             return Err(unexpected());
         }
 
-        let association = client.associate_udp().await?;
+        let association = client.associate_udp_to(loopback(udp_ports[0])).await?;
         let (mut udp_read, mut udp_write) = udp::split(association.into_stream());
         let large = [0xa1, 0, 0xff, 0xb7].repeat(10 * 1024);
         let a = ConnectTarget::Socket(loopback(udp_ports[0]));

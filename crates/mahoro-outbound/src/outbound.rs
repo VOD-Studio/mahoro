@@ -94,6 +94,7 @@ mod ip_stack_config;
 #[cfg(feature = "proto-masque")]
 mod masque;
 mod mekya;
+mod mieru;
 mod quic_socket;
 mod rematch;
 mod shadowquic;
@@ -3983,7 +3984,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Parses a proxy whose relative file references use the configuration home.
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
-const UNPORTED_PROXY_TYPES: &[&str] = &["mieru", "openvpn", "ssh", "tailscale", "zerotier"];
+const UNPORTED_PROXY_TYPES: &[&str] = &["openvpn", "ssh", "tailscale", "zerotier"];
 
 /// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
 /// later, when the configuration home is known.
@@ -4000,6 +4001,11 @@ pub fn validate_easytier(name: &str, decoder: &StructureDecoder<'_>) -> Result<(
 /// Validates TrustTunnel's required ALPN for the selected HTTP version.
 pub fn validate_trusttunnel(decoder: &StructureDecoder<'_>) -> Result<(), String> {
     trusttunnel::parse_alpn(decoder).map(drop)
+}
+
+/// Validates the supported Mieru outbound profile without opening its carrier.
+pub fn validate_mieru(name: &str, decoder: &StructureDecoder<'_>) -> Result<(), String> {
+    mieru::Config::parse(name, decoder).map(drop)
 }
 
 pub fn parse_proxy_at(
@@ -4082,6 +4088,19 @@ fn parse_base_proxy(
     if proxy_type == "sudoku" {
         let adapter = sudoku::SudokuAdapter::from_config(name, &decoder)?;
         let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
+    }
+    if proxy_type == "mieru" {
+        let adapter = mieru::Mieru::from_config(name, &decoder)?;
+        let upstream = decoder
+            .get_string_opt("dialer-proxy")
+            .map_err(|error| error.to_string())?
+            .filter(|name| !name.is_empty());
         return Ok(ConfiguredProxy::wrap(
             Arc::new(adapter),
             upstream,

@@ -16,7 +16,7 @@ use mahoro_net::interfaces::has_global_ipv6_address;
 use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
 use mahoro_outbound::outbound::{
-    HttpAdapter, parse_proxy_at, validate_easytier, validate_trusttunnel,
+    HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru, validate_trusttunnel,
 };
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::parser::parse_rule_line;
@@ -1043,6 +1043,14 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     validate_easytier(name, &decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("trusttunnel") {
                     validate_trusttunnel(&decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("mieru") {
+                    validate_mieru(name, &decoder).map_err(|error| {
+                        if error.ends_with(" is unavailable") {
+                            ConfigError::Validation(format!("proxy {index}: {error}"))
+                        } else {
+                            diagnostic(error)
+                        }
+                    })?;
                 } else if kind.eq_ignore_ascii_case("hysteria2")
                     && matches!(proxy.get("realm-opts"), Some(DynValue::Map(_)))
                 {

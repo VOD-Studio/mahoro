@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -82,16 +83,22 @@ impl SingleSessionClient {
 impl MultiplexClient {
     /// Waits for both the logical open response and a successful SOCKS reply.
     pub async fn connect(&self, target: &ConnectTarget) -> io::Result<MultiplexSession> {
-        self.open(encode_request(target)?, "Mieru CONNECT handshake")
+        self.open(encode_request(1, target)?, "Mieru CONNECT handshake")
             .await
     }
 
     /// Opens a SOCKS UDP association carried by the authenticated TCP stream.
     /// Use `tcp_session::udp::split` to exchange addressed datagrams.
     pub async fn associate_udp(&self) -> io::Result<MultiplexSession> {
-        // The destination comes from each datagram. Use 0.0.0.0:0 as the bind hint.
+        self.associate_udp_to(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+            .await
+    }
+
+    /// Opens a UDP association with the first destination as the SOCKS hint.
+    /// Each datagram still specifies its own destination.
+    pub async fn associate_udp_to(&self, hint: SocketAddr) -> io::Result<MultiplexSession> {
         self.open(
-            vec![5, 3, 0, 1, 0, 0, 0, 0, 0, 0],
+            encode_request(3, &ConnectTarget::Socket(hint))?,
             "Mieru UDP ASSOCIATE handshake",
         )
         .await
@@ -639,10 +646,10 @@ mod tests {
     async fn a_late_first_response_to_a_canceled_open_keeps_the_sibling_live() {
         let (frames, mut wire) = mpsc::channel(4);
         let mut driver = ClientDriver::new(frames);
-        let request = encode_request(&ConnectTarget::Socket(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            8080,
-        ))))
+        let request = encode_request(
+            1,
+            &ConnectTarget::Socket(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
+        )
         .unwrap();
         let (result_a, canceled) = oneshot::channel();
         let (result_b, connected) = oneshot::channel();

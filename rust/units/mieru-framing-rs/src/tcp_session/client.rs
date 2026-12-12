@@ -71,7 +71,7 @@ impl SingleSessionClient {
             cipher: writer,
             buffer: Vec::new(),
         };
-        let request = encode_request(target)?;
+        let request = encode_request(1, target)?;
         timeout(HANDSHAKE_TIMEOUT, async {
             send.write(&mut io, control_kind(SessionControl::OpenRequest), &request)
                 .await?;
@@ -170,11 +170,11 @@ fn random_session_id() -> io::Result<u32> {
     }
 }
 
-fn encode_request(target: &ConnectTarget) -> io::Result<Vec<u8>> {
+fn encode_request(command: u8, target: &ConnectTarget) -> io::Result<Vec<u8>> {
     let mut address = Vec::with_capacity(19);
     encode_address(&mut address, target)?;
     let mut request = Vec::with_capacity(3 + address.len());
-    append_socks_message(&mut request, 1, &address);
+    append_socks_message(&mut request, command, &address);
     Ok(request)
 }
 
