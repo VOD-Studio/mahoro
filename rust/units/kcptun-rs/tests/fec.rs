@@ -5,7 +5,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kcptun_rs::fec::{DATA_OVERHEAD, GroupCodec, Packet, Receiver, Recovered, Shard};
+use kcptun_rs::fec::{DATA_OVERHEAD, GroupCodec, Packet, Receiver, Recovered, Sender, Shard};
 use kcptun_rs::session::Session;
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 use serde::Deserialize;
@@ -120,6 +120,54 @@ fn original(packet: &[u8]) -> &[u8] {
         panic!("expected original FEC shard");
     };
     datagram
+}
+
+#[test]
+fn fec_sender_emits_each_data_immediately_and_uses_only_the_final_gap_for_parity() {
+    let packets = recorded_packets();
+    let datagrams: Vec<_> = packets[..3].iter().map(|packet| original(packet)).collect();
+    let code = GroupCodec::new(3, 2).unwrap();
+    let mut sender = Sender::new(3, 2).unwrap();
+    for (group_index, (times, has_parity)) in [
+        ([0, 2000, 2499], true),
+        ([2600, 2700, 3200], false),
+        ([3300, 3400, 3901], false),
+        ([4000, 4100, 4101], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = code.encode(group_index as u32 * 5, &datagrams).unwrap();
+        if group_index == 0 {
+            assert_eq!(expected, packets[..5]);
+        }
+        for (index, (datagram, now)) in datagrams.iter().zip(times).enumerate() {
+            let frame = sender.push(now, datagram).unwrap();
+            assert_eq!(frame.data, expected[index]);
+            if index == 2 && has_parity {
+                assert_eq!(frame.parity, expected[3..]);
+            } else {
+                assert!(frame.parity.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn one_data_shard_sender_reserves_parity_on_the_first_group() {
+    let packets = recorded_packets();
+    let datagram = original(&packets[0]);
+    let mut sender = Sender::new(1, 1).unwrap();
+    let first = sender.push(0, datagram).unwrap();
+    assert_eq!(Packet::decode(&first.data).unwrap().sequence, 0);
+    assert!(first.parity.is_empty());
+    let consecutive = sender.push(499, datagram).unwrap();
+    assert_eq!(Packet::decode(&consecutive.data).unwrap().sequence, 2);
+    assert_eq!(consecutive.parity.len(), 1);
+    assert_eq!(Packet::decode(&consecutive.parity[0]).unwrap().sequence, 3);
+    let paused = sender.push(999, datagram).unwrap();
+    assert_eq!(Packet::decode(&paused.data).unwrap().sequence, 4);
+    assert!(paused.parity.is_empty());
 }
 
 #[test]
@@ -273,7 +321,6 @@ impl Drop for GoPeer {
 #[ignore = "requires the pinned Go FEC peer; see README.md"]
 fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
     let executable = env::var_os("KCPTUN_GO_FEC_PEER").expect("set KCPTUN_GO_FEC_PEER");
-    let code = GroupCodec::new(3, 2).unwrap();
     let payload: Vec<_> = (0usize..209)
         .map(|index| (index * 73 + index / 16) as u8)
         .collect();
@@ -291,11 +338,14 @@ fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
         assert_eq!(session.write(&payload), payload.len());
         let datagrams = session.flush(0);
         assert_eq!(datagrams.len(), 3);
-        let originals: Vec<_> = datagrams.iter().map(Vec::as_slice).collect();
-        let packets = code.encode(0, &originals).unwrap();
-        for (index, packet) in packets.iter().enumerate() {
+        let mut sender = Sender::new(3, 2).unwrap();
+        for (index, datagram) in datagrams.iter().enumerate() {
+            let encoded = sender.push(index as u64, datagram).unwrap();
             if !drop_middle || index != 1 {
-                assert_eq!(socket.send(packet).unwrap(), packet.len());
+                assert_eq!(socket.send(&encoded.data).unwrap(), encoded.data.len());
+            }
+            for parity in encoded.parity {
+                assert_eq!(socket.send(&parity).unwrap(), parity.len());
             }
         }
 
@@ -334,6 +384,22 @@ fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
         );
         peer.finish();
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Go FEC peer; see README.md"]
+fn pinned_go_skips_parity_slots_only_after_a_long_final_gap() {
+    let executable = env::var_os("KCPTUN_GO_FEC_PEER").expect("set KCPTUN_GO_FEC_PEER");
+    let output = Command::new(executable).arg("timing").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "data 0 1 2 5 6 7; parity 8 9"
+    );
 }
 
 #[test]

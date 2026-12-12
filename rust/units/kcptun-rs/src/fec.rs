@@ -7,7 +7,9 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 use crate::wire;
 
 mod receive;
+mod send;
 pub use receive::Receiver;
+pub use send::{Encoded, Sender};
 
 const HEADER_LEN: usize = 6;
 const SIZE_LEN: usize = 2;
@@ -91,10 +93,7 @@ impl GroupCodec {
         if first_sequence >= self.sequence_limit
             || !first_sequence.is_multiple_of(self.shards)
             || datagrams.len() != self.code.data_shard_count()
-            || datagrams.iter().any(|datagram| {
-                !(wire::HEADER_LEN..=MAX_DATAGRAM - usize::from(DATA_OVERHEAD))
-                    .contains(&datagram.len())
-            })
+            || datagrams.iter().any(|datagram| !valid_datagram(datagram))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -102,6 +101,16 @@ impl GroupCodec {
             ));
         }
 
+        let mut packets: Vec<_> = datagrams
+            .iter()
+            .enumerate()
+            .map(|(index, datagram)| data_packet(first_sequence + index as u32, datagram))
+            .collect();
+        packets.extend(self.encode_parity(first_sequence + datagrams.len() as u32, datagrams)?);
+        Ok(packets)
+    }
+
+    fn encode_parity(&self, first_sequence: u32, datagrams: &[&[u8]]) -> io::Result<Vec<Vec<u8>>> {
         let size = datagrams
             .iter()
             .map(|datagram| datagram.len())
@@ -118,16 +127,11 @@ impl GroupCodec {
 
         Ok(shards
             .iter()
+            .skip(datagrams.len())
             .enumerate()
             .map(|(index, shard)| {
-                let (kind, size) = match datagrams.get(index) {
-                    Some(datagram) => (DATA, datagram.len() + SIZE_LEN),
-                    None => (PARITY, shard.len()),
-                };
-                let mut packet = Vec::with_capacity(HEADER_LEN + size);
-                packet.extend_from_slice(&(first_sequence + index as u32).to_le_bytes());
-                packet.extend_from_slice(&kind.to_le_bytes());
-                packet.extend_from_slice(&shard[..size]);
+                let mut packet = packet_header(first_sequence + index as u32, PARITY, shard.len());
+                packet.extend_from_slice(shard);
                 packet
             })
             .collect())
@@ -190,6 +194,25 @@ impl GroupCodec {
             })
             .collect()
     }
+}
+
+fn valid_datagram(datagram: &[u8]) -> bool {
+    (wire::HEADER_LEN..=MAX_DATAGRAM - usize::from(DATA_OVERHEAD)).contains(&datagram.len())
+}
+
+fn packet_header(sequence: u32, kind: u16, body_size: usize) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(HEADER_LEN + body_size);
+    packet.extend_from_slice(&sequence.to_le_bytes());
+    packet.extend_from_slice(&kind.to_le_bytes());
+    packet
+}
+
+fn data_packet(sequence: u32, datagram: &[u8]) -> Vec<u8> {
+    let size = datagram.len() + SIZE_LEN;
+    let mut packet = packet_header(sequence, DATA, size);
+    packet.extend_from_slice(&(size as u16).to_le_bytes());
+    packet.extend_from_slice(datagram);
+    packet
 }
 
 fn data_datagram(body: &[u8]) -> Option<&[u8]> {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -93,6 +94,56 @@ func record() {
 	}
 }
 
+func checkTiming() {
+	receiver := localSocket()
+	defer receiver.Close()
+	sender := localSocket()
+	defer sender.Close()
+	stream, err := kcp.NewConn4(conversation, receiver.LocalAddr(), nil, 3, 2, false, sender)
+	if err != nil {
+		panic(err)
+	}
+	defer stream.Close()
+	tune(stream, 128)
+
+	acknowledger := kcp.NewKCP(conversation, func(data []byte, length int) {
+		if _, err := receiver.WriteTo(data[:length], sender.LocalAddr()); err != nil {
+			panic(err)
+		}
+	})
+	var payload [96]byte
+	buffer := make([]byte, 1500)
+	read := func(sequence uint32, flag uint16) []byte {
+		receiver.SetReadDeadline(time.Now().Add(time.Second))
+		size, _, err := receiver.ReadFrom(buffer)
+		if err != nil {
+			panic(err)
+		}
+		if size != 128 || binary.LittleEndian.Uint32(buffer[:4]) != sequence || binary.LittleEndian.Uint16(buffer[4:6]) != flag {
+			panic(fmt.Sprintf("expected FEC sequence %d and flag %x, got %x", sequence, flag, buffer[:6]))
+		}
+		return buffer[:size]
+	}
+	for index, sequence := range []uint32{0, 1, 2, 5, 6, 7} {
+		// A long final gap suppresses the first group's parity. A long earlier gap
+		// leaves the second group's originals available for its parity.
+		if index == 2 || index == 4 {
+			time.Sleep(600 * time.Millisecond)
+		}
+		payload[0] = byte(index)
+		if size, err := stream.Write(payload[:]); err != nil || size != len(payload) {
+			panic("Go sender failed to write timing fixture data")
+		}
+		packet := read(sequence, 0xf1)
+		if acknowledger.Input(packet[8:], kcp.IKCP_PACKET_REGULAR, true) != 0 || acknowledger.Recv(payload[:]) != len(payload) {
+			panic("Go peer failed to acknowledge timing fixture data")
+		}
+	}
+	read(8, 0xf2)
+	read(9, 0xf2)
+	fmt.Println("data 0 1 2 5 6 7; parity 8 9")
+}
+
 func echo(length int64) {
 	socket := localSocket()
 	defer socket.Close()
@@ -121,6 +172,10 @@ func echo(length int64) {
 func main() {
 	if len(os.Args) == 1 {
 		record()
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "timing" {
+		checkTiming()
 		return
 	}
 	if len(os.Args) != 3 || os.Args[1] != "echo" {
