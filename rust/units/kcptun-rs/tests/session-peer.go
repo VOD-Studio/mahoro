@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/metacubex/kcp-go"
@@ -19,8 +20,13 @@ func main() {
 		checkDeadLink()
 		return
 	}
+	if os.Args[1] == "congestion" || os.Args[1] == "congestion-fast" {
+		checkCongestion(os.Args[1] == "congestion-fast")
+		return
+	}
 	windowProbe := os.Args[1] == "window"
 	ackClocking := os.Args[1] == "ack"
+	lengthArgument, controlCongestion := strings.CutPrefix(os.Args[1], "cw:")
 	packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
@@ -41,7 +47,11 @@ func main() {
 	stream.SetDeadline(time.Now().Add(8 * time.Second))
 	stream.SetStreamMode(true)
 	stream.SetWriteDelay(false)
-	stream.SetNoDelay(0, 30, 2, 1)
+	noCongestion := 1
+	if controlCongestion {
+		noCongestion = 0
+	}
+	stream.SetNoDelay(0, 30, 2, noCongestion)
 	window := 4
 	if windowProbe {
 		window = 1
@@ -59,7 +69,7 @@ func main() {
 		checkAckClocking(stream)
 		return
 	}
-	length, err := strconv.ParseInt(os.Args[1], 10, 32)
+	length, err := strconv.ParseInt(lengthArgument, 10, 32)
 	if err != nil {
 		panic(err)
 	}
@@ -71,6 +81,108 @@ func main() {
 	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 		panic(err)
 	}
+}
+
+func checkCongestion(fast bool) {
+	const conv = 0xf382a163
+	var dataPackets [][]byte
+	var lastAck []byte
+	sender := kcp.NewKCP(conv, func(data []byte, size int) {
+		dataPackets = append(dataPackets, bytes.Clone(data[:size]))
+	})
+	receiver := kcp.NewKCP(conv, func(data []byte, size int) {
+		lastAck = bytes.Clone(data[:size])
+	})
+	resend := 2
+	if fast {
+		resend = 1
+	}
+	sender.NoDelay(0, 10, resend, 0)
+	receiver.NoDelay(0, 10, 2, 1)
+	sender.WndSize(12, 12)
+	receiver.WndSize(12, 12)
+	if sender.SetMtu(64) != 0 || receiver.SetMtu(64) != 0 {
+		panic("Go congestion fixture MTU rejected")
+	}
+	var payload [40]byte
+	for index := 0; index < 16; index++ {
+		payload[0] = byte(index)
+		if sender.Send(payload[:]) != 0 {
+			panic("Go congestion fixture write failed")
+		}
+	}
+	nextBatch := func(expected int) [][]byte {
+		deadline := time.Now().Add(2 * time.Second)
+		for len(dataPackets) < expected && time.Now().Before(deadline) {
+			sender.Update()
+			if len(dataPackets) < expected {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if len(dataPackets) != expected {
+			panic(fmt.Sprintf("Go congestion fixture emitted %d frames, expected %d", len(dataPackets), expected))
+		}
+		batch := dataPackets
+		dataPackets = nil
+		return batch
+	}
+	deliver := func(batch [][]byte) {
+		lastAck = nil
+		for _, packet := range batch {
+			if receiver.Input(packet, kcp.IKCP_PACKET_REGULAR, true) != 0 || receiver.Recv(payload[:]) != len(payload) {
+				panic("Go congestion fixture receive failed")
+			}
+		}
+		if lastAck == nil || sender.Input(lastAck, kcp.IKCP_PACKET_REGULAR, true) != 0 {
+			panic("Go congestion fixture failed to return cumulative ACK")
+		}
+	}
+	window := func() uint64 { return reflect.ValueOf(sender).Elem().FieldByName("cwnd").Uint() }
+	sender.Update()
+	if len(dataPackets) != 0 || window() != 1 {
+		panic("Go congestion initial flush did not establish a one-segment window")
+	}
+	for _, count := range []int{1, 2, 2, 2} {
+		deliver(nextBatch(count))
+	}
+	flight := nextBatch(4)
+	if window() != 4 {
+		panic("Go congestion avoidance did not reach a four-segment window")
+	}
+	if fast {
+		lastAck = nil
+		if receiver.Input(flight[1], kcp.IKCP_PACKET_REGULAR, true) != 0 || receiver.PeekSize() != -1 || lastAck == nil {
+			panic("Go congestion fixture did not acknowledge the reordered segment")
+		}
+		if sender.Input(lastAck, kcp.IKCP_PACKET_REGULAR, true) != 0 {
+			panic("Go sender rejected the selective ACK")
+		}
+		retry := nextBatch(1)
+		if window() != 3 {
+			panic("Go fast recovery did not reduce the window to three segments")
+		}
+		if receiver.Input(retry[0], kcp.IKCP_PACKET_REGULAR, true) != 0 {
+			panic("Go receiver rejected the retransmission")
+		}
+		for index := 0; index < 2; index++ {
+			if receiver.Recv(payload[:]) != len(payload) {
+				panic("Go receiver failed to recover two ordered segments")
+			}
+		}
+		if sender.Input(lastAck, kcp.IKCP_PACKET_REGULAR, true) != 0 {
+			panic("Go sender rejected the cumulative ACK")
+		}
+		nextBatch(1)
+		fmt.Println("bursts 1 2 2 2 4; fast recovery reduces to 3; next burst 1")
+		return
+	}
+	retransmissions := nextBatch(4)
+	if window() != 1 {
+		panic("Go timeout did not restore the one-segment window")
+	}
+	deliver(retransmissions)
+	nextBatch(2)
+	fmt.Println("bursts 1 2 2 2 4; timeout resets to 1; next burst 2")
 }
 
 func expectData(stream *kcp.UDPSession, text string) {

@@ -298,6 +298,81 @@ fn cumulative_ack_progress_requests_full_flush_over_ack_no_delay() {
     assert_eq!(&received, b"reply");
 }
 
+fn acknowledge_congestion_batch(
+    sender: &mut Session,
+    receiver: &mut Session,
+    batch: &[Vec<u8>],
+    now: u32,
+) {
+    for packet in batch {
+        receiver.input(now, packet).unwrap();
+    }
+    let mut bytes = [0; 160];
+    assert_eq!(receiver.read(&mut bytes), batch.len() * 40);
+    let acknowledgments = receiver.flush(now);
+    assert_eq!(acknowledgments.len(), 1);
+    assert_eq!(
+        sender.input(now + 1, &acknowledgments[0]).unwrap(),
+        Some(FlushMode::Full)
+    );
+}
+
+fn warm_congestion_window(fast_resend: u32) -> (Session, Session) {
+    let mut sender = Session::new(CONVERSATION, 64, 12, 12).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 12, 12).unwrap();
+    sender.set_congestion_control(true);
+    sender.tune_retransmission(false, 10, fast_resend);
+    assert_eq!(sender.write(&[7; 480]), 480);
+    assert!(sender.flush(0).is_empty());
+
+    // Each batch returns one cumulative ACK, even when it advances over several sends.
+    for (index, count) in [1, 2, 2, 2].into_iter().enumerate() {
+        let now = (index as u32 + 1) * 10;
+        let batch = sender.flush(now);
+        assert_eq!(batch.len(), count);
+        acknowledge_congestion_batch(&mut sender, &mut receiver, &batch, now + 1);
+    }
+    assert_eq!(sender.write(&[7; 280]), 280);
+    (sender, receiver)
+}
+
+#[test]
+fn congestion_uses_slow_start_then_avoidance_and_restarts_after_timeout() {
+    let (mut sender, mut receiver) = warm_congestion_window(2);
+    assert_eq!(sender.flush(50).len(), 4);
+    assert!(sender.flush(149).is_empty());
+    let retransmissions = sender.flush(150);
+    assert_eq!(retransmissions.len(), 4);
+    acknowledge_congestion_batch(&mut sender, &mut receiver, &retransmissions, 151);
+    assert_eq!(sender.flush(152).len(), 2);
+}
+
+#[test]
+fn fast_recovery_halves_the_flight_and_disabling_congestion_restores_the_flow_window() {
+    let (mut sender, mut receiver) = warm_congestion_window(1);
+    let batch = sender.flush(50);
+    assert_eq!(batch.len(), 4);
+    receiver.input(51, &batch[1]).unwrap();
+    let selective_ack = receiver.flush(51);
+    assert_eq!(
+        sender.input(52, &selective_ack[0]).unwrap(),
+        Some(FlushMode::Full)
+    );
+    let fast_retransmission = sender.flush(52);
+    assert_eq!(fast_retransmission.len(), 1);
+    let mut packet = fast_retransmission[0].as_slice();
+    assert_eq!(Segment::decode(&mut packet).unwrap().sequence, 7);
+
+    receiver.input(53, &fast_retransmission[0]).unwrap();
+    assert_eq!(receiver.read(&mut [0; 80]), 80);
+    let acknowledgment = receiver.flush(53);
+    sender.input(54, &acknowledgment[0]).unwrap();
+    // Two original segments remain outstanding, with one available slot in cwnd=3.
+    assert_eq!(sender.flush(54).len(), 1);
+    sender.set_congestion_control(false);
+    assert_eq!(sender.flush(55).len(), 7);
+}
+
 struct GoPeer {
     child: Child,
     output: BufReader<ChildStdout>,
@@ -520,9 +595,34 @@ fn pinned_go_push_clocks_an_ack_before_rust_sends_its_queued_data() {
     peer.finish();
 }
 
+#[test]
+#[ignore = "requires the pinned Go peer; see README.md"]
+fn pinned_go_congestion_trace_has_the_same_bursts_and_loss_transitions() {
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").expect("set KCPTUN_GO_SESSION_PEER");
+    for (argument, expected) in [
+        (
+            "congestion",
+            "bursts 1 2 2 2 4; timeout resets to 1; next burst 2",
+        ),
+        (
+            "congestion-fast",
+            "bursts 1 2 2 2 4; fast recovery reduces to 3; next burst 1",
+        ),
+    ] {
+        let output = Command::new(&executable).arg(argument).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Transfer {
     Clean,
+    Congestion,
     InitialTimeout,
     FastFeedback,
     AdaptiveTimeout,
@@ -532,7 +632,7 @@ enum Transfer {
 impl Transfer {
     fn withheld_sequence(self) -> Option<u32> {
         match self {
-            Self::Clean => None,
+            Self::Clean | Self::Congestion => None,
             Self::InitialTimeout | Self::FastFeedback => Some(0),
             Self::AdaptiveTimeout | Self::DelayedAdaptiveTimeout => Some(1),
         }
@@ -557,7 +657,12 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, transfer: Transfer) {
     let plain: Vec<_> = (0usize..5918)
         .map(|index| (index * 73 + index / 16) as u8)
         .collect();
-    let mut peer = GoPeer::start(executable, &plain.len().to_string());
+    let argument = if transfer == Transfer::Congestion {
+        format!("cw:{}", plain.len())
+    } else {
+        plain.len().to_string()
+    };
+    let mut peer = GoPeer::start(executable, &argument);
     let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
     assert!(target.ip().is_loopback());
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -568,6 +673,7 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, transfer: Transfer) {
 
     let mut session = Session::new(CONVERSATION, 128, 4, 4).unwrap();
     session.tune_retransmission(false, 30, 2);
+    session.set_congestion_control(transfer == Transfer::Congestion);
     let mut sent = 0;
     let mut received = Vec::new();
     let mut packet_buffer = [0; 1500];
@@ -684,14 +790,14 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, transfer: Transfer) {
                 );
             }
             Transfer::InitialTimeout => assert!((200..300).contains(&elapsed)),
-            Transfer::Clean => unreachable!(),
+            Transfer::Clean | Transfer::Congestion => unreachable!(),
         }
         eprintln!(
             "{transfer:?}: retransmitted after {elapsed} ms, warm RTT {warm_ack:?}, {} higher ACKs",
             higher_acks.len()
         );
     } else {
-        assert_eq!(transfer, Transfer::Clean);
+        assert!(matches!(transfer, Transfer::Clean | Transfer::Congestion));
     }
 }
 
@@ -701,6 +807,7 @@ fn pinned_go_stream_echo_drives_adaptive_and_fast_resends() {
     let executable = env::var_os("KCPTUN_GO_SESSION_PEER").expect("set KCPTUN_GO_SESSION_PEER");
     for transfer in [
         Transfer::Clean,
+        Transfer::Congestion,
         Transfer::InitialTimeout,
         Transfer::FastFeedback,
         Transfer::AdaptiveTimeout,

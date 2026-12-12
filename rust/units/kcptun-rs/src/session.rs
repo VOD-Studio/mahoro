@@ -11,6 +11,7 @@ const INITIAL_REMOTE_WINDOW: u16 = 32;
 const INITIAL_PROBE_WAIT: u32 = 500;
 const MAX_PROBE_WAIT: u32 = 120_000;
 const DEAD_LINK_TRANSMISSIONS: u32 = 20;
+const MIN_SLOW_START_THRESHOLD: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlushMode {
@@ -37,11 +38,74 @@ pub struct Session {
     window_probe: Option<WindowProbe>,
     dead_link: bool,
     retransmission: Retransmission,
+    congestion: Congestion,
 }
 
 struct WindowProbe {
     wait: u32,
     deadline: u32,
+}
+
+struct Congestion {
+    enabled: bool,
+    window: u32,
+    threshold: u32,
+    credit: u32,
+}
+
+impl Congestion {
+    fn effective_window(&self, flow_window: u32) -> u32 {
+        if self.enabled {
+            self.window.min(flow_window)
+        } else {
+            flow_window
+        }
+    }
+
+    fn acknowledge(&mut self, remote_window: u32, mss: u32) {
+        if !self.enabled || self.window >= remote_window {
+            return;
+        }
+        if self.window < self.threshold {
+            self.window += 1;
+            self.credit = self.credit.wrapping_add(mss);
+        } else {
+            self.credit = self.credit.max(mss);
+            self.credit = self.credit.wrapping_add(mss * mss / self.credit + mss / 16);
+            if self.window.wrapping_add(1).wrapping_mul(mss) <= self.credit {
+                self.window = self.credit.div_ceil(mss);
+            }
+        }
+        if self.window > remote_window {
+            self.window = remote_window;
+            self.credit = remote_window * mss;
+        }
+    }
+
+    fn recover_fast(&mut self, in_flight: u32, fast_resend: u32, mss: u32) {
+        self.threshold = (in_flight / 2).max(MIN_SLOW_START_THRESHOLD);
+        // The pinned Go engine uses the u32 maximum as the disabled fast threshold.
+        let threshold = if fast_resend == 0 {
+            u32::MAX
+        } else {
+            fast_resend
+        };
+        self.window = self.threshold.wrapping_add(threshold);
+        self.credit = self.window.wrapping_mul(mss);
+    }
+
+    fn recover_timeout(&mut self, send_window: u32, mss: u32) {
+        self.threshold = (send_window / 2).max(MIN_SLOW_START_THRESHOLD);
+        self.window = 1;
+        self.credit = mss;
+    }
+
+    fn ensure_minimum(&mut self, mss: u32) {
+        if self.enabled && self.window == 0 {
+            self.window = 1;
+            self.credit = mss;
+        }
+    }
 }
 
 struct Outgoing {
@@ -128,6 +192,12 @@ impl Session {
                 interval: 100,
                 fast_resend: 0,
             },
+            congestion: Congestion {
+                enabled: false,
+                window: 0,
+                threshold: MIN_SLOW_START_THRESHOLD,
+                credit: 0,
+            },
         })
     }
 
@@ -141,6 +211,11 @@ impl Session {
     /// Request an ACK flush whenever an incoming packet queues an acknowledgment.
     pub fn set_ack_no_delay(&mut self, enabled: bool) {
         self.ack_no_delay = enabled;
+    }
+
+    /// Enable the sender congestion window in addition to the flow-control windows.
+    pub fn set_congestion_control(&mut self, enabled: bool) {
+        self.congestion.enabled = enabled;
     }
 
     /// Queue up to one local send window of bytes. Returns progress for backpressure.
@@ -161,6 +236,12 @@ impl Session {
 
     pub fn pending_segments(&self) -> usize {
         self.queued.len() + self.in_flight.len()
+    }
+
+    fn oldest_send(&self) -> u32 {
+        self.in_flight
+            .front()
+            .map_or(self.next_send, |outgoing| outgoing.sequence)
     }
 
     /// Reports when any segment has reached 20 sends. The session remains usable and the status stays latched.
@@ -199,6 +280,7 @@ impl Session {
         }
         let mut last_ack = None;
         let mut flush_now = false;
+        let previous_una = self.oldest_send();
         while packet.len() >= HEADER_LEN {
             let segment = Segment::decode(&mut packet).ok_or_else(invalid_packet)?;
             if segment.conversation != self.conversation {
@@ -227,6 +309,12 @@ impl Session {
         }
         if let Some(timestamp) = last_ack {
             self.retransmission.record_ack(now, timestamp);
+        }
+        if before(previous_una, self.oldest_send()) {
+            self.congestion.acknowledge(
+                u32::from(self.remote_window),
+                (self.mtu - HEADER_LEN) as u32,
+            );
         }
         let mode = if flush_now {
             Some(FlushMode::Full)
@@ -345,11 +433,10 @@ impl Session {
             append(&mut packets, self.mtu, control);
         }
 
-        let window = self.send_window.min(usize::from(self.remote_window)) as u32;
-        let oldest = self
-            .in_flight
-            .front()
-            .map_or(self.next_send, |outgoing| outgoing.sequence);
+        let flow_window = self.send_window.min(usize::from(self.remote_window)) as u32;
+        let window = self.congestion.effective_window(flow_window);
+        let oldest = self.oldest_send();
+        let mss = (self.mtu - HEADER_LEN) as u32;
         let first_new_sequence = self.next_send;
         while before(self.next_send, oldest.wrapping_add(window)) {
             let Some(data) = self.queued.pop_front() else {
@@ -367,9 +454,12 @@ impl Session {
             self.next_send = self.next_send.wrapping_add(1);
         }
         if mode == FlushMode::AckOnly {
+            self.congestion.ensure_minimum(mss);
             return packets;
         }
         let sent_new = self.next_send != first_new_sequence;
+        let mut fast_recovery = false;
+        let mut timeout = false;
         for outgoing in &mut self.in_flight {
             let Some(payload) = outgoing.data.as_deref() else {
                 continue;
@@ -380,9 +470,11 @@ impl Session {
                     (fast_resend != 0 && count >= fast_resend) || (count > 0 && !sent_new)
                 });
                 if hinted {
+                    fast_recovery = true;
                     outgoing.fast_acks = None;
                     outgoing.resend_delay = self.retransmission.rto;
                 } else if !before(now, outgoing.resend_at) {
+                    timeout = true;
                     outgoing.fast_acks = Some(0);
                     let backoff = if self.retransmission.no_delay {
                         self.retransmission.rto / 2
@@ -411,6 +503,19 @@ impl Session {
                     ..control
                 },
             );
+        }
+        if self.congestion.enabled {
+            if fast_recovery {
+                self.congestion.recover_fast(
+                    self.next_send.wrapping_sub(oldest),
+                    self.retransmission.fast_resend,
+                    mss,
+                );
+            }
+            if timeout {
+                self.congestion.recover_timeout(window, mss);
+            }
+            self.congestion.ensure_minimum(mss);
         }
         packets
     }
