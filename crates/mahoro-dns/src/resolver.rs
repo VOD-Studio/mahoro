@@ -662,17 +662,22 @@ pub struct DnsResolver {
 impl DnsResolver {
     /// Creates a new [`DnsResolver`] from `config`.
     #[must_use]
-    pub fn new(config: ResolverConfig) -> Self {
+    pub fn new(mut config: ResolverConfig) -> Self {
         let global_ipv6 = Arc::new(AtomicBool::new(config.bootstrap_ipv6));
-        Self::with_global_ipv6(config, global_ipv6)
+        let dial_options = Arc::new(RwLock::new(std::mem::take(&mut config.dial_options)));
+        Self::with_global_options(config, global_ipv6, dial_options)
     }
 
-    fn with_global_ipv6(mut config: ResolverConfig, global_ipv6: Arc<AtomicBool>) -> Self {
+    fn with_global_options(
+        mut config: ResolverConfig,
+        global_ipv6: Arc<AtomicBool>,
+        dial_options: Arc<RwLock<DialOptions>>,
+    ) -> Self {
         let bootstrap = Arc::new(BootstrapResolver {
             servers: std::mem::take(&mut config.default_nameservers),
             ipv6: global_ipv6,
             prefer_h3: config.prefer_h3,
-            dial_options: RwLock::new(std::mem::take(&mut config.dial_options)),
+            dial_options,
             dhcp: DhcpPool::default(),
             doq: DoqPool::default(),
             dot: DotPool::default(),
@@ -801,7 +806,7 @@ impl DnsResolver {
         self.proxy_server.as_deref().unwrap_or(self)
     }
 
-    /// Creates an isolated resolver whose upstream connections use a single route.
+    /// Routes configured upstreams through one adapter. System DNS keeps the global socket policy.
     pub fn for_routed_nameservers(
         &self,
         mut servers: Vec<NameServer>,
@@ -811,7 +816,7 @@ impl DnsResolver {
         for server in &mut servers {
             server.tag = Some("outbound".to_owned());
         }
-        let mut resolver = Self::with_global_ipv6(
+        let mut resolver = Self::with_global_options(
             ResolverConfig {
                 nameservers: servers,
                 ipv6,
@@ -820,6 +825,7 @@ impl DnsResolver {
                 ..ResolverConfig::default()
             },
             self.bootstrap.ipv6.clone(),
+            self.bootstrap.dial_options.clone(),
         );
         resolver.follow_global_ipv6 = true;
         resolver.set_upstream_router(router);
@@ -1711,7 +1717,7 @@ struct BootstrapResolver {
     servers: Vec<NameServer>,
     ipv6: Arc<AtomicBool>,
     prefer_h3: bool,
-    dial_options: RwLock<DialOptions>,
+    dial_options: Arc<RwLock<DialOptions>>,
     cache: Arc<WireCache>,
     dhcp: DhcpPool,
     doq: DoqPool,

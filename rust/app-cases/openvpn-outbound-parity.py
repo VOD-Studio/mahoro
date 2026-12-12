@@ -116,6 +116,8 @@ def validate(binary, flavor, configured, home):
         ["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
         check=True, capture_output=True, text=True, timeout=5,
     ).stdout
+    unsupported_system = "OpenVPN System nameserver is unavailable" if flavor == "native" else ""
+    fallback_cases = {"remote-dns-system-host", "remote-dns-dhcp-interface"}
     for name, changes, error in (
         ("valid", {}, ""),
         ("defer-identity-check", {"cert": configured["ca"], "key": fixture_key}, ""),
@@ -124,8 +126,9 @@ def validate(binary, flavor, configured, home):
         ("transition", {"tran-window": -1}, "openvpn tran-window must be non-negative"),
         ("remote-dns-empty", {"remote-dns-resolve": True}, ""),
         ("remote-dns", {"remote-dns-resolve": True, "dns": ["10.42.9.1"]}, ""),
-        ("remote-dns-system", {"remote-dns-resolve": True, "dns": ["system"]},
-         "OpenVPN System nameserver is unavailable" if flavor == "native" else ""),
+        ("remote-dns-system", {"remote-dns-resolve": True, "dns": ["system"]}, ""),
+        ("remote-dns-system-host", {"remote-dns-resolve": True, "dns": ["system#DIRECT"]}, unsupported_system),
+        ("remote-dns-dhcp-interface", {"remote-dns-resolve": True, "dns": ["dhcp://system#DIRECT"]}, unsupported_system),
     ):
         proxies = [configured | changes]
         config = home / f"{name}.yaml"
@@ -137,7 +140,7 @@ def validate(binary, flavor, configured, home):
         )
         assert result.returncode == bool(error) and error in result.stdout + result.stderr, (name, result)
         used_fallback = fallback.exists() and bool(fallback.stat().st_size)
-        assert used_fallback == (name == "remote-dns-system" and flavor == "front"), (name, result)
+        assert used_fallback == (name in fallback_cases and flavor == "front"), (name, result)
 
 
 def exercise(binary, flavor, original, fixture, transport, proxied):
