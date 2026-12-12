@@ -149,7 +149,7 @@ func main() {
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
 	transport := openvpn.ProtoTCP
-	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" {
+	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" || mode == "udp-async-negotiate" {
 		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -235,7 +235,8 @@ func main() {
 		return
 	}
 	if negotiating {
-		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO); err != nil {
+		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate"
+		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO, earlyData); err != nil {
 			panic(err)
 		}
 		return
@@ -407,7 +408,7 @@ func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID 
 	return confirmExchange(fresh)
 }
 
-func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string) error {
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string, earlyData bool) error {
 	const primary = openvpn.CipherAES128GCM
 	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, compLZO)
 	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, compLZO, nil)
@@ -424,10 +425,6 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	if _, err := io.ReadFull(tlsStream, request); err != nil || string(request) != "PUSH_REQUEST\x00" {
 		return fmt.Errorf("expected PUSH_REQUEST: %v", err)
 	}
-	if _, err := tlsStream.Write([]byte("PUSH_REPLY,ifconfig-ipv6 fd42::17/64," +
-		"data-ciphers " + dataCipher + ":AES-128-GCM,push-continuation 1\x00INFO")); err != nil {
-		return err
-	}
 	keys, err := openvpn.DeriveClientKeyMaterial(sources, clientID, serverID, 24)
 	if err != nil {
 		return err
@@ -438,6 +435,19 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	}
 	channel, err := openvpn.NewDataChannel(reversed, dataCipher, dataAuth, 42, 0)
 	if err != nil {
+		return err
+	}
+	if earlyData {
+		wire, err := channel.Encrypt([]byte("queued before push"))
+		if err != nil {
+			return err
+		}
+		if err := mux.WriteDataPacket(context.Background(), wire); err != nil {
+			return err
+		}
+	}
+	if _, err := tlsStream.Write([]byte("PUSH_REPLY,ifconfig-ipv6 fd42::17/64," +
+		"data-ciphers " + dataCipher + ":AES-128-GCM,push-continuation 1\x00INFO")); err != nil {
 		return err
 	}
 	var ping []byte

@@ -76,6 +76,10 @@ impl<D: ConnectedDatagrams> AsyncUdpControl<D> {
         }
     }
 
+    pub fn local_session(&self) -> SessionId {
+        self.events.client.local_session()
+    }
+
     pub fn remote_session(&self) -> SessionId {
         self.remote
     }

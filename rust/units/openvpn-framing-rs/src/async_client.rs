@@ -1,0 +1,237 @@
+//! TLS negotiation and packet exchange on an asynchronous OpenVPN carrier.
+
+mod carrier;
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+
+use bytes::Bytes;
+use rustls::ClientConnection;
+
+pub use carrier::{Carrier, CarrierEvent};
+
+use crate::cipher_policy::CipherPolicy;
+use crate::client_control::{MAX_CONTROL_PAYLOAD, PeerReset};
+use crate::data_payload::DataPayload;
+use crate::invalid;
+use crate::key_method::{ClientRecord, RandomPair, ServerRecord};
+use crate::negotiation::{MAX_CONTROL_BUFFER, Negotiated, NegotiationOptions, finish_initial};
+use crate::push::PushStream;
+
+const MAX_QUEUED_DATA: usize = 256;
+
+pub struct AsyncClient<C> {
+    carrier: C,
+    tls: ClientConnection,
+    queued_data: VecDeque<Bytes>,
+    pub negotiated: Negotiated,
+}
+
+pub enum ClientEvent {
+    Data(DataPayload),
+    Control(Vec<u8>),
+    PeerReset(PeerReset),
+}
+
+impl<C: Carrier> AsyncClient<C> {
+    /// Negotiates addressing and data keys after the carrier exchanges its first resets.
+    pub async fn negotiate(
+        mut carrier: C,
+        mut tls: ClientConnection,
+        record: &ClientRecord<'_>,
+        policy: &CipherPolicy<'_>,
+        options: NegotiationOptions<'_>,
+    ) -> io::Result<Self> {
+        let sessions = carrier.session_ids();
+        let mut queued_data = VecDeque::new();
+        let mut initial = InitialTls {
+            carrier: &mut carrier,
+            tls: &mut tls,
+            queued_data: &mut queued_data,
+        };
+        initial.handshake().await?;
+        let (server, control) = initial.exchange_key_method(record).await?;
+        initial.write(b"PUSH_REQUEST\0").await?;
+        let mut pushes = PushStream::default();
+        let mut reply = pushes.input(&control)?;
+        let mut chunk = [0; 4096];
+        while reply.is_none() {
+            let count = initial.read(&mut chunk).await?;
+            reply = pushes.input(&chunk[..count])?;
+        }
+        let push = reply.expect("the loop waits for a complete push");
+        let negotiated = finish_initial(record, server, policy, options, sessions, push, pushes)?;
+        Ok(Self {
+            carrier,
+            tls,
+            queued_data,
+            negotiated,
+        })
+    }
+
+    pub async fn send_ip(&mut self, packet: &[u8]) -> io::Result<()> {
+        let encrypted = self.negotiated.encrypt_packet(packet)?;
+        self.carrier.send_data(encrypted.into()).await
+    }
+
+    pub async fn send_ping(&mut self) -> io::Result<()> {
+        let encrypted = self.negotiated.encrypt_ping()?;
+        self.carrier.send_data(encrypted.into()).await
+    }
+
+    /// Receives the next frame and leaves its handling to the caller.
+    /// Select on this method when the same task services outgoing application packets.
+    pub async fn next_carrier_event(&mut self) -> io::Result<Option<CarrierEvent>> {
+        if let Some(packet) = self.queued_data.pop_front() {
+            return Ok(Some(CarrierEvent::Data(packet)));
+        }
+        self.carrier.next_event().await
+    }
+
+    /// Consumes an event selected by the caller and flushes its control replies.
+    pub async fn handle_carrier_event(
+        &mut self,
+        event: CarrierEvent,
+    ) -> io::Result<Option<ClientEvent>> {
+        match event {
+            CarrierEvent::Data(packet) => match self.negotiated.decrypt_packet(&packet) {
+                Ok(payload) => Ok(Some(ClientEvent::Data(payload))),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+                Err(error) => Err(error),
+            },
+            CarrierEvent::Control(bytes) => {
+                feed_tls(&mut self.tls, &bytes)?;
+                self.carrier.send_pending_ack().await?;
+                flush_tls(&mut self.carrier, &mut self.tls).await?;
+                let mut plaintext = Vec::new();
+                match self.tls.reader().read_to_end(&mut plaintext) {
+                    Ok(_) => (),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(error) => return Err(error),
+                }
+                Ok((!plaintext.is_empty()).then_some(ClientEvent::Control(plaintext)))
+            }
+            CarrierEvent::ControlProgress => {
+                self.carrier.send_pending_ack().await?;
+                Ok(None)
+            }
+            CarrierEvent::PeerReset(reset) => Ok(Some(ClientEvent::PeerReset(reset))),
+        }
+    }
+
+    pub async fn write_control(&mut self, plaintext: &[u8]) -> io::Result<()> {
+        write_tls_plaintext(&mut self.carrier, &mut self.tls, plaintext).await
+    }
+}
+
+struct InitialTls<'a, C> {
+    carrier: &'a mut C,
+    tls: &'a mut ClientConnection,
+    queued_data: &'a mut VecDeque<Bytes>,
+}
+
+impl<C: Carrier> InitialTls<'_, C> {
+    async fn handshake(&mut self) -> io::Result<()> {
+        while self.tls.is_handshaking() {
+            self.receive().await?;
+        }
+        flush_tls(self.carrier, self.tls).await
+    }
+
+    async fn exchange_key_method(
+        &mut self,
+        record: &ClientRecord<'_>,
+    ) -> io::Result<(RandomPair, Vec<u8>)> {
+        self.write(&record.encode()).await?;
+        let mut buffer = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            match ServerRecord::decode(&buffer) {
+                Ok((server, control)) => return Ok((server.random, control.to_vec())),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    let count = self.read(&mut chunk).await?;
+                    if count > MAX_CONTROL_BUFFER - buffer.len() {
+                        return Err(invalid("OpenVPN key-method buffer exceeds 1 MiB"));
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn write(&mut self, plaintext: &[u8]) -> io::Result<()> {
+        write_tls_plaintext(self.carrier, self.tls, plaintext).await
+    }
+
+    async fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.tls.reader().read(output) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error),
+            }
+            self.receive().await?;
+        }
+    }
+
+    async fn receive(&mut self) -> io::Result<()> {
+        flush_tls(self.carrier, self.tls).await?;
+        match self.carrier.next_event().await? {
+            Some(CarrierEvent::Control(bytes)) => feed_tls(self.tls, &bytes)?,
+            Some(CarrierEvent::Data(packet)) => {
+                if self.queued_data.len() == MAX_QUEUED_DATA {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "OpenVPN early data queue is full",
+                    ));
+                }
+                self.queued_data.push_back(packet);
+            }
+            Some(CarrierEvent::ControlProgress) => (),
+            Some(CarrierEvent::PeerReset(_)) => {
+                return Err(invalid("OpenVPN peer reset during initial TLS exchange"));
+            }
+            None => return Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+        self.carrier.send_pending_ack().await
+    }
+}
+
+fn feed_tls(tls: &mut ClientConnection, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        if tls.read_tls(&mut bytes)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        tls.process_new_packets().map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+async fn flush_tls(carrier: &mut impl Carrier, tls: &mut ClientConnection) -> io::Result<()> {
+    let mut wire = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut wire)?;
+    }
+    for part in wire.chunks(MAX_CONTROL_PAYLOAD) {
+        carrier.send_control(part.to_vec()).await?;
+    }
+    Ok(())
+}
+
+async fn write_tls_plaintext(
+    carrier: &mut impl Carrier,
+    tls: &mut ClientConnection,
+    mut bytes: &[u8],
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = tls.writer().write(bytes)?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+        flush_tls(carrier, tls).await?;
+    }
+    Ok(())
+}

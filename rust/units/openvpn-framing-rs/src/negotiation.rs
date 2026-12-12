@@ -13,7 +13,7 @@ use crate::push::{PushReply, PushStream};
 use crate::{SessionId, invalid};
 pub use rekey::{RekeyExchange, Rekeyed, begin_rekey};
 
-const MAX_CONTROL_BUFFER: usize = 1 << 20;
+pub(crate) const MAX_CONTROL_BUFFER: usize = 1 << 20;
 
 pub struct Negotiated {
     pub push: PushReply,
@@ -98,6 +98,26 @@ pub fn negotiate_initial_with_options(
         push = pushes.input(&chunk[..count])?;
     }
     let push = push.expect("the loop waits for a complete push");
+    finish_initial(
+        record,
+        server_random,
+        policy,
+        options,
+        (client_session, server_session),
+        push,
+        pushes,
+    )
+}
+
+pub(crate) fn finish_initial(
+    record: &ClientRecord<'_>,
+    server_random: RandomPair,
+    policy: &CipherPolicy<'_>,
+    options: NegotiationOptions<'_>,
+    (client_session, server_session): (SessionId, SessionId),
+    push: PushReply,
+    pushes: PushStream,
+) -> io::Result<Negotiated> {
     if push.prefixes.is_empty() {
         return Err(invalid("OpenVPN push reply missing assigned address"));
     }

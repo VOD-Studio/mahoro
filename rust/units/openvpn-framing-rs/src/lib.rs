@@ -1,6 +1,7 @@
 //! OpenVPN control packet fields and length-prefixed TCP packets.
 
 pub mod acknowledgments;
+pub mod async_client;
 mod async_control;
 pub mod async_tcp_control;
 pub mod async_udp_control;

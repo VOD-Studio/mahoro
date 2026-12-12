@@ -1,12 +1,19 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use openvpn_framing_rs::async_client::{AsyncClient, Carrier as SessionCarrier, ClientEvent};
 use openvpn_framing_rs::async_tcp_control::{AsyncTcpControl, TcpEvent};
 use openvpn_framing_rs::async_udp_control::AsyncUdpControl;
+use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, MAX_CONTROL_PAYLOAD, Protection};
+use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
+use openvpn_framing_rs::data_payload::DataPayload;
+use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
+use openvpn_framing_rs::negotiation::NegotiationOptions;
 use openvpn_framing_rs::tls_auth::TlsAuth;
 use openvpn_framing_rs::tls_crypt::{Role, TlsCrypt};
 use openvpn_framing_rs::tls_crypt_v2::TlsCryptV2;
@@ -39,6 +46,118 @@ async fn async_udp_control_retransmits_the_initial_reset_and_first_tls_packet() 
         let version = if index % 2 == 0 { "12" } else { "13" };
         exchange_tls(&peer, mode, version, protection, true).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+async fn async_client_negotiates_keys_and_exchanges_interleaved_data() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let [_, _, (crypt, tcp_protection), (crypt_v2, udp_protection)] = protection_cases();
+    let (mut go_tcp, mut tcp_output, address, tcp_tls) =
+        spawn_peer(&peer, &[crypt, "13", "async-negotiate"]);
+    let socket = TcpStream::connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, tcp_protection, 1_700_000_000).unwrap();
+    let tcp = AsyncTcpControl::establish(socket, state).await.unwrap();
+    let _tcp_client =
+        negotiate_and_exchange(tcp, tcp_tls, Transport::Tcp, DataCipher::Aes192Gcm, "").await;
+    finish_peer(&mut go_tcp, &mut tcp_output);
+
+    let (mut go_udp, mut udp_output, address, udp_tls) =
+        spawn_peer(&peer, &[crypt_v2, "12", "udp-async-negotiate", "SHA512"]);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, udp_protection, 1_700_000_000).unwrap();
+    let udp = AsyncUdpControl::establish(socket, state).await.unwrap();
+    let _udp_client = negotiate_and_exchange(
+        udp,
+        udp_tls,
+        Transport::Udp,
+        DataCipher::Aes192Cbc,
+        "SHA512",
+    )
+    .await;
+    finish_peer(&mut go_udp, &mut udp_output);
+}
+
+async fn negotiate_and_exchange<C: SessionCarrier>(
+    carrier: C,
+    tls: ClientConnection,
+    transport: Transport,
+    expected: DataCipher,
+    auth: &str,
+) -> AsyncClient<C> {
+    let policy = CipherPolicy {
+        primary: DataCipher::Aes128Gcm,
+        preferred: &[DataCipher::Aes128Gcm, expected],
+        fallback: None,
+    };
+    let options = install_options(transport, policy.primary, auth, false).unwrap();
+    let peer_info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
+    let record = ClientRecord {
+        pre_master: &[0x5f; 48],
+        random: &RandomPair {
+            first: [0x28; 32],
+            second: [0x56; 32],
+        },
+        options: options.as_bytes(),
+        username: b"fixture",
+        password: b"fixture-password",
+        peer_info: peer_info.as_bytes(),
+    };
+    let mut client = AsyncClient::negotiate(
+        carrier,
+        tls,
+        &record,
+        &policy,
+        NegotiationOptions {
+            auth,
+            comp_lzo: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.negotiated.cipher, expected);
+    assert_eq!(client.negotiated.push.peer_id, 42);
+    assert_eq!(
+        client.negotiated.push.prefixes,
+        ["10.42.0.17/24", "fd42::17/64"].map(|network| network.parse().unwrap())
+    );
+    assert_eq!(
+        client.negotiated.auth_pending_timeout,
+        Some(Duration::from_secs(75))
+    );
+    assert_eq!(client.negotiated.control_remainder, b"INFO");
+    let queued = client.next_carrier_event().await.unwrap().unwrap();
+    let Some(ClientEvent::Data(DataPayload::Ip(queued))) =
+        client.handle_carrier_event(queued).await.unwrap()
+    else {
+        panic!("expected data before final push")
+    };
+    assert_eq!(queued, b"queued before push");
+    client.write_control(b"client-control\0").await.unwrap();
+    client.send_ip(b"client data key").await.unwrap();
+    let mut control = Vec::new();
+    let mut data = None;
+    while control.len() < b"_continued\0".len() || data.is_none() {
+        let event = client.next_carrier_event().await.unwrap().unwrap();
+        match client.handle_carrier_event(event).await.unwrap() {
+            Some(ClientEvent::Data(DataPayload::Ip(packet))) => data = Some(packet),
+            Some(ClientEvent::Control(bytes)) => control.extend(bytes),
+            None => (),
+            _ => panic!("unexpected event during application traffic"),
+        }
+    }
+    assert_eq!(control, b"_continued\0");
+    assert_eq!(data.unwrap(), b"server data key");
+    client.write_control(&[0x7f]).await.unwrap();
+    client
+}
+
+fn finish_peer(go: &mut Child, stdout: &mut BufReader<ChildStdout>) {
+    let mut confirmed = String::new();
+    stdout.read_line(&mut confirmed).unwrap();
+    assert_eq!(confirmed.trim_end(), "confirmed");
+    assert!(go.wait().unwrap().success());
 }
 
 enum Carrier {
@@ -77,38 +196,22 @@ impl Carrier {
 }
 
 async fn exchange_tls(peer: &OsStr, mode: &str, version: &str, protection: Protection, udp: bool) {
-    let mut command = Command::new(peer);
-    command.args([mode, version]);
-    if udp {
-        command.arg("udp-stream");
-    }
-    let mut go = command.stdout(Stdio::piped()).spawn().unwrap();
-    let mut output = BufReader::new(go.stdout.take().unwrap());
-    let mut ready = String::new();
-    output.read_line(&mut ready).unwrap();
-    let (address, root) = ready.trim_end().split_once('\t').unwrap();
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(hex::decode(root).unwrap()))
-        .unwrap();
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut tls = ClientConnection::new(
-        Arc::new(config),
-        ServerName::try_from("openvpn.fixture.test").unwrap(),
-    )
-    .unwrap();
+    let args = if udp {
+        &[mode, version, "udp-stream"][..]
+    } else {
+        &[mode, version][..]
+    };
+    let (mut go, mut output, address, mut tls) = spawn_peer(peer, args);
     let state = ClientControl::new(LOCAL, protection, 1_700_000_000).unwrap();
     let start = Instant::now();
     let mut carrier = if udp {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.connect(address).await.unwrap();
+        socket.connect(&address).await.unwrap();
         let established = AsyncUdpControl::establish(socket, state).await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(850), "{mode}");
         Carrier::Udp(established)
     } else {
-        let socket = TcpStream::connect(address).await.unwrap();
+        let socket = TcpStream::connect(&address).await.unwrap();
         Carrier::Tcp(AsyncTcpControl::establish(socket, state).await.unwrap())
     };
     assert_eq!(carrier.remote_session(), REMOTE);
@@ -143,6 +246,32 @@ async fn exchange_tls(peer: &OsStr, mode: &str, version: &str, protection: Prote
     output.read_line(&mut confirmed).unwrap();
     assert_eq!(confirmed.trim_end(), "confirmed", "{mode} TLS {version}");
     assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+}
+
+fn spawn_peer(
+    peer: &OsStr,
+    args: &[&str],
+) -> (Child, BufReader<ChildStdout>, String, ClientConnection) {
+    let mut command = Command::new(peer);
+    command.args(args);
+    let mut go = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut output = BufReader::new(go.stdout.take().unwrap());
+    let mut ready = String::new();
+    output.read_line(&mut ready).unwrap();
+    let (address, root) = ready.trim_end().split_once('\t').unwrap();
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(hex::decode(root).unwrap()))
+        .unwrap();
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tls = ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from("openvpn.fixture.test").unwrap(),
+    )
+    .unwrap();
+    (go, output, address.to_owned(), tls)
 }
 
 async fn flush_tls(carrier: &mut Carrier, tls: &mut ClientConnection) {

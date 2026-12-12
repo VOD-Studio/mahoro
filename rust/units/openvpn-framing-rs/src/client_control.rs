@@ -151,6 +151,10 @@ impl ClientControl {
             .transpose()
     }
 
+    pub(crate) fn local_session(&self) -> SessionId {
+        self.local
+    }
+
     pub fn pending_peer_reset(&self) -> Option<PeerReset> {
         self.peer_reset
     }

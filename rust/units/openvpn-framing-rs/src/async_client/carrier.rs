@@ -1,0 +1,62 @@
+use std::future::Future;
+use std::io;
+
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::SessionId;
+pub use crate::async_control::CarrierEvent;
+use crate::async_tcp_control::AsyncTcpControl;
+use crate::async_udp_control::{AsyncUdpControl, ConnectedDatagrams};
+
+pub trait Carrier: Send {
+    fn session_ids(&self) -> (SessionId, SessionId);
+    fn next_event(&mut self) -> impl Future<Output = io::Result<Option<CarrierEvent>>> + Send;
+    fn send_pending_ack(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+    fn send_control(&mut self, bytes: Vec<u8>) -> impl Future<Output = io::Result<()>> + Send;
+    fn send_data(&mut self, packet: Bytes) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Carrier for AsyncTcpControl<T> {
+    fn session_ids(&self) -> (SessionId, SessionId) {
+        (self.local_session(), self.remote_session())
+    }
+
+    async fn next_event(&mut self) -> io::Result<Option<CarrierEvent>> {
+        AsyncTcpControl::next_event(self).await
+    }
+
+    async fn send_pending_ack(&mut self) -> io::Result<()> {
+        AsyncTcpControl::send_pending_ack(self).await
+    }
+
+    async fn send_control(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        AsyncTcpControl::send_control(self, bytes).await
+    }
+
+    async fn send_data(&mut self, packet: Bytes) -> io::Result<()> {
+        AsyncTcpControl::send_data(self, packet).await
+    }
+}
+
+impl<D: ConnectedDatagrams> Carrier for AsyncUdpControl<D> {
+    fn session_ids(&self) -> (SessionId, SessionId) {
+        (self.local_session(), self.remote_session())
+    }
+
+    async fn next_event(&mut self) -> io::Result<Option<CarrierEvent>> {
+        AsyncUdpControl::next_event(self).await.map(Some)
+    }
+
+    async fn send_pending_ack(&mut self) -> io::Result<()> {
+        AsyncUdpControl::send_pending_ack(self).await
+    }
+
+    async fn send_control(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        AsyncUdpControl::send_control(self, bytes).await
+    }
+
+    async fn send_data(&mut self, packet: Bytes) -> io::Result<()> {
+        AsyncUdpControl::send_data(self, &packet).await
+    }
+}

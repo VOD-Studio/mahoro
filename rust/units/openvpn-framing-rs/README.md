@@ -248,6 +248,8 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 
 `async_udp_control::AsyncUdpControl` exposes the same events on connected datagrams. It wakes at the one-second retransmission deadline while awaiting a packet. Four pinned Go loopbacks each withhold the first reset and TLS record before transferring 12 KiB each way. Run the `async_carriers` target with the same `OPENVPN_TCP_TLS_GO_PEER` binary as `tcp_control`.
 
+`async_client::AsyncClient` drives rustls on either carrier, exchanges key-method records, negotiates the push reply and opens the data epoch. It retains a bounded queue of packets received before negotiation completes. Pinned AEAD/TCP and CBC/UDP loopbacks send an encrypted packet before the final PUSH segment, then exchange protected application data while an interleaved TLS record remains readable. The same `async_carriers` target runs this check.
+
 ## Data channel compression framing and ping
 
 `NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)
