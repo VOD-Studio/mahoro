@@ -2,7 +2,7 @@
 """Check configured DNS routes inside a local authenticated OpenVPN tunnel."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 from pathlib import Path
 import runpy
@@ -10,6 +10,7 @@ import socket
 import socketserver
 import struct
 import tempfile
+import time
 
 
 CASES = Path(__file__).resolve().parent
@@ -22,6 +23,7 @@ TRUNCATED = "truncate.openvpn.fixture"
 NAMESERVER = "openvpn.fixture"
 RULE_NAME = "reroute.openvpn.fixture"
 RULE_IP = "10.42.9.17"
+PROTOCOLS = ("udp", "tcp", "tls", "https")
 
 
 class GlobalDNS(socketserver.BaseRequestHandler):
@@ -40,7 +42,7 @@ class GlobalDNS(socketserver.BaseRequestHandler):
         udp.sendto(reply, self.client_address)
 
 
-def exercise(binary, flavor, fixture, protocol, transport):
+def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True):
     ctl, mixed = vpn["free_ports"](2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-dns-")))
@@ -67,13 +69,20 @@ def exercise(binary, flavor, fixture, protocol, transport):
             config["hosts"][NAMESERVER] = v4["ip"]
             config["tls"] = {"custom-certifactes": [details["ca"]]}
             options["dns"] = [f"tls://{NAMESERVER}:{details['dot']}#DIRECT"]
+        if protocol == "https":
+            config["hosts"][NAMESERVER] = v4["ip"]
+            if trusted:
+                config["tls"] = {"custom-certifactes": [details["ca"]]}
+            options["dns"] = [
+                f"https://doh-fixture:local-doh-password@{NAMESERVER}:{details['doh']}/private/dns-query#DIRECT",
+            ]
         name = options["name"]
         config["rules"] = [
             *(f"DOMAIN,{host},{name}" for host in (V4_NAME, V6_NAME, TRUNCATED)),
             f"IP-CIDR,{v4['ip']}/32,{name},no-resolve", f"IP-CIDR,{RULE_IP}/32,{name}", "MATCH,REJECT",
         ]
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        stack.enter_context(vpn["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
+        daemon_home = stack.enter_context(vpn["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
         vpn["reload"](ctl, config)
         peer_log = home / f"peer-{transport}.log"
 
@@ -84,6 +93,28 @@ def exercise(binary, flavor, fixture, protocol, transport):
         tcp(v4["ip"], v4["tcp"])
         assert vpn["line"](process) == "authenticated"
         assert not peer_log.read_text(), "a literal destination issued a DNS request"
+        if not trusted:
+            with vpn["socks_tcp"](mixed, V4_NAME, v4["tcp"]) as sock:
+                sock.settimeout(8)
+                with suppress(ConnectionResetError, BrokenPipeError):
+                    sock.sendall(b"DoH certificate validation is required")
+                    assert not sock.recv(1), "an untrusted DoH answer was accepted"
+            deadline = time.monotonic() + 2
+            peer_error = "bad certificate" if flavor == "go" else "TLS handshake error"
+            while True:
+                trace = peer_log.read_text()
+                if peer_error in trace:
+                    break
+                assert time.monotonic() < deadline, trace
+                time.sleep(0.02)
+            assert "dns https " not in trace, trace
+            if flavor != "go":
+                daemon_log = (daemon_home / "process.log").read_text()
+                assert "invalid peer certificate: UnknownIssuer" in daemon_log, daemon_log
+            assert not global_dns.questions, global_dns.questions
+            assert not fallback.exists() or not fallback.stat().st_size, fallback
+            print(f"{flavor}: HTTP/2 DoH rejects an untrusted server CA", flush=True)
+            return
         tcp(V4_NAME, v4["tcp"])
         tcp(V6_NAME, v6["tcp"])
         wg["check_udp"](mixed, [dict(v4, ip=V4_NAME, answer=v4["ip"]),
@@ -117,14 +148,19 @@ def main():
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
-    parser.add_argument("--protocol", choices=("udp", "tcp", "tls"), action="append")
+    parser.add_argument("--protocol", choices=PROTOCOLS, action="append")
     parser.add_argument("--transport", choices=("tcp", "udp"), action="append")
     args = parser.parse_args()
+    protocols = args.protocol or PROTOCOLS
+    transports = args.transport or ("tcp", "udp")
     for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
         if candidate:
-            for transport in args.transport or ("tcp", "udp"):
-                for protocol in args.protocol or ("udp", "tcp", "tls"):
+            for transport in transports:
+                for protocol in protocols:
                     exercise(str(candidate.resolve()), flavor, str(args.peer.resolve()), protocol, transport)
+            if "https" in protocols:
+                exercise(str(candidate.resolve()), flavor, str(args.peer.resolve()), "https",
+                         transports[0], trusted=False)
 
 
 if __name__ == "__main__":

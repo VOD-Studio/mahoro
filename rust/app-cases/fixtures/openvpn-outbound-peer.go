@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -19,6 +20,7 @@ import (
 	"log"
 	"math/big"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"github.com/metacubex/mihomo/transport/openvpn"
 	"github.com/metacubex/mipstack"
 	"github.com/miekg/dns"
+	"golang.org/x/net/http2"
 )
 
 const (
@@ -59,15 +62,16 @@ func main() {
 	check(stack.Start())
 	targets := []echo{serveEcho(ctx, stack, v4.Addr()), serveEcho(ctx, stack, v6.Addr())}
 	cert, ca := certificate()
-	var resolver, dot int
+	var resolver, dot, doh int
 	if len(os.Args) == 3 {
 		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert)
+		doh = serveDoH(ctx, stack, v4.Addr(), v6.Addr(), cert)
 	}
 	var packets openvpn.PacketIO
 	publish := func(port int) {
 		check(json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"port": port, "ca": string(ca), "targets": targets, "cipher": cipher,
-			"dns": resolver, "dot": dot,
+			"dns": resolver, "dot": dot, "doh": doh,
 		}))
 	}
 	if transport == "tcp" {
@@ -197,6 +201,49 @@ func serveDNS(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cer
 		}
 	}()
 	return port, plainTLS.Addr().(*net.TCPAddr).Port
+}
+
+func serveDoH(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert tls.Certificate) int {
+	listener, err := stack.ListenTCP(ctx, "tcp4", netip.AddrPortFrom(v4, 0))
+	check(err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	const hostname = "openvpn.fixture"
+	server := &http.Server{
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		ReadHeaderTimeout: 3 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.TLS == nil || r.ProtoMajor != 2 || r.TLS.NegotiatedProtocol != "h2" ||
+				r.TLS.ServerName != hostname || r.Host != fmt.Sprintf("%s:%d", hostname, port) ||
+				r.Method != http.MethodGet || r.URL.Path != "/private/dns-query" ||
+				r.Header.Get("Accept") != "application/dns-message" || len(r.URL.Query()) != 1 {
+				http.Error(w, "unexpected DoH request", http.StatusBadRequest)
+				return
+			}
+			user, password, ok := r.BasicAuth()
+			if !ok || user != "doh-fixture" || password != "local-doh-password" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			wire, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+			if err != nil || len(wire) < 12 || binary.BigEndian.Uint16(wire) != 0 {
+				http.Error(w, "invalid DoH query", http.StatusBadRequest)
+				return
+			}
+			reply := dnsReply(wire, "https", v4, v6)
+			if reply == nil {
+				http.Error(w, "invalid DoH question", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			_, _ = w.Write(reply)
+		}),
+	}
+	check(http2.ConfigureServer(server, &http2.Server{}))
+	server.TLSConfig.NextProtos = []string{"h2"}
+	go func() {
+		_ = server.Serve(tls.NewListener(listener, server.TLSConfig))
+	}()
+	return port
 }
 
 func exchangeDNSStream(stream net.Conn, network string, v4, v6 netip.Addr) {

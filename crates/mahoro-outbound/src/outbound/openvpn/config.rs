@@ -152,7 +152,10 @@ impl Config {
                 .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
             if !matches!(
                 server.protocol,
-                NameServerProtocol::Udp | NameServerProtocol::Tcp | NameServerProtocol::Tls
+                NameServerProtocol::Udp
+                    | NameServerProtocol::Tcp
+                    | NameServerProtocol::Tls
+                    | NameServerProtocol::Https
             ) {
                 return Err(format!(
                     "OpenVPN {:?} nameserver is unavailable",
