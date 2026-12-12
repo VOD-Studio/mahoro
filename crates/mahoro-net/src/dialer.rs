@@ -508,7 +508,7 @@ pub fn apply_listener_socket_options(
     let bind_interface = local
         .is_none_or(|address| crate::interfaces::is_global_unicast(address.ip()))
         && !peer.is_some_and(|ip| ip.is_loopback());
-    apply_platform_options(socket, options, peer, bind_interface)
+    apply_platform_options(socket, options, peer, bind_interface, true)
 }
 
 /// Applies outbound dial socket policy before connecting to the destination.
@@ -517,12 +517,8 @@ pub fn apply_connect_socket_options(
     options: &DialOptions,
     peer: IpAddr,
 ) -> io::Result<()> {
-    apply_platform_options(
-        socket,
-        options,
-        Some(peer),
-        crate::interfaces::is_global_unicast(peer),
-    )
+    let global_unicast = crate::interfaces::is_global_unicast(peer);
+    apply_platform_options(socket, options, Some(peer), global_unicast, global_unicast)
 }
 
 fn apply_platform_options(
@@ -530,17 +526,20 @@ fn apply_platform_options(
     opts: &DialOptions,
     peer: Option<IpAddr>,
     bind_interface: bool,
+    apply_mark: bool,
 ) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
     {
-        let mark = opts.routing_mark.filter(|&mark| mark != 0);
-        #[cfg(target_os = "linux")]
-        let mark = mark.or_else(|| {
-            let mark = TUN_OUTPUT_MARK.load(Ordering::Acquire);
-            (mark != 0).then_some(mark)
-        });
-        if let Some(mark) = mark {
-            sock.set_mark(mark)?;
+        if apply_mark {
+            let mark = opts.routing_mark.filter(|&mark| mark != 0);
+            #[cfg(target_os = "linux")]
+            let mark = mark.or_else(|| {
+                let mark = TUN_OUTPUT_MARK.load(Ordering::Acquire);
+                (mark != 0).then_some(mark)
+            });
+            if let Some(mark) = mark {
+                sock.set_mark(mark)?;
+            }
         }
         if bind_interface {
             let configured = opts
@@ -562,7 +561,7 @@ fn apply_platform_options(
     #[cfg(not(target_os = "linux"))]
     let _ = peer;
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
-    let _ = (sock, opts, bind_interface);
+    let _ = (sock, opts, bind_interface, apply_mark);
     Ok(())
 }
 
