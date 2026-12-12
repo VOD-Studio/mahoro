@@ -1,8 +1,9 @@
-//! Datagram-driven client control state for the initial OpenVPN key epoch.
+//! Datagram-driven client control state for OpenVPN key epochs.
 
 use std::io;
 use std::time::Instant;
 
+use crate::data_epochs::next_key_id;
 use crate::receive_window::ReceiveWindow;
 use crate::replay::ReplayWindow;
 use crate::tls_auth::TlsAuth;
@@ -65,10 +66,18 @@ pub enum Event {
     Payload(Vec<u8>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerReset {
+    pub key_id: u8,
+    pub received_at: Instant,
+}
+
 pub struct ClientControl {
     local: SessionId,
     remote: Option<SessionId>,
     started: bool,
+    key_id: u8,
+    peer_reset: Option<PeerReset>,
     writer: PacketWriter,
     transmit: Transmit,
     receive: ReceiveWindow<Event>,
@@ -87,6 +96,8 @@ impl ClientControl {
             local,
             remote: None,
             started: false,
+            key_id: 0,
+            peer_reset: None,
             writer: PacketWriter {
                 protection,
                 packet_id: 0,
@@ -140,6 +151,26 @@ impl ClientControl {
             .transpose()
     }
 
+    pub fn pending_peer_reset(&self) -> Option<PeerReset> {
+        self.peer_reset
+    }
+
+    /// Adopts the saved soft reset after the caller drains the previous TLS stream.
+    pub fn respond_to_peer_reset(&mut self) -> io::Result<Vec<u8>> {
+        let reset = self.peer_reset.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "no OpenVPN peer soft reset is pending",
+            )
+        })?;
+        self.key_id = reset.key_id;
+        self.transmit.begin_epoch(reset.key_id);
+        self.receive = ReceiveWindow::new(1);
+        self.transmit.queue_acknowledgment(0);
+        let packet = self.transmit.send(ControlOpcode::SoftReset, Vec::new())?;
+        self.writer.encode(&packet)
+    }
+
     pub fn retransmit(&mut self) -> io::Result<Vec<Vec<u8>>> {
         self.transmit
             .retransmit()
@@ -172,7 +203,6 @@ impl ClientControl {
 
     fn accept(&mut self, packet: ControlPacket<'_>, protection: Option<(u32, u32)>, now: Instant) {
         if !self.started
-            || packet.key_id != 0
             || packet.local_session == [0; 8]
             || (!packet.ack_ids.is_empty() && packet.ack_remote_session != self.local)
         {
@@ -186,7 +216,23 @@ impl ClientControl {
             if packet.local_session != remote {
                 return;
             }
-        } else if !reset || packet.message_id != 0 {
+        } else if !reset || packet.message_id != 0 || packet.key_id != self.key_id {
+            return;
+        }
+        if packet.opcode == ControlOpcode::SoftReset {
+            if packet.key_id == next_key_id(self.key_id)
+                && packet.message_id == 0
+                && self.admit(protection, now)
+            {
+                self.peer_reset.get_or_insert(PeerReset {
+                    key_id: packet.key_id,
+                    received_at: now,
+                });
+                self.transmit.acknowledge_ids(&packet.ack_ids);
+            }
+            return;
+        }
+        if packet.key_id != self.key_id || (reset && self.key_id != 0) {
             return;
         }
         let event = match packet.opcode {

@@ -110,7 +110,11 @@ impl Transmit {
         {
             return;
         }
-        for id in &packet.ack_ids {
+        self.acknowledge_ids(&packet.ack_ids);
+    }
+
+    pub(crate) fn acknowledge_ids(&mut self, ids: &[u32]) {
+        for id in ids {
             self.pending.remove(id);
         }
     }

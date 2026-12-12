@@ -51,8 +51,8 @@ func (*packetPipe) LocalAddr() net.Addr  { return nil }
 func (*packetPipe) RemoteAddr() net.Addr { return nil }
 
 func main() {
-	if len(os.Args) != 2 {
-		panic("expected key mode")
+	if len(os.Args) != 2 && (len(os.Args) != 3 || os.Args[2] != "rekey") {
+		panic("expected key mode and optional rekey case")
 	}
 	deadline := time.AfterFunc(10*time.Second, func() {
 		fmt.Fprintln(os.Stderr, "OpenVPN fixture timed out")
@@ -95,6 +95,12 @@ func main() {
 	if _, err := channel.Send(ctx, openvpn.PControlHardResetServerV2, nil); err != nil {
 		panic(err)
 	}
+	if len(os.Args) == 3 {
+		if err := exchangeRekeys(ctx, channel, pipe, crypt, local, remote); err != nil {
+			panic(err)
+		}
+		return
+	}
 	for index, expected := range [][]byte{bytes.Repeat([]byte{0x3a}, 1100), []byte("client second")} {
 		packet, err := channel.Read(ctx)
 		if err != nil || packet.MessageID != uint32(index+1) || !bytes.Equal(packet.Payload, expected) {
@@ -109,4 +115,53 @@ func main() {
 	if _, err := channel.Read(ctx); err != io.EOF || channel.PendingMessages() != 0 {
 		panic(fmt.Sprintf("expected all outbound messages acknowledged and peer EOF: %v", err))
 	}
+}
+
+func exchangeRekeys(ctx context.Context, channel *openvpn.ControlChannel, pipe *packetPipe, crypt openvpn.ControlCryptor, local, remote openvpn.SessionID) error {
+	for epoch := uint8(1); epoch <= 2; epoch++ {
+		if _, err := channel.Send(ctx, openvpn.PControlV1, []byte("retiring TLS data")); err != nil {
+			return err
+		}
+		channel.AdoptKeyID(epoch)
+		if err := channel.SendSoftReset(ctx); err != nil {
+			return err
+		}
+		if err := channel.RetransmitPending(ctx); err != nil {
+			return err
+		}
+		wire, err := pipe.ReadPacket(ctx)
+		if err != nil {
+			return err
+		}
+		reset, id, _, err := openvpn.DecodeControlPacket(crypt, wire)
+		if err != nil {
+			return err
+		}
+		if reset.Opcode != openvpn.PControlSoftResetV1 || reset.KeyID != epoch || reset.MessageID != 0 ||
+			reset.LocalSession != remote || reset.AckRemoteSession != local || len(reset.AckIDs) != 1 || reset.AckIDs[0] != 0 {
+			return fmt.Errorf("incorrect soft reset answer for epoch %d", epoch)
+		}
+		if crypt != nil && id != 3+4*uint32(epoch-1) {
+			return fmt.Errorf("protected packet ID %d reset on epoch %d", id, epoch)
+		}
+		channel.MarkReceived(0)
+		channel.QueueAck(0)
+		first, err := channel.Read(ctx)
+		if err != nil || first.MessageID != 1 || string(first.Payload) != "new client TLS data" {
+			return fmt.Errorf("first client payload after rekey: %v", err)
+		}
+		for _, payload := range []string{"server TLS 1", "server TLS 2"} {
+			if _, err := channel.Send(ctx, openvpn.PControlV1, []byte(payload)); err != nil {
+				return err
+			}
+		}
+		last, err := channel.Read(ctx)
+		if err != nil || last.MessageID != 2 || string(last.Payload) != "new epoch confirmed" || channel.PendingMessages() != 0 {
+			return fmt.Errorf("expected all rekey traffic acknowledged: %v", err)
+		}
+		if err := channel.SendAck(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }

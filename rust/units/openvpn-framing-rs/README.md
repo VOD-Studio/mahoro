@@ -103,6 +103,8 @@ cmp "$unit/tests/go-replay.tsv" "$scratch/go-replay.tsv"
 
 `client_control::ClientControl` combines the initial client/server reset, reliable queues, authenticated packet sequencing and ACKs. It accepts complete datagrams and lets a transport drive I/O. The live pinned Go control peer covers plain, tls-auth, tls-crypt and tls-crypt-v2. Each mode recovers a dropped client reset, retransmits a missing 1,100-byte control message, and delivers reordered server messages exactly once. Both peers finish with empty transmit queues. The fixture uses in-memory pipes.
 
+The same peer initiates two consecutive soft resets per protection mode. The next reset is held while the previous TLS payload drains. Adopting it starts the reliable sequence at zero, acknowledges the peer's reset and preserves the outer protection counters. The loopback drops the first client answer, then verifies its retransmit and reorders two control records of the new epoch.
+
 ```sh
 GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
   build -mod=readonly -o "$scratch/control-peer" "$unit/tests/control-peer.go"
