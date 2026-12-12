@@ -231,7 +231,7 @@ func main() {
 			continue
 		}
 		if traceMTU {
-			fmt.Fprintf(os.Stderr, "ip packet %d\n", len(ip))
+			fmt.Fprintf(os.Stderr, "ip packet v%d %d\n", ip[0]>>4, len(ip))
 		}
 		_, err = stack.Write([][]byte{ip}, 0)
 		check(err)

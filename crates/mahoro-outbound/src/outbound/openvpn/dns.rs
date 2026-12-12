@@ -55,6 +55,7 @@ impl UpstreamRouter for TunnelRoute {
     ) -> DnsIo<'a, Box<dyn DnsDatagram>> {
         Box::pin(async move {
             let link = self.link()?;
+            link.check_udp_target(peer)?;
             let socket = link.stack.bind_udp().await?;
             Ok(Box::new(TunnelDatagram {
                 socket,

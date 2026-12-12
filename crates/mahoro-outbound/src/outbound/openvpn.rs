@@ -55,6 +55,7 @@ impl Drop for Starting {
 struct Link {
     context: PooledDialContext,
     stack: IpStack,
+    ipv6_mtu_limited: bool,
     dns: Option<DnsResolver>,
     closed: CancellationToken,
     worker: JoinHandle<()>,
@@ -67,6 +68,16 @@ impl Link {
             _ = self.closed.cancelled() => Err(closed()),
             result = self.stack.connect_tcp(target) => result,
         }
+    }
+
+    fn check_udp_target(&self, target: SocketAddr) -> io::Result<()> {
+        if self.ipv6_mtu_limited && target.ip().to_canonical().is_ipv6() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "OpenVPN IPv6 requires a link MTU of at least 1280",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -351,6 +362,7 @@ impl DatagramSocket for StackDatagram {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
+            self.link.check_udp_target(target)?;
             tokio::select! {
                 biased;
                 _ = self.link.closed.cancelled() => Err(closed()),
