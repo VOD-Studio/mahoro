@@ -52,6 +52,7 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
+    pub(crate) datagram_send_only: bool,
     pub(crate) max_datagram_frame_size: Option<VarInt>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
@@ -336,6 +337,14 @@ impl TransportConfig {
     /// The amount of payload data buffered may be smaller than `value` due to overhead.
     pub fn datagram_receive_buffer_size(&mut self, value: Option<usize>) -> &mut Self {
         self.datagram_receive_buffer_size = value;
+        self.datagram_send_only = false;
+        self
+    }
+
+    /// Disable incoming DATAGRAM frames while allowing sends if the peer advertises support.
+    pub fn datagram_send_only(&mut self) -> &mut Self {
+        self.datagram_receive_buffer_size = None;
+        self.datagram_send_only = true;
         self
     }
 
@@ -455,6 +464,7 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            datagram_send_only: false,
             max_datagram_frame_size: None,
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
@@ -497,6 +507,7 @@ impl fmt::Debug for TransportConfig {
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
+            datagram_send_only,
             max_datagram_frame_size,
             datagram_send_buffer_size,
             #[cfg(test)]
@@ -541,6 +552,7 @@ impl fmt::Debug for TransportConfig {
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+            .field("datagram_send_only", datagram_send_only)
             .field("max_datagram_frame_size", max_datagram_frame_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug

@@ -26,13 +26,14 @@ impl Datagrams<'_> {
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
-        if self.conn.config.datagram_receive_buffer_size.is_none() {
+        let config = &self.conn.config;
+        if config.datagram_receive_buffer_size.is_none() && !config.datagram_send_only {
             return Err(SendDatagramError::Disabled);
         }
         let max = self
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
-        let send_buffer_size = self.conn.config.datagram_send_buffer_size;
+        let send_buffer_size = config.datagram_send_buffer_size;
         if data.len() > Ord::min(max, send_buffer_size) {
             return Err(SendDatagramError::TooLarge);
         }

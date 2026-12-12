@@ -41,6 +41,29 @@ const EXTENSION_GET_STATS: u8 = 0;
 const EXTENSION_NOT_AVAILABLE: [u8; 2] = [1, 0];
 const CONNECTION_STATS_SIZE: u32 = 26;
 
+/// Configure the ShadowQUIC DATAGRAM advertisement, including the send-only sentinel.
+pub fn configure_datagram_limit(config: &mut TransportConfig, configured: i64) -> io::Result<()> {
+    let size = match configured {
+        -1 => {
+            config.datagram_send_only();
+            return Ok(());
+        }
+        0 => 1400,
+        size => size,
+    };
+    let limit = u64::try_from(size)
+        .ok()
+        .and_then(|size| VarInt::from_u64(size).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid ShadowQUIC max-datagram-frame-size: {size}"),
+            )
+        })?;
+    config.max_datagram_frame_size(limit);
+    Ok(())
+}
+
 /// Configure the ShadowQUIC receive windows. Zero enables growth from the Mihomo defaults.
 pub fn configure_receive_windows(config: &mut TransportConfig, stream: VarInt, connection: VarInt) {
     fn limits(configured: VarInt, default: u32) -> (VarInt, VarInt) {

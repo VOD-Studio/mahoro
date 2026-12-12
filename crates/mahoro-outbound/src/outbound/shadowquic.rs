@@ -12,8 +12,8 @@ use mahoro_net::interfaces::canonical_socket_address;
 use mahoro_tls::jls::client_trust_roots;
 use mahoro_tls::time::NtpTime;
 use mahoro_transport::shadowquic::{
-    Association, ClientBandwidth, CongestionOptions, Session, configure_receive_windows,
-    parse_versions,
+    Association, ClientBandwidth, CongestionOptions, Session, configure_datagram_limit,
+    configure_receive_windows, parse_versions,
 };
 use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::ControllerSwitch;
@@ -139,8 +139,12 @@ impl ShadowQuic {
         transport
             .jls_recovery()
             .max_concurrent_bidi_streams(streams)
-            .max_concurrent_uni_streams(streams)
-            .max_datagram_frame_size(size("max-datagram-frame-size", 1400)?);
+            .max_concurrent_uni_streams(streams);
+        configure_datagram_limit(
+            &mut transport,
+            integer("max-datagram-frame-size")?.unwrap_or_default(),
+        )
+        .map_err(|error| error.to_string())?;
         configure_receive_windows(
             &mut transport,
             size("recv-window-conn", 0)?,

@@ -92,7 +92,11 @@ impl NamedShadowQuic {
                 max_idle_time: Duration::from_millis(unsigned("max-idle-time", 30_000)?),
                 stream_window: unsigned("recv-window-conn", 0)?,
                 connection_window: unsigned("recv-window", 0)?,
-                max_datagram_size: unsigned("max-datagram-frame-size", 1400)?,
+                max_datagram_size: fields
+                    .get_i64_opt("max-datagram-frame-size")
+                    .map_err(|error| error.to_string())?
+                    .filter(|value| *value != 0)
+                    .unwrap_or(1400),
                 disable_mtu_discovery: decode_flag(fields, "disable-mtu-discovery", false)?,
                 congestion: CongestionOptions::from_config(&congestion, cwnd, &profile),
                 bandwidth,

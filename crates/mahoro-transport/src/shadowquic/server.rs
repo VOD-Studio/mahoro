@@ -15,7 +15,10 @@ use tokio::task::JoinSet;
 
 use crate::quic_socket;
 
-use super::{BrutalServer, CongestionOptions, ServerBandwidth, Session, configure_receive_windows};
+use super::{
+    BrutalServer, CongestionOptions, ServerBandwidth, Session, configure_datagram_limit,
+    configure_receive_windows,
+};
 
 mod forward;
 use forward::Forwarder;
@@ -29,7 +32,7 @@ pub struct ServerOptions {
     pub max_idle_time: Duration,
     pub stream_window: u64,
     pub connection_window: u64,
-    pub max_datagram_size: u64,
+    pub max_datagram_size: i64,
     pub disable_mtu_discovery: bool,
     pub congestion: Option<CongestionOptions>,
     pub bandwidth: ServerBandwidth,
@@ -83,10 +86,8 @@ impl Server {
                 options.max_idle_time.try_into().map_err(io::Error::other)?,
             ))
             .max_concurrent_bidi_streams(max_streams)
-            .max_concurrent_uni_streams(max_streams)
-            .max_datagram_frame_size(
-                VarInt::from_u64(options.max_datagram_size).map_err(io::Error::other)?,
-            );
+            .max_concurrent_uni_streams(max_streams);
+        configure_datagram_limit(&mut transport, options.max_datagram_size)?;
         configure_receive_windows(
             &mut transport,
             VarInt::from_u64(options.stream_window).map_err(io::Error::other)?,
