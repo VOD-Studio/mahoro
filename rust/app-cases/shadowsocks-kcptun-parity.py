@@ -35,6 +35,7 @@ LEAN_OPTIONS = {
     "nocomp": True,
     "acknodelay": True,
 }
+V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
 
 
 class TcpEcho(socketserver.BaseRequestHandler):
@@ -86,11 +87,12 @@ def kcp_peer(executable, listener, options, log):
                 child.wait(timeout=5)
 
 
-def verify(binary, original, fixture, work, endpoints, label, routed, expires=False):
+def verify(binary, original, fixture, work, endpoints, label, routed, expires=False, *, options=None):
     ctl, mixed, relay_ctl, relay_mixed, listener, hop_ctl, hop_port = free_ports(7)
     tcp, udp, health = endpoints
     carriers = 2 if routed or expires else 1
-    options = LEAN_OPTIONS if routed else {}
+    if options is None:
+        options = LEAN_OPTIONS if routed else {}
     relay = {
         "mixed-port": relay_mixed, "mode": "direct", "log-level": "warning",
         "listeners": [{"type": "shadowsocks", "name": "backend", "listen": LOOPBACK,
@@ -106,6 +108,8 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
         proxies = [{"type": "ss", "name": "kcptun", "server": LOOPBACK, "port": relay_port,
                     "cipher": "aes-128-gcm", "password": PASSWORD, "udp": True,
                     "plugin": "kcptun", "udp-over-tcp": False}]
+        if options:
+            proxies[0]["plugin-opts"] = options
         if expires:
             proxies[0]["plugin-opts"] = {"autoexpire": 1, "scavengettl": 1}
         if routed:
@@ -174,7 +178,8 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
 def config_dispatch(binary, work, flavor):
     cases = [({}, ""), ({"smuxbuf": 8388608}, ""),
              ({"smuxbuf": 1025, "streambuf": 257}, ""),
-             ({"smuxver": 2}, "Shadowsocks kcptun SMUX version is unavailable"),
+             (V2_OPTIONS, ""), ({"smuxver": 3}, ""),
+             ({"smuxver": -1}, "Shadowsocks kcptun SMUX version is unavailable"),
              ({"crypt": "aes-128-gcm"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": 1000}, "Shadowsocks kcptun rate limiting is unavailable"),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
@@ -225,6 +230,8 @@ def main():
             config_dispatch(binary, work, name)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-default", False)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-lean-routed", True)
+            verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-v2", False,
+                   options=V2_OPTIONS)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-expiry", False, expires=True)
 
 

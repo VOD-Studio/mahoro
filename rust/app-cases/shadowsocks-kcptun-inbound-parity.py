@@ -27,6 +27,7 @@ KEY = "local kcptun listener fixture key"
 PASSTHROUGH = {"crypt": "null", "nocomp": True, "datashard": -1, "parityshard": -1,
                "framesize": 2048, "smuxbuf": 1025, "streambuf": 257,
                "keepalive": 1, "mode": "fast3", "acknodelay": True}
+V2_OPTIONS = {"key": KEY, **outbound["V2_OPTIONS"]}
 
 
 def listener(port, options, password=PASSWORD):
@@ -128,12 +129,13 @@ def verify_profile(server, client, endpoints, options, version):
         assert socks["exchange"](udp_client, mixed, dst, bytes(range(256)) * 4) == initial_source
         with proxy_client(mixed, tcp, "socks5") as next_stream:
             exchange(next_stream, b"subsequent TCP child")
-    print(f"{Path(server).name} <- {Path(client).name}: TCP, UoT v{version}, UDP-only binding and child close passed", flush=True)
+    smux_version = options.get("smuxver", 1)
+    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}, TCP, UoT v{version}, UDP-only binding and child close passed", flush=True)
 
 
-def verify_reload(server, client, endpoints):
+def verify_reload(server, client, endpoints, options):
     tcp, udp, health = endpoints
-    with setup(server, client, health, {"key": KEY}, 2, rotate=True) as (ctl, client_ctl, mixed, port, replacement):
+    with setup(server, client, health, options, 2, rotate=True) as (ctl, client_ctl, mixed, port, replacement):
         with proxy_client(mixed, tcp, "socks5") as previous:
             exchange(previous, b"established before named listener reload")
             old, = wait_rows(ctl, port, lambda rows: len(rows) == 1)
@@ -145,16 +147,19 @@ def verify_reload(server, client, endpoints):
             assert request(client_ctl, "PUT", "/proxies/UseKcp", {"name": "After"})[0] == 204
             with proxy_client(mixed, tcp, "socks5") as next_stream, ExitStack() as stack:
                 exchange(next_stream, b"same named port after KCP and SS key rotation")
+                if options.get("smuxver") == 2:
+                    exchange(next_stream, bytes(range(256)) * 12)
                 udp_client = socks["start_client"](stack, seconds=5)
                 socks["exchange"](udp_client, mixed, socks["target"](LOOPBACK, udp), b"UoT after reload")
                 current = wait_rows(ctl, port, lambda rows: len(rows) == 2)
                 assert all(item["id"] != old["id"] for item in current), current
-    print(f"{Path(server).name} <- {Path(client).name}: same-port reload applied receive limits and rotated keys", flush=True)
+    smux_version = options.get("smuxver", 1)
+    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version} same-port reload applied receive limits and rotated keys", flush=True)
 
 
 def verify_unsupported(binary):
     cases = [("crypt", "aes-128", "Shadowsocks kcp-tun cipher is unavailable"),
-             ("smuxver", 2, "Shadowsocks kcp-tun SMUX version is unavailable"),
+             ("smuxver", -1, "Shadowsocks kcp-tun SMUX version is unavailable"),
              ("ratelimit", 1024, "Shadowsocks kcp-tun rate limiting is unavailable"),
              ("smuxbuf", -1, "max receive buffer must be positive"),
              ("smuxbuf", 2147483648, "max receive buffer cannot be larger than 2147483647"),
@@ -191,12 +196,17 @@ def main():
         for server in [original, *native]:
             verify_profile(server, original, endpoints, {"key": KEY}, 1)
             verify_profile(server, original, endpoints, PASSTHROUGH, 2)
-            verify_reload(server, original, endpoints)
+            verify_reload(server, original, endpoints, {"key": KEY})
+            verify_profile(server, original, endpoints, V2_OPTIONS, 2)
+            verify_reload(server, original, endpoints, V2_OPTIONS)
+        for client in native:
+            verify_profile(original, client, endpoints, V2_OPTIONS, 2)
         if native:
             verify_profile(original, native[0], endpoints, {"key": KEY}, 1)
             verify_profile(original, native[0], endpoints, PASSTHROUGH, 2)
         if args.build:
             verify_profile(native[0], native[0], endpoints, {"key": KEY}, 2)
+            verify_profile(native[0], native[0], endpoints, V2_OPTIONS, 2)
             verify_unsupported(native[0])
 
 

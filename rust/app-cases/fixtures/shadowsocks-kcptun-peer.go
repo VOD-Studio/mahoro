@@ -22,6 +22,7 @@ func main() {
 	flag.IntVar(&config.DataShard, "datashard", 0, "Kcptun data shards")
 	flag.IntVar(&config.ParityShard, "parityshard", 0, "Kcptun parity shards")
 	flag.IntVar(&config.FrameSize, "framesize", 0, "SMUX frame payload")
+	flag.IntVar(&config.SmuxVer, "smuxver", 0, "SMUX protocol version")
 	flag.IntVar(&config.SmuxBuf, "smuxbuf", 0, "SMUX session receive buffer")
 	flag.IntVar(&config.StreamBuf, "streambuf", 0, "SMUX stream receive buffer option")
 	flag.IntVar(&config.KeepAlive, "keepalive", 0, "SMUX keepalive interval")

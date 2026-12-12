@@ -18,7 +18,9 @@ use kcptun_snappy_rs::SnappyIo;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_net::datagram_queue::wildcard_addr;
-use mahoro_transport::smux::{ClientSession, KeepAlive, ReceiveBufferLimit, SessionOptions};
+use mahoro_transport::smux::{
+    ClientSession, KeepAlive, ReceiveBufferLimit, SessionOptions, Version,
+};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
@@ -256,9 +258,11 @@ impl Profile {
     fn new(mut config: Config, raw_key: Option<&[u8]>) -> Result<Self, String> {
         config.fill_defaults();
         let unavailable = |setting: &str| format!("Shadowsocks kcptun {setting} is unavailable");
-        if config.smux_ver != 1 {
-            return Err(unavailable("SMUX version"));
-        }
+        let version = match config.smux_ver {
+            1 => Version::V1,
+            2 => Version::V2,
+            _ => return Err(unavailable("SMUX version")),
+        };
         if config.rate_limit as u32 != 0 {
             return Err(unavailable("rate limiting"));
         }
@@ -344,7 +348,7 @@ impl Profile {
             dscp: config.dscp as u8,
             no_comp: config.no_comp,
             mux: SessionOptions {
-                version: Default::default(),
+                version,
                 max_frame_size,
                 keep_alive: Some(keep_alive),
                 receive_limit: Some(receive_limit),

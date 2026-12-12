@@ -6,7 +6,7 @@ use kcptun_rs::Config;
 use kcptun_rs::fec::DATA_OVERHEAD;
 use kcptun_rs::packet::PlaintextEnvelope;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions};
+use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
 
 const DEFAULT_IDLE_TIMEOUT: u64 = 30;
 
@@ -109,9 +109,11 @@ impl NamedKcptun {
         let mut config = self.config.clone();
         config.fill_defaults();
         let unavailable = |setting| format!("Shadowsocks kcp-tun {setting} is unavailable");
-        if config.smux_ver != 1 {
-            return Err(unavailable("SMUX version"));
-        }
+        let version = match config.smux_ver {
+            1 => Version::V1,
+            2 => Version::V2,
+            _ => return Err(unavailable("SMUX version")),
+        };
         if config.rate_limit as u32 != 0 {
             return Err(unavailable("rate limiting"));
         }
@@ -189,7 +191,7 @@ impl NamedKcptun {
             dscp: config.dscp as u8,
             no_comp: config.no_comp,
             smux: SessionOptions {
-                version: Default::default(),
+                version,
                 max_frame_size: frame_size,
                 keep_alive: Some(keep_alive),
                 receive_limit: Some(receive_limit),
