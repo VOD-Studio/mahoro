@@ -20,8 +20,9 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body::Body;
-use http_body_util::BodyExt as _;
+use http_body_util::{BodyExt as _, combinators::UnsyncBoxBody};
 use hyper::body::Incoming;
+use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -196,6 +197,8 @@ struct Inner {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
+pub type ResponseBody = UnsyncBoxBody<Bytes, io::Error>;
+
 /// The XHTTP handler of one listener. Sessions span the listener's connections.
 #[derive(Clone)]
 pub struct Server {
@@ -226,6 +229,50 @@ impl Server {
                 sessions: Mutex::new(HashMap::new()),
             }),
         })
+    }
+
+    /// XHTTP owns its normalized path prefix before validating the request host or padding.
+    pub fn handles_path(&self, path: &str) -> bool {
+        percent_decode_str(path)
+            .decode_utf8_lossy()
+            .starts_with(&self.inner.path)
+    }
+
+    /// Handles one request from a listener that shares the connection with other protocols.
+    pub async fn handle_request<F, Fut>(
+        &self,
+        request: Request<Incoming>,
+        handler: &F,
+    ) -> Response<ResponseBody>
+    where
+        F: Fn(ServerStream) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.inner
+            .clone()
+            .handle(request, handler)
+            .await
+            .map(|body| body.boxed_unsync())
+    }
+
+    pub fn http1_builder(&self) -> http1::Builder {
+        let mut builder = http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(30))
+            .max_buf_size(MAX_HEADER_BYTES + 64 * 1024);
+        if let Some(count) = self.inner.max_headers {
+            builder.max_headers(count);
+        }
+        builder
+    }
+
+    pub fn http2_builder(&self) -> http2::Builder<TokioExecutor> {
+        let mut builder = http2::Builder::new(TokioExecutor::new());
+        builder
+            .max_header_list_size(MAX_HEADER_LIST_SIZE)
+            .max_concurrent_streams(250);
+        builder
     }
 
     /// Serves HTTP/1.1 and HTTP/2 (with or without TLS) on one accepted connection. Each tunnel
@@ -626,16 +673,9 @@ impl Inner {
             (None, true, false) if self.allows(&["stream-one", "stream-up"]) => {
                 headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
                 headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                let (sender, receiver) = mpsc::channel(BODY_QUEUE);
-                let stream = ServerStream {
-                    reader: ServerReader::Body(request.into_body()),
-                    pending: Bytes::new(),
-                    sender: PollSender::new(sender),
-                    close: None,
-                    on_close: None,
-                };
+                let (stream, response) = ServerStream::from_body(request.into_body());
                 tokio::spawn(handler(stream));
-                respond(StatusCode::OK, headers, RequestBody::Stream(receiver, None))
+                respond(StatusCode::OK, headers, response)
             }
             _ => not_found(),
         }
@@ -831,32 +871,69 @@ fn poll_body(
     }
 }
 
+impl ServerStream {
+    pub(crate) fn from_body(body: Incoming) -> (Self, RequestBody) {
+        let (sender, receiver) = mpsc::channel(BODY_QUEUE);
+        let stream = Self {
+            reader: ServerReader::Body(body),
+            pending: Bytes::new(),
+            sender: PollSender::new(sender),
+            close: None,
+            on_close: None,
+        };
+        (stream, RequestBody::Stream(receiver, None))
+    }
+
+    pub(crate) fn poll_read_limit(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+        limit: usize,
+    ) -> Poll<io::Result<()>> {
+        let limit = buffer.remaining().min(limit);
+        if limit == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if !self.pending.is_empty() {
+                let count = self.pending.len().min(limit);
+                buffer.put_slice(&self.pending.split_to(count));
+                return Poll::Ready(Ok(()));
+            }
+            let more = match &mut self.reader {
+                ServerReader::Body(body) => ready!(poll_body(body, cx, &mut self.pending))?,
+                ServerReader::Queue { queue, body } => match body {
+                    Some(body) => ready!(poll_body(body, cx, &mut self.pending))?,
+                    None => ready!(queue.poll_next(cx, &mut self.pending, body))?,
+                },
+                ServerReader::Eof => false,
+            };
+            if !more {
+                self.reader = ServerReader::Eof;
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
+    pub(crate) fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        body: impl FnOnce() -> Bytes,
+    ) -> Poll<io::Result<()>> {
+        if ready!(self.sender.poll_reserve(cx)).is_err() || self.sender.send_item(body()).is_err() {
+            return Poll::Ready(Err(io::Error::other(ERR_CLOSED_PIPE)));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl AsyncRead for ServerStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            if !this.pending.is_empty() {
-                let count = this.pending.len().min(buffer.remaining());
-                buffer.put_slice(&this.pending.split_to(count));
-                return Poll::Ready(Ok(()));
-            }
-            let more = match &mut this.reader {
-                ServerReader::Body(body) => ready!(poll_body(body, cx, &mut this.pending))?,
-                ServerReader::Queue { queue, body } => match body {
-                    Some(body) => ready!(poll_body(body, cx, &mut this.pending))?,
-                    None => ready!(queue.poll_next(cx, &mut this.pending, body))?,
-                },
-                ServerReader::Eof => false,
-            };
-            if !more {
-                this.reader = ServerReader::Eof;
-                return Poll::Ready(Ok(()));
-            }
-        }
+        self.get_mut().poll_read_limit(cx, buffer, usize::MAX)
     }
 }
 
@@ -870,17 +947,8 @@ impl AsyncWrite for ServerStream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if ready!(this.sender.poll_reserve(cx)).is_err() {
-            return Poll::Ready(Err(io::Error::other(ERR_CLOSED_PIPE)));
-        }
         let count = data.len().min(WRITE_CHUNK);
-        if this
-            .sender
-            .send_item(Bytes::copy_from_slice(&data[..count]))
-            .is_err()
-        {
-            return Poll::Ready(Err(io::Error::other(ERR_CLOSED_PIPE)));
-        }
+        ready!(this.poll_send(cx, || Bytes::copy_from_slice(&data[..count])))?;
         Poll::Ready(Ok(count))
     }
 

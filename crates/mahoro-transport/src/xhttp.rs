@@ -15,7 +15,7 @@ pub use client::{
 };
 pub use padding::{generate_padding, huffman_encoded_len};
 pub use reuse::ReuseManager;
-pub use server::{Server, ServerStream};
+pub use server::{ResponseBody, Server, ServerStream};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

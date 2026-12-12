@@ -16,6 +16,8 @@ use http::header::{CONTENT_TYPE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response as HttpResponse, StatusCode, Uri, Version,
 };
+use http_body_util::BodyExt as _;
+use hyper::body::Incoming;
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
@@ -24,6 +26,7 @@ use tokio::time::{sleep, timeout};
 use crate::h2stream::pool::{H2Pool, Lease, PendingStream};
 use crate::h2stream::{ReceiveBody, WRITE_CHUNK, poll_send_capacity};
 use crate::stream_limits::StreamLimits;
+use crate::xhttp::{ResponseBody, ServerStream};
 
 #[derive(Clone, Debug, Default)]
 pub struct GrpcOptions {
@@ -186,7 +189,7 @@ impl GrpcClient {
     }
 }
 
-fn service_path(service: &str) -> String {
+pub fn service_path(service: &str) -> String {
     if service.starts_with('/') {
         service.to_owned()
     } else {
@@ -267,15 +270,7 @@ where
             Some(Err(error)) => break Err(io::Error::other(error)),
             None => break Ok(()),
         };
-        if request.method() != Method::POST
-            || !percent_decode_str(request.uri().path())
-                .decode_utf8()
-                .is_ok_and(|received| received == path)
-            || !request
-                .headers()
-                .get(CONTENT_TYPE)
-                .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
-        {
+        if !matches_request(&request, &path) {
             let (parts, bytes) = fallback(&request).unwrap_or_else(not_found).into_parts();
             let end_stream = bytes.is_empty() || request.method() == Method::HEAD;
             if let Ok(mut body) =
@@ -286,13 +281,7 @@ where
             }
             continue;
         }
-        let mut response = HttpResponse::new(());
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
-        response
-            .headers_mut()
-            .insert(TE, HeaderValue::from_static("trailers"));
+        let response = response(());
         if let Ok(send) = reply.send_response(response, false) {
             let receive = Response::Reading(ReceiveBody::new(request.into_body()));
             streams.spawn(handle(GrpcStream::new(send, receive, None)));
@@ -301,6 +290,111 @@ where
     // Let the proxy handlers observe the connection ending and unregister their statistics.
     streams.detach_all();
     result
+}
+
+pub fn matches_request<T>(request: &Request<T>, path: &str) -> bool {
+    request.method() == Method::POST
+        && percent_decode_str(request.uri().path())
+            .decode_utf8()
+            .is_ok_and(|received| received == path)
+        && request
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
+}
+
+fn response<B>(body: B) -> HttpResponse<B> {
+    let mut response = HttpResponse::new(body);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    response
+        .headers_mut()
+        .insert(TE, HeaderValue::from_static("trailers"));
+    response
+}
+
+/// Serves a Gun call on an HTTP connection shared with another protocol.
+/// The caller checks the request path, method and content type first.
+pub fn handle_http_request<F, Fut>(
+    request: Request<Incoming>,
+    handler: F,
+) -> HttpResponse<ResponseBody>
+where
+    F: FnOnce(HttpGrpcStream) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (body, response_body) = ServerStream::from_body(request.into_body());
+    let stream = HttpGrpcStream {
+        body,
+        header: MessageHeader::default(),
+        remaining: 0,
+    };
+    tokio::spawn(handler(stream));
+    response(response_body.boxed_unsync())
+}
+
+/// Gun framing over a request and response body managed by the shared HTTP server.
+pub struct HttpGrpcStream {
+    body: ServerStream,
+    header: MessageHeader,
+    remaining: usize,
+}
+
+impl AsyncRead for HttpGrpcStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let stream = self.get_mut();
+        while stream.remaining == 0 {
+            let Some(length) = ready!(stream.header.poll_length(cx, |cx, read| {
+                stream.body.poll_read_limit(cx, read, usize::MAX)
+            }))?
+            else {
+                return Poll::Ready(Ok(()));
+            };
+            stream.remaining = length;
+        }
+        let start = output.filled().len();
+        ready!(stream.body.poll_read_limit(cx, output, stream.remaining))?;
+        let length = output.filled().len() - start;
+        if length == 0 {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        stream.remaining -= length;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for HttpGrpcStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let length = input.len().min(WRITE_CHUNK - FRAME_OVERHEAD);
+        if length != 0 {
+            ready!(
+                self.get_mut()
+                    .body
+                    .poll_send(cx, || encode_frame(&input[..length]))
+            )?;
+        }
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().body).poll_shutdown(cx)
+    }
 }
 
 fn not_found() -> HttpResponse<Bytes> {
@@ -332,13 +426,13 @@ impl MessageHeader {
     /// Returns None at an aligned end of stream.
     fn poll_length(
         &mut self,
-        body: &mut ReceiveBody,
         cx: &mut Context<'_>,
+        mut read_body: impl FnMut(&mut Context<'_>, &mut ReadBuf<'_>) -> Poll<io::Result<()>>,
     ) -> Poll<io::Result<Option<usize>>> {
         while self.used < self.bytes.len() {
             let end = if self.used < 6 { 6 } else { self.used + 1 };
             let mut read = ReadBuf::new(&mut self.bytes[self.used..end]);
-            ready!(body.poll_read(cx, &mut read))?;
+            ready!(read_body(cx, &mut read))?;
             if read.filled().is_empty() {
                 return if self.used < 6 {
                     Poll::Ready(Ok(None))
@@ -447,7 +541,11 @@ impl AsyncRead for GrpcStream {
             return Poll::Ready(Ok(()));
         };
         while stream.remaining == 0 {
-            match ready!(stream.header.poll_length(body, cx))? {
+            match ready!(
+                stream
+                    .header
+                    .poll_length(cx, |cx, read| body.poll_read(cx, read))
+            )? {
                 Some(length) => stream.remaining = length,
                 None => {
                     let trailers = ready!(body.poll_trailers(cx))?;
@@ -482,26 +580,16 @@ impl AsyncWrite for GrpcStream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        const MAX_HEADER: usize = 8;
-        let wanted = input.len().min(WRITE_CHUNK - MAX_HEADER);
-        let capacity = ready!(poll_send_capacity(&mut self.send, cx, wanted + MAX_HEADER))?;
+        let wanted = input.len().min(WRITE_CHUNK - FRAME_OVERHEAD);
+        let capacity = ready!(poll_send_capacity(
+            &mut self.send,
+            cx,
+            wanted + FRAME_OVERHEAD
+        ))?;
         // h2 buffers the few extra bytes when the window only fits part of the header.
-        let length = wanted.min(capacity.saturating_sub(MAX_HEADER).max(1));
-        let varint_len = if length < 128 { 1 } else { 2 };
-        let size = 1 + varint_len + length;
-        let mut frame = BytesMut::with_capacity(5 + size);
-        frame.put_u8(0);
-        frame.put_u32(size as u32);
-        frame.put_u8(0x0a);
-        if varint_len == 2 {
-            frame.put_u8(((length & 0x7f) as u8) | 0x80);
-            frame.put_u8((length >> 7) as u8);
-        } else {
-            frame.put_u8(length as u8);
-        }
-        frame.put_slice(&input[..length]);
+        let length = wanted.min(capacity.saturating_sub(FRAME_OVERHEAD).max(1));
         self.send
-            .send_data(frame.freeze(), false)
+            .send_data(encode_frame(&input[..length]), false)
             .map_err(io::Error::other)?;
         Poll::Ready(Ok(length))
     }
@@ -519,6 +607,26 @@ impl AsyncWrite for GrpcStream {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+const FRAME_OVERHEAD: usize = 8;
+
+fn encode_frame(input: &[u8]) -> Bytes {
+    let length = input.len();
+    let varint_len = if length < 128 { 1 } else { 2 };
+    let size = 1 + varint_len + length;
+    let mut frame = BytesMut::with_capacity(5 + size);
+    frame.put_u8(0);
+    frame.put_u32(size as u32);
+    frame.put_u8(0x0a);
+    if varint_len == 2 {
+        frame.put_u8(((length & 0x7f) as u8) | 0x80);
+        frame.put_u8((length >> 7) as u8);
+    } else {
+        frame.put_u8(length as u8);
+    }
+    frame.put_slice(input);
+    frame.freeze()
 }
 
 #[cfg(test)]

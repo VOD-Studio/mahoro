@@ -1327,7 +1327,16 @@ where
         Authentication::Vless(service) => {
             if service.uses_xhttp() {
                 return service
-                    .handle_xhttp(stream, connection, route, tunnel)
+                    .handle_xhttp(
+                        stream,
+                        connection,
+                        route,
+                        tunnel,
+                        ProxyHttpOptions {
+                            websocket_path: &config.websocket_path,
+                            grpc_service: &config.grpc_service_name,
+                        },
+                    )
                     .await;
             }
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {

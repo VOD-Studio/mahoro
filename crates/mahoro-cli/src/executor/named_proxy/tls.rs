@@ -178,6 +178,10 @@ pub(super) struct HttpProtocols {
 
 impl HttpProtocols {
     fn alpn(self) -> Vec<Vec<u8>> {
+        // XHTTP prepends HTTP/1.1 when the listener initially advertises only Gun's h2.
+        if self.xhttp && self.grpc && !self.websocket {
+            return vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+        }
         let both = self.mekya || self.xhttp;
         match (self.grpc || both, self.websocket || both) {
             (true, true) => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -189,6 +193,9 @@ impl HttpProtocols {
 
     #[cfg(feature = "controller-ech")]
     fn alpn_wire(self) -> Option<&'static [u8]> {
+        if self.xhttp && self.grpc && !self.websocket {
+            return Some(b"\x08http/1.1\x02h2");
+        }
         let both = self.mekya || self.xhttp;
         match (self.grpc || both, self.websocket || both) {
             (true, true) => Some(b"\x02h2\x08http/1.1"),

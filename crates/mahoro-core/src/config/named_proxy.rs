@@ -644,14 +644,9 @@ impl NamedProxyConfig {
                     .map_err(|error| format!("xhttp-config: {error}")),
                 ));
             }
-            // The reference serves WebSocket and gRPC behind the XHTTP handler. That pairing
-            // still runs in the Go implementation.
-            let shared_http =
-                xhttp_enabled && (!websocket_path.is_empty() || !grpc_service_name.is_empty());
             NamedProxyProtocol::Vless {
                 allow_insecure,
-                extra_transport: shared_http
-                    || (xhttp_enabled && xhttp.is_none())
+                extra_transport: (xhttp_enabled && xhttp.is_none())
                     || tls_proxy_needs_extra_transport(
                         &fields,
                         shadow_tls.is_some(),

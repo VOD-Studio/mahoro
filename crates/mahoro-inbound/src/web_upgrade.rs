@@ -56,18 +56,7 @@ where
         .then(|| Pattern::parse(options.websocket_path))
         .transpose()?;
     grpc::serve_grpc_with_fallback(io, options.grpc_service, handle, |request| {
-        route.as_ref().map(|route| {
-            route_response(request, route).unwrap_or_else(|| {
-                // Go's WebSocket handler writes an error body after HTTP/2 rejects hijacking.
-                let mut response =
-                    Response::new(Bytes::from_static(b"invalid connection, maybe HTTP/2\n"));
-                response.headers_mut().insert(
-                    SEC_WEBSOCKET_ACCEPT,
-                    websocket_accept(websocket_key(request.headers())),
-                );
-                response
-            })
-        })
+        route.as_ref().map(|route| respond_http2(request, route))
     })
     .await
 }
@@ -151,7 +140,9 @@ where
     }
 }
 
-async fn peek_protocol(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, Vec<u8>)> {
+pub(crate) async fn peek_protocol(
+    io: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(bool, Vec<u8>)> {
     let mut prefix = [0; H2_PREFACE.len()];
     let mut count = 0;
     while count < prefix.len() {
@@ -176,18 +167,29 @@ async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option
         .header_read_timeout(Duration::from_secs(30))
         .serve_connection(
             TokioIo::new(io),
-            service_fn(|request| async { Ok::<_, Infallible>(handle(request, &route, &upgrade)) }),
+            service_fn(|request| {
+                let (route, upgrade) = (&route, &upgrade);
+                async move { Ok::<_, Infallible>(respond_http1(&request, route, upgrade)) }
+            }),
         )
         .without_shutdown()
         .await
         .map_err(io::Error::other)?;
     let mut io = io.into_inner();
-    let Some((framed, mut early_data)) = upgrade.into_inner().unwrap() else {
+    let Some(pending) = upgrade.into_inner().unwrap() else {
         io.shutdown().await?;
         return Ok(None);
     };
+    Ok(Some(upgraded(io, read_buf, pending)))
+}
+
+pub(crate) fn upgraded(
+    io: impl MuxStream + 'static,
+    read_buf: Bytes,
+    (framed, mut early_data): PendingUpgrade,
+) -> ProxyUpgrade {
     let io: Box<dyn MuxStream> = Box::new(io);
-    let stream = if framed {
+    if framed {
         let stream = PrefixedStream::new(read_buf, io);
         let framed = WsStream::new(stream, false).with_close_on_shutdown();
         ProxyUpgrade::Framed(PrefixedStream::new(early_data, framed))
@@ -199,18 +201,17 @@ async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option
             early_data.into()
         };
         ProxyUpgrade::Raw(PrefixedStream::new(prefix, io))
-    };
-    Ok(Some(stream))
+    }
 }
 
-type PendingUpgrade = (bool, Vec<u8>);
+pub(crate) type PendingUpgrade = (bool, Vec<u8>);
 
-fn handle(
-    request: Request<Incoming>,
+pub(crate) fn respond_http1(
+    request: &Request<Incoming>,
     route: &Pattern,
     upgrade: &Mutex<Option<PendingUpgrade>>,
 ) -> Response<Full<Bytes>> {
-    if let Some(response) = route_response(&request, route) {
+    if let Some(response) = route_response(request, route) {
         return response.map(Full::new);
     }
     let headers = request.headers();
@@ -238,6 +239,22 @@ fn handle(
         headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
     }
     response
+}
+
+pub(crate) fn respond_http2<T>(request: &Request<T>, route: &Pattern) -> Response<Bytes> {
+    route_response(request, route).unwrap_or_else(|| {
+        // Go's WebSocket handler writes an error body after HTTP/2 rejects hijacking.
+        let mut response = Response::new(Bytes::from_static(b"invalid connection, maybe HTTP/2\n"));
+        response.headers_mut().insert(
+            SEC_WEBSOCKET_ACCEPT,
+            websocket_accept(websocket_key(request.headers())),
+        );
+        response
+    })
+}
+
+pub(crate) fn not_found() -> Response<Bytes> {
+    text_response(StatusCode::NOT_FOUND, "404 page not found\n")
 }
 
 fn websocket_key(headers: &HeaderMap) -> &[u8] {
@@ -275,7 +292,7 @@ fn route_response<T>(request: &Request<T>, route: &Pattern) -> Option<Response<B
         return Some(redirect(path, request.method()));
     }
     if !matches_host || !route.matches(&path) {
-        return Some(text_response(StatusCode::NOT_FOUND, "404 page not found\n"));
+        return Some(not_found());
     }
     if !matches_method {
         let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
@@ -334,7 +351,7 @@ fn redirect(path: String, method: &Method) -> Response<Bytes> {
 }
 
 #[derive(Debug)]
-struct Pattern {
+pub(crate) struct Pattern {
     method: Option<Method>,
     host: String,
     segments: Vec<Segment>,
@@ -348,7 +365,7 @@ enum Segment {
 }
 
 impl Pattern {
-    fn parse(pattern: &str) -> io::Result<Self> {
+    pub(crate) fn parse(pattern: &str) -> io::Result<Self> {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -1,5 +1,7 @@
 //! Authenticated TCP and UDP streams for named VLESS listeners (including `xtls-rprx-vision`).
 
+mod shared_http;
+
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -76,10 +78,23 @@ impl VlessService {
         mut connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
+        options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         let Some(server) = &self.xhttp else {
             return self.handle_tcp(stream, connection, route, tunnel).await;
         };
+        if !options.websocket_path.is_empty() || !options.grpc_service.is_empty() {
+            return shared_http::serve(
+                self.clone(),
+                server,
+                stream,
+                connection,
+                route,
+                tunnel,
+                options,
+            )
+            .await;
+        }
         let name: Arc<str> = Arc::from(route.name);
         let rule: Arc<str> = Arc::from(route.rule);
         let proxy: Arc<str> = Arc::from(route.proxy);
