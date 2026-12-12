@@ -131,7 +131,11 @@ impl ShadowQuic {
             .unwrap_or_else(|| server.clone());
         let alpn = strings("alpn")?.unwrap_or_else(|| vec!["h3".to_owned()]);
         let mut transport = TransportConfig::default();
-        let streams = size("max-open-streams", 1024)?;
+        let streams = integer("max-open-streams")?
+            .filter(|value| *value != 0)
+            .unwrap_or(1024)
+            .clamp(0, 1 << 60);
+        let streams = VarInt::from_u64(streams as u64).expect("bounded QUIC stream limit");
         transport
             .jls_recovery()
             .max_concurrent_bidi_streams(streams)

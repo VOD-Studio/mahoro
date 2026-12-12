@@ -483,6 +483,35 @@ async fn listener(version: u32) -> Result<()> {
     serve_echo(&connection, false).await
 }
 
+async fn stream_limit_listener(version: u32, limit: usize) -> Result<()> {
+    let endpoint = endpoint(version, Some(jls_listener_config(false)?))?;
+    println!("{}", endpoint.local_addr()?.port());
+    let connection = endpoint
+        .accept()
+        .await
+        .ok_or("missing JLS session")?
+        .await?;
+    assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
+    let mut bidi = Vec::new();
+    let mut uni = Vec::new();
+    for _ in 0..limit {
+        bidi.push(connection.open_bi().await?);
+        uni.push(connection.open_uni().await?);
+    }
+    let blocked = Duration::from_millis(100);
+    assert!(
+        tokio::time::timeout(blocked, connection.open_bi())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(blocked, connection.open_uni())
+            .await
+            .is_err()
+    );
+    serve_echo(&connection, false).await
+}
+
 async fn serve_echo(connection: &Connection, early: bool) -> Result<()> {
     let (mut send, mut receive) = connection.accept_bi().await?;
     assert_eq!(receive.is_0rtt(), early);
@@ -842,6 +871,10 @@ async fn main() -> Result<()> {
                 .await
             }
             "listener" => listener(version).await,
+            "stream-limit-listener" => {
+                stream_limit_listener(version, args.next().ok_or("missing stream limit")?.parse()?)
+                    .await
+            }
             "brutal-loopback" => brutal_loopback(version).await,
             "brutal-inbound" => {
                 brutal_inbound(
