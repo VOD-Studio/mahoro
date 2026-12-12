@@ -10,14 +10,15 @@ use kcptun_rs::carrier::PacketSession;
 use kcptun_rs::fec::{Packet, Shard};
 use kcptun_rs::packet::PlaintextEnvelope;
 use kcptun_rs::wire::Segment;
+use kcptun_snappy_rs::Decoder;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
 };
 use tokio::net::UdpSocket;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, timeout};
+use tokio::time::{advance, interval, sleep, timeout};
 
 include!(concat!(env!("OUT_DIR"), "/smux_fixture.rs"));
 
@@ -29,11 +30,21 @@ use snappy::SnappyIo;
 const CONVERSATION: u32 = 0xf172_a93c;
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const KCPTUN_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(8192).unwrap();
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+const IDLE_INTERVAL: Duration = Duration::from_secs(30);
+const NOP_HEADER: [u8; 8] = [1, 3, 0, 0, 0, 0, 0, 0];
 
 #[derive(Default)]
 struct WireTrace {
     received: Vec<u8>,
     sent: Vec<u8>,
+}
+
+fn kcptun_options() -> smux::SessionOptions {
+    smux::SessionOptions {
+        max_frame_size: KCPTUN_FRAME_SIZE,
+        keep_alive: Some(smux::KeepAlive::new(PING_INTERVAL, IDLE_INTERVAL).unwrap()),
+    }
 }
 
 fn kcp(conversation: u32) -> io::Result<PacketSession> {
@@ -365,4 +376,219 @@ async fn pinned_kcptun_and_native_smux_split_large_writes_at_8192_on_the_wire() 
     })
     .await
     .expect("pinned Kcptun SMUX frame comparison stalled");
+}
+
+async fn read_ping(remote: &mut DuplexStream) {
+    let mut header = [0; 8];
+    timeout(Duration::from_millis(1), remote.read_exact(&mut header))
+        .await
+        .expect("expected a scheduled SMUX keepalive")
+        .unwrap();
+    assert_eq!(header, NOP_HEADER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_default_session_stays_open_without_keepalives() {
+    let (carrier, mut remote) = tokio::io::duplex(64);
+    let mut stream = smux::open_single(carrier).await.unwrap();
+    let mut header = [0; 8];
+    remote.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [1, 0, 0, 0, 3, 0, 0, 0]);
+    advance(Duration::from_secs(61)).await;
+    assert!(
+        timeout(Duration::from_millis(1), remote.read_exact(&mut header))
+            .await
+            .is_err()
+    );
+    remote
+        .write_all(&[1, 2, 1, 0, 3, 0, 0, 0, b'x'])
+        .await
+        .unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), b'x');
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_times_out_at_30_seconds_without_a_received_header() {
+    let (carrier, mut remote) = tokio::io::duplex(64);
+    let mut server = tokio::spawn(smux::serve_with_options(
+        carrier,
+        kcptun_options(),
+        |_| async {},
+    ));
+    tokio::task::yield_now().await;
+    for _ in 0..2 {
+        advance(PING_INTERVAL).await;
+        read_ping(&mut remote).await;
+    }
+    advance(PING_INTERVAL).await;
+    assert_eq!(
+        timeout(Duration::from_millis(1), &mut server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_nop_marks_one_idle_epoch_and_does_not_reset_the_timer() {
+    let (carrier, mut remote) = tokio::io::duplex(64);
+    let mut stream = smux::open_single_with_options(carrier, kcptun_options())
+        .await
+        .unwrap();
+    let mut header = [0; 8];
+    remote.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [1, 0, 0, 0, 3, 0, 0, 0]);
+    for _ in 0..2 {
+        advance(PING_INTERVAL).await;
+        read_ping(&mut remote).await;
+    }
+    remote.write_all(&NOP_HEADER).await.unwrap();
+    tokio::task::yield_now().await;
+    for _ in 0..3 {
+        advance(PING_INTERVAL).await;
+        read_ping(&mut remote).await;
+    }
+    let mut byte = [0; 1];
+    assert!(
+        timeout(Duration::from_millis(1), stream.read(&mut byte))
+            .await
+            .is_err()
+    );
+    advance(PING_INTERVAL).await;
+    assert_eq!(
+        timeout(Duration::from_millis(1), stream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        stream.write(b"x").await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn smux_idle_timeout_skips_blocked_receive_queue_and_preserves_data() {
+    const FRAME: usize = 32768;
+    const FRAMES: usize = 128;
+    let (carrier, mut remote) = tokio::io::duplex(FRAME);
+    let drain = Arc::new(Notify::new());
+    let receive = drain.clone();
+    let server = tokio::spawn(smux::serve_with_options(
+        carrier,
+        kcptun_options(),
+        move |mut child| {
+            let receive = receive.clone();
+            async move {
+                receive.notified().await;
+                let mut payload = vec![0; FRAME * FRAMES + 1];
+                child.read_exact(&mut payload).await.unwrap();
+                assert!(payload[..payload.len() - 2].iter().all(|&byte| byte == 42));
+                assert_eq!(&payload[payload.len() - 2..], b"ab");
+                child.write_all(b"ok").await.unwrap();
+                child.flush().await.unwrap();
+            }
+        },
+    ));
+    remote.write_all(&[1, 0, 0, 0, 3, 0, 0, 0]).await.unwrap();
+    let mut frame = vec![42; 8 + FRAME];
+    frame[..8].copy_from_slice(&[1, 2, 0, 128, 3, 0, 0, 0]);
+    for _ in 0..FRAMES - 1 {
+        remote.write_all(&frame).await.unwrap();
+    }
+    frame[2..4].copy_from_slice(&[255, 127]);
+    remote.write_all(&frame[..frame.len() - 1]).await.unwrap();
+    remote
+        .write_all(&[1, 2, 2, 0, 3, 0, 0, 0, b'a', b'b'])
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    for _ in 0..6 {
+        advance(PING_INTERVAL).await;
+        read_ping(&mut remote).await;
+    }
+    drain.notify_one();
+    let mut returned = [0; 10];
+    timeout(Duration::from_millis(1), remote.read_exact(&mut returned))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(returned, [1, 2, 2, 0, 3, 0, 0, 0, b'o', b'k']);
+    server.abort();
+}
+
+fn has_keepalive(mut wire: &[u8], compressed: bool) -> bool {
+    let mut plain = Vec::new();
+    let mut frames = if compressed {
+        let mut decoder = Decoder::default();
+        while decoder.decode_chunk(&mut wire, &mut plain).unwrap() {}
+        plain.as_slice()
+    } else {
+        wire
+    };
+    while let Some((header, remaining)) = frames.split_first_chunk::<8>() {
+        if *header == NOP_HEADER {
+            return true;
+        }
+        let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let Some(next) = remaining.get(length..) else {
+            break;
+        };
+        frames = next;
+    }
+    false
+}
+
+async fn kcptun_keepalive(compressed: bool) {
+    timeout(Duration::from_secs(16), async {
+        let mut peer = go_peer("keepalive-server", compressed)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        let target: SocketAddr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+        assert!(target.ip().is_loopback());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let trace = Arc::new(Mutex::new(WireTrace::default()));
+        let (carrier, driver) = start_carrier(socket, Some(target), Some(trace.clone())).unwrap();
+        let started = Instant::now();
+        let session = if compressed {
+            smux::ClientSession::start_with_options(SnappyIo::new(carrier), kcptun_options())
+        } else {
+            smux::ClientSession::start_with_options(carrier, kcptun_options())
+        };
+        let mut stream = session.reserve().unwrap().open().await.unwrap();
+        echo(&mut stream, 497, 17).await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "opened 3");
+        loop {
+            {
+                let wire = trace.lock().unwrap();
+                if has_keepalive(&wire.received, compressed)
+                    && has_keepalive(&wire.sent, compressed)
+                {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        echo(&mut stream, 117, 209).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 3");
+        drop(peer.stdin.take());
+        assert!(peer.wait().await.unwrap().success());
+        driver.abort();
+    })
+    .await
+    .expect("pinned Kcptun SMUX keepalive exchange stalled");
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn pinned_kcptun_and_native_smux_exchange_default_nops_on_an_open_stream() {
+    tokio::join!(kcptun_keepalive(false), kcptun_keepalive(true));
 }

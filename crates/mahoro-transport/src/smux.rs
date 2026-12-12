@@ -22,6 +22,17 @@ pub async fn open_single_with_max_frame_size(
         .await
 }
 
+/// Opens one SMUX v1 stream with the supplied session settings.
+pub async fn open_single_with_options(
+    carrier: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    options: SessionOptions,
+) -> io::Result<impl AsyncRead + AsyncWrite + Unpin + Send> {
+    ClientSession::start_with_options(carrier, options)
+        .reserve()?
+        .open()
+        .await
+}
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
@@ -31,10 +42,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::PollSender;
 
 const VERSION: u8 = 1;
@@ -45,6 +58,57 @@ const NOP: u8 = 3;
 const WINDOW_UPDATE: u8 = 4;
 const DEFAULT_MAX_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(32768).unwrap();
 const RECEIVE_BUFFER: usize = 4194304;
+const MAX_KEEP_ALIVE_INTERVAL: Duration = Duration::from_nanos(i64::MAX as u64);
+
+/// Settings for a SMUX v1 client or server session.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionOptions {
+    pub max_frame_size: NonZeroU16,
+    pub keep_alive: Option<KeepAlive>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            keep_alive: None,
+        }
+    }
+}
+
+/// Periodic NOP transmission and receive-activity checks for one session.
+#[derive(Clone, Copy, Debug)]
+pub struct KeepAlive {
+    ping_interval: Duration,
+    idle_interval: Duration,
+}
+
+impl KeepAlive {
+    /// Creates keepalive settings with a positive ping interval and an idle
+    /// interval at least as long as the ping interval. Both intervals fit Go's
+    /// signed 64-bit nanosecond duration.
+    pub fn new(ping_interval: Duration, idle_interval: Duration) -> io::Result<Self> {
+        if ping_interval.is_zero()
+            || idle_interval < ping_interval
+            || idle_interval > MAX_KEEP_ALIVE_INTERVAL
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid smux keepalive intervals",
+            ));
+        }
+        Ok(Self {
+            ping_interval,
+            idle_interval,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ReceiveActivity {
+    received_header: AtomicBool,
+    waiting_for_buffer: AtomicBool,
+}
 
 struct Chunk {
     payload: Bytes,
@@ -55,6 +119,7 @@ enum Outgoing {
     Open(u32),
     Data(u32, Bytes),
     Fin(u32),
+    Nop,
     Flush(oneshot::Sender<()>),
 }
 
@@ -72,7 +137,7 @@ where
     Handle: Fn(SmuxStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
-    serve_with_max_frame_size(io, DEFAULT_MAX_FRAME_SIZE, handle).await
+    serve_with_options(io, SessionOptions::default(), handle).await
 }
 
 /// Accepts SMUX v1 child streams with an explicit maximum outbound data payload per frame.
@@ -86,10 +151,32 @@ where
     Handle: Fn(SmuxStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
+    serve_with_options(
+        io,
+        SessionOptions {
+            max_frame_size,
+            ..SessionOptions::default()
+        },
+        handle,
+    )
+    .await
+}
+
+/// Accepts SMUX v1 child streams with the supplied session settings.
+pub async fn serve_with_options<IO, Handle, Task>(
+    io: IO,
+    options: SessionOptions,
+    handle: Handle,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    Handle: Fn(SmuxStream) -> Task,
+    Task: Future<Output = ()> + Send + 'static,
+{
     let (outgoing, frames) = mpsc::channel(128);
     let peers = Peers::default();
-    drive_session(io, frames, &peers, |id| {
-        if let Some(stream) = open_stream(&peers, &outgoing, id, max_frame_size) {
+    drive_session(io, frames, &peers, options.keep_alive, |id| {
+        if let Some(stream) = open_stream(&peers, &outgoing, id, options.max_frame_size) {
             let finished = stream.local_finished.clone();
             let peers = peers.clone();
             let outgoing = outgoing.clone();
@@ -110,27 +197,69 @@ async fn drive_session(
     io: impl AsyncRead + AsyncWrite + Unpin,
     frames: mpsc::Receiver<Outgoing>,
     peers: &Peers,
+    keep_alive: Option<KeepAlive>,
     handle_open: impl Fn(u32),
 ) -> io::Result<()> {
     let (read, write) = tokio::io::split(io);
+    let buffer_space = Arc::new(Semaphore::new(RECEIVE_BUFFER));
+    let activity = ReceiveActivity::default();
     let result = tokio::select! {
-        result = read_frames(read, peers, handle_open) => result,
-        result = write_frames(write, frames) => result,
+        result = read_frames(read, peers, &buffer_space, keep_alive.map(|_| &activity), handle_open) => result,
+        result = write_frames(write, frames, keep_alive.map(|settings| settings.ping_interval)) => result,
+        result = check_idle(keep_alive, &activity, &buffer_space), if keep_alive.is_some() => result,
     };
     // Wake all child readers when the session ends so their handlers can clean up.
     peers.lock().unwrap().clear();
     result
 }
 
+fn periodic_timer(period: Duration) -> Interval {
+    let mut timer = interval_at(Instant::now() + period, period);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    timer
+}
+
+async fn check_idle(
+    keep_alive: Option<KeepAlive>,
+    activity: &ReceiveActivity,
+    buffer_space: &Semaphore,
+) -> io::Result<()> {
+    let Some(settings) = keep_alive else {
+        return std::future::pending().await;
+    };
+    let mut timer = periodic_timer(settings.idle_interval);
+    loop {
+        timer.tick().await;
+        // The peer supplies activity once per timeout interval. A full receive
+        // queue can hold off reading the next header, including a pending NOP.
+        if !activity.received_header.swap(false, Relaxed)
+            && !activity.waiting_for_buffer.load(Relaxed)
+            && buffer_space.available_permits() > 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "smux receive idle timeout",
+            ));
+        }
+    }
+}
+
 async fn read_frames(
     mut read: impl AsyncRead + Unpin,
     peers: &Peers,
+    buffer_space: &Arc<Semaphore>,
+    activity: Option<&ReceiveActivity>,
     handle_open: impl Fn(u32),
 ) -> io::Result<()> {
-    let buffer_space = Arc::new(Semaphore::new(RECEIVE_BUFFER));
     loop {
+        if activity.is_some() && buffer_space.available_permits() == 0 {
+            drop(buffer_space.acquire().await.map_err(io::Error::other)?);
+        }
         let mut header = [0; 8];
         read.read_exact(&mut header).await?;
+        if let Some(activity) = activity {
+            activity.received_header.store(true, Relaxed);
+        }
         let [version, command, low, high, a, b, c, d] = header;
         let length = u16::from_le_bytes([low, high]);
         let id = u32::from_le_bytes([a, b, c, d]);
@@ -157,11 +286,18 @@ async fn read_frames(
                     .get(&id)
                     .and_then(|peer| peer.queue.clone());
                 if let Some(queue) = queue {
+                    if let Some(activity) = activity {
+                        let waiting = buffer_space.available_permits() < usize::from(length);
+                        activity.waiting_for_buffer.store(waiting, Relaxed);
+                    }
                     let permits = buffer_space
                         .clone()
                         .acquire_many_owned(u32::from(length))
                         .await
                         .map_err(io::Error::other)?;
+                    if let Some(activity) = activity {
+                        activity.waiting_for_buffer.store(false, Relaxed);
+                    }
                     let _ = queue.send(Chunk {
                         payload: Bytes::from(payload),
                         permits,
@@ -216,13 +352,26 @@ fn open_stream(
 async fn write_frames(
     mut write: impl AsyncWrite + Unpin,
     mut receiver: mpsc::Receiver<Outgoing>,
+    ping_interval: Option<Duration>,
 ) -> io::Result<()> {
     let mut wire = Vec::with_capacity(8 + usize::from(DEFAULT_MAX_FRAME_SIZE.get()));
-    while let Some(frame) = receiver.recv().await {
+    let mut ping = ping_interval.map(periodic_timer);
+    loop {
+        let frame = if let Some(ping) = &mut ping {
+            tokio::select! {
+                biased;
+                _ = ping.tick() => Some(Outgoing::Nop),
+                frame = receiver.recv() => frame,
+            }
+        } else {
+            receiver.recv().await
+        };
+        let Some(frame) = frame else { break };
         let (command, id, data) = match frame {
             Outgoing::Open(id) => (OPEN, id, None),
             Outgoing::Data(id, data) => (DATA, id, Some(data)),
             Outgoing::Fin(id) => (FIN, id, None),
+            Outgoing::Nop => (NOP, 0, None),
             Outgoing::Flush(complete) => {
                 write.flush().await?;
                 let _ = complete.send(());

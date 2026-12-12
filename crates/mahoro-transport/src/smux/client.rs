@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use super::{DEFAULT_MAX_FRAME_SIZE, Outgoing, Peers, SmuxStream, drive_session, open_stream};
+use super::{Outgoing, Peers, SessionOptions, SmuxStream, drive_session, open_stream};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -26,12 +26,25 @@ pub(crate) struct ClientSession {
 
 impl ClientSession {
     pub(crate) fn start(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Arc<Self> {
-        Self::start_with_max_frame_size(io, DEFAULT_MAX_FRAME_SIZE)
+        Self::start_with_options(io, SessionOptions::default())
     }
 
     pub(crate) fn start_with_max_frame_size(
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         max_frame_size: NonZeroU16,
+    ) -> Arc<Self> {
+        Self::start_with_options(
+            io,
+            SessionOptions {
+                max_frame_size,
+                ..SessionOptions::default()
+            },
+        )
+    }
+
+    pub(crate) fn start_with_options(
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        options: SessionOptions,
     ) -> Arc<Self> {
         let peers = Peers::default();
         let (outgoing, frames) = mpsc::channel(128);
@@ -39,13 +52,13 @@ impl ClientSession {
         let active_peers = peers.clone();
         driver.spawn(async move {
             // sing-mux opens all application streams from the client.
-            let _ = drive_session(io, frames, &active_peers, |_| {}).await;
+            let _ = drive_session(io, frames, &active_peers, options.keep_alive, |_| {}).await;
         });
         Arc::new(Self {
             peers,
             outgoing,
             next_id: Mutex::new(1),
-            max_frame_size,
+            max_frame_size: options.max_frame_size,
             _driver: driver,
         })
     }

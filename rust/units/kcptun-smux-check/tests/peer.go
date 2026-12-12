@@ -23,7 +23,7 @@ func localSocket() (net.PacketConn, error) {
 	return net.ListenPacket("udp4", "127.0.0.1:0")
 }
 
-func server(compressed bool) {
+func server(compressed bool, streamTimeout time.Duration) {
 	socket, err := localSocket()
 	if err != nil {
 		panic(err)
@@ -33,7 +33,7 @@ func server(compressed bool) {
 	go func() {
 		done <- kcptun.NewServer(config(compressed)).Serve(socket, func(conn net.Conn) {
 			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(8 * time.Second))
+			conn.SetDeadline(time.Now().Add(streamTimeout))
 			fmt.Printf("opened %d\n", conn.(*smux.Stream).ID())
 			if _, err := io.Copy(conn, conn); err != nil && !errors.Is(err, io.EOF) {
 				panic(err)
@@ -128,7 +128,9 @@ func main() {
 	compressed := os.Args[2] == "snappy"
 	switch os.Args[1] {
 	case "server":
-		server(compressed)
+		server(compressed, 8*time.Second)
+	case "keepalive-server":
+		server(compressed, 24*time.Second)
 	case "client":
 		client(os.Args[3], compressed, false)
 	case "large-client":
