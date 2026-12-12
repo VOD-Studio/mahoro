@@ -2,7 +2,7 @@
 
 This standalone crate implements the SOCKS request/reply header and UDP stream envelope used inside authenticated Mieru sessions. Callers can pass the encoded address from Mahoro’s `SocksAddr` and use the same codec to parse the remaining address. The decoder borrows its input so the session can retain a partially buffered frame.
 
-The fixtures come from the Mieru module pinned by Mihomo, `github.com/enfein/mieru/v3 v3.39.0`. The Go probe runs the real `apis/model` and `apis/common` encoders in memory. It covers IPv4, IPv6, domain addresses, CONNECT, UDP ASSOCIATE, the listener’s synthetic success reply, and concatenated UDP frames with empty or binary application data. Cargo tests check the same bytes and incremental decoding at every boundary in the recorded UDP frames. The authenticated carrier and daemon integration remain separate.
+The fixtures come from the Mieru module pinned by Mihomo, `github.com/enfein/mieru/v3 v3.39.0`. The Go probe runs the real `apis/model` and `apis/common` encoders in memory. It covers IPv4, IPv6, domain addresses, CONNECT, UDP ASSOCIATE, the listener’s synthetic success reply, and concatenated UDP frames with empty or binary application data. Cargo tests check the same bytes and incremental decoding at every boundary in the recorded UDP frames.
 
 Run from the repository root using the pinned reference checkout and cached Go modules.
 
@@ -45,5 +45,31 @@ cp reference/mihomo/go.sum "$scratch/mihomo.sum"
     > "$scratch/oracle.log"
 sed -n 's/^TCP_METADATA //p' "$scratch/oracle.log" > "$scratch/go-tcp-metadata.txt"
 cmp "$unit_root/go-tcp-metadata.txt" "$scratch/go-tcp-metadata.txt"
+cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target"
+```
+
+## Encrypted TCP carrier
+
+`tcp_carrier` encodes and incrementally decodes ordinary encrypted TCP records for one configured account. The directions keep independent nonces, and the server response uses the authenticated initial key across epoch changes. The codec uses the authenticated lengths to read variable padding and optional payloads. Production carrier admission still needs shared initial-record replay protection and account selection. Logical session transitions, multiplexing and daemon integration are separate.
+
+Seven fixed-clock transcripts from pinned Go cover the three adjacent key epochs just before and at rollover, the reply using the earlier key, exact lengths, and every split point in the recorded records. The live loopback test uses Go’s `StreamUnderlay` in both protocol roles and all three key epochs. Each carrier exchanges a CONNECT request and success reply, 21 KiB of binary data in each direction, and close records. These are carrier records with ordinary application payloads. The separate Go session test above covers the reference session layer.
+
+Use the scratch module setup in the TCP metadata instructions above, then run these commands from the repository root.
+
+```sh
+chmod u+w "$scratch/reference/pkg/cipher"
+cp "$unit_root/tests/reference_carrier_cipher_test.go" "$scratch/reference/pkg/cipher/mahoro_reference_cipher_test.go"
+cp "$unit_root/tests/reference_carrier_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_carrier_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example carrier_peer
+export MAHORO_MIERU_CARRIER_PEER="$scratch/target/debug/examples/carrier_peer"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 35s -v \
+      -run '^TestMahoroMieruTCP(Carrier|CipherVectors)$' \
+      github.com/enfein/mieru/v3/pkg/cipher github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/carrier-oracle.log"
+sed -n 's/^TCP_CIPHER //p' "$scratch/carrier-oracle.log" > "$scratch/go-tcp-carrier.txt"
+cmp "$unit_root/go-tcp-carrier.txt" "$scratch/go-tcp-carrier.txt"
+cargo fmt --manifest-path "$unit_root/Cargo.toml" -- --check
+cargo clippy --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --all-targets -- -D warnings
 cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target"
 ```

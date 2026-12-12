@@ -1,5 +1,6 @@
-//! Plaintext message framing inside an authenticated Mieru session.
+//! Wire codecs for Mieru sessions and their ordinary TCP carrier.
 
+pub mod tcp_carrier;
 pub mod tcp_metadata;
 
 use std::io;
