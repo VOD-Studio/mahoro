@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,10 @@ import (
 )
 
 func main() {
+	if os.Args[1] == "receive-window" {
+		checkLargeReceiveWindow()
+		return
+	}
 	if os.Args[1] == "send-window" {
 		checkLargeSendWindow()
 		return
@@ -127,6 +132,93 @@ func checkLargeSendWindow() {
 		}
 	}
 	fmt.Println(dataPackets)
+}
+
+type receiveWindowEndpoint struct {
+	session *kcp.KCP
+	packet  [][]byte
+}
+
+func newReceiveWindowEndpoint(window int) *receiveWindowEndpoint {
+	e := &receiveWindowEndpoint{}
+	e.session = kcp.NewKCP(0xf382a163, func(b []byte, n int) {
+		e.packet = append(e.packet, bytes.Clone(b[:n]))
+	})
+	e.session.WndSize(32, window)
+	e.session.NoDelay(0, 10, 2, 1)
+	if e.session.SetMtu(64) != 0 {
+		panic("fixture MTU rejected")
+	}
+	return e
+}
+
+func (e *receiveWindowEndpoint) write(payload []byte) {
+	if e.session.Send(payload) != 0 {
+		panic("fixture write rejected")
+	}
+}
+
+func (e *receiveWindowEndpoint) input(packet []byte) {
+	if e.session.Input(packet, kcp.IKCP_PACKET_REGULAR, true) != 0 {
+		panic("pinned receiver rejected ordinary peer output")
+	}
+}
+
+func (e *receiveWindowEndpoint) next(count int) [][]byte {
+	deadline := time.Now().Add(time.Second)
+	for len(e.packet) < count && time.Now().Before(deadline) {
+		e.session.Update()
+		if len(e.packet) < count {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if len(e.packet) != count {
+		panic("pinned witness produced an unexpected packet count")
+	}
+	out := e.packet
+	e.packet = nil
+	return out
+}
+
+func (e *receiveWindowEndpoint) receive(expected []byte) {
+	payload := make([]byte, len(expected))
+	if n := e.session.Recv(payload); n != len(payload) || !bytes.Equal(payload, expected) {
+		panic("pinned delivered incorrect in-order payload")
+	}
+}
+
+func observeReceiveWindow(packet []byte) string {
+	credit := binary.LittleEndian.Uint16(packet[6:8])
+	una := binary.LittleEndian.Uint32(packet[16:20])
+	return fmt.Sprintf("%d/%d", credit, una)
+}
+
+func checkLargeReceiveWindow() {
+	for _, window := range []int{65535, 65536, 65537} {
+		peer, receiver := newReceiveWindowEndpoint(32), newReceiveWindowEndpoint(window)
+		first := bytes.Repeat([]byte{31}, 40)
+		second := bytes.Repeat([]byte{73}, 40)
+		peer.write(first)
+		peer.write(second)
+		output := peer.next(2)
+		receiver.write([]byte("before"))
+		before := observeReceiveWindow(receiver.next(1)[0])
+
+		receiver.input(output[1])
+		outOfOrder := observeReceiveWindow(receiver.next(1)[0])
+		if receiver.session.PeekSize() != -1 {
+			panic("pinned delivered data across the deliberate gap")
+		}
+		receiver.input(output[0])
+		afterGap := observeReceiveWindow(receiver.next(1)[0])
+		receiver.receive(first)
+		receiver.write([]byte("after first complete read"))
+		afterOne := observeReceiveWindow(receiver.next(1)[0])
+		receiver.receive(second)
+		receiver.write([]byte("drained"))
+		drained := observeReceiveWindow(receiver.next(1)[0])
+		fmt.Printf("%d %s %s %s %s %s\n", window, before, outOfOrder, afterGap, afterOne, drained)
+	}
 }
 
 func checkCongestion(fast bool) {

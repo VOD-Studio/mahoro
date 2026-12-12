@@ -511,3 +511,40 @@ fn pinned_go_packet_pipeline_covers_all_envelopes_and_optional_fec() {
         peer.finish();
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned Go packet peer; see README.md"]
+async fn a_wide_native_receive_window_transfers_authenticated_go_packets() {
+    use kcptun_rs::udp::{KcpStream, UdpStreamOptions};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let executable = env::var_os("KCPTUN_GO_PACKET_PEER").expect("set KCPTUN_GO_PACKET_PEER");
+    let payload: Vec<_> = (0..211)
+        .map(|index| (index * 73 + index / 16) as u8)
+        .collect();
+    let mode = "aes-128-gcm";
+    let fec = Some((10, 3));
+    let mut peer = GoPeer::start(&executable, mode, payload.len(), fec);
+    let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
+    assert!(target.ip().is_loopback());
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(target).await.unwrap();
+    let envelope = PacketEnvelope::from_crypt(mode, PASSPHRASE).unwrap();
+    let mut session =
+        PacketSession::new_with_receive_window(CONVERSATION, 128, 32, 65_537, envelope, fec)
+            .unwrap();
+    session.set_ack_no_delay(true);
+    let mut stream = KcpStream::start(socket, session, UdpStreamOptions::default()).unwrap();
+    let mut received = vec![0; payload.len()];
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+        stream.read_exact(&mut received).await.unwrap();
+    })
+    .await
+    .expect("wide receive window stalled ordinary authenticated KCP");
+    assert_eq!(received, payload);
+    assert_eq!(peer.next_line(), "echoed 0");
+    peer.finish();
+}

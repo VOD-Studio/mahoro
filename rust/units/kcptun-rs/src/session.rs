@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 
+use crate::packet::MAX_UDP_MTU;
 use crate::wire::{Command, HEADER_LEN, Segment};
 
 const INITIAL_RTO: u32 = 200;
@@ -12,6 +13,7 @@ const INITIAL_PROBE_WAIT: u32 = 500;
 const MAX_PROBE_WAIT: u32 = 120_000;
 const DEAD_LINK_TRANSMISSIONS: u32 = 20;
 const MIN_SLOW_START_THRESHOLD: u32 = 2;
+const MAX_RECEIVE_WINDOW: usize = u16::MAX as usize + 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlushMode {
@@ -168,7 +170,17 @@ impl Session {
         send_window: u16,
         receive_window: u16,
     ) -> io::Result<Self> {
-        if mtu < 50 || send_window == 0 || receive_window == 0 {
+        Self::new_with_receive_window(conversation, mtu, send_window, u32::from(receive_window))
+    }
+
+    pub(crate) fn new_with_receive_window(
+        conversation: u32,
+        mtu: u16,
+        send_window: u16,
+        receive_window: u32,
+    ) -> io::Result<Self> {
+        let receive_window = receive_window as usize;
+        if mtu < 50 || send_window == 0 || !(1..=MAX_RECEIVE_WINDOW).contains(&receive_window) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid KCP settings",
@@ -178,7 +190,7 @@ impl Session {
             conversation,
             mtu: usize::from(mtu),
             send_window: usize::from(send_window),
-            receive_window: usize::from(receive_window),
+            receive_window,
             remote_window: INITIAL_REMOTE_WINDOW,
             next_send: 0,
             next_receive: 0,
@@ -304,7 +316,10 @@ impl Session {
         mut packet: &[u8],
         source: PacketSource,
     ) -> io::Result<Option<FlushMode>> {
-        if packet.len() < HEADER_LEN {
+        if packet.len() < HEADER_LEN
+            || (self.receive_window > usize::from(u16::MAX)
+                && packet.len() > usize::from(MAX_UDP_MTU))
+        {
             return Err(invalid_packet());
         }
         let mut last_ack = None;
@@ -404,6 +419,10 @@ impl Session {
             let Some(next) = self.reordered.remove(&self.next_receive) else {
                 break;
             };
+            if self.readable.len() == MAX_RECEIVE_WINDOW - 1 {
+                // The final slot crosses a power of two. Avoid doubling the queue.
+                self.readable.reserve_exact(1);
+            }
             self.readable.push_back(next);
             self.next_receive = self.next_receive.wrapping_add(1);
         }
@@ -441,6 +460,7 @@ impl Session {
             conversation: self.conversation,
             command: Command::Ack,
             fragment: 0,
+            // KCP advertises only the low 16 bits of the local free-slot count.
             receiving_window: (self.receive_window - self.readable.len()) as u16,
             timestamp: 0,
             sequence: 0,

@@ -4,7 +4,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kcptun_rs::carrier::effective_send_window;
+use kcptun_rs::carrier::{PacketSession, effective_send_window};
+use kcptun_rs::packet::PlaintextEnvelope;
 use kcptun_rs::session::{FlushMode, Session};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 
@@ -57,6 +58,141 @@ fn pinned_go_large_send_window_matches_the_native_peer_limited_burst() {
         .parse()
         .unwrap();
     assert_eq!(first_large_window_burst(), expected);
+}
+
+fn wide_receive_session(window: u32) -> io::Result<PacketSession> {
+    let mut session = PacketSession::new_with_receive_window(
+        CONVERSATION,
+        64,
+        32,
+        window,
+        PlaintextEnvelope::Null,
+        None,
+    )?;
+    session.set_ack_no_delay(true);
+    Ok(session)
+}
+
+fn credit_and_una(mut packet: &[u8]) -> (u16, u32) {
+    let segment = Segment::decode(&mut packet).unwrap();
+    (segment.receiving_window, segment.unacknowledged)
+}
+
+fn reordered_receive_credit(window: u32) -> [(u16, u32); 5] {
+    let mut sender = Session::new(CONVERSATION, 64, 32, 32).unwrap();
+    let mut receiver = wide_receive_session(window).unwrap();
+    let first = [31; 40];
+    let second = [73; 40];
+    assert_eq!(sender.write(&first), first.len());
+    assert_eq!(sender.write(&second), second.len());
+    let packets = sender.flush(0);
+    assert_eq!(packets.len(), 2);
+
+    assert_eq!(receiver.write(b"before"), 6);
+    let before = credit_and_una(&receiver.flush(0).unwrap()[0]);
+
+    let reordered = credit_and_una(&receiver.input(1, &packets[1]).unwrap()[0]);
+    let mut read = [0; 40];
+    assert_eq!(receiver.read(&mut read), 0);
+
+    let filled = credit_and_una(&receiver.input(2, &packets[0]).unwrap()[0]);
+    assert_eq!(receiver.read(&mut read), first.len());
+    assert_eq!(read, first);
+    assert_eq!(receiver.write(b"after first complete read"), 25);
+    let one = credit_and_una(&receiver.flush(3).unwrap()[0]);
+
+    assert_eq!(receiver.read(&mut read), second.len());
+    assert_eq!(read, second);
+    assert_eq!(receiver.write(b"drained"), 7);
+    let drained = credit_and_una(&receiver.flush(4).unwrap()[0]);
+    [before, reordered, filled, one, drained]
+}
+
+#[test]
+fn wide_receive_windows_preserve_reordering_and_narrow_only_the_wire_credit() {
+    assert_eq!(
+        reordered_receive_credit(65_535),
+        [
+            (65_535, 0),
+            (65_535, 0),
+            (65_533, 2),
+            (65_534, 2),
+            (65_535, 2)
+        ]
+    );
+    assert_eq!(
+        reordered_receive_credit(65_536),
+        [(0, 0), (0, 0), (65_534, 2), (65_535, 2), (0, 2)]
+    );
+    assert_eq!(
+        reordered_receive_credit(65_537),
+        [(1, 0), (1, 0), (65_535, 2), (0, 2), (1, 2)]
+    );
+    for rejected in [0, 65_538, u32::MAX] {
+        assert!(matches!(
+            wide_receive_session(rejected),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+}
+
+#[test]
+fn a_wrapped_zero_credit_reopens_on_the_next_probe_after_reading() {
+    let mut sender = Session::new(CONVERSATION, 64, 32, 32).unwrap();
+    let mut receiver = wide_receive_session(65_537).unwrap();
+    assert_eq!(sender.write(b"first"), 5);
+    let pushed = sender.flush(0);
+    let closed = receiver.input(1, &pushed[0]).unwrap();
+    assert_eq!(credit_and_una(&closed[0]), (0, 1));
+    sender.input(1, &closed[0]).unwrap();
+    assert_eq!(sender.write(b"next"), 4);
+    assert!(sender.flush(1).is_empty());
+
+    let mut read = [0; 5];
+    assert_eq!(receiver.read(&mut read), 5);
+    assert_eq!(&read, b"first");
+    // Reading did not reopen a full logical queue. The peer asks on its timer.
+    assert!(receiver.flush(2).unwrap().is_empty());
+    assert!(sender.flush(500).is_empty());
+    let probe = sender.flush(501);
+    let request = Segment::decode(&mut probe[0].as_slice()).unwrap();
+    assert_eq!(request.command, SegmentCommand::WindowAsk);
+    assert!(receiver.input(501, &probe[0]).unwrap().is_empty());
+    let response = receiver.flush(501).unwrap();
+    let advertisement = Segment::decode(&mut response[0].as_slice()).unwrap();
+    assert_eq!(advertisement.command, SegmentCommand::WindowTell);
+    assert_eq!(advertisement.receiving_window, 1);
+    sender.input(502, &response[0]).unwrap();
+
+    let next = sender.flush(502);
+    receiver.input(503, &next[0]).unwrap();
+    assert_eq!(receiver.read(&mut read), 4);
+    assert_eq!(&read[..4], b"next");
+}
+
+#[test]
+#[ignore = "requires the pinned Go session peer; see README.md"]
+fn pinned_go_wide_receive_window_matches_native_reordering_and_wire_credit() {
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").unwrap();
+    let result = Command::new(executable)
+        .arg("receive-window")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut actual = String::new();
+    use std::fmt::Write as _;
+    for window in 65_535..=65_537 {
+        write!(actual, "{window}").unwrap();
+        for (credit, una) in reordered_receive_credit(window) {
+            write!(actual, " {credit}/{una}").unwrap();
+        }
+        writeln!(actual).unwrap();
+    }
+    assert_eq!(actual.as_bytes(), result.stdout);
 }
 
 #[test]

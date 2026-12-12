@@ -50,13 +50,34 @@ impl PacketSession {
         envelope: impl Into<PacketEnvelope>,
         fec: Option<(usize, usize)>,
     ) -> io::Result<Self> {
+        Self::new_with_receive_window(
+            conversation,
+            udp_mtu,
+            send_window,
+            u32::from(receive_window),
+            envelope,
+            fec,
+        )
+    }
+
+    /// Create a packet stream with up to 65,537 local receive slots per KCP queue.
+    /// The peer still sees a 16-bit window, which can wrap for large local windows.
+    pub fn new_with_receive_window(
+        conversation: u32,
+        udp_mtu: u16,
+        send_window: u16,
+        receive_window: u32,
+        envelope: impl Into<PacketEnvelope>,
+        fec: Option<(usize, usize)>,
+    ) -> io::Result<Self> {
         let envelope = envelope.into();
         let fec_overhead = if fec.is_some() { DATA_OVERHEAD } else { 0 };
         let kcp_mtu = envelope
             .kcp_mtu(udp_mtu)
             .and_then(|mtu| mtu.checked_sub(fec_overhead))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid KCP UDP MTU"))?;
-        let session = Session::new(conversation, kcp_mtu, send_window, receive_window)?;
+        let session =
+            Session::new_with_receive_window(conversation, kcp_mtu, send_window, receive_window)?;
         let (send_fec, receive_fec, adaptive_receive_fec) = match fec {
             Some((data, parity)) => {
                 let sender = Sender::new(data, parity)?;
