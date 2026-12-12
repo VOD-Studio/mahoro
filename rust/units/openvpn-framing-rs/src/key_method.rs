@@ -1,10 +1,13 @@
 //! OpenVPN key-method 2 records exchanged inside the TLS control stream.
 
+mod derive;
+
 use std::io;
 
 use zeroize::Zeroizing;
 
 use crate::invalid;
+pub use derive::{DirectionKeys, SessionKeys, derive_client_keys};
 
 const HEADER: [u8; 5] = [0, 0, 0, 0, 2];
 const RANDOM_SIZE: usize = 32;

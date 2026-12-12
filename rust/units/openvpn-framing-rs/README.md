@@ -133,6 +133,16 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-key-method.tsv" "$scratch/go-key-method.tsv"
 ```
 
+## Data-channel key derivation
+
+The key-method PRF derives separate send and receive cipher and HMAC slots from the client pre-master secret, both random pairs and the two session IDs. Four pinned Go vectors compare AES-128, AES-192 and AES-256 key lengths and a changed server session ID. The derived key buffers and intermediate PRF state are cleared when released.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/key-derive-reference.go" > "$scratch/go-key-derive.tsv"
+cmp "$unit/tests/go-key-derive.tsv" "$scratch/go-key-derive.tsv"
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.
