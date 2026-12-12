@@ -70,11 +70,11 @@ def check_profiles(binary, flavor, port):
         ("multiplexing", {"multiplexing": "high"}, "invalid multiplexing level: high"),
         ("handshake", {"handshake-mode": "standard"}, "invalid handshake mode: standard"),
         ("raw-udp", {"transport": "UDP"}, "Mieru UDP transport is unavailable"),
-        ("no-wait", {"handshake-mode": "HANDSHAKE_NO_WAIT"}, "Mieru HANDSHAKE_NO_WAIT is unavailable"),
+        ("no-wait", {"handshake-mode": "HANDSHAKE_NO_WAIT"}, ""),
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-mieru-outbound-config-") as home:
         for name, options, expected in profiles:
-            advanced = name in {"raw-udp", "no-wait"}
+            advanced = name == "raw-udp"
             fallback = Path(home, f"{name}.fallback")
             config = Path(home, f"{name}.yaml")
             config.write_text(json.dumps({"proxies": [proxy(port) | options], "rules": [f"MATCH,{OUTBOUND}"]}))

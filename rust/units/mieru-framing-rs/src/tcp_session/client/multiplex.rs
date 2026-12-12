@@ -1,3 +1,5 @@
+mod early;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -25,6 +27,9 @@ use crate::tcp_session::{
     CLOSE_TIMEOUT, ConnectTarget, HANDSHAKE_TIMEOUT, MAX_DATA, control_kind, current_minute,
     invalid_session, read_until,
 };
+pub use early::EarlySession;
+
+const MAX_OPEN_PAYLOAD: usize = 1024;
 
 /// A handle for opening logical sessions on one driven carrier.
 #[derive(Clone)]
@@ -87,6 +92,11 @@ impl MultiplexClient {
             .await
     }
 
+    /// Defers the authenticated CONNECT request until the first application write.
+    pub fn connect_early(&self, target: &ConnectTarget) -> io::Result<EarlySession> {
+        self.early(encode_request(1, target)?, "Mieru CONNECT handshake")
+    }
+
     /// Opens a SOCKS UDP association carried by the authenticated TCP stream.
     /// Use `tcp_session::udp::split` to exchange addressed datagrams.
     pub async fn associate_udp(&self) -> io::Result<MultiplexSession> {
@@ -102,6 +112,21 @@ impl MultiplexClient {
             "Mieru UDP ASSOCIATE handshake",
         )
         .await
+    }
+
+    /// Defers UDP ASSOCIATE until the first encoded datagram is written.
+    pub fn associate_udp_early(&self, hint: SocketAddr) -> io::Result<EarlySession> {
+        self.early(
+            encode_request(3, &ConnectTarget::Socket(hint))?,
+            "Mieru UDP ASSOCIATE handshake",
+        )
+    }
+
+    fn early(&self, request: Vec<u8>, operation: &'static str) -> io::Result<EarlySession> {
+        if self.opens.is_closed() {
+            return Err(carrier_closed());
+        }
+        Ok(EarlySession::new(self.clone(), request, operation))
     }
 
     async fn open(
@@ -291,14 +316,25 @@ impl ClientDriver {
             next_send: 0,
             stage: Stage::Opening(request.result),
         };
+        let mut application = request.request;
+        let piggybacked = if application.len() <= MAX_OPEN_PAYLOAD {
+            std::mem::take(&mut application)
+        } else {
+            Vec::new()
+        };
         session
             .write(
                 &self.output,
                 id,
                 control_kind(SessionControl::OpenRequest),
-                request.request,
+                piggybacked,
             )
             .await?;
+        for chunk in application.chunks(MAX_DATA) {
+            session
+                .write(&self.output, id, outbound_data(), chunk.to_vec())
+                .await?;
+        }
         self.sessions.insert(id, session);
         Ok(())
     }
@@ -509,20 +545,7 @@ impl ClientDriver {
         }
         match message.event {
             ApplicationOutput::Data(data) => {
-                session
-                    .write(
-                        &self.output,
-                        id,
-                        SegmentKind::Data {
-                            direction: DataDirection::ClientToServer,
-                            acknowledged_before: 0,
-                            receive_window: 4096,
-                            fragment: 0,
-                            prefix_padding: 0,
-                        },
-                        data,
-                    )
-                    .await
+                session.write(&self.output, id, outbound_data(), data).await
             }
             ApplicationOutput::Finished => {
                 if pending.as_ref().is_some_and(|record| record.id == id) {
@@ -590,6 +613,16 @@ impl ClientDriver {
     }
 }
 
+fn outbound_data() -> SegmentKind {
+    SegmentKind::Data {
+        direction: DataDirection::ClientToServer,
+        acknowledged_before: 0,
+        receive_window: 4096,
+        fragment: 0,
+        prefix_padding: 0,
+    }
+}
+
 impl LogicalSession {
     fn receive_sequence(&mut self, sequence: u32) -> io::Result<()> {
         if sequence != self.next_receive {
@@ -640,7 +673,89 @@ fn carrier_closed() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
     use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn first_write_and_reads_wait_for_the_same_socks_refusal() {
+        let (opens, mut requested) = mpsc::channel(1);
+        let client = MultiplexClient { opens };
+        let target = ConnectTarget::Socket("127.0.0.1:8080".parse().unwrap());
+        let stream = client.connect_early(&target).unwrap();
+        let (mut reader, mut writer) = async_io::split(stream);
+        tokio::select! {
+            biased;
+            _ = reader.read_u8() => panic!("read completed before the first write"),
+            _ = ready(()) => {}
+        }
+        assert!(matches!(
+            requested.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let write = writer.write(b"first application bytes");
+        tokio::pin!(write);
+        let open = tokio::select! {
+            biased;
+            _ = &mut write => panic!("first write completed before the SOCKS reply"),
+            open = requested.recv() => open.unwrap(),
+        };
+        let mut expected = encode_request(1, &target).unwrap();
+        expected.extend_from_slice(b"first application bytes");
+        assert_eq!(open.request, expected);
+        let Err(refused) = decode_reply(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]) else {
+            panic!("expected a SOCKS refusal");
+        };
+        assert!(open.result.send(Err(refused)).is_ok());
+        assert_eq!(
+            write.await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        let read_error = reader.read_u8().await.unwrap_err();
+        assert_eq!(
+            read_error.to_string(),
+            "server returned socks5 error code 5"
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_message_uses_the_pinned_piggyback_limit_and_data_order() {
+        let (frames, mut wire) = mpsc::channel(4);
+        let mut driver = ClientDriver::new(frames);
+        let target = ConnectTarget::Socket("127.0.0.1:8080".parse().unwrap());
+        let request = encode_request(1, &target).unwrap();
+        for total in [MAX_OPEN_PAYLOAD, MAX_OPEN_PAYLOAD + 1, MAX_DATA + 123] {
+            let (result, _waiting) = oneshot::channel();
+            let mut bytes = request.clone();
+            bytes.extend(std::iter::repeat_n(0x5a, total - bytes.len()));
+            driver
+                .open(Open {
+                    request: bytes.clone(),
+                    result,
+                })
+                .await
+                .unwrap();
+            let first = wire.recv().await.unwrap();
+            assert_eq!(
+                first.metadata.kind,
+                control_kind(SessionControl::OpenRequest)
+            );
+            assert_eq!(first.metadata.sequence, 0);
+            if total <= MAX_OPEN_PAYLOAD {
+                assert_eq!(first.payload, bytes);
+            } else {
+                assert!(first.payload.is_empty());
+                for (offset, chunk) in bytes.chunks(MAX_DATA).enumerate() {
+                    let frame = wire.recv().await.unwrap();
+                    assert_eq!(frame.metadata.session_id, first.metadata.session_id);
+                    assert_eq!(frame.metadata.sequence as usize, offset + 1);
+                    assert_eq!(frame.metadata.kind, outbound_data());
+                    assert_eq!(frame.payload, chunk);
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_late_first_response_to_a_canceled_open_keeps_the_sibling_live() {

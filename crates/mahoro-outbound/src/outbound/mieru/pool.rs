@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use mieru_framing_rs::tcp_session::{MultiplexClient, SingleSessionClient};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{self, Instant};
@@ -242,13 +242,13 @@ impl Drop for Lease {
     }
 }
 
-pub(super) struct LeasedStream {
-    stream: DuplexStream,
+pub(super) struct LeasedStream<IO> {
+    stream: IO,
     _lease: Lease,
 }
 
-impl LeasedStream {
-    pub(super) fn new(stream: DuplexStream, lease: Lease) -> Self {
+impl<IO> LeasedStream<IO> {
+    pub(super) fn new(stream: IO, lease: Lease) -> Self {
         Self {
             stream,
             _lease: lease,
@@ -256,7 +256,7 @@ impl LeasedStream {
     }
 }
 
-impl AsyncRead for LeasedStream {
+impl<IO: AsyncRead + Unpin> AsyncRead for LeasedStream<IO> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -266,7 +266,7 @@ impl AsyncRead for LeasedStream {
     }
 }
 
-impl AsyncWrite for LeasedStream {
+impl<IO: AsyncWrite + Unpin> AsyncWrite for LeasedStream<IO> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

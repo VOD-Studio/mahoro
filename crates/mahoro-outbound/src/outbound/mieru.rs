@@ -11,12 +11,13 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mieru_framing_rs::tcp_session::{ConnectTarget, udp};
-use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, DnsService, ProxyAdapter, ProxyType, TrackedDatagram, with_remote_ip,
+    DirectIpPreference, DnsService, ProxyAdapter, ProxyType, TrackedDatagram,
+    with_pending_handshake, with_remote_ip,
 };
 use pool::{Lease, LeasedStream, Pool};
 
@@ -26,6 +27,7 @@ pub(super) struct Config {
     username: String,
     password: Vec<u8>,
     factor: usize,
+    no_wait: bool,
     udp: bool,
     interface: Option<String>,
     routing_mark: Option<u32>,
@@ -124,9 +126,6 @@ impl Config {
         if transport == "UDP" {
             return Err(unavailable("UDP transport"));
         }
-        if handshake_mode == "HANDSHAKE_NO_WAIT" {
-            return Err(unavailable("HANDSHAKE_NO_WAIT"));
-        }
         let interface = text("interface-name")?;
         let routing_mark = number("routing-mark")? as u32;
         Ok(Self {
@@ -135,6 +134,7 @@ impl Config {
             username,
             password,
             factor,
+            no_wait: handshake_mode == "HANDSHAKE_NO_WAIT",
             udp: flag("udp")?,
             interface: (!interface.is_empty()).then_some(interface),
             routing_mark: (routing_mark != 0).then_some(routing_mark),
@@ -181,6 +181,7 @@ pub(super) struct Mieru {
     name: String,
     server: String,
     ports: RangeInclusive<u16>,
+    no_wait: bool,
     udp: bool,
     interface: Option<String>,
     routing_mark: Option<u32>,
@@ -198,6 +199,7 @@ impl Mieru {
             name,
             server: config.server,
             ports: config.ports,
+            no_wait: config.no_wait,
             udp: config.udp,
             interface: config.interface,
             routing_mark: config.routing_mark,
@@ -276,9 +278,17 @@ impl ProxyAdapter for Mieru {
                 ));
             };
             let mut lease = self.pool.reserve(|| self.dial_carrier(ctx)).await?;
+            let peer = lease.remote_ip();
+            if self.no_wait {
+                let stream = lease.client().connect_early(&target)?;
+                lease.opened();
+                return Ok(with_pending_handshake(
+                    Box::new(LeasedStream::new(stream, lease)),
+                    peer,
+                ));
+            }
             let stream = lease.client().connect(&target).await?.into_stream();
             lease.opened();
-            let peer = lease.remote_ip();
             Ok(with_remote_ip(
                 Box::new(LeasedStream::new(stream, lease)),
                 peer,
@@ -294,11 +304,17 @@ impl ProxyAdapter for Mieru {
         Box::pin(async move {
             let destination = resolve_udp(&ctx.resolver, self.preference, metadata).await?;
             let mut lease = self.pool.reserve(|| self.dial_carrier(ctx)).await?;
-            let stream = lease
-                .client()
-                .associate_udp_to(destination)
-                .await?
-                .into_stream();
+            let stream: BoxedStream = if self.no_wait {
+                Box::new(lease.client().associate_udp_early(destination)?)
+            } else {
+                Box::new(
+                    lease
+                        .client()
+                        .associate_udp_to(destination)
+                        .await?
+                        .into_stream(),
+                )
+            };
             lease.opened();
             let (reader, writer) = udp::split(stream);
             let socket = Datagrams {
@@ -333,8 +349,8 @@ impl ProxyAdapter for Mieru {
 }
 
 struct Datagrams {
-    reader: Mutex<udp::DatagramReader<ReadHalf<DuplexStream>>>,
-    writer: Mutex<udp::DatagramWriter<WriteHalf<DuplexStream>>>,
+    reader: Mutex<udp::DatagramReader<ReadHalf<BoxedStream>>>,
+    writer: Mutex<udp::DatagramWriter<WriteHalf<BoxedStream>>>,
     resolver: DnsService,
     preference: DirectIpPreference,
     _lease: Lease,

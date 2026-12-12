@@ -16,7 +16,7 @@ use super::{
 use crate::tcp_carrier;
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl};
 use crate::{append_socks_message, decode_socks_header};
-pub use multiplex::{MultiplexClient, MultiplexSession};
+pub use multiplex::{EarlySession, MultiplexClient, MultiplexSession};
 
 /// Client credentials and replay admission for one account. Reuse across
 /// connected TCP carriers to share admission for the first server record.

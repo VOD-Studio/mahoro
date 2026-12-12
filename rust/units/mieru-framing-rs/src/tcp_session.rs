@@ -23,7 +23,9 @@ use crate::tcp_carrier::{
 };
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::{append_socks_message, decode_socks_header};
-pub use client::{ClientSession, MultiplexClient, MultiplexSession, SingleSessionClient};
+pub use client::{
+    ClientSession, EarlySession, MultiplexClient, MultiplexSession, SingleSessionClient,
+};
 pub use multiplex::SessionStream;
 use replay::{PREFIX_LEN, ReplayWindow};
 
