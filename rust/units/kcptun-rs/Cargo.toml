@@ -12,6 +12,7 @@ description = "Configuration defaults and standard KCP segment framing for Mihom
 [dependencies]
 crc32fast = "1.5.6"
 getrandom = "0.4.4"
+reed-solomon-erasure = "6.0.0"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

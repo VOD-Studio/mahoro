@@ -63,4 +63,22 @@ KCPTUN_GO_PACKET_VECTORS="$scratch/packet-vectors.json" KCPTUN_GO_PACKET_PEER="$
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test packet -- --include-ignored
 ```
 
-Future transport work includes packet pacing, config diagnostics, UDP packet encryption and FEC, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
+## Standard FEC groups
+
+The FEC header contains a little-endian 32-bit sequence and 16-bit type. Type `0x00f1` carries a little-endian 16-bit size followed by the KCP datagram. The size includes its own two bytes. Type `0x00f2` carries the Reed–Solomon parity of those size-prefixed datagrams, padded with zeros to the longest shard in the group. The encoder caps the FEC datagram at 1500 bytes and uses the same GF(256) Vandermonde matrix as the pinned Go dependency.
+
+The committed vectors capture four pinned Go groups across 3+2 and the default 10+3 configurations, including consecutive groups, unequal shard lengths, and 1500-byte datagrams. The Rust differential recreates all 28 data and parity packets and reconstructs each of the 19 data positions in isolation. The loopback probe also sends a Rust-generated 3+2 group to pinned Go, both complete and with the middle data shard withheld. Go's recovery counter verifies one FEC recovery in the loss case, and Rust receives the exact echo without resending its KCP data. Fresh captures carry the Go session's monotonic timestamps.
+
+```sh
+scratch_parent="$PWD/target/mahoro-parity-tmp"
+mkdir -p "$scratch_parent"
+scratch=$(mktemp -d "$scratch_parent/kcptun-fec.XXXXXX")
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo build -mod=readonly \
+  -o "$scratch/fec-peer" "$PWD/rust/units/kcptun-rs/tests/fec-peer.go"
+"$scratch/fec-peer" > "$scratch/fec-vectors.json"
+KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/fec-peer" \
+  TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test fec -- --include-ignored
+```
+
+This milestone handles one complete standard GF(256) group at a time. Future transport work includes FEC group timing and receiver tracking, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, UDP packet encryption, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
