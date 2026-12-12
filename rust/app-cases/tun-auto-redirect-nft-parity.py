@@ -117,15 +117,20 @@ def verify_mac(binary, peer_pid, ctl, mixed, env):
             })
             config["interface-name"] = base["VETH"]
             checks = []
-            with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env):
+            baseline = strict["policy"]()
+            with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env) as home:
                 config["tun"]["enable"] = True
-                for label, include, exclude, redirected in [
-                    ("include-single", ["0200.0000.0002"], [], True),
-                    ("include-miss", ["02:00:00:00:00:04"], [], False),
-                    ("include-set", ["02-00-00-00-00-04", "020000000002"], [], True),
+                for label, include, exclude, redirected, compare_table in [
+                    ("include-single", ["0200.0000.0002"], [], True, True),
+                    ("include-miss", ["02:00:00:00:00:04"], [], False, True),
+                    ("include-set", ["02-00-00-00-00-04", "020000000002"], [], True, True),
                     ("exclude-set", ["02:00:00:00:00:02"],
-                     ["02-00-00-00-00-06", "020000000002"], False),
-                    ("exclude-miss", [], ["02:00:00:00:00:04"], True),
+                     ["02-00-00-00-00-06", "020000000002"], False, True),
+                    ("exclude-miss", [], ["02:00:00:00:00:04"], True, True),
+                    ("include-eui64-padded", ["02:00:00:00:00:02:00:00"], [], True, False),
+                    ("include-eui64-unmatched", ["02:00:00:00:00:02:00:01"], [], False, False),
+                    ("exclude-eui64-padded", [], ["0200.0000.0002.0000"], False, False),
+                    ("exclude-eui64-unmatched", [], ["0200.0000.0002.0001"], True, False),
                 ]:
                     config["tun"].update({"include-mac-address": include, "exclude-mac-address": exclude})
                     assert strict["update"](ctl, config)["enable"]
@@ -133,8 +138,30 @@ def verify_mac(binary, peer_pid, ctl, mixed, env):
                         ingress_tcp(ctl, ingress.pid, redirected)
                     except AssertionError as error:
                         raise AssertionError(label) from error
-                    checks.append([label, table()])
-            assert not table() and device() is None
+                    checks.append([label, table() if compare_table else redirected])
+                eui64 = "02:00:00:00:00:02:00:00"
+                long_mac = "0200" + ".0000" * 8 + ".0001"
+                log = home / "process.log"
+                for field in ("include-mac-address", "exclude-mac-address"):
+                    for values, diagnostic in [
+                        ([long_mac], "value too large for defined data type"),
+                        (["0200.0000.0002", eui64], "invalid argument"),
+                        ([eui64, "02:00:00:00:00:02:00:01"], "invalid argument"),
+                        (["0200.0000.0002", long_mac], "invalid argument"),
+                    ]:
+                        offset = log.stat().st_size
+                        config["tun"].update({"enable": True, "include-mac-address": [],
+                                             "exclude-mac-address": [], field: values})
+                        assert not strict["update"](ctl, config)["enable"]
+                        expected = "auto redirect: conn.Receive: netlink receive: " + diagnostic
+                        tun["wait_for"](lambda: expected in log.read_text()[offset:], expected)
+                        assert not table() and device() is None and strict["policy"]() == baseline
+                        checks.append([field, values, diagnostic])
+                config["tun"].update({"include-mac-address": ["0200.0000.0002"],
+                                     "exclude-mac-address": []})
+                assert strict["update"](ctl, config)["enable"]
+                ingress_tcp(ctl, ingress.pid, True)
+            assert not table() and device() is None and strict["policy"]() == baseline
             return checks
         finally:
             ingress.stdin.close()

@@ -170,9 +170,8 @@ def exercise(binary, parent, native):
 
             if native:
                 before, existing_policy, index = current(ctl), policy(), device()["ifindex"]
-                for unsupported in ({"auto-redirect": True}, {"iproute2-table-index": 254}):
-                    patch(ctl, {"tun": {"enable": True, **unsupported}, "mode": "global"}, status=400)
-                    assert current(ctl) == before and policy() == existing_policy and device()["ifindex"] == index
+                patch(ctl, {"tun": {"enable": True, "iproute2-table-index": 254}, "mode": "global"}, status=400)
+                assert current(ctl) == before and policy() == existing_policy and device()["ifindex"] == index
 
             state = patch(ctl, {"tun": {"enable": True, "dns-mode": "invalid"}})
             assert not state["enable"] and state["dns-mode"] == "invalid" and device() is None

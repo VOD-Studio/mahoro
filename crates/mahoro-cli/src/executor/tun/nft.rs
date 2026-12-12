@@ -37,12 +37,28 @@ const REDIRECT_SETS: [&str; 2] = [
     "inet6_local_redirect_address_set",
 ];
 
-pub(super) fn supports(tun: &RawTun) -> bool {
-    tun.include_mac_address
-        .iter()
-        .chain(&tun.exclude_mac_address)
-        .all(|address| mac_address_digits(address).is_none_or(|digits| digits == 12))
-        && Backend::select().is_some()
+pub(super) fn supports() -> bool {
+    Backend::select().is_some()
+}
+
+fn validate_mac_selectors(tun: &RawTun) -> Result<(), String> {
+    for addresses in [&tun.include_mac_address, &tun.exclude_mac_address] {
+        let error = match addresses.as_slice() {
+            [address] if mac_address_digits(address) == Some(40) => {
+                "value too large for defined data type"
+            }
+            [_, _, ..]
+                if addresses.iter().any(|address| {
+                    mac_address_digits(address).is_some_and(|digits| digits != 12)
+                }) =>
+            {
+                "invalid argument"
+            }
+            _ => continue,
+        };
+        return Err(format!("conn.Receive: netlink receive: {error}"));
+    }
+    Ok(())
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {
@@ -99,6 +115,7 @@ impl Table {
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
         let backend = Backend::select().ok_or("nftables backend is unavailable")?;
+        validate_mac_selectors(tun)?;
         let families = [
             !options.inet4_address.is_empty(),
             !options.inet6_address.is_empty(),
@@ -400,10 +417,24 @@ fn ingress_exclusions(commands: &mut Vec<Value>, chain: &str, tun: &RawTun, devi
         (&tun.include_mac_address, "!="),
         (&tun.exclude_mac_address, "=="),
     ] {
-        let mut values: Vec<_> = addresses
-            .iter()
-            .map(|address| ethernet_address(address))
-            .collect();
+        let mut values = match addresses.as_slice() {
+            [address] if mac_address_digits(address) == Some(16) => {
+                // The reference compares eight bytes against a six-byte Ethernet
+                // address followed by the register's two zero padding bytes.
+                let value = mac_address_value(address);
+                if value & 0xffff != 0 {
+                    if operation == "!=" {
+                        commands.push(rule(chain, vec![counter(), json!({"return":null})]));
+                    }
+                    continue;
+                }
+                vec![value >> 16]
+            }
+            _ => addresses
+                .iter()
+                .map(|address| mac_address_value(address))
+                .collect(),
+        };
         values.sort_unstable();
         values.dedup();
         let right = match values.as_slice() {
@@ -695,7 +726,7 @@ fn uid_interval_set(ranges: &[RangeInclusive<u32>]) -> Result<Value, String> {
     Ok(json!({"set":elements}))
 }
 
-fn ethernet_address(address: &str) -> u64 {
+fn mac_address_value(address: &str) -> u64 {
     address
         .chars()
         .filter_map(|digit| digit.to_digit(16))

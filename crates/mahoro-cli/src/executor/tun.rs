@@ -756,7 +756,7 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     }
     #[cfg(target_os = "linux")]
     validate_route_indices(tun)?;
-    if tun.auto_redirect && redirect_config_error(tun, raw).is_none() && !supports_redirect(tun) {
+    if tun.auto_redirect && redirect_config_error(tun, raw).is_none() && !supports_redirect() {
         return Err("TUN auto-redirect is unavailable".to_owned());
     }
     Ok(())
@@ -783,14 +783,11 @@ fn redirect_config_error(tun: &RawTun, raw: &RawConfig) -> Option<String> {
     None
 }
 
-fn supports_redirect(tun: &RawTun) -> bool {
+fn supports_redirect() -> bool {
     #[cfg(target_os = "linux")]
-    return redirect::use_iptables() || nft::supports(tun);
+    return redirect::use_iptables() || nft::supports();
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = tun;
-        false
-    }
+    false
 }
 
 #[cfg(target_os = "linux")]
