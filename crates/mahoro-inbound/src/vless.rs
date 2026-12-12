@@ -43,9 +43,15 @@ impl VlessService {
         mux: MuxOptions,
     ) -> Result<Self, String> {
         let decryption = VlessDecryptionServer::parse(decryption)?.map(Arc::new);
+        // Mihomo resolves the flow by username, with the final entry taking precedence.
+        let flow_by_username: HashMap<&str, &str> = users
+            .iter()
+            .map(|user| (user.username.as_str(), user.flow.as_str()))
+            .collect();
         let mut map = HashMap::with_capacity(users.len());
         for user in users {
-            map.insert(user.uuid, (user.username.clone(), user.flow.clone()));
+            let flow = flow_by_username[user.username.as_str()].to_owned();
+            map.insert(user.uuid, (user.username.clone(), flow));
         }
         Ok(Self {
             users: map,
