@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -158,15 +158,98 @@ fn a_periodic_flush_resends_early_below_the_fast_threshold() {
     assert!(sender.flush(31).is_empty());
 }
 
+#[test]
+fn zero_window_probes_back_off_across_clock_wrap_and_reset_when_the_window_reopens() {
+    let mut sender = Session::new(CONVERSATION, 64, 1, 1).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 1, 1).unwrap();
+    let mut now = u32::MAX - 250;
+    assert_eq!(sender.write(b"one"), 3);
+    receiver.input(now, &sender.flush(now)[0]).unwrap();
+    sender.input(now, &receiver.flush(now)[0]).unwrap();
+    assert_eq!(sender.write(b"two"), 3);
+    assert!(sender.flush(now).is_empty());
+
+    for wait in [
+        500, 750, 1125, 1687, 2530, 3795, 5692, 8538, 12807, 19210, 28815, 43222, 64833, 97249,
+        120_000, 120_000,
+    ] {
+        now = now.wrapping_add(wait);
+        assert!(sender.flush(now.wrapping_sub(1)).is_empty());
+        let probe = sender.flush(now);
+        assert_eq!(probe.len(), 1);
+        let mut packet = probe[0].as_slice();
+        assert_eq!(
+            Segment::decode(&mut packet).unwrap().command,
+            SegmentCommand::WindowAsk
+        );
+        assert!(packet.is_empty());
+        receiver.input(now, &probe[0]).unwrap();
+        let reply = receiver.flush(now);
+        let mut packet = reply[0].as_slice();
+        let advertisement = Segment::decode(&mut packet).unwrap();
+        assert_eq!(advertisement.command, SegmentCommand::WindowTell);
+        assert_eq!(advertisement.receiving_window, 0);
+        sender.input(now, &reply[0]).unwrap();
+        assert!(sender.flush(now).is_empty());
+    }
+
+    let mut text = [0; 3];
+    assert_eq!(receiver.read(&mut text), 3);
+    assert_eq!(&text, b"one");
+    sender.input(now, &receiver.flush(now)[0]).unwrap();
+    let next = sender.flush(now);
+    assert_eq!(next.len(), 1);
+    receiver.input(now, &next[0]).unwrap();
+    sender.input(now, &receiver.flush(now)[0]).unwrap();
+    assert!(sender.flush(now).is_empty());
+    assert!(sender.flush(now.wrapping_add(499)).is_empty());
+    let restarted = sender.flush(now.wrapping_add(500));
+    let mut packet = restarted[0].as_slice();
+    assert_eq!(
+        Segment::decode(&mut packet).unwrap().command,
+        SegmentCommand::WindowAsk
+    );
+}
+
+#[test]
+fn dead_link_latches_after_twenty_sends_and_leaves_data_processing_active() {
+    let mut sender = Session::new(CONVERSATION, 64, 1, 1).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 1, 1).unwrap();
+    let mut now = 0;
+    assert_eq!(sender.write(b"held"), 4);
+    for transmission in 1..=21 {
+        if transmission > 1 {
+            now += 200 * (transmission - 1);
+            assert!(sender.flush(now - 1).is_empty());
+        }
+        let packet = sender.flush(now);
+        assert_eq!(packet.len(), 1);
+        assert_eq!(sender.is_dead_link(), transmission >= 20);
+        if transmission == 21 {
+            receiver.input(now, &packet[0]).unwrap();
+        }
+    }
+    let mut received = [0; 4];
+    assert_eq!(receiver.read(&mut received), 4);
+    assert_eq!(&received, b"held");
+    sender.input(now, &receiver.flush(now)[0]).unwrap();
+    assert_eq!(sender.pending_segments(), 0);
+    assert!(sender.is_dead_link());
+    assert_eq!(sender.write(b"next"), 4);
+    receiver.input(now + 1, &sender.flush(now + 1)[0]).unwrap();
+    assert_eq!(receiver.read(&mut received), 4);
+    assert_eq!(&received, b"next");
+}
+
 struct GoPeer {
     child: Child,
     output: BufReader<ChildStdout>,
 }
 
 impl GoPeer {
-    fn start(executable: &std::ffi::OsStr, length: usize) -> Self {
+    fn start(executable: &std::ffi::OsStr, argument: &str) -> Self {
         let mut child = Command::new(executable)
-            .arg(length.to_string())
+            .arg(argument)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -181,6 +264,15 @@ impl GoPeer {
         line.trim_end().to_owned()
     }
 
+    fn write_command(&mut self, command: &[u8]) {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(command)
+            .unwrap();
+    }
+
     fn finish(&mut self) {
         drop(self.child.stdin.take());
         assert!(self.child.wait().unwrap().success());
@@ -193,6 +285,122 @@ impl Drop for GoPeer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn receive_matching(socket: &UdpSocket, mut matches: impl FnMut(Segment<'_>) -> bool) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buffer = [0; 1500];
+    while Instant::now() < deadline {
+        match socket.recv(&mut buffer) {
+            Ok(size) => {
+                let mut packet = &buffer[..size];
+                while let Some(segment) = Segment::decode(&mut packet) {
+                    if matches(segment) {
+                        return buffer[..size].to_vec();
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("read loopback UDP: {error}"),
+        }
+    }
+    panic!("timed out waiting for expected pinned Go datagram");
+}
+
+#[test]
+#[ignore = "requires the pinned Go peer; see README.md"]
+fn pinned_go_window_probe_recovers_a_withheld_reopening_update() {
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").expect("set KCPTUN_GO_SESSION_PEER");
+    let mut peer = GoPeer::start(&executable, "window");
+    let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
+    assert!(target.ip().is_loopback());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(target).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let mut session = Session::new(CONVERSATION, 128, 1, 1).unwrap();
+
+    assert_eq!(session.write(b"warm"), 4);
+    socket.send(&session.flush(0)[0]).unwrap();
+    assert_eq!(peer.next_line(), "ready");
+    let warm = receive_matching(&socket, |segment| {
+        segment.unacknowledged == 1 && segment.receiving_window > 0
+    });
+    session.input(10, &warm).unwrap();
+    assert_eq!(session.pending_segments(), 0);
+
+    assert_eq!(session.write(b"one"), 3);
+    socket.send(&session.flush(20)[0]).unwrap();
+    let closed = receive_matching(&socket, |segment| {
+        segment.command == SegmentCommand::Ack
+            && segment.sequence == 1
+            && segment.receiving_window == 0
+    });
+    session.input(30, &closed).unwrap();
+    assert_eq!(session.write(b"two"), 3);
+    assert!(session.flush(30).is_empty());
+    assert!(session.flush(529).is_empty());
+    socket.send(&session.flush(530)[0]).unwrap();
+    let zero_window = receive_matching(&socket, |segment| {
+        segment.command == SegmentCommand::WindowTell && segment.receiving_window == 0
+    });
+    session.input(531, &zero_window).unwrap();
+
+    peer.write_command(b"drain\n");
+    assert_eq!(peer.next_line(), "drained");
+    // Observe Go's unsolicited reopening message without giving it to the Rust sender.
+    receive_matching(&socket, |segment| {
+        segment.command == SegmentCommand::WindowTell && segment.receiving_window == 1
+    });
+    assert!(session.flush(1279).is_empty());
+    socket.send(&session.flush(1280)[0]).unwrap();
+    let reopened = receive_matching(&socket, |segment| {
+        segment.command == SegmentCommand::WindowTell && segment.receiving_window == 1
+    });
+    session.input(1281, &reopened).unwrap();
+    let send = session.flush(1281);
+    assert_eq!(send.len(), 1);
+    socket.send(&send[0]).unwrap();
+
+    let mut output = [0; 6];
+    let mut count = 0;
+    for now in 1282..1294 {
+        let packet = receive_matching(&socket, |_| true);
+        session.input(now, &packet).unwrap();
+        count += session.read(&mut output[count..]);
+        for packet in session.flush(now) {
+            socket.send(&packet).unwrap();
+        }
+        if count == output.len() && session.pending_segments() == 0 {
+            break;
+        }
+    }
+    assert_eq!(count, 6);
+    assert_eq!(&output, b"onetwo");
+    assert_eq!(session.pending_segments(), 0);
+    assert_eq!(peer.next_line(), "echoed");
+    peer.finish();
+}
+
+#[test]
+#[ignore = "requires the pinned Go peer; see README.md"]
+fn pinned_go_dead_link_marks_the_twentieth_send_and_allows_follow_up_data() {
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").expect("set KCPTUN_GO_SESSION_PEER");
+    let output = Command::new(executable).arg("dead").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "dead at 20 transmissions; ACK and follow-up data leave the flag latched"
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,7 +440,7 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, transfer: Transfer) {
     let plain: Vec<_> = (0usize..5918)
         .map(|index| (index * 73 + index / 16) as u8)
         .collect();
-    let mut peer = GoPeer::start(executable, plain.len());
+    let mut peer = GoPeer::start(executable, &plain.len().to_string());
     let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
     assert!(target.ip().is_loopback());
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -8,6 +8,9 @@ use crate::wire::{Command, HEADER_LEN, Segment};
 const INITIAL_RTO: u32 = 200;
 const MAX_RTO: u32 = 60_000;
 const INITIAL_REMOTE_WINDOW: u16 = 32;
+const INITIAL_PROBE_WAIT: u32 = 500;
+const MAX_PROBE_WAIT: u32 = 120_000;
+const DEAD_LINK_TRANSMISSIONS: u32 = 20;
 
 pub struct Session {
     conversation: u32,
@@ -24,7 +27,14 @@ pub struct Session {
     read_offset: usize,
     acks: Vec<(u32, u32)>,
     advertise_window: bool,
+    window_probe: Option<WindowProbe>,
+    dead_link: bool,
     retransmission: Retransmission,
+}
+
+struct WindowProbe {
+    wait: u32,
+    deadline: u32,
 }
 
 struct Outgoing {
@@ -34,6 +44,7 @@ struct Outgoing {
     resend_at: u32,
     resend_delay: u32,
     fast_acks: Option<u32>,
+    transmissions: u32,
 }
 
 // The estimator follows the pinned kcp-go implementation. See LICENSE-kcp-go.
@@ -99,6 +110,8 @@ impl Session {
             read_offset: 0,
             acks: Vec::new(),
             advertise_window: false,
+            window_probe: None,
+            dead_link: false,
             retransmission: Retransmission {
                 smoothed_rtt: 0,
                 variation: 0,
@@ -135,6 +148,11 @@ impl Session {
 
     pub fn pending_segments(&self) -> usize {
         self.queued.len() + self.in_flight.len()
+    }
+
+    /// Reports when any segment has reached 20 sends. The session remains usable and the status stays latched.
+    pub fn is_dead_link(&self) -> bool {
+        self.dead_link
     }
 
     /// Read ordered data, preserving any unread portion of the first segment.
@@ -248,7 +266,27 @@ impl Session {
         }
     }
 
-    /// Emit available sends, ACKs, window updates, and due retransmissions.
+    fn window_probe_due(&mut self, now: u32) -> bool {
+        if self.remote_window != 0 {
+            self.window_probe = None;
+            return false;
+        }
+        let Some(probe) = &mut self.window_probe else {
+            self.window_probe = Some(WindowProbe {
+                wait: INITIAL_PROBE_WAIT,
+                deadline: now.wrapping_add(INITIAL_PROBE_WAIT),
+            });
+            return false;
+        };
+        if before(now, probe.deadline) {
+            return false;
+        }
+        probe.wait = (probe.wait + probe.wait / 2).min(MAX_PROBE_WAIT);
+        probe.deadline = now.wrapping_add(probe.wait);
+        true
+    }
+
+    /// Emit available sends, ACKs, window control, and due retransmissions.
     pub fn flush(&mut self, now: u32) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
         let mut control = Segment {
@@ -270,6 +308,10 @@ impl Session {
                 control.timestamp = timestamp;
                 append(&mut packets, self.mtu, control);
             }
+        }
+        if self.window_probe_due(now) {
+            control.command = Command::WindowAsk;
+            append(&mut packets, self.mtu, control);
         }
         if std::mem::take(&mut self.advertise_window) {
             control.command = Command::WindowTell;
@@ -293,6 +335,7 @@ impl Session {
                 resend_at: 0,
                 resend_delay: self.retransmission.rto,
                 fast_acks: Some(0),
+                transmissions: 0,
             });
             self.next_send = self.next_send.wrapping_add(1);
         }
@@ -323,6 +366,8 @@ impl Session {
             }
             outgoing.sent_at = Some(now);
             outgoing.resend_at = now.wrapping_add(outgoing.resend_delay);
+            outgoing.transmissions = outgoing.transmissions.saturating_add(1);
+            self.dead_link |= outgoing.transmissions >= DEAD_LINK_TRANSMISSIONS;
             append(
                 &mut packets,
                 self.mtu,

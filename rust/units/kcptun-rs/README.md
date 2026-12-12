@@ -22,6 +22,8 @@ The native session exchanges ordered bytes through standard KCP with MTU packing
 
 The local pinned Go `UDPSession` transfers 5,918 bytes in each direction with a 128-byte MTU under five profiles. They cover clean delivery, the initial 200 ms timeout, fast retransmission after two distinct later ACKs, and adaptive timeouts after both an immediate Go ACK and a Go ACK held for 45 ms before delivery to Rust. The Go peer uses `ServeConn(nil, 0, 0, ...)` on loopback, below the Mihomo config defaults that supply FEC shard counts. In-memory tests pin RTT smoothing, no-delay backoff, early resend, out-of-order delivery, partial reads, duplicate suppression, and window reopening. The retransmission estimator follows the pinned Go source. [MIT notice](LICENSE-kcp-go)
 
+The zero-window timer emits the first probe after 500 ms, increases each later interval by 50% up to 120 seconds, and resets when a flush observes a positive window. The deterministic test covers every interval through the cap and a wrap of the millisecond clock. A one-segment Go loopback peer also answers an initial probe while full. After it drains that window, the fixture withholds its unsolicited reopen message. The next probe obtains a positive advertisement and releases the queued Rust payload. The dead-link tests verify the flag on the twentieth transmission, the twenty-first transmission, and later acknowledged transfers. The pinned Go peer uses an in-memory exchange and reads the private scalar flag because its public API has no getter. Rust exposes the same latched state through `Session::is_dead_link`.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"
@@ -29,7 +31,7 @@ scratch=$(mktemp -d "$scratch_parent/kcptun-session.XXXXXX")
 TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo build -mod=readonly \
   -o "$scratch/session-peer" "$PWD/rust/units/kcptun-rs/tests/session-peer.go"
 KCPTUN_GO_SESSION_PEER="$scratch/session-peer" TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
-  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test session -- --ignored
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test session -- --include-ignored
 ```
 
 - The MIT-licensed Go reference uses stream mode, accepts one-segment receive windows, and starts zero-window probes at 500 ms. [Go reference](https://github.com/MetaCubeX/kcp-go)
@@ -39,4 +41,4 @@ KCPTUN_GO_SESSION_PEER="$scratch/session-peer" TMPDIR="$scratch" CARGO_TARGET_DI
 
 Reusing a crate could reduce protocol maintenance, with timing and window behavior requiring pinned-reference verification. The native session uses the existing wire codec and needs no additional dependencies. Maintaining it in this repository requires extending the state-machine differential alongside the supported behavior.
 
-Future transport work includes active zero-window probes, dead-link detection, congestion control and pacing, config diagnostics, UDP packet encryption and FEC, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
+Future transport work includes ACK-only flush scheduling, congestion control and pacing, config diagnostics, UDP packet encryption and FEC, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
