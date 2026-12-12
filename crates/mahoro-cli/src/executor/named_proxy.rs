@@ -843,16 +843,13 @@ async fn serve(
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
     live: watch::Receiver<Arc<Live>>,
-    mut tls: Option<tls::Acceptor>,
+    tls: Option<tls::Acceptor>,
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
-    let _jls_listener = if let Some(tls::Acceptor::Jls { shutdown, .. }) = &mut tls {
-        let (listener, closed) = watch::channel(());
-        *shutdown = Some(closed);
-        Some(listener)
-    } else {
-        None
-    };
+    let (_listener_lifetime, listener_shutdown) = (matches!(&tls, Some(tls::Acceptor::Jls(_)))
+        || matches!(&config.shadow_tls, Some(ShadowTls::V3(_))))
+    .then(|| watch::channel(()))
+    .unzip();
     let listener_config = live.borrow().running.raw.clone();
     let managed = stop.is_some();
     let mut connections = JoinSet::new();
@@ -891,6 +888,7 @@ async fn serve(
                 }
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let live = live.clone();
+                let listener_shutdown = listener_shutdown.clone();
                 let connection = async move {
                     let socket = config
                         .mux
@@ -900,7 +898,9 @@ async fn serve(
                     if let Authentication::TrustTunnel(users) = auth {
                         serve_trusttunnel(stream, connection, &config, users, live, tls).await;
                     } else {
-                        serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
+                        serve_connection(
+                            stream, connection, &config, &auth, &current, tls, None, listener_shutdown,
+                        ).await;
                     }
                 };
                 if managed {
@@ -963,7 +963,7 @@ async fn serve_mkcp(
                 let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 connections.spawn(async move {
-                    serve_connection(stream, connection, &config, &auth, &current, tls, None).await;
+                    serve_connection(stream, connection, &config, &auth, &current, tls, None, None).await;
                 });
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
@@ -992,7 +992,7 @@ async fn serve_mekya(
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let sessions = server.sessions();
                 connections.spawn(async move {
-                    serve_connection(stream, connection, &config, &auth, &current, tls, Some(&sessions)).await;
+                    serve_connection(stream, connection, &config, &auth, &current, tls, Some(&sessions), None).await;
                 });
             }
             incoming = server.accept() => {
@@ -1012,6 +1012,10 @@ async fn serve_mekya(
     connections.shutdown().await;
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accepted connection and listener state"
+)]
 async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: IO,
     connection: ProxyConnection,
@@ -1020,6 +1024,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     current: &Live,
     tls: Option<tls::Acceptor>,
     sessions: Option<&mekya::Sessions>,
+    listener_shutdown: Option<watch::Receiver<()>>,
 ) {
     match tls {
         Some(tls::Acceptor::TlsMirror(options)) => {
@@ -1043,9 +1048,9 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
-        Some(tls::Acceptor::Jls { service, shutdown }) => {
+        Some(tls::Acceptor::Jls(service)) => {
             if let Ok(Some((stream, user))) = service
-                .accept(stream, current.running.tunnel.clone(), shutdown)
+                .accept(stream, current.running.tunnel.clone(), listener_shutdown)
                 .await
             {
                 let _ = handle_carrier(stream, connection, config, auth, current, &user, sessions)
@@ -1151,8 +1156,13 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             }
             Some(ShadowTls::V3(options)) => {
-                if let Ok(Some((stream, user))) =
-                    relay_shadow_tls_v3(stream, options, current.running.tunnel.clone()).await
+                if let Ok(Some((stream, user))) = relay_shadow_tls_v3(
+                    stream,
+                    options,
+                    current.running.tunnel.clone(),
+                    listener_shutdown,
+                )
+                .await
                 {
                     let _ =
                         handle_carrier(stream, connection, config, auth, current, user, sessions)

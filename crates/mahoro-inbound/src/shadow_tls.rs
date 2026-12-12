@@ -1,13 +1,16 @@
 //! ShadowTLS handshakes routed through the inbound tunnel.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 
 use mahoro_core::config::{ShadowTlsHandshake, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard};
-use mahoro_core::inner::connect_tcp_address;
+use mahoro_core::inner::{connect_tcp_address, connect_tcp_address_scoped};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::shadow_tls;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 pub async fn relay_shadow_tls_v1(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -38,6 +41,7 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     mut client: IO,
     options: &ShadowTlsV3,
     tunnel: Arc<Tunnel>,
+    listener_shutdown: Option<watch::Receiver<()>>,
 ) -> io::Result<Option<(shadow_tls::V3Stream<IO>, &str)>> {
     let mut hello = Vec::new();
     let name = shadow_tls::read_client_hello(&mut client, &mut hello)
@@ -53,24 +57,43 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     );
     let wildcard = options.wildcard == ShadowTlsWildcard::All
         || (options.wildcard == ShadowTlsWildcard::Authed && user.is_some());
-    let upstream = if let Some(handshake) = options.by_server_name.get(&name) {
-        dial_handshake(handshake, tunnel)?
+    let handshake = if let Some(handshake) = options.by_server_name.get(&name) {
+        Cow::Borrowed(handshake)
     } else if wildcard {
         let destination = if name.contains(':') {
             format!("[{name}]:443")
         } else {
             format!("{name}:443")
         };
-        let handshake = ShadowTlsHandshake {
+        Cow::Owned(ShadowTlsHandshake {
             destination,
             proxy: options.handshake.proxy.clone(),
-        };
-        dial_handshake(&handshake, tunnel)?
+        })
     } else {
-        dial_handshake(&options.handshake, tunnel)?
+        Cow::Borrowed(&options.handshake)
     };
+    let mut tasks = JoinSet::new();
+    let upstream = connect_tcp_address_scoped(
+        &tunnel,
+        &handshake.destination,
+        &handshake.proxy,
+        &mut tasks,
+    )
+    .map_err(|error| io::Error::new(error.kind(), "invalid ShadowTLS destination"))?;
     let password = user.map(|user| user.password.as_str());
-    let stream = shadow_tls::relay_v3(client, upstream, hello, password, options.strict).await?;
+    let stream = shadow_tls::relay_v3(
+        client,
+        upstream,
+        hello,
+        password,
+        options.strict,
+        listener_shutdown,
+    )
+    .await?;
+    if stream.is_some() {
+        // Let the routed socket finish forwarding buffered TLS bytes at handoff.
+        tasks.detach_all();
+    }
     Ok(stream.map(|stream| (stream, user.map_or("", |user| user.name.as_str()))))
 }
 

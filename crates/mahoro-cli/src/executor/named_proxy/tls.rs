@@ -19,7 +19,6 @@ use mahoro_tls::quic;
 use mahoro_transport::hysteria2::realm::enable_http_alpn;
 use quinn_jls::crypto::ServerConfig as QuicCryptoConfig;
 use quinn_jls::crypto::rustls::QuicServerConfig;
-use tokio::sync::watch;
 
 use crate::executor::read_reload_path;
 use crate::tls_files::{CertificateReload, watched_path};
@@ -156,10 +155,7 @@ pub(super) fn load_realm_client(
 #[derive(Clone)]
 pub(super) enum Acceptor {
     Rustls(RustlsConfig),
-    Jls {
-        service: Arc<JlsService>,
-        shutdown: Option<watch::Receiver<()>>,
-    },
+    Jls(Arc<JlsService>),
     Reality(Arc<RealityService>),
     Restls(Arc<RestlsService>),
     TlsMirror(Arc<TlsMirrorListener>),
@@ -220,10 +216,7 @@ impl ProxyTls {
 
     pub(super) fn jls(options: &JlsListener) -> Result<Self, String> {
         Ok(Self {
-            acceptor: Acceptor::Jls {
-                service: Arc::new(JlsService::new(options)?),
-                shutdown: None,
-            },
+            acceptor: Acceptor::Jls(Arc::new(JlsService::new(options)?)),
             _reload: None,
         })
     }

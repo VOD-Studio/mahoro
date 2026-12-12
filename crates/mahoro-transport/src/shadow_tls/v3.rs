@@ -8,6 +8,7 @@ use rand::RngExt;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tokio::io::{self as tokio_io, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -238,18 +239,19 @@ pub async fn relay_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     mut hello: Vec<u8>,
     password: Option<&str>,
     strict: bool,
+    listener_shutdown: Option<watch::Receiver<()>>,
 ) -> io::Result<Option<V3Stream<IO>>> {
-    upstream.write_all(&hello).await?;
     let Some(password) = password else {
-        tokio_io::copy_bidirectional(&mut client, &mut upstream).await?;
+        relay_fallback(&mut client, &mut upstream, &hello, listener_shutdown).await?;
         return Ok(None);
     };
+    upstream.write_all(&hello).await?;
     read_record(&mut upstream, &mut hello).await?;
     client.write_all(&hello).await?;
     let Some(random) =
         server_random(&hello).filter(|_| !strict || selects_tls13(&hello) == Some(true))
     else {
-        tokio_io::copy_bidirectional(&mut client, &mut upstream).await?;
+        relay_fallback(&mut client, &mut upstream, &[], listener_shutdown).await?;
         return Ok(None);
     };
 
@@ -258,6 +260,28 @@ pub async fn relay_v3<IO: AsyncRead + AsyncWrite + Unpin>(
         relay_authenticated(&mut client, &mut upstream, hello, password, random).await?;
     let outgoing = seeded_mac(password, &random, b"S");
     Ok(Some(V3Stream::new(client, initial, incoming, outgoing)))
+}
+
+async fn relay_fallback(
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    upstream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    prefix: &[u8],
+    listener_shutdown: Option<watch::Receiver<()>>,
+) -> io::Result<()> {
+    let forwarding = async {
+        upstream.write_all(prefix).await?;
+        tokio_io::copy_bidirectional(client, upstream).await?;
+        Ok(())
+    };
+    if let Some(mut shutdown) = listener_shutdown {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => Ok(()),
+            result = forwarding => result,
+        }
+    } else {
+        forwarding.await
+    }
 }
 
 async fn relay_authenticated(
