@@ -11,7 +11,7 @@ use mahoro_common::structure::StructureDecoder;
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use russh::client;
 use russh::keys::{
-    Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+    Algorithm, EcdsaCurve, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
     decode_secret_key,
     ssh_key::{Cipher, Kdf},
 };
@@ -25,6 +25,12 @@ use crate::adapter::{
 };
 
 const MAX_OPENSSH_BCRYPT_ROUNDS: u32 = 64;
+const KEY_ALGORITHMS: [Algorithm; 2] = [
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    },
+    Algorithm::Ed25519,
+];
 
 struct HostPins(Arc<[PublicKey]>);
 
@@ -64,7 +70,7 @@ impl Profile {
         fields: &StructureDecoder<'_>,
         home: Option<&Path>,
         provider_name: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Vec<Algorithm>), String> {
         let text = |key| {
             fields
                 .get_string_opt(key)
@@ -105,15 +111,33 @@ impl Profile {
         }
         if host_keys
             .iter()
-            .any(|key| key.algorithm() != Algorithm::Ed25519)
+            .any(|key| !KEY_ALGORITHMS.contains(&key.algorithm()))
         {
-            return Err("this SSH profile supports ssh-ed25519 host keys".to_owned());
+            return Err(
+                "this SSH profile supports ssh-ed25519 and ecdsa-sha2-nistp256 host keys"
+                    .to_owned(),
+            );
         }
 
         let names = list("host-key-algorithms")?;
-        if names.iter().any(|name| name != "ssh-ed25519") {
-            return Err("this SSH profile supports the ssh-ed25519 host-key algorithm".to_owned());
-        }
+        let host_key_algorithms = if names.is_empty() {
+            KEY_ALGORITHMS
+                .into_iter()
+                .filter(|algorithm| host_keys.iter().any(|key| key.algorithm() == *algorithm))
+                .collect()
+        } else {
+            names.iter()
+                .map(|name| {
+                    KEY_ALGORITHMS
+                        .into_iter()
+                        .find(|algorithm| algorithm.as_str() == name)
+                        .ok_or_else(|| {
+                            "this SSH profile supports ssh-ed25519 and ecdsa-sha2-nistp256 host-key algorithms"
+                                .to_owned()
+                        })
+                })
+                .collect::<Result<_, _>>()?
+        };
         let configured = text("private-key")?;
         let has_identity = !configured.is_empty();
         let material = if !has_identity {
@@ -130,8 +154,8 @@ impl Profile {
         let identity = material
             .map(|pem| {
                 let key = load_identity(&pem, &passphrase)?;
-                if key.algorithm() != Algorithm::Ed25519 {
-                    return Err("this SSH profile supports ssh-ed25519 private keys".to_owned());
+                if !KEY_ALGORITHMS.contains(&key.algorithm()) {
+                    return Err("this SSH profile supports ssh-ed25519 and ecdsa-sha2-nistp256 private keys".to_owned());
                 }
                 Ok(Arc::new(key))
             })
@@ -141,12 +165,15 @@ impl Profile {
             return Err("this SSH profile requires a password or private key".to_owned());
         }
 
-        Ok(Self {
-            username: text("username")?,
-            password,
-            identity,
-            host_keys: host_keys.into(),
-        })
+        Ok((
+            Self {
+                username: text("username")?,
+                password,
+                identity,
+                host_keys: host_keys.into(),
+            },
+            host_key_algorithms,
+        ))
     }
 }
 
@@ -163,9 +190,9 @@ impl Ssh {
         home: &Path,
         provider_name: Option<&str>,
     ) -> Result<Self, String> {
-        let profile = Profile::parse(fields, Some(home), provider_name)?;
+        let (profile, host_key_algorithms) = Profile::parse(fields, Some(home), provider_name)?;
         let mut config = client::Config::default();
-        config.preferred.key = Cow::Borrowed(&[Algorithm::Ed25519]);
+        config.preferred.key = Cow::Owned(host_key_algorithms);
         Ok(Self {
             name,
             server,
@@ -244,7 +271,7 @@ fn load_identity(pem: &str, passphrase: &str) -> Result<PrivateKey, String> {
         return Err("SSH private key is not password protected".to_owned());
     }
     if encrypted.algorithm() != Algorithm::Ed25519 {
-        return Err("this SSH profile supports ssh-ed25519 private keys".to_owned());
+        return Err("this SSH profile supports only ssh-ed25519 encrypted private keys".to_owned());
     }
     if !matches!(encrypted.cipher(), Cipher::Aes256Ctr | Cipher::Aes256Cbc) {
         return Err("SSH encrypted private keys require AES-256-CTR or AES-256-CBC".to_owned());

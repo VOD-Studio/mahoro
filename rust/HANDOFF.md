@@ -981,7 +981,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 ### SSH 出站
 
-- 使用 `proto-ssh` 启用原生 `type: ssh` 出站。节点必须配置至少一条 Ed25519 主机公钥，密码和 Ed25519 私钥均可认证。私钥支持内联内容和配置目录内的文件。SSH 仅发起 `direct-tcpip` 转发。固定版、独立 Mahoro 和 Front Door 的隔离回放覆盖认证、并发通道、重连、SOCKS5 上游拨号和认证前拒绝错误的主机公钥。[出站回放](app-cases/ssh-outbound-parity.py)
+- 使用 `proto-ssh` 启用原生 `type: ssh` 出站。节点必须配置至少一条 Ed25519 或 ECDSA P-256 主机公钥，支持密码、Ed25519 私钥以及未加密的 P-256 OpenSSH 和 SEC1 PEM 私钥。显式 `host-key-algorithms` 沿用配置顺序。两种公钥同时配置且未指定顺序时优先使用 P-256。[P-256 实机回放](app-cases/ssh-p256-parity.py)私钥支持内联内容和配置目录内的文件。SSH 仅发起 `direct-tcpip` 转发。固定版、独立 Mahoro 和 Front Door 的隔离回放覆盖认证、并发通道、重连、SOCKS5 上游拨号和认证前拒绝错误的主机公钥。[出站回放](app-cases/ssh-outbound-parity.py)
 - 顶层命名节点的加密 OpenSSH Ed25519 私钥支持 AES-256-CTR、AES-256-CBC 和 1 至 64 轮 bcrypt，口令使用 `private-key-passphrase`。启用原生 SSH 时，Provider 节点在读取私钥前拒绝口令配置。HTTP Provider 更新被拒绝时保留上一份有效节点，旧未加密私钥仍可正常认证。两套 Rust 入口各通过八项认证转发和十四项拒绝检查。[加密私钥回放](app-cases/ssh-encrypted-key-parity.py)
 - 内联 Provider 使用筛选和覆写后的节点类型与主机公钥。两种启动入口覆盖文件、Base64 和标准输入，共验证 24 项原生拒绝与 25 项禁用功能时的预期回退。覆写生成的 SSH 节点通过实际认证转发。运行验证覆盖 Linux。[Provider 诊断回放](app-cases/ssh-provider-policy.py)
 

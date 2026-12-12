@@ -104,17 +104,10 @@ func (s *server) forward(id uint64, offered ssh.NewChannel, info directRequest) 
 
 func main() {
 	identity := flag.String("host", "", "fixture host key file")
+	alternate := flag.String("other-host", "", "optional second host key file")
 	authorized := flag.String("user-key", "", "fixture user public key file")
 	target := flag.String("target", "", "only allowed loopback address")
 	flag.Parse()
-	private, err := os.ReadFile(*identity)
-	if err != nil {
-		log.Fatal(err)
-	}
-	hostKey, err := ssh.ParsePrivateKey(private)
-	if err != nil {
-		log.Fatal(err)
-	}
 	public, err := os.ReadFile(*authorized)
 	if err != nil {
 		log.Fatal(err)
@@ -144,7 +137,21 @@ func main() {
 			return nil, fmt.Errorf("fixture public key mismatch")
 		},
 	}
-	s.keys.AddHostKey(hostKey)
+	identities := []string{*identity}
+	if *alternate != "" {
+		identities = append(identities, *alternate)
+	}
+	for _, identity := range identities {
+		private, err := os.ReadFile(identity)
+		if err != nil {
+			log.Fatal(err)
+		}
+		hostKey, err := ssh.ParsePrivateKey(private)
+		if err != nil {
+			log.Fatal(err)
+		}
+		s.keys.AddHostKey(hostKey)
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
