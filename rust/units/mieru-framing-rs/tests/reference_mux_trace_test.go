@@ -31,10 +31,20 @@ var (
 )
 
 func TestMahoroMieruTCPMuxTrace(t *testing.T) {
+	mahoroMuxTrace(t, false)
+}
+
+func TestMahoroMieruTCPMuxEgressTrace(t *testing.T) {
+	mahoroMuxTrace(t, true)
+}
+
+func mahoroMuxTrace(t *testing.T, egress bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	clientSocket, serverSocket := net.Pipe()
-	captured := &mahoroMuxCapture{Conn: clientSocket}
+	clientCapture := &mahoroMuxCapture{Conn: clientSocket}
+	serverCapture := &mahoroMuxCapture{Conn: serverSocket}
 	t.Cleanup(func() { _ = clientSocket.Close(); _ = serverSocket.Close() })
 	go func() {
 		<-ctx.Done()
@@ -48,13 +58,13 @@ func TestMahoroMieruTCPMuxTrace(t *testing.T) {
 	}
 	block.SetBlockContext(cipher.BlockContext{UserName: username})
 	client := &StreamUnderlay{
-		baseUnderlay: *newBaseUnderlay(true, 1400, nil), conn: captured,
+		baseUnderlay: *newBaseUnderlay(true, 1400, nil), conn: clientCapture,
 		block: block, sessionCleanTicker: time.NewTicker(sessionCleanInterval),
 	}
 	registry := NewMux(false).SetServerUsers(map[string]*appctlpb.User{
 		username: {Name: proto.String(username), Password: proto.String(password)},
 	})
-	server := registry.serverWrapTCPConn(serverSocket, 1400, nil).(*StreamUnderlay)
+	server := registry.serverWrapTCPConn(serverCapture, 1400, nil).(*StreamUnderlay)
 	defer client.Close()
 	defer server.Close()
 	go func() { _ = client.RunEventLoop(ctx) }()
@@ -89,17 +99,25 @@ func TestMahoroMieruTCPMuxTrace(t *testing.T) {
 		t.Helper()
 		mahoroMuxWrite(t, flow.client, []byte(data))
 		mahoroMuxRead(t, flow.server, []byte(data))
-	}
-	closeFlow := func(flow flow) {
-		t.Helper()
-		if err := flow.client.Close(); err != nil {
-			t.Fatal(err)
+		if egress {
+			mahoroMuxWrite(t, flow.server, []byte(data))
+			mahoroMuxRead(t, flow.client, []byte(data))
 		}
-		_ = flow.server.SetReadDeadline(time.Now().Add(time.Second))
+	}
+	readClose := func(recipient net.Conn) {
+		t.Helper()
+		_ = recipient.SetReadDeadline(time.Now().Add(time.Second))
 		var empty [1]byte
-		if n, err := flow.server.Read(empty[:]); n != 0 || err != io.EOF {
+		if n, err := recipient.Read(empty[:]); n != 0 || err != io.EOF {
 			t.Fatalf("logical close: %d, %v", n, err)
 		}
+	}
+	closeFlow := func(initiator, recipient net.Conn) {
+		t.Helper()
+		if err := initiator.Close(); err != nil {
+			t.Fatal(err)
+		}
+		readClose(recipient)
 	}
 
 	a := open(mahoroMuxA, mahoroMuxRequestA)
@@ -107,14 +125,31 @@ func TestMahoroMieruTCPMuxTrace(t *testing.T) {
 	send(a, "A-one")
 	send(b, "B-one")
 	send(a, "A-two")
-	closeFlow(a)
+	closeFlow(a.client, a.server)
 	send(b, "B-after-A")
 	c := open(mahoroMuxC, mahoroMuxRequestC)
 	send(c, "C-one")
 	send(b, "B-after-C")
-	closeFlow(b)
-	closeFlow(c)
-	mahoroMuxEmitTrace(t, block.Clone(), captured.snapshot())
+	if egress {
+		// Complete the local close before delivering the client's reciprocal
+		// close controls. The application data above has already arrived.
+		resume := clientCapture.pauseDelivery()
+		err := b.server.Close()
+		resume()
+		if err != nil {
+			t.Fatal(err)
+		}
+		readClose(b.client)
+	} else {
+		closeFlow(b.client, b.server)
+	}
+	closeFlow(c.client, c.server)
+	if egress {
+		mahoroMuxEmitTrace(t, block.Clone(), clientCapture.snapshot(), "TCP_MUX_EGRESS_INPUT", 13)
+		mahoroMuxEmitTrace(t, block.Clone(), serverCapture.snapshot(), "TCP_MUX_EGRESS", 17)
+	} else {
+		mahoroMuxEmitTrace(t, block.Clone(), clientCapture.snapshot(), "TCP_MUX", 12)
+	}
 }
 
 func mahoroMuxRead(t *testing.T, stream net.Conn, expected []byte) {
@@ -138,9 +173,16 @@ type mahoroMuxCapture struct {
 	net.Conn
 	mu     sync.Mutex
 	writes [][]byte
+	paused <-chan struct{}
 }
 
 func (capture *mahoroMuxCapture) Write(payload []byte) (int, error) {
+	capture.mu.Lock()
+	paused := capture.paused
+	capture.mu.Unlock()
+	if paused != nil {
+		<-paused
+	}
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
 	n, err := capture.Conn.Write(payload)
@@ -150,13 +192,26 @@ func (capture *mahoroMuxCapture) Write(payload []byte) (int, error) {
 	return n, err
 }
 
+func (capture *mahoroMuxCapture) pauseDelivery() func() {
+	paused := make(chan struct{})
+	capture.mu.Lock()
+	capture.paused = paused
+	capture.mu.Unlock()
+	return func() {
+		capture.mu.Lock()
+		capture.paused = nil
+		close(paused)
+		capture.mu.Unlock()
+	}
+}
+
 func (capture *mahoroMuxCapture) snapshot() [][]byte {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
 	return append([][]byte(nil), capture.writes...)
 }
 
-func mahoroMuxEmitTrace(t *testing.T, decoder cipher.BlockCipher, captured [][]byte) {
+func mahoroMuxEmitTrace(t *testing.T, decoder cipher.BlockCipher, captured [][]byte, label string, expected int) {
 	t.Helper()
 	count := 0
 	for index, wire := range captured {
@@ -171,21 +226,25 @@ func mahoroMuxEmitTrace(t *testing.T, decoder cipher.BlockCipher, captured [][]b
 		var prefix, length int
 		var action string
 		switch protocolType(header[0]) {
-		case openSessionRequest, closeSessionRequest, closeSessionResponse:
+		case openSessionRequest, openSessionResponse, closeSessionRequest, closeSessionResponse:
 			var control sessionStruct
 			if err := control.Unmarshal(header); err != nil {
 				t.Fatal(err)
 			}
-			if control.Protocol() == closeSessionResponse {
+			if control.Protocol() == closeSessionResponse && label != "TCP_MUX_EGRESS" &&
+				(label != "TCP_MUX_EGRESS_INPUT" || control.sessionID != mahoroMuxB) {
 				continue
 			}
 			action = "open"
-			if control.Protocol() == closeSessionRequest {
+			switch control.Protocol() {
+			case closeSessionRequest:
 				action = "close"
+			case closeSessionResponse:
+				action = "close-response"
 			}
 			length = int(control.payloadLen)
 			header[17] = 0
-		case dataClientToServer:
+		case dataClientToServer, dataServerToClient:
 			var data dataAckStruct
 			if err := data.Unmarshal(header); err != nil {
 				t.Fatal(err)
@@ -194,7 +253,7 @@ func mahoroMuxEmitTrace(t *testing.T, decoder cipher.BlockCipher, captured [][]b
 			prefix, length = int(data.prefixLen), int(data.payloadLen)
 			header[21], header[24] = 0, 0
 		default:
-			t.Fatalf("unexpected normal client record %d", header[0])
+			t.Fatalf("unexpected normal mux record %d", header[0])
 		}
 		payload := "-"
 		if length != 0 {
@@ -206,10 +265,10 @@ func mahoroMuxEmitTrace(t *testing.T, decoder cipher.BlockCipher, captured [][]b
 			payload = fmt.Sprintf("%x", plaintext)
 		}
 		binary.BigEndian.PutUint32(header[2:6], 30000000)
-		fmt.Printf("TCP_MUX %s %x %s\n", action, header, payload)
+		fmt.Printf("%s %s %x %s\n", label, action, header, payload)
 		count++
 	}
-	if count != 12 {
-		t.Fatalf("recorded %d data, open and close requests", count)
+	if count != expected {
+		t.Fatalf("recorded %d mux frames, expected %d", count, expected)
 	}
 }

@@ -127,18 +127,21 @@ export MAHORO_MIERU_ROUTE_REFUSAL_PEER="$scratch/target/debug/examples/session_r
 
 ### Session dispatch on a persistent TCP carrier
 
-`tcp_mux::ServerSessions` assigns decoded, authenticated records to logical session IDs, with an independent receive sequence and close state for each session. The carrier remains the owner of the record cipher and nonce state. The dispatcher returns events for application handling and keeps closed entries until the caller reaps them.
+`tcp_mux::ServerSessions` assigns decoded, authenticated records to logical session IDs and prepares ordinary server output with an independent send and receive sequence for each session. The carrier remains the owner of the record cipher and nonce state. Its writer sends the prepared records in allocation order. The dispatcher returns events for application handling and keeps closed entries until the caller reaps them.
 
-The pinned Go trace runs three logical sessions over one in-memory TCP carrier using the reference stream underlay and session types. A and B transfer interleaved payloads, B continues after A closes, and C opens over the existing authenticated carrier. The recorded events are ordinary client open requests, data and close requests, with the timestamp and padding lengths normalized. The Rust test puts all 12 events through a single encrypted carrier before checking session IDs, ordering, payloads and close isolation. Async multiplex I/O, writer sequencing and protocol close replies remain separate.
+The pinned Go traces run three logical sessions over one in-memory TCP carrier using the reference stream underlay and session types. A and B transfer interleaved payloads, B continues after A closes, and C opens over the existing authenticated carrier. The Rust tests preserve the decoded session IDs, metadata, order and application bytes. The outbound test compares 17 actual Go records, including distinct logical open and SOCKS success replies, data, peer-initiated close responses and a local close request. It delivers B's reciprocal controls after its local close to make the order reproducible. Async multiplex I/O and overlapping close scheduling remain separate.
 
 ```sh
 cp "$unit_root/tests/reference_mux_trace_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_trace_test.go"
 (cd reference/mihomo &&
     go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 15s -v \
-      -run '^TestMahoroMieruTCPMuxTrace$' github.com/enfein/mieru/v3/pkg/protocol) \
+      -run '^TestMahoroMieruTCPMux(Egress)?Trace$' github.com/enfein/mieru/v3/pkg/protocol) \
     > "$scratch/tcp-mux-trace-oracle.log"
 sed -n 's/^TCP_MUX //p' "$scratch/tcp-mux-trace-oracle.log" > "$scratch/go-tcp-mux.txt"
+sed -n -e 's/^TCP_MUX_EGRESS_INPUT /receive /p' -e 's/^TCP_MUX_EGRESS /send /p' \
+    "$scratch/tcp-mux-trace-oracle.log" > "$scratch/go-tcp-mux-egress.txt"
 cmp "$unit_root/go-tcp-mux.txt" "$scratch/go-tcp-mux.txt"
+cmp "$unit_root/go-tcp-mux-egress.txt" "$scratch/go-tcp-mux-egress.txt"
 ```
 
 ## Reciprocal TCP CONNECT client
