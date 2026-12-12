@@ -4,6 +4,7 @@ mod client_h3;
 mod datagrams;
 mod health;
 mod http1;
+mod icmp;
 pub mod quic;
 pub mod server;
 
@@ -25,6 +26,7 @@ use health::Pools;
 
 pub use datagrams::{Datagrams, InboundPackets, write_packet_reply};
 pub use health::{ClientStream, HealthConnector};
+pub use icmp::{IcmpStream, PingReply, PingRequest};
 
 pub struct Client {
     authorization: HeaderValue,
@@ -82,6 +84,20 @@ impl Client {
     {
         let (stream, peer) = self.open(Destination::Udp, dial, health_dial).await?;
         Ok((Datagrams::new(stream), peer))
+    }
+
+    pub async fn listen_icmp<IO, Dial, Connect>(
+        &self,
+        dial: Dial,
+        health_dial: impl FnOnce() -> HealthConnector<(IO, Option<IpAddr>)>,
+    ) -> io::Result<(IcmpStream<ClientStream<Http2Stream>>, Option<IpAddr>)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Dial: Fn() -> Connect,
+        Connect: Future<Output = io::Result<(IO, Option<IpAddr>)>>,
+    {
+        let (stream, peer) = self.open(Destination::Icmp, dial, health_dial).await?;
+        Ok((IcmpStream::new(stream), peer))
     }
 
     async fn open<IO, Dial, Connect>(
@@ -174,6 +190,7 @@ fn authorization(username: &[u8], password: &[u8]) -> HeaderValue {
 enum Destination<'a> {
     Tcp(&'a SocksAddr),
     Udp,
+    Icmp,
     Health,
 }
 
@@ -195,6 +212,7 @@ fn connect_request(
             format!("{os} mihomo/{}", env!("CARGO_PKG_VERSION")),
         ),
         Destination::Udp => (Authority::from_static("_udp2"), format!("{os} _udp2")),
+        Destination::Icmp => (Authority::from_static("_icmp"), format!("{os} _icmp")),
         Destination::Health => (Authority::from_static("_check"), os.to_owned()),
     };
     Request::builder()

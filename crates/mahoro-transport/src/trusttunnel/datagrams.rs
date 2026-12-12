@@ -120,7 +120,7 @@ fn put_endpoint(frame: &mut Vec<u8>, endpoint: SocketAddr) {
     frame.put_u16(endpoint.port());
 }
 
-fn encode_ip(ip: IpAddr) -> [u8; IP_SIZE] {
+pub(super) fn encode_ip(ip: IpAddr) -> [u8; IP_SIZE] {
     match ip {
         IpAddr::V6(address) => address.octets(),
         IpAddr::V4(address) => {
@@ -131,12 +131,12 @@ fn encode_ip(ip: IpAddr) -> [u8; IP_SIZE] {
     }
 }
 
-fn decode_ip(padded: [u8; IP_SIZE]) -> IpAddr {
+pub(super) fn decode_ip(padded: [u8; IP_SIZE]) -> IpAddr {
     let ipv6 = Ipv6Addr::from(padded);
     if padded[..12] == [0; 12] && ipv6 != Ipv6Addr::LOCALHOST {
         return Ipv4Addr::new(padded[12], padded[13], padded[14], padded[15]).into();
     }
-    IpAddr::V6(ipv6).to_canonical()
+    IpAddr::V6(ipv6)
 }
 
 enum Direction {
@@ -195,7 +195,8 @@ fn decode_packet(
         endpoint[..IP_SIZE]
             .try_into()
             .expect("source address field"),
-    );
+    )
+    .to_canonical();
     let port = u16::from_be_bytes(endpoint[IP_SIZE..].try_into().expect("source port field"));
     Ok(Some(PacketFrame::Datagram {
         source: SocketAddr::new(address, port),

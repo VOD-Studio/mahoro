@@ -24,8 +24,8 @@ use crate::xhttp::QuicDialed;
 use super::client_h3::H3Pool;
 use super::health::Pools;
 use super::{
-    ClientStream, Datagrams, Destination, HealthConnector, authorization, client_limits,
-    connect_request,
+    ClientStream, Datagrams, Destination, HealthConnector, IcmpStream, authorization,
+    client_limits, connect_request,
 };
 
 pub use super::client_h3::H3BodyStream;
@@ -79,6 +79,19 @@ impl Client {
     {
         let (stream, peer) = self.open(Destination::Udp, dial, health_dial).await?;
         Ok((Datagrams::new(stream), peer))
+    }
+
+    pub async fn listen_icmp<Dial, Connect>(
+        &self,
+        dial: Dial,
+        health_dial: impl FnOnce() -> HealthConnector<QuicDialed>,
+    ) -> io::Result<(IcmpStream<ClientStream<H3BodyStream>>, Option<IpAddr>)>
+    where
+        Dial: Fn() -> Connect + Sync,
+        Connect: Future<Output = io::Result<QuicDialed>> + Send,
+    {
+        let (stream, peer) = self.open(Destination::Icmp, dial, health_dial).await?;
+        Ok((IcmpStream::new(stream), peer))
     }
 
     async fn open<Dial, Connect>(
