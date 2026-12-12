@@ -1,7 +1,149 @@
-use std::{collections::BTreeMap, env, process::Command};
+use std::{
+    collections::BTreeMap,
+    env,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
+use kcptun_rs::carrier::PacketSession;
 use kcptun_rs::fec::{Packet, Sender, Shard};
+use kcptun_rs::packet::PacketEnvelope;
+use kcptun_rs::udp::{KcpListener, KcpStream, UdpStreamOptions};
 use serde::Deserialize;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UdpSocket,
+    process::Command as TokioCommand,
+    time::timeout,
+};
+
+const CONVERSATION: u32 = 0x862c_0150;
+const KEY: &[u8] = b"ordinary wide FEC fixture";
+const STREAM_LEN: usize = 52_118;
+const STREAM_MTU: u16 = 162;
+const STREAM_FEC: (usize, usize) = (254, 3);
+
+fn live_peer() -> TokioCommand {
+    let executable = env::var_os("KCPTUN_GO_WIDE_FEC_PEER").unwrap();
+    let mut command = TokioCommand::new(executable);
+    command.kill_on_drop(true);
+    command
+}
+
+fn stream_payload() -> Vec<u8> {
+    (0..STREAM_LEN)
+        .map(|index| ((index * 53 + index / 173 + 34) % 251) as u8)
+        .collect()
+}
+
+fn wire_options() -> UdpStreamOptions {
+    UdpStreamOptions {
+        update_interval: Duration::from_millis(10),
+        ..UdpStreamOptions::default()
+    }
+}
+
+fn packet_session(conversation: u32, envelope: PacketEnvelope) -> PacketSession {
+    let mut session = PacketSession::new(
+        conversation,
+        STREAM_MTU,
+        1024,
+        1024,
+        envelope,
+        Some(STREAM_FEC),
+    )
+    .unwrap();
+    session.tune_retransmission(true, 10, 2);
+    session.set_ack_no_delay(true);
+    session
+}
+
+fn verify_report(report: &str) {
+    let [delivered, go_parity, rust_parity, recovered, decoded_parity]: [usize; 5] = report
+        .split_whitespace()
+        .map(|item| item.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(delivered, STREAM_LEN);
+    assert!(go_parity >= 3 && rust_parity >= 3, "{report}");
+    assert_eq!((recovered, decoded_parity), (0, 0), "{report}");
+    println!(
+        "{delivered} bytes, parity sent by Go {go_parity} and Rust {rust_parity}, Go recovered {recovered}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs KCPTUN_GO_WIDE_FEC_PEER built against the pinned Go source"]
+async fn pinned_wide_go_client_and_native_listener_echo_originals_in_both_directions() {
+    timeout(Duration::from_secs(8), async {
+        let envelope = PacketEnvelope::from_crypt("aes-128-gcm", KEY).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = KcpListener::start(
+            socket,
+            envelope,
+            NonZeroUsize::new(1).unwrap(),
+            wire_options(),
+            |conversation, envelope| Ok(packet_session(conversation, envelope)),
+        )
+        .unwrap();
+        let child = live_peer()
+            .args(["client", &listener.local_addr().to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut stream, address) = listener.accept().await.unwrap();
+        assert!(address.ip().is_loopback());
+        let mut echoed = vec![0; STREAM_LEN];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, stream_payload());
+        stream.write_all(&echoed).await.unwrap();
+        stream.flush().await.unwrap();
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success());
+        verify_report(std::str::from_utf8(&result.stdout).unwrap());
+        listener.close().await.unwrap();
+    })
+    .await
+    .expect("wide KCP listener loopback stalled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs KCPTUN_GO_WIDE_FEC_PEER built against the pinned Go source"]
+async fn native_wide_client_and_pinned_go_listener_echo_originals_in_both_directions() {
+    timeout(Duration::from_secs(8), async {
+        let mut child = live_peer()
+            .arg("server")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reports = BufReader::new(child.stdout.take().unwrap()).lines();
+        let address: SocketAddr = reports.next_line().await.unwrap().unwrap().parse().unwrap();
+        assert!(address.ip().is_loopback());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(address).await.unwrap();
+        let envelope = PacketEnvelope::from_crypt("aes-128-gcm", KEY).unwrap();
+        let mut stream = KcpStream::start(
+            socket,
+            packet_session(CONVERSATION, envelope),
+            wire_options(),
+        )
+        .unwrap();
+        let payload = stream_payload();
+        stream.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0; STREAM_LEN];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        drop(child.stdin.take());
+        verify_report(&reports.next_line().await.unwrap().unwrap());
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("wide KCP connected loopback stalled");
+}
 
 #[derive(Deserialize)]
 struct Probe {

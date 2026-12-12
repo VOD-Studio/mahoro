@@ -134,6 +134,8 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byte and 129-byte codewords. The pinned Go session emits six parity packets with 128-byte codewords and skips the reserved parity slots with 129-byte codewords. A separate 252+5 replay with 64-byte codewords emits ten parity packets. Rust reproduces every observed parity byte and checks the next data sequence after both groups. The Go peers echo the original bytes and report zero shard recovery for these profiles. The standalone wrap test verifies both outcomes at the sequence limit. Named adapters continue to validate standard groups.
 
+A wide `PacketSession` starts receive ratio detection at 1+1 when the first FEC datagram arrives, matching the pinned Go receiver. The original KCP datagrams still reach the application's byte stream. Both peers exchange 52,118 exact bytes through the real UDP listener and connected stream in each endpoint role. Both emit parity and the pinned receiver reports zero wide parity recovery. The asymmetric regression also checks a wide sender receiving a 3+2 stream with one missing original. Its receiver recovers the same bytes as pinned Go while its outgoing acknowledgments stay wrapped as wide-profile data shards.
+
 Run with the pinned Go dependencies cached.
 
 ```sh

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/kcp-go"
@@ -40,10 +41,12 @@ type openBlock interface {
 
 type recordingConn struct {
 	net.PacketConn
-	block   openBlock
-	limit   uint32
-	mu      sync.Mutex
-	packets []packet
+	block          openBlock
+	limit          uint32
+	mu             sync.Mutex
+	packets        []packet
+	outgoingParity atomic.Uint64
+	incomingParity atomic.Uint64
 }
 
 func (c *recordingConn) WriteTo(wire []byte, address net.Addr) (int, error) {
@@ -53,13 +56,28 @@ func (c *recordingConn) WriteTo(wire []byte, address net.Addr) (int, error) {
 		return 0, err
 	}
 	seq := binary.LittleEndian.Uint32(body)
+	kind := binary.LittleEndian.Uint16(body[4:])
+	if kind == 0xf2 {
+		c.outgoingParity.Add(1)
+	}
 	if seq < c.limit {
-		kind := binary.LittleEndian.Uint16(body[4:])
 		c.mu.Lock()
 		c.packets = append(c.packets, packet{seq, kind, hex.EncodeToString(body[6:])})
 		c.mu.Unlock()
 	}
 	return c.PacketConn.WriteTo(wire, address)
+}
+
+func (c *recordingConn) ReadFrom(wire []byte) (int, net.Addr, error) {
+	size, address, err := c.PacketConn.ReadFrom(wire)
+	if err == nil && size >= c.block.NonceSize() {
+		nonceSize := c.block.NonceSize()
+		body, err := c.block.Open(nil, wire[:nonceSize], wire[nonceSize:size], nil)
+		if err == nil && len(body) >= 6 && binary.LittleEndian.Uint16(body[4:]) == 0xf2 {
+			c.incomingParity.Add(1)
+		}
+	}
+	return size, address, err
 }
 
 func check(err error) {
@@ -78,6 +96,14 @@ func tune(conn *kcp.UDPSession, mtu int) {
 		panic("KCP rejected fixture MTU")
 	}
 	check(conn.SetDeadline(time.Now().Add(6 * time.Second)))
+}
+
+func payload(length int) []byte {
+	data := make([]byte, length)
+	for i := range data {
+		data[i] = byte((i*53 + i/173 + 34) % 251)
+	}
+	return data
 }
 
 func run(dataShards, parityShards, mtu int) exercise {
@@ -105,10 +131,7 @@ func run(dataShards, parityShards, mtu int) exercise {
 	defer client.Close()
 	tune(client, mtu)
 
-	data := make([]byte, 2*dataShards*(mtu-60)+302)
-	for i := range data {
-		data[i] = byte((i*53 + i/173 + 34) % 251)
-	}
+	data := payload(2*dataShards*(mtu-60) + 302)
 	done := make(chan error, 1)
 	finished := make(chan struct{})
 	defer close(finished)
@@ -156,7 +179,72 @@ func run(dataShards, parityShards, mtu int) exercise {
 	}
 }
 
+func external(mode, address string) {
+	const dataShards, parityShards, mtu = 254, 3, 162
+	config := kcptun.Config{Key: "ordinary wide FEC fixture", Crypt: "aes-128-gcm"}
+	block := config.NewBlock()
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	check(err)
+	defer socket.Close()
+	tap := &recordingConn{
+		PacketConn: socket,
+		block:      block.(openBlock),
+		limit:      2 * (dataShards + parityShards),
+	}
+	expected := payload(2*dataShards*(mtu-60) + 302)
+	var stream *kcp.UDPSession
+	switch mode {
+	case "server":
+		listener, err := kcp.ServeConn(block, dataShards, parityShards, tap)
+		check(err)
+		defer listener.Close()
+		check(listener.SetDeadline(time.Now().Add(6 * time.Second)))
+		fmt.Println(listener.Addr())
+		stream, err = listener.AcceptKCP()
+		check(err)
+	case "client":
+		target, err := net.ResolveUDPAddr("udp4", address)
+		check(err)
+		if !target.IP.IsLoopback() {
+			panic("KCP fixture peer must be on loopback")
+		}
+		stream, err = kcp.NewConn4(0x862c0150, target, block, dataShards, parityShards, true, tap)
+		check(err)
+	default:
+		panic("unknown wide FEC fixture mode")
+	}
+	defer stream.Close()
+	tune(stream, mtu)
+	if mode == "client" {
+		_, err := stream.Write(expected)
+		check(err)
+	}
+	received := make([]byte, len(expected))
+	_, err = io.ReadFull(stream, received)
+	check(err)
+	if !bytes.Equal(received, expected) {
+		panic("wide FEC fixture received different application bytes")
+	}
+	if mode == "server" {
+		_, err := stream.Write(received)
+		check(err)
+		_, err = io.Copy(io.Discard, os.Stdin)
+		check(err)
+	}
+	snmp := kcp.DefaultSnmp.Copy()
+	fmt.Printf("%d %d %d %d %d\n",
+		len(received), tap.outgoingParity.Load(), tap.incomingParity.Load(), snmp.FECRecovered, snmp.FECParityShards)
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "server" {
+		external("server", "")
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "client" {
+		external("client", os.Args[2])
+		return
+	}
 	out := json.NewEncoder(os.Stdout)
 	check(out.Encode([]exercise{run(254, 3, 162), run(254, 3, 163), run(252, 5, 98)}))
 }

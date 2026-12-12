@@ -45,6 +45,10 @@ impl Sender {
         })
     }
 
+    pub(crate) fn is_wide(&self) -> bool {
+        matches!(self.encoder, ParityEncoder::Wide(_))
+    }
+
     /// Emit a data shard immediately, followed by any parity generated for the completed group.
     /// Use millisecond timestamps from the same clock for all datagrams in this session.
     pub fn push(&mut self, now_ms: u64, datagram: &[u8]) -> io::Result<Encoded> {

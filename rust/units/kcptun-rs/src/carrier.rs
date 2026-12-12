@@ -51,12 +51,17 @@ impl PacketSession {
             .and_then(|mtu| mtu.checked_sub(fec_overhead))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid KCP UDP MTU"))?;
         let session = Session::new(conversation, kcp_mtu, send_window, receive_window)?;
-        let (send_fec, receive_fec) = match fec {
-            Some((data, parity)) => (
-                Some(Sender::new(data, parity)?),
-                Some(Receiver::new(data, parity)?),
-            ),
-            None => (None, None),
+        let (send_fec, receive_fec, adaptive_receive_fec) = match fec {
+            Some((data, parity)) => {
+                let sender = Sender::new(data, parity)?;
+                if sender.is_wide() {
+                    // The pinned receiver starts at 1+1 on the first shard of a wide profile.
+                    (Some(sender), None, true)
+                } else {
+                    (Some(sender), Some(Receiver::new(data, parity)?), false)
+                }
+            }
+            None => (None, None, false),
         };
         Ok(Self {
             session,
@@ -65,7 +70,7 @@ impl PacketSession {
                 fec: send_fec,
             },
             receive_fec,
-            adaptive_receive_fec: false,
+            adaptive_receive_fec,
             receive_buffer: Vec::new(),
         })
     }
