@@ -267,8 +267,8 @@ impl Profile {
         };
         let crypt = match config.crypt.as_str() {
             "aes" | "aes-128" | "aes-192" | "aes-128-gcm" | "salsa20" | "twofish" | "3des"
-            | "cast5" | "blowfish" | "none" | "null" => config.crypt.as_str(),
-            "tea" | "xor" | "xtea" => {
+            | "cast5" | "blowfish" | "xtea" | "none" | "null" => config.crypt.as_str(),
+            "tea" | "xor" => {
                 return Err(unavailable("cipher"));
             }
             _ => "aes",

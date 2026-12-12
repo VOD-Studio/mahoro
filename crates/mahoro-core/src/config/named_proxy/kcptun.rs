@@ -125,7 +125,8 @@ impl NamedKcptun {
             "3des" => "3des",
             "cast5" => "cast5",
             "blowfish" => "blowfish",
-            "tea" | "xor" | "xtea" => {
+            "xtea" => "xtea",
+            "tea" | "xor" => {
                 return Err(unavailable("cipher"));
             }
             _ => "aes",
