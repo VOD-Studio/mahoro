@@ -30,6 +30,7 @@ mod global_shadowsocks;
 mod global_vmess;
 mod listen_address;
 mod named_hysteria2;
+mod named_mieru;
 mod named_proxy;
 mod named_realm;
 mod named_shadowquic;
@@ -43,6 +44,7 @@ pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quo
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
+pub use named_mieru::NamedMieru;
 pub use named_proxy::{
     JlsListener, NamedProxyConfig, NamedProxyProtocol, NamedShadowsocks, NamedSnell,
     NamedVlessUser, NamedVmessUser, RealityFallbackLimit, RealityListener, RestlsListener,
@@ -976,6 +978,7 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                         | "anytls"
                         | "shadowsocks"
                         | "snell"
+                        | "mieru"
                         | "sudoku"
                         | "shadowquic"
                         | "hysteria2"
@@ -992,9 +995,6 @@ pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
                     .expect("appended named proxy listener")
                     .listener
                     .name
-            }
-            Some(DynValue::String(kind)) if kind == "mieru" => {
-                continue;
             }
             Some(DynValue::String(kind)) => {
                 return Err(ConfigError::ReferenceDiagnostic(format!(

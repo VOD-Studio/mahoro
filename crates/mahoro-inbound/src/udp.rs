@@ -399,6 +399,41 @@ pub(crate) struct FramedIngress {
 
 impl FramedIngress {
     pub(crate) fn new(
+        metadata: Metadata,
+        sender: mpsc::Sender<FramedResponse>,
+        can_reply: bool,
+    ) -> Self {
+        let sessions = UdpSessions {
+            senders: Arc::new(DashMap::with_shard_amount(2)),
+            roaming: Arc::default(),
+        };
+        Self::with_key(
+            sessions,
+            UdpDispatchKey::Association(UdpAssociationId::new()),
+            metadata,
+            sender,
+            can_reply,
+        )
+    }
+
+    pub(crate) fn with_source(
+        sessions: UdpSessions,
+        source: SocketAddr,
+        metadata: Metadata,
+        sender: mpsc::Sender<FramedResponse>,
+    ) -> Self {
+        Self::with_key(
+            sessions,
+            UdpDispatchKey::Source(source),
+            metadata,
+            sender,
+            true,
+        )
+    }
+
+    fn with_key(
+        sessions: UdpSessions,
+        key: UdpDispatchKey,
         mut metadata: Metadata,
         sender: mpsc::Sender<FramedResponse>,
         can_reply: bool,
@@ -411,11 +446,8 @@ impl FramedIngress {
             });
         }
         Self {
-            sessions: UdpSessions {
-                senders: Arc::new(DashMap::with_shard_amount(2)),
-                roaming: Arc::default(),
-            },
-            key: UdpDispatchKey::Association(UdpAssociationId::new()),
+            sessions,
+            key,
             metadata: Arc::new(metadata),
             reply: Reply::Framed { sender, can_reply },
         }

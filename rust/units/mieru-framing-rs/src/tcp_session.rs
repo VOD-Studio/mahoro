@@ -10,7 +10,7 @@ pub mod udp;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{self as async_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -50,13 +50,17 @@ pub enum SessionRequest {
 pub struct SingleSessionListener {
     accounts: Vec<ServerCredential>,
     admission: Mutex<Admission>,
+    replay: ServerReplay,
 }
 
 struct Admission {
     epoch: u32,
     keys: Vec<ServerKeys>,
-    seen: ReplayWindow,
 }
+
+/// Initial-record replay state that can outlive a listener configuration.
+#[derive(Clone, Default)]
+pub struct ServerReplay(Arc<Mutex<ReplayWindow>>);
 
 /// An authenticated CONNECT request and its one logical session.
 pub struct ConnectSession<IO> {
@@ -77,6 +81,13 @@ impl SingleSessionListener {
     /// default peer username hint orders key trials before optional fallback.
     pub fn from_accounts<'a>(
         accounts: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> io::Result<Self> {
+        Self::with_replay(accounts, ServerReplay::default())
+    }
+
+    pub fn with_replay<'a>(
+        accounts: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+        replay: ServerReplay,
     ) -> io::Result<Self> {
         let mut accounts = accounts
             .into_iter()
@@ -103,8 +114,8 @@ impl SingleSessionListener {
             admission: Mutex::new(Admission {
                 epoch: minute.div_ceil(2),
                 keys,
-                seen: ReplayWindow::default(),
             }),
+            replay,
         })
     }
 
@@ -211,7 +222,11 @@ impl SingleSessionListener {
         let prefix = *input
             .first_chunk::<PREFIX_LEN>()
             .ok_or_else(invalid_session)?;
-        admission.seen.reserve(prefix, Instant::now())?;
+        self.replay
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Mieru replay state unavailable"))?
+            .reserve(prefix, Instant::now())?;
         Ok(Some((first.username().into(), first)))
     }
 }

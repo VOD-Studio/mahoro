@@ -7,6 +7,7 @@ mod brutal;
 pub mod http;
 pub mod hysteria2;
 pub mod jls;
+pub mod mieru;
 pub mod mixed;
 pub mod reality;
 pub mod realm;

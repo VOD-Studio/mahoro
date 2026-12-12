@@ -32,6 +32,7 @@ mahoro-net.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, features = ["device"] }
+mieru-framing-rs = { path = "../../rust/units/mieru-framing-rs" }
 percent-encoding = "2"
 regex = "1"
 rustls-native-certs = "0.8"

@@ -66,12 +66,13 @@ fn rotates_all_accounts_without_replacing_existing_admissions() {
             .metadata,
         opened
     );
+    let replacement = SingleSessionListener::with_replay(USERS, listener.replay.clone()).unwrap();
     assert_eq!(
-        listener
-            .admission
+        replacement
+            .replay
+            .0
             .lock()
             .unwrap()
-            .seen
             .reserve(prefix, Instant::now())
             .unwrap_err()
             .kind(),

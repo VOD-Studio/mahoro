@@ -23,6 +23,7 @@ use mahoro_core::config::{
 };
 use mahoro_inbound::anytls::AnyTlsService;
 use mahoro_inbound::http::handle_http_route;
+use mahoro_inbound::mieru::{MieruService, ServerReplay};
 use mahoro_inbound::mixed::handle_mixed_route;
 use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
 use mahoro_inbound::shadowsocks::ShadowsocksService;
@@ -53,6 +54,7 @@ pub(super) struct ProxyListeners {
     entries: HashMap<String, ActiveProxyListener>,
     // Mihomo retains a closed listener's config when its replacement cannot start.
     closed_configs: HashMap<String, Arc<NamedProxyConfig>>,
+    mieru_replay: ServerReplay,
 }
 
 struct ActiveProxyListener {
@@ -68,6 +70,19 @@ struct ActiveProxyListener {
 struct ListenerTask {
     task: JoinHandle<()>,
     stop: Option<oneshot::Sender<()>>,
+}
+
+async fn stop_listeners(mut listeners: Vec<ListenerTask>) {
+    for listener in &mut listeners {
+        if let Some(stop) = listener.stop.take() {
+            let _ = stop.send(());
+        } else {
+            listener.task.abort();
+        }
+    }
+    for listener in listeners {
+        let _ = listener.task.await;
+    }
 }
 
 const GLOBAL_SS_NAME: &str = "DEFAULT-SHADOWSOCKS";
@@ -227,6 +242,7 @@ enum Authentication {
     Vmess(Arc<VmessService>),
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
+    Mieru(Arc<MieruService>),
     Sudoku(Arc<SudokuService>),
     TrustTunnel(Arc<AuthStore>),
 }
@@ -235,6 +251,7 @@ impl Authentication {
     fn from_config(
         config: &NamedProxyConfig,
         udp_sessions: &SocksUdpSessions,
+        mieru_replay: &ServerReplay,
     ) -> Result<Self, String> {
         if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
             return Err("TCP Brutal is only supported on Linux".to_owned());
@@ -245,6 +262,15 @@ impl Authentication {
             Ok(Self::Shadowsocks(Arc::new(service), sessions))
         } else if let Some(options) = &config.snell {
             Ok(Self::Snell(Arc::new(SnellService::new(options)?)))
+        } else if let Some(options) = &config.mieru {
+            let service = MieruService::new(
+                options,
+                &config.listener,
+                mieru_replay.clone(),
+                udp_sessions.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(Self::Mieru(Arc::new(service)))
         } else if let Some(options) = &config.sudoku {
             Ok(Self::Sudoku(Arc::new(SudokuService::new(
                 options, config.mux,
@@ -301,7 +327,7 @@ impl ProxyListeners {
         self.closed_configs
             .retain(|name, _| desired.contains_key(name));
         let mut replaced_configs = HashMap::new();
-        let mut retired: Vec<_> = self
+        let retired = self
             .entries
             .extract_if(|name, active| {
                 desired
@@ -312,26 +338,17 @@ impl ProxyListeners {
                 if !active.tasks.is_empty()
                     && desired
                         .get(&name)
-                        .is_some_and(|config| config.shadowquic.is_some())
+                        .is_some_and(|config| config.shadowquic.is_some() || config.mieru.is_some())
                 {
                     replaced_configs.insert(name, active.config);
                 }
                 active.tasks.into_values()
             })
             .collect();
-        for listener in &mut retired {
-            if let Some(stop) = listener.stop.take() {
-                let _ = stop.send(());
-            } else {
-                listener.task.abort();
-            }
-        }
-        for listener in retired {
-            let _ = listener.task.await;
-        }
+        stop_listeners(retired).await;
 
         let options = live.borrow().running.raw.tcp_listen_options();
-        for config in listeners {
+        'listeners: for config in listeners {
             let name = &config.listener.name;
             if self
                 .closed_configs
@@ -363,7 +380,11 @@ impl ProxyListeners {
                             continue;
                         }
                     };
-                    let auth = match Authentication::from_config(&config, udp_sessions) {
+                    let auth = match Authentication::from_config(
+                        &config,
+                        udp_sessions,
+                        &self.mieru_replay,
+                    ) {
                         Ok(auth) => auth,
                         Err(error) => {
                             eprintln!("Listener {} listen err: {error}", config.listener.name);
@@ -459,6 +480,16 @@ impl ProxyListeners {
                         Ok(listener) => listener,
                         Err(error) => {
                             eprintln!("Listener {} listen err: {error}", base.name);
+                            if active.config.mieru.is_some() {
+                                let name = base.name.clone();
+                                if let Some(active) = self.entries.remove(&name) {
+                                    stop_listeners(active.tasks.into_values().collect()).await;
+                                }
+                                if let Some(previous) = replaced_configs.remove(&name) {
+                                    self.closed_configs.insert(name, previous);
+                                }
+                                continue 'listeners;
+                            }
                             if matches!(auth, Authentication::Snell(_))
                                 || active.config.mkcp.is_some()
                                 || active.config.mekya.is_some()
@@ -514,6 +545,7 @@ impl ProxyListeners {
                     }
                     (BoundListener::Tcp(listener), _, None) => {
                         let managed = active.config.tlsmirror.is_some()
+                            || active.config.mieru.is_some()
                             || active.config.trusttunnel.is_some();
                         let closing = managed.then(|| {
                             let (close, closing) = oneshot::channel();
@@ -866,7 +898,7 @@ async fn serve(
                 if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
                     continue;
                 }
-                if matches!(config.protocol, NamedProxyProtocol::Socks { .. } | NamedProxyProtocol::Mixed { .. }) {
+                if matches!(config.protocol, NamedProxyProtocol::Socks { .. } | NamedProxyProtocol::Mixed { .. } | NamedProxyProtocol::Mieru) {
                     mahoro_net::listener::configure_accepted_tcp(
                         &stream,
                         listener_config.disable_keep_alive,
@@ -896,12 +928,17 @@ async fn serve(
                         .brutal
                         .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
                     let connection = ProxyConnection::new(peer, local, socket.as_ref());
-                    if let Authentication::TrustTunnel(users) = auth {
-                        serve_trusttunnel(stream, connection, &config, users, live, tls).await;
-                    } else {
-                        serve_connection(
+                    match auth {
+                        Authentication::Mieru(service) => {
+                            let current_tunnel = move || live.borrow().running.tunnel.clone();
+                            let _ = service.serve(stream, connection, current_tunnel).await;
+                        }
+                        Authentication::TrustTunnel(users) => {
+                            serve_trusttunnel(stream, connection, &config, users, live, tls).await;
+                        }
+                        _ => serve_connection(
                             stream, connection, &config, &auth, &current, tls, None, listener_shutdown,
-                        ).await;
+                        ).await,
                     }
                 };
                 if managed {
@@ -1229,6 +1266,7 @@ where
                 .await;
         }
         Authentication::Sudoku(_) => unreachable!("the named listener handles Sudoku directly"),
+        Authentication::Mieru(_) => unreachable!("the named listener handles Mieru directly"),
         Authentication::TrustTunnel(_) => {
             unreachable!("the named listener handles TrustTunnel directly")
         }
@@ -1316,6 +1354,7 @@ where
         | NamedProxyProtocol::Vmess { .. }
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. }
+        | NamedProxyProtocol::Mieru
         | NamedProxyProtocol::Sudoku
         | NamedProxyProtocol::TrustTunnel
         | NamedProxyProtocol::ShadowQuic

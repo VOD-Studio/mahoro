@@ -12,6 +12,7 @@ const UDP_HEADER: &[u8] = &[0, 0, 0];
 pub struct DatagramReader<R> {
     reader: R,
     buffer: Vec<u8>,
+    max_packet: usize,
 }
 
 pub struct DatagramWriter<W> {
@@ -32,6 +33,7 @@ pub fn split<IO: AsyncRead + AsyncWrite>(
         DatagramReader {
             reader,
             buffer: Vec::new(),
+            max_packet: usize::from(u16::MAX),
         },
         DatagramWriter {
             writer,
@@ -42,11 +44,23 @@ pub fn split<IO: AsyncRead + AsyncWrite>(
 }
 
 impl<R: AsyncRead + Unpin> DatagramReader<R> {
+    /// Limits the framed packet including the SOCKS address and reserved bytes.
+    pub fn with_max_packet_len(mut self, limit: usize) -> Self {
+        self.max_packet = limit;
+        self
+    }
+
     /// Returns a complete datagram or `None` at the end of the session.
     /// An interrupted wait retains bytes already read from the stream.
     pub async fn receive(&mut self) -> io::Result<Option<(ConnectTarget, Vec<u8>)>> {
         loop {
             if let Some(frame) = decode_packet(&self.buffer)? {
+                if frame.packet.len() > self.max_packet {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Mieru UDP packet exceeds the receive limit",
+                    ));
+                }
                 let address = frame
                     .packet
                     .strip_prefix(UDP_HEADER)
