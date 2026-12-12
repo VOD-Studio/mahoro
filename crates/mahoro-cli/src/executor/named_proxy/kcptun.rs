@@ -1,3 +1,4 @@
+use std::ffi::c_int;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -145,13 +146,13 @@ async fn serve_carrier(
     .await;
 }
 
-fn configure_socket(socket: &UdpSocket, buffer: usize, dscp: u8) -> io::Result<()> {
+fn configure_socket(socket: &UdpSocket, buffer: c_int, dscp: u8) -> io::Result<()> {
     let ipv4 = socket.local_addr()?.is_ipv4();
     let socket = SockRef::from(socket);
-    if buffer != 0 {
-        let _ = socket.set_recv_buffer_size(buffer);
-        let _ = socket.set_send_buffer_size(buffer);
-    }
+    // socket2 casts the argument back to c_int for SO_RCVBUF and SO_SNDBUF.
+    let buffer = buffer as usize;
+    let _ = socket.set_recv_buffer_size(buffer);
+    let _ = socket.set_send_buffer_size(buffer);
     if ipv4 {
         let _ = socket.set_tos_v4(u32::from(dscp) << 2);
     }

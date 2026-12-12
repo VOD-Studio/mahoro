@@ -1,3 +1,4 @@
+use std::ffi::c_int;
 use std::fmt;
 use std::num::NonZeroU16;
 use std::time::Duration;
@@ -39,7 +40,7 @@ pub struct KcptunServerOptions {
     pub ack_no_delay: bool,
     pub interval_ms: u32,
     pub send_rate_bytes_per_second: u32,
-    pub sock_buf: usize,
+    pub sock_buf: c_int,
     pub dscp: u8,
     pub no_comp: bool,
     pub smux: SessionOptions,
@@ -191,7 +192,7 @@ impl NamedKcptun {
             ack_no_delay: config.ack_no_delay,
             interval_ms,
             send_rate_bytes_per_second: config.rate_limit as u32,
-            sock_buf: usize::try_from(config.sock_buf).unwrap_or_default(),
+            sock_buf: config.sock_buf as c_int,
             dscp: config.dscp as u8,
             no_comp: config.no_comp,
             smux: SessionOptions {

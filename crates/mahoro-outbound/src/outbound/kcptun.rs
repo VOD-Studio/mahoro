@@ -1,6 +1,7 @@
 //! Shadowsocks carriers using native Kcptun packets, Snappy compression, and SMUX.
 
 use std::collections::HashMap;
+use std::ffi::c_int;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -54,7 +55,7 @@ struct Profile {
     ack_no_delay: bool,
     interval_ms: u32,
     send_rate_bytes_per_second: u32,
-    sock_buf: usize,
+    sock_buf: c_int,
     dscp: u8,
     no_comp: bool,
     mux: SessionOptions,
@@ -343,7 +344,7 @@ impl Profile {
             ack_no_delay: config.ack_no_delay,
             interval_ms,
             send_rate_bytes_per_second: config.rate_limit as u32,
-            sock_buf: usize::try_from(config.sock_buf).unwrap_or_default(),
+            sock_buf: config.sock_buf as c_int,
             dscp: config.dscp as u8,
             no_comp: config.no_comp,
             mux: SessionOptions {
@@ -424,8 +425,10 @@ impl RoutedDatagrams for DatagramRelay {
     }
 }
 
-fn configure_socket(socket: &UdpSocket, peer: SocketAddr, buffer: usize, dscp: u8) {
+fn configure_socket(socket: &UdpSocket, peer: SocketAddr, buffer: c_int, dscp: u8) {
     let socket = SockRef::from(socket);
+    // socket2 casts the argument back to c_int for SO_RCVBUF and SO_SNDBUF.
+    let buffer = buffer as usize;
     let _ = socket.set_recv_buffer_size(buffer);
     let _ = socket.set_send_buffer_size(buffer);
     if peer.is_ipv4() {
