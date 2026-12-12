@@ -1,3 +1,4 @@
+#[cfg(any(feature = "proto-wireguard", feature = "proto-masque"))]
 use ipnet::IpNet;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_tun::ip_stack::TcpCongestion;
@@ -42,6 +43,7 @@ pub(super) fn tcp_congestion(
     Ok((mode != "gvisor").then_some(congestion))
 }
 
+#[cfg(any(feature = "proto-wireguard", feature = "proto-masque"))]
 pub(super) fn local_addresses(config: &StructureDecoder<'_>) -> Result<Vec<IpNet>, String> {
     let mut locals = Vec::new();
     for (field, width) in [("ip", 32), ("ipv6", 128)] {

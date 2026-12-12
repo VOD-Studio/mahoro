@@ -66,15 +66,29 @@ pub struct IpInput {
 
 impl IpInput {
     pub async fn send(&self, packet: Vec<u8>) -> io::Result<()> {
-        let channel = match packet.first().map(|byte| byte >> 4) {
-            Some(4) => self.v4.as_ref(),
-            Some(6) => self.v6.as_ref(),
-            _ => None,
-        };
-        if let Some(channel) = channel {
+        if let Some(channel) = self.channel(&packet) {
             channel.send(packet).await.map_err(|_| closed_link())?;
         }
         Ok(())
+    }
+
+    /// Offers a packet to the receive queue, dropping it if the queue is full.
+    pub fn try_send(&self, packet: Vec<u8>) -> io::Result<()> {
+        if let Some(channel) = self.channel(&packet) {
+            match channel.try_send(packet) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed_link()),
+            }
+        }
+        Ok(())
+    }
+
+    fn channel(&self, packet: &[u8]) -> Option<&mpsc::Sender<Vec<u8>>> {
+        match packet.first().map(|byte| byte >> 4) {
+            Some(4) => self.v4.as_ref(),
+            Some(6) => self.v6.as_ref(),
+            _ => None,
+        }
     }
 }
 

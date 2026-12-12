@@ -89,13 +89,19 @@ mod ech;
 mod gost;
 mod hysteria;
 mod hysteria2;
-#[cfg(any(feature = "proto-wireguard", feature = "proto-masque"))]
+#[cfg(any(
+    feature = "proto-wireguard",
+    feature = "proto-masque",
+    feature = "proto-openvpn"
+))]
 mod ip_stack_config;
 mod kcptun;
 #[cfg(feature = "proto-masque")]
 mod masque;
 mod mekya;
 mod mieru;
+#[cfg(feature = "proto-openvpn")]
+mod openvpn;
 mod quic_socket;
 mod rematch;
 mod shadowquic;
@@ -3996,7 +4002,7 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
 /// Parses a proxy whose relative file references use the configuration home.
 /// Proxy types the reference parses that this build cannot construct yet. They fail with an
 /// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
-const UNPORTED_PROXY_TYPES: &[&str] = &["openvpn", "ssh", "tailscale", "zerotier"];
+const UNPORTED_PROXY_TYPES: &[&str] = &["ssh", "tailscale", "zerotier"];
 
 /// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
 /// later, when the configuration home is known.
@@ -4018,6 +4024,17 @@ pub fn validate_trusttunnel(decoder: &StructureDecoder<'_>) -> Result<(), String
 /// Validates the supported Mieru outbound profile without opening its carrier.
 pub fn validate_mieru(name: &str, decoder: &StructureDecoder<'_>) -> Result<(), String> {
     mieru::Config::parse(name, decoder).map(drop)
+}
+
+/// Validates OpenVPN's local configuration without negotiating with its peer.
+pub fn validate_openvpn(decoder: &StructureDecoder<'_>) -> Result<(), String> {
+    #[cfg(feature = "proto-openvpn")]
+    return openvpn::OpenVpn::validate(decoder);
+    #[cfg(not(feature = "proto-openvpn"))]
+    {
+        let _ = decoder;
+        Err("openvpn outbound is unavailable".to_owned())
+    }
 }
 
 pub fn parse_proxy_at(
@@ -4120,6 +4137,20 @@ fn parse_base_proxy(
             fast_open,
         ));
     }
+    #[cfg(feature = "proto-openvpn")]
+    if proxy_type == "openvpn" {
+        let adapter = openvpn::OpenVpn::from_config(name, &decoder)?;
+        let upstream = decoder
+            .get_string_opt("dialer-proxy")
+            .map_err(|error| error.to_string())?
+            .filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
+    }
     #[cfg(feature = "proto-wireguard")]
     if proxy_type == "wireguard" {
         let adapter = wireguard::WireGuard::from_config(name, &decoder)?;
@@ -4143,6 +4174,7 @@ fn parse_base_proxy(
         ));
     }
     if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
+        || (!cfg!(feature = "proto-openvpn") && proxy_type == "openvpn")
         || (!cfg!(feature = "proto-wireguard") && proxy_type == "wireguard")
         || (!cfg!(feature = "proto-easytier") && proxy_type == "easytier")
         || (!cfg!(feature = "proto-masque") && proxy_type == "masque")

@@ -12,12 +12,12 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["proto-wireguard", "proto-faketcp", "proto-masque"]
+default = ["proto-wireguard", "proto-faketcp", "proto-masque", "proto-openvpn"]
 low-memory = ["mahoro-common/low-memory"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:url"]
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
-proto-openvpn = []
+proto-openvpn = ["dep:mahoro-tun", "dep:openvpn-framing-rs", "dep:tracing"]
 proto-tailscale = []
 proto-zerotier = []
 proto-mieru = []
@@ -56,6 +56,7 @@ mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, default-features = false, features = ["ip-stack"], optional = true }
 mieru-framing-rs = { path = "../../rust/units/mieru-framing-rs" }
+openvpn-framing-rs = { path = "../../rust/units/openvpn-framing-rs", optional = true }
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 quinn-jls.workspace = true
 rand = "0.10"
