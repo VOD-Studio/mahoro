@@ -4620,7 +4620,7 @@ fn parse_base_proxy(
                 adapter.tls_layer = Arc::new(jls);
             } else if let Some(reality) = reality {
                 adapter.tls_layer = Arc::new(TlsLayer::Reality(reality));
-            } else if !xhttp && let Some(shadow) = parse_shadow_tls(&fields)? {
+            } else if let Some(shadow) = parse_shadow_tls(&fields)? {
                 let tls = adapter.tls.as_mut().ok_or("ShadowTLS requires TLS")?;
                 tls.ech = None;
                 adapter.client_key_files = if gun {
@@ -4629,8 +4629,6 @@ fn parse_base_proxy(
                     configure_vless_shadow_tls(&fields, home, tls, carrier_host)?
                 };
                 adapter.tls_layer = Arc::new(TlsLayer::ShadowTls(shadow));
-            } else if xhttp && parse_shadow_tls(&fields)?.is_some() {
-                return Err("VLESS ShadowTLS over XHTTP is unavailable".to_owned());
             } else if let Some(restls) = parse_restls(&fields, true)? {
                 let tls = adapter.tls.as_mut().ok_or("Restls requires TLS")?;
                 tls.certificate_name =
@@ -4850,6 +4848,10 @@ mod tests {
             vec![("network", text("h2")), ("restls-opts", restls.clone())],
             vec![("network", xhttp.clone()), ("restls-opts", restls.clone())],
             vec![
+                ("network", xhttp.clone()),
+                ("shadow-tls-opts", shadow_tls.clone()),
+            ],
+            vec![
                 ("flow", text("xtls-rprx-vision")),
                 ("restls-opts", restls.clone()),
             ],
@@ -4875,8 +4877,15 @@ mod tests {
         }
         for (config, expected) in [
             (
-                map(&[("network", xhttp.clone()), ("shadow-tls-opts", shadow_tls)]),
-                "VLESS ShadowTLS over XHTTP is unavailable",
+                map(&[
+                    ("network", xhttp.clone()),
+                    ("shadow-tls-opts", shadow_tls),
+                    (
+                        "xhttp-opts",
+                        options(&[("download-settings", options(&[]))]),
+                    ),
+                ]),
+                "VLESS XHTTP download-settings ShadowTLS is unavailable",
             ),
             (
                 map(&[
