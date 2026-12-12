@@ -38,6 +38,7 @@ pub struct KcptunServerOptions {
     pub congestion_control: bool,
     pub ack_no_delay: bool,
     pub interval_ms: u32,
+    pub send_rate_bytes_per_second: u32,
     pub sock_buf: usize,
     pub dscp: u8,
     pub no_comp: bool,
@@ -114,9 +115,6 @@ impl NamedKcptun {
             2 => Version::V2,
             _ => return Err(unavailable("SMUX version")),
         };
-        if config.rate_limit as u32 != 0 {
-            return Err(unavailable("rate limiting"));
-        }
         let crypt = match config.crypt.as_str() {
             "null" => "null",
             "none" => "none",
@@ -187,6 +185,7 @@ impl NamedKcptun {
             congestion_control: config.no_congestion <= 0,
             ack_no_delay: config.ack_no_delay,
             interval_ms,
+            send_rate_bytes_per_second: config.rate_limit as u32,
             sock_buf: usize::try_from(config.sock_buf).unwrap_or_default(),
             dscp: config.dscp as u8,
             no_comp: config.no_comp,

@@ -36,6 +36,7 @@ LEAN_OPTIONS = {
     "acknodelay": True,
 }
 V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
+RATE_LIMIT = 192_000
 
 
 class TcpEcho(socketserver.BaseRequestHandler):
@@ -58,6 +59,12 @@ def ready(mixed, echo):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.02)
+
+
+def assert_pacing(started, length, rate):
+    elapsed = time.monotonic() - started
+    minimum = max(0, length - 96_000) / rate
+    assert elapsed + 0.04 >= minimum, (rate, length, elapsed, minimum)
 
 
 @contextmanager
@@ -93,6 +100,8 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
     carriers = 2 if routed or expires else 1
     if options is None:
         options = LEAN_OPTIONS if routed else {}
+    rate = options.get("ratelimit", 0)
+    peer_options = {key: value for key, value in options.items() if key != "ratelimit"}
     relay = {
         "mixed-port": relay_mixed, "mode": "direct", "log-level": "warning",
         "listeners": [{"type": "shadowsocks", "name": "backend", "listen": LOOPBACK,
@@ -104,7 +113,7 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
     with ExitStack() as stack:
         stack.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed))
         ready(relay_mixed, health)
-        relay_port = stack.enter_context(kcp_peer(fixture, listener, options, peer_log))
+        relay_port = stack.enter_context(kcp_peer(fixture, listener, peer_options, peer_log))
         proxies = [{"type": "ss", "name": "kcptun", "server": LOOPBACK, "port": relay_port,
                     "cipher": "aes-128-gcm", "password": PASSWORD, "udp": True,
                     "plugin": "kcptun", "udp-over-tcp": False}]
@@ -150,11 +159,15 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
         def exchange_tcp(marker):
             payload = bytes([marker]) + TCP_PAYLOAD
             with proxy_client(mixed, tcp, "socks5") as stream:
+                started = time.monotonic()
                 stream.sendall(payload)
                 assert socks["read"](stream, len(payload)) == payload
+                if rate:
+                    assert_pacing(started, len(payload), rate)
 
-        with ThreadPoolExecutor(max_workers=4) as workers:
-            list(workers.map(exchange_tcp, range(4)))
+        tcp_streams = 1 if rate else 4
+        with ThreadPoolExecutor(max_workers=tcp_streams) as workers:
+            list(workers.map(exchange_tcp, range(tcp_streams)))
 
         client = socks["start_client"](stack, seconds=6)
         dst = socks["target"](LOOPBACK, udp)
@@ -164,7 +177,7 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
 
         lines = peer_log.read_text().splitlines()
         observed = [line.split()[1] for line in lines if line.startswith("OPEN ")]
-        assert len(observed) == 5 and len(set(observed)) == carriers, observed
+        assert len(observed) == tcp_streams + 1 and len(set(observed)) == carriers, observed
         if routed:
             status, _, data = request(hop_ctl, "GET", "/connections")
             assert status == 200
@@ -181,7 +194,7 @@ def config_dispatch(binary, work, flavor):
              (V2_OPTIONS, ""), ({"smuxver": 3}, ""),
              ({"smuxver": -1}, "Shadowsocks kcptun SMUX version is unavailable"),
              ({"crypt": "aes-128-gcm"}, "Shadowsocks kcptun cipher is unavailable"),
-             ({"ratelimit": 1000}, "Shadowsocks kcptun rate limiting is unavailable"),
+             ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
              ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
@@ -232,6 +245,8 @@ def main():
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-lean-routed", True)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-v2", False,
                    options=V2_OPTIONS)
+            verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-paced", False,
+                   options={"ratelimit": RATE_LIMIT})
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-expiry", False, expires=True)
 
 

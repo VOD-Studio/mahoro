@@ -53,6 +53,7 @@ struct Profile {
     congestion_control: bool,
     ack_no_delay: bool,
     interval_ms: u32,
+    send_rate_bytes_per_second: u32,
     sock_buf: usize,
     dscp: u8,
     no_comp: bool,
@@ -229,6 +230,7 @@ impl Client {
         session.set_congestion_control(profile.congestion_control);
         let clocks = UdpStreamOptions {
             update_interval: Duration::from_millis(profile.interval_ms.into()),
+            send_rate_bytes_per_second: profile.send_rate_bytes_per_second,
             ..UdpStreamOptions::default()
         };
         let carrier = if let Some(socket) = context.dial_datagram_via_proxy(address).await? {
@@ -263,9 +265,6 @@ impl Profile {
             2 => Version::V2,
             _ => return Err(unavailable("SMUX version")),
         };
-        if config.rate_limit as u32 != 0 {
-            return Err(unavailable("rate limiting"));
-        }
         let crypt = match config.crypt.as_str() {
             "aes" | "none" | "null" => config.crypt.as_str(),
             "tea" | "xor" | "aes-128" | "aes-192" | "blowfish" | "twofish" | "cast5" | "3des"
@@ -344,6 +343,7 @@ impl Profile {
             congestion_control: config.no_congestion <= 0,
             ack_no_delay: config.ack_no_delay,
             interval_ms,
+            send_rate_bytes_per_second: config.rate_limit as u32,
             sock_buf: usize::try_from(config.sock_buf).unwrap_or_default(),
             dscp: config.dscp as u8,
             no_comp: config.no_comp,

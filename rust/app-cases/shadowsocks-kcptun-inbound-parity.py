@@ -28,6 +28,7 @@ PASSTHROUGH = {"crypt": "null", "nocomp": True, "datashard": -1, "parityshard": 
                "framesize": 2048, "smuxbuf": 1025, "streambuf": 257,
                "keepalive": 1, "mode": "fast3", "acknodelay": True}
 V2_OPTIONS = {"key": KEY, **outbound["V2_OPTIONS"]}
+RATE_OPTIONS = {"key": KEY, "ratelimit": outbound["RATE_LIMIT"]}
 
 
 def listener(port, options, password=PASSWORD):
@@ -83,7 +84,8 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
     server = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "listeners": [listener(port, options)],
               "rules": [f"DST-PORT,{health},DIRECT", f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
-    nodes = [node("Before", port, options, version=version)]
+    client_options = {key: value for key, value in options.items() if key != "ratelimit"}
+    nodes = [node("Before", port, client_options, version=version)]
     rotated_options = options | {"key": "rotated local kcptun fixture key",
                                  "smuxbuf": 4097, "streambuf": 257}
     rotated_password = "rotated local Shadowsocks fixture password"
@@ -107,9 +109,14 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
 
 def verify_profile(server, client, endpoints, options, version):
     tcp, udp, health = endpoints
+    rate = options.get("ratelimit", 0)
     with setup(server, client, health, options, version) as (ctl, _, mixed, port, _), ExitStack() as stack:
         first = stack.enter_context(proxy_client(mixed, tcp, "socks5"))
-        exchange(first, bytes(range(256)) * 516)
+        payload = bytes(range(256)) * 516
+        started = time.monotonic()
+        exchange(first, payload)
+        if rate:
+            outbound["assert_pacing"](started, len(payload), rate)
 
         udp_client = socks["start_client"](stack, seconds=5)
         dst = socks["target"](LOOPBACK, udp)
@@ -130,7 +137,9 @@ def verify_profile(server, client, endpoints, options, version):
         with proxy_client(mixed, tcp, "socks5") as next_stream:
             exchange(next_stream, b"subsequent TCP child")
     smux_version = options.get("smuxver", 1)
-    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}, TCP, UoT v{version}, UDP-only binding and child close passed", flush=True)
+    pacing = f", rate {rate} B/s" if rate else ""
+    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}{pacing}, "
+          f"TCP, UoT v{version}, UDP-only binding and child close passed", flush=True)
 
 
 def verify_reload(server, client, endpoints, options):
@@ -160,7 +169,6 @@ def verify_reload(server, client, endpoints, options):
 def verify_unsupported(binary):
     cases = [("crypt", "aes-128", "Shadowsocks kcp-tun cipher is unavailable"),
              ("smuxver", -1, "Shadowsocks kcp-tun SMUX version is unavailable"),
-             ("ratelimit", 1024, "Shadowsocks kcp-tun rate limiting is unavailable"),
              ("smuxbuf", -1, "max receive buffer must be positive"),
              ("smuxbuf", 2147483648, "max receive buffer cannot be larger than 2147483647"),
              ("smuxbuf", 1024, "max stream buffer must not be larger than max receive buffer"),
@@ -199,6 +207,7 @@ def main():
             verify_reload(server, original, endpoints, {"key": KEY})
             verify_profile(server, original, endpoints, V2_OPTIONS, 2)
             verify_reload(server, original, endpoints, V2_OPTIONS)
+            verify_profile(server, original, endpoints, RATE_OPTIONS, 2)
         for client in native:
             verify_profile(original, client, endpoints, V2_OPTIONS, 2)
         if native:

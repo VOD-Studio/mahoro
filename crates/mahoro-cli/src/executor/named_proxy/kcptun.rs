@@ -40,6 +40,7 @@ pub(super) fn spawn(
         congestion_control,
         ack_no_delay,
         interval_ms,
+        send_rate_bytes_per_second,
         sock_buf,
         dscp,
         no_comp,
@@ -54,6 +55,7 @@ pub(super) fn spawn(
         MAX_CARRIERS,
         UdpStreamOptions {
             update_interval: Duration::from_millis(interval_ms.into()),
+            send_rate_bytes_per_second,
             ..UdpStreamOptions::default()
         },
         move |conversation, envelope| {
