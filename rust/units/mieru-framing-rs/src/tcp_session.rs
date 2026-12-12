@@ -1,6 +1,7 @@
 //! A single ordinary CONNECT session on an authenticated TCP carrier.
 
 mod client;
+mod multiplex;
 mod replay;
 #[cfg(test)]
 mod tests;
@@ -34,9 +35,9 @@ pub enum ConnectTarget {
     Domain { name: String, port: u16 },
 }
 
-/// Owns configured accounts and initial-record admission. Each accepted
-/// carrier serves one logical session. Reuse across carriers to share the
-/// replay window.
+/// Owns configured accounts and initial-record admission. Reuse across
+/// carriers to share the replay window. Use `accept` for one logical session
+/// or `serve_multiplexed` to serve ordinary CONNECT sessions on a carrier.
 pub struct SingleSessionListener {
     accounts: Vec<ServerCredential>,
     admission: Mutex<Admission>,

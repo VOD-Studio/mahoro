@@ -129,7 +129,7 @@ export MAHORO_MIERU_ROUTE_REFUSAL_PEER="$scratch/target/debug/examples/session_r
 
 `tcp_mux::ServerSessions` assigns decoded, authenticated records to logical session IDs and prepares ordinary server output with an independent send and receive sequence for each session. The carrier remains the owner of the record cipher and nonce state. Its writer sends the prepared records in allocation order. The dispatcher returns events for application handling and keeps closed entries until the caller reaps them.
 
-The pinned Go traces run three logical sessions over one in-memory TCP carrier using the reference stream underlay and session types. A and B transfer interleaved payloads, B continues after A closes, and C opens over the existing authenticated carrier. The Rust tests preserve the decoded session IDs, metadata, order and application bytes. The outbound test compares 17 actual Go records, including distinct logical open and SOCKS success replies, data, peer-initiated close responses and a local close request. It delivers B's reciprocal controls after its local close to make the order reproducible. Async multiplex I/O and overlapping close scheduling remain separate.
+The pinned Go traces run three logical sessions over one in-memory TCP carrier using the reference stream underlay and session types. A and B transfer interleaved payloads, B continues after A closes, and C opens over the existing authenticated carrier. The Rust tests preserve the decoded session IDs, metadata, order and application bytes. The outbound test compares 17 actual Go records, including distinct logical open and SOCKS success replies, data, peer-initiated close responses and a local close request. It delivers B's reciprocal controls after its local close to make the ordering reproducible.
 
 ```sh
 cp "$unit_root/tests/reference_mux_trace_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_trace_test.go"
@@ -142,6 +142,23 @@ sed -n -e 's/^TCP_MUX_EGRESS_INPUT /receive /p' -e 's/^TCP_MUX_EGRESS /send /p' 
     "$scratch/tcp-mux-trace-oracle.log" > "$scratch/go-tcp-mux-egress.txt"
 cmp "$unit_root/go-tcp-mux.txt" "$scratch/go-tcp-mux.txt"
 cmp "$unit_root/go-tcp-mux-egress.txt" "$scratch/go-tcp-mux-egress.txt"
+```
+
+### Standalone multiplex server
+
+`SingleSessionListener::serve_multiplexed` uses the same authentication and shared replay admission as the single-session entry point. The carrier has a single writer for all encrypted output. Each CONNECT gets an independent upstream worker and a bounded input queue. A full queue pauses incoming carrier reads while queued output can continue. Peer close allows one second for a worker to drain before cleanup. Completed session entries are reaped periodically, and carrier shutdown cancels its remaining workers.
+
+The pinned Go stream underlay opens A and B on one actual TCP carrier and sends both CONNECT requests before reading either response. The clients send data on both sessions before awaiting their echo replies. A closes, B remains usable, and C opens on the existing carrier. C's upstream closes after echo and the client observes EOF while B still transfers. Each exchange compares 128 KiB in both directions at its own loopback endpoint. Native checks cover a cancelled queue wait and a stalled connector's cleanup deadline. Client-side carrier pooling and daemon configuration remain separate.
+
+```sh
+cp "$unit_root/tests/reference_mux_trace_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_trace_test.go"
+cp "$unit_root/tests/reference_mux_server_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_server_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_mux_server
+export MAHORO_MIERU_MUX_PEER="$scratch/target/debug/examples/session_mux_server"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
+      -run '^TestMahoroMieruTCPMuxServer$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/tcp-mux-server-oracle.log"
 ```
 
 ## Reciprocal TCP CONNECT client
