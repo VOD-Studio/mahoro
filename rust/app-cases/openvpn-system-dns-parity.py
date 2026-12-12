@@ -131,7 +131,7 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_d
     print(f"{flavor}: {transport.upper()} {kind}: {outcome}", flush=True)
 
 
-def isolated(args):
+def isolated(args, cases=UPSTREAMS, run_case=exercise):
     if any(current == parent for current, parent in zip(SYSTEM["namespaces"](), args.isolated, strict=True)):
         raise RuntimeError("OpenVPN system DNS replay requires private mount and network namespaces")
     with ExitStack() as stack:
@@ -154,9 +154,9 @@ def isolated(args):
         for flavor, binary in (("go", args.original), ("native", args.build), ("front", args.front_door)):
             if binary:
                 for transport in ("tcp", "udp"):
-                    for kind in args.case or UPSTREAMS:
+                    for kind in args.case or cases:
                         # UDP and the TCP retry share the same observer and answer.
-                        exercise(str(binary.resolve()), flavor, str(args.peer.resolve()),
+                        run_case(str(binary.resolve()), flavor, str(args.peer.resolve()),
                                  kind, transport, resolv_conf, udp, tcp, guard)
 
 

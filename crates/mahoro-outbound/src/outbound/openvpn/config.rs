@@ -166,7 +166,8 @@ impl Config {
                 | NameServerProtocol::Tcp
                 | NameServerProtocol::Tls
                 | NameServerProtocol::Https
-                | NameServerProtocol::Quic => true,
+                | NameServerProtocol::Quic
+                | NameServerProtocol::Rcode(_) => true,
                 // Go only rewrites the exact bare aliases to system DNS. In
                 // particular, system#... itself denotes a tunneled UDP hostname.
                 NameServerProtocol::System => {
