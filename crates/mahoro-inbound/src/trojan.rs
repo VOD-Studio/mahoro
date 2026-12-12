@@ -74,14 +74,9 @@ where
             handle_trojan_grpc(stream, connection, route, auth, current_tunnel, options).await
         }
         Some(ProxyHttp::Upgrade(mut stream)) => {
-            let result = handle_trojan_route_current(
-                &mut stream,
-                connection,
-                route,
-                &auth,
-                current_tunnel.as_ref(),
-            )
-            .await;
+            let result =
+                handle_trojan_route_current(&mut stream, connection, route, &auth, current_tunnel)
+                    .await;
             stream.finish().await;
             result
         }
@@ -114,14 +109,8 @@ where
                 rule: &rule,
                 proxy: &proxy,
             };
-            let _ = handle_trojan_route_current(
-                stream,
-                connection,
-                route,
-                &auth,
-                current_tunnel.as_ref(),
-            )
-            .await;
+            let _ =
+                handle_trojan_route_current(stream, connection, route, &auth, current_tunnel).await;
         }
     })
     .await
@@ -167,15 +156,22 @@ pub async fn handle_trojan_route<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    handle_trojan_route_current(stream, connection, route, auth, move || tunnel).await
+    handle_trojan_route_current(
+        stream,
+        connection,
+        route,
+        auth,
+        Arc::new(move || tunnel.clone()),
+    )
+    .await
 }
 
-async fn handle_trojan_route_current<IO>(
+pub async fn handle_trojan_route_current<IO>(
     stream: IO,
     connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: &TrojanUsers,
-    current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+    current_tunnel: CurrentTunnel,
 ) -> io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
@@ -209,12 +205,12 @@ where
             Carrier::nested("*shadowstream.Conn", "*shadowstream.Conn")
         }
     };
+    let tunnel = current_tunnel();
     let mux = MuxContext {
         options: auth.mux,
         carrier,
-        current_tunnel: None,
+        current_tunnel: Some(current_tunnel),
     };
-    let tunnel = current_tunnel();
     if command == CMD_MUX {
         let mux = mux.nested(Carrier::nested("*smux.Stream", "*smux.Stream"));
         return smux::serve(stream, move |mut child| {

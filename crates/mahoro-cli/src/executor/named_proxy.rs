@@ -32,7 +32,7 @@ use mahoro_inbound::snell::SnellService;
 use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
 use mahoro_inbound::sudoku::SudokuService;
 use mahoro_inbound::trojan::{
-    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
+    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
 };
 use mahoro_inbound::trusttunnel;
 use mahoro_inbound::vless::VlessService;
@@ -1360,7 +1360,14 @@ where
                 )
                 .await;
             }
-            return handle_trojan_route(stream, connection, route, users, tunnel).await;
+            return handle_trojan_route_current(
+                stream,
+                connection,
+                route,
+                users,
+                current_tunnel.clone(),
+            )
+            .await;
         }
         Authentication::AnyTls(service) => {
             return service.handle(stream, connection, route, tunnel).await;
