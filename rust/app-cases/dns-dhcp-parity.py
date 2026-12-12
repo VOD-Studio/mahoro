@@ -17,7 +17,7 @@ from threading import Condition, Thread
 import time
 
 
-doq = runpy.run_path(str(Path(__file__).with_name("dns-quic-parity.py")))
+doq = runpy.run_path(str(Path(__file__).with_name("dns-quic-parity.py").resolve()))
 routing = doq["tls"]["retry"]["routing"]
 daemon, free_ports, request, replace, expect_answer, expect_error = (
     doq[name] for name in ("daemon", "free_ports", "request", "replace", "expect_answer", "expect_error")
@@ -120,7 +120,7 @@ class TcpDns(socketserver.BaseRequestHandler):
         self.request.sendall(struct.pack("!H", len(reply)) + reply)
 
 
-def mock_server(parent):
+def mock_server(parent, dhcp_handler=Dhcp, dns_handler=Dns, dns_tcp_handler=TcpDns):
     assert namespace() != parent, "DHCP server must run in a separate network namespace"
     event("namespace")
     assert sys.stdin.readline().strip() == "start"
@@ -131,14 +131,14 @@ def mock_server(parent):
     ip("addr", "add", f"{ALT_SERVER}/24", "dev", ALT_PEER)
     broadcast_route(SERVER_IFACE)
     with ExitStack() as stack:
-        discovery = socketserver.UDPServer(("", 67), Dhcp)
+        discovery = socketserver.UDPServer(("", 67), dhcp_handler)
         discovery.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         discovery.mode = "serve"
         for server in (
             discovery,
-            socketserver.UDPServer((SERVER, 53), Dns),
-            socketserver.UDPServer((BAD_DNS, 53), Dns),
-            socketserver.ThreadingTCPServer((SERVER, 53), TcpDns),
+            socketserver.UDPServer((SERVER, 53), dns_handler),
+            socketserver.UDPServer((BAD_DNS, 53), dns_handler),
+            socketserver.ThreadingTCPServer((SERVER, 53), dns_tcp_handler),
         ):
             stack.enter_context(routing["serving"](server))
         event("ready")
@@ -151,7 +151,7 @@ def mock_server(parent):
 
 
 @contextmanager
-def start_server():
+def start_server(server_script=__file__):
     kind = namespace()
     ip("link", "set", "lo", "up")
     ip("link", "add", CLIENT_IFACE, "type", "veth", "peer", "name", SERVER_IFACE)
@@ -163,7 +163,7 @@ def start_server():
     ip("link", "set", ALT_IFACE, "up")
     broadcast_route(CLIENT_IFACE)
     with subprocess.Popen(
-        ["unshare", "--net", sys.executable, __file__, "--server", kind],
+        ["unshare", "--net", sys.executable, server_script, "--server", kind],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as process:
         try:

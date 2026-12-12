@@ -654,7 +654,8 @@ pub struct DnsResolver {
     bootstrap: Arc<BootstrapResolver>,
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
-    upstream_router: OnceLock<Arc<dyn UpstreamRouter>>,
+    upstream_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
+    interface_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
     system_dns: Arc<SystemDns>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
@@ -693,6 +694,7 @@ impl DnsResolver {
     }
 
     fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
+        let upstream_router = Arc::new(OnceLock::new());
         Self {
             implicit_system: false,
             ipv6: AtomicBool::new(config.ipv6),
@@ -705,7 +707,8 @@ impl DnsResolver {
             bootstrap,
             direct: None,
             proxy_server: None,
-            upstream_router: OnceLock::new(),
+            interface_router: upstream_router.clone(),
+            upstream_router,
             system_dns: Arc::default(),
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
@@ -808,7 +811,7 @@ impl DnsResolver {
         self.proxy_server.as_deref().unwrap_or(self)
     }
 
-    /// Routes configured upstreams through one adapter. System DNS keeps the global socket policy.
+    /// Routes configured upstreams through one adapter. System and interface DNS keep the host policy.
     pub fn for_routed_nameservers(
         &self,
         mut servers: Vec<NameServer>,
@@ -830,6 +833,7 @@ impl DnsResolver {
             self.bootstrap.dial_options.clone(),
         );
         resolver.follow_global_ipv6 = true;
+        resolver.interface_router = self.interface_router.clone();
         resolver.set_upstream_router(router);
         resolver
     }
@@ -1451,6 +1455,7 @@ impl DnsResolver {
             bootstrap: self.bootstrap.clone(),
             hosts: self.config.hosts.clone(),
             router: self.upstream_router.get().cloned(),
+            interface_router: self.interface_router.get().cloned(),
             system_dns: self.system_dns.clone(),
         }
     }
@@ -1738,6 +1743,7 @@ struct UpstreamOptions {
     bootstrap: Arc<BootstrapResolver>,
     hosts: Arc<HostsTable>,
     router: Option<Arc<dyn UpstreamRouter>>,
+    interface_router: Option<Arc<dyn UpstreamRouter>>,
     system_dns: Arc<SystemDns>,
 }
 
@@ -2073,7 +2079,10 @@ async fn exchange_udp_addresses(
     options: &UpstreamOptions,
     interface: Option<&str>,
 ) -> Result<Message, DnsError> {
-    let route = options.router.clone().zip(interface.map(str::to_owned));
+    let route = options
+        .interface_router
+        .clone()
+        .zip(interface.map(str::to_owned));
     let dialer = match interface {
         Some(interface) if route.is_none() => {
             let mut dial_options = options.dialer.default_options().clone();

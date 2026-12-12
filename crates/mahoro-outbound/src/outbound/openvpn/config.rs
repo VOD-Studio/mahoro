@@ -177,6 +177,10 @@ impl Config {
                             .split_once("://")
                             .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("system"))
                 }
+                // The reference uses the raw DHCP URL tail as the interface name.
+                NameServerProtocol::Dhcp => {
+                    value.strip_prefix("dhcp://") == Some(server.host.as_str())
+                }
                 NameServerProtocol::Http3 => value.trim_start().starts_with("https://"),
                 _ => false,
             };
