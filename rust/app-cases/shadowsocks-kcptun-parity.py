@@ -58,6 +58,9 @@ PACKET_CIPHER_PROFILES = (
     ("xtea", {"crypt": "xtea"}, 2),
     ("xtea-no-fec", {"crypt": "xtea", "datashard": -1, "parityshard": -1,
                      "nocomp": True}, 1),
+    ("tea", {"crypt": "tea"}, 2),
+    ("tea-no-fec", {"crypt": "tea", "datashard": -1, "parityshard": -1,
+                   "nocomp": True}, 1),
 )
 
 
@@ -230,7 +233,8 @@ def config_dispatch(binary, work, flavor):
              ({"crypt": "cast5"}, ""),
              ({"crypt": "blowfish"}, ""),
              ({"crypt": "xtea"}, ""),
-             ({"crypt": "tea"}, "Shadowsocks kcptun cipher is unavailable"),
+             ({"crypt": "tea"}, ""),
+             ({"crypt": "xor"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),

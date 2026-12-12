@@ -182,7 +182,7 @@ def verify_reload(server, client, endpoints, options):
 
 
 def verify_unsupported(binary):
-    cases = [({"crypt": "tea"}, "Shadowsocks kcp-tun cipher is unavailable"),
+    cases = [({"crypt": "xor"}, "Shadowsocks kcp-tun cipher is unavailable"),
              ({"smuxver": -1}, "Shadowsocks kcp-tun SMUX version is unavailable"),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
