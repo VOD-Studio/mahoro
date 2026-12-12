@@ -76,7 +76,7 @@ cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scra
 
 ## One authenticated TCP CONNECT session
 
-`tcp_session::SingleSessionListener` accepts one ordinary CONNECT per TCP carrier for a configured account. Share the listener across accepted TCP streams. Admission remembers the authenticated initial record's 16-byte prefix for six minutes, before sending the logical open response. The 65,536-entry cap rejects new admissions while the window is full, preserving existing unexpired entries.
+`tcp_session::SingleSessionListener` accepts one ordinary CONNECT per TCP carrier. Share the listener across accepted TCP streams. Admission remembers the authenticated initial record's 16-byte prefix for six minutes, before sending the logical open response. The 65,536-entry cap rejects new admissions while the window is full, preserving existing unexpired entries.
 
 The session keeps independent sequence counters, reads the CONNECT address, and hands the authenticated username and target to the caller. It sends Mihomo's application success response with the synthetic bound address `0.0.0.0:0`, then invokes the supplied connector and relays both ways. The two peers can initiate orderly logical closure. When the upstream closes, the Rust side allows bounded time for the logical exchange before closing the TCP carrier.
 
@@ -95,11 +95,26 @@ export MAHORO_MIERU_SESSION_PEER="$scratch/target/debug/examples/session_listene
     > "$scratch/session-interop.log"
 ```
 
+### Multiple accounts on one listener
+
+Use `SingleSessionListener::from_accounts` to configure distinct username and password pairs. Plaintext passwords are converted to account credentials at construction. Admission tries names matching the optional peer hint first, then tries the remaining configured accounts. Only authenticated records select the account. All configured accounts share the listener's replay window across key epochs.
+
+The Go regression uses two standard clients from the same loopback address. The Rust listener confirms the authenticated account and routes each CONNECT to its own echo port. Each client verifies its endpoint's distinct greeting and 128 KiB in both directions. The Rust-only clock test exercises both accounts with three adjacent key epochs on each side of rollover, preserves already admitted prefixes, and verifies an earlier carrier continues to use its original key. The scope is the default admission policy for plaintext credentials. Mandatory hints, source-IP caching, hashed credentials, quotas and configuration reload are separate.
+
+Run the same listener setup above with this test selector.
+
+```sh
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
+      -run '^TestMahoroMieruMultiAccountConnectSession$' github.com/enfein/mieru/v3/apis/client) \
+    > "$scratch/multi-account-session-interop.log"
+```
+
 ## Reciprocal TCP CONNECT client
 
 `tcp_session::SingleSessionClient` opens one session on a connected TCP carrier. Share the client across carriers for a configured account so it retains the authenticated first-response replay window. It sends the SOCKS CONNECT target with the logical open request, validates the authenticated session status, and waits for the complete application SOCKS result. It exposes the bound address on success and preserves the SOCKS response code on refusal. The successful session forwards data and orderly closure through the same relay as the server.
 
-The pinned Go `apis/server` regression observes the selected username and IPv4 loopback target. It returns the ordinary synthetic bind address, forwards a server-first greeting and 128 KiB in each direction, and verifies client- and server-initiated closure. A separate authenticated request gets SOCKS refusal code 5. The native in-memory check covers a domain target and a split IPv6-bound success reply with trailing application bytes. Multiple accounts, multiplexing, UDP ASSOCIATE, alternative traffic profiles, and daemon integration remain separate.
+The pinned Go `apis/server` regression observes the selected username and IPv4 loopback target. It returns the ordinary synthetic bind address, forwards a server-first greeting and 128 KiB in each direction, and verifies client- and server-initiated closure. A separate authenticated request gets SOCKS refusal code 5. The native in-memory check covers a domain target and a split IPv6-bound success reply with trailing application bytes. Multiplexing, UDP ASSOCIATE, alternative traffic profiles, and daemon integration remain separate.
 
 Use the same scratch module and run:
 

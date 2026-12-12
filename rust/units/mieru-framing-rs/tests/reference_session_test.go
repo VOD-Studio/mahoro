@@ -19,24 +19,46 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type mahoroSessionUser struct {
+	name     string
+	password string
+}
+
 func TestMahoroMieruConnectSession(t *testing.T) {
+	mahoroMieruConnectSessions(t, []mahoroSessionUser{{"loopback-user", "fixture-password"}})
+}
+
+func TestMahoroMieruMultiAccountConnectSession(t *testing.T) {
+	mahoroMieruConnectSessions(t, []mahoroSessionUser{
+		{"loopback-user", "fixture-password"},
+		{"second-loopback-user", "fixture-second-password"},
+	})
+}
+
+func mahoroMieruConnectSessions(t *testing.T, users []mahoroSessionUser) {
+	t.Helper()
 	peer := os.Getenv("MAHORO_MIERU_SESSION_PEER")
 	if peer == "" {
 		t.Fatal("MAHORO_MIERU_SESSION_PEER must point to the Rust session_listener example")
 	}
-	socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer socket.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	if err := socket.SetDeadline(deadline); err != nil {
-		t.Fatal(err)
+	sockets := make([]*net.TCPListener, 0, len(users))
+	echoPorts := make([]string, 0, len(users))
+	for range users {
+		socket, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer socket.Close()
+		if err := socket.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		sockets = append(sockets, socket)
+		echoPorts = append(echoPorts, strconv.Itoa(socket.Addr().(*net.TCPAddr).Port))
 	}
-	target := socket.Addr().(*net.TCPAddr)
-	cmd := exec.CommandContext(ctx, peer, strconv.Itoa(target.Port))
+	cmd := exec.CommandContext(ctx, peer, echoPorts...)
 	cmd.Stderr = os.Stderr
 	output, err := cmd.StdoutPipe()
 	if err != nil {
@@ -65,11 +87,14 @@ func TestMahoroMieruConnectSession(t *testing.T) {
 	}
 	for _, closeUpstream := range []bool{false, true} {
 		name := "client-close"
+		index := 0
 		if closeUpstream {
 			name = "upstream-close"
+			index = len(users) - 1
 		}
+		user, socket := users[index], sockets[index]
 		if !t.Run(name, func(t *testing.T) {
-			mahoroMieruSessionExchange(t, ctx, int32(port), socket, target, closeUpstream, lines)
+			mahoroMieruSessionExchange(t, ctx, int32(port), socket, user, closeUpstream, lines)
 		}) {
 			return
 		}
@@ -81,13 +106,13 @@ func TestMahoroMieruConnectSession(t *testing.T) {
 	}
 }
 
-func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, socket *net.TCPListener, target *net.TCPAddr, closeUpstream bool, listenerOutput *bufio.Reader) {
+func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, socket *net.TCPListener, user mahoroSessionUser, closeUpstream bool, listenerOutput *bufio.Reader) {
 	t.Helper()
 	client := NewClient()
 	config := &ClientConfig{
 		Profile: &appctlpb.ClientProfile{
 			ProfileName:   proto.String("mahoro loopback session"),
-			User:          &appctlpb.User{Name: proto.String("loopback-user"), Password: proto.String("fixture-password")},
+			User:          &appctlpb.User{Name: proto.String(user.name), Password: proto.String(user.password)},
 			HandshakeMode: appctlpb.HandshakeMode_HANDSHAKE_STANDARD.Enum(),
 			Multiplexing:  &appctlpb.MultiplexingConfig{Level: appctlpb.MultiplexingLevel_MULTIPLEXING_OFF.Enum()},
 			Servers: []*appctlpb.ServerEndpoint{{
@@ -106,12 +131,12 @@ func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, s
 	}
 	defer client.Stop()
 	payload := bytes.Repeat([]byte("0123456789abc\x00\xfe\xff"), 8192)
-	greeting := []byte("server-first greeting")
+	greeting := []byte(user.name + " server-first greeting")
 	echoDone := make(chan error, 1)
 	go func() {
 		echoDone <- mahoroSessionEcho(socket, greeting, payload, closeUpstream)
 	}()
-	stream, err := client.DialContext(ctx, target)
+	stream, err := client.DialContext(ctx, socket.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +165,7 @@ func mahoroMieruSessionExchange(t *testing.T, ctx context.Context, port int32, s
 		t.Fatal(ctx.Err())
 	}
 	line, err := listenerOutput.ReadString('\n')
-	if err != nil || line != "authenticated loopback session closed\n" {
+	if err != nil || line != "authenticated "+user.name+" loopback session closed\n" {
 		t.Fatalf("unexpected listener completion: %q, %v", line, err)
 	}
 }

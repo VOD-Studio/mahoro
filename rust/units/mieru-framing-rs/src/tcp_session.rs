@@ -14,9 +14,11 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{self as async_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use zeroize::Zeroizing;
 
-use crate::tcp_carrier::{AcceptedRecord, Record, RecordReader, RecordWriter, ServerKeys};
+use crate::tcp_carrier::{
+    AcceptedRecord, INITIAL_HEADER_LEN, Record, RecordReader, RecordWriter, ServerCredential,
+    ServerKeys, authentication_error,
+};
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::{append_socks_message, decode_socks_header};
 pub use client::{ClientSession, SingleSessionClient};
@@ -32,17 +34,17 @@ pub enum ConnectTarget {
     Domain { name: String, port: u16 },
 }
 
-/// Owns initial-record admission for one account. Reuse across accepted
-/// carriers so the replay window is shared.
+/// Owns configured accounts and initial-record admission. Each accepted
+/// carrier serves one logical session. Reuse across carriers to share the
+/// replay window.
 pub struct SingleSessionListener {
-    username: Box<str>,
-    password: Zeroizing<Vec<u8>>,
+    accounts: Vec<ServerCredential>,
     admission: Mutex<Admission>,
 }
 
 struct Admission {
     epoch: u32,
-    keys: ServerKeys,
+    keys: Vec<ServerKeys>,
     seen: ReplayWindow,
 }
 
@@ -58,13 +60,39 @@ pub struct ConnectSession<IO> {
 
 impl SingleSessionListener {
     pub fn new(username: &str, password: &[u8]) -> io::Result<Self> {
+        Self::from_accounts([(username, password)])
+    }
+
+    /// Creates a listener for distinct username and password pairs. The
+    /// default peer username hint orders key trials before optional fallback.
+    pub fn from_accounts<'a>(
+        accounts: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> io::Result<Self> {
+        let mut accounts = accounts
+            .into_iter()
+            .map(|(username, password)| ServerCredential::new(username, password))
+            .collect::<io::Result<Vec<_>>>()?;
+        accounts.sort_unstable_by(|a, b| a.username().cmp(b.username()));
+        if accounts.is_empty()
+            || accounts
+                .windows(2)
+                .any(|pair| pair[0].username() == pair[1].username())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Mieru listener requires distinct configured accounts",
+            ));
+        }
         let minute = current_minute()?;
+        let keys = accounts
+            .iter()
+            .map(|account| account.keys(minute))
+            .collect();
         Ok(Self {
-            username: username.into(),
-            password: Zeroizing::new(password.to_vec()),
+            accounts,
             admission: Mutex::new(Admission {
                 epoch: minute.div_ceil(2),
-                keys: ServerKeys::new(username, password, minute)?,
+                keys,
                 seen: ReplayWindow::default(),
             }),
         })
@@ -76,7 +104,7 @@ impl SingleSessionListener {
     {
         timeout(HANDSHAKE_TIMEOUT, async {
             let mut receive_buffer = Vec::new();
-            let first = read_until(&mut io, &mut receive_buffer, |input, minute| {
+            let (username, first) = read_until(&mut io, &mut receive_buffer, |input, minute| {
                 self.admit_first(input, minute)
             })
             .await?;
@@ -119,7 +147,7 @@ impl SingleSessionListener {
             request.drain(..consumed);
             Ok(ConnectSession {
                 io,
-                username: self.username.clone(),
+                username,
                 target,
                 initial_data: request,
                 receive,
@@ -130,17 +158,38 @@ impl SingleSessionListener {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru CONNECT handshake"))?
     }
 
-    fn admit_first(&self, input: &[u8], minute: u32) -> io::Result<Option<AcceptedRecord>> {
+    fn admit_first(
+        &self,
+        input: &[u8],
+        minute: u32,
+    ) -> io::Result<Option<(Box<str>, AcceptedRecord)>> {
+        if input.len() < INITIAL_HEADER_LEN {
+            return Ok(None);
+        }
         let mut admission = self
             .admission
             .lock()
             .map_err(|_| io::Error::other("Mieru admission state unavailable"))?;
         let epoch = minute.div_ceil(2);
         if admission.epoch != epoch {
-            admission.keys = ServerKeys::new(&self.username, &self.password, minute)?;
+            admission.keys = self
+                .accounts
+                .iter()
+                .map(|account| account.keys(minute))
+                .collect();
             admission.epoch = epoch;
         }
-        let Some(first) = admission.keys.accept(input, minute)? else {
+        let header = [true, false]
+            .into_iter()
+            .find_map(|hinted| {
+                admission
+                    .keys
+                    .iter()
+                    .filter(|keys| keys.matches_hint(input) == hinted)
+                    .find_map(|keys| keys.authenticate_header(input))
+            })
+            .ok_or_else(authentication_error)?;
+        let Some(first) = header.decode(minute)? else {
             return Ok(None);
         };
         if first.record.metadata.session_id == 0
@@ -153,7 +202,7 @@ impl SingleSessionListener {
             .first_chunk::<PREFIX_LEN>()
             .ok_or_else(invalid_session)?;
         admission.seen.reserve(prefix, Instant::now())?;
-        Ok(Some(first))
+        Ok(Some((first.username().into(), first)))
     }
 }
 

@@ -15,7 +15,7 @@ use crate::tcp_metadata::{MAX_SESSION_PAYLOAD, METADATA_LEN, SegmentKind, TcpMet
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = METADATA_LEN + TAG_LEN;
-const INITIAL_HEADER_LEN: usize = NONCE_LEN + HEADER_LEN;
+pub(super) const INITIAL_HEADER_LEN: usize = NONCE_LEN + HEADER_LEN;
 const MAX_USERNAME_LEN: usize = 64;
 const KEY_EPOCH_SECS: i64 = 120;
 const KEY_ITERATIONS: u32 = 64;
@@ -48,12 +48,31 @@ pub struct AcceptedRecord {
     pub writer: RecordWriter,
 }
 
+impl AcceptedRecord {
+    pub(super) fn username(&self) -> &str {
+        &self.writer.username
+    }
+}
+
 /// The three receive keys for one configured account and clock epoch.
 ///
 /// Rebuild at 120-second epoch changes when reusing the set across carriers.
 pub struct ServerKeys {
     username: Box<str>,
     candidates: [XChaCha20Poly1305; 3],
+}
+
+pub(super) struct ServerCredential {
+    username: Box<str>,
+    hash: Zeroizing<[u8; 32]>,
+}
+
+pub(super) struct AuthenticatedHeader<'a> {
+    username: &'a str,
+    cipher: &'a XChaCha20Poly1305,
+    nonce: Nonce,
+    metadata: [u8; METADATA_LEN],
+    input: &'a [u8],
 }
 
 /// Constructs the directional record codecs of a fresh client TCP carrier.
@@ -75,15 +94,7 @@ pub fn client(
 
 impl ServerKeys {
     pub fn new(username: &str, password: &[u8], current_minute: u32) -> io::Result<Self> {
-        validate_credentials(username, password)?;
-        let password = hash_password(username, password);
-        let epoch = rounded_epoch(current_minute);
-        let candidates = [-KEY_EPOCH_SECS, 0, KEY_EPOCH_SECS]
-            .map(|offset| derive_cipher(&password, epoch + offset));
-        Ok(Self {
-            username: username.into(),
-            candidates,
-        })
+        Ok(ServerCredential::new(username, password)?.keys(current_minute))
     }
 
     /// Decodes the initial record against the configured account's key set.
@@ -92,28 +103,86 @@ impl ServerKeys {
         if input.len() < INITIAL_HEADER_LEN {
             return Ok(None);
         }
-        let (nonce, header) = input
-            .split_first_chunk::<NONCE_LEN>()
-            .ok_or_else(authentication_error)?;
-        for cipher in &self.candidates {
-            let Ok(plaintext) = decrypt_header(cipher, nonce, header) else {
-                continue;
-            };
-            let Some((record, next_nonce)) =
-                decode_body(cipher, *nonce, plaintext, input, NONCE_LEN, current_minute)?
-            else {
-                return Ok(None);
-            };
-            return Ok(Some(AcceptedRecord {
-                record,
-                reader: RecordReader {
-                    cipher: cipher.clone(),
-                    next_nonce: Some(next_nonce),
-                },
-                writer: RecordWriter::new(cipher.clone(), &self.username),
-            }));
+        self.authenticate_header(input)
+            .ok_or_else(authentication_error)?
+            .decode(current_minute)
+    }
+
+    pub(super) fn matches_hint(&self, input: &[u8]) -> bool {
+        let Some(nonce) = input.first_chunk::<NONCE_LEN>() else {
+            return false;
+        };
+        user_hint(&self.username, nonce) == nonce[20..]
+    }
+
+    pub(super) fn authenticate_header<'a>(
+        &'a self,
+        input: &'a [u8],
+    ) -> Option<AuthenticatedHeader<'a>> {
+        if input.len() < INITIAL_HEADER_LEN {
+            return None;
         }
-        Err(authentication_error())
+        let (nonce, header) = input.split_first_chunk::<NONCE_LEN>()?;
+        for cipher in &self.candidates {
+            if let Ok(metadata) = decrypt_header(cipher, nonce, header) {
+                return Some(AuthenticatedHeader {
+                    username: &self.username,
+                    cipher,
+                    nonce: *nonce,
+                    metadata,
+                    input,
+                });
+            }
+        }
+        None
+    }
+}
+
+impl ServerCredential {
+    pub(super) fn new(username: &str, password: &[u8]) -> io::Result<Self> {
+        validate_credentials(username, password)?;
+        Ok(Self {
+            username: username.into(),
+            hash: hash_password(username, password),
+        })
+    }
+
+    pub(super) fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub(super) fn keys(&self, current_minute: u32) -> ServerKeys {
+        let epoch = rounded_epoch(current_minute);
+        let candidates = [-KEY_EPOCH_SECS, 0, KEY_EPOCH_SECS]
+            .map(|offset| derive_cipher(&self.hash, epoch + offset));
+        ServerKeys {
+            username: self.username.clone(),
+            candidates,
+        }
+    }
+}
+
+impl AuthenticatedHeader<'_> {
+    pub(super) fn decode(self, current_minute: u32) -> io::Result<Option<AcceptedRecord>> {
+        let Some((record, next_nonce)) = decode_body(
+            self.cipher,
+            self.nonce,
+            self.metadata,
+            self.input,
+            NONCE_LEN,
+            current_minute,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AcceptedRecord {
+            record,
+            reader: RecordReader {
+                cipher: self.cipher.clone(),
+                next_nonce: Some(next_nonce),
+            },
+            writer: RecordWriter::new(self.cipher.clone(), self.username),
+        }))
     }
 }
 
@@ -245,11 +314,17 @@ fn derive_cipher(password: &[u8; 32], epoch: i64) -> XChaCha20Poly1305 {
 fn make_nonce(username: &str) -> io::Result<Nonce> {
     let mut nonce = [0; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
+    let hint = user_hint(username, &nonce);
+    nonce[20..].copy_from_slice(&hint);
+    Ok(nonce)
+}
+
+fn user_hint(username: &str, nonce: &Nonce) -> [u8; 4] {
     let mut hash = Sha256::new();
     hash.update(username.as_bytes());
     hash.update(&nonce[..16]);
-    nonce[20..].copy_from_slice(&hash.finalize()[..4]);
-    Ok(nonce)
+    let digest = hash.finalize();
+    [digest[0], digest[1], digest[2], digest[3]]
 }
 
 fn increment_nonce(nonce: &mut Nonce) {
@@ -265,7 +340,7 @@ fn encrypted_payload_len(len: usize) -> usize {
     if len == 0 { 0 } else { len + TAG_LEN }
 }
 
-fn authentication_error() -> io::Error {
+pub(super) fn authentication_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "Mieru TCP authentication failed",

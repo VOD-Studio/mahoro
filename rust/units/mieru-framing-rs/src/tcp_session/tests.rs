@@ -2,6 +2,96 @@ use super::*;
 use crate::tcp_carrier;
 
 #[test]
+fn rotates_all_accounts_without_replacing_existing_admissions() {
+    const BEFORE: u32 = 30_000_000;
+    const USERS: [(&str, &[u8]); 2] = [
+        ("second-fixture", b"same-fixture-password"),
+        ("first-fixture", b"same-fixture-password"),
+    ];
+    const REQUEST: &[u8] = &[5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90];
+    let listener = SingleSessionListener::from_accounts(USERS).unwrap();
+    let request = TcpMetadata {
+        minute: BEFORE,
+        session_id: 7,
+        sequence: 0,
+        payload_len: REQUEST.len().try_into().unwrap(),
+        suffix_padding: 0,
+        kind: control_kind(SessionControl::OpenRequest),
+    };
+    let mut first_carrier = None;
+    for minute in [BEFORE, BEFORE + 1] {
+        for (username, password) in USERS {
+            for key_minute in [minute - 2, minute, minute + 2] {
+                let (reader, mut writer) =
+                    tcp_carrier::client(username, password, key_minute).unwrap();
+                let mut input = Vec::new();
+                let metadata = TcpMetadata { minute, ..request };
+                writer
+                    .append(&mut input, &metadata, REQUEST, b"", b"")
+                    .unwrap();
+                assert!(
+                    listener
+                        .admit_first(&input[..input.len() - 1], minute)
+                        .unwrap()
+                        .is_none()
+                );
+                let (selected_user, accepted) =
+                    listener.admit_first(&input, minute).unwrap().unwrap();
+                assert_eq!(&*selected_user, username);
+                assert_eq!(accepted.record.metadata, metadata);
+                assert_eq!(accepted.record.payload, REQUEST);
+                if first_carrier.is_none() {
+                    first_carrier = Some((reader, accepted.writer, *input.first_chunk().unwrap()));
+                }
+            }
+        }
+    }
+
+    let (mut reader, mut writer, prefix) = first_carrier.unwrap();
+    let mut response = Vec::new();
+    let opened = TcpMetadata {
+        minute: BEFORE + 1,
+        payload_len: 0,
+        kind: control_kind(SessionControl::OpenResponse),
+        ..request
+    };
+    writer
+        .append(&mut response, &opened, b"", b"", b"")
+        .unwrap();
+    assert_eq!(
+        reader
+            .decode(&response, opened.minute)
+            .unwrap()
+            .unwrap()
+            .metadata,
+        opened
+    );
+    assert_eq!(
+        listener
+            .admission
+            .lock()
+            .unwrap()
+            .seen
+            .reserve(prefix, Instant::now())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn configured_accounts_are_distinct() {
+    let repeated = [
+        ("same-name", b"one".as_slice()),
+        ("same-name", b"two".as_slice()),
+    ];
+    let Err(error) = SingleSessionListener::from_accounts(repeated) else {
+        panic!("ambiguous account configured");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn keeps_domain_target_and_the_following_application_bytes() {
     let request = b"\x05\x01\x00\x03\x09localhost\x1f\x90application";
     let (target, consumed) = decode_target(request).unwrap().unwrap();
