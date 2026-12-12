@@ -445,7 +445,7 @@
 
 - Snell 命名入站支持 `res-tls`。独立 Mahoro 和 Front Door 对照参考 mihomo 各通过 **4/4**，覆盖 TLS 1.2 会话恢复、TLS 1.3、TCP/UDP、Snell v6 连接复用、Restls 脚本、普通 TLS 和非 TLS 回落，以及回落速率限制。Front Door 回退日志为空。Snell 监听器单元完成，其他监听器的 Restls 接入仍待迁移。[Restls 入站对照](app-cases/snell-restls-parity.py) · [Restls 协议](https://github.com/3andne/restls)
 
-- Snell 出站通过 `obfs-opts.mode: restls` 支持 TLS 1.2 完整握手、`force-tls12` 和 TLS 1.3。独立 Mahoro 和 Front Door 对照参考 mihomo，各通过三组 TCP/UDP 和两组鉴权失败用例。纯 Rust 两端同样通过。实测覆盖 TLS 1.2 AES-GCM 和 P-384/ChaCha20、TLS 1.3 证书指纹、错误密码和错误证书指纹、Restls 脚本，以及 Snell v6 连接复用。原生用例的 Front Door 回退日志为空。Rust 出站使用 rustls ClientHello 和 TLS 1.2 完整握手，显式选择 Chrome、Firefox、Safari 或 iOS 指纹的出站仍由 Front Door 调用参考 mihomo。原生出站的 TLS 1.2 票据恢复待迁移。[Restls 双向实机对照](app-cases/snell-restls-parity.py)
+- Snell 出站通过 `obfs-opts.mode: restls` 支持 TLS 1.2 完整握手、`force-tls12` 和 TLS 1.3。独立 Mahoro 和 Front Door 对照参考 mihomo，各通过三组 TCP/UDP 和两组鉴权失败用例。纯 Rust 两端同样通过。实测覆盖 TLS 1.2 AES-GCM 和 P-384/ChaCha20、TLS 1.3 证书指纹、错误密码和错误证书指纹、Restls 脚本，以及 Snell v6 连接复用。原生用例的 Front Door 回退日志为空。Snell 和 Shadowsocks 的 Restls 插件支持默认及显式浏览器指纹，三个入口各通过合计 56 项 ClientHello、私有 CA、TCP 和 UDP 对照。默认 TLS 1.2 会话票据与固定版互通。显式强制 TLS 1.2 的配置保留原有能力范围，浏览器指纹组合仍待补齐。[插件指纹对照](app-cases/restls-plugin-fingerprint-parity.py)。原生出站的 TLS 1.2 票据恢复待迁移。[Restls 双向实机对照](app-cases/snell-restls-parity.py)
 
 ## WireGuard 出站
 
@@ -491,8 +491,9 @@
 - VLESS WebSocket 和 HTTPUpgrade 的 Restls 接入运行时根证书，核对浏览器 ClientHello 和协商的 HTTP/1.1。固定版、独立版和 Front Door 各通过 56 项回放，覆盖认证后的 TCP/UDP、WebSocket packetaddr、HTTPUpgrade XUDP 与提前数据。一个原生 iOS TLS 1.3 UDP 场景在握手完成后重试一次并通过。另通过 9 项 gRPC 回归。[线路回放](app-cases/vless-restls-websocket-parity.py)
 - VLESS 普通 TCP 也支持 Restls。固定版、独立版和 Front Door 各通过 34 项回放，覆盖 TLS 1.2/1.3、六种浏览器指纹、默认和显式 TCP、私有 CA、证书名称、证书固定值及错误固定值拒绝、XUDP 和 packetaddr。16 项 WebSocket / HTTPUpgrade 回归在每个入口通过，固定版其中两项重试后通过。另通过三个入口的 gRPC Firefox 回归。本轮 ClientHello 回放在测试对端关闭会话票据。[普通 TCP 对照](app-cases/vless-restls-websocket-parity.py)
 - VLESS Restls 的 HTTP/1.1 和 HTTP/2 各覆盖 TLS 1.2/1.3，独立版和 Front Door 合计各通过 56 项，固定版通过 42 项。固定版 H2 的 XUDP 和 packetaddr 均在 TLS 握手后反复超时。两套 Rust 入口连接固定版 Restls 和 H2 对端并转发到固定版认证入站，两种 UDP 编码均通过，其中原生有一项重试后通过。[HTTP/H2 对照](app-cases/vless-restls-http-parity.py)
-- VLESS Restls 单路 XHTTP 在 HTTP/1.1 和 HTTP/2 上支持 stream-one、stream-up、packet-up 和 auto。固定版、独立版和 Front Door 各通过 96 项，覆盖 TLS 1.2/1.3、浏览器指纹、私有 CA、认证后的 TCP 和 UDP。HTTP/3 拒绝回放确认三个入口均未发送 QUIC 报文。原有 XHTTP 配置 48 项通过。Vision 仍待对齐。[XHTTP 对照](app-cases/vless-restls-xhttp-parity.py)
+- VLESS Restls 单路 XHTTP 在 HTTP/1.1 和 HTTP/2 上支持 stream-one、stream-up、packet-up 和 auto。固定版、独立版和 Front Door 各通过 96 项，覆盖 TLS 1.2/1.3、浏览器指纹、私有 CA、认证后的 TCP 和 UDP。HTTP/3 拒绝回放确认三个入口均未发送 QUIC 报文。原有 XHTTP 配置 48 项通过。[XHTTP 对照](app-cases/vless-restls-xhttp-parity.py)
 - VLESS Restls XHTTP 分离下载支持继承、覆盖、仅下载启用和显式清除 Restls。固定版、独立版和 Front Door 各通过 10 项认证 TCP/UDP 回放。上传或下载单独使用不支持的 HTTP/3 时，请求拒绝且没有发出 QUIC 报文。stream-up 首次写入会返回实际拨号错误。三个入口分别连续 8 次在原 1500 毫秒期限内返回 503，正常 HTTP/3 的五种模式和分离路径也通过 TCP/UDP 回归。[分离下载和错误对照](app-cases/vless-restls-xhttp-split-parity.py)
+- VLESS Restls Vision 在普通承载上对齐固定版。没有 VLESS 加密时配置可加载，连接完成承载初始化后记录诊断并关闭。启用 VLESS 加密后，固定版、独立版和 Front Door 各通过 24 项认证 TCP、UDP 回放，覆盖 12 种配置。未加密分支另覆盖 12 条运行时诊断，HTTP/2 未发出 PUT。[Vision 对照](app-cases/vless-restls-vision-parity.py)
 - 命名 AnyTLS 入站支持 `users` 映射、`IN-USER` 路由、明文显式启用和自定义填充方案。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过独立客户端的 TCP、传统 UDP-over-TCP、v2 已连接 UDP、错误密码和凭据重载检查。重载保留已认证的载体及其逻辑流，新建载体采用更新后的凭据。固定版 Mihomo 客户端与三种服务端各通过十一组 TCP/UDP 场景，含 TLS、mTLS、ECH、ShadowTLS v1–v3、JLS 和 Restls TLS 1.2/1.3。Front Door 无回退。[入站实机对照](app-cases/anytls-inbound-parity.py)
 
 ## 隧道拨号重试
@@ -585,7 +586,7 @@ python3 rust/app-cases/rule-provider-parity.py
 - Android 进程在启动时从 Bionic 读取并固定本地时区偏移。日志、`age` 创建时间、规则和 provider 时间、延迟历史及连接 REST/WS 时间戳沿用该偏移。实机覆盖历史文件的夏令时差异、秒级偏移、UTC 回退及越界偏移的 HTTP 500。Android API 37 x86_64 上，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **10/10**，Front Door 回退日志为空。Android x86_64 和 ARM64 均通过严格 Clippy。[Android 时区实机对照](app-cases/android-timezone-parity.py) · [Bionic 时间接口](https://android.googlesource.com/platform/bionic/%2B/main/libc/include/time.h)
 - `external-doh-server` 在配置的绝对路径上挂载公开的 DNS GET 和 POST，沿用控制面的 CORS。挂载路径在监听器启动时确定，后续请求使用热重载后的 DNS 配置。[DoH 实机对照](app-cases/controller-doh-parity.py) **38/38**，覆盖 HTTPS 证书校验、Bearer 边界、Hosts、FakeIP、无效报文、EDNS、512 与 2048 字节应答上限，以及 DNS 停用和恢复。
 - 独立守护进程提供 `POST /restart`。发送 JSON 响应后释放监听器，并以原参数和环境重新启动。[重启实机对照](app-cases/controller-restart-parity.py) 通过 TCP、TLS 和 Unix socket 核对鉴权、应答完整性、WebSocket 存续期间的重启、PID 保留、磁盘配置重读及启动和关闭脚本。Windows 重启分支仍待实机验证。
-- 独立守护进程的 `POST /upgrade` 支持 `release`、`alpha` 和自动通道，以及 `force=true`。安装前校验压缩包、保留现有可执行文件的权限并写入 `meta-backup`。完成安装后返回 JSON 并重启，下载和解包失败时继续使用原进程及文件。[内核升级实机对照](app-cases/controller-core-upgrade-parity.py)
+- 独立守护进程的 `POST /upgrade` 支持 `release`、`alpha` 和自动通道，以及 `force=true`。安装前校验压缩包、保留现有可执行文件的权限并写入 `meta-backup`。完成安装后返回 JSON 并重启，下载和解包失败时继续使用原进程及文件。Windows x86-64 在 Wine 下验证了固定版、独立版和 Front Door 的 ZIP 安装、备份与重启，Front Door 更新到独立版的发布可执行文件。MinGW 联合构建遇到 EasyTier 导出序号超限，本次用隔离的构建禁用了该可选功能。实际 Windows 主机和 macOS 的升级仍待验证。[内核升级实机对照](app-cases/controller-core-upgrade-parity.py)
 - `POST /upgrade/ui` 接入面板更新。启动和配置重载会填充空面板目录，按 `external-ui-name` 安装到对应子目录。[面板实机对照](app-cases/controller-ui-parity.py) 覆盖重定向、ZIP 与 tar.gz、单层目录展开、公开静态文件、更新鉴权、并发更新、拒绝越界路径和失败时保留已有面板。安装使用同文件系统内的目录重命名，目标目录作为文件系统挂载点时仍待适配。
 - `mahoro-cli` 从 YAML 文件、标准输入或 Base64 加载 RawConfig，启动 HTTP、SOCKS 和 Mixed TCP 监听器。支持端口热切换、SIGHUP 重新加载、SIGINT/SIGTERM 关闭和每秒流量统计。控制面支持 TCP、服务端 TLS 和 Unix socket，同时提供本地 External UI。
 - 顶层 `tunnels:` 支持缩写和映射两种配置，转发固定目标的 TCP 和 UDP。指定出站时优先使用该出站，否则按当前模式和规则路由。转发与 SOCKS 共用按客户端源地址索引的 UDP 会话，回包使用最新入口。控制面热重载可替换目标、移除监听器并重试之前绑定失败的端口。[固定目标转发实机对照](app-cases/tunnel-inbound-parity.py) 核对参考 mihomo、独立二进制和 Front Door，实机回退日志为空。
