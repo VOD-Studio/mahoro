@@ -39,7 +39,7 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
         |path| fs::read_to_string(path).expect("read live pinned Go packet vectors"),
     );
     let vectors: Vec<PacketCase> = serde_json::from_str(&vectors).unwrap();
-    assert_eq!(vectors.len(), 15);
+    assert_eq!(vectors.len(), 18);
     let mut generated_nonces = HashSet::new();
     for case in vectors {
         let envelope = PacketEnvelope::from_crypt(&case.mode, PASSPHRASE).unwrap();
@@ -78,11 +78,15 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
             match case.mode.as_str() {
                 "aes" | "aes-128" | "aes-192" => {
                     let nonce = <[u8; 16]>::try_from(&rust_buffer[..16]).unwrap();
-                    assert!(generated_nonces.insert(nonce));
+                    assert!(generated_nonces.insert(nonce.to_vec()));
+                }
+                "aes-128-gcm" => {
+                    assert_eq!(envelope.overhead(), 28);
+                    assert!(generated_nonces.insert(encoded[..12].to_vec()));
                 }
                 "none" => {
                     let nonce = <[u8; 16]>::try_from(&encoded[..16]).unwrap();
-                    assert!(generated_nonces.insert(nonce));
+                    assert!(generated_nonces.insert(nonce.to_vec()));
                     // Keep the fixture's nonce when comparing the Go and Rust wire bytes.
                     encoded[..16].copy_from_slice(&wire[..16]);
                     assert_eq!(encoded, wire);
@@ -308,6 +312,8 @@ fn pinned_go_packet_pipeline_covers_all_envelopes_and_optional_fec() {
         ("aes-128", Some((10, 3)), false),
         ("aes-192", None, false),
         ("aes-192", Some((10, 3)), false),
+        ("aes-128-gcm", None, false),
+        ("aes-128-gcm", Some((10, 3)), false),
     ] {
         let envelope = PacketEnvelope::from_crypt(mode, PASSPHRASE).unwrap();
         let default_fec = fec == Some((10, 3));

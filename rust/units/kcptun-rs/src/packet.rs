@@ -3,6 +3,7 @@
 use std::io;
 
 use aes::{Aes128, Aes192, Aes256};
+use aes_gcm::{AeadInOut, Aes128Gcm};
 use cfb_mode::cipher::{BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit, consts::U16};
 use sha1::Sha1;
 use zeroize::Zeroizing;
@@ -10,6 +11,9 @@ use zeroize::Zeroizing;
 const NONCE_LEN: usize = 16;
 const CRC_LEN: usize = 4;
 const CHECKSUM_OVERHEAD: usize = NONCE_LEN + CRC_LEN;
+const GCM_NONCE_LEN: usize = 12;
+const GCM_TAG_LEN: usize = 16;
+const GCM_OVERHEAD: usize = GCM_NONCE_LEN + GCM_TAG_LEN;
 pub(crate) const MAX_UDP_MTU: u16 = 1500;
 const MIN_KCP_MTU: u16 = 50;
 const AES_IV: [u8; 16] = [
@@ -67,7 +71,7 @@ impl PlaintextEnvelope {
     }
 }
 
-/// Packet protection for Kcptun's plaintext and AES-CFB modes.
+/// Packet protection for Kcptun's plaintext, AES-CFB, and AES-GCM modes.
 #[derive(Clone)]
 pub struct PacketEnvelope(EnvelopeKind);
 
@@ -75,6 +79,7 @@ pub struct PacketEnvelope(EnvelopeKind);
 enum EnvelopeKind {
     Plaintext(PlaintextEnvelope),
     Aes(AesCipher),
+    AesGcm(Box<Aes128Gcm>),
 }
 
 #[derive(Clone)]
@@ -117,19 +122,21 @@ impl PacketEnvelope {
         if let Some(plaintext) = PlaintextEnvelope::from_crypt(crypt) {
             return Some(plaintext.into());
         }
-        let cipher = match crypt {
-            "aes-128" => AesCipher::Bits128(Box::new(derive_aes(passphrase))),
-            "aes-192" => AesCipher::Bits192(Box::new(derive_aes(passphrase))),
-            "aes" => AesCipher::Bits256(Box::new(derive_aes(passphrase))),
+        let envelope = match crypt {
+            "aes-128" => EnvelopeKind::Aes(AesCipher::Bits128(Box::new(derive_aes(passphrase)))),
+            "aes-192" => EnvelopeKind::Aes(AesCipher::Bits192(Box::new(derive_aes(passphrase)))),
+            "aes" => EnvelopeKind::Aes(AesCipher::Bits256(Box::new(derive_aes(passphrase)))),
+            "aes-128-gcm" => EnvelopeKind::AesGcm(Box::new(derive_aes(passphrase))),
             _ => return None,
         };
-        Some(Self(EnvelopeKind::Aes(cipher)))
+        Some(Self(envelope))
     }
 
     pub fn overhead(&self) -> usize {
         match self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.overhead(),
             EnvelopeKind::Aes(_) => CHECKSUM_OVERHEAD,
+            EnvelopeKind::AesGcm(_) => GCM_OVERHEAD,
         }
     }
 
@@ -146,6 +153,7 @@ impl PacketEnvelope {
                 cipher.encrypt(&random_nonce()?, datagram, output);
                 Ok(())
             }
+            EnvelopeKind::AesGcm(cipher) => encode_gcm(cipher, &random_nonce()?, datagram, output),
         }
     }
 
@@ -162,6 +170,7 @@ impl PacketEnvelope {
                 cipher.decrypt(buffer);
                 decode_checksum(buffer)
             }
+            EnvelopeKind::AesGcm(cipher) => decode_gcm(cipher, packet, buffer),
         }
     }
 
@@ -180,8 +189,8 @@ fn kcp_mtu(udp_mtu: u16, overhead: usize) -> Option<u16> {
     (mtu >= MIN_KCP_MTU).then_some(mtu)
 }
 
-fn random_nonce() -> io::Result<[u8; NONCE_LEN]> {
-    let mut nonce = [0; NONCE_LEN];
+fn random_nonce<const SIZE: usize>() -> io::Result<[u8; SIZE]> {
+    let mut nonce = [0; SIZE];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     Ok(nonce)
 }
@@ -220,9 +229,55 @@ fn decrypt_aes<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
     cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &AES_IV.into()).decrypt(packet);
 }
 
+fn encode_gcm(
+    cipher: &Aes128Gcm,
+    nonce: &[u8; GCM_NONCE_LEN],
+    datagram: &[u8],
+    output: &mut Vec<u8>,
+) -> io::Result<()> {
+    let start = output.len();
+    output.extend_from_slice(nonce);
+    output.extend_from_slice(datagram);
+    let payload = &mut output[start + GCM_NONCE_LEN..];
+    match cipher.encrypt_inout_detached(&(*nonce).into(), b"", payload.into()) {
+        Ok(tag) => {
+            output.extend_from_slice(&tag);
+            Ok(())
+        }
+        Err(error) => {
+            output.truncate(start);
+            Err(io::Error::other(error))
+        }
+    }
+}
+
+fn decode_gcm<'a>(cipher: &Aes128Gcm, packet: &[u8], buffer: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    let (nonce, sealed) = packet.split_first_chunk::<GCM_NONCE_LEN>()?;
+    let (payload, tag) = sealed.split_last_chunk::<GCM_TAG_LEN>()?;
+    buffer.clear();
+    buffer.extend_from_slice(payload);
+    cipher
+        .decrypt_inout_detached(
+            &(*nonce).into(),
+            b"",
+            buffer.as_mut_slice().into(),
+            &(*tag).into(),
+        )
+        .ok()?;
+    Some(buffer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_hex(hex: &serde_json::Value) -> Vec<u8> {
+        let hex = hex.as_str().unwrap();
+        (0..hex.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+            .collect()
+    }
 
     #[test]
     fn aes_key_sizes_with_fixed_nonces_match_the_pinned_go_packets() {
@@ -235,11 +290,7 @@ mod tests {
                 .iter()
                 .find(|case| case["mode"] == mode)
                 .unwrap();
-            let hex = case["packets"][0].as_str().unwrap();
-            let packet: Vec<_> = (0..hex.len())
-                .step_by(2)
-                .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
-                .collect();
+            let packet = decode_hex(&case["packets"][0]);
             let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
             let mut decoded = Vec::new();
             let datagram = envelope.decode(&packet, &mut decoded).unwrap();
@@ -257,5 +308,38 @@ mod tests {
             assert_eq!(wire[..prefix.len()], prefix, "{mode}");
             assert_eq!(wire[prefix.len()..], packet, "{mode}");
         }
+    }
+
+    #[test]
+    fn aes_gcm_opens_and_reproduces_each_fixed_nonce_pinned_go_packet() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/packet-vectors.json")).unwrap();
+        let envelope = PacketEnvelope::from_crypt("aes-128-gcm", b"packet-fixture").unwrap();
+        let EnvelopeKind::AesGcm(cipher) = &envelope.0 else {
+            unreachable!();
+        };
+        let mut decoded = Vec::new();
+        let mut nonce_start = 0x80;
+        for case in cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|case| case["mode"] == "aes-128-gcm")
+        {
+            for hex in case["packets"].as_array().unwrap() {
+                let packet = decode_hex(hex);
+                let datagram = envelope.decode(&packet, &mut decoded).unwrap();
+                let nonce = std::array::from_fn(|i| nonce_start + i as u8);
+                assert_eq!(packet[..GCM_NONCE_LEN], nonce);
+
+                let prefix = [1, 2, 3];
+                let mut wire = prefix.to_vec();
+                encode_gcm(cipher, &nonce, datagram, &mut wire).unwrap();
+                assert_eq!(wire[..prefix.len()], prefix);
+                assert_eq!(wire[prefix.len()..], packet);
+                nonce_start += GCM_NONCE_LEN as u8;
+            }
+        }
+        assert_eq!(nonce_start, 0xc8, "six captured UDP payloads");
     }
 }

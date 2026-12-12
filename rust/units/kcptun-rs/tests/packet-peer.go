@@ -76,7 +76,11 @@ func capture(mode string, mtu, length int) packetCase {
 	if mtu > 1500 {
 		maximum = 1500 - kcp.IKCP_OVERHEAD
 	}
-	if mode != "null" {
+	switch mode {
+	case "null":
+	case "aes-128-gcm":
+		maximum -= 12 + 16
+	default:
 		maximum -= 20
 	}
 	count := (length + maximum - 1) / maximum
@@ -100,7 +104,7 @@ func record() {
 	// The capture fixes just the nonce source in the Go fixture process.
 	kcp.SetEntropy(bytes.NewReader(entropy[:]))
 	var cases []packetCase
-	for _, mode := range []string{"null", "none", "aes", "aes-128", "aes-192"} {
+	for _, mode := range []string{"null", "none", "aes", "aes-128", "aes-192", "aes-128-gcm"} {
 		cases = append(cases, capture(mode, 128, 6), capture(mode, 128, 211), capture(mode, 1600, 1510))
 	}
 	encoder := json.NewEncoder(os.Stdout)
