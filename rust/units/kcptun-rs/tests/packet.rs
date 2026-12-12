@@ -6,7 +6,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kcptun_rs::carrier::PacketSession;
+use kcptun_rs::Config;
+use kcptun_rs::carrier::{PacketSession, effective_udp_mtu};
 use kcptun_rs::fec::{DATA_OVERHEAD, Packet as FecPacket, Shard};
 use kcptun_rs::packet::{PacketEnvelope, PlaintextEnvelope};
 use kcptun_rs::session::Session;
@@ -15,6 +16,42 @@ use serde::Deserialize;
 
 const CONVERSATION: u32 = 0xf172_a93c;
 const PASSPHRASE: &[u8] = b"packet-fixture";
+
+#[test]
+fn configured_udp_mtu_retains_the_constructor_limit_for_rejected_requests() {
+    let mut defaults = Config::default();
+    defaults.fill_defaults();
+    for (crypt, overhead) in [
+        ("null", 0),
+        ("none", 20),
+        ("aes", 20),
+        ("aes-128", 20),
+        ("aes-192", 20),
+        ("aes-128-gcm", 28),
+    ] {
+        for fec in [false, true] {
+            let minimum = 50 + overhead + if fec { 8 } else { 0 };
+            assert_eq!(effective_udp_mtu(crypt, defaults.mtu, fec), Some(1350));
+            assert_eq!(effective_udp_mtu(crypt, minimum - 1, fec), Some(1400));
+            assert_eq!(effective_udp_mtu(crypt, minimum, fec), Some(minimum as u16));
+            assert_eq!(effective_udp_mtu(crypt, i64::MIN, fec), Some(1400));
+            assert_eq!(effective_udp_mtu(crypt, i64::MAX, fec), Some(1500));
+        }
+    }
+    assert_eq!(effective_udp_mtu("unsupported", 85, true), None);
+
+    let envelope = PacketEnvelope::from_crypt("aes-128-gcm", PASSPHRASE).unwrap();
+    let without_fec = PacketSession::new(CONVERSATION, 77, 4, 4, envelope.clone(), None)
+        .err()
+        .unwrap();
+    let with_fec = PacketSession::new(CONVERSATION, 85, 4, 4, envelope, Some((10, 3)))
+        .err()
+        .unwrap();
+    assert_eq!(without_fec.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(without_fec.to_string(), "invalid KCP UDP MTU");
+    assert_eq!(with_fec.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(with_fec.to_string(), "invalid KCP settings");
+}
 
 #[derive(Deserialize)]
 struct PacketCase {

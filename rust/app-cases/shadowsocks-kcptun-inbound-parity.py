@@ -88,7 +88,7 @@ def assert_udp_only(port):
 
 
 @contextmanager
-def setup(server_binary, client_binary, health, options, version, *, rotate=False):
+def setup(server_binary, client_binary, health, options, version, *, rotate=False, udp_relay=None):
     ctl, mixed, client_ctl, client_mixed, port = free_ports(5)
     server = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "listeners": [listener(port, options)],
@@ -108,6 +108,10 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         stack.enter_context(daemon(server_binary, json.dumps(server), ctl, mixed, env=env))
         ready(mixed, health)
+        if udp_relay is not None:
+            relay_port = stack.enter_context(udp_relay(port))
+            for proxy in nodes:
+                proxy["port"] = relay_port
         stack.enter_context(daemon(client_binary, json.dumps(client), client_ctl, client_mixed, env=env))
         ready(client_mixed, health)
         assert_udp_only(port)
@@ -178,9 +182,6 @@ def verify_reload(server, client, endpoints, options):
 
 def verify_unsupported(binary):
     cases = [({"crypt": "salsa20"}, "Shadowsocks kcp-tun cipher is unavailable"),
-             (AES_GCM_OPTIONS | {"mtu": 85}, "Shadowsocks kcp-tun MTU is unavailable"),
-             (AES_GCM_OPTIONS | {"mtu": 77, "datashard": -1, "parityshard": -1},
-              "Shadowsocks kcp-tun MTU is unavailable"),
              ({"smuxver": -1}, "Shadowsocks kcp-tun SMUX version is unavailable"),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),

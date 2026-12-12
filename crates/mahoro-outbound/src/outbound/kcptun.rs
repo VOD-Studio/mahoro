@@ -10,8 +10,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use kcptun_rs::Config;
-use kcptun_rs::carrier::PacketSession;
-use kcptun_rs::fec::DATA_OVERHEAD;
+use kcptun_rs::carrier::{PacketSession, effective_udp_mtu};
 use kcptun_rs::packet::PacketEnvelope;
 use kcptun_rs::udp::{KcpStream, PacketFuture, RoutedDatagrams, UdpStreamOptions};
 use kcptun_snappy_rs::SnappyIo;
@@ -288,14 +287,8 @@ impl Profile {
         } else {
             None
         };
-        let mtu = u16::try_from(config.mtu.min(1500)).map_err(|_| unavailable("MTU"))?;
-        let fec_size = if fec.is_some() { DATA_OVERHEAD } else { 0 };
-        if envelope
-            .kcp_mtu(mtu)
-            .is_none_or(|size| size < 50 + fec_size)
-        {
-            return Err(unavailable("MTU"));
-        }
+        let mtu = effective_udp_mtu(crypt, config.mtu, fec.is_some())
+            .ok_or_else(|| unavailable("cipher"))?;
         // kcp-go leaves the initial interval in place for negative values.
         let interval_ms = if config.interval < 0 {
             100

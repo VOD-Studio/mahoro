@@ -63,6 +63,8 @@ The `aes-128-gcm` selector uses the first 16 bytes of the same PBKDF2 derivation
 
 The pinned Go fixture captures six sealed payloads across a small write, segmentation at a 128-byte UDP MTU, and the 1500-byte cap. Rust opens and re-encodes every payload byte for byte using the captured fixture nonces. Ordinary live Go/Rust sessions exchange 497 bytes per direction without FEC and 2,393 bytes per direction with 10+3 FEC, including authenticated parity in both directions.
 
+Named Kcptun uses a 1350-byte configured default and caps oversized UDP payload limits at 1500 bytes. A rejected configured size retains the pinned carrier's 1400-byte constructor limit. The minimum includes 50 bytes of KCP capacity and the selected envelope and FEC headers. For AES-128-GCM it is 86 bytes with FEC and 78 bytes without FEC. The named loopback relay measures both peers' actual datagram sizes alongside exact TCP and UDP-over-TCP traffic. Standalone `PacketSession::new` validates the MTU passed directly by its caller.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"

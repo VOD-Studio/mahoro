@@ -3,8 +3,23 @@
 use std::io;
 
 use crate::fec::{DATA_OVERHEAD, Packet as FecPacket, Receiver, Sender};
-use crate::packet::PacketEnvelope;
+use crate::packet::{MAX_UDP_MTU, MIN_KCP_MTU, PacketEnvelope, overhead_for_crypt};
 use crate::session::{FlushMode, Session};
+
+const DEFAULT_SESSION_UDP_MTU: u16 = 1400;
+
+/// Resolve the UDP MTU from a default-filled Kcptun configuration.
+/// The pinned carrier retains its constructor MTU when it rejects a smaller request.
+pub fn effective_udp_mtu(crypt: &str, configured_mtu: i64, fec: bool) -> Option<u16> {
+    let fec_overhead = if fec { DATA_OVERHEAD } else { 0 };
+    let minimum = usize::from(MIN_KCP_MTU + fec_overhead) + overhead_for_crypt(crypt)?;
+    let requested = u16::try_from(configured_mtu.min(i64::from(MAX_UDP_MTU))).ok();
+    Some(
+        requested
+            .filter(|&mtu| usize::from(mtu) >= minimum)
+            .unwrap_or(DEFAULT_SESSION_UDP_MTU),
+    )
+}
 
 pub struct PacketSession {
     session: Session,

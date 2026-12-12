@@ -15,7 +15,7 @@ const GCM_NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 const GCM_OVERHEAD: usize = GCM_NONCE_LEN + GCM_TAG_LEN;
 pub(crate) const MAX_UDP_MTU: u16 = 1500;
-const MIN_KCP_MTU: u16 = 50;
+pub(crate) const MIN_KCP_MTU: u16 = 50;
 const AES_IV: [u8; 16] = [
     167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107,
 ];
@@ -147,12 +147,7 @@ impl PacketEnvelope {
 
     /// Validate the MTU for a supported selector without deriving a packet key.
     pub fn kcp_mtu_for_crypt(crypt: &str, udp_mtu: u16) -> Option<u16> {
-        let overhead = match crypt {
-            "aes" | "aes-128" | "aes-192" => CHECKSUM_OVERHEAD,
-            "aes-128-gcm" => GCM_OVERHEAD,
-            _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
-        };
-        kcp_mtu(udp_mtu, overhead)
+        kcp_mtu(udp_mtu, overhead_for_crypt(crypt)?)
     }
 
     /// Append one UDP payload, generating a new nonce for `none` and the AES modes.
@@ -192,6 +187,14 @@ impl PacketEnvelope {
         self.encode(&datagram, &mut wire)?;
         Ok(wire)
     }
+}
+
+pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
+    Some(match crypt {
+        "aes" | "aes-128" | "aes-192" => CHECKSUM_OVERHEAD,
+        "aes-128-gcm" => GCM_OVERHEAD,
+        _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
+    })
 }
 
 fn kcp_mtu(udp_mtu: u16, overhead: usize) -> Option<u16> {

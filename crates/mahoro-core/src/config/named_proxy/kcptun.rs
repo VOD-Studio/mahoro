@@ -3,8 +3,7 @@ use std::num::NonZeroU16;
 use std::time::Duration;
 
 use kcptun_rs::Config;
-use kcptun_rs::fec::DATA_OVERHEAD;
-use kcptun_rs::packet::PacketEnvelope;
+use kcptun_rs::carrier::effective_udp_mtu;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
 
@@ -139,12 +138,8 @@ impl NamedKcptun {
         } else {
             None
         };
-        let mtu = u16::try_from(config.mtu.min(1500)).map_err(|_| unavailable("MTU"))?;
-        let fec_overhead = if fec.is_some() { DATA_OVERHEAD } else { 0 };
-        if PacketEnvelope::kcp_mtu_for_crypt(crypt, mtu).is_none_or(|size| size < 50 + fec_overhead)
-        {
-            return Err(unavailable("MTU"));
-        }
+        let mtu = effective_udp_mtu(crypt, config.mtu, fec.is_some())
+            .ok_or_else(|| unavailable("cipher"))?;
         let interval_ms = if config.interval < 0 {
             100
         } else {
