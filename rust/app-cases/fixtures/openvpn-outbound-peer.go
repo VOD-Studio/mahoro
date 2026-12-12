@@ -1,5 +1,6 @@
 // A local pinned Go OpenVPN peer with an in-memory dual-stack IP echo target.
-// Run with the client transport (tcp or udp), optionally followed by dns.
+// Run with the client transport (tcp or udp), optionally followed by dns,
+// mtu-v4 or mtu-dual-stack.
 // The first stdout line is JSON.
 package main
 
@@ -47,10 +48,17 @@ type echo struct {
 }
 
 func main() {
-	if len(os.Args) < 2 || len(os.Args) > 3 || (os.Args[1] != "tcp" && os.Args[1] != "udp") ||
-		(len(os.Args) == 3 && os.Args[2] != "dns") {
-		log.Fatal("expected tcp or udp, optionally followed by dns")
+	if len(os.Args) < 2 || len(os.Args) > 3 || (os.Args[1] != "tcp" && os.Args[1] != "udp") {
+		log.Fatal("expected tcp or udp, optionally followed by a fixture profile")
 	}
+	profile := ""
+	if len(os.Args) == 3 {
+		profile = os.Args[2]
+		if profile != "dns" && profile != "mtu-v4" && profile != "mtu-dual-stack" {
+			log.Fatal("unknown OpenVPN fixture profile")
+		}
+	}
+	traceMTU := profile == "mtu-v4" || profile == "mtu-dual-stack"
 	ctx := context.Background()
 	transport := os.Args[1]
 	cipher := openvpn.CipherAES128GCM
@@ -66,7 +74,7 @@ func main() {
 	targets := []echo{serveEcho(ctx, stack, v4.Addr()), serveEcho(ctx, stack, v6.Addr())}
 	cert, ca := certificate()
 	var resolver, dot, doh, doq, h3 int
-	if len(os.Args) == 3 {
+	if profile == "dns" {
 		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert)
 		dnsCert := mtls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}
 		doh = serveDoH(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
@@ -133,9 +141,18 @@ func main() {
 	}
 	data, err := openvpn.NewDataChannel(keys, cipher, openvpn.AuthSHA256, peerID, 0)
 	check(err)
-	_, err = fmt.Fprintf(stream, "PUSH_REPLY,ifconfig 10.42.9.2 255.255.255.0,ifconfig-ipv6 fd42:9::2/64,peer-id %d,cipher %s\x00", peerID, cipher)
+	addresses := "ifconfig 10.42.9.2 255.255.255.0"
+	if profile != "mtu-v4" {
+		addresses += ",ifconfig-ipv6 fd42:9::2/64"
+	}
+	if traceMTU {
+		fmt.Println("authenticated")
+	}
+	_, err = fmt.Fprintf(stream, "PUSH_REPLY,%s,peer-id %d,cipher %s\x00", addresses, peerID, cipher)
 	check(err)
-	fmt.Println("authenticated")
+	if !traceMTU {
+		fmt.Println("authenticated")
+	}
 
 	go func() {
 		buffer := make([]byte, 65536)
@@ -162,6 +179,9 @@ func main() {
 		if openvpn.IsPingPacket(ip) {
 			fmt.Println("ping")
 			continue
+		}
+		if traceMTU {
+			fmt.Fprintf(os.Stderr, "ip packet %d\n", len(ip))
 		}
 		_, err = stack.Write([][]byte{ip}, 0)
 		check(err)

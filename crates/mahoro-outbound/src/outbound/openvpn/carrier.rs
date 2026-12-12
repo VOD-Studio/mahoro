@@ -163,17 +163,12 @@ async fn negotiate(
     if let Some(window) = config.transition_window {
         client.set_transition_window(window);
     }
-    let (stack, input, output) = IpStack::open(
-        &client.negotiated.push.prefixes,
-        config.mtu,
-        config.congestion,
-    )?;
-    let ipv6 = client
-        .negotiated
-        .push
-        .prefixes
+    let prefixes = &client.negotiated.push.prefixes;
+    let ipv6 = prefixes
         .iter()
         .any(|prefix| prefix.addr().to_canonical().is_ipv6());
+    let (stack, input, output) =
+        IpStack::open(prefixes, config.stack_mtu(ipv6)?, config.congestion)?;
     let nameservers = config.nameservers.clone();
     let closed = CancellationToken::new();
     let finish = closed.clone().drop_guard();

@@ -31,7 +31,7 @@ pub(super) struct Config {
     pub(super) ping_restart: Duration,
     pub(super) transition_window: Option<Duration>,
     pub(super) handshake_timeout: Option<Duration>,
-    pub(super) mtu: u16,
+    mtu: u32,
     pub(super) congestion: Option<TcpCongestion>,
     pub(super) preference: DirectIpPreference,
     pub(super) nameservers: Vec<NameServer>,
@@ -95,12 +95,23 @@ impl Config {
             }
             other => other?,
         };
-        let mtu = match number("mtu")? {
-            0 => 1500,
-            value => u16::try_from(value)
-                .ok()
-                .filter(|value| *value >= 128)
-                .ok_or("OpenVPN MTU outside the supported range is unavailable")?,
+        let mtu = number("mtu")?;
+        let mtu = if congestion.is_none() {
+            match mtu {
+                0 => 1500,
+                value => u16::try_from(value)
+                    .ok()
+                    .filter(|value| *value >= 128)
+                    .map(u32::from)
+                    .ok_or("OpenVPN MTU outside the supported range is unavailable")?,
+            }
+        } else {
+            let mtu = mtu as u32;
+            // tcpip needs at least 48 payload bytes plus IPv4 and timestamped TCP headers.
+            if (68..100).contains(&mtu) {
+                return Err("OpenVPN MTU 68 through 99 is unavailable".to_owned());
+            }
+            mtu
         };
         let host = string("server")?;
         let proto = string("proto")?;
@@ -254,6 +265,28 @@ impl Config {
         self.tls
             .as_ref()
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+    }
+
+    pub(super) fn stack_mtu(&self, ipv6: bool) -> io::Result<u16> {
+        // The reference passes the uint32 conversion to mipstack after PUSH
+        // selects the address families. A wrapped zero also selects its default.
+        let mtu = if self.mtu == 0 { 1500 } else { self.mtu };
+        let mtu = u16::try_from(mtu)
+            .ok()
+            .filter(|mtu| *mtu >= 68)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "create OpenVPN stack device: mipstack: MTU must be between 68 and 65535",
+                )
+            })?;
+        if self.congestion.is_some() && ipv6 && mtu < 1280 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "create OpenVPN stack device: mipstack: IPv6 requires an MTU of at least 1280",
+            ));
+        }
+        Ok(mtu)
     }
 
     pub(super) fn dial_options(&self, context: &DialContext) -> DialOptions {
