@@ -18,7 +18,7 @@ TARGET = cases["TARGET_NAME"]
 PREFIX = b"\0\0\0"
 
 
-def exercise(binary, peer_port, dest4, alternate, dest6, certificate, limit):
+def exercise(binary, peer_port, dest4, alternate, dest6, certificate, limit, *, quic=False):
     ctl, mixed = free_ports(2)
     config = {
         "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
@@ -26,15 +26,18 @@ def exercise(binary, peer_port, dest4, alternate, dest6, certificate, limit):
         "tls": {"custom-certifactes": [certificate.read_text()]},
         "proxies": [
             {"type": "trusttunnel", "name": "Tunnel", "server": LOCAL, "port": peer_port,
-             "sni": SERVER, "username": cases["USER"], "password": cases["PASSWORD"], "udp": True},
+             "sni": SERVER, "username": cases["USER"], "password": cases["PASSWORD"],
+             "udp": True, "quic": quic},
         ],
         "rules": ["MATCH,Tunnel"],
     }
     checks = 0
     with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-udp-") as directory:
         fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), ctl, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        if quic:
+            env["SSL_CERT_FILE"] = str(certificate)
+        with daemon(binary, json.dumps(config), ctl, mixed, env=env):
             status, _, proxy = request(ctl, "GET", "/proxies/Tunnel")
             assert (status, proxy["type"], proxy["udp"], proxy["uot"]) == (
                 200, "TrustTunnel", True, True,
@@ -83,7 +86,8 @@ def exercise(binary, peer_port, dest4, alternate, dest6, certificate, limit):
                         assert observed == expected, (binary, address, length, len(observed) - len(returned))
                         checks += 1
             assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: {checks} TrustTunnel UDP over HTTP/2 checks passed", flush=True)
+    version = "HTTP/3" if quic else "HTTP/2"
+    print(f"{binary}: {checks} TrustTunnel UDP over {version} checks passed", flush=True)
 
 
 def main():

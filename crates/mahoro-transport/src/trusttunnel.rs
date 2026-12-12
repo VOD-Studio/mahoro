@@ -2,6 +2,7 @@
 
 mod datagrams;
 mod http1;
+pub mod quic;
 pub mod server;
 
 use std::future::Future;

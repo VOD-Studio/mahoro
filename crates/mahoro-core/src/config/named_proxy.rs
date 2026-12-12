@@ -64,16 +64,15 @@ pub struct NamedTrustTunnel {
 }
 
 impl NamedTrustTunnel {
-    pub fn supports_tcp_only(&self) -> bool {
-        self.network.is_empty()
-            || (self
-                .network
-                .iter()
-                .any(|network| network.to_ascii_lowercase().starts_with("tcp"))
-                && !self
-                    .network
-                    .iter()
-                    .any(|network| network.to_ascii_lowercase().starts_with("udp")))
+    pub fn transports(&self) -> (bool, bool) {
+        let mut tcp = self.network.is_empty();
+        let mut udp = false;
+        for network in &self.network {
+            let network = network.to_ascii_lowercase();
+            tcp |= network.starts_with("tcp");
+            udp |= network.starts_with("udp");
+        }
+        (tcp, udp)
     }
 }
 

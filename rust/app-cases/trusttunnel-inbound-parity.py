@@ -134,29 +134,34 @@ def exercise_http1(port, controller_port, config, cert, echo, banner, echo6, des
         assert reply.getheader("Connection") == "close" and reply.read() == b""
 
     message = b"regular TrustTunnel request body"
-    for target, port_number, fields, body in [
-        (LOCAL, echo, (b"Content-Length: " + str(len(message)).encode(),), message),
+    last_byte = b"\n"
+    streaming_length = b"Content-Length: " + str(len(message) + len(last_byte)).encode()
+    for target, port_number, fields, body, end in [
+        (LOCAL, echo, (streaming_length,), message, last_byte),
         ("[::1]", echo6, (b"Transfer-Encoding: chunked",),
-         chunk(message[:10]) + chunk(message[10:]) + b"0\r\nX-Fixture: trailer\r\n\r\n"),
+         chunk(message[:10]) + chunk(message[10:]), b"0\r\nX-Fixture: trailer\r\n\r\n"),
     ]:
         with connect(port, cert) as stream:
             stream.sendall(head(f"{target}:{port_number}", fields=(b"Connection: close", *fields)) + body)
             reply = response(stream, 200, chunked=True)
             assert reply.getheader("Connection") == "close"
-            received = reply.read()
+            received = reply.read(len(message))
             assert received == message, (target, port_number, received)
+            stream.sendall(end)
 
     with connect(port, cert) as stream:
         stream.sendall(head(f"{LOCAL}:{echo}", version="1.0",
-                            fields=(b"Content-Length: " + str(len(message)).encode(),)) + message)
-        assert response(stream, 200, chunked=False, version=10).read() == message
+                            fields=(streaming_length,)) + message)
+        assert response(stream, 200, chunked=False, version=10).read(len(message)) == message
+        stream.sendall(last_byte)
 
     with connect(port, cert) as stream:
         stream.sendall(head(f"{LOCAL}:{echo}", fields=(
-            b"Expect: 100-continue", b"Content-Length: " + str(len(message)).encode(),
+            b"Expect: 100-continue", streaming_length,
         )) + message)
         reply = response(stream, 200, chunked=True)
-        assert reply.getheader("Connection") == "close" and reply.read() == message
+        assert reply.getheader("Connection") == "close" and reply.read(len(message)) == message
+        stream.sendall(last_byte)
 
     with connect(port, cert) as stream:
         for fields, body in [

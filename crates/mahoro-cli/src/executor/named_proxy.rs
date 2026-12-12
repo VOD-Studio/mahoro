@@ -2,6 +2,7 @@ mod hysteria2;
 mod realm;
 mod shadowquic;
 mod tls;
+mod trusttunnel_quic;
 mod tuic;
 
 pub(super) use tuic::GlobalTuic;
@@ -61,6 +62,7 @@ struct ActiveProxyListener {
     auth: Authentication,
     realm: Option<realm::Service>,
     shadowquic: Option<ShadowQuicOptions>,
+    trusttunnel_quic: Option<Arc<trusttunnel_quic::Security>>,
 }
 
 struct ListenerTask {
@@ -375,6 +377,19 @@ impl ProxyListeners {
                             continue;
                         }
                     };
+                    let trusttunnel_quic = match config
+                        .trusttunnel
+                        .as_ref()
+                        .filter(|options| options.transports().1)
+                        .map(|_| trusttunnel_quic::Security::load(home, &config.tls))
+                        .transpose()
+                    {
+                        Ok(security) => security,
+                        Err(error) => {
+                            eprintln!("Listener {name} listen err: {error}");
+                            continue;
+                        }
+                    };
                     let realm = match config.realm.clone().map(realm::Service::new).transpose() {
                         Ok(realm) => realm,
                         Err(error) => {
@@ -390,6 +405,7 @@ impl ProxyListeners {
                         auth,
                         realm,
                         shadowquic,
+                        trusttunnel_quic,
                     })
                 }
             };
@@ -410,6 +426,18 @@ impl ProxyListeners {
                 NamedProxyProtocol::ShadowQuic
                 | NamedProxyProtocol::Hysteria2
                 | NamedProxyProtocol::Tuic => &[ListenerTransport::Udp],
+                NamedProxyProtocol::TrustTunnel => match active
+                    .config
+                    .trusttunnel
+                    .as_ref()
+                    .expect("TrustTunnel options")
+                    .transports()
+                {
+                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
+                    (true, false) => &[ListenerTransport::Tcp],
+                    (false, true) => &[ListenerTransport::Udp],
+                    (false, false) => &[],
+                },
                 _ => &[ListenerTransport::Tcp],
             };
             let bindings = base.ports.iter().cloned().flatten().flat_map(|port| {
@@ -437,6 +465,7 @@ impl ProxyListeners {
                                 || active.config.shadowquic.is_some()
                                 || active.config.hysteria2.is_some()
                                 || active.config.tuic.is_some()
+                                || active.config.trusttunnel.is_some()
                                 || active.realm.is_some()
                             {
                                 bound.clear();
@@ -557,6 +586,27 @@ impl ProxyListeners {
                             }
                         }
                     }
+                    (BoundListener::Udp(socket), None, _)
+                        if let (Some(security), Authentication::TrustTunnel(users)) =
+                            (&active.trusttunnel_quic, &auth) =>
+                    {
+                        match trusttunnel_quic::spawn(
+                            socket,
+                            active.config.clone(),
+                            users.clone(),
+                            live.clone(),
+                            security.clone(),
+                        ) {
+                            Ok((task, close)) => {
+                                stop = Some(close);
+                                task
+                            }
+                            Err(error) => {
+                                eprintln!("Listener {} listen err: {error}", base.name);
+                                continue;
+                            }
+                        }
+                    }
                     (BoundListener::Udp(socket), None, _) => {
                         let config = active.config.clone();
                         let udp_sessions = udp_sessions.clone();
@@ -609,8 +659,13 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     }
     let options = &config.tls;
     let missing_cert = options.certificate.is_empty() || options.private_key.is_empty();
-    if config.protocol == NamedProxyProtocol::TrustTunnel && missing_cert {
-        return Err("disallow using TrustTunnel without certificates config".to_owned());
+    if let Some(trusttunnel) = &config.trusttunnel {
+        if missing_cert {
+            return Err("disallow using TrustTunnel without certificates config".to_owned());
+        }
+        if !trusttunnel.transports().0 {
+            return Ok(None);
+        }
     }
     let client_auth_mode = ClientAuthMode::from_config(
         &options.client_auth_type,

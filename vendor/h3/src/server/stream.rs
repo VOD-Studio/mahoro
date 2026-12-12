@@ -161,6 +161,16 @@ where
         self.inner.send_data(buf).await
     }
 
+    /// Queue one DATA frame after `poll_send_ready` has completed successfully.
+    pub fn start_send_data(&mut self, buf: B) -> Result<(), StreamError> {
+        self.inner.start_send_data(buf)
+    }
+
+    /// Drive any queued frame to the QUIC transport before accepting more data.
+    pub fn poll_send_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        self.inner.poll_send_ready(cx)
+    }
+
     /// Stop a stream with an error code
     ///
     /// The code can be [`Code::H3_NO_ERROR`].
@@ -180,6 +190,11 @@ where
     /// [`RequestStream::finish`] must be called to finalize a request.
     pub async fn finish(&mut self) -> Result<(), StreamError> {
         self.inner.finish().await
+    }
+
+    /// Drive outstanding writes and end the response without trailers.
+    pub fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        self.inner.poll_finish(cx)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1

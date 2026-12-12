@@ -1562,14 +1562,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         return Err("requested inbound type is unavailable".to_owned());
     }
     if config.named_proxy.iter().any(|proxy| {
-        proxy
-            .trusttunnel
-            .as_ref()
-            .is_some_and(|options| !options.supports_tcp_only())
-    }) {
-        return Err("requested TrustTunnel inbound transport is unavailable".to_owned());
-    }
-    if config.named_proxy.iter().any(|proxy| {
         matches!(
             proxy.protocol,
             NamedProxyProtocol::Trojan {

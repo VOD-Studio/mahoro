@@ -29,27 +29,40 @@ pub async fn serve(
     route: ProxyRoute<'_>,
     current_tunnel: impl Fn() -> Arc<Tunnel> + Send + Sync + 'static,
 ) -> io::Result<()> {
-    let handler = Router {
+    let handler = handler(users, move || connection.clone(), route, current_tunnel);
+    server::serve(stream, handler).await
+}
+
+pub fn handler(
+    users: Arc<AuthStore>,
+    connection: impl Fn() -> ProxyConnection + Send + Sync + 'static,
+    route: ProxyRoute<'_>,
+    current_tunnel: impl Fn() -> Arc<Tunnel> + Send + Sync + 'static,
+) -> Arc<impl Handler> {
+    Arc::new(Router {
         users,
         connection,
         name: route.name.to_owned(),
         rule: route.rule.to_owned(),
         proxy: route.proxy.to_owned(),
         current_tunnel,
-    };
-    server::serve(stream, Arc::new(handler)).await
+    })
 }
 
-struct Router<F> {
+struct Router<C, F> {
     users: Arc<AuthStore>,
-    connection: ProxyConnection,
+    connection: C,
     name: String,
     rule: String,
     proxy: String,
     current_tunnel: F,
 }
 
-impl<F: Fn() -> Arc<Tunnel> + Send + Sync + 'static> Handler for Router<F> {
+impl<C, F> Handler for Router<C, F>
+where
+    C: Fn() -> ProxyConnection + Send + Sync + 'static,
+    F: Fn() -> Arc<Tunnel> + Send + Sync + 'static,
+{
     fn verify_user(&self, username: &[u8], password: &[u8]) -> Option<String> {
         let username = std::str::from_utf8(username).ok()?;
         let password = std::str::from_utf8(password).ok()?;
@@ -65,6 +78,7 @@ impl<F: Fn() -> Arc<Tunnel> + Send + Sync + 'static> Handler for Router<F> {
         stream: &'a mut dyn MuxStream,
     ) -> Relay<'a> {
         Box::pin(async move {
+            let connection = (self.connection)();
             match target {
                 Target::Tcp(authority) => {
                     let authority = authority.parse::<Authority>().map_err(io::Error::other)?;
@@ -75,19 +89,19 @@ impl<F: Fn() -> Arc<Tunnel> + Send + Sync + 'static> Handler for Router<F> {
                         .unwrap_or(host);
                     let destination =
                         SocksAddr::parse_host_port(host, authority.port_u16().unwrap_or(0));
-                    let metadata = self.metadata(&destination, user);
+                    let metadata = self.metadata(&destination, user, &connection);
                     relay_sing_tcp(
                         stream,
                         metadata,
                         Default::default(),
-                        self.connection.clone(),
+                        connection,
                         (self.current_tunnel)(),
                     )
                     .await
                 }
                 Target::Udp => {
                     let placeholder = SocksAddr::Ipv4(Ipv4Addr::UNSPECIFIED, 0);
-                    let mut metadata = self.metadata(&placeholder, user);
+                    let mut metadata = self.metadata(&placeholder, user, &connection);
                     metadata.network = Network::Udp;
                     relay_udp(stream, metadata, &self.current_tunnel).await
                 }
@@ -96,13 +110,18 @@ impl<F: Fn() -> Arc<Tunnel> + Send + Sync + 'static> Handler for Router<F> {
     }
 }
 
-impl<F> Router<F> {
-    fn metadata(&self, destination: &SocksAddr, user: String) -> Metadata {
+impl<C, F> Router<C, F> {
+    fn metadata(
+        &self,
+        destination: &SocksAddr,
+        user: String,
+        connection: &ProxyConnection,
+    ) -> Metadata {
         let mut metadata = socks_addr_to_metadata(
             destination,
             InboundType::TrustTunnel,
-            self.connection.peer,
-            self.connection.local,
+            connection.peer,
+            connection.local,
             &self.name,
             user,
         );

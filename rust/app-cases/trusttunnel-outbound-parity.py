@@ -49,7 +49,7 @@ def assert_pinned_tls(port, certificate):
             time.sleep(0.025)
 
 
-def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate):
+def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate, *, quic=False):
     ctl, mixed = free_ports(2)
     config = {
         "mixed-port": mixed, "mode": "rule", "ipv6": True, "log-level": "warning",
@@ -57,13 +57,15 @@ def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate
         "proxies": [{
             "name": OUTBOUND, "type": "trusttunnel", "server": LOOPBACK, "port": backend_port,
             "username": USER, "password": PASSWORD, "sni": SERVER_NAME,
-            "quic": False, "udp": False, "health-check": False,
+            "quic": quic, "udp": False, "health-check": False,
         }],
         "rules": [f"MATCH,{OUTBOUND}"],
     }
     with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-client-") as folder:
         fallback = Path(folder, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        if quic:
+            env["SSL_CERT_FILE"] = str(certificate)
         with daemon(binary, json.dumps(config), ctl, mixed, env=env):
             status, _, proxy = request(ctl, "GET", f"/proxies/{OUTBOUND}")
             assert (status, proxy["type"], proxy["udp"], proxy["uot"]) == (
@@ -96,7 +98,7 @@ def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate
                           if entry["metadata"]["destinationPort"] == str(echo)]
                 assert len(active) == 2, active
                 assert {entry["metadata"]["host"] for entry in active} == {"", TARGET_NAME}, active
-                # Both CONNECT streams are live over the same physical TLS connection.
+                # Both CONNECT streams are live over the same connection.
                 source_port, = {entry["metadata"]["sourcePort"] for entry in active}
                 assert int(source_port) > 0 and {
                     entry["metadata"]["sourceIP"] for entry in active
@@ -117,7 +119,8 @@ def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate
                 ipv6.sendall(marker)
                 assert read(ipv6, len(marker)) == marker
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: TrustTunnel TLS/H2 TCP, named routing, 128 KiB, server-first, IPv6 and carrier reuse passed",
+    transport = "QUIC/H3" if quic else "TLS/H2"
+    print(f"{binary}: TrustTunnel {transport} TCP, named routing, 128 KiB, server-first, IPv6 and carrier reuse passed",
           flush=True)
 
 

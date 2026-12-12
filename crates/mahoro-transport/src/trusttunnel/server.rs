@@ -1,5 +1,9 @@
 //! TrustTunnel request handling shared by the HTTP carriers.
 
+mod h3;
+
+pub use h3::serve_h3;
+
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
