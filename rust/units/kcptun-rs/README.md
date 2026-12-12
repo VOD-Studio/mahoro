@@ -108,12 +108,20 @@ The packet gate also checks the combined full-size MTU, exact output ordering fo
 
 The native UDP gate checks a withheld initial datagram and its retransmission, delivery after write shutdown, completion of a flush immediately followed by drop, reverse-direction transfer while the application read buffer is full, the idle error, and socket release. The pinned Go Kcptun server also echoes 497-byte and 196,627-byte payloads through the connected Rust carrier and SMUX v1. One profile uses default AES, 10+3 FEC, and Snappy. A second profile uses AES with FEC and compression disabled. [Pinned Go replay](../kcptun-smux-check/README.md)
 
+`UdpStreamOptions::send_rate_bytes_per_second` enables per-carrier pacing. The default value of zero leaves pacing disabled. The token bucket starts with 96,000 bytes of credit, the pinned Go allowance for 64 maximum-size UDP datagrams. It charges complete UDP payloads, including packet protection, FEC, ACKs, and retransmissions. Each Rust flush is released in batches of up to 64 datagrams. The refill uses the monotonic clock and rounds a wait up to a whole nanosecond before the Tokio timer schedules the send. Batch boundaries depend on when each engine produces its packets.
+
+Receive processing continues while the transmit queue waits for credit. A full 32-batch queue backpressures its producer, and dropping the stream cancels queued sends. Flush still waits for the actual UDP writes. The live test exchanges 147,456 bytes with the pinned Go KCP implementation using AES and 10+3 FEC. Each implementation applies 192,000 bytes per second in turn. The test also captures the Rust UDP byte budget and receives the first echo while the larger write is pending.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"
 scratch=$(mktemp -d "$scratch_parent/kcptun-udp.XXXXXX")
 TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test udp
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo build -mod=readonly \
+  -o "$scratch/pacing-peer" "$PWD/rust/units/kcptun-rs/tests/pacing-peer.go"
+KCPTUN_GO_PACING_PEER="$scratch/pacing-peer" TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test udp -- --include-ignored
 ```
 
 ## Shared UDP listener
@@ -132,4 +140,4 @@ TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test listener
 ```
 
-Future transport work includes packet pacing and rate limits, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, config diagnostics, other packet ciphers, pooling, and daemon integration with SMUX and Snappy.
+Future transport work includes automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode and other packet ciphers.

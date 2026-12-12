@@ -1,12 +1,14 @@
 //! Async KCP streams over connected UDP or a shared listener socket.
 
 mod listener;
+mod pacing;
 
 pub use listener::KcpListener;
 
 use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker, ready};
@@ -33,6 +35,8 @@ pub struct UdpStreamOptions {
     pub update_interval: Duration,
     /// Time without a valid peer datagram before the stream returns `TimedOut`.
     pub receive_idle_timeout: Option<Duration>,
+    /// Per-session UDP payload bytes per second. Zero disables pacing.
+    pub send_rate_bytes_per_second: u32,
 }
 
 /// A packet carrier associated with one remote peer. Received packets must come from that peer.
@@ -48,6 +52,7 @@ impl Default for UdpStreamOptions {
         Self {
             update_interval: Duration::from_millis(30),
             receive_idle_timeout: None,
+            send_rate_bytes_per_second: 0,
         }
     }
 }
@@ -98,6 +103,9 @@ impl DriverState {
     fn report_sent(&self, transmitted_bytes: u64) {
         let waiter = {
             let mut progress = self.progress.lock().unwrap();
+            if progress.transmitted_bytes == transmitted_bytes {
+                return;
+            }
             progress.transmitted_bytes = transmitted_bytes;
             progress.waiter.take()
         };
@@ -313,29 +321,108 @@ enum PacketInput {
 }
 
 impl PacketIo {
+    fn split(&mut self) -> (PacketReader<'_>, PacketWriter<'_>) {
+        match self {
+            Self::Connected(socket) => (
+                PacketReader::Connected(socket),
+                PacketWriter::Connected(socket),
+            ),
+            Self::Routed(endpoint) => (
+                PacketReader::Routed(&**endpoint),
+                PacketWriter::Routed(&**endpoint),
+            ),
+            Self::Accepted {
+                socket,
+                peer,
+                datagrams,
+            } => (
+                PacketReader::Accepted(datagrams),
+                PacketWriter::Accepted {
+                    socket,
+                    peer: *peer,
+                },
+            ),
+        }
+    }
+}
+
+enum PacketReader<'a> {
+    Connected(&'a UdpSocket),
+    Routed(&'a dyn RoutedDatagrams),
+    Accepted(&'a mut mpsc::Receiver<Vec<u8>>),
+}
+
+impl PacketReader<'_> {
     async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<PacketInput> {
         match self {
             Self::Connected(socket) => socket.recv(buffer).await.map(PacketInput::UdpPayload),
             Self::Routed(endpoint) => endpoint.recv(buffer).await.map(PacketInput::UdpPayload),
-            Self::Accepted { datagrams, .. } => datagrams
+            Self::Accepted(datagrams) => datagrams
                 .recv()
                 .await
                 .map(PacketInput::Decoded)
                 .ok_or_else(|| io::ErrorKind::ConnectionAborted.into()),
         }
     }
+}
 
-    async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        match self {
+enum PacketWriter<'a> {
+    Connected(&'a UdpSocket),
+    Routed(&'a dyn RoutedDatagrams),
+    Accepted {
+        socket: &'a UdpSocket,
+        peer: SocketAddr,
+    },
+}
+
+impl PacketWriter<'_> {
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        let sent = match self {
             Self::Connected(socket) => socket.send(packet).await,
             Self::Routed(endpoint) => endpoint.send(packet).await,
             Self::Accepted { socket, peer, .. } => socket.send_to(packet, *peer).await,
+        }?;
+        if sent != packet.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short KCP UDP send",
+            ));
         }
+        Ok(())
     }
 }
 
 async fn drive(
     mut endpoint: PacketIo,
+    session: PacketSession,
+    application: &mut DuplexStream,
+    options: UdpStreamOptions,
+    state: &DriverState,
+    acknowledged: &mut Option<oneshot::Sender<()>>,
+) -> io::Result<()> {
+    let (input, output) = endpoint.split();
+    let Some(rate) = NonZeroU32::new(options.send_rate_bytes_per_second) else {
+        return drive_protocol(
+            input,
+            Transmitter::Direct(output),
+            session,
+            application,
+            options,
+            state,
+            acknowledged,
+        )
+        .await;
+    };
+    let (queue, batches) = pacing::channel();
+    tokio::select! {
+        result = drive_protocol(input, Transmitter::Paced(queue), session, application, options, state, acknowledged) => result,
+        result = pacing::transmit(output, batches, rate, state) => result,
+    }
+}
+
+async fn drive_protocol(
+    mut input: PacketReader<'_>,
+    transmitter: Transmitter<'_>,
     mut session: PacketSession,
     application: &mut DuplexStream,
     options: UdpStreamOptions,
@@ -360,18 +447,19 @@ async fn drive(
     let mut outgoing = 0..0;
     let mut incoming = 0..0;
     let mut write_closed = false;
-    let mut transmitted = session.send_offsets().1;
 
     loop {
         let accepted = session.write(&from_app[outgoing.clone()]);
         outgoing.start += accepted;
         if accepted != 0 {
-            send_packets(&endpoint, session.flush(now_ms())?, deadline).await?;
-        }
-        let current_transmitted = session.send_offsets().1;
-        if current_transmitted != transmitted {
-            transmitted = current_transmitted;
-            state.report_sent(transmitted);
+            transmitter
+                .send(
+                    session.flush(now_ms())?,
+                    session.send_offsets().1,
+                    deadline,
+                    state,
+                )
+                .await?;
         }
         if incoming.is_empty() {
             incoming = 0..session.read(&mut to_app);
@@ -386,7 +474,7 @@ async fn drive(
         tokio::select! {
             _ = wait_idle(deadline) => return Err(idle_error()),
             _ = clock.tick() => {
-                send_packets(&endpoint, session.flush(now_ms())?, deadline).await?;
+                transmitter.send(session.flush(now_ms())?, session.send_offsets().1, deadline, state).await?;
             }
             read = app_read.read(&mut from_app), if !write_closed && outgoing.is_empty() => {
                 let size = read?;
@@ -396,7 +484,7 @@ async fn drive(
             written = app_write.write(&to_app[incoming.clone()]), if !incoming.is_empty() => {
                 incoming.start += written?;
             }
-            received = endpoint.recv(&mut datagram) => {
+            received = input.recv(&mut datagram) => {
                 let result = match received? {
                     PacketInput::UdpPayload(size) if (HEADER_LEN..=MAX_UDP_MTU as usize).contains(&size) => {
                         session.input(now_ms(), &datagram[..size])
@@ -407,7 +495,7 @@ async fn drive(
                 match result {
                     Ok(packets) => {
                         deadline = next_deadline();
-                        send_packets(&endpoint, packets, deadline).await?;
+                        transmitter.send(packets, session.send_offsets().1, deadline, state).await?;
                     }
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => (),
                     Err(error) => return Err(error),
@@ -428,24 +516,36 @@ async fn wait_idle(deadline: Option<Instant>) {
     }
 }
 
-async fn send_packets(
-    endpoint: &PacketIo,
-    packets: Vec<Vec<u8>>,
-    deadline: Option<Instant>,
-) -> io::Result<()> {
-    for packet in packets {
-        let sent = match deadline {
-            Some(deadline) => timeout_at(deadline, endpoint.send(&packet))
-                .await
-                .map_err(|_| idle_error())??,
-            None => endpoint.send(&packet).await?,
-        };
-        if sent != packet.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short KCP UDP send",
-            ));
+enum Transmitter<'a> {
+    Direct(PacketWriter<'a>),
+    Paced(mpsc::Sender<pacing::Batch>),
+}
+
+impl Transmitter<'_> {
+    async fn send(
+        &self,
+        packets: Vec<Vec<u8>>,
+        transmitted: u64,
+        deadline: Option<Instant>,
+        state: &DriverState,
+    ) -> io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Direct(endpoint) => {
+                for packet in packets {
+                    match deadline {
+                        Some(deadline) => timeout_at(deadline, endpoint.send(&packet))
+                            .await
+                            .map_err(|_| idle_error())??,
+                        None => endpoint.send(&packet).await?,
+                    }
+                }
+                state.report_sent(transmitted);
+                Ok(())
+            }
+            Self::Paced(queue) => pacing::enqueue(queue, packets, transmitted, deadline).await,
         }
     }
-    Ok(())
 }
