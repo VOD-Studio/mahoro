@@ -1,6 +1,6 @@
 use std::io;
 
-use super::{GroupCodec, data_packet, valid_datagram};
+use super::{GroupCodec, MAX_SHARDS, data_packet, valid_datagram, wide::WideEncoder};
 
 const MAX_ENCODE_LATENCY_MS: u64 = 500;
 
@@ -11,17 +11,34 @@ pub struct Encoded {
 
 /// Sequences outgoing datagrams into fixed-ratio FEC groups.
 pub struct Sender {
-    codec: GroupCodec,
+    encoder: ParityEncoder,
+    data_shards: usize,
+    parity_shards: u32,
+    sequence_limit: u32,
     next_sequence: u32,
     pending: Vec<Vec<u8>>,
     previous_at: Option<u64>,
 }
 
+enum ParityEncoder {
+    Standard(Box<GroupCodec>),
+    Wide(Box<WideEncoder>),
+}
+
 impl Sender {
     pub fn new(data_shards: usize, parity_shards: usize) -> io::Result<Self> {
-        let codec = GroupCodec::new(data_shards, parity_shards)?;
+        let total = data_shards.saturating_add(parity_shards);
+        let encoder = if total > MAX_SHARDS {
+            ParityEncoder::Wide(Box::new(WideEncoder::new(data_shards, parity_shards)?))
+        } else {
+            ParityEncoder::Standard(Box::new(GroupCodec::new(data_shards, parity_shards)?))
+        };
+        let total = total as u32;
         Ok(Self {
-            codec,
+            encoder,
+            data_shards,
+            parity_shards: parity_shards as u32,
+            sequence_limit: u32::MAX / total * total,
             next_sequence: 0,
             pending: Vec::with_capacity(data_shards),
             previous_at: None,
@@ -39,11 +56,11 @@ impl Sender {
         }
 
         let data = data_packet(self.next_sequence, datagram);
-        self.next_sequence = (self.next_sequence + 1) % self.codec.sequence_limit;
+        self.next_sequence = (self.next_sequence + 1) % self.sequence_limit;
         self.pending.push(datagram.to_vec());
         let previous_at = self.previous_at.replace(now_ms);
         let parity =
-            if self.pending.len() == self.codec.code.data_shard_count() {
+            if self.pending.len() == self.data_shards {
                 self.finish_group(previous_at.is_some_and(|previous| {
                     now_ms.saturating_sub(previous) < MAX_ENCODE_LATENCY_MS
                 }))?
@@ -55,12 +72,14 @@ impl Sender {
 
     fn finish_group(&mut self, continuous: bool) -> io::Result<Vec<Vec<u8>>> {
         let first_parity = self.next_sequence;
-        let parity_count = self.codec.code.parity_shard_count() as u32;
-        self.next_sequence = (first_parity + parity_count) % self.codec.sequence_limit;
+        self.next_sequence = (first_parity + self.parity_shards) % self.sequence_limit;
 
         let parity = if continuous {
             let datagrams: Vec<_> = self.pending.iter().map(Vec::as_slice).collect();
-            self.codec.encode_parity(first_parity, &datagrams)
+            match &mut self.encoder {
+                ParityEncoder::Standard(encoder) => encoder.encode_parity(first_parity, &datagrams),
+                ParityEncoder::Wide(encoder) => encoder.encode_parity(first_parity, &datagrams),
+            }
         } else {
             Ok(Vec::new())
         };
@@ -93,7 +112,7 @@ mod tests {
 
         for gap in [499, 500] {
             let mut sender = Sender::new(3, 2).unwrap();
-            let final_group = sender.codec.sequence_limit - sender.codec.shards;
+            let final_group = sender.sequence_limit - 5;
             sender.next_sequence = final_group;
             for (index, now) in [0, 10, 10 + gap].into_iter().enumerate() {
                 let encoded = sender.push(now, &datagram).unwrap();
@@ -113,6 +132,54 @@ mod tests {
                 }
             }
             let wrapped = sender.push(11 + gap, &datagram).unwrap();
+            assert_eq!(Packet::decode(&wrapped.data).unwrap().sequence, 0);
+        }
+    }
+
+    #[test]
+    fn wide_sender_bounds_shards_and_reserves_parity_through_sequence_wrap() {
+        assert_eq!(
+            Sender::new(1024, 1).err().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        for width in [128, 129] {
+            let mut datagram = Vec::new();
+            Segment {
+                conversation: 0xf172_a93c,
+                command: Command::Push,
+                fragment: 0,
+                receiving_window: 32,
+                timestamp: 2,
+                sequence: 0,
+                unacknowledged: 1,
+                payload: &vec![55; width - 26],
+            }
+            .encode(&mut datagram)
+            .unwrap();
+            let mut sender = Sender::new(254, 3).unwrap();
+            let final_group = sender.sequence_limit - 257;
+            sender.next_sequence = final_group;
+            for index in 0..254 {
+                let encoded = sender.push(index.into(), &datagram).unwrap();
+                assert_eq!(
+                    Packet::decode(&encoded.data).unwrap().sequence,
+                    final_group + index
+                );
+                let sequences: Vec<_> = encoded
+                    .parity
+                    .iter()
+                    .map(|packet| Packet::decode(packet).unwrap().sequence)
+                    .collect();
+                if index == 253 && width == 128 {
+                    assert_eq!(
+                        sequences,
+                        [final_group + 254, final_group + 255, final_group + 256]
+                    );
+                } else {
+                    assert!(sequences.is_empty());
+                }
+            }
+            let wrapped = sender.push(254, &datagram).unwrap();
             assert_eq!(Packet::decode(&wrapped.data).unwrap().sequence, 0);
         }
     }

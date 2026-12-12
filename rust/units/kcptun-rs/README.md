@@ -128,6 +128,22 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test fec -- --include-ignored
 ```
 
+## Wide FEC sender
+
+`fec::Sender` uses the Go-compatible GF(256) matrix for at most 256 total shards. Larger groups use the Leopard GF(2¹⁶) high-rate encoder from `reed-solomon-simd`, with a 1024-shard limit on saved outgoing datagrams. The sender returns each original immediately. Parity uses the longest size-prefixed body only when that width is a multiple of 64 bytes and the final packet gap is under 500 ms. The sender reserves the parity sequence slots when either condition fails.
+
+An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byte and 129-byte codewords. The pinned Go session emits six parity packets with 128-byte codewords and skips the reserved parity slots with 129-byte codewords. A separate 252+5 replay with 64-byte codewords emits ten parity packets. Rust reproduces every observed parity byte and checks the next data sequence after both groups. The Go peers echo the original bytes and report zero shard recovery for these profiles. The standalone wrap test verifies both outcomes at the sequence limit. Named adapters continue to validate standard groups.
+
+Run with the pinned Go dependencies cached.
+
+```sh
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/kcptun-wide-fec.XXXXXX")
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo build -mod=readonly \
+  -o "$scratch/wide-fec-peer" "$PWD/rust/units/kcptun-rs/tests/wide-fec-peer.go"
+KCPTUN_GO_WIDE_FEC_PEER="$scratch/wide-fec-peer" TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test wide_fec -- --include-ignored
+```
+
 ## Standalone packet stream
 
 `carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. Derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
@@ -174,4 +190,4 @@ TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test listener
 ```
 
-Future transport work includes out-of-band packets and the Go GF(2¹⁶) transmit mode.
+Future transport work includes named adapter support for wide FEC send profiles and out-of-band packets.

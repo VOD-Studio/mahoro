@@ -1,4 +1,4 @@
-//! Standard Kcptun Reed–Solomon groups before UDP envelope encoding.
+//! Kcptun Reed–Solomon groups before UDP envelope encoding.
 
 use std::io;
 
@@ -9,6 +9,7 @@ use crate::wire;
 mod autotune;
 mod receive;
 mod send;
+mod wide;
 pub use receive::Receiver;
 pub use send::{Encoded, Sender};
 
