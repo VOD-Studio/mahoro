@@ -1212,6 +1212,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
             if let Ok(stream) = acceptor.accept(stream).await {
+                let connection = connection.with_alpn(stream.get_ref().1.alpn_protocol());
                 let _ =
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
@@ -1241,6 +1242,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 return;
             }
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
+                let connection = connection.with_alpn(stream.ssl().selected_alpn_protocol());
                 let _ =
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }

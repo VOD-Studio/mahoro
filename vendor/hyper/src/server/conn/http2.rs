@@ -222,6 +222,20 @@ impl<E> Builder<E> {
         self
     }
 
+    /// Sets deadlines for the client preface and the first SETTINGS frame.
+    ///
+    /// The SETTINGS deadline starts after the complete preface. A configured
+    /// deadline uses the Tokio timer associated with the HTTP/2 connection.
+    pub fn handshake_timeouts(
+        &mut self,
+        preface: Option<Duration>,
+        initial_settings: Option<Duration>,
+    ) -> &mut Self {
+        self.h2_builder.preface_timeout = preface;
+        self.h2_builder.initial_settings_timeout = initial_settings;
+        self
+    }
+
     /// Encodes the initial SETTINGS fields in the order Go's HTTP/2 server sends them.
     pub fn go_settings_order(&mut self, enabled: bool) -> &mut Self {
         self.h2_builder.go_settings_order = enabled;

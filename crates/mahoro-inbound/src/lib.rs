@@ -54,6 +54,7 @@ pub struct ProxyConnection {
     pub peer: SocketAddr,
     pub local: SocketAddr,
     brutal: brutal::Carrier,
+    http2_alpn: bool,
 }
 
 impl ProxyConnection {
@@ -66,7 +67,14 @@ impl ProxyConnection {
             peer,
             local,
             brutal: brutal::Carrier::from_capture(socket),
+            http2_alpn: false,
         }
+    }
+
+    /// Records whether TLS selected HTTP/2 before application bytes arrive.
+    pub fn with_alpn(mut self, alpn: Option<&[u8]>) -> Self {
+        self.http2_alpn = alpn == Some(b"h2");
+        self
     }
 }
 

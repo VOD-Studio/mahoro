@@ -267,7 +267,7 @@ impl Server {
         builder
     }
 
-    pub fn http2_builder(&self) -> http2::Builder<TokioExecutor> {
+    pub fn http2_builder(&self, http2_alpn: bool) -> http2::Builder<TokioExecutor> {
         let mut builder = http2::Builder::new(TokioExecutor::new());
         builder
             .max_concurrent_streams(grpc::HTTP2_MAX_CONCURRENT_STREAMS)
@@ -277,6 +277,10 @@ impl Server {
             .max_header_list_size(grpc::HTTP2_MAX_HEADER_LIST_SIZE)
             .header_table_size(grpc::HTTP2_HEADER_TABLE_SIZE)
             .go_settings_order(true)
+            .handshake_timeouts(
+                http2_alpn.then_some(grpc::HTTP2_TLS_PREFACE_TIMEOUT),
+                Some(grpc::HTTP2_INITIAL_SETTINGS_TIMEOUT),
+            )
             .timer(TokioTimer::new())
             .idle_timeout(HTTP_IDLE_TIMEOUT);
         builder
@@ -284,7 +288,22 @@ impl Server {
 
     /// Serves HTTP/1.1 and HTTP/2 (with or without TLS) on one accepted connection. Each tunnel
     /// stream goes to `handler`.
-    pub async fn serve<IO, F, Fut>(&self, mut io: IO, handler: F) -> io::Result<()>
+    pub async fn serve<IO, F, Fut>(&self, io: IO, handler: F) -> io::Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Fn(ServerStream) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.serve_with_alpn(io, false, handler).await
+    }
+
+    /// Serves the connection with the protocol selected by its TLS handshake.
+    pub async fn serve_with_alpn<IO, F, Fut>(
+        &self,
+        mut io: IO,
+        http2_alpn: bool,
+        handler: F,
+    ) -> io::Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Fn(ServerStream) -> Fut + Clone + Send + Sync + 'static,
@@ -296,11 +315,17 @@ impl Server {
             let handler = handler.clone();
             async move { Ok::<_, Infallible>(inner.handle(request, &handler).await) }
         });
-        let (h2, prefix) = grpc::peek_http2(&mut io).await?;
+        let (h2, prefix) = if http2_alpn {
+            (true, Vec::new())
+        } else {
+            grpc::peek_http2(&mut io).await?
+        };
         let (reader, writer) = tokio::io::split(io);
         let io = TokioIo::new(tokio::io::join(prefix.as_slice().chain(reader), writer));
         if h2 {
-            self.http2_builder().serve_connection(io, service).await
+            self.http2_builder(http2_alpn)
+                .serve_connection(io, service)
+                .await
         } else {
             self.http1_builder().serve_connection(io, service).await
         }

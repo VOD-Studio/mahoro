@@ -99,6 +99,7 @@ pub(super) async fn serve(
         .transpose()?;
     let grpc = (!options.grpc_service.is_empty())
         .then(|| Arc::from(grpc::service_path(options.grpc_service)));
+    let http2_alpn = connection.http2_alpn;
     let service = SharedHttp {
         listener,
         current_tunnel,
@@ -109,12 +110,16 @@ pub(super) async fn serve(
         websocket,
         grpc,
     };
-    let (http2, prefix) = timeout(Duration::from_secs(30), grpc::peek_http2(&mut stream)).await??;
+    let (http2, prefix) = if http2_alpn {
+        (true, Vec::new())
+    } else {
+        timeout(Duration::from_secs(30), grpc::peek_http2(&mut stream)).await??
+    };
     let io = TokioIo::new(PrefixedStream::new(prefix, stream));
     if http2 {
         let server = server.clone();
         return server
-            .http2_builder()
+            .http2_builder(http2_alpn)
             .serve_connection(io, service_fn(move |request| {
                 let (server, service) = (server.clone(), service.clone());
                 async move { Ok::<_, Infallible>(service.respond(&server, request, None).await) }

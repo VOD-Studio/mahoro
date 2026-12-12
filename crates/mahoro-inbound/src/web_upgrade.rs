@@ -45,6 +45,7 @@ pub(crate) enum ProxyHttp<IO> {
 pub(crate) async fn serve_grpc<IO, Handle, Task>(
     io: IO,
     options: ProxyHttpOptions<'_>,
+    http2_alpn: bool,
     handle: Handle,
 ) -> io::Result<()>
 where
@@ -55,7 +56,7 @@ where
     let route = (!options.websocket_path.is_empty())
         .then(|| Pattern::parse(options.websocket_path))
         .transpose()?;
-    grpc::serve_grpc_with_fallback(io, options.grpc_service, handle, |request| {
+    grpc::serve_grpc_with_fallback(io, options.grpc_service, http2_alpn, handle, |request| {
         route.as_ref().map(|route| respond_http2(request, route))
     })
     .await
@@ -119,6 +120,7 @@ impl AsyncWrite for ProxyUpgrade {
 pub(crate) async fn accept<IO>(
     mut io: IO,
     options: &ProxyHttpOptions<'_>,
+    http2_alpn: bool,
 ) -> io::Result<Option<ProxyHttp<IO>>>
 where
     IO: MuxStream + 'static,
@@ -127,6 +129,8 @@ where
         (true, Vec::new())
     } else if options.grpc_service.is_empty() {
         (false, Vec::new())
+    } else if http2_alpn {
+        (true, Vec::new())
     } else {
         timeout(Duration::from_secs(30), grpc::peek_http2(&mut io)).await??
     };

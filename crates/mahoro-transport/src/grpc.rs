@@ -202,6 +202,8 @@ pub(crate) const HTTP2_RECEIVE_WINDOW: u32 = 1 << 20;
 pub(crate) const HTTP2_MAX_FRAME_SIZE: u32 = 1 << 20;
 /// The 1 MiB HTTP header limit plus 32 bytes of overhead for ten fields.
 pub(crate) const HTTP2_MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 10 * 32;
+pub(crate) const HTTP2_TLS_PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HTTP2_INITIAL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const HTTP2_HEADER_TABLE_SIZE: u32 = 4096;
 
 pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -250,13 +252,14 @@ where
     Handle: Fn(GrpcStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
-    serve_grpc_with_fallback(io, service, handle, |_| None).await
+    serve_grpc_with_fallback(io, service, false, handle, |_| None).await
 }
 
 /// Serves Gun streams and sends a fallback response to other HTTP/2 requests.
 pub async fn serve_grpc_with_fallback<IO, Handle, Task>(
     mut io: IO,
     service: &str,
+    http2_alpn: bool,
     handle: Handle,
     fallback: impl Fn(&Request<RecvStream>) -> Option<HttpResponse<Bytes>>,
 ) -> io::Result<()>
@@ -265,10 +268,15 @@ where
     Handle: Fn(GrpcStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
-    // Verify prior knowledge before the HTTP/2 driver writes its SETTINGS.
-    timeout(Duration::from_secs(30), read_h2_preface(&mut io)).await??;
+    let preface: &[u8] = if http2_alpn {
+        &[]
+    } else {
+        // Verify cleartext prior knowledge before sending SETTINGS.
+        timeout(Duration::from_secs(30), read_h2_preface(&mut io)).await??;
+        H2_PREFACE
+    };
     let (reader, writer) = tokio::io::split(io);
-    let io = tokio::io::join(H2_PREFACE.as_slice().chain(reader), writer);
+    let io = tokio::io::join(preface.chain(reader), writer);
     let path = service_path(service);
     let mut connection: server::Connection<_, Bytes> = server::Builder::new()
         .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
@@ -278,6 +286,10 @@ where
         .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
         .header_table_size(HTTP2_HEADER_TABLE_SIZE)
         .go_settings_order(true)
+        .handshake_timeouts(
+            http2_alpn.then_some(HTTP2_TLS_PREFACE_TIMEOUT),
+            Some(HTTP2_INITIAL_SETTINGS_TIMEOUT),
+        )
         .handshake(io)
         .await
         .map_err(io::Error::other)?;

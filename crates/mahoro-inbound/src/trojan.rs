@@ -69,7 +69,7 @@ pub async fn handle_trojan_http<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match web_upgrade::accept(stream, &options).await? {
+    match web_upgrade::accept(stream, &options, connection.http2_alpn).await? {
         Some(ProxyHttp::Grpc(stream)) => {
             handle_trojan_grpc(stream, connection, route, auth, current_tunnel, options).await
         }
@@ -104,7 +104,7 @@ where
     let rule: Arc<str> = Arc::from(route.rule);
     let proxy: Arc<str> = Arc::from(route.proxy);
     connection.brutal = Carrier::grpc();
-    web_upgrade::serve_grpc(stream, options, move |stream| {
+    web_upgrade::serve_grpc(stream, options, connection.http2_alpn, move |stream| {
         let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
         let (auth, current_tunnel) = (auth.clone(), current_tunnel.clone());
         let connection = connection.clone();

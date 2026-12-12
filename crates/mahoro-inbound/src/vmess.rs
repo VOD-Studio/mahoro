@@ -90,7 +90,7 @@ impl VmessService {
         let rule: Arc<str> = Arc::from(route.rule);
         let proxy: Arc<str> = Arc::from(route.proxy);
         connection.brutal = Carrier::grpc();
-        web_upgrade::serve_grpc(stream, options, move |stream| {
+        web_upgrade::serve_grpc(stream, options, connection.http2_alpn, move |stream| {
             let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
             let (listener, current_tunnel, connection) =
                 (self.clone(), current_tunnel.clone(), connection.clone());
@@ -116,7 +116,7 @@ impl VmessService {
         current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
-        match web_upgrade::accept(stream, &options).await? {
+        match web_upgrade::accept(stream, &options, connection.http2_alpn).await? {
             Some(ProxyHttp::Grpc(stream)) => {
                 self.handle_grpc_with_http(stream, connection, route, current_tunnel, options)
                     .await

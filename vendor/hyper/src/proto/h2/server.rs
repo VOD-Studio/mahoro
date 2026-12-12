@@ -52,6 +52,8 @@ pub(crate) struct Config {
     pub(crate) max_local_error_reset_streams: Option<usize>,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) go_settings_order: bool,
+    pub(crate) preface_timeout: Option<Duration>,
+    pub(crate) initial_settings_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) keep_alive_timeout: Duration,
     pub(crate) max_send_buffer_size: usize,
@@ -74,6 +76,8 @@ impl Default for Config {
             header_table_size: None,
             idle_timeout: None,
             go_settings_order: false,
+            preface_timeout: None,
+            initial_settings_timeout: None,
             keep_alive_interval: None,
             keep_alive_timeout: Duration::from_secs(20),
             max_send_buffer_size: DEFAULT_MAX_SEND_BUF_SIZE,
@@ -152,6 +156,7 @@ where
             .initial_connection_window_size(config.initial_conn_window_size)
             .max_frame_size(config.max_frame_size)
             .go_settings_order(config.go_settings_order)
+            .handshake_timeouts(config.preface_timeout, config.initial_settings_timeout)
             .max_header_list_size(config.max_header_list_size)
             .max_local_error_reset_streams(config.max_local_error_reset_streams)
             .max_send_buffer_size(config.max_send_buffer_size);

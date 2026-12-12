@@ -7,12 +7,14 @@ use crate::proto::*;
 
 use bytes::Bytes;
 use futures_core::Stream;
+use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncRead;
+use tokio::time::{sleep, Sleep};
 
 /// An H2 connection
 #[derive(Debug)]
@@ -53,6 +55,7 @@ where
 
     /// Connection settings
     settings: Settings,
+    initial_settings_deadline: Option<Pin<Box<Sleep>>>,
 
     /// Stream state handler
     streams: Streams<B, P>,
@@ -86,6 +89,7 @@ pub(crate) struct Config {
     pub remote_reset_stream_max: usize,
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
+    pub initial_settings_timeout: Option<Duration>,
     pub data_frame_budget: DataFrameBudget,
 }
 
@@ -174,6 +178,9 @@ where
                 pending_refusal: None,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
+                initial_settings_deadline: config
+                    .initial_settings_timeout
+                    .map(|duration| Box::pin(sleep(duration))),
                 streams,
                 span,
                 _phantom: PhantomData,
@@ -341,6 +348,17 @@ where
                         Poll::Ready(result) => result,
                         // The connection is not ready to make progress
                         Poll::Pending => {
+                            if self
+                                .inner
+                                .initial_settings_deadline
+                                .as_mut()
+                                .map_or(false, |timer| timer.as_mut().poll(cx).is_ready())
+                            {
+                                self.inner.initial_settings_deadline = None;
+                                self.inner.state =
+                                    State::Closing(Reason::NO_ERROR, Initiator::Library);
+                                continue;
+                            }
                             // Ensure all window updates have been sent.
                             //
                             // This will also handle flushing `self.codec`
@@ -422,6 +440,7 @@ where
                 .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
             {
                 ReceivedFrame::Settings(frame) => {
+                    self.inner.initial_settings_deadline = None;
                     self.inner.settings.recv_settings(
                         frame,
                         &mut self.codec,

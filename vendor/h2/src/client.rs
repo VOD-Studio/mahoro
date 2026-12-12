@@ -1372,6 +1372,7 @@ where
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
+                initial_settings_timeout: None,
             },
         );
         let send_request = SendRequest {

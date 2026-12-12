@@ -128,6 +128,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{sleep, Sleep};
 use tracing::instrument::{Instrument, Instrumented};
 
 /// In progress HTTP/2 connection handshake future.
@@ -263,6 +264,8 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+    preface_timeout: Option<Duration>,
+    initial_settings_timeout: Option<Duration>,
 }
 
 /// Send a response back to the client
@@ -329,6 +332,8 @@ struct Flush<T, B> {
 struct ReadPreface<T, B> {
     codec: Option<Codec<T, B>>,
     pos: usize,
+    deadline: Option<Pin<Box<Sleep>>>,
+    timed_out: bool,
 }
 
 #[derive(Debug)]
@@ -671,6 +676,8 @@ impl Builder {
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            preface_timeout: None,
+            initial_settings_timeout: None,
         }
     }
 
@@ -823,6 +830,20 @@ impl Builder {
     /// The default value is 4,096.
     pub fn header_table_size(&mut self, size: u32) -> &mut Self {
         self.settings.set_header_table_size(Some(size));
+        self
+    }
+
+    /// Sets deadlines for receiving the client preface and the first SETTINGS frame.
+    ///
+    /// The SETTINGS deadline starts after the preface has been read. Omit
+    /// either duration to leave that phase without a deadline.
+    pub fn handshake_timeouts(
+        &mut self,
+        preface: Option<Duration>,
+        initial_settings: Option<Duration>,
+    ) -> &mut Self {
+        self.preface_timeout = preface;
+        self.initial_settings_timeout = initial_settings;
         self
     }
 
@@ -1452,10 +1473,12 @@ where
 }
 
 impl<T, B: Buf> ReadPreface<T, B> {
-    fn new(codec: Codec<T, B>) -> Self {
+    fn new(codec: Codec<T, B>, timeout: Option<Duration>) -> Self {
         ReadPreface {
             codec: Some(codec),
             pos: 0,
+            deadline: timeout.map(|duration| Box::pin(sleep(duration))),
+            timed_out: false,
         }
     }
 
@@ -1466,12 +1489,28 @@ impl<T, B: Buf> ReadPreface<T, B> {
 
 impl<T, B> Future for ReadPreface<T, B>
 where
-    T: AsyncRead + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
     B: Buf,
 {
     type Output = Result<Codec<T, B>, crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self
+            .deadline
+            .as_mut()
+            .map_or(false, |timer| timer.as_mut().poll(cx).is_ready())
+        {
+            self.deadline = None;
+            self.timed_out = true;
+        }
+        if self.timed_out {
+            ready!(self.codec.as_mut().unwrap().shutdown(cx)).map_err(crate::Error::from_io)?;
+            return Poll::Ready(Err(crate::Error::from_io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out reading the HTTP/2 client preface",
+            ))));
+        }
+
         let mut buf = [0; 24];
         let mut rem = PREFACE.len() - self.pos;
 
@@ -1532,7 +1571,8 @@ where
                         }
                     };
                     self.state = Handshaking::ReadingPreface(
-                        ReadPreface::new(codec).instrument(tracing::trace_span!("read_preface")),
+                        ReadPreface::new(codec, self.builder.preface_timeout)
+                            .instrument(tracing::trace_span!("read_preface")),
                     );
                 }
                 Handshaking::ReadingPreface(read) => {
@@ -1555,6 +1595,7 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            initial_settings_timeout: self.builder.initial_settings_timeout,
                         },
                     );
 
