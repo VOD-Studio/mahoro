@@ -10,6 +10,7 @@ use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
 };
 use sha1::Sha1;
+use twofish::Twofish;
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 16;
@@ -21,7 +22,7 @@ const GCM_TAG_LEN: usize = 16;
 const GCM_OVERHEAD: usize = GCM_NONCE_LEN + GCM_TAG_LEN;
 pub(crate) const MAX_UDP_MTU: u16 = 1500;
 pub(crate) const MIN_KCP_MTU: u16 = 50;
-const AES_IV: [u8; 16] = [
+const CFB_IV: [u8; 16] = [
     167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107,
 ];
 const KEY_SALT: &[u8] = b"kcp-go";
@@ -76,39 +77,42 @@ impl PlaintextEnvelope {
     }
 }
 
-/// Packet envelopes for Kcptun's plaintext, AES-CFB, AES-GCM, and Salsa20 modes.
+/// Packet envelopes for Kcptun's plaintext, CFB128, AES-GCM, and Salsa20 modes.
 #[derive(Clone)]
 pub struct PacketEnvelope(EnvelopeKind);
 
 #[derive(Clone)]
 enum EnvelopeKind {
     Plaintext(PlaintextEnvelope),
-    Aes(AesCipher),
+    Cfb(CfbCipher),
     AesGcm(Box<Aes128Gcm>),
     Salsa20(Box<Zeroizing<[u8; 32]>>),
 }
 
 #[derive(Clone)]
-enum AesCipher {
-    Bits128(Box<Aes128>),
-    Bits192(Box<Aes192>),
-    Bits256(Box<Aes256>),
+enum CfbCipher {
+    Aes128(Box<Aes128>),
+    Aes192(Box<Aes192>),
+    Aes256(Box<Aes256>),
+    Twofish(Box<Twofish>),
 }
 
-impl AesCipher {
+impl CfbCipher {
     fn encrypt(&self, packet: &mut [u8]) {
         match self {
-            Self::Bits128(cipher) => encrypt_aes(&**cipher, packet),
-            Self::Bits192(cipher) => encrypt_aes(&**cipher, packet),
-            Self::Bits256(cipher) => encrypt_aes(&**cipher, packet),
+            Self::Aes128(cipher) => encrypt_cfb(&**cipher, packet),
+            Self::Aes192(cipher) => encrypt_cfb(&**cipher, packet),
+            Self::Aes256(cipher) => encrypt_cfb(&**cipher, packet),
+            Self::Twofish(cipher) => encrypt_cfb(&**cipher, packet),
         }
     }
 
     fn decrypt(&self, packet: &mut [u8]) {
         match self {
-            Self::Bits128(cipher) => decrypt_aes(&**cipher, packet),
-            Self::Bits192(cipher) => decrypt_aes(&**cipher, packet),
-            Self::Bits256(cipher) => decrypt_aes(&**cipher, packet),
+            Self::Aes128(cipher) => decrypt_cfb(&**cipher, packet),
+            Self::Aes192(cipher) => decrypt_cfb(&**cipher, packet),
+            Self::Aes256(cipher) => decrypt_cfb(&**cipher, packet),
+            Self::Twofish(cipher) => decrypt_cfb(&**cipher, packet),
         }
     }
 }
@@ -126,11 +130,12 @@ impl PacketEnvelope {
             return Some(plaintext.into());
         }
         let envelope = match crypt {
-            "aes-128" => EnvelopeKind::Aes(AesCipher::Bits128(Box::new(derive_aes(passphrase)))),
-            "aes-192" => EnvelopeKind::Aes(AesCipher::Bits192(Box::new(derive_aes(passphrase)))),
-            "aes" => EnvelopeKind::Aes(AesCipher::Bits256(Box::new(derive_aes(passphrase)))),
-            "aes-128-gcm" => EnvelopeKind::AesGcm(Box::new(derive_aes(passphrase))),
+            "aes-128" => EnvelopeKind::Cfb(CfbCipher::Aes128(Box::new(derive_cipher(passphrase)))),
+            "aes-192" => EnvelopeKind::Cfb(CfbCipher::Aes192(Box::new(derive_cipher(passphrase)))),
+            "aes" => EnvelopeKind::Cfb(CfbCipher::Aes256(Box::new(derive_cipher(passphrase)))),
+            "aes-128-gcm" => EnvelopeKind::AesGcm(Box::new(derive_cipher(passphrase))),
             "salsa20" => EnvelopeKind::Salsa20(Box::new(derive_key(passphrase))),
+            "twofish" => EnvelopeKind::Cfb(CfbCipher::Twofish(Box::new(derive_cipher(passphrase)))),
             _ => return None,
         };
         Some(Self(envelope))
@@ -139,7 +144,7 @@ impl PacketEnvelope {
     pub fn overhead(&self) -> usize {
         match self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.overhead(),
-            EnvelopeKind::Aes(_) | EnvelopeKind::Salsa20(_) => CHECKSUM_OVERHEAD,
+            EnvelopeKind::Cfb(_) | EnvelopeKind::Salsa20(_) => CHECKSUM_OVERHEAD,
             EnvelopeKind::AesGcm(_) => GCM_OVERHEAD,
         }
     }
@@ -158,7 +163,7 @@ impl PacketEnvelope {
     pub fn encode(&self, datagram: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
         match &self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.encode(datagram, output),
-            EnvelopeKind::Aes(cipher) => {
+            EnvelopeKind::Cfb(cipher) => {
                 encode_with_checksum(&random_nonce()?, datagram, output, |packet| {
                     cipher.encrypt(packet);
                 });
@@ -178,7 +183,7 @@ impl PacketEnvelope {
     pub fn decode<'a>(&self, packet: &'a [u8], buffer: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         match &self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.decode(packet),
-            EnvelopeKind::Aes(cipher) => decode_with_checksum(packet, buffer, |packet| {
+            EnvelopeKind::Cfb(cipher) => decode_with_checksum(packet, buffer, |packet| {
                 cipher.decrypt(packet);
             }),
             EnvelopeKind::AesGcm(cipher) => decode_gcm(cipher, packet, buffer),
@@ -200,7 +205,7 @@ impl PacketEnvelope {
 
 pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
     Some(match crypt {
-        "aes" | "aes-128" | "aes-192" | "salsa20" => CHECKSUM_OVERHEAD,
+        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" => CHECKSUM_OVERHEAD,
         "aes-128-gcm" => GCM_OVERHEAD,
         _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
     })
@@ -260,10 +265,10 @@ fn derive_key(passphrase: &[u8]) -> Zeroizing<[u8; 32]> {
     ))
 }
 
-fn derive_aes<C: KeyInit>(passphrase: &[u8]) -> C {
+fn derive_cipher<C: KeyInit>(passphrase: &[u8]) -> C {
     // The pinned selectors take prefixes of one 32-byte derivation.
     let key = derive_key(passphrase);
-    C::new_from_slice(&key[..C::key_size()]).expect("fixed-size Kcptun AES key")
+    C::new_from_slice(&key[..C::key_size()]).expect("fixed-size Kcptun cipher key")
 }
 
 fn apply_salsa20(key: &[u8; 32], packet: &mut [u8]) {
@@ -273,18 +278,18 @@ fn apply_salsa20(key: &[u8; 32], packet: &mut [u8]) {
         .apply_keystream(payload);
 }
 
-fn encrypt_aes<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
+fn encrypt_cfb<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
     cipher: &C,
     packet: &mut [u8],
 ) {
-    cfb_mode::Encryptor::<C>::inner_iv_init(cipher.clone(), &AES_IV.into()).encrypt(packet);
+    cfb_mode::Encryptor::<C>::inner_iv_init(cipher.clone(), &CFB_IV.into()).encrypt(packet);
 }
 
-fn decrypt_aes<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
+fn decrypt_cfb<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
     cipher: &C,
     packet: &mut [u8],
 ) {
-    cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &AES_IV.into()).decrypt(packet);
+    cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &CFB_IV.into()).decrypt(packet);
 }
 
 fn encode_gcm(
@@ -338,35 +343,46 @@ mod tests {
     }
 
     #[test]
-    fn aes_key_sizes_with_fixed_nonces_match_the_pinned_go_packets() {
+    fn aes_and_twofish_cfb_reproduce_each_fixed_nonce_pinned_go_packet() {
         let cases: serde_json::Value =
             serde_json::from_str(include_str!("../tests/packet-vectors.json")).unwrap();
-        for (mode, nonce_start) in [("aes", 0x60), ("aes-128", 0xc0), ("aes-192", 0x20)] {
-            let case = cases
+        for (mode, nonce_start) in [
+            ("aes", 0x60u8),
+            ("aes-128", 0xc0),
+            ("aes-192", 0x20),
+            ("twofish", 0x28),
+        ] {
+            let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
+            let EnvelopeKind::Cfb(cipher) = &envelope.0 else {
+                unreachable!();
+            };
+            let mut decoded = Vec::new();
+            let packets = cases
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|case| case["mode"] == mode)
-                .unwrap();
-            let packet = decode_hex(&case["packets"][0]);
-            let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
-            let mut decoded = Vec::new();
-            let datagram = envelope.decode(&packet, &mut decoded).unwrap();
-            assert_eq!(&datagram[24..], &[0, 73, 146, 219, 36, 109], "{mode}");
-            let datagram = datagram.to_vec();
-            let captured_nonce = std::array::from_fn(|i| nonce_start + i as u8);
-            assert_eq!(decoded[..NONCE_LEN], captured_nonce, "{mode}");
+                .filter(|case| case["mode"] == mode)
+                .flat_map(|case| case["packets"].as_array().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(packets.len(), 6, "{mode}");
+            for (index, hex) in packets.into_iter().enumerate() {
+                let packet = decode_hex(hex);
+                let datagram = envelope.decode(&packet, &mut decoded).unwrap();
+                let nonce_offset = nonce_start.wrapping_add((index * NONCE_LEN) as u8);
+                let nonce = std::array::from_fn(|i| nonce_offset.wrapping_add(i as u8));
+                if index == 0 {
+                    assert_eq!(&datagram[24..], &[0, 73, 146, 219, 36, 109], "{mode}");
+                }
 
-            let EnvelopeKind::Aes(cipher) = &envelope.0 else {
-                unreachable!();
-            };
-            let prefix = [1, 2, 3];
-            let mut wire = prefix.to_vec();
-            encode_with_checksum(&captured_nonce, &datagram, &mut wire, |packet| {
-                cipher.encrypt(packet);
-            });
-            assert_eq!(wire[..prefix.len()], prefix, "{mode}");
-            assert_eq!(wire[prefix.len()..], packet, "{mode}");
+                let prefix = [1, 2, 3];
+                let mut wire = prefix.to_vec();
+                encode_with_checksum(&nonce, datagram, &mut wire, |packet| {
+                    cipher.encrypt(packet);
+                });
+                assert_eq!(wire[..prefix.len()], prefix, "{mode}");
+                assert_eq!(wire[prefix.len()..], packet, "{mode}");
+                assert_eq!(decoded[..NONCE_LEN], nonce, "{mode}");
+            }
         }
     }
 

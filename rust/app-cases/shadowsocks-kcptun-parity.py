@@ -39,9 +39,12 @@ V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
 RATE_LIMIT = 192_000
 AES_CFB_MODES = ("aes-128", "aes-192")
 AES_GCM_MODE = "aes-128-gcm"
-SALSA20_PROFILES = (
+PACKET_CIPHER_PROFILES = (
     ("salsa20", {"crypt": "salsa20"}, 2),
     ("salsa20-no-fec", {"crypt": "salsa20", "datashard": -1, "parityshard": -1,
+                        "nocomp": True}, 1),
+    ("twofish", {"crypt": "twofish"}, 2),
+    ("twofish-no-fec", {"crypt": "twofish", "datashard": -1, "parityshard": -1,
                         "nocomp": True}, 1),
 )
 
@@ -210,6 +213,7 @@ def config_dispatch(binary, work, flavor):
              ({"crypt": AES_GCM_MODE, "mtu": 77, "datashard": -1, "parityshard": -1}, ""),
              ({"crypt": AES_GCM_MODE, "mtu": 78, "datashard": -1, "parityshard": -1}, ""),
              ({"crypt": "salsa20"}, ""),
+             ({"crypt": "twofish"}, ""),
              ({"crypt": "tea"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
@@ -271,7 +275,7 @@ def main():
                        options={"crypt": AES_GCM_MODE}, uot_version=version)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-uppercase", False,
                    options={"crypt": AES_GCM_MODE.upper()})
-            for label, options, version in SALSA20_PROFILES:
+            for label, options, version in PACKET_CIPHER_PROFILES:
                 verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-{label}", False,
                        options=options, uot_version=version)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-paced", False,

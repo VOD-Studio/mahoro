@@ -51,11 +51,13 @@ The pinned `crypt: null` setting carries the standard KCP datagram directly. `cr
 
 The Go probe generates captures with `Config.NewBlock` and the pinned `kcp-go` UDP session. Six capture profiles exercise both plaintext modes, small writes, segmentation under a 128-byte MTU, and the 1500-byte cap. The Rust differential compares all wire bytes after substituting the captured nonce for its freshly generated nonce. The live echo also verifies that Go and Rust exchange 5,918 bytes per direction in each mode. These probes set the FEC shard counts directly to zero below the Mihomo config defaults.
 
-## AES-CFB UDP envelopes
+## AES and Twofish CFB UDP envelopes
 
 Kcptun derives 32 bytes with PBKDF2-HMAC-SHA1, using the `kcp-go` salt and 4,096 rounds. The default `aes` setting uses the full key. `aes-128` and `aes-192` use its first 16 and 24 bytes, respectively. All three modes use CFB128 with the pinned initial vector, a 16-byte random prefix, and a little-endian IEEE CRC32. In FEC sessions, each data and parity shard receives its own prefix, checksum, and encryption after the Reed–Solomon encoding step. The envelope reserves 20 bytes of the UDP MTU. On receive, decryption and checksum verification happen before KCP or FEC decoding.
 
-The Go packet probe uses a synthetic fixture passphrase and leaves `Crypt` empty for the default AES cases. Nine encrypted captures exercise the same payload sizes and MTUs as the plaintext profiles. Rust checks the decoded segments and reproduces the first Go UDP payload for each key size using its captured nonce. For each AES mode, live standalone sessions exchange 497 bytes per direction without FEC and 2,393 bytes per direction with the default 10+3 FEC ratio. The FEC fixture decodes parity packets sent by both peers.
+The Go packet probe uses a synthetic fixture passphrase and leaves `Crypt` empty for the default AES cases. Nine encrypted capture profiles exercise the same payload sizes and MTUs as the plaintext profiles. Rust checks the decoded segments and reproduces each Go UDP payload using its captured nonce. For each AES mode, live standalone sessions exchange 497 bytes per direction without FEC and 2,393 bytes per direction with the default 10+3 FEC ratio. The FEC fixture decodes parity packets sent by both peers.
+
+The `twofish` selector uses the full 32-byte derived key and shares the CFB128 framing, IV, checksum and 20-byte overhead. Rust reproduces six pinned Go packets and exchanges the same payload sizes without FEC and with default 10+3 FEC.
 
 ## AES-128-GCM UDP envelope
 
@@ -116,7 +118,7 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 `carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. Derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
 
-The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and fifteen local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, AES-128-GCM, and Salsa20 with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
+The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and seventeen local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, AES-128-GCM, Salsa20, and Twofish with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
 
 ## Connected UDP byte stream
 

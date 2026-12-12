@@ -37,7 +37,7 @@ ENCRYPTED_PROFILES = tuple(
     (AES_GCM_OPTIONS, 1),
     (AES_GCM_OPTIONS, 2),
     (AES_GCM_OPTIONS | {"crypt": outbound["AES_GCM_MODE"].upper()}, 2),
-) + tuple(({"key": KEY, **options}, version) for _, options, version in outbound["SALSA20_PROFILES"])
+) + tuple(({"key": KEY, **options}, version) for _, options, version in outbound["PACKET_CIPHER_PROFILES"])
 
 
 def listener(port, options, password=PASSWORD):
