@@ -20,7 +20,8 @@ use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 
 use super::{
     ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, dial_server_with_alpn, ech,
-    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_v2ray_tls_opts, quic_socket,
+    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_restls, parse_v2ray_tls_opts,
+    quic_socket,
 };
 use crate::adapter::{
     BoxedStream, DialContext, DirectIpPreference, PooledDialContext, resolve_direct_udp_target,
@@ -392,7 +393,7 @@ fn download_route(
         if !tls_enabled {
             return Err(format!("xhttp download-settings: {mode} requires TLS"));
         }
-        if *mode != "REALITY" {
+        if !matches!(*mode, "Restls" | "REALITY") {
             return Err(format!(
                 "VLESS XHTTP download-settings {mode} is unavailable"
             ));
@@ -402,17 +403,48 @@ fn download_route(
     let server = get_str(&merged, "server").unwrap_or_else(|| adapter.server.clone());
     let port = get_u16(&merged, "port").unwrap_or(adapter.port);
     let fields = StructureDecoder::new_proxy_or_inbound(&merged);
-    let mut tls = parse_v2ray_tls_opts(&merged, &server, &StreamNetwork::Tcp)?;
+    let mut tls = parse_v2ray_tls_opts(&merged, &server, &StreamNetwork::Tcp)?
+        .map(|tls| version_tls(tls, version));
     let mut files = None;
-    let layer = if let Some(reality) = parse_reality(&fields)? {
-        TlsLayer::Reality(reality)
+    let text = |key| {
+        fields
+            .get_string_opt(key)
+            .map_err(|error| error.to_string())
+    };
+    let layer = if let Some(restls) = parse_restls(&fields, true)? {
+        let tls = tls
+            .as_mut()
+            .ok_or("xhttp download-settings: Restls requires TLS")?;
+        let inherits_restls = matches!(settings.get("restls-opts"), None | Some(DynValue::Null));
+        if inherits_restls {
+            // The inherited Go Restls config retains its original ClientHello profile.
+            tls.client_fingerprint = get_str(map, "client-fingerprint");
+        }
+        tls.server_name = text("servername")?
+            .filter(|name| !name.is_empty())
+            .or_else(|| Some(server.clone()));
+        tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
+        tls.ech = None;
+        if inherits_restls
+            && matches!(adapter.tls_layer.as_ref(), TlsLayer::Restls(_))
+            && [
+                "alpn",
+                "fingerprint",
+                "name-cert-verify",
+                "skip-cert-verify",
+            ]
+            .iter()
+            .all(|&key| map.get(key) == merged.get(key))
+        {
+            // Matching TLS policies can share the inherited config's ticket cache.
+            adapter.tls_layer.clone()
+        } else {
+            Arc::new(TlsLayer::Restls(restls.with_browser_profile(tls)?))
+        }
+    } else if let Some(reality) = parse_reality(&fields)? {
+        Arc::new(TlsLayer::Reality(reality))
     } else {
         if let Some(tls) = &mut tls {
-            let text = |key| {
-                fields
-                    .get_string_opt(key)
-                    .map_err(|error| error.to_string())
-            };
             tls.certificate_name = text("name-cert-verify")?.filter(|name| !name.is_empty());
             files = ClientKeyFiles::configure(
                 tls,
@@ -422,9 +454,8 @@ fn download_route(
                 "VLESS",
             )?;
         }
-        TlsLayer::Standard
+        Arc::new(TlsLayer::Standard)
     };
-    let layer = Arc::new(layer);
 
     let download_fields = StructureDecoder::new_proxy_or_inbound(settings);
     let text = |key| {
@@ -455,7 +486,7 @@ fn download_route(
         server,
         port,
         tls: tls.map(|options| CarrierTls {
-            options: version_tls(options, version),
+            options,
             layer,
             files,
         }),

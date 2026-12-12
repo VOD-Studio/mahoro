@@ -23,10 +23,10 @@ LOOPBACK, daemon, free_ports, request, serving = (
 
 
 @contextmanager
-def restls_peer(executable, cover, upstream):
+def restls_peer(executable, cover, upstream, *, password=wire["OUTER"]):
     command = [
         executable, "-cover", f"{LOOPBACK}:{cover}", "-upstream", f"{LOOPBACK}:{upstream}",
-        "-password", wire["OUTER"], "-script", wire["HTTP_SCRIPT"],
+        "-password", password, "-script", wire["HTTP_SCRIPT"],
     ]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
         try:

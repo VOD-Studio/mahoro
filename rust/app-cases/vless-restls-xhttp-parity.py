@@ -38,12 +38,12 @@ def node(port, hint, profile, pin, alpn, mode):
     return proxy
 
 
-def cover_fixture(stack):
+def go_fixture(stack, name):
     directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-restls-xhttp-cover-")))
-    cover = directory / "cover"
-    subprocess.run(["go", "build", "-mod=readonly", "-o", cover, CASES / "fixtures/vless-restls-cover.go"],
+    binary = directory / name
+    subprocess.run(["go", "build", "-mod=readonly", "-o", binary, CASES / "fixtures" / f"{name}.go"],
                    cwd=REFERENCE, env=os.environ | {"GOTMPDIR": str(directory)}, check=True, timeout=60)
-    return cover
+    return binary
 
 
 def check_http3_rejection(binary, target):
@@ -70,7 +70,7 @@ def check_http3_rejection(binary, target):
 
 def verify(original, candidates, versions, hints, modes, profiles):
     with ExitStack() as stack:
-        executable = cover_fixture(stack)
+        executable = go_fixture(stack, "vless-restls-cover")
         tls = wire["gun"]["shadow"]["trojan"]["mtls"]["provider"]
         identity = stack.enter_context(tls["loopback_certificate"]("localhost"))
         target = stack.enter_context(serving(socketserver.ThreadingTCPServer(

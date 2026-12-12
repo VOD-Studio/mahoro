@@ -4780,6 +4780,14 @@ mod tests {
             vec![("network", text("h2")), ("restls-opts", restls.clone())],
             vec![("network", xhttp.clone()), ("restls-opts", restls.clone())],
             vec![
+                ("network", xhttp.clone()),
+                ("restls-opts", options(&[("version-hint", text("tls13"))])),
+                (
+                    "xhttp-opts",
+                    options(&[("download-settings", options(&[]))]),
+                ),
+            ],
+            vec![
                 ("network", websocket.clone()),
                 ("restls-opts", restls.clone()),
             ],
@@ -4813,13 +4821,16 @@ mod tests {
             (
                 map(&[
                     ("network", xhttp),
-                    ("restls-opts", options(&[("version-hint", text("tls13"))])),
+                    ("restls-opts", restls),
                     (
                         "xhttp-opts",
-                        options(&[("download-settings", options(&[]))]),
+                        options(&[(
+                            "download-settings",
+                            options(&[("tls", DynValue::Bool(false))]),
+                        )]),
                     ),
                 ]),
-                "VLESS XHTTP download-settings Restls is unavailable",
+                "xhttp download-settings: Restls requires TLS",
             ),
         ] {
             let error = parse_proxy_at(&config, std::path::Path::new("."))
