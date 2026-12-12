@@ -155,6 +155,10 @@ impl ClientControl {
         self.peer_reset
     }
 
+    pub(crate) fn has_ready_payload(&self) -> bool {
+        self.receive.has_ready()
+    }
+
     /// Adopts the saved soft reset after the caller drains the previous TLS stream.
     pub fn respond_to_peer_reset(&mut self) -> io::Result<Vec<u8>> {
         let reset = self.peer_reset.take().ok_or_else(|| {

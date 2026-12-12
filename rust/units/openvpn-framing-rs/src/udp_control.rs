@@ -1,11 +1,11 @@
-//! The initial OpenVPN control session on a connected UDP socket.
+//! OpenVPN control epochs on a connected UDP socket.
 
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Write};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use crate::client_control::{ClientControl, Event, MAX_CONTROL_PAYLOAD};
+use crate::client_control::{ClientControl, Event, MAX_CONTROL_PAYLOAD, PeerReset};
 use crate::data_epoch::is_data_packet;
 
 const RETRANSMIT_INTERVAL: Duration = Duration::from_secs(1);
@@ -76,6 +76,32 @@ impl UdpControl {
             }
             self.pump()?;
         }
+    }
+
+    /// Waits for a peer soft reset while servicing reliable sends and receiving data.
+    pub fn wait_for_peer_reset(&mut self) -> io::Result<PeerReset> {
+        loop {
+            if let Some(reset) = self.client.pending_peer_reset() {
+                return Ok(reset);
+            }
+            self.pump()?;
+        }
+    }
+
+    /// Sends the new epoch's response after the caller drains the old TLS stream.
+    pub fn respond_to_peer_reset(&mut self) -> io::Result<()> {
+        self.check_deadline(Instant::now())?;
+        if self.read_payload.position() < self.read_payload.get_ref().len() as u64
+            || self.client.has_ready_payload()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "OpenVPN previous control payload is still ready",
+            ));
+        }
+        let packet = self.client.respond_to_peer_reset()?;
+        self.retransmit_at = None;
+        self.send_reliable(&packet)
     }
 
     fn pump(&mut self) -> io::Result<()> {

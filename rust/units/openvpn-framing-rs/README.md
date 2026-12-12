@@ -237,7 +237,7 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 
 ## Data-key transition
 
-`DataEpochs` keeps two data keys during a transition. The retiring key continues encrypting traffic until a packet authenticates on the new key, the 60-second selection window elapses, or retirement takes effect. Both windows begin when the peer's soft reset is accepted. If the retirement deadline passes before the next key is installed, encryption reports `WouldBlock` and incoming packets fail admission. The standalone client still needs to drive the new control-plane handshake.
+`DataEpochs` keeps two data keys during a transition. The retiring key continues encrypting traffic until a packet authenticates on the new key, the 60-second selection window elapses, or retirement takes effect. Both windows begin when the peer's soft reset is accepted. If the retirement deadline passes before the next key is installed, encryption reports `WouldBlock` and incoming packets fail admission.
 
 The pinned Go overlay records 28 observations across AEAD and CBC. It checks a quiet retiring channel, authenticated promotion, deadline-based promotion, dropping a two-epochs-old key and restoring traffic after an expired transition.
 
@@ -259,3 +259,7 @@ sed -n '/^GO_DATA_EPOCHS_BEGIN$/,/^GO_DATA_EPOCHS_END$/{ /^GO_DATA_EPOCHS_/d; p;
   "$scratch/data-epochs.log" > "$scratch/go-data-epochs.tsv"
 cmp "$unit/tests/go-data-epochs.tsv" "$scratch/go-data-epochs.tsv"
 ```
+
+## TLS handshake after a soft reset
+
+`TcpControl` and `UdpControl` expose the next authenticated peer reset while retaining the previous TLS bytes for the caller to drain. Responding adopts the next control epoch on the same socket, and the caller can start a fresh TLS client. Eight pinned TCP cases cover all four protection modes with TLS 1.2 and TLS 1.3. The UDP case drops the first client soft-reset response and receives its retransmission. Both transports verify hostname and certificate trust and exchange 4 KiB in each direction on the fresh TLS connection. The `tcp_control` command above runs these checks. Exchanging and installing new data keys over the fresh TLS connection remains pending.

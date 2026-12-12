@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
-use openvpn_framing_rs::client_control::{ClientControl, Protection};
+use openvpn_framing_rs::client_control::{ClientControl, PeerReset, Protection};
 use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
 use openvpn_framing_rs::data_payload::DataPayload;
 use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
@@ -167,6 +167,71 @@ fn read_tcp_data(sock: &mut TcpControl<ShortIo>) -> io::Result<Vec<u8>> {
     Ok(sock.read_data()?.expect("expected TCP data before EOF"))
 }
 
+#[test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+fn replaces_tls_after_a_peer_reset_on_tcp_and_udp() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    for (version, protocol) in [
+        ("12", ProtocolVersion::TLSv1_2),
+        ("13", ProtocolVersion::TLSv1_3),
+    ] {
+        for (mode, protection) in protection_cases() {
+            let (go, old) = connect(&peer, &[mode, version, "tcp-rekey"], protection);
+            let _fresh = exchange_second_tls(
+                old,
+                &go,
+                protocol,
+                TcpControl::wait_for_peer_reset,
+                TcpControl::respond_to_peer_reset,
+                false,
+            );
+            assert!(go.finished(), "{mode} TCP TLS {version}");
+        }
+    }
+    let (go, old) = connect_udp(&peer, &["plain", "13", "udp-rekey"], Protection::Plain);
+    let _fresh = exchange_second_tls(
+        old,
+        &go,
+        ProtocolVersion::TLSv1_3,
+        UdpControl::wait_for_peer_reset,
+        UdpControl::respond_to_peer_reset,
+        true,
+    );
+    assert!(go.finished());
+}
+
+fn exchange_second_tls<T: Read + Write>(
+    mut stream: StreamOwned<ClientConnection, T>,
+    peer: &GoPeer,
+    protocol: ProtocolVersion,
+    wait_reset: impl FnOnce(&mut T) -> io::Result<PeerReset>,
+    respond_reset: impl FnOnce(&mut T) -> io::Result<()>,
+    want_udp_retry: bool,
+) -> StreamOwned<ClientConnection, T> {
+    stream.conn.complete_io(&mut stream.sock).unwrap();
+    assert_eq!(stream.conn.protocol_version(), Some(protocol));
+    let reset = wait_reset(&mut stream.sock).unwrap();
+    assert_eq!(reset.key_id, 1);
+    let old = b"retiring TLS payload";
+    let mut payload = vec![0; old.len()];
+    stream.read_exact(&mut payload).unwrap();
+    assert_eq!(payload, old);
+    let start = Instant::now();
+    respond_reset(&mut stream.sock).unwrap();
+    let mut fresh = StreamOwned::new(peer.tls_connection(), stream.sock);
+    fresh.write_all(&[0x93; 4096]).unwrap();
+    fresh.flush().unwrap();
+    let mut response = [0; 4096];
+    fresh.read_exact(&mut response).unwrap();
+    assert_eq!(response, [0x8e; 4096]);
+    assert_eq!(fresh.conn.protocol_version(), Some(protocol));
+    if want_udp_retry {
+        assert!(start.elapsed() >= Duration::from_millis(850));
+    }
+    confirm_exchange(&mut fresh);
+    fresh
+}
+
 fn exercise_exchange<T: Read + Write>(
     stream: &mut StreamOwned<ClientConnection, T>,
     transport: Transport,
@@ -301,9 +366,18 @@ fn connect(
 struct GoPeer {
     process: Child,
     output: BufReader<ChildStdout>,
+    config: Arc<ClientConfig>,
 }
 
 impl GoPeer {
+    fn tls_connection(&self) -> ClientConnection {
+        ClientConnection::new(
+            self.config.clone(),
+            ServerName::try_from("openvpn.fixture.test").unwrap(),
+        )
+        .unwrap()
+    }
+
     fn finished(mut self) -> bool {
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
@@ -325,22 +399,17 @@ fn spawn_peer(peer: &OsStr, args: &[&str]) -> (GoPeer, ClientConnection, String)
     roots
         .add(CertificateDer::from(hex::decode(root).unwrap()))
         .unwrap();
-    let config = ClientConfig::builder()
+    let mut config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let connection = ClientConnection::new(
-        Arc::new(config),
-        ServerName::try_from("openvpn.fixture.test").unwrap(),
-    )
-    .unwrap();
-    (
-        GoPeer {
-            process: go,
-            output,
-        },
-        connection,
-        socket.to_owned(),
-    )
+    config.resumption = rustls::client::Resumption::disabled();
+    let peer = GoPeer {
+        process: go,
+        output,
+        config: Arc::new(config),
+    };
+    let connection = peer.tls_connection();
+    (peer, connection, socket.to_owned())
 }
 
 fn connect_udp(

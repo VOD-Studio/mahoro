@@ -39,4 +39,8 @@ impl<T> ReceiveWindow<T> {
         self.next = self.next.wrapping_add(1);
         Some((id, message))
     }
+
+    pub(crate) fn has_ready(&self) -> bool {
+        self.buffered.contains_key(&self.next)
+    }
 }

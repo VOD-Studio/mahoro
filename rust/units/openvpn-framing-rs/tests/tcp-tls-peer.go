@@ -32,6 +32,7 @@ type loopbackUDP struct {
 	socket         *net.UDPConn
 	peer           *net.UDPAddr
 	droppedControl bool
+	dropRekey      bool
 }
 
 func (p *loopbackUDP) ReadPacket() ([]byte, error) {
@@ -47,6 +48,10 @@ func (p *loopbackUDP) ReadPacket() ([]byte, error) {
 		opcode := openvpn.Opcode(raw[0] >> openvpn.OpcodeShift)
 		if opcode == openvpn.PControlV1 && !p.droppedControl {
 			p.droppedControl = true
+			continue
+		}
+		if opcode == openvpn.PControlSoftResetV1 && p.dropRekey {
+			p.dropRekey = false
 			continue
 		}
 		return raw[:count], nil
@@ -118,6 +123,7 @@ func main() {
 	defer deadline.Stop()
 	name, tlsVersion := os.Args[1], tls.VersionTLS13
 	negotiating := len(os.Args) >= 4
+	rekey := negotiating && (os.Args[3] == "tcp-rekey" || os.Args[3] == "udp-rekey")
 	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
 	if len(os.Args) == 5 {
 		dataCipher, dataAuth = openvpn.CipherAES192CBC, os.Args[4]
@@ -139,7 +145,7 @@ func main() {
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
 	transport := openvpn.ProtoTCP
-	if negotiating && (os.Args[3] == "udp-negotiate" || os.Args[3] == "udp-lzo") {
+	if negotiating && (os.Args[3] == "udp-negotiate" || os.Args[3] == "udp-lzo" || os.Args[3] == "udp-rekey") {
 		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -156,7 +162,7 @@ func main() {
 			panic("expected first UDP packet to be a client reset")
 		}
 		lostResetAt = time.Now()
-		packetIO = &loopbackUDP{socket: socket, peer: client}
+		packetIO = &loopbackUDP{socket: socket, peer: client, dropRekey: rekey}
 	} else {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -209,11 +215,18 @@ func main() {
 	if _, err := channel.Send(ctx, openvpn.PControlHardResetServerV2, nil); err != nil {
 		panic(err)
 	}
-	stream := tls.Server(openvpn.NewControlConn(channel), &tls.Config{
+	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{certificate}, MinVersion: uint16(tlsVersion), MaxVersion: uint16(tlsVersion),
-	})
+	}
+	stream := tls.Server(openvpn.NewControlConn(channel), tlsConfig)
 	if err := stream.Handshake(); err != nil {
 		panic(err)
+	}
+	if rekey {
+		if err := serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server); err != nil {
+			panic(err)
+		}
+		return
 	}
 	if negotiating {
 		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO); err != nil {
@@ -232,6 +245,52 @@ func main() {
 	if err := confirmExchange(stream); err != nil {
 		panic(err)
 	}
+}
+
+func serveTLSRekey(ctx context.Context, old *tls.Conn, tlsConfig *tls.Config, mux *openvpn.PacketMux, channel *openvpn.ControlChannel, crypt openvpn.ControlCryptor, clientID, serverID openvpn.SessionID) error {
+	if _, err := old.Write([]byte("retiring TLS payload")); err != nil {
+		return err
+	}
+	const epoch = 1
+	channel.AdoptKeyID(epoch)
+	if err := channel.SendSoftReset(ctx); err != nil {
+		return err
+	}
+	for {
+		wire, err := mux.ReadPacket(ctx)
+		if err != nil {
+			return err
+		}
+		if len(wire) == 0 || openvpn.Opcode(wire[0]>>openvpn.OpcodeShift) != openvpn.PControlSoftResetV1 {
+			continue
+		}
+		reset, _, _, err := openvpn.DecodeControlPacket(crypt, wire)
+		if err != nil {
+			return err
+		}
+		if reset.KeyID != epoch || reset.MessageID != 0 || reset.LocalSession != clientID ||
+			reset.AckRemoteSession != serverID || len(reset.AckIDs) != 1 || reset.AckIDs[0] != 0 {
+			return fmt.Errorf("invalid client reply to soft reset")
+		}
+		break
+	}
+	channel.MarkReceived(0)
+	channel.QueueAck(0)
+	fresh := tls.Server(openvpn.NewControlConn(channel), tlsConfig)
+	if err := fresh.Handshake(); err != nil {
+		return err
+	}
+	if fresh.ConnectionState().DidResume {
+		return fmt.Errorf("fixture requires a full TLS handshake for the new epoch")
+	}
+	request := make([]byte, 4096)
+	if _, err := io.ReadFull(fresh, request); err != nil || !bytes.Equal(request, bytes.Repeat([]byte{0x93}, len(request))) {
+		return fmt.Errorf("read new epoch TLS data: %v", err)
+	}
+	if _, err := fresh.Write(bytes.Repeat([]byte{0x8e}, len(request))); err != nil {
+		return err
+	}
+	return confirmExchange(fresh)
 }
 
 func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string) error {
