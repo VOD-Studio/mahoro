@@ -1,14 +1,15 @@
-//! A single ordinary CONNECT session on an authenticated TCP carrier.
+//! Ordinary sessions on authenticated TCP carriers.
 
 mod client;
 mod multiplex;
 mod replay;
 #[cfg(test)]
 mod tests;
+pub mod udp;
 
 use std::future::Future;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +24,7 @@ use crate::tcp_carrier::{
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::{append_socks_message, decode_socks_header};
 pub use client::{ClientSession, MultiplexClient, MultiplexSession, SingleSessionClient};
+pub use multiplex::SessionStream;
 use replay::{PREFIX_LEN, ReplayWindow};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +35,13 @@ const MAX_DATA: usize = 32 * 1024;
 pub enum ConnectTarget {
     Socket(SocketAddr),
     Domain { name: String, port: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRequest {
+    Connect(ConnectTarget),
+    /// Each datagram carries its own destination. The initial bind hint is advisory.
+    AssociateUdp,
 }
 
 /// Owns configured accounts and initial-record admission. Reuse across
@@ -493,6 +502,57 @@ fn decode_target(input: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
         };
     };
     Ok(decode_address(address)?.map(|(target, used)| (target, used + 3)))
+}
+
+fn decode_request(input: &[u8]) -> io::Result<Option<(SessionRequest, usize)>> {
+    let Some((command, address)) = decode_socks_header(input)? else {
+        return Ok(None);
+    };
+    if !matches!(command, 1 | 3) {
+        return Err(invalid_session());
+    }
+    Ok(decode_address(address)?.map(|(target, used)| {
+        let request = if command == 1 {
+            SessionRequest::Connect(target)
+        } else {
+            SessionRequest::AssociateUdp
+        };
+        (request, used + 3)
+    }))
+}
+
+fn encode_address(address: &mut Vec<u8>, target: &ConnectTarget) -> io::Result<()> {
+    let port = match target {
+        ConnectTarget::Socket(socket) => {
+            match socket.ip().to_canonical() {
+                IpAddr::V4(address_v4) => {
+                    address.push(1);
+                    address.extend_from_slice(&address_v4.octets());
+                }
+                IpAddr::V6(address_v6) => {
+                    address.push(4);
+                    address.extend_from_slice(&address_v6.octets());
+                }
+            }
+            socket.port()
+        }
+        ConnectTarget::Domain { name, port } => {
+            let len = u8::try_from(name.len())
+                .ok()
+                .filter(|&len| len != 0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid Mieru SOCKS hostname length",
+                    )
+                })?;
+            address.extend_from_slice(&[3, len]);
+            address.extend_from_slice(name.as_bytes());
+            *port
+        }
+    };
+    address.extend_from_slice(&port.to_be_bytes());
+    Ok(())
 }
 
 fn decode_address(address: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {

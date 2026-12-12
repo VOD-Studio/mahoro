@@ -25,13 +25,13 @@ use crate::tcp_session::{
     invalid_session, read_until,
 };
 
-/// A handle for opening ordinary CONNECT sessions on one driven carrier.
+/// A handle for opening logical sessions on one driven carrier.
 #[derive(Clone)]
 pub struct MultiplexClient {
     opens: mpsc::Sender<Open>,
 }
 
-/// One authenticated CONNECT stream on a multiplexed TCP carrier.
+/// One authenticated logical stream on a multiplexed TCP carrier.
 pub struct MultiplexSession {
     bound_address: ConnectTarget,
     stream: DuplexStream,
@@ -82,7 +82,26 @@ impl SingleSessionClient {
 impl MultiplexClient {
     /// Waits for both the logical open response and a successful SOCKS reply.
     pub async fn connect(&self, target: &ConnectTarget) -> io::Result<MultiplexSession> {
-        let request = encode_request(target)?;
+        self.open(encode_request(target)?, "Mieru CONNECT handshake")
+            .await
+    }
+
+    /// Opens a SOCKS UDP association carried by the authenticated TCP stream.
+    /// Use `tcp_session::udp::split` to exchange addressed datagrams.
+    pub async fn associate_udp(&self) -> io::Result<MultiplexSession> {
+        // The destination comes from each datagram. Use 0.0.0.0:0 as the bind hint.
+        self.open(
+            vec![5, 3, 0, 1, 0, 0, 0, 0, 0, 0],
+            "Mieru UDP ASSOCIATE handshake",
+        )
+        .await
+    }
+
+    async fn open(
+        &self,
+        request: Vec<u8>,
+        operation: &'static str,
+    ) -> io::Result<MultiplexSession> {
         let (result, received) = oneshot::channel();
         timeout(HANDSHAKE_TIMEOUT, async {
             self.opens
@@ -92,7 +111,7 @@ impl MultiplexClient {
             received.await.map_err(|_| carrier_closed())?
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru CONNECT handshake"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, operation))?
     }
 }
 

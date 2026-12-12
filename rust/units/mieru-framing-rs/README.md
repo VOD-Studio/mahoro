@@ -198,6 +198,25 @@ export MAHORO_MIERU_MUX_CLIENT_PEER="$scratch/target/debug/examples/session_mux_
     > "$scratch/tcp-mux-client-oracle.log"
 ```
 
+### UDP associations over the authenticated TCP carrier
+
+`SingleSessionListener::serve_multiplexed_sessions` hands each CONNECT or UDP ASSOCIATE to an application handler with the authenticated username and a bounded `SessionStream`. `MultiplexClient::associate_udp` opens a UDP association on the same carrier as CONNECT streams. The server sends the normal `0.0.0.0:0` SOCKS success reply. The `tcp_session::udp` helpers preserve each datagram's address and payload in the pinned packet-over-stream envelope. The carrier still uses its TCP authentication, independent directional nonce state, and logical session sequencing.
+
+Both directions interoperate with pinned Go clients or servers over one loopback TCP carrier. The test keeps a CONNECT open during the UDP exchange and checks that it can still transfer after the UDP association closes. The peers route A/B/A to two real local UDP sockets, check the source address on each reply, and round-trip 40 KiB across multiple encrypted records, an empty datagram, and a short datagram. A Rust-only test preserves a partially read frame across a cancelled receive and covers domain and IPv6 SOCKS addresses. Daemon integration and raw UDP carriers remain separate.
+
+```sh
+cp "$unit_root/tests/reference_mux_trace_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_trace_test.go"
+cp "$unit_root/tests/reference_mux_server_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_server_test.go"
+cp "$unit_root/tests/reference_mux_client_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_client_test.go"
+cp "$unit_root/tests/reference_udp_session_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_udp_session_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_udp
+export MAHORO_MIERU_UDP_SESSION_PEER="$scratch/target/debug/examples/session_udp"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 35s -v \
+      -run '^TestMahoroMieruUDPOverTCP$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/tcp-udp-oracle.log"
+```
+
 ## UDP datagram metadata and payload-free headers
 
 `udp_header::DatagramMetadata` preserves ordinary UDP session controls, data metadata and the two ACK opcodes. `HeaderCodec` authenticates payload-free datagrams with a fresh nonce for each outgoing datagram. It verifies authenticated timestamps and exact padding lengths, and returns the authenticated nonce prefix for the caller's replay admission. A UDP session receiver still needs peer checks, replay state and protocol dispatch.

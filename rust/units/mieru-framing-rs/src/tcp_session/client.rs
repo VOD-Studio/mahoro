@@ -1,7 +1,6 @@
 mod multiplex;
 
 use std::io;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -12,7 +11,7 @@ use zeroize::Zeroizing;
 use super::replay::{PREFIX_LEN, ReplayWindow};
 use super::{
     ConnectTarget, Event, HANDSHAKE_TIMEOUT, Receive, Transmit, control_kind, current_minute,
-    decode_address, invalid_session, relay_session,
+    decode_address, encode_address, invalid_session, relay_session,
 };
 use crate::tcp_carrier;
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl};
@@ -173,36 +172,7 @@ fn random_session_id() -> io::Result<u32> {
 
 fn encode_request(target: &ConnectTarget) -> io::Result<Vec<u8>> {
     let mut address = Vec::with_capacity(19);
-    let port = match target {
-        ConnectTarget::Socket(socket) => {
-            match socket.ip().to_canonical() {
-                IpAddr::V4(address_v4) => {
-                    address.push(1);
-                    address.extend_from_slice(&address_v4.octets());
-                }
-                IpAddr::V6(address_v6) => {
-                    address.push(4);
-                    address.extend_from_slice(&address_v6.octets());
-                }
-            }
-            socket.port()
-        }
-        ConnectTarget::Domain { name, port } => {
-            let len = u8::try_from(name.len())
-                .ok()
-                .filter(|&len| len != 0)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid Mieru CONNECT hostname length",
-                    )
-                })?;
-            address.extend_from_slice(&[3, len]);
-            address.extend_from_slice(name.as_bytes());
-            *port
-        }
-    };
-    address.extend_from_slice(&port.to_be_bytes());
+    encode_address(&mut address, target)?;
     let mut request = Vec::with_capacity(3 + address.len());
     append_socks_message(&mut request, 1, &address);
     Ok(request)

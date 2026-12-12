@@ -1,3 +1,5 @@
+mod stream;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -10,12 +12,14 @@ use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior, timeout};
 
 use super::{
-    CLOSE_TIMEOUT, ConnectTarget, HANDSHAKE_TIMEOUT, MAX_DATA, SingleSessionListener, control_kind,
-    current_minute, decode_target, read_until,
+    CLOSE_TIMEOUT, ConnectTarget, HANDSHAKE_TIMEOUT, MAX_DATA, SessionRequest,
+    SingleSessionListener, control_kind, current_minute, decode_request, invalid_session,
+    read_until,
 };
 use crate::tcp_carrier::{Record, RecordWriter};
 use crate::tcp_metadata::{SessionControl, TcpMetadata};
 use crate::tcp_mux::{ServerSessions, SessionInput, SessionOutput};
+pub use stream::SessionStream;
 
 pub(super) const SESSION_QUEUE: usize = 16;
 pub(super) const CARRIER_QUEUE: usize = 32;
@@ -28,7 +32,7 @@ impl SingleSessionListener {
     /// the requested target of each logical session.
     pub async fn serve_multiplexed<IO, UP, Dial, Dialed>(
         &self,
-        mut carrier: IO,
+        carrier: IO,
         connect: Dial,
     ) -> io::Result<()>
     where
@@ -36,6 +40,58 @@ impl SingleSessionListener {
         UP: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         Dial: Fn(Arc<str>, ConnectTarget) -> Dialed + Send + Sync + 'static,
         Dialed: Future<Output = io::Result<UP>> + Send + 'static,
+    {
+        let connect = Arc::new(connect);
+        self.serve_carrier(carrier, move |username, request, payload| {
+            let connect = Arc::clone(&connect);
+            async move {
+                let SessionRequest::Connect(target) = request else {
+                    return Err(invalid_session());
+                };
+                payload.events.send(ApplicationEvent::Ready).await?;
+                let upstream = connect(username, target).await?;
+                relay_application(upstream, payload.incoming, &payload.initial, |data| {
+                    payload.events.send(ApplicationEvent::Data(data))
+                })
+                .await
+            }
+        })
+        .await
+    }
+
+    /// Serves CONNECT and UDP ASSOCIATE sessions over one authenticated TCP carrier.
+    /// Each session receives its own stream after the synthetic SOCKS success reply.
+    /// For UDP, use `tcp_session::udp::split` to exchange addressed datagrams.
+    pub async fn serve_multiplexed_sessions<IO, Serve, Served>(
+        &self,
+        carrier: IO,
+        serve: Serve,
+    ) -> io::Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+        Serve: Fn(Arc<str>, SessionRequest, SessionStream) -> Served + Send + Sync + 'static,
+        Served: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let serve = Arc::new(serve);
+        self.serve_carrier(carrier, move |username, request, payload| {
+            let serve = Arc::clone(&serve);
+            async move {
+                payload.events.send(ApplicationEvent::Ready).await?;
+                serve(username, request, SessionStream::new(payload)).await
+            }
+        })
+        .await
+    }
+
+    async fn serve_carrier<IO, Serve, Served>(
+        &self,
+        mut carrier: IO,
+        serve: Serve,
+    ) -> io::Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+        Serve: Fn(Arc<str>, SessionRequest, SessionPayload) -> Served + Send + Sync + 'static,
+        Served: Future<Output = io::Result<()>> + Send + 'static,
     {
         let mut buffer = Vec::new();
         let (username, first) = timeout(
@@ -52,7 +108,7 @@ impl SingleSessionListener {
         let (events, mut worker_events) = mpsc::channel(CARRIER_QUEUE);
         let mut driver = Driver {
             username: username.into(),
-            connect: Arc::new(connect),
+            serve: Arc::new(serve),
             sessions: ServerSessions::default(),
             workers: JoinSet::new(),
             active: HashMap::new(),
@@ -104,9 +160,9 @@ impl SingleSessionListener {
     }
 }
 
-struct Driver<Dial> {
+struct Driver<Serve> {
     username: Arc<str>,
-    connect: Arc<Dial>,
+    serve: Arc<Serve>,
     sessions: ServerSessions,
     workers: JoinSet<()>,
     active: HashMap<u32, Worker>,
@@ -133,10 +189,17 @@ struct WorkerEvent {
     event: ApplicationEvent,
 }
 
+#[derive(Clone)]
 struct WorkerEvents {
     id: u32,
     generation: u64,
     events: mpsc::Sender<WorkerEvent>,
+}
+
+struct SessionPayload {
+    initial: Vec<u8>,
+    incoming: mpsc::Receiver<Vec<u8>>,
+    events: WorkerEvents,
 }
 
 impl WorkerEvents {
@@ -163,11 +226,10 @@ pub(super) struct Outgoing {
     pub(super) payload: Vec<u8>,
 }
 
-impl<Dial, Dialed, UP> Driver<Dial>
+impl<Serve, Served> Driver<Serve>
 where
-    Dial: Fn(Arc<str>, ConnectTarget) -> Dialed + Send + Sync + 'static,
-    Dialed: Future<Output = io::Result<UP>> + Send + 'static,
-    UP: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Serve: Fn(Arc<str>, SessionRequest, SessionPayload) -> Served + Send + Sync + 'static,
+    Served: Future<Output = io::Result<()>> + Send + 'static,
 {
     async fn input(&mut self, record: Record, pending: &mut Option<Pending>) -> io::Result<()> {
         match self.sessions.dispatch(record)? {
@@ -232,7 +294,7 @@ where
                 close,
             },
         );
-        let connect = Arc::clone(&self.connect);
+        let serve = Arc::clone(&self.serve);
         let username = Arc::clone(&self.username);
         let events = WorkerEvents {
             id,
@@ -240,7 +302,7 @@ where
             events: self.events.clone(),
         };
         self.workers.spawn(async move {
-            let work = run_session(initial, received, username, connect, &events);
+            let work = run_session(initial, received, username, serve, &events);
             tokio::pin!(work);
             tokio::select! {
                 biased;
@@ -336,37 +398,40 @@ pub(super) async fn write_carrier(
     carrier.shutdown().await
 }
 
-async fn run_session<Dial, Dialed, UP>(
+async fn run_session<Serve, Served>(
     mut initial: Vec<u8>,
     mut incoming: mpsc::Receiver<Vec<u8>>,
     username: Arc<str>,
-    connect: Arc<Dial>,
+    serve: Arc<Serve>,
     events: &WorkerEvents,
 ) -> io::Result<()>
 where
-    Dial: Fn(Arc<str>, ConnectTarget) -> Dialed,
-    Dialed: Future<Output = io::Result<UP>>,
-    UP: AsyncRead + AsyncWrite + Unpin,
+    Serve: Fn(Arc<str>, SessionRequest, SessionPayload) -> Served,
+    Served: Future<Output = io::Result<()>>,
 {
-    let target = timeout(HANDSHAKE_TIMEOUT, async {
+    let request = timeout(HANDSHAKE_TIMEOUT, async {
         loop {
-            if let Some((target, consumed)) = decode_target(&initial)? {
+            if let Some((request, consumed)) = decode_request(&initial)? {
                 initial.drain(..consumed);
-                return Ok::<_, io::Error>(target);
+                return Ok::<_, io::Error>(request);
             }
             let bytes = incoming.recv().await.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "Mieru CONNECT request")
+                io::Error::new(io::ErrorKind::UnexpectedEof, "Mieru SOCKS request")
             })?;
             initial.extend_from_slice(&bytes);
         }
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru CONNECT request"))??;
-    events.send(ApplicationEvent::Ready).await?;
-    let upstream = connect(username, target).await?;
-    relay_application(upstream, incoming, &initial, |data| {
-        events.send(ApplicationEvent::Data(data))
-    })
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru SOCKS request"))??;
+    serve(
+        username,
+        request,
+        SessionPayload {
+            initial,
+            incoming,
+            events: events.clone(),
+        },
+    )
     .await
 }
 
@@ -442,13 +507,14 @@ mod tests {
         }
 
         let released = Arc::new(AtomicBool::new(false));
-        let connect = {
+        let serve = {
             let released = Arc::clone(&released);
-            move |_: Arc<str>, _: ConnectTarget| {
+            move |_: Arc<str>, _: SessionRequest, payload: SessionPayload| {
                 let hold = Hold(Arc::clone(&released));
                 async move {
                     let _hold = hold;
-                    pending::<io::Result<async_io::DuplexStream>>().await
+                    payload.events.send(ApplicationEvent::Ready).await?;
+                    pending::<io::Result<()>>().await
                 }
             }
         };
@@ -456,7 +522,7 @@ mod tests {
         let (output, _outgoing) = mpsc::channel(1);
         let mut driver = Driver {
             username: "fixture".into(),
-            connect: Arc::new(connect),
+            serve: Arc::new(serve),
             sessions: ServerSessions::default(),
             workers: JoinSet::new(),
             active: HashMap::new(),
