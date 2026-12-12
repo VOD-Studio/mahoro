@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check independent UDP idle deadline refresh for DIRECT and SOCKS5 outbound."""
+"""Check independent UDP idle deadline refresh on direct and wrapped paths."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +24,11 @@ REFRESH_AFTER = 8
 EARLY_TOLERANCE, LATE_TOLERANCE = 2, 4
 UPLOAD, DOWNLOAD = b"upload only", b"download only"
 SOCKS_PEER = "socks-peer"
+SHADOWQUIC_PEER = "shadowquic-peer"
+USER, PASSWORD = "idle-observer", "loopback-idle-password"
+DEFAULT_ROUTES = ("DIRECT", "SOCKS5")
+SHADOWQUIC_ROUTES = ("shadowquic-v1-datagram", "shadowquic-v1-stream",
+                     "shadowquic-v2-datagram", "shadowquic-v2-stream")
 
 
 class Peer(socketserver.BaseRequestHandler):
@@ -127,7 +132,7 @@ def start_loaded(stack, binary, config, ctl, mixed, env=None):
     assert status == 204, (binary, status, reply)
 
 
-def exercise(binary, ctl, mixed, relay=None):
+def exercise(binary, ctl, mixed, route_name, original, relay_ports):
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "find-process-mode": "off", "rules": ["MATCH,DIRECT"]}
     with ExitStack() as stack:
@@ -139,15 +144,26 @@ def exercise(binary, ctl, mixed, relay=None):
         port = stack.enter_context(serving(peer))
         address = target(LOOPBACK, port)
         route = "DIRECT"
-        if relay is not None:
-            # The pinned listener provides real SOCKS5 UDP forwarding to the terminal peer.
-            relay_binary, relay_ctl, relay_mixed = relay
+        if relay_ports:
+            relay_ctl, relay_mixed, *listener_ports = relay_ports
             relay_config = {**config, "mixed-port": relay_mixed}
-            start_loaded(stack, relay_binary, relay_config, relay_ctl, relay_mixed)
-            route = SOCKS_PEER
-            config["proxies"] = [
-                {"name": route, "type": "socks5", "server": LOOPBACK, "port": relay_mixed, "udp": True},
-            ]
+            if route_name == "SOCKS5":
+                route = SOCKS_PEER
+                proxy = {"name": route, "type": "socks5", "server": LOOPBACK, "port": relay_mixed, "udp": True}
+            else:
+                _, version, mode = route_name.split("-")
+                listener_port, = listener_ports
+                route = SHADOWQUIC_PEER
+                relay_config["listeners"] = [
+                    {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": listener_port,
+                     "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                     "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}
+                ]
+                proxy = {"name": route, "type": "shadowquic", "server": LOOPBACK, "port": listener_port,
+                         "quic-versions": [version], "sni": "localhost", "username": USER, "password": PASSWORD,
+                         "keep-alive-interval": 1000, "udp-over-stream": mode == "stream"}
+            start_loaded(stack, original, relay_config, relay_ctl, relay_mixed)
+            config["proxies"] = [proxy]
             config["rules"] = [f"MATCH,{route}"]
         start_loaded(stack, binary, config, ctl, mixed, env)
         # Keep every client socket open so an earlier source port cannot be reused by another flow.
@@ -183,19 +199,23 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--reference-only", action="store_true")
+    parser.add_argument("--route", action="append", choices=DEFAULT_ROUTES + SHADOWQUIC_ROUTES)
     args = parser.parse_args()
     binaries = [args.original]
     if not args.reference_only:
         binaries.extend(binary for binary in (args.build, args.front_door) if binary)
     original = str(Path(args.original).resolve())
-    ports = iter(free_ports(len(binaries) * 6))
-    with ThreadPoolExecutor(max_workers=len(binaries) * 2) as workers:
+    routes = args.route or DEFAULT_ROUTES
+    relay_sizes = {"DIRECT": 0, "SOCKS5": 2}
+    ports = iter(free_ports(len(binaries) * sum(2 + relay_sizes.get(route, 3) for route in routes)))
+    with ThreadPoolExecutor(max_workers=min(6, len(binaries) * len(routes))) as workers:
         results = []
         for binary in binaries:
             executable = str(Path(binary).resolve())
-            results.append((binary, "DIRECT", workers.submit(exercise, executable, next(ports), next(ports))))
-            relay = (original, next(ports), next(ports))
-            results.append((binary, "SOCKS5", workers.submit(exercise, executable, next(ports), next(ports), relay)))
+            for route in routes:
+                ctl, mixed = next(ports), next(ports)
+                relay = [next(ports) for _ in range(relay_sizes.get(route, 3))]
+                results.append((binary, route, workers.submit(exercise, executable, ctl, mixed, route, original, relay)))
         for binary, route, result in results:
             idle = result.result()
             ages = ", ".join(f"{label} {seconds:.2f}s" for label, seconds in idle.items())
