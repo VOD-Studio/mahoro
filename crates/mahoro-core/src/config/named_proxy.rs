@@ -245,7 +245,7 @@ pub struct NamedShadowsocks {
     pub embedded_aead: Option<SsCipherKind>,
     pub password: Vec<u8>,
     pub users: Vec<(String, String)>,
-    pub simple_obfs: Option<SimpleObfsMode>,
+    pub simple_obfs: Option<String>,
 }
 
 impl std::fmt::Debug for NamedShadowsocks {
@@ -927,7 +927,7 @@ fn shadowsocks_needs_extra_transport(
         })
 }
 
-fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>, ()> {
+fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<String>, ()> {
     let map = match value {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(map)) => map,
@@ -936,11 +936,7 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<SimpleObfsMode>,
     let fields = StructureDecoder::new_proxy_or_inbound(map);
     let enable = decode_flag(&fields, "enable", false).map_err(|_| ())?;
     let mode = decode_text(&fields, "mode", "mode").map_err(|_| ())?;
-    if enable {
-        SimpleObfsMode::parse(&mode).map(Some).ok_or(())
-    } else {
-        Ok(None)
-    }
+    Ok(enable.then_some(mode))
 }
 
 fn tls_proxy_needs_extra_transport(

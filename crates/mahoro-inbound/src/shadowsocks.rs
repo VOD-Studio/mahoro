@@ -113,10 +113,18 @@ impl ShadowsocksService {
                 },
             }
         };
+        let obfs = options
+            .simple_obfs
+            .as_deref()
+            .map(|mode| {
+                SimpleObfsMode::parse(mode)
+                    .ok_or_else(|| format!("unsupported simple obfs mode: {mode}"))
+            })
+            .transpose()?;
         Ok(Self {
             protocol,
             users,
-            obfs: options.simple_obfs,
+            obfs,
             mux: MuxOptions::default(),
         })
     }

@@ -4,11 +4,14 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import runpy
 import socket
 import socketserver
+import subprocess
 import tempfile
+import time
 
 
 cases = Path(__file__).resolve().parent
@@ -101,6 +104,46 @@ rules: ["MATCH,Choose"]
         assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
+def verify_unsupported_modes(binary):
+    ctl, mixed, legacy_port, aead_port = free_ports(4)
+    listeners = [
+        {"name": name, "type": "shadowsocks", "listen": LOOPBACK, "port": port,
+         "cipher": method, "password": "local-fixture-password",
+         "simple-obfs": {"enable": True, "mode": mode}}
+        for name, method, port, mode in (
+            ("LegacyMode", "aes-128-cfb", legacy_port, "sample-unsupported"),
+            ("AeadMode", "aes-128-gcm", aead_port, "HTTP"),
+        )
+    ]
+    config = json.dumps({"mixed-port": mixed, "log-level": "warning", "listeners": listeners})
+    with tempfile.TemporaryDirectory(prefix="mahoro-simple-obfs-diagnostics-") as directory:
+        home = Path(directory)
+        fallback = home / "fallback"
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        path = home / "validate.json"
+        path.write_text(config)
+        result = subprocess.run([binary, "-d", directory, "-f", str(path), "-t"],
+                                capture_output=True, text=True, env=os.environ | env, timeout=5)
+        assert result.returncode == 0 and "test is successful" in result.stdout + result.stderr, result
+        with daemon(binary, config, ctl, mixed, home=home, env=env):
+            expected = [
+                f"Listener {item['name']} listen err: unsupported simple obfs mode: {item['simple-obfs']['mode']}"
+                for item in listeners
+            ]
+            deadline = time.monotonic() + 4
+            while True:
+                log = (home / "process.log").read_text()
+                if all(message in log for message in expected):
+                    break
+                assert time.monotonic() < deadline, (binary, log)
+                time.sleep(0.025)
+            for item in listeners:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.bind((LOOPBACK, item["port"]))
+        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    print(f"{binary}: two unsupported simple-obfs modes reported on listener startup", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -114,10 +157,12 @@ def main():
             socks["target"](LOOPBACK, stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"]))))
             for _ in range(2)
         ]
+        verify_unsupported_modes(original)
         verify(original, original, endpoint, udp_targets)
         for binary in (args.build, args.front_door):
             if binary:
                 binary = str(Path(binary).resolve())
+                verify_unsupported_modes(binary)
                 verify(binary, original, endpoint, udp_targets)
                 verify(original, binary, endpoint, udp_targets)
 
