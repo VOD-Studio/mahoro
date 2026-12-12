@@ -2,6 +2,7 @@
 
 mod fw4;
 mod library;
+mod native;
 mod providers;
 
 use std::io::Write;
@@ -85,6 +86,7 @@ struct KernelTable {
 enum Backend {
     Program(PathBuf),
     Library(NftLibrary),
+    Netlink,
 }
 
 impl Backend {
@@ -92,14 +94,28 @@ impl Backend {
         find_program("nft")
             .map(Self::Program)
             .or_else(|| NftLibrary::open().ok().map(Self::Library))
+            .or_else(|| native::supports().then_some(Self::Netlink))
     }
 
-    fn apply(&self, commands: &[Value]) -> Result<(), String> {
-        let input =
-            serde_json::to_vec(&json!({"nftables":commands})).map_err(|error| error.to_string())?;
+    fn apply(&self, commands: &[Value], updating_sets: bool) -> Result<(), String> {
+        let input = serde_json::to_string(&json!({"nftables":commands}))
+            .map_err(|error| error.to_string())?;
         match self {
-            Self::Program(path) => apply_command(path, &input),
-            Self::Library(library) => library.apply(input),
+            Self::Program(path) => apply_command(path, input.as_bytes()),
+            Self::Library(library) => library.apply(input.into_bytes()),
+            Self::Netlink => native::apply(&input, updating_sets),
+        }
+    }
+
+    fn table_exists(&self, name: &str) -> bool {
+        match self {
+            Self::Netlink => native::table_exists(name),
+            _ => self
+                .apply(
+                    &[json!({"list":{"table":{"family":"inet","name":name}}})],
+                    false,
+                )
+                .is_ok(),
         }
     }
 }
@@ -144,7 +160,7 @@ impl Table {
         )?;
         let device = device.to_owned();
         let mut table = tokio::task::spawn_blocking(move || {
-            backend.apply(&commands)?;
+            backend.apply(&commands, false)?;
             let mut table = Self {
                 kernel: Arc::new(KernelTable {
                     backend,
@@ -181,7 +197,7 @@ impl Drop for Table {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *active = false;
         let delete = json!({"delete":{"table":{"family":"inet","name":TABLE}}});
-        if let Err(error) = self.kernel.backend.apply(&[delete]) {
+        if let Err(error) = self.kernel.backend.apply(&[delete], false) {
             warn("clean up TUN nftables table", &error);
         }
     }

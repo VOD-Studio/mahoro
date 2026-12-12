@@ -981,7 +981,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 ### SSH 出站
 
-- 使用 `proto-ssh` 启用原生 `type: ssh` 出站。节点必须配置至少一条 Ed25519 或 ECDSA P-256 主机公钥，支持密码、Ed25519 私钥以及未加密的 P-256 OpenSSH 和 SEC1 PEM 私钥。显式 `host-key-algorithms` 沿用配置顺序。两种公钥同时配置且未指定顺序时优先使用 P-256。[P-256 实机回放](app-cases/ssh-p256-parity.py)私钥支持内联内容和配置目录内的文件。SSH 仅发起 `direct-tcpip` 转发。固定版、独立 Mahoro 和 Front Door 的隔离回放覆盖认证、并发通道、重连、SOCKS5 上游拨号和认证前拒绝错误的主机公钥。[出站回放](app-cases/ssh-outbound-parity.py)
+- 使用 `proto-ssh` 启用原生 `type: ssh` 出站。节点必须配置至少一条 Ed25519 或 ECDSA P-256 主机公钥，支持密码、Ed25519 私钥以及未加密的 P-256 OpenSSH 和 SEC1 PEM 私钥。显式 `host-key-algorithms` 沿用配置顺序。两种公钥同时配置且未指定顺序时优先使用 P-256。私钥支持内联内容和配置目录内的文件。SSH 仅发起 `direct-tcpip` 转发。固定版、独立 Mahoro 和 Front Door 的隔离回放覆盖认证、并发通道、重连、SOCKS5 上游拨号和认证前拒绝错误的主机公钥。[出站回放](app-cases/ssh-outbound-parity.py) · [P-256 实机回放](app-cases/ssh-p256-parity.py)
 - 顶层命名节点的加密 OpenSSH Ed25519 私钥支持 AES-256-CTR、AES-256-CBC 和 1 至 64 轮 bcrypt，口令使用 `private-key-passphrase`。启用原生 SSH 时，Provider 节点在读取私钥前拒绝口令配置。HTTP Provider 更新被拒绝时保留上一份有效节点，旧未加密私钥仍可正常认证。两套 Rust 入口各通过八项认证转发和十四项拒绝检查。[加密私钥回放](app-cases/ssh-encrypted-key-parity.py)
 - 内联 Provider 使用筛选和覆写后的节点类型与主机公钥。两种启动入口覆盖文件、Base64 和标准输入，共验证 24 项原生拒绝与 25 项禁用功能时的预期回退。覆写生成的 SSH 节点通过实际认证转发。运行验证覆盖 Linux。[Provider 诊断回放](app-cases/ssh-provider-policy.py)
 
@@ -1070,7 +1070,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - 关闭 `auto-redirect` 时，Linux TUN 校验 `include-mac-address` 和 `exclude-mac-address` 并按常规策略选路。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 27 项 PATCH 对照，包括多种合法地址格式、非法值的诊断与恢复。[MAC 字段与控制面对照](app-cases/tun-controller-patch-parity.py)
 - Linux TUN 对 `loopback-address` 中的目的地址交换 TCP 包源和目的地址后交回内核。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过十组对照，覆盖四种栈、GSO 开关、双栈大块 TCP 数据、普通 UDP，以及只更新回环地址时复用接口、修改 MTU 后应用新设置。[TUN 回环地址实机对照](app-cases/tun-loopback-parity.py)
 - Linux TUN 在 `DISABLE_NFTABLES=true` 时支持 iptables 自动重定向。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过六组实机对照，覆盖双栈规则、TCP 转发和原始目的地址、普通 UDP、DNS DNAT 规则、重载与退出清理。Rust 在已有同名链时回滚本次创建的规则并保留原链。[iptables 自动重定向对照](app-cases/tun-auto-redirect-iptables-parity.py)
-- Linux TUN 默认通过 nftables 安装静态自动重定向规则，运行时可使用 `PATH` 中的 `nft` 或系统 `libnftables.so.1`。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过九组隔离网络对照，涵盖双栈 TCP 重定向和原始目的地址、普通 UDP、入接口和静态前缀、DNS DNAT、控制面停用与退出。本地网段集合随 TUN 重建刷新，和固定版一致。Rust 事务式安装规则，并在同名表冲突时保留已有表。[nftables 自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
+- Linux TUN 的自动重定向依次尝试 `nft`、系统 `libnftables.so.1` 和内核 Netlink。两项用户空间依赖均不可用时，固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 37 项静态规则、14 项 Provider 规则和 7 项 firewall4 对照。覆盖双栈 TCP 重定向、原始目的地址、入接口、静态前缀、真实 TCP 和 UDP DNS DNAT、重载及退出清理。firewall4 使用测试命令，规则由隔离环境中的真实 Linux 内核执行。本地网段集合随 TUN 重建刷新，和固定版一致。Rust 事务式安装规则，并在同名表冲突时保留已有表。[nftables 自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 自动重定向在入接口规则之后处理以太网源 MAC。三套实现的五组新增对照验证了单地址、多地址集合、不同写法、筛选优先级，以及独立入站网络中的实际重定向和直通流量。八字节和二十字节地址的 nftables 表达仍由参考后端处理。[MAC 流量对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 单栈配置按已启用的地址族重定向 TCP，`strict-route` 为缺失的地址族添加 prerouting 拒绝规则。三套实现新增五项实机对照，验证 IPv4 单栈宽松与严格模式、IPv6 入站探针命中拒绝计数器、双栈严格模式，以及 IPv6 单栈命名监听重载清理。[单栈与严格路由对照](app-cases/tun-auto-redirect-nft-parity.py)
 - nftables 自动重定向按地址族排除 `loopback-address`，让匹配的 TCP 继续由 TUN 反射。三套实现的四组新增对照覆盖单族筛选、双栈反射、含 zone 的 IPv6 集合元素、普通 UDP、仅修改 loopback 的 PATCH，以及下次重建时清除旧集合。[loopback 与自动重定向对照](app-cases/tun-auto-redirect-nft-parity.py)

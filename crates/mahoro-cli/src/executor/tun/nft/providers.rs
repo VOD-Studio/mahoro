@@ -169,7 +169,7 @@ impl ProviderPlan {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *active {
-                    kernel.backend.apply(&commands)?;
+                    kernel.backend.apply(&commands, true)?;
                 }
                 Ok::<_, String>(())
             })

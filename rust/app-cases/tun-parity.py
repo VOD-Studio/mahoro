@@ -352,32 +352,6 @@ def controller_up():
         return False
 
 
-def unavailable(binary, front_door):
-    """An option this build does not serve fails the standalone binary and makes the Front Door
-    hand the configuration to mihomo."""
-    with tempfile.TemporaryDirectory(prefix="mahoro-tun-unavailable-") as home:
-        config_path = Path(home, "config.yaml")
-        config_path.write_text(config(**{"auto-redirect": True, "auto-route": True, "dns-mode": "disabled"}))
-        # Isolate both nftables loaders while the embedded reference uses netlink directly.
-        Path(home, "libnftables.so.1").touch()
-        env = os.environ | {"DISABLE_NFTABLES": "false", "PATH": home, "LD_LIBRARY_PATH": home}
-        result = subprocess.run([binary, "-d", home, "-f", str(config_path)], capture_output=True,
-                                env=env, text=True, timeout=30)
-        assert result.returncode != 0 and "TUN auto-redirect is unavailable" in result.stdout + result.stderr, result
-        if front_door:
-            fallback = Path(home, "fallback.log")
-            env |= {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-            daemon = subprocess.Popen([front_door, "-d", home, "-f", str(config_path)], stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, env=env, start_new_session=True)
-            try:
-                wait_for(link, "Mihomo TUN interface after automatic redirect fallback")
-                assert fallback.exists() and fallback.read_text(), "Front Door did not fall back"
-            finally:
-                stop(daemon)
-            assert link() is None, "the fallback mihomo outlived the Front Door"
-    print("unavailable TUN options fall back", flush=True)
-
-
 def isolated(binaries):
     ip("link", "set", "lo", "up")
     ip("link", "add", "veth-a", "type", "veth", "peer", "name", "veth-b")
@@ -415,9 +389,6 @@ def isolated(binaries):
                     failed = True
                     print(f"MISMATCH {label} fell back: {seen['fallbacks']}", flush=True)
             print(json.dumps(expected, indent=1), flush=True)
-            build = dict(binaries).get("build")
-            if build:
-                unavailable(build, dict(binaries).get("front-door"))
             assert not failed, "TUN parity failed"
             print("TUN link, /configs, TCP, UDP, DNS hijack, FakeIP, REJECT, ICMP, reload, PATCH and exit passed",
                   flush=True)

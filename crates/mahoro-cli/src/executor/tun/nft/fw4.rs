@@ -6,8 +6,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 
-use serde_json::json;
-
 use super::{Backend, find_program, warn};
 
 const RULE_PATH: &str = "/etc/nftables.d/0-mihomo-auto-redirect.nft";
@@ -22,8 +20,7 @@ impl IncludeFile {
         let Some(executable) = find_program("fw4") else {
             return Ok(None);
         };
-        let list = json!({"list":{"table":{"family":"inet","name":"fw4"}}});
-        if backend.apply(&[list]).is_err() {
+        if !backend.table_exists("fw4") {
             return Ok(None);
         }
 

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -23,10 +24,23 @@ controller, device, ip = (base[key] for key in ("controller", "device", "ip"))
 verify_tcp, verify_udp = (iptables[key] for key in ("verify_tcp", "verify_udp"))
 EXTRA4 = {"prefix": {"addr": "192.0.2.0", "len": 24}}
 EXTRA6 = {"prefix": {"addr": "2001:db8:44:1234::", "len": 64}}
+DNS_PROBE = "198.51.100.53"
 
 
 def nft(*args, check=True):
     return subprocess.run(["nft", *args], check=check, capture_output=True, text=True)
+
+
+def isolate_nft_dependencies(directory, env):
+    # Restrict only the daemon. The fixture still uses nft to observe its rules.
+    Path(directory, "libnftables.so.1").touch()
+    env.update(PATH=str(directory), LD_LIBRARY_PATH=str(directory))
+    assert shutil.which("nft", path=env["PATH"]) is None
+    check = subprocess.run(
+        [sys.executable, "-c", 'import ctypes; ctypes.CDLL("libnftables.so.1")'],
+        env=os.environ | env | {"LC_ALL": "C"}, capture_output=True, text=True, check=False,
+    )
+    assert check.returncode and "file too short" in check.stderr, check
 
 
 def table():
@@ -64,6 +78,31 @@ def own_networks():
 
 def enter(pid, *args):
     return ["nsenter", "-t", str(pid), "-n", *args]
+
+
+def verify_ingress_dns(peer_pid):
+    subprocess.run(enter(peer_pid, "ip", "route", "replace", DNS_PROBE + "/32",
+                         "via", tun["CLIENT"], "dev", "veth-b"), check=True)
+    probe = """
+import json
+import runpy
+import sys
+
+dns = runpy.run_path(sys.argv[1])
+target = sys.argv[2]
+udp = dns["udp_dns"](target, "nft-local.test")
+tcp = dns["tcp_dns"](target, ["nft-local.test"])
+print(json.dumps([udp, tcp]))
+"""
+    result = subprocess.run(
+        enter(peer_pid, sys.executable, "-c", probe,
+              str(Path(__file__).with_name("tun-parity.py").resolve()), DNS_PROBE),
+        capture_output=True, text=True, timeout=12,
+    )
+    assert result.returncode == 0, result.stderr
+    udp, tcp = json.loads(result.stdout)
+    assert udp == {"id": 0x2468, "rcode": 0, "answers": ["192.0.2.93"], "from": [DNS_PROBE, 53]}, udp
+    assert tcp == [{"id": 0x1000, "rcode": 0, "answers": ["192.0.2.93"]}], tcp
 
 
 def ingress_tcp(ctl, pid, redirected):
@@ -327,7 +366,7 @@ def verify_provider_dependencies(binary, ctl, mixed, env):
     return checks
 
 
-def run(binary, parent, native):
+def run(binary, parent, native, without_nft_dependencies=False):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"]() as peer_pid, tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
         fallback = Path(directory, "fallback.log")
@@ -336,6 +375,8 @@ def run(binary, parent, native):
         resolver.chmod(0o755)
         env = {"DISABLE_NFTABLES": "false", "PATH": directory + os.pathsep + os.environ["PATH"],
                "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        if without_nft_dependencies:
+            isolate_nft_dependencies(directory, env)
         assert not table()
         before = strict["policy"]()
         ctl, mixed = controller["free_ports"](2)
@@ -388,13 +429,17 @@ def run(binary, parent, native):
                 "dns-mode": "hijack",
                 "include-interface": ["lo", base["VETH"]],
                 "exclude-interface": ["ignored0"],
+                "route-address": [*config["tun"]["route-address"], DNS_PROBE + "/32"],
                 "route-exclude-address": ["192.0.2.0/24", "2001:db8:44:4::/64"],
             })
+            config["dns"] = {"enable": True, "use-hosts": True, "nameserver": [tun["PEER"]]}
+            config["hosts"] = {"nft-local.test": "192.0.2.93"}
             assert strict["update"](ctl, config)["enable"]
             assert device()["ifindex"] != index and not addresses_added()
             verified = table()
             assert any("dnat" in expression for row in verified
                        for expression in row.get("rule", {}).get("expr", []))
+            verify_ingress_dns(peer_pid)
             checks.append(["hijack-and-selectors", verified])
 
             response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
@@ -431,16 +476,18 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
     parser.add_argument("--front-door")
+    parser.add_argument("--without-nft-dependencies", action="store_true")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
+    backend = "netlink" if args.without_nft_dependencies else "path"
     expected = None
     for kind, binary in (("reference", args.original), ("native", args.build),
                          ("front-door", args.front_door)):
         if binary is None:
             continue
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,
-                                 __file__, "--isolated", str(Path(binary).resolve()), parent, kind],
-                                capture_output=True, text=True)
+                                 __file__, "--isolated", str(Path(binary).resolve()), parent, kind,
+                                 backend], capture_output=True, text=True)
         if result.returncode:
             print(result.stdout)
             print(result.stderr, file=sys.stderr)
@@ -456,7 +503,7 @@ def main():
 
 if __name__ == "__main__":
     match sys.argv[1:]:
-        case ["--isolated", binary, parent, kind]:
-            run(binary, parent, kind != "reference")
+        case ["--isolated", binary, parent, kind, backend]:
+            run(binary, parent, kind != "reference", backend == "netlink")
         case _:
             main()

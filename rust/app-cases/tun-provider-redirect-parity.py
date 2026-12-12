@@ -147,16 +147,18 @@ def check_uids(ctl, config, home, baseline):
     return checks
 
 
-def run(binary, parent, without_nft_command):
+def run(binary, parent, backend):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-provider-") as directory:
         fallback = Path(directory, "fallback.log")
         resolver = Path(directory, "resolvectl")
         resolver.write_text("#!/bin/sh\nexit 0\n")
         resolver.chmod(0o755)
-        path = directory if without_nft_command else directory + os.pathsep + os.environ["PATH"]
+        path = directory if backend != "path" else directory + os.pathsep + os.environ["PATH"]
         env = {"DISABLE_NFTABLES": "false", "PATH": path,
                "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        if backend == "netlink":
+            nft["isolate_nft_dependencies"](directory, env)
         ctl, mixed = controller["free_ports"](2)
         config = strict["config"](mixed, enabled=False, **{
             "auto-redirect": True,
@@ -227,16 +229,22 @@ def main():
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
     parser.add_argument("--front-door")
-    parser.add_argument("--without-nft-command", action="store_true")
+    backends = parser.add_mutually_exclusive_group()
+    backends.add_argument("--without-nft-command", action="store_true")
+    backends.add_argument("--without-nft-dependencies", action="store_true")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
+    backend = "path"
+    if args.without_nft_dependencies:
+        backend = "netlink"
+    elif args.without_nft_command:
+        backend = "library"
     expected = None
     for binary in (args.original, args.build, args.front_door):
         if binary is None:
             continue
         command = ["unshare", "--user", "--map-root-user", "--net", sys.executable, __file__,
-                   "--isolated", str(Path(binary).resolve()), parent,
-                   "library" if args.without_nft_command else "path"]
+                   "--isolated", str(Path(binary).resolve()), parent, backend]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode:
             print(result.stdout)
@@ -254,6 +262,6 @@ def main():
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["--isolated", binary, parent, backend]:
-            run(binary, parent, backend == "library")
+            run(binary, parent, backend)
         case _:
             main()
