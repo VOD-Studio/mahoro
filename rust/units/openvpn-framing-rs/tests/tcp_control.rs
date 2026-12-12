@@ -1,9 +1,9 @@
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, Protection};
@@ -13,6 +13,7 @@ use openvpn_framing_rs::tcp_control::TcpControl;
 use openvpn_framing_rs::tls_auth::TlsAuth;
 use openvpn_framing_rs::tls_crypt::{Role, TlsCrypt};
 use openvpn_framing_rs::tls_crypt_v2::TlsCryptV2;
+use openvpn_framing_rs::udp_control::UdpControl;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, StreamOwned};
 
@@ -43,6 +44,48 @@ fn carries_a_verified_tls_stream_over_tcp_in_each_control_mode() {
 #[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned TCP TLS peer"]
 fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    for version in ["12", "13"] {
+        for (mode, protection) in protection_cases() {
+            let (mut go, stream) = connect(&peer, &[mode, version, "negotiate"], protection);
+            exercise_exchange(stream, mode, TcpControl::write_data, |sock| {
+                Ok(sock.read_data()?.expect("expected TCP data before EOF"))
+            });
+            assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+fn retries_udp_reset_and_tls_control_packets_over_a_real_socket() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    for (index, (mode, protection)) in protection_cases().into_iter().enumerate() {
+        let version = if index % 2 == 0 { "12" } else { "13" };
+        let (mut go, connection, addr) = spawn_peer(&peer, &[mode, version, "udp-negotiate"]);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(addr).unwrap();
+        let controller =
+            ClientControl::new([1, 2, 3, 4, 5, 6, 7, 8], protection, 1_700_000_000).unwrap();
+        let start = Instant::now();
+        let carrier =
+            UdpControl::establish(socket, controller, start + Duration::from_secs(8)).unwrap();
+        exercise_exchange(
+            StreamOwned::new(connection, carrier),
+            mode,
+            UdpControl::write_data,
+            UdpControl::read_data,
+        );
+        assert!(start.elapsed() >= Duration::from_millis(1800), "{mode}");
+        assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+    }
+}
+
+fn exercise_exchange<T: Read + Write>(
+    mut stream: StreamOwned<ClientConnection, T>,
+    mode: &str,
+    write_packet: impl FnOnce(&mut T, &[u8]) -> io::Result<()>,
+    read_packet: impl FnOnce(&mut T) -> io::Result<Vec<u8>>,
+) {
     let secret = std::array::from_fn(|index| index as u8 + 1);
     let random = RandomPair {
         first: [0x11; 32],
@@ -61,49 +104,43 @@ fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
         preferred: &[DataCipher::Aes128Gcm, DataCipher::Aes192Gcm],
         fallback: None,
     };
-    for version in ["12", "13"] {
-        for (mode, protection) in protection_cases() {
-            let (mut go, mut stream) = connect(&peer, &[mode, version, "negotiate"], protection);
-            let mut negotiated = negotiate_initial(
-                &mut stream,
-                &record,
-                &policy,
-                [1, 2, 3, 4, 5, 6, 7, 8],
-                [8, 7, 6, 5, 4, 3, 2, 1],
-            )
-            .unwrap();
-            assert_eq!(negotiated.cipher, DataCipher::Aes192Gcm, "{mode}");
-            assert_eq!(negotiated.push.peer_id, 42, "{mode}");
-            assert_eq!(
-                negotiated.push.prefixes,
-                ["10.42.0.17/24", "fd42::17/64"].map(|prefix| prefix.parse().unwrap()),
-                "{mode}"
-            );
-            assert_eq!(
-                negotiated.auth_pending_timeout,
-                Some(Duration::from_secs(75)),
-                "{mode}"
-            );
-            assert_eq!(negotiated.control_remainder, b"INFO", "{mode}");
+    let mut negotiated = negotiate_initial(
+        &mut stream,
+        &record,
+        &policy,
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        [8, 7, 6, 5, 4, 3, 2, 1],
+    )
+    .unwrap();
+    assert_eq!(negotiated.cipher, DataCipher::Aes192Gcm, "{mode}");
+    assert_eq!(negotiated.push.peer_id, 42, "{mode}");
+    assert_eq!(
+        negotiated.push.prefixes,
+        ["10.42.0.17/24", "fd42::17/64"].map(|prefix| prefix.parse().unwrap()),
+        "{mode}"
+    );
+    assert_eq!(
+        negotiated.auth_pending_timeout,
+        Some(Duration::from_secs(75)),
+        "{mode}"
+    );
+    assert_eq!(negotiated.control_remainder, b"INFO", "{mode}");
 
-            let wire = negotiated.data.encrypt(b"client data key").unwrap();
-            stream.write_all(b"client-control\0").unwrap();
-            stream.flush().unwrap();
-            stream.sock.write_data(&wire).unwrap();
-            let payload = stream.sock.read_data().unwrap().unwrap();
-            assert_eq!(
-                negotiated.data.decrypt(&payload).unwrap(),
-                b"server data key",
-                "{mode}"
-            );
-            let mut remaining_text = [0; 11];
-            stream.read_exact(&mut remaining_text).unwrap();
-            assert_eq!(&remaining_text, b"_continued\0", "{mode}");
-            stream.write_all(&[0x7f]).unwrap();
-            stream.flush().unwrap();
-            assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
-        }
-    }
+    let wire = negotiated.data.encrypt(b"client data key").unwrap();
+    stream.write_all(b"client-control\0").unwrap();
+    stream.flush().unwrap();
+    write_packet(&mut stream.sock, &wire).unwrap();
+    let payload = read_packet(&mut stream.sock).unwrap();
+    assert_eq!(
+        negotiated.data.decrypt(&payload).unwrap(),
+        b"server data key",
+        "{mode}"
+    );
+    let mut remaining_text = [0; 11];
+    stream.read_exact(&mut remaining_text).unwrap();
+    assert_eq!(&remaining_text, b"_continued\0", "{mode}");
+    stream.write_all(&[0x7f]).unwrap();
+    stream.flush().unwrap();
 }
 
 fn protection_cases() -> [(&'static str, Protection); 4] {
@@ -133,6 +170,19 @@ fn connect(
     args: &[&str],
     protection: Protection,
 ) -> (Child, StreamOwned<ClientConnection, TcpControl<ShortIo>>) {
+    let (go, connection, socket) = spawn_peer(peer, args);
+    let socket = TcpStream::connect(socket).unwrap();
+    socket.set_nodelay(true).unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    socket.set_read_timeout(timeout).unwrap();
+    socket.set_write_timeout(timeout).unwrap();
+    let controller =
+        ClientControl::new([1, 2, 3, 4, 5, 6, 7, 8], protection, 1_700_000_000).unwrap();
+    let carrier = TcpControl::establish(ShortIo(socket), controller).unwrap();
+    (go, StreamOwned::new(connection, carrier))
+}
+
+fn spawn_peer(peer: &OsStr, args: &[&str]) -> (Child, ClientConnection, String) {
     let mut go = Command::new(peer)
         .args(args)
         .stdout(Stdio::piped())
@@ -155,15 +205,7 @@ fn connect(
         ServerName::try_from("openvpn.fixture.test").unwrap(),
     )
     .unwrap();
-    let socket = TcpStream::connect(socket).unwrap();
-    socket.set_nodelay(true).unwrap();
-    let timeout = Some(Duration::from_secs(5));
-    socket.set_read_timeout(timeout).unwrap();
-    socket.set_write_timeout(timeout).unwrap();
-    let controller =
-        ClientControl::new([1, 2, 3, 4, 5, 6, 7, 8], protection, 1_700_000_000).unwrap();
-    let carrier = TcpControl::establish(ShortIo(socket), controller).unwrap();
-    (go, StreamOwned::new(connection, carrier))
+    (go, connection, socket.to_owned())
 }
 
 struct ShortIo(TcpStream);

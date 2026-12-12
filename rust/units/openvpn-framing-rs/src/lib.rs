@@ -14,6 +14,7 @@ pub mod tls_auth;
 pub mod tls_crypt;
 pub mod tls_crypt_v2;
 pub mod transmit;
+pub mod udp_control;
 
 use std::io;
 

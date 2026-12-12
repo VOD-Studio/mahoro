@@ -197,3 +197,7 @@ cmp "$unit/tests/go-cipher-policy.tsv" "$scratch/go-cipher-policy.tsv"
 ## Initial TLS negotiation
 
 `negotiation::negotiate_initial` exchanges the key-method record and PUSH_REQUEST on an authenticated TLS stream, merges the assigned addresses, selects the peer's cipher and derives the initial AEAD channel. The pinned Go TLS fixture verifies AES-192-GCM in both directions after segmented IPv4/IPv6 configuration and a coalesced deferred-auth notice. The same `tcp_control` test command covers both TLS versions and all four outer protection modes. The negotiated keys protect real data frames on the same TCP connection as TLS control. The pinned Go packet mux receives Rust's data frame, while Rust routes a server data frame and preserves the interleaved TLS control bytes for the next read.
+
+## UDP control and data
+
+`udp_control::UdpControl` drives the initial session on a connected UDP socket. It retransmits unacknowledged control messages at the pinned one-second interval and routes data packets alongside TLS control. The same control-stream test command covers four pinned UDP protection modes with TLS 1.2 or TLS 1.3. The loopback peer drops the first reset and first TLS control packet. Each run completes the push exchange and receives and authenticates data in both directions.

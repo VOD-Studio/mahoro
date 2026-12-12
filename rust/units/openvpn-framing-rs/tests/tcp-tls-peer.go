@@ -27,6 +27,43 @@ type clientResetIO struct {
 	wrapped []byte
 }
 
+type loopbackUDP struct {
+	socket         *net.UDPConn
+	peer           *net.UDPAddr
+	droppedControl bool
+}
+
+func (p *loopbackUDP) ReadPacket() ([]byte, error) {
+	raw := make([]byte, 65_536)
+	for {
+		count, address, err := p.socket.ReadFromUDP(raw)
+		if err != nil {
+			return nil, err
+		}
+		if count == 0 || address.AddrPort() != p.peer.AddrPort() {
+			continue
+		}
+		opcode := openvpn.Opcode(raw[0] >> openvpn.OpcodeShift)
+		if opcode == openvpn.PControlV1 && !p.droppedControl {
+			p.droppedControl = true
+			continue
+		}
+		return raw[:count], nil
+	}
+}
+
+func (p *loopbackUDP) WritePacket(raw []byte) error {
+	count, err := p.socket.WriteToUDP(raw, p.peer)
+	if err == nil && count != len(raw) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (p *loopbackUDP) Close() error         { return p.socket.Close() }
+func (p *loopbackUDP) LocalAddr() net.Addr  { return p.socket.LocalAddr() }
+func (p *loopbackUDP) RemoteAddr() net.Addr { return p.peer }
+
 func (p *clientResetIO) ReadPacket() ([]byte, error) {
 	raw, err := p.PacketIO.ReadPacket()
 	if len(raw) == 0 || openvpn.Opcode(raw[0]>>openvpn.OpcodeShift) != openvpn.PControlHardResetClientV3 {
@@ -86,18 +123,39 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		panic(err)
+	var lostResetAt time.Time
+	var packetIO openvpn.PacketIO
+	if len(os.Args) == 4 && os.Args[3] == "udp-negotiate" {
+		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s\t%x\n", socket.LocalAddr(), root)
+		first := make([]byte, 65_536)
+		count, client, err := socket.ReadFromUDP(first)
+		if err != nil || count == 0 {
+			panic(fmt.Sprintf("expected UDP client reset: %v", err))
+		}
+		opcode := openvpn.Opcode(first[0] >> openvpn.OpcodeShift)
+		if opcode != openvpn.PControlHardResetClientV2 && opcode != openvpn.PControlHardResetClientV3 {
+			panic("expected first UDP packet to be a client reset")
+		}
+		lostResetAt = time.Now()
+		packetIO = &loopbackUDP{socket: socket, peer: client}
+	} else {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			panic(err)
+		}
+		defer listener.Close()
+		fmt.Printf("%s\t%x\n", listener.Addr(), root)
+		connection, err := listener.Accept()
+		if err != nil {
+			panic(err)
+		}
+		packetIO = openvpn.NewTCPPacketIO(connection)
 	}
-	defer ln.Close()
-	fmt.Printf("%s\t%x\n", ln.Addr(), root)
-	conn, err := ln.Accept()
-	if err != nil {
-		panic(err)
-	}
-	defer conn.Close()
-	packets := &clientResetIO{PacketIO: openvpn.NewTCPPacketIO(conn)}
+	packets := &clientResetIO{PacketIO: packetIO}
 	key := make([]byte, 256)
 	for i := range key {
 		key[i] = byte(i)
@@ -130,6 +188,9 @@ func main() {
 	if err != nil || packet.MessageID != 0 || packet.LocalSession != client {
 		panic(fmt.Sprintf("client reset: %v", err))
 	}
+	if !lostResetAt.IsZero() && time.Since(lostResetAt) < 850*time.Millisecond {
+		panic("received UDP reset retry before its resend interval")
+	}
 	if _, err := channel.Send(ctx, openvpn.PControlHardResetServerV2, nil); err != nil {
 		panic(err)
 	}
@@ -139,7 +200,7 @@ func main() {
 	if err := stream.Handshake(); err != nil {
 		panic(err)
 	}
-	if len(os.Args) == 4 && os.Args[3] == "negotiate" {
+	if len(os.Args) == 4 {
 		if err := serveNegotiation(stream, mux, client, server); err != nil {
 			panic(err)
 		}
