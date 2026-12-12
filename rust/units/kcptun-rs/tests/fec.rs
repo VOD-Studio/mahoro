@@ -449,14 +449,23 @@ fn pinned_go_and_rust_recover_authenticated_groups_after_learning_an_asymmetric_
     let mut adaptive =
         PacketSession::new(CONVERSATION, 128, 32, 32, envelope.clone(), Some((10, 3))).unwrap();
     adaptive.enable_receive_fec_adaptation();
+    let mut without_send_fec =
+        PacketSession::new(CONVERSATION, 128, 32, 32, envelope.clone(), None).unwrap();
+    let first_shard = decode_hex(&witness.trace.packets[0]);
+    assert!(without_send_fec.input(0, &first_shard).is_err());
+    without_send_fec.enable_receive_fec_adaptation();
+    without_send_fec.set_ack_no_delay(true);
 
     let expected = decode_hex(&witness.trace.payload);
     assert_eq!(expected.len(), 765);
     let mut decoded = Vec::new();
     let mut fixed_bytes = vec![0; expected.len()];
     let mut adaptive_bytes = vec![0; expected.len()];
+    let mut lazy_bytes = vec![0; expected.len()];
     let mut fixed_read = 0;
     let mut adaptive_read = 0;
+    let mut lazy_read = 0;
+    let mut raw_acks = 0;
     for (index, encoded) in witness.trace.packets.iter().enumerate() {
         let wire = decode_hex(encoded);
         let shard = Packet::decode(envelope.decode(&wire, &mut decoded).unwrap()).unwrap();
@@ -467,8 +476,18 @@ fn pinned_go_and_rust_recover_authenticated_groups_after_learning_an_asymmetric_
         }
         fixed.input(index as u64, &wire).unwrap();
         adaptive.input(index as u64, &wire).unwrap();
+        for outgoing in without_send_fec.input(index as u64, &wire).unwrap() {
+            let mut body = envelope.decode(&outgoing, &mut decoded).unwrap();
+            assert!(Packet::decode(body).is_none());
+            while let Some(segment) = Segment::decode(&mut body) {
+                raw_acks += usize::from(segment.command == SegmentCommand::Ack);
+            }
+            assert!(body.is_empty());
+        }
         fixed_read += fixed.read(&mut fixed_bytes[fixed_read..]);
         adaptive_read += adaptive.read(&mut adaptive_bytes[adaptive_read..]);
+        lazy_read += without_send_fec.read(&mut lazy_bytes[lazy_read..]);
+        assert_eq!(lazy_read, adaptive_read, "at FEC sequence {index}");
         if index == 0 {
             assert_eq!(adaptive_read, 68);
             assert_eq!(&adaptive_bytes[..68], &expected[..68]);
@@ -483,6 +502,18 @@ fn pinned_go_and_rust_recover_authenticated_groups_after_learning_an_asymmetric_
     assert_eq!(&fixed_bytes[..fixed_read], &expected[..476]);
     assert_eq!(adaptive_read, expected.len());
     assert_eq!(adaptive_bytes, expected);
+    assert_eq!(lazy_bytes, expected);
+    assert!(raw_acks > 0);
+
+    let reply = b"ordinary KCP reply after FEC recovery";
+    assert_eq!(without_send_fec.write(reply), reply.len());
+    let [outgoing] = without_send_fec.flush(25).unwrap().try_into().unwrap();
+    let mut body = envelope.decode(&outgoing, &mut decoded).unwrap();
+    assert!(Packet::decode(body).is_none());
+    let segment = Segment::decode(&mut body).unwrap();
+    assert_eq!(segment.command, SegmentCommand::Push);
+    assert_eq!(segment.payload, reply);
+    assert!(body.is_empty());
 }
 
 #[test]

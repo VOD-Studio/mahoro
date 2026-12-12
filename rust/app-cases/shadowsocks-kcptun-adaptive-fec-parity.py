@@ -20,13 +20,16 @@ LOOPBACK = named["LOOPBACK"]
 GCM = named["AES_GCM_OPTIONS"]
 SMALL_RATIO = GCM | {"datashard": 3, "parityshard": 2}
 DEFAULT_RATIO = GCM | {"datashard": 10, "parityshard": 3}
+NO_SEND_FEC = GCM | {"datashard": -1, "parityshard": -1}
 
 
 @contextmanager
-def relay(executable, server, sender, log):
+def relay(executable, server, sender, log, no_send_fec):
     with log.open("w") as output:
-        child = subprocess.Popen([executable, f"{LOOPBACK}:{server}", sender],
-                                 stdout=output, stderr=subprocess.STDOUT)
+        command = [executable, f"{LOOPBACK}:{server}", sender]
+        if no_send_fec:
+            command.append("no-send-fec")
+        child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
         try:
             start = time.monotonic()
             while time.monotonic() - start < 3:
@@ -47,7 +50,7 @@ def relay(executable, server, sender, log):
                 child.wait(timeout=5)
 
 
-def prove_delivery(log, expected):
+def prove_delivery(log, expected, no_send_fec):
     deadline = time.monotonic() + 3
     while True:
         events = [line.split() for line in log.read_text().splitlines()[1:]]
@@ -60,15 +63,17 @@ def prove_delivery(log, expected):
     parity, = [event for event in events if event[0] == "parity"]
     assert int(missing[1]) // 5 == int(parity[1]) // 5, events
     assert completed == [[expected, missing[2]]], events
+    assert (["receiver-kcp-without-fec"] in events) == no_send_fec, events
     return missing[1]
 
 
-def verify(original, candidate, receiving_side, expected, endpoints, executable, work, label):
+def verify(original, candidate, receiving_side, expected, endpoints, executable, work, label, no_send_fec):
     server = candidate if receiving_side == "server" else original
     client = candidate if receiving_side == "client" else original
     sender = "client" if receiving_side == "server" else "server"
-    server_options = DEFAULT_RATIO if receiving_side == "server" else SMALL_RATIO
-    client_options = DEFAULT_RATIO if receiving_side == "client" else SMALL_RATIO
+    receiver_options = NO_SEND_FEC if no_send_fec else DEFAULT_RATIO
+    server_options = receiver_options if receiving_side == "server" else SMALL_RATIO
+    client_options = receiver_options if receiving_side == "client" else SMALL_RATIO
     version = 1 if receiving_side == "server" else 2
     tcp, udp, health = endpoints
     ctl, mixed, client_ctl, client_mixed, port = named["free_ports"](5)
@@ -83,7 +88,7 @@ def verify(original, candidate, receiving_side, expected, endpoints, executable,
         }
         stack.enter_context(named["daemon"](server, json.dumps(server_config), ctl, mixed, env=env))
         named["ready"](mixed, health)
-        relay_port = stack.enter_context(relay(executable, port, sender, log))
+        relay_port = stack.enter_context(relay(executable, port, sender, log, no_send_fec))
         client_config = {
             "mixed-port": client_mixed, "mode": "rule", "log-level": "warning",
             "proxies": [named["node"]("Kcptun", relay_port, client_options, version=version)],
@@ -94,7 +99,7 @@ def verify(original, candidate, receiving_side, expected, endpoints, executable,
 
         stream = stack.enter_context(named["proxy_client"](client_mixed, tcp, "socks5"))
         named["exchange"](stream, bytes(range(256)) * 516)
-        missing = prove_delivery(log, expected)
+        missing = prove_delivery(log, expected, no_send_fec)
         udp_client = socks["start_client"](stack, seconds=5)
         target = socks["target"](LOOPBACK, udp)
         first_source = socks["exchange"](udp_client, client_mixed, target, b"adaptive Kcptun datagram")
@@ -103,7 +108,8 @@ def verify(original, candidate, receiving_side, expected, endpoints, executable,
         assert {item["metadata"]["network"] for item in flows} == {"tcp", "udp"}, flows
         assert len({item["metadata"]["sourcePort"] for item in flows}) == 1, flows
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{candidate} {receiving_side}: {expected} FEC original {missing}, "
+    send_fec = " with receiver send FEC disabled" if no_send_fec else ""
+    print(f"{candidate} {receiving_side}{send_fec}: {expected} FEC original {missing}, "
           f"exact TCP and UoT v{version} passed", flush=True)
 
 
@@ -114,7 +120,11 @@ def main():
     parser.add_argument("--front-door", type=Path)
     parser.add_argument("--fixed-build", type=Path)
     parser.add_argument("--relay", type=Path)
+    parser.add_argument("--receive-without-send-fec", action="store_true",
+                        help="disable send FEC on the receiver while preserving peer 3+2")
     args = parser.parse_args()
+    if args.fixed_build and args.receive_without_send_fec:
+        parser.error("--fixed-build requires the receiver to have FEC enabled")
     original = str(args.original.resolve())
     os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     with tempfile.TemporaryDirectory(prefix="kcptun-adaptive-fec-") as directory, ExitStack() as stack:
@@ -136,7 +146,7 @@ def main():
             if path:
                 for receiving_side in ("server", "client"):
                     verify(original, str(path.resolve()), receiving_side, expectation,
-                           endpoints, executable, work, label)
+                           endpoints, executable, work, label, args.receive_without_send_fec)
 
 
 if __name__ == "__main__":

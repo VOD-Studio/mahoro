@@ -25,6 +25,7 @@ pub struct PacketSession {
     session: Session,
     outbound: OutboundPackets,
     receive_fec: Option<Receiver>,
+    adaptive_receive_fec: bool,
     receive_buffer: Vec<u8>,
 }
 
@@ -64,6 +65,7 @@ impl PacketSession {
                 fec: send_fec,
             },
             receive_fec,
+            adaptive_receive_fec: false,
             receive_buffer: Vec::new(),
         })
     }
@@ -72,9 +74,10 @@ impl PacketSession {
         self.session.set_ack_no_delay(enabled);
     }
 
-    /// Observe a peer's FEC ratio when this carrier already has FEC enabled.
-    /// Select this before delivering incoming datagrams.
+    /// Observe a peer's FEC ratio. Select this before delivering incoming datagrams.
+    /// A carrier without send FEC starts a 1+1 decoder on its first received FEC datagram.
     pub fn enable_receive_fec_adaptation(&mut self) {
+        self.adaptive_receive_fec = true;
         if let Some(receiver) = &mut self.receive_fec {
             receiver.enable_ratio_detection();
         }
@@ -125,9 +128,17 @@ impl PacketSession {
         datagram: &[u8],
     ) -> io::Result<Vec<Vec<u8>>> {
         let mut output = Vec::new();
-        if let Some(receiver) = &mut self.receive_fec
+        if (self.receive_fec.is_some() || self.adaptive_receive_fec)
             && FecPacket::decode(datagram).is_some()
         {
+            let receiver = match &mut self.receive_fec {
+                Some(receiver) => receiver,
+                slot => {
+                    let mut receiver = Receiver::new(1, 1)?;
+                    receiver.enable_ratio_detection();
+                    slot.insert(receiver)
+                }
+            };
             let mut original_result = Ok(());
             let recovered = receiver.input(datagram, |original| {
                 original_result = self

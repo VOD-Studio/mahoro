@@ -30,14 +30,21 @@ type segment struct {
 	sequence, una uint32
 }
 
-func openPacket(opener packetOpener, packet []byte) (uint32, bool, []segment) {
+func openPacket(opener packetOpener, packet []byte) []byte {
 	nonceSize := opener.NonceSize()
 	if len(packet) < nonceSize {
 		log.Fatal("fixture Kcptun nonce is incomplete")
 	}
 	body, err := opener.Open(nil, packet[:nonceSize], packet[nonceSize:], nil)
-	if err != nil || len(body) < 6 {
+	if err != nil {
 		log.Fatal("fixture could not authenticate the Kcptun datagram")
+	}
+	return body
+}
+
+func readFEC(body []byte) (uint32, bool, []segment) {
+	if len(body) < 6 {
+		log.Fatal("fixture FEC header is incomplete")
 	}
 	sequence := binary.LittleEndian.Uint32(body[:4])
 	flag := binary.LittleEndian.Uint16(body[4:6])
@@ -47,10 +54,17 @@ func openPacket(opener packetOpener, packet []byte) (uint32, bool, []segment) {
 	if flag != 0xf1 || len(body) < 8 || int(binary.LittleEndian.Uint16(body[6:8])) != len(body)-6 {
 		log.Fatal("fixture expected an ordinary FEC data or parity datagram")
 	}
+	return sequence, true, readSegments(body[8:])
+}
+
+func readSegments(payload []byte) []segment {
 	var segments []segment
-	for payload := body[8:]; len(payload) > 0; {
+	for len(payload) > 0 {
 		if len(payload) < kcp.IKCP_OVERHEAD {
 			log.Fatal("fixture KCP segment header is incomplete")
+		}
+		if payload[4] < kcp.IKCP_CMD_PUSH || payload[4] > kcp.IKCP_CMD_WINS {
+			log.Fatal("fixture expected an ordinary KCP command")
 		}
 		size := binary.LittleEndian.Uint32(payload[20:24])
 		if size > uint32(len(payload)-kcp.IKCP_OVERHEAD) {
@@ -63,7 +77,7 @@ func openPacket(opener packetOpener, packet []byte) (uint32, bool, []segment) {
 		})
 		payload = payload[kcp.IKCP_OVERHEAD+int(size):]
 	}
-	return sequence, true, segments
+	return segments
 }
 
 type omission struct {
@@ -76,8 +90,12 @@ type omission struct {
 }
 
 func main() {
-	if len(os.Args) != 3 || (os.Args[2] != "client" && os.Args[2] != "server") {
+	if len(os.Args) < 3 || len(os.Args) > 4 || (os.Args[2] != "client" && os.Args[2] != "server") {
 		log.Fatal("expected a loopback server address and the sending side for the loss")
+	}
+	noSendFEC := len(os.Args) == 4 && os.Args[3] == "no-send-fec"
+	if len(os.Args) == 4 && !noSendFEC {
+		log.Fatal("expected the optional no-send-fec receiver profile")
 	}
 	server, err := netip.ParseAddrPort(os.Args[1])
 	if err != nil || !server.Addr().IsLoopback() || !server.Addr().Is4() {
@@ -103,6 +121,7 @@ func main() {
 	var prefix uint16
 	var lastPush uint32
 	var sentPush bool
+	var sawPlainReceiver bool
 	var lost *omission
 	var buffer [1500]byte
 	for time.Now().Before(end) {
@@ -144,14 +163,29 @@ func main() {
 		}
 
 		packet := buffer[:size]
-		fec, data, segments := openPacket(opener, packet)
+		body := openPacket(opener, packet)
 		fromSender := fromClient == omitClient
-		group, dataShards := uint32(13), uint32(10)
-		if fromSender {
-			group, dataShards = 5, 3
-		}
-		if (fec%group < dataShards) != data {
-			log.Fatalf("configured send layout changed for FEC sequence %d", fec)
+		var fec uint32
+		var data bool
+		var segments []segment
+		if noSendFEC && !fromSender {
+			segments = readSegments(body)
+			if len(segments) == 0 {
+				log.Fatal("fixture receiver returned an empty KCP packet")
+			}
+			if !sawPlainReceiver {
+				sawPlainReceiver = true
+				fmt.Println("receiver-kcp-without-fec")
+			}
+		} else {
+			fec, data, segments = readFEC(body)
+			group, dataShards := uint32(13), uint32(10)
+			if fromSender {
+				group, dataShards = 5, 3
+			}
+			if (fec%group < dataShards) != data {
+				log.Fatalf("configured send layout changed for FEC sequence %d", fec)
+			}
 		}
 
 		if fromSender {
