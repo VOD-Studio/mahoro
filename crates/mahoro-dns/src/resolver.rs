@@ -655,7 +655,7 @@ pub struct DnsResolver {
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
     upstream_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
-    interface_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
+    host_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
     system_dns: Arc<SystemDns>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
@@ -707,7 +707,7 @@ impl DnsResolver {
             bootstrap,
             direct: None,
             proxy_server: None,
-            interface_router: upstream_router.clone(),
+            host_router: upstream_router.clone(),
             upstream_router,
             system_dns: Arc::default(),
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
@@ -811,7 +811,7 @@ impl DnsResolver {
         self.proxy_server.as_deref().unwrap_or(self)
     }
 
-    /// Routes configured upstreams through one adapter. System and interface DNS keep the host policy.
+    /// Routes ordinary upstreams through one adapter. System, DHCP and registered DNS keep the host policy.
     pub fn for_routed_nameservers(
         &self,
         mut servers: Vec<NameServer>,
@@ -833,7 +833,7 @@ impl DnsResolver {
             self.bootstrap.dial_options.clone(),
         );
         resolver.follow_global_ipv6 = true;
-        resolver.interface_router = self.interface_router.clone();
+        resolver.host_router = self.host_router.clone();
         resolver.set_upstream_router(router);
         resolver
     }
@@ -1455,7 +1455,7 @@ impl DnsResolver {
             bootstrap: self.bootstrap.clone(),
             hosts: self.config.hosts.clone(),
             router: self.upstream_router.get().cloned(),
-            interface_router: self.interface_router.get().cloned(),
+            host_router: self.host_router.get().cloned(),
             system_dns: self.system_dns.clone(),
         }
     }
@@ -1743,7 +1743,7 @@ struct UpstreamOptions {
     bootstrap: Arc<BootstrapResolver>,
     hosts: Arc<HostsTable>,
     router: Option<Arc<dyn UpstreamRouter>>,
-    interface_router: Option<Arc<dyn UpstreamRouter>>,
+    host_router: Option<Arc<dyn UpstreamRouter>>,
     system_dns: Arc<SystemDns>,
 }
 
@@ -1855,7 +1855,7 @@ async fn exchange_upstream_at(
         NameServerProtocol::EasyTier => {
             let unavailable = || format!("proxy {:?} does not provide EasyTier DNS", server.host);
             let router = options
-                .router
+                .host_router
                 .as_ref()
                 .ok_or_else(|| DnsError::ProxyDnsFailed(unavailable()))?;
             let request =
@@ -2080,7 +2080,7 @@ async fn exchange_udp_addresses(
     interface: Option<&str>,
 ) -> Result<Message, DnsError> {
     let route = options
-        .interface_router
+        .host_router
         .clone()
         .zip(interface.map(str::to_owned));
     let dialer = match interface {

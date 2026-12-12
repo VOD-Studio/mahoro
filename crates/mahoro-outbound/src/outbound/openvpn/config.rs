@@ -163,6 +163,7 @@ impl Config {
                 | NameServerProtocol::Http
                 | NameServerProtocol::Https
                 | NameServerProtocol::Quic
+                | NameServerProtocol::EasyTier
                 | NameServerProtocol::Rcode(_) => true,
                 // Go only rewrites the exact bare aliases to system DNS. In
                 // particular, system#... itself denotes a tunneled UDP hostname.
@@ -177,7 +178,6 @@ impl Config {
                     value.strip_prefix("dhcp://") == Some(server.host.as_str())
                 }
                 NameServerProtocol::Http3 => value.trim_start().starts_with("https://"),
-                _ => false,
             };
             if !supported {
                 return Err(format!(
