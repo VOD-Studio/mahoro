@@ -66,28 +66,39 @@ pub fn configure_accepted_tcp(
     idle: i32,
     interval: i32,
 ) {
-    use std::time::Duration;
-
     let _ = stream.set_nodelay(true);
     let socket = SockRef::from(stream);
+    configure_tcp_keepalive(&socket, disable_keepalive, idle, interval);
+}
+
+pub(crate) fn configure_tcp_keepalive(
+    socket: &Socket,
+    disable_keepalive: bool,
+    idle: i32,
+    interval: i32,
+) {
+    use std::time::Duration;
+
+    use crate::dialer::{DEFAULT_KEEPALIVE_IDLE, DEFAULT_KEEPALIVE_INTERVAL};
+
     if disable_keepalive || cfg!(target_os = "android") {
         let _ = socket.set_keepalive(false);
         return;
     }
     let mut options = TcpKeepalive::new();
     if idle >= 0 {
-        options = options.with_time(Duration::from_secs(if idle == 0 {
-            15
+        options = options.with_time(if idle == 0 {
+            DEFAULT_KEEPALIVE_IDLE
         } else {
-            idle as u64
-        }));
+            Duration::from_secs(idle as u64)
+        });
     }
     if interval >= 0 {
-        options = options.with_interval(Duration::from_secs(if interval == 0 {
-            15
+        options = options.with_interval(if interval == 0 {
+            DEFAULT_KEEPALIVE_INTERVAL
         } else {
-            interval as u64
-        }));
+            Duration::from_secs(interval as u64)
+        });
     }
     #[cfg(any(
         target_os = "linux",

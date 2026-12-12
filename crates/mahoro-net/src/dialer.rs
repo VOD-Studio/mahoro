@@ -13,7 +13,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -23,7 +23,7 @@ pub use crate::tcp::TcpConnection;
 /// Default TCP connect timeout (5 seconds, matching mihomo's `DefaultTCPTimeout`).
 pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default TCP keepalive idle duration (`keep-alive-idle` default).
-pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(600);
+pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 /// Default TCP keepalive probe interval (`keep-alive-interval` default).
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
@@ -63,10 +63,10 @@ pub struct DialOptions {
     pub routing_mark: Option<u32>,
     /// Disable TCP keepalive probes (`disable-keep-alive`).
     pub disable_keepalive: bool,
-    /// TCP keepalive idle time.
-    pub keepalive_idle: Duration,
-    /// TCP keepalive probe interval.
-    pub keepalive_interval: Duration,
+    /// TCP keepalive idle time in seconds. Zero selects the proxy default.
+    pub keepalive_idle: i32,
+    /// TCP keepalive probe interval in seconds. Negative values retain kernel settings.
+    pub keepalive_interval: i32,
     /// Connect timeout per dial attempt.
     pub connect_timeout: Duration,
     /// Prefer Multipath TCP for TCP sockets when supported.
@@ -83,8 +83,8 @@ impl Default for DialOptions {
             interface_name: None,
             routing_mark: None,
             disable_keepalive: false,
-            keepalive_idle: DEFAULT_KEEPALIVE_IDLE,
-            keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
+            keepalive_idle: 0,
+            keepalive_interval: 0,
             connect_timeout: DEFAULT_TCP_TIMEOUT,
             multipath: false,
             fast_open: false,
@@ -468,12 +468,12 @@ async fn connect_tcp(
     let sock = Socket::new(domain, Type::STREAM, Some(protocol))?;
     sock.set_nonblocking(true)?;
     sock.set_tcp_nodelay(true)?;
-    if !opts.disable_keepalive {
-        let ka = TcpKeepalive::new()
-            .with_time(opts.keepalive_idle)
-            .with_interval(opts.keepalive_interval);
-        let _ = sock.set_tcp_keepalive(&ka);
-    }
+    crate::listener::configure_tcp_keepalive(
+        &sock,
+        opts.disable_keepalive,
+        opts.keepalive_idle,
+        opts.keepalive_interval,
+    );
     apply_connect_socket_options(&sock, opts, addr.ip())?;
 
     let fast_open = opts.fast_open

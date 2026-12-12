@@ -546,20 +546,16 @@ impl Tunnel {
     }
 
     fn dialer_for(raw: &RawConfig) -> Arc<Dialer> {
-        let mut options = DialOptions {
+        let options = DialOptions {
             interface_name: (!raw.interface_name.is_empty()).then(|| raw.interface_name.clone()),
             routing_mark: u32::try_from(raw.effective_routing_mark())
                 .ok()
                 .filter(|&m| m != 0),
             disable_keepalive: raw.disable_keep_alive,
+            keepalive_idle: raw.keep_alive_idle,
+            keepalive_interval: raw.keep_alive_interval,
             ..Default::default()
         };
-        if raw.keep_alive_idle > 0 {
-            options.keepalive_idle = Duration::from_secs(raw.keep_alive_idle as u64);
-        }
-        if raw.keep_alive_interval > 0 {
-            options.keepalive_interval = Duration::from_secs(raw.keep_alive_interval as u64);
-        }
         Arc::new(Dialer::new(options).with_tcp_concurrent(raw.tcp_concurrent))
     }
 
