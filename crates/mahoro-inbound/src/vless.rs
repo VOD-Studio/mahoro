@@ -26,8 +26,7 @@ use crate::trojan::{relay_fixed_udp, relay_sing_tcp, relay_vmess_mux};
 use crate::web_upgrade::{self, ProxyHttp};
 use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
-/// Resolves the active rules when a VLESS stream opens on an accepted HTTP carrier.
-pub type CurrentTunnel = Arc<dyn Fn() -> Arc<Tunnel> + Send + Sync>;
+pub use crate::CurrentTunnel;
 
 pub struct VlessService {
     users: HashMap<[u8; 16], (String, String)>,

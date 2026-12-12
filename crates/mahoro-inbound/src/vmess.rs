@@ -21,7 +21,7 @@ use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, relay_sing_tcp, relay_vmess_mux, route_datagrams};
 use crate::web_upgrade::{self, ProxyHttp};
-use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
+use crate::{CurrentTunnel, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
 pub struct VmessService {
     users: Vec<String>,
@@ -68,8 +68,14 @@ impl VmessService {
             websocket_path: "",
             grpc_service: service,
         };
-        self.handle_grpc_with_http(stream, connection, route, tunnel, options)
-            .await
+        self.handle_grpc_with_http(
+            stream,
+            connection,
+            route,
+            Arc::new(move || tunnel.clone()),
+            options,
+        )
+        .await
     }
 
     async fn handle_grpc_with_http(
@@ -77,7 +83,7 @@ impl VmessService {
         stream: impl MuxStream,
         mut connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         let name: Arc<str> = Arc::from(route.name);
@@ -86,14 +92,17 @@ impl VmessService {
         connection.brutal = Carrier::grpc();
         web_upgrade::serve_grpc(stream, options, move |stream| {
             let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-            let (listener, tunnel, connection) = (self.clone(), tunnel.clone(), connection.clone());
+            let (listener, current_tunnel, connection) =
+                (self.clone(), current_tunnel.clone(), connection.clone());
             async move {
                 let route = ProxyRoute {
                     name: &name,
                     rule: &rule,
                     proxy: &proxy,
                 };
-                let _ = listener.handle_tcp(stream, connection, route, tunnel).await;
+                let _ = listener
+                    .handle_tcp_current(stream, connection, route, current_tunnel.as_ref())
+                    .await;
             }
         })
         .await
@@ -104,17 +113,17 @@ impl VmessService {
         stream: impl MuxStream + 'static,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        tunnel: Arc<Tunnel>,
+        current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
         match web_upgrade::accept(stream, &options).await? {
             Some(ProxyHttp::Grpc(stream)) => {
-                self.handle_grpc_with_http(stream, connection, route, tunnel, options)
+                self.handle_grpc_with_http(stream, connection, route, current_tunnel, options)
                     .await
             }
             Some(ProxyHttp::Upgrade(mut stream)) => {
                 let result = self
-                    .handle_tcp(&mut stream, connection, route, tunnel)
+                    .handle_tcp_current(&mut stream, connection, route, current_tunnel.as_ref())
                     .await;
                 stream.finish().await;
                 result
@@ -130,6 +139,17 @@ impl VmessService {
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
+        self.handle_tcp_current(stream, connection, route, move || tunnel)
+            .await
+    }
+
+    async fn handle_tcp_current(
+        &self,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+    ) -> io::Result<()> {
         let (user, request, mut stream) = self.auth.accept(stream).await?;
         let mut metadata = socks_addr_to_metadata(
             &request.target,
@@ -142,6 +162,7 @@ impl VmessService {
         metadata.special_rules = route.rule.to_owned();
         metadata.special_proxy = route.proxy.to_owned();
 
+        let tunnel = current_tunnel();
         match request.command {
             CMD_TCP => relay_sing_tcp(&mut stream, metadata, self.mux, connection, tunnel).await,
             CMD_UDP => relay_udp(stream, metadata, request.target, tunnel).await,

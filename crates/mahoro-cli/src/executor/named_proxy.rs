@@ -35,9 +35,9 @@ use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route,
 };
 use mahoro_inbound::trusttunnel;
-use mahoro_inbound::vless::{CurrentTunnel as VlessTunnel, VlessService};
+use mahoro_inbound::vless::VlessService;
 use mahoro_inbound::vmess::VmessService;
-use mahoro_inbound::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
+use mahoro_inbound::{CurrentTunnel, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
@@ -237,13 +237,19 @@ fn shadowsocks_sessions(
 enum Authentication {
     Global,
     Local(Arc<AuthStore>),
-    Trojan(Arc<TrojanUsers>),
+    Trojan {
+        users: Arc<TrojanUsers>,
+        current_tunnel: CurrentTunnel,
+    },
     AnyTls(Arc<AnyTlsService>),
     Vless {
         service: Arc<VlessService>,
-        current_tunnel: VlessTunnel,
+        current_tunnel: CurrentTunnel,
     },
-    Vmess(Arc<VmessService>),
+    Vmess {
+        service: Arc<VmessService>,
+        current_tunnel: CurrentTunnel,
+    },
     Shadowsocks(Arc<ShadowsocksService>, SocksUdpSessions),
     Snell(Arc<SnellService>),
     Mieru(Arc<MieruService>),
@@ -261,6 +267,10 @@ impl Authentication {
         if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
             return Err("TCP Brutal is only supported on Linux".to_owned());
         }
+        let current_tunnel = || -> CurrentTunnel {
+            let live = live.clone();
+            Arc::new(move || live.borrow().running.tunnel.clone())
+        };
         if let Some(options) = &config.shadowsocks {
             let service = ShadowsocksService::new(options)?.with_mux(config.mux);
             let sessions = shadowsocks_sessions(&service, udp_sessions);
@@ -293,23 +303,28 @@ impl Authentication {
             let service =
                 VlessService::new(&config.vless_users, &config.vless_decryption, config.mux)?
                     .with_xhttp(config.xhttp.as_ref())?;
-            let live = live.clone();
             Ok(Self::Vless {
                 service: Arc::new(service),
-                current_tunnel: Arc::new(move || live.borrow().running.tunnel.clone()),
+                current_tunnel: current_tunnel(),
             })
         } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
-            Ok(Self::Vmess(Arc::new(VmessService::with_alter_ids(
-                &config.vmess_users,
-                config.mux,
-            ))))
+            Ok(Self::Vmess {
+                service: Arc::new(VmessService::with_alter_ids(
+                    &config.vmess_users,
+                    config.mux,
+                )),
+                current_tunnel: current_tunnel(),
+            })
         } else if matches!(config.protocol, NamedProxyProtocol::Trojan { .. }) {
             let mut users =
                 TrojanUsers::new(config.users.as_deref().unwrap_or_default()).with_mux(config.mux);
             if let Some(ss) = &config.trojan_ss {
                 users = users.with_shadowsocks(&ss.method, &ss.password)?;
             }
-            Ok(Self::Trojan(Arc::new(users)))
+            Ok(Self::Trojan {
+                users: Arc::new(users),
+                current_tunnel: current_tunnel(),
+            })
         } else if let Some(users) = &config.users {
             Ok(Self::Local(Arc::new(AuthStore::from_credentials(
                 users.iter().cloned(),
@@ -1313,14 +1328,17 @@ where
         Authentication::TrustTunnel(_) => {
             unreachable!("the named listener handles TrustTunnel directly")
         }
-        Authentication::Trojan(users) => {
+        Authentication::Trojan {
+            users,
+            current_tunnel,
+        } => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return handle_trojan_http(
                     stream,
                     connection,
                     route,
                     users.clone(),
-                    tunnel,
+                    current_tunnel.clone(),
                     TrojanHttpOptions {
                         websocket_path: &config.websocket_path,
                         grpc_service: &config.grpc_service_name,
@@ -1367,14 +1385,17 @@ where
             }
             return service.handle_tcp(stream, connection, route, tunnel).await;
         }
-        Authentication::Vmess(service) => {
+        Authentication::Vmess {
+            service,
+            current_tunnel,
+        } => {
             if !config.grpc_service_name.is_empty() || !config.websocket_path.is_empty() {
                 return service
                     .handle_http(
                         stream,
                         connection,
                         route,
-                        tunnel,
+                        current_tunnel.clone(),
                         ProxyHttpOptions {
                             websocket_path: &config.websocket_path,
                             grpc_service: &config.grpc_service_name,

@@ -36,6 +36,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use mahoro_core::tunnel::Tunnel;
 use mahoro_net::tcp_brutal::BrutalSocket;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -68,6 +69,9 @@ impl ProxyConnection {
         }
     }
 }
+
+/// Resolves the active tunnel when a stream opens on an accepted HTTP carrier.
+pub type CurrentTunnel = Arc<dyn Fn() -> Arc<Tunnel> + Send + Sync>;
 
 /// Inbound name and optional routing overrides for a proxy listener.
 #[derive(Clone, Copy, Default)]

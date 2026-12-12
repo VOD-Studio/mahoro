@@ -28,8 +28,8 @@ use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::udp::FramedIngress;
 use crate::web_upgrade::{self, ProxyHttp};
+use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 pub use crate::{ProxyConnection as TrojanConnection, ProxyHttpOptions as TrojanHttpOptions};
-use crate::{ProxyConnection, ProxyRoute};
 
 #[derive(Clone)]
 struct MuxContext {
@@ -48,7 +48,7 @@ pub async fn handle_trojan_http<IO>(
     connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: Arc<TrojanUsers>,
-    tunnel: Arc<Tunnel>,
+    current_tunnel: CurrentTunnel,
     options: TrojanHttpOptions<'_>,
 ) -> io::Result<()>
 where
@@ -56,10 +56,17 @@ where
 {
     match web_upgrade::accept(stream, &options).await? {
         Some(ProxyHttp::Grpc(stream)) => {
-            handle_trojan_grpc(stream, connection, route, auth, tunnel, options).await
+            handle_trojan_grpc(stream, connection, route, auth, current_tunnel, options).await
         }
         Some(ProxyHttp::Upgrade(mut stream)) => {
-            let result = handle_trojan_route(&mut stream, connection, route, &auth, tunnel).await;
+            let result = handle_trojan_route_current(
+                &mut stream,
+                connection,
+                route,
+                &auth,
+                current_tunnel.as_ref(),
+            )
+            .await;
             stream.finish().await;
             result
         }
@@ -72,7 +79,7 @@ async fn handle_trojan_grpc<IO>(
     mut connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: Arc<TrojanUsers>,
-    tunnel: Arc<Tunnel>,
+    current_tunnel: CurrentTunnel,
     options: TrojanHttpOptions<'_>,
 ) -> io::Result<()>
 where
@@ -84,7 +91,7 @@ where
     connection.brutal = Carrier::grpc();
     web_upgrade::serve_grpc(stream, options, move |stream| {
         let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-        let (auth, tunnel) = (auth.clone(), tunnel.clone());
+        let (auth, current_tunnel) = (auth.clone(), current_tunnel.clone());
         let connection = connection.clone();
         async move {
             let route = ProxyRoute {
@@ -92,7 +99,14 @@ where
                 rule: &rule,
                 proxy: &proxy,
             };
-            let _ = handle_trojan_route(stream, connection, route, &auth, tunnel).await;
+            let _ = handle_trojan_route_current(
+                stream,
+                connection,
+                route,
+                &auth,
+                current_tunnel.as_ref(),
+            )
+            .await;
         }
     })
     .await
@@ -138,6 +152,19 @@ pub async fn handle_trojan_route<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    handle_trojan_route_current(stream, connection, route, auth, move || tunnel).await
+}
+
+async fn handle_trojan_route_current<IO>(
+    stream: IO,
+    connection: TrojanConnection,
+    route: ProxyRoute<'_>,
+    auth: &TrojanUsers,
+    current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+) -> io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut stream = match &auth.cipher {
         Some(cipher) => cipher.wrap(stream),
         None => TrojanStream::plain(stream),
@@ -171,6 +198,7 @@ where
         options: auth.mux,
         carrier,
     };
+    let tunnel = current_tunnel();
     if command == CMD_MUX {
         let mux = mux.nested(Carrier::nested("*smux.Stream", "*smux.Stream"));
         return smux::serve(stream, move |mut child| {
