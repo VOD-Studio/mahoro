@@ -63,7 +63,7 @@ impl SharedHttp {
                 .handle_request(request, &|stream| {
                     let service = self.clone();
                     async move {
-                        let _ = service.handle(stream, Some(Carrier::xhttp())).await;
+                        let _ = service.handle(stream, Some(Carrier::vless_xhttp())).await;
                     }
                 })
                 .await;
@@ -73,7 +73,7 @@ impl SharedHttp {
         {
             let service = self.clone();
             return grpc::handle_http_request(request, |stream| async move {
-                let _ = service.handle(stream, Some(Carrier::grpc())).await;
+                let _ = service.handle(stream, Some(Carrier::vless_grpc())).await;
             });
         }
         let response = match (&self.websocket, upgrade) {

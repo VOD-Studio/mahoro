@@ -31,8 +31,12 @@ impl Carrier {
         Self::nested("*gun.h2ConnWrapper", "*gun.Conn")
     }
 
-    pub(super) fn xhttp() -> Self {
-        Self::nested("*xhttp.Conn", "*xhttp.Conn")
+    pub(super) fn vless_grpc() -> Self {
+        Self::nested("*sing_vless.serverConn", "*gun.Conn")
+    }
+
+    pub(super) fn vless_xhttp() -> Self {
+        Self::nested("*sing_vless.serverConn", "*xhttp.Conn")
     }
 
     pub(super) fn configure(&self, rate: u64, padded: bool) -> Result<(), String> {

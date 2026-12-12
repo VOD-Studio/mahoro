@@ -114,7 +114,7 @@ impl VlessService {
         let name: Arc<str> = Arc::from(route.name);
         let rule: Arc<str> = Arc::from(route.rule);
         let proxy: Arc<str> = Arc::from(route.proxy);
-        connection.brutal = Carrier::xhttp();
+        connection.brutal = Carrier::vless_xhttp();
         let listener = self.clone();
         server
             .serve(stream, move |stream| {
@@ -204,7 +204,7 @@ impl VlessService {
         let name: Arc<str> = Arc::from(route.name);
         let rule: Arc<str> = Arc::from(route.rule);
         let proxy: Arc<str> = Arc::from(route.proxy);
-        connection.brutal = Carrier::grpc();
+        connection.brutal = Carrier::vless_grpc();
         web_upgrade::serve_grpc(stream, options, move |stream| {
             let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
             let (listener, current_tunnel, connection) =
