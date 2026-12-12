@@ -6,7 +6,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use crate::client_control::{ClientControl, Event, MAX_CONTROL_PAYLOAD};
-use crate::data_aead::is_data_packet;
+use crate::data_epoch::is_data_packet;
 
 const RETRANSMIT_INTERVAL: Duration = Duration::from_secs(1);
 const DATA_CAPACITY: usize = 256;

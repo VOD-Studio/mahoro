@@ -5,7 +5,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::time::Instant;
 
 use crate::client_control::{ClientControl, Event, MAX_CONTROL_PAYLOAD};
-use crate::data_aead::is_data_packet;
+use crate::data_epoch::is_data_packet;
 use crate::{append_tcp_packet, decode_tcp_packet};
 
 const DATA_CAPACITY: usize = 256;

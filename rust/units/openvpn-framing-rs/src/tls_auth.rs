@@ -14,7 +14,7 @@ use crate::{ControlPacket, invalid};
 
 const HMAC_SLOT_LEN: usize = 64;
 
-enum Digest {
+pub(crate) enum Digest {
     Md5,
     Sha1,
     Sha256,
@@ -23,7 +23,7 @@ enum Digest {
 }
 
 impl Digest {
-    fn parse(name: &str) -> io::Result<Self> {
+    pub(crate) fn parse(name: &str) -> io::Result<Self> {
         match name.trim().to_ascii_uppercase().as_str() {
             "MD5" => Ok(Self::Md5),
             "SHA1" | "SHA-1" => Ok(Self::Sha1),
@@ -37,7 +37,7 @@ impl Digest {
         }
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             Self::Md5 => 16,
             Self::Sha1 => 20,
@@ -47,7 +47,7 @@ impl Digest {
         }
     }
 
-    fn sign(&self, key: &[u8], parts: [&[u8]; 3], output: &mut [u8]) {
+    pub(crate) fn sign(&self, key: &[u8], parts: &[&[u8]], output: &mut [u8]) {
         match self {
             Self::Md5 => sign::<Hmac<Md5>>(key, parts, output),
             Self::Sha1 => sign::<Hmac<Sha1>>(key, parts, output),
@@ -58,7 +58,7 @@ impl Digest {
     }
 }
 
-fn sign<M: KeyInit + Mac>(key: &[u8], parts: [&[u8]; 3], output: &mut [u8]) {
+fn sign<M: KeyInit + Mac>(key: &[u8], parts: &[&[u8]], output: &mut [u8]) {
     let mut mac = <M as KeyInit>::new_from_slice(key).expect("HMAC supports variable-length keys");
     for part in parts {
         mac.update(part);
@@ -126,7 +126,7 @@ impl TlsAuth {
         let (tag, tail) = tail.split_at_mut(tag_size);
         let (ids, body) = tail.split_at(8);
         self.digest
-            .sign(&self.send[..tag_size], [ids, header, body], tag);
+            .sign(&self.send[..tag_size], &[ids, header, body], tag);
         Ok(output)
     }
 
@@ -146,7 +146,7 @@ impl TlsAuth {
         let mut expected = [0; HMAC_SLOT_LEN];
         self.digest.sign(
             &self.receive[..tag_size],
-            [ids, header, body],
+            &[ids, header, body],
             &mut expected[..tag_size],
         );
         if !bool::from(tag.ct_eq(&expected[..tag_size])) {

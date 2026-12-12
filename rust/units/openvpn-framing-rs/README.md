@@ -153,6 +153,20 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-data-aead.tsv" "$scratch/go-data-aead.tsv"
 ```
 
+## CBC data packets
+
+`data_cbc::DataChannel` protects V1 and V2 packets with AES-128, AES-192 or AES-256 in CBC mode and one of the five configured HMAC digests. Every packet uses a fresh IV. The receiver verifies the HMAC over the IV and ciphertext before decrypting and advances the replay window after successful authentication and decoding. Thirty pinned Go loopbacks verify both directions, empty and block-aligned plaintexts, a 1,170-byte packet, reordering and duplicate rejection.
+
+```sh
+unit="$PWD/rust/units/openvpn-framing-rs"
+mkdir -p "$PWD/target/mahoro-parity-tmp"
+scratch=$(mktemp -d "$PWD/target/mahoro-parity-tmp/openvpn-cbc.XXXXXX")
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo \
+  build -mod=readonly -o "$scratch/data-cbc-peer" "$unit/tests/data-cbc-peer.go"
+OPENVPN_DATA_CBC_GO_PEER="$scratch/data-cbc-peer" \
+  cargo test --offline --manifest-path "$unit/Cargo.toml" --test data_cbc -- --include-ignored
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.
