@@ -65,11 +65,9 @@ impl NamedShadowQuic {
                 .map_err(|error| error.to_string())
         };
         let text = |key| decode_text(fields, key, key);
-        let mut alpn = strings(fields, "alpn")?;
-        if alpn.is_empty() {
-            alpn.push("h3".to_owned());
-        }
-        let version_labels = decode_string_list(fields, "quic-versions")?;
+        let alpn = collect_error(errors, decode_string_list(fields, "alpn"))
+            .unwrap_or_else(|| vec!["h3".to_owned()]);
+        let version_labels = collect_error(errors, decode_string_list(fields, "quic-versions"));
         let congestion = match fields.get("congestion-controller") {
             None | Some(DynValue::Null) => "bbr".to_owned(),
             Some(_) => text("congestion-controller")?,
@@ -122,6 +120,10 @@ impl NamedShadowQuic {
             })?;
         let mut server = self.server.clone();
         server.versions = versions;
+        // An explicit empty list still uses h3, but differs for listener reload equality.
+        if server.alpn.is_empty() {
+            server.alpn.push("h3".to_owned());
+        }
         if server.upstream_sni.is_empty() {
             let host = split_tunnel_address(&self.upstream)
                 .map_or(self.upstream.as_str(), |(host, _)| host);
@@ -155,13 +157,6 @@ fn decode_rate_limit(fields: &StructureDecoder<'_>) -> Result<u64, String> {
                 go_kind(value),
             )
         })
-}
-
-fn strings(fields: &StructureDecoder<'_>, key: &str) -> Result<Vec<String>, String> {
-    fields
-        .get_string_slice_opt(key)
-        .map(Option::unwrap_or_default)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

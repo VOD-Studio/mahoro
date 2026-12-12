@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named ShadowQUIC upstream SNI changes with pinned Mihomo."""
+"""Compare named ShadowQUIC SNI and ALPN reloads with pinned Mihomo."""
 
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
@@ -111,10 +111,28 @@ def verify(probe, binary, version):
             reload()
             assert occupied(port)
             with pending_echo(probe, version, port) as (stream, client):
+                listener["alpn"] = None
+                reload()
+                listener["alpn"] = ["h3"]
+                reload()
+                finish_echo(stream, client, expected=True)
+
+            with pending_echo(probe, version, port) as (stream, client):
+                # The empty list changes the listener even though it still serves h3.
+                listener["alpn"] = []
+                reload()
+                finish_echo(stream, client, expected=False)
+
+            with pending_echo(probe, version, port) as (stream, client):
+                del listener["alpn"]
+                reload()
+                finish_echo(stream, client, expected=False)
+
+            with pending_echo(probe, version, port) as (stream, client):
                 finish_echo(stream, client, expected=True)
 
         assert not fallback.exists() or not fallback.read_bytes(), fallback
-    print(f"{binary}: {version} inferred SNI, exact reload and fresh streams passed", flush=True)
+    print(f"{binary}: {version} SNI and ALPN reloads and fresh streams passed", flush=True)
 
 
 def main():
