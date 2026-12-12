@@ -1,3 +1,7 @@
+mod kcptun;
+
+pub use kcptun::{KcptunServerOptions, NamedKcptun};
+
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
@@ -248,6 +252,7 @@ pub struct NamedShadowsocks {
     pub password: Vec<u8>,
     pub users: Vec<(String, String)>,
     pub simple_obfs: Option<String>,
+    pub kcptun: Option<NamedKcptun>,
 }
 
 impl std::fmt::Debug for NamedShadowsocks {
@@ -258,6 +263,7 @@ impl std::fmt::Debug for NamedShadowsocks {
             .field("cipher", &self.cipher)
             .field("embedded_aead", &self.embedded_aead)
             .field("simple_obfs", &self.simple_obfs)
+            .field("kcptun", &self.kcptun)
             .finish_non_exhaustive()
     }
 }
@@ -294,6 +300,7 @@ impl NamedShadowsocks {
             password,
             users,
             simple_obfs: None,
+            kcptun: None,
         }
     }
 
@@ -302,6 +309,10 @@ impl NamedShadowsocks {
             || self.embedded_aead.is_some()
             || self.method == "none"
             || EmbeddedCipher::supports(&self.method)
+    }
+
+    fn uses_embedded_listener(&self) -> bool {
+        self.users.is_empty() && self.cipher.is_none() && self.method != "none"
     }
 }
 
@@ -681,19 +692,23 @@ impl NamedProxyConfig {
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
             let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
             let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
+            let kcptun = collect_error(&mut errors, NamedKcptun::decode(fields.get("kcp-tun")));
             shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
             jls = parse_jls(fields.get("jls-config"));
             restls = parse_restls(fields.get("res-tls"));
             let extra_transport = !options.is_supported()
                 || simple_obfs.is_err()
-                || shadowsocks_needs_extra_transport(
+                || encrypted_transport_needed(
                     &fields,
-                    &options,
                     shadow_tls.is_some(),
                     jls.is_some(),
                     restls.is_some(),
                 );
             options.simple_obfs = simple_obfs.ok().flatten();
+            // The embedded service is chosen before the pinned listener applies Kcptun.
+            if !options.uses_embedded_listener() {
+                options.kcptun = kcptun;
+            }
             shadowsocks = Some(options);
             NamedProxyProtocol::Shadowsocks {
                 udp,
@@ -903,49 +918,6 @@ fn decode_shadowsocks_users(
             Ok((name.clone(), decode_text(&entries, name, &path)?))
         })
         .collect()
-}
-
-fn shadowsocks_needs_extra_transport(
-    fields: &StructureDecoder<'_>,
-    options: &NamedShadowsocks,
-    native_shadow_tls: bool,
-    native_jls: bool,
-    native_restls: bool,
-) -> bool {
-    // The single-cipher embedded backend is selected before KCP is applied.
-    let embedded = options.users.is_empty() && options.cipher.is_none() && options.method != "none";
-    encrypted_transport_needed(fields, native_shadow_tls, native_jls, native_restls)
-        || !valid_optional_map(fields.get("kcp-tun"), |layer| {
-            (disabled(layer) || (embedded && layer.get_bool_opt("enable").is_ok()))
-                && valid_text(layer, &["key", "crypt", "mode"])
-                && ["nocomp", "acknodelay"]
-                    .iter()
-                    .all(|field| layer.get_bool_opt(field).is_ok())
-                && [
-                    "conn",
-                    "autoexpire",
-                    "scavengettl",
-                    "mtu",
-                    "ratelimit",
-                    "sndwnd",
-                    "rcvwnd",
-                    "datashard",
-                    "parityshard",
-                    "dscp",
-                    "nodelay",
-                    "interval",
-                    "resend",
-                    "nc",
-                    "sockbuf",
-                    "smuxver",
-                    "smuxbuf",
-                    "framesize",
-                    "streambuf",
-                    "keepalive",
-                ]
-                .iter()
-                .all(|field| layer.get_i64_opt(field).is_ok())
-        })
 }
 
 fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<String>, ()> {

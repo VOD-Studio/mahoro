@@ -1619,6 +1619,16 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     }) {
         return Err("requested Shadowsocks inbound cipher or transport is unavailable".to_owned());
     }
+    for proxy in &config.named_proxy {
+        if let Some(kcp) = proxy
+            .shadowsocks
+            .as_ref()
+            .and_then(|options| options.kcptun.as_ref())
+        {
+            kcp.server_options()
+                .map_err(|error| format!("Listener {}: {error}", proxy.listener.name))?;
+        }
+    }
     if config.named_proxy.iter().any(|proxy| {
         matches!(
             proxy.protocol,

@@ -1,4 +1,5 @@
 mod hysteria2;
+mod kcptun;
 mod realm;
 mod shadowquic;
 mod tls;
@@ -435,7 +436,15 @@ impl ProxyListeners {
                 .retain(|_, listener| !listener.task.is_finished());
             let base = &active.config.listener;
             let auth = active.auth.clone();
+            let kcp = active
+                .config
+                .shadowsocks
+                .as_ref()
+                .and_then(|options| options.kcptun.as_ref());
             let transports: &'static [ListenerTransport] = match active.config.protocol {
+                NamedProxyProtocol::Shadowsocks { .. } if kcp.is_some() => {
+                    &[ListenerTransport::Udp]
+                }
                 NamedProxyProtocol::Socks { udp: true }
                 | NamedProxyProtocol::Mixed { udp: true }
                 | NamedProxyProtocol::Shadowsocks { udp: true, .. } => {
@@ -629,6 +638,31 @@ impl ProxyListeners {
                             live.clone(),
                             security.clone(),
                         ) {
+                            Ok((task, close)) => {
+                                stop = Some(close);
+                                task
+                            }
+                            Err(error) => {
+                                eprintln!("Listener {} listen err: {error}", base.name);
+                                continue;
+                            }
+                        }
+                    }
+                    (BoundListener::Udp(socket), None, _)
+                        if let (Some(kcp), Authentication::Shadowsocks(service, _)) =
+                            (kcp, &auth) =>
+                    {
+                        let result = kcp.server_options().and_then(|options| {
+                            kcptun::spawn(
+                                socket,
+                                options,
+                                service.clone(),
+                                active.config.clone(),
+                                live.clone(),
+                            )
+                            .map_err(|error| error.to_string())
+                        });
+                        match result {
                             Ok((task, close)) => {
                                 stop = Some(close);
                                 task

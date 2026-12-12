@@ -42,6 +42,8 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
 ipnet = "2"
+kcptun-rs = { path = "../../rust/units/kcptun-rs" }
+kcptun-snappy-rs = { path = "../../rust/units/kcptun-snappy-rs" }
 mahoro-api = { path = "../mahoro-api" }
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
