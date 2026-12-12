@@ -328,6 +328,11 @@
 
 ## ShadowQUIC
 
+- ShadowQUIC 出站按 `ip-version` 和 `tcp-concurrent` 选择候选地址。直连与 SOCKS5 各 30 项对照通过，覆盖双栈竞速、单栈多地址和代理服务器专用 DNS。只提供 IPv4 监听时，首选 IPv6 的三个入口均约 300 毫秒回退。QUIC v1/v2 版本重试与 0-RTT 回归通过。 [地址回放](app-cases/shadowquic-address-parity.py)
+- ShadowQUIC 出站保活服从协商的空闲期限。三个入口各通过默认禁用、短间隔和长间隔六项对照，验证长时间空闲后复用同一连接。固定版对远端期限设有 5 秒下限，较短期限的行为仍有差异。 [保活回放](app-cases/shadowquic-keepalive-parity.py)
+- `max-open-streams` 为负时，ShadowQUIC 出站不给对端发起双向或单向流的额度。省略或显式零保留 1,024 条。三个入口共通过 30 项，原有出站 TCP 正常。命名监听器和出站的 `max-datagram-frame-size: -1` 允许向支持 DATAGRAM 的对端单向发送，双方仍可用可靠流承载 UDP。24 项回放核对单向收发、可靠 UDP 和存量 TCP。 [流额度回放](app-cases/shadowquic-stream-limit-parity.py) · [DATAGRAM 回放](app-cases/shadowquic-datagram-limit-parity.py)
+- 命名 ShadowQUIC 对 ALPN 的标量、映射和无效列表项返回固定版错误。显式空列表仍用默认 h3，但触发监听器替换。三个入口各通过 141 项配置检查和 QUIC v1/v2 的存量流及重连检查。原始 Unicode SNI 尚有差异，对应的 ASCII IDNA 形式已通过。 [配置回放](app-cases/shadowquic-listener-config-parity.py) · [重载回放](app-cases/shadowquic-upstream-sni-parity.py)
+
 - QUIC Brutal 控制器按目标速率安排发送，使用近期 ACK 和丢包数补偿速率。发送窗口、初始突发和下一次发送时间的 **11/11** 组取样与固定版 Mihomo 一致。模拟丢包测试验证重传和速率补偿，QUIC v1/v2 的 JLS 回环各传输双向 128 KiB。[复测命令](../vendor/quinn-proto-jls/README.md)
 - ShadowQUIC 入站和出站从握手开始采用固定版 JLS QUIC 的默认 NewReno。首个 RTT 样本前按 100 ms 估算，初始拥塞窗口为 32 个 1280 字节包。固定版 Go 的 **18/18** 个检查点核对初始发包、ACK 延迟校正、跨包号空间的迟到 ACK、Retry 取样、MTU 增长和恢复。模拟握手验证 200 ms、400 ms 两级探测退避及 Retry 的 5 ms 取样下限，首次 Initial 已超时时跳过 Retry 取样。QUIC v1/v2 默认配置的本机对照直连与 SOCKS5 各 **36/36**，两个并发 TCP 流各回显 10 MiB，并验证两种 UDP 模式。显式拥塞控制与带宽协商回归共 **72/72**，0-RTT 回归 **54/54**。Front Door 回退日志为空。[固定版发送选择](https://github.com/MetaCubeX/jls-quic-go/blob/732f2fc9a34d/internal/ackhandler/sent_packet_handler.go) · [RTT 估算器](https://github.com/MetaCubeX/jls-quic-go/blob/732f2fc9a34d/internal/utils/rtt_stats.go) · [Go 轨迹](app-cases/fixtures/shadowquic-default-congestion-trace.txt) · [实机对照](app-cases/shadowquic-outbound-parity.py)
 - 命名 ShadowQUIC 入站省略 `congestion-controller` 或传入空 YAML 值时选择 BBR Meta v2，显式空字符串保留 JLS NewReno。固定版 Mihomo、独立 Mahoro 和 Front Door 在 QUIC v1/v2 上核对了三种配置的首批确认前发送量，并逐字节验证完整的 256 KiB 业务响应。Front Door 回退日志为空。
@@ -529,6 +534,7 @@
 - Linux 透明 UDP 在监听套接字和已连接回包套接字上都使用固定版接收上限。标准和低内存构建各验证了命名 TProxy、顶层 TProxy 和顶层 Redir 的双栈首包与后续包，覆盖边界和超长报文、回包源地址、会话复用和热重载。[透明 UDP 实机对照](app-cases/named-tproxy-parity.py)
 - Shadowsocks UDP 入站在解码前应用同一接收上限。标准和低内存构建的三个入口各通过 35 项专门对照，涵盖命名与内嵌明文监听器的双栈边界、经典 AEAD 和 Shadowsocks 2022 的超长帧丢弃及后续合法报文恢复。通用 UDP 对照也在两种构建的三个入口各通过 80 项。[Shadowsocks UDP 实机对照](app-cases/shadowsocks-udp-receive-window-parity.py)
 - SOCKS5 和 Shadowsocks 出站回包在解封装前应用同一上限。使用固定版代理作为本地上游，两种构建的三个入口各通过 48 项检查，覆盖 SOCKS5、明文 Shadowsocks、经典 AEAD 和 Shadowsocks 2022 的双栈目标、零长度回包、线格式长度边界及超长回包后恢复。[UDP 出站接收边界对照](app-cases/udp-outbound-window-parity.py)
+- UDP 上传续期会重置空闲计时器，同时保留同一次接收。确定性回归核对续期后网络栈仍能交付已取出的数据报。固定版、CLI 和 Front Door 的 DIRECT 和 SOCKS5 共通过 18 项空闲回放，私有尾网 UDP 和两种 OpenVPN 承载也通过。 [空闲回放](app-cases/udp-idle-deadline-parity.py)
 - DIRECT 和 SOCKS5 UDP 出站的空闲会话在 60 秒后注销。三个入口共通过 18 次到期观测，均在 60.01–60.08 秒，上传和下载各自续期。控制面核对了到期后同一客户端套接字建立的新关联。SOCKS5 用例覆盖固定版的 UDP deadline 包装器。[UDP 空闲超时对照](app-cases/udp-idle-deadline-parity.py)
 
 ## 代理 provider
@@ -1040,6 +1046,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 - TrustTunnel TCP 出站通过 TLS 上的 HTTP/2 CONNECT 接入。固定版、独立 Mahoro 和 Front Door 使用同一固定版服务端，验证证书和 SNI、无 ALPN 时直接发送 HTTP/2 前言、按认证用户选路、IPv4 字面量、域名和 IPv6、服务端先发、双向各 128 KiB，以及两条并发流复用同一 TLS 连接。七项配置检查验证 h2 和 h3 的 ALPN 要求及两个载体的健康探测开关。[TrustTunnel TCP 出站对照](app-cases/trusttunnel-outbound-parity.py)
 - TrustTunnel 的 HTTP/2 载体空闲 30 秒后关闭。独立 HTTP/2 对端保留空闲连接，三套客户端分别在 30.02、30.04 和 30.09 秒完成清理。实机还验证超时前重新租用会取消回收、现有流继续传输、下次拨号建立新载体。[空闲载体对照](app-cases/trusttunnel-idle-parity.py)
 - TrustTunnel UDP 出站通过 HTTP/2 的 `_udp2` CONNECT 转发。标准和低内存构建的三个入口各通过 38 项检查，覆盖 IPv4、域名和 IPv6 目的地址、16 KiB 和 8 KiB 的接收边界、已建立会话的空包及首个空包无回包后的恢复。两种原生入口的回退日志均为空。[TrustTunnel UDP 出站对照](app-cases/trusttunnel-udp-parity.py)
+- TrustTunnel 的 HTTP/2 和 HTTP/3 在规则重载后保留 sing-mux 存量 TCP 和 UDP 流的路由，并让新 TCP 流、首次收到数据的旧 UDP 流及新 UDP 流使用新规则。固定版、CLI 和 Front Door 共通过六组。 [嵌套流重载回放](app-cases/trusttunnel-mux-routing-reload-parity.py)
 - TrustTunnel 命名 TCP 入站在同一 TLS 端口接受 HTTP/1.0、HTTP/1.1 和 HTTP/2。实机对照覆盖认证顺序、健康与 ICMP 响应、HTTP/1 定长和分块请求、HTTP/2 接收窗口与并发上限、双栈 TCP/UDP、现有连接上的空包及规则重载。[TrustTunnel 命名入站对照](app-cases/trusttunnel-inbound-parity.py)
 - TrustTunnel 命名入站支持 QUIC v1 和 HTTP/3，可只监听 UDP，也可在同一端口同时监听 TCP 和 UDP。实机对照覆盖双向各 128 KiB、双栈 UDP、显式 BBR Meta v2 与 CUBIC，以及同一端口轮换两种传输后的释放和重绑。三套实现的活动流持续 31 秒后仍可转发，空闲后均在 30.00 秒关闭连接。HTTP/3 在 TLS 认证完成后处理请求，原生 QUIC 单连接允许 1,024 条并发双向流。更高并发和早期请求时序仍待对齐。[QUIC 入站对照](app-cases/trusttunnel-quic-inbound-parity.py) · [HTTP/3 状态与空闲探针](app-cases/fixtures/trusttunnel-quic-probe.go)
 - TrustTunnel 出站支持 QUIC v1 和 HTTP/3。固定版互通覆盖直连和经 SOCKS5 拨号代理的双栈 TCP/UDP、同时配置 `h2` 和 `h3`、显式 BBR Meta v2，以及默认池、`max-connections` 和 `max-streams` 三组连接分配。延迟响应的 HTTP/3 对端确认客户端能在收到 CONNECT 响应头前上传应用数据。每种拨号路径各通过 38 项 UDP 检查。[QUIC 出站对照](app-cases/trusttunnel-quic-outbound-parity.py)
