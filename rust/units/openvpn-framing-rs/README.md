@@ -79,6 +79,16 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-receive.tsv" "$scratch/go-receive.tsv"
 ```
 
+## Reliable transmit queue
+
+The transmit queue associates each outgoing reliable message with its original ID, opcode and payload. It removes acknowledgments for the current session and epoch, and retries remaining messages with the same current ACK batch. Nine pinned stages compare encoded sends and retransmissions, partial and complete acknowledgment, preservation of ACKs when there is nothing to retry, and the reset to message zero at a new epoch.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/ack-reference.go" transmit > "$scratch/go-transmit.tsv"
+cmp "$unit/tests/go-transmit.tsv" "$scratch/go-transmit.tsv"
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.

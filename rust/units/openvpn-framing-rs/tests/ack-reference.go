@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -49,9 +50,15 @@ func decimal(ids []uint32) string {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "receive" {
-		traceReceive()
-		return
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "receive":
+			traceReceive()
+			return
+		case "transmit":
+			traceTransmit()
+			return
+		}
 	}
 	key := make([]byte, 256)
 	for i := range key {
@@ -193,5 +200,72 @@ func traceReceive() {
 			acks = append(acks, packet.AckIDs...)
 		}
 		fmt.Printf("%s\t%s\t%s\t%s\n", step.name, decimal(step.messages), decimal(delivered), decimal(acks))
+	}
+}
+
+func traceTransmit() {
+	ctx := context.Background()
+	local := openvpn.SessionID{1, 2, 3, 4, 5, 6, 7, 8}
+	remote := openvpn.SessionID{8, 7, 6, 5, 4, 3, 2, 1}
+	var wire capture
+	channel := openvpn.NewControlChannel(&wire, nil, local)
+	channel.SetRemoteSessionID(remote)
+	steps := []struct {
+		action string
+		queued []uint32
+	}{
+		{"retry", []uint32{42}},
+		{"send", nil},
+		{"send", []uint32{43}},
+		{"retry", []uint32{71, 72, 73, 74, 75}},
+		{"ack-0", nil},
+		{"retry", nil},
+		{"ack-1", nil},
+		{"retry", []uint32{88}},
+		{"epoch-reset", nil},
+	}
+	for _, step := range steps {
+		for _, id := range step.queued {
+			channel.QueueAck(id)
+		}
+		wire.writes = nil
+		var err error
+		switch step.action {
+		case "retry":
+			err = channel.RetransmitPending(ctx)
+		case "send":
+			_, err = channel.Send(ctx, openvpn.PControlV1, []byte{0xaa, byte(channel.PendingMessages())})
+		case "ack-0", "ack-1":
+			id := uint32(step.action[len(step.action)-1] - '0')
+			ack := openvpn.ControlPacket{
+				Opcode: openvpn.PAckV1, LocalSession: remote,
+				AckRemoteSession: local, AckIDs: []uint32{id},
+			}
+			raw, err := ack.Encode(nil, 0, 0)
+			if err != nil {
+				panic(err)
+			}
+			wire.reads = append(wire.reads, raw)
+			if _, err := channel.Read(ctx); err != io.EOF {
+				panic(fmt.Sprintf("expected ACK followed by EOF: %v", err))
+			}
+		case "epoch-reset":
+			channel.RotateKeyID()
+			err = channel.SendSoftReset(ctx)
+		}
+		if err != nil {
+			panic(err)
+		}
+		encoded := make([]string, 0, len(wire.writes))
+		for _, raw := range wire.writes {
+			encoded = append(encoded, fmt.Sprintf("%x", raw))
+		}
+		sort.Strings(encoded)
+		result := "[]"
+		if len(encoded) > 0 {
+			result = strings.Join(encoded, ",")
+		}
+		fmt.Printf("%s\t%s\t%d\t%d\t%s\n",
+			step.action, decimal(step.queued), channel.PendingMessages(), channel.PendingACKs(), result)
 	}
 }
